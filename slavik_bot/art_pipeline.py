@@ -18,8 +18,31 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
 from .llm import LLMClient, is_nsfw_prompt
+from .netguard import safe_get
 
 log = logging.getLogger("slavik.art")
+_INTERNAL_URL_RE = re.compile(r"https?://\S+", re.I)
+
+
+def _user_facing_error(e: BaseException) -> str:
+    """Short, leak-free reason for a public chat (no proxy URLs / hosts / stack details)."""
+    if isinstance(e, ValueError) and ("NSFW" in str(e) or "заблок" in str(e).lower()):
+        return str(e)[:90]
+    if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "генератор не ответил вовремя"
+    if isinstance(e, httpx.HTTPError):
+        return "генератор картинок сейчас недоступен"
+    return _INTERNAL_URL_RE.sub("<url>", str(e))[:90] or "внутренняя ошибка"
+
+
+def _sniff_image_mime(raw: bytes) -> Optional[str]:
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 @dataclass
@@ -86,7 +109,7 @@ class ArtPipeline:
         if not q or len(q) < 3 or not self.settings.tavily_api_key:
             return []
         try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as hc:
+            async with httpx.AsyncClient(timeout=15.0) as hc:
                 r = await hc.post(
                     "https://api.tavily.com/search",
                     json={
@@ -98,21 +121,20 @@ class ArtPipeline:
                 )
                 r.raise_for_status()
                 imgs = r.json().get("images") or []
-                out: list[tuple[bytes, str]] = []
-                for u in imgs:
-                    url = u.get("url") if isinstance(u, dict) else str(u)
-                    if not url.startswith(("http://", "https://")):
-                        continue
-                    try:
-                        ir = await hc.get(url, timeout=10.0)
-                        ct = ir.headers.get("content-type", "").split(";")[0].lower()
-                        if ir.is_success and ct in ("image/jpeg", "image/png", "image/webp") and 4000 < len(ir.content) < 4_500_000:
-                            out.append((ir.content, ct))
-                            if len(out) >= limit:
-                                break
-                    except Exception:
-                        continue
-                return out
+            out: list[tuple[bytes, str]] = []
+            for u in imgs[:6]:
+                url = u.get("url") if isinstance(u, dict) else str(u)
+                try:
+                    # Image URLs come from arbitrary web pages: fetch through the SSRF guard
+                    ir = await safe_get(str(url or ""), max_bytes=4_500_000, timeout=10.0)
+                except Exception:
+                    continue
+                ct = ir.content_type
+                if ir.is_success and not ir.truncated and ct in ("image/jpeg", "image/png", "image/webp") and len(ir.content) > 4000:
+                    out.append((ir.content, ct))
+                    if len(out) >= limit:
+                        break
+            return out
         except Exception as e:
             log.debug("Web ref image search skipped: %s", e)
             return []
@@ -126,7 +148,12 @@ class ArtPipeline:
     ) -> dict[str, Any]:
         """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
-        aux_model = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+        # "Промпт-мастер" model role from the panel (was configurable but never used)
+        aux_model = (
+            chat.get("supervisor_model_override")
+            or chat.get("aux_model_override")
+            or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+        )
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
 
         sys_msg = (
@@ -313,17 +340,24 @@ class ArtPipeline:
                 try:
                     m = await client.get_messages(job.chat_id, ids=int(mid))
                     if m and m.media:
-                        raw_m = await client.download_media(m, file=bytes)
-                        if raw_m and len(raw_m) < 6_000_000:
-                            ref_images.append((raw_m, "image/jpeg"))
-                except Exception:
-                    pass
+                        size = int(getattr(getattr(m, "file", None), "size", 0) or 0)
+                        mime_doc = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower()
+                        if mime_doc.startswith("image/") or getattr(m, "photo", None):
+                            raw_m = await client.download_media(m, file=bytes) if size <= 6_000_000 else None
+                        else:
+                            # videos / GIFs / animated stickers: use the preview frame, never the whole file
+                            raw_m = await client.download_media(m, file=bytes, thumb=-1)
+                        sniffed = _sniff_image_mime(raw_m or b"")
+                        if raw_m and sniffed and len(raw_m) < 6_000_000:
+                            ref_images.append((raw_m, sniffed))
+                except Exception as e:
+                    log.debug("ref msg %s skipped: %s", mid, e)
 
             # 2c. Explicit Media Vault refs (ref_media_ids) & extra local paths
             for mv_id in (ref_media_ids or [])[:3]:
                 if len(ref_images) >= 6:
                     break
-                item = await self.db.get_media_item(int(mv_id))
+                item = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
                 if item and item.get("file_path") and Path(item["file_path"]).is_file():
                     p = Path(item["file_path"])
                     mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
@@ -339,8 +373,8 @@ class ArtPipeline:
                     ref_images.append((p.read_bytes(), mime_e))
 
             # 3. Fandom DB local character reference images
-            fq_hay = " ".join(plan.get("fandom_queries") or []) + " " + job.raw_request
-            matched_lore = await self.db.search_lore(fq_hay, limit=4)
+            fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
+            matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id)
             for lr in matched_lore:
                 ip = (lr.get("image_path") or "").strip()
                 if ip and Path(ip).is_file() and len(ref_images) < 6:
@@ -379,9 +413,27 @@ class ArtPipeline:
             ext = "png" if "png" in mime else "jpg"
             bio = io.BytesIO(img_bytes)
             bio.name = f"slavik_art_{job.job_id}.{ext}"
-            await self.sender.send_file_safe(
+            sent_id = await self.sender.send_file_safe(
                 client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
             )
+            if sent_id:
+                try:
+                    me = await client.get_me()
+                    await self.db.save_message(
+                        chat_id=job.chat_id,
+                        msg_id=int(sent_id),
+                        sender_id=me.id if me else 0,
+                        sender_name=self.settings.bot_name,
+                        sender_username=(getattr(me, "username", "") or "") if me else "",
+                        reply_to_msg_id=reply_to_msg_id,
+                        text="",
+                        media_type="photo",
+                        media_desc=f"Сгенерированный арт: {job.raw_request[:180]}",
+                        is_bot=True,
+                        max_keep=self.settings.max_stored_msgs_per_chat,
+                    )
+                except Exception:
+                    pass
             job.status = "done"
             job.finished_at = time.time()
             await self.db.log_audit(
@@ -403,7 +455,7 @@ class ArtPipeline:
             )
             try:
                 await self.sender.send_burst(
-                    client, job.chat_id, f"Не вышло с картинкой, сорян ({str(e)[:90]})",
+                    client, job.chat_id, f"Не вышло с картинкой, сорян ({_user_facing_error(e)})",
                     reply_to=reply_to_msg_id, burst_enabled=False,
                 )
             except Exception:

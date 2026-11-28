@@ -1,10 +1,21 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
 import aiosqlite
+
+
+def _norm_text(s: str) -> str:
+    """Normalization used for de-duplication of facts / palace drawers."""
+    s = str(s or "").casefold().replace("ё", "е")
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+PALACE_MAX_PER_CHAT = 400
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -346,6 +357,9 @@ class Database:
             "allow_user_save_stickers", "allow_reactions", "allow_spontaneous",
             "allow_nsfw", "spontaneous_chance", "cross_chat_visible",
             "active_hours", "custom_note",
+            # v2 columns (were silently dropped by the panel PATCH before)
+            "allow_sandbox", "sandbox_owner_only", "human_typos",
+            "allow_deletion_react", "allow_proactive",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not await self.get_chat(chat_id):
@@ -375,11 +389,21 @@ class Database:
         max_keep: int = 4000,
     ) -> None:
         now = ts or time.time()
+        # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
+        # message (re-saving a message to attach a media description must not move it to the end of the
+        # history or drop who it replied to).
         await self.conn.execute(
             """
-            INSERT OR REPLACE INTO messages
+            INSERT INTO messages
             (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
+                reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
+                text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
+                media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
+                media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END
             """,
             (
                 chat_id, msg_id, sender_id, sender_name or "", sender_username or "",
@@ -458,6 +482,14 @@ class Database:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+
+    async def update_message_text(self, chat_id: int, msg_id: int, text: str) -> bool:
+        """Apply a Telegram edit to the stored copy (keeps history truthful)."""
+        cur = await self.conn.execute(
+            "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (text or "", chat_id, msg_id)
+        )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
 
     async def clear_chat_context(self, chat_id: int) -> None:
         await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
@@ -583,23 +615,38 @@ class Database:
         await self.conn.commit()
 
     async def save_dossier_facts(
-        self, user_id: int, facts: list[str], display_name: str = "", username: str = ""
+        self, user_id: int, facts: list[str], display_name: str = "", username: str = "",
+        reset_counter: bool = True,
     ) -> None:
-        clean_facts = [str(f).strip() for f in facts if str(f).strip()][:16]
+        clean_facts: list[str] = []
+        seen: set[str] = set()
+        for f in facts or []:
+            txt = re.sub(r"\s+", " ", str(f)).strip()[:200]
+            key = _norm_text(txt)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            clean_facts.append(txt)
+        clean_facts = clean_facts[-16:]
         now = time.time()
+        counter_sql = "0" if reset_counter else "user_dossiers.msg_count_since_update"
         await self.conn.execute(
-            """
+            f"""
             INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
             VALUES(?, ?, ?, ?, 0, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
                 username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
                 facts_json = excluded.facts_json,
-                msg_count_since_update = 0,
+                msg_count_since_update = {counter_sql},
                 updated_at = excluded.updated_at
             """,
-            (user_id, display_name, username, json.dumps(clean_facts, ensure_ascii=False), now),
+            (user_id, display_name or "", username or "", json.dumps(clean_facts, ensure_ascii=False), now),
         )
+        await self.conn.commit()
+
+    async def reset_dossier_counter(self, user_id: int) -> None:
+        await self.conn.execute("UPDATE user_dossiers SET msg_count_since_update = 0 WHERE user_id = ?", (user_id,))
         await self.conn.commit()
 
     async def get_user_recent_messages(self, chat_id: int, user_id: int, limit: int = 40) -> list[dict[str, Any]]:
@@ -766,6 +813,14 @@ class Database:
         await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now_ts - 86400,))
         await self.conn.commit()
 
+    async def clear_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
+        col = "warned_msg" if kind == "msg" else "warned_art"
+        await self.conn.execute(
+            f"UPDATE usage_daily SET {col} = 0 WHERE day = ? AND chat_id = ? AND user_id = ?",
+            (day, chat_id, user_id),
+        )
+        await self.conn.commit()
+
     async def mark_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
         col = "warned_msg" if kind == "msg" else "warned_art"
         await self.conn.execute(
@@ -844,6 +899,13 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
+    async def update_sticker_ref(self, doc_id: int, access_hash: int, file_reference_b64: str) -> None:
+        await self.conn.execute(
+            "UPDATE stickers SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
+            (access_hash, file_reference_b64, doc_id),
+        )
+        await self.conn.commit()
+
     async def bump_sticker_use(self, doc_id: int) -> None:
         await self.conn.execute("UPDATE stickers SET use_count = use_count + 1 WHERE doc_id = ?", (doc_id,))
         await self.conn.commit()
@@ -880,15 +942,43 @@ class Database:
         await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
         await self.conn.commit()
 
-    async def search_lore(self, text: str, limit: int = 6) -> list[dict[str, Any]]:
+    async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def find_lore_by_title(self, title: str, scope: str) -> Optional[dict[str, Any]]:
+        """Same-title note in the same scope -> update instead of piling up duplicates."""
+        want = _norm_text(title)
+        if not want:
+            return None
+        cur = await self.conn.execute("SELECT * FROM lore WHERE scope = ?", (scope,))
+        for r in await cur.fetchall():
+            if _norm_text(r["title"]) == want:
+                return dict(r)
+        return None
+
+    @staticmethod
+    def _lore_visible(row: dict[str, Any], chat_id: Optional[int]) -> bool:
+        if chat_id is None:
+            return True
+        scope = (row.get("scope") or "global").strip()
+        return scope in ("global", "", f"chat_{chat_id}")
+
+    async def search_lore(self, text: str, limit: int = 6, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
+        """Keyword lore match. With chat_id, only global + this chat's notes are visible
+        (notes written in a DM must never surface in a public group)."""
         low = (text or "").lower()
         all_rows = await self.list_lore()
         matched = []
         for r in all_rows:
+            if not self._lore_visible(r, chat_id):
+                continue
             keys = [r["slug"].lower(), r["title"].lower()] + [
                 a.strip().lower() for a in (r["aliases"] or "").split(",") if a.strip()
             ]
-            if any(k and k in low for k in keys):
+            # very short keys ("ии", "го") would match almost every message
+            if any(k and len(k) >= 3 and k in low for k in keys):
                 matched.append(r)
         return matched[:limit]
 
@@ -922,23 +1012,56 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
-    async def list_media_vault(self, limit: int = 60) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM media_vault ORDER BY use_count DESC, id DESC LIMIT ?", (limit,))
+    # Visibility rule: an item is visible in chat X if it was saved in X, is global (chat_id=0), or was saved
+    # in a GROUP that allows cross-chat sharing. Items saved in DMs never leak into other chats.
+    _MV_VISIBLE_SQL = (
+        "(mv.chat_id IN (?, 0) OR (COALESCE(c.chat_type, 'group') != 'dm' AND COALESCE(c.cross_chat_visible, 1) = 1))"
+    )
+
+    async def get_media_item_for_chat(self, media_id: int, chat_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute(
+            f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
+            f"WHERE mv.id = ? AND {self._MV_VISIBLE_SQL}",
+            (media_id, chat_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_media_vault(self, limit: int = 60, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
+        if chat_id is None:
+            cur = await self.conn.execute("SELECT * FROM media_vault ORDER BY use_count DESC, id DESC LIMIT ?", (limit,))
+        else:
+            cur = await self.conn.execute(
+                f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
+                f"WHERE {self._MV_VISIBLE_SQL} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT ?",
+                (chat_id, chat_id, limit),
+            )
         return [dict(r) for r in await cur.fetchall()]
 
-    async def search_media_vault(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    async def search_media_vault(self, query: str = "", limit: int = 20, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
         q = (query or "").strip().lower()
         if not q:
-            return await self.list_media_vault(limit=limit)
+            return await self.list_media_vault(limit=limit, chat_id=chat_id)
         like = f"%{q}%"
-        cur = await self.conn.execute(
-            """
-            SELECT * FROM media_vault
-            WHERE lower(title || ' ' || tags || ' ' || note || ' ' || vision_desc || ' ' || media_kind) LIKE ?
-            ORDER BY use_count DESC, id DESC LIMIT ?
-            """,
-            (like, limit),
-        )
+        if chat_id is None:
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM media_vault
+                WHERE lower(title || ' ' || tags || ' ' || note || ' ' || vision_desc || ' ' || media_kind) LIKE ?
+                ORDER BY use_count DESC, id DESC LIMIT ?
+                """,
+                (like, limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                f"""
+                SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id
+                WHERE lower(mv.title || ' ' || mv.tags || ' ' || mv.note || ' ' || mv.vision_desc || ' ' || mv.media_kind) LIKE ?
+                  AND {self._MV_VISIBLE_SQL}
+                ORDER BY mv.use_count DESC, mv.id DESC LIMIT ?
+                """,
+                (like, chat_id, limit),
+            )
         return [dict(r) for r in await cur.fetchall()]
 
     async def update_media_item(self, media_id: int, title: str, tags: str, note: str) -> None:
@@ -986,12 +1109,44 @@ class Database:
     async def add_palace_drawer(
         self, chat_id: int, hall: str, room: str, quote: str, keywords: str = "", salience: int = 6
     ) -> int:
+        """Insert a drawer, de-duplicating by (chat, hall, normalized quote) and capping per-chat volume."""
+        sal = max(1, min(10, int(salience)))
+        quote = (quote or "")[:500]
+        key = _norm_text(quote)
         cur = await self.conn.execute(
+            "SELECT id, quote, salience FROM memory_palace WHERE chat_id = ? AND hall = ? ORDER BY id DESC LIMIT 300",
+            (chat_id, hall),
+        )
+        for r in await cur.fetchall():
+            if key and _norm_text(r["quote"]) == key:
+                await self.conn.execute(
+                    "UPDATE memory_palace SET salience = MAX(salience, ?), keywords = ?, room = ?, created_at = ? WHERE id = ?",
+                    (sal, (keywords or "")[:300], room, time.time(), r["id"]),
+                )
+                await self.conn.commit()
+                return int(r["id"])
+        ins = await self.conn.execute(
             "INSERT INTO memory_palace(chat_id, hall, room, quote, keywords, salience, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (chat_id, hall, room, quote[:500], keywords[:300], max(1, min(10, int(salience))), time.time()),
+            (chat_id, hall, room, quote, (keywords or "")[:300], sal, time.time()),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM memory_palace WHERE chat_id = ? AND id NOT IN (
+                SELECT id FROM memory_palace WHERE chat_id = ? ORDER BY salience DESC, id DESC LIMIT ?
+            )
+            """,
+            (chat_id, chat_id, PALACE_MAX_PER_CHAT),
         )
         await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        return int(ins.lastrowid or 0)
+
+    async def close_palace_loop(self, chat_id: int, room: str) -> None:
+        """An open loop that was followed up becomes a plain event (stops being force-injected)."""
+        await self.conn.execute(
+            "UPDATE memory_palace SET hall = 'events', salience = MAX(1, salience - 3) WHERE chat_id = ? AND room = ? AND hall = 'open_loops'",
+            (chat_id, room),
+        )
+        await self.conn.commit()
 
     async def list_palace_drawers(self, chat_id: Optional[int] = None, limit: int = 80) -> list[dict[str, Any]]:
         if chat_id is not None:
@@ -1040,6 +1195,17 @@ class Database:
     async def mark_agenda_status(self, item_id: int, status: str) -> None:
         await self.conn.execute("UPDATE agenda_items SET status = ? WHERE id = ?", (status, item_id))
         await self.conn.commit()
+
+    async def reschedule_agenda(self, item_id: int, ping_at: float) -> None:
+        await self.conn.execute("UPDATE agenda_items SET ping_at = ? WHERE id = ?", (ping_at, item_id))
+        await self.conn.commit()
+
+    async def count_pending_agenda(self, chat_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT count(*) AS c FROM agenda_items WHERE chat_id = ? AND status = 'pending'", (chat_id,)
+        )
+        row = await cur.fetchone()
+        return int(row["c"]) if row else 0
 
     # ---- Personas ----
     async def upsert_persona(

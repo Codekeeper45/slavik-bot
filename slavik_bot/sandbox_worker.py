@@ -3,10 +3,13 @@ Persistent IPython REPL worker running INSIDE the locked-down Docker sandbox con
 Communicates with the trusted Slavik host process exclusively over stdio JSON-RPC.
 No secrets, no network, no host filesystem access — every external capability routes
 through explicit RPC calls to the host.
+
+Protocol hygiene: the JSON-RPC channel lives on private duplicates of fd 0/1. The real fd 1 is pointed at
+stderr and fd 0 at /dev/null, so `print` from subprocesses (ffmpeg, os.system), `os.write(1, ...)` or
+`input()` in user code can no longer corrupt or hijack the protocol stream.
 """
 from __future__ import annotations
 
-import contextlib
 import io
 import json
 import os
@@ -16,30 +19,84 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from IPython.core.interactiveshell import InteractiveShell
-
-ORIG_STDIN = sys.__stdin__
-ORIG_STDOUT = sys.__stdout__
-ORIG_STDERR = sys.__stderr__
-
 WORKSPACE = Path("/workspace")
+STDOUT_CAP = 12000
+STDERR_CAP = 4000
+
+
+def _setup_protocol_channel() -> tuple[Any, Any]:
+    in_fd = os.dup(0)
+    out_fd = os.dup(1)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    os.dup2(2, 1)  # stray fd-1 output -> stderr pipe (drained by the host, never parsed as protocol)
+    proto_in = os.fdopen(in_fd, "r", encoding="utf-8", errors="replace", newline="\n")
+    proto_out = os.fdopen(out_fd, "w", encoding="utf-8", errors="replace", newline="\n")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    sys.stdin = io.StringIO("")
+    sys.stdout = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="replace", buffering=1)
+    sys.__stdin__ = sys.stdin
+    sys.__stdout__ = sys.stdout
+    return proto_in, proto_out
+
+
+PROTO_IN, PROTO_OUT = _setup_protocol_channel()
+
+
+def _send(obj: dict[str, Any]) -> None:
+    PROTO_OUT.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
+    PROTO_OUT.flush()
+
+
+class CappedIO(io.TextIOBase):
+    """In-memory text sink that keeps only the first `cap` chars (printing 1 GB no longer OOMs the REPL)."""
+
+    def __init__(self, cap: int):
+        super().__init__()
+        self.cap = cap
+        self._parts: list[str] = []
+        self._size = 0
+        self.dropped = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        s = str(s)
+        room = self.cap - self._size
+        if room > 0:
+            chunk = s[:room]
+            self._parts.append(chunk)
+            self._size += len(chunk)
+        self.dropped += max(0, len(s) - max(room, 0))
+        return len(s)
+
+    def getvalue(self) -> str:
+        val = "".join(self._parts)
+        if self.dropped:
+            val += f"\n…[вывод обрезан, ещё {self.dropped} символов]"
+        return val
 
 
 def _rpc_call(method: str, **kwargs: Any) -> Any:
     """Invoke a host-side capability over the stdio JSON-RPC bridge."""
     req_id = uuid.uuid4().hex[:10]
-    payload = {"type": "rpc", "req_id": req_id, "method": method, "args": kwargs}
-    ORIG_STDOUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    ORIG_STDOUT.flush()
-
+    _send({"type": "rpc", "req_id": req_id, "method": method, "args": kwargs})
     while True:
-        line = ORIG_STDIN.readline()
+        line = PROTO_IN.readline()
         if not line:
             raise RuntimeError("Host RPC channel closed")
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
         if msg.get("type") == "rpc_res" and msg.get("req_id") == req_id:
             if not msg.get("ok"):
                 raise RuntimeError(msg.get("error") or f"RPC {method} failed")
@@ -197,6 +254,42 @@ class SlavikSandboxAPI:
         """Search across Fandom/Lore notes, user dossiers, and Media Vault."""
         return _rpc_call("search_memory", query=query)
 
+    # --- Local convenience helpers (no RPC unless sending) ---
+    def ls(self, path: str = "/workspace") -> list[str]:
+        """List files in /workspace (or a sub-folder) with human-readable sizes."""
+        base = Path(path)
+        out = []
+        for p in sorted(base.rglob("*") if base.is_dir() else [base]):
+            if p.is_symlink() or not p.is_file():
+                continue
+            sz = p.stat().st_size
+            human = f"{sz / 1_048_576:.1f} MB" if sz >= 1_048_576 else (f"{sz / 1024:.0f} KB" if sz >= 1024 else f"{sz} B")
+            out.append(f"{p.relative_to(base) if base.is_dir() else p.name}  ({human})")
+        return out
+
+    def show(self, fig_or_path: Any = None, caption: str = "", filename: str = "") -> dict[str, Any]:
+        """Send a picture to the chat in one call: current matplotlib figure (default), a Figure,
+        a PIL.Image or a /workspace path."""
+        target = fig_or_path
+        name = filename or f"show_{uuid.uuid4().hex[:6]}.png"
+        dest = WORKSPACE / Path(name).name
+        if target is None or (hasattr(target, "savefig") and callable(target.savefig)):
+            import matplotlib.pyplot as plt  # lazy: heavy import
+
+            fig = target if target is not None else plt.gcf()
+            fig.savefig(dest, dpi=130, bbox_inches="tight")
+            plt.close(fig)
+        elif hasattr(target, "save") and callable(target.save):  # PIL.Image
+            img = target
+            if getattr(img, "mode", "RGB") not in ("RGB", "RGBA", "L"):
+                img = img.convert("RGBA")
+            img.save(dest, format="PNG")
+        else:
+            dest = Path(str(target))
+            if not dest.is_absolute():
+                dest = WORKSPACE / dest
+        return self.send_photo(str(dest), caption=caption)
+
     def help_api(self) -> str:
         methods = [
             "generate_image(prompt, refs=None, use_prompt_master=True)",
@@ -208,18 +301,45 @@ class SlavikSandboxAPI:
             "chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
             "send_photo(path, caption='') / send_file(path, caption='') / send_voice(text)",
+            "show(fig_or_path=None, caption='') — отправить текущий график/PIL-картинку/файл одной строкой",
+            "ls(path='/workspace') — файлы с размерами",
             "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",
             "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
+            "Лимиты: ~55с CPU на запуск, 512 МБ RAM, 200 МБ файлов в /workspace, до 4 медиа в чат за ход, без сети.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
+
+
+def _workspace_listing() -> list[str]:
+    try:
+        return sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:40]
+    except Exception:
+        return []
 
 
 def main() -> None:
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     os.chdir(WORKSPACE)
 
+    from IPython.core.interactiveshell import InteractiveShell
+
     shell = InteractiveShell()
-    shell.colors = "NoColor"
+    try:
+        shell.colors = "NoColor"
+    except Exception:
+        pass
+
+    err_holder: dict[str, Any] = {"buf": None}
+
+    def _capture_tb(etype, evalue, stb):  # IPython renders a concise, user-code-focused traceback
+        buf = err_holder.get("buf")
+        if buf is not None:
+            try:
+                buf.write(shell.InteractiveTB.stb2text(stb) + "\n")
+            except Exception:
+                buf.write("".join(traceback.format_exception_only(etype, evalue)))
+
+    shell._showtraceback = _capture_tb  # type: ignore[assignment]
 
     api = SlavikSandboxAPI()
     ns: dict[str, Any] = {
@@ -235,13 +355,15 @@ def main() -> None:
         if not name.startswith("_"):
             ns[name] = getattr(api, name)
     shell.push(ns)
+    reserved = set(ns) | {
+        "In", "Out", "get_ipython", "exit", "quit", "open",
+        "CHAT_ID", "CHAT_TITLE", "SENDER_ID", "SENDER_NAME", "SENDER_USERNAME", "MSG_ID",
+    }
 
-    # Signal ready to host
-    ORIG_STDOUT.write(json.dumps({"type": "ready"}) + "\n")
-    ORIG_STDOUT.flush()
+    _send({"type": "ready"})
 
     while True:
-        line = ORIG_STDIN.readline()
+        line = PROTO_IN.readline()
         if not line:
             break
         line = line.strip()
@@ -252,14 +374,13 @@ def main() -> None:
         except Exception:
             continue
         if req.get("type") == "ping":
-            ORIG_STDOUT.write(json.dumps({"type": "pong"}) + "\n")
-            ORIG_STDOUT.flush()
+            _send({"type": "pong"})
             continue
         if req.get("type") != "exec":
             continue
 
         exec_id = req.get("id", "0")
-        code = req.get("code", "")
+        code = str(req.get("code", ""))
         ctx = req.get("context") or {}
         shell.push(
             {
@@ -272,48 +393,45 @@ def main() -> None:
             }
         )
 
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = CappedIO(STDOUT_CAP)
+        err_buf = CappedIO(STDERR_CAP)
+        err_holder["buf"] = err_buf
         ok = True
         result_repr = ""
+        saved = (sys.stdout, sys.stderr)
         try:
-            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                res = shell.run_cell(code, store_history=True)
-            if res.error_before_exec:
+            sys.stdout, sys.stderr = out_buf, err_buf
+            res = shell.run_cell(code, store_history=True)
+            if res.error_before_exec is not None or res.error_in_exec is not None:
                 ok = False
-                err_buf.write("".join(traceback.format_exception(res.error_before_exec)))
-            elif res.error_in_exec:
-                ok = False
-                err_buf.write("".join(traceback.format_exception(res.error_in_exec)))
+                if not err_buf.getvalue().strip():
+                    exc = res.error_before_exec or res.error_in_exec
+                    err_buf.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
             elif res.result is not None:
-                result_repr = repr(res.result)[:3000]
-        except Exception:
+                try:
+                    result_repr = repr(res.result)[:3000]
+                except Exception as e:
+                    result_repr = f"<repr failed: {e!r}>"
+        except BaseException:  # noqa: BLE001 — SystemExit/KeyboardInterrupt from user code must not kill the REPL
             ok = False
-            err_buf.write(traceback.format_exc())
+            err_buf.write(traceback.format_exc()[-STDERR_CAP:])
+        finally:
+            sys.stdout, sys.stderr = saved
+            err_holder["buf"] = None
 
-        files = sorted(
-            [p.name for p in WORKSPACE.iterdir() if not p.name.startswith(".")]
-        )[:40]
-        user_vars = sorted(
-            k
-            for k in shell.user_ns.keys()
-            if not k.startswith("_")
-            and k not in ns
-            and k not in ("In", "Out", "get_ipython", "exit", "quit", "open", "CHAT_ID", "CHAT_TITLE", "SENDER_ID", "SENDER_NAME", "SENDER_USERNAME", "MSG_ID")
-        )[:30]
-
-        resp = {
-            "type": "result",
-            "id": exec_id,
-            "ok": ok,
-            "stdout": out_buf.getvalue()[:12000],
-            "stderr": err_buf.getvalue()[:4000],
-            "repr": result_repr,
-            "files": files,
-            "vars": user_vars,
-        }
-        ORIG_STDOUT.write(json.dumps(resp, ensure_ascii=False) + "\n")
-        ORIG_STDOUT.flush()
+        user_vars = sorted(k for k in shell.user_ns.keys() if not k.startswith("_") and k not in reserved)[:30]
+        _send(
+            {
+                "type": "result",
+                "id": exec_id,
+                "ok": ok,
+                "stdout": out_buf.getvalue(),
+                "stderr": err_buf.getvalue(),
+                "repr": result_repr,
+                "files": _workspace_listing(),
+                "vars": user_vars,
+            }
+        )
 
 
 if __name__ == "__main__":

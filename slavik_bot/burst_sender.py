@@ -1,18 +1,41 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import random
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Optional
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError
 from .typos import maybe_inject_human_typo
 
 log = logging.getLogger("slavik.sender")
+
+TG_MAX_TEXT = 4000  # Telegram hard limit is 4096; keep headroom for entities
+MAX_FLOOD_SLEEP_SEC = 120
+
+
+def _split_long(text: str, limit: int = TG_MAX_TEXT) -> list[str]:
+    """Split text that exceeds Telegram's message limit on paragraph / line / word boundaries."""
+    out: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 3:
+            cut = limit
+        out.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        out.append(rest)
+    return out
 
 
 def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) -> list[str]:
@@ -22,7 +45,7 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
         return []
     # Never split if it contains fenced code blocks or long structured reports
     if not burst_enabled or "```" in raw or len(raw) > 900:
-        return [raw]
+        return _split_long(raw)
 
     if "||" in raw:
         parts = [p.strip() for p in raw.split("||") if p.strip()]
@@ -34,6 +57,7 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
         else:
             parts = [raw]
 
+    max_burst = max(1, int(max_burst or 1))
     if len(parts) > max_burst:
         head = parts[: max_burst - 1]
         tail = "\n".join(parts[max_burst - 1 :])
@@ -46,6 +70,11 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
             p = p[:-1]
         cleaned.append(p)
     return [c for c in cleaned if c]
+
+
+def _is_reply_error(e: BaseException) -> bool:
+    msg = str(e).upper()
+    return "REPLY" in msg or "MSG_ID_INVALID" in msg or "TOPIC" in msg
 
 
 class AntiBanSender:
@@ -63,6 +92,19 @@ class AntiBanSender:
         self._last_chat_id: Optional[int] = None
         self._last_send_ts: float = 0.0
         self._flood_until: float = 0.0
+        # Bounded registry of our own outgoing message ids (reaction attribution, deletion awareness)
+        self._own_msgs: "OrderedDict[tuple[int, int], float]" = OrderedDict()
+
+    # ---- own-message registry ----
+    def _remember_own(self, chat_id: int, msg_id: Optional[int]) -> None:
+        if not msg_id:
+            return
+        self._own_msgs[(int(chat_id), int(msg_id))] = time.time()
+        while len(self._own_msgs) > 5000:
+            self._own_msgs.popitem(last=False)
+
+    def is_own_message(self, chat_id: int, msg_id: int) -> bool:
+        return (int(chat_id), int(msg_id)) in self._own_msgs
 
     async def _wait_rate_limit(self, chat_id: int) -> None:
         now = time.monotonic()
@@ -92,11 +134,24 @@ class AntiBanSender:
         try:
             return await coro_factory()
         except FloodWaitError as e:
-            wait = min(int(e.seconds) + 2, 120)
+            if int(e.seconds) > MAX_FLOOD_SLEEP_SEC:
+                # A long FloodWait means Telegram is seriously unhappy: do NOT retry (retrying early is
+                # exactly what gets userbots banned). Remember the cooldown and drop this message.
+                self._flood_until = time.monotonic() + int(e.seconds)
+                log.error("Telegram FloodWaitError %ss -> dropping message, global cooldown set", e.seconds)
+                raise
+            wait = int(e.seconds) + 2
             self._flood_until = time.monotonic() + wait
             log.warning("Telegram FloodWaitError %ss -> backing off %ss", e.seconds, wait)
             await asyncio.sleep(wait)
             return await coro_factory()
+
+    def _mark_sent(self, chat_id: int, msg_id: Optional[int]) -> None:
+        now = time.monotonic()
+        self._recent_ts.append(now)
+        self._last_chat_id = chat_id
+        self._last_send_ts = now
+        self._remember_own(chat_id, msg_id)
 
     async def send_burst(
         self,
@@ -127,17 +182,26 @@ class AntiBanSender:
                     await asyncio.sleep(min(1.2, typing_sec))
 
                 r_to = reply_to if idx == 0 else None
-                msg = await self._send_with_flood_guard(
-                    lambda c=chunk, rt=r_to: client.send_message(
-                        chat_id, c, reply_to=rt, parse_mode=parse_mode
+                try:
+                    msg = await self._send_with_flood_guard(
+                        lambda c=chunk, rt=r_to: client.send_message(chat_id, c, reply_to=rt, parse_mode=parse_mode)
                     )
-                )
+                except RPCError as e:
+                    if r_to and _is_reply_error(e):
+                        # The message we answer was deleted meanwhile -> send without reply link
+                        msg = await self._send_with_flood_guard(
+                            lambda c=chunk: client.send_message(chat_id, c, parse_mode=parse_mode)
+                        )
+                    elif parse_mode and "ENTIT" in str(e).upper():
+                        # Malformed HTML from dynamic content: fall back to plain text instead of failing
+                        msg = await self._send_with_flood_guard(
+                            lambda c=chunk, rt=r_to: client.send_message(chat_id, c, reply_to=rt, parse_mode=None)
+                        )
+                    else:
+                        raise
                 if msg:
                     sent_ids.append(msg.id)
-                now = time.monotonic()
-                self._recent_ts.append(now)
-                self._last_chat_id = chat_id
-                self._last_send_ts = now
+                self._mark_sent(chat_id, msg.id if msg else None)
                 if idx + 1 < len(parts):
                     await asyncio.sleep(random.uniform(0.35, 0.9))
         return sent_ids
@@ -153,6 +217,22 @@ class AntiBanSender:
         voice_note: bool = False,
         action: str = "photo",
     ) -> Optional[int]:
+        if caption and len(caption) > 1024:
+            caption = caption[:1020] + "…"
+
+        def _factory(rt: Optional[int]):
+            async def _do():
+                # A BytesIO consumed by a failed attempt must be rewound before a retry
+                if isinstance(file_obj, io.IOBase):
+                    try:
+                        file_obj.seek(0)
+                    except Exception:
+                        pass
+                return await client.send_file(
+                    chat_id, file_obj, caption=caption, reply_to=rt, voice_note=voice_note,
+                )
+            return _do
+
         async with self._lock:
             await self._wait_rate_limit(chat_id)
             try:
@@ -160,17 +240,12 @@ class AntiBanSender:
                     await asyncio.sleep(random.uniform(0.5, 1.1))
             except Exception:
                 pass
-            msg = await self._send_with_flood_guard(
-                lambda: client.send_file(
-                    chat_id,
-                    file_obj,
-                    caption=caption,
-                    reply_to=reply_to,
-                    voice_note=voice_note,
-                )
-            )
-            now = time.monotonic()
-            self._recent_ts.append(now)
-            self._last_chat_id = chat_id
-            self._last_send_ts = now
+            try:
+                msg = await self._send_with_flood_guard(_factory(reply_to))
+            except RPCError as e:
+                if reply_to and _is_reply_error(e):
+                    msg = await self._send_with_flood_guard(_factory(None))
+                else:
+                    raise
+            self._mark_sent(chat_id, msg.id if msg else None)
             return msg.id if msg else None

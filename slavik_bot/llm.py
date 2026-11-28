@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import re
 import tempfile
@@ -36,9 +37,58 @@ SAFE_ART_SUFFIX = (
 )
 
 
+CHAT_FALLBACK_BUDGET_SEC = 150.0
+
+
 def is_nsfw_prompt(text: str) -> bool:
     low = (text or "").lower()
     return any(re.search(pat, low, re.IGNORECASE) for pat in NSFW_BLOCKLIST_PATTERNS)
+
+
+def extract_cached_tokens(usage: dict[str, Any]) -> int:
+    """Cached prompt tokens across OpenAI / OpenCode Go / DeepSeek / Anthropic-via-proxy usage shapes."""
+    usage = usage or {}
+    pt_det = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    oc_tok = (usage.get("opencode") or {}).get("tokens") or {}
+    for v in (
+        pt_det.get("cached_tokens"),
+        oc_tok.get("cache_read"),
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("cached_tokens"),
+    ):
+        try:
+            if v:
+                return int(v)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def normalize_tool_calls(raw: Any) -> list[dict[str, Any]]:
+    """Make tool_calls safe to echo back to any OpenAI-compatible provider: unique ids, type=function,
+    string arguments. Missing/duplicate ids made the next request fail with 400 before."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, tc in enumerate(raw or []):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if not isinstance(args, str):
+            try:
+                args = json.dumps(args or {}, ensure_ascii=False)
+            except Exception:
+                args = "{}"
+        tid = str(tc.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:12]}"
+        if tid in seen:
+            tid = f"{tid}_{i}"
+        seen.add(tid)
+        out.append({"id": tid, "type": "function", "function": {"name": name, "arguments": args or "{}"}})
+    return out
 
 
 class LLMClient:
@@ -129,12 +179,18 @@ class LLMClient:
         reasoning_effort: Optional[str] = "low",
         max_tokens: int = 1200,
         session_key: str = "",
+        tool_choice: str = "auto",
     ) -> dict[str, Any]:
         primary = model or self.settings.default_chat_model
         candidates = [primary] + [m for m in FALLBACK_CHAT_MODELS if m != primary]
         last_err: Optional[Exception] = None
+        started = time.monotonic()
 
-        for mdl_spec in candidates:
+        for idx, mdl_spec in enumerate(candidates):
+            # Never let a fallback cascade hold a chat lock for many minutes
+            if idx > 0 and time.monotonic() - started > CHAT_FALLBACK_BUDGET_SEC:
+                log.warning("LLM fallback budget exhausted after %d candidates", idx)
+                break
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
             payload: dict[str, Any] = {
                 "model": wire_model,
@@ -144,51 +200,60 @@ class LLMClient:
             }
             if tools:
                 payload["tools"] = tools
-                payload["tool_choice"] = "auto"
+                payload["tool_choice"] = tool_choice
             if reasoning_effort and reasoning_effort not in ("off", "none", ""):
                 payload["reasoning_effort"] = reasoning_effort
 
             t0 = time.monotonic()
             try:
-                r = await self._http.post(
-                    f"{base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
+                r = await self._http.post(f"{base_url}/chat/completions", headers=headers, json=payload)
                 if r.status_code == 400 and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort", None)
-                    r = await self._http.post(
-                        f"{base_url}/chat/completions",
-                        headers=headers,
-                        json=payload,
-                    )
-                if r.status_code in (400, 402, 403, 429, 502, 503, 504):
-                    log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:120])
-                    last_err = httpx.HTTPStatusError(
-                        f"{r.status_code} on {mdl_spec}", request=r.request, response=r
-                    )
+                    r = await self._http.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                if r.status_code >= 400:
+                    # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
+                    # aborting the whole fallback chain.
+                    log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
+                    last_err = httpx.HTTPStatusError(f"{r.status_code} on {mdl_spec}", request=r.request, response=r)
                     continue
-                r.raise_for_status()
-                data = r.json()
+                try:
+                    data = r.json()
+                except ValueError as e:
+                    log.warning("Model %s returned non-JSON body (%s), trying fallback...", mdl_spec, r.text[:120])
+                    last_err = e
+                    continue
+                if not isinstance(data, dict) or data.get("error"):
+                    log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
+                    last_err = RuntimeError(f"error payload from {mdl_spec}")
+                    continue
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                choice = (data.get("choices") or [{}])[0]
+                choice = (data.get("choices") or [{}])[0] or {}
                 msg = choice.get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, list):  # some proxies return content parts
+                    content = "".join(
+                        str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                    )
+                content = content if isinstance(content, str) else ""
+                tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                if not content.strip() and not tool_calls:
+                    log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, choice.get("finish_reason"))
+                    last_err = RuntimeError(f"empty answer from {mdl_spec}")
+                    continue
                 usage = data.get("usage") or {}
-                pt_det = usage.get("prompt_tokens_details") or {}
-                oc_tok = (usage.get("opencode") or {}).get("tokens") or {}
-                cached_tok = int(pt_det.get("cached_tokens") or oc_tok.get("cache_read") or 0)
                 return {
-                    "content": msg.get("content") or "",
-                    "tool_calls": msg.get("tool_calls") or [],
-                    "raw_message": msg,
+                    "content": content,
+                    "tool_calls": tool_calls,
+                    "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "cached_tokens": cached_tok,
-                    "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    "prompt_tokens": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
+                    "cached_tokens": extract_cached_tokens(usage),
+                    "completion_tokens": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
                     "latency_ms": latency_ms,
+                    "finish_reason": choice.get("finish_reason") or "",
                 }
-            except httpx.TimeoutException as e:
-                log.warning("Model %s timed out, trying fallback...", mdl_spec)
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                log.warning("Model %s transport error (%s), trying fallback...", mdl_spec, type(e).__name__)
                 last_err = e
                 continue
 
@@ -441,7 +506,12 @@ class LLMClient:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            rc = await proc.wait()
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError("ffmpeg завис при конвертации голосового")
             if rc != 0 or not out.exists():
                 raise RuntimeError("ffmpeg не смог сконвертировать голосовое в ogg/opus")
             return out.read_bytes()
