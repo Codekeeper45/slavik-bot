@@ -1002,8 +1002,11 @@ class SlavikUserbot:
         t = (text or "").strip()
         if not t:
             return ""
-        # Strip leaked reasoning blocks first, then any echoed chat-log prefix (incl. [ответ на #123])
+        # Strip leaked reasoning blocks (including orphan </think> when provider omits opening <think>)
         t = re.sub(r"<think>.*?</think>", "", t, flags=re.S | re.I).strip()
+        if "</think>" in t.lower():
+            t = re.split(r"</think>", t, flags=re.I)[-1].strip()
+        t = re.sub(r"</?think>", "", t, flags=re.I).strip()
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
         return t
 
