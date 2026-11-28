@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+import mimetypes
+import uuid
+from pathlib import Path
 import io
 import re
 import time
@@ -29,8 +32,8 @@ USER_HELP_TEXT = """<b>Славик — команды для участнико
 <code>/say &lt;текст&gt;</code> — озвучить текст голосовым
 <code>/команды</code> или <code>/help</code> — список команд
 
-<b>Стикеры:</b>
-Ответь на любой стикер словами <code>славик сохрани стикер</code> или <code>сохрани этот стикер</code>, чтобы я запомнил его в медиатеку (если включено в правах чата)."""
+<b>Стикеры и медиа-сейф:</b>
+Ответь на стикер словами <code>славик сохрани стикер</code> или на любое фото/GIF/видео/голосовое словами <code>славик сохрани это [тег]</code>, чтобы я запомнил это в медиа-сейф."""
 
 ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
 <code>/славик on|off|status|reset|list</code>
@@ -134,6 +137,104 @@ class CommandHandler:
         )
         return True
 
+    async def handle_save_media_vault(self, client: TelegramClient, event, sender_id: int, raw: str) -> bool:
+        chat = await self.db.get_chat(event.chat_id) or {}
+        is_owner = sender_id == self.settings.owner_id
+        if not is_owner and not chat.get("allow_user_save_stickers", 0):
+            await self.sender.send_burst(
+                client, event.chat_id, "В этом чате сохранять медиа в сейф может только владелец",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+        if not event.is_reply:
+            return False
+        replied = await event.get_reply_message()
+        if not replied or not replied.media:
+            await self.sender.send_burst(
+                client, event.chat_id, "В этом сообщении нет медиа — ответь реплаем на фото, гифку, видео, стикер или голосовое",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        vault_dir = self.settings.db_path.parent / "media_vault"
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        kind = "file"
+        mime = "application/octet-stream"
+        ext = ".bin"
+        if getattr(replied, "photo", None):
+            kind, mime, ext = "photo", "image/jpeg", ".jpg"
+        elif getattr(replied, "gif", None):
+            kind, mime, ext = "gif", "video/mp4", ".mp4"
+        elif getattr(replied, "video_note", None) or getattr(replied, "video", None):
+            kind, mime, ext = "video", "video/mp4", ".mp4"
+        elif getattr(replied, "voice", None):
+            kind, mime, ext = "voice", "audio/ogg", ".ogg"
+        elif getattr(replied, "sticker", None):
+            kind, mime, ext = "sticker", "image/webp", ".webp"
+        elif getattr(replied, "document", None):
+            mime = getattr(replied.document, "mime_type", None) or mime
+            ext = mimetypes.guess_extension(mime) or ".bin"
+            kind = "photo" if mime.startswith("image/") else ("audio" if mime.startswith("audio/") else "document")
+
+        if getattr(replied, "file", None) and getattr(replied.file, "size", 0) and replied.file.size > 20 * 1024 * 1024:
+            await self.sender.send_burst(
+                client, event.chat_id, "Файл слишком тяжелый для сейфа (макс. 20 МБ)",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        dest = vault_dir / f"v_{abs(event.chat_id)}_{replied.id}_{uuid.uuid4().hex[:6]}{ext}"
+        saved_path = await client.download_media(replied, file=str(dest))
+        if not saved_path or not Path(saved_path).exists():
+            await self.sender.send_burst(
+                client, event.chat_id, "Не получилось скачать медиа из этого сообщения",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        # Extract optional custom label after trigger phrase
+        custom_label = re.sub(
+            r"^(?:славик|слава|слав|slavik)?[,\s]*(?:сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф))",
+            "",
+            raw.strip(),
+            flags=re.I,
+        ).strip(" ,.-:")
+
+        desc = custom_label or (replied.raw_text or "").strip()[:120]
+        if kind == "photo" and not custom_label:
+            try:
+                raw_bytes = Path(saved_path).read_bytes()
+                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                v_desc = await self.llm.vision_describe(
+                    raw_bytes, mime_type=mime,
+                    prompt="Кратко (до 15 слов) опиши что на этой картинке, чтобы её было легко найти позже.",
+                    model=vis_mdl,
+                )
+                if v_desc:
+                    desc = v_desc.strip()
+            except Exception:
+                pass
+        if not desc:
+            desc = f"{kind} из сообщения #{replied.id}"
+
+        mid = await self.db.save_media_item(
+            chat_id=event.chat_id,
+            source_msg_id=replied.id,
+            media_kind=kind,
+            title=(custom_label or desc)[:80],
+            tags=custom_label[:120] if custom_label else kind,
+            note=custom_label[:200],
+            vision_desc=desc[:300],
+            file_path=str(saved_path),
+            mime_type=mime,
+            added_by=sender_id,
+        )
+        await self.sender.send_burst(
+            client, event.chat_id, f"Забрал {kind} в медиа-сейф как #{mid} ({desc[:90]})",
+            reply_to=event.id, burst_enabled=False,
+        )
+        return True
+
     async def _run_direct_art(
         self, client: TelegramClient, event, art_query: str, sender_id: int, sender_name: str, is_dm: bool
     ) -> bool:
@@ -190,6 +291,13 @@ class CommandHandler:
             k in low for k in ("славик сохрани стикер", "слава сохрани стикер", "сохрани стикер", "сохрани этот стикер")
         ):
             return await self.handle_save_sticker(client, event, sender_id)
+
+        # 1b. Natural universal media vault save command
+        if event.is_reply and re.search(
+            r"(?:славик|слава|слав|slavik)?[,\s]*сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф)",
+            low,
+        ):
+            return await self.handle_save_media_vault(client, event, sender_id, raw)
 
         # 2. Direct natural art command: "славик арт <запрос>" / "слава арт <запрос>"
         m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)

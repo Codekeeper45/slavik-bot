@@ -140,30 +140,31 @@ async def test_db_quotas_dynamic_cooldown_llm_tts_and_panel():
         print(f"[PASS] Voice OGG Opus synthesis ({len(ogg)} bytes)")
 
         # FastAPI Web Panel auth, activity management, cache stats & zero-secret check
+        import httpx
         app = create_app(settings, db, llm, bot)
-        tc = TestClient(app)
         hdrs = {"Authorization": f"Bearer {settings.web_panel_token}"}
-        assert tc.get("/api/status").status_code == 401
-        r_ok = tc.get("/api/status", headers=hdrs)
-        assert r_ok.status_code == 200
-        j_st = r_ok.json()
-        assert "art_jobs" in j_st and "cache_hit_pct" in j_st["stats"]
-        body_txt = r_ok.text
-        assert settings.telegram_api_hash not in body_txt
-        assert settings.cliproxy_api_key not in body_txt
-        assert settings.opencode_go_api_key not in body_txt
-        assert settings.web_panel_token not in body_txt
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as tc:
+            assert (await tc.get("/api/status")).status_code == 401
+            r_ok = await tc.get("/api/status", headers=hdrs)
+            assert r_ok.status_code == 200
+            j_st = r_ok.json()
+            assert "art_jobs" in j_st and "cache_hit_pct" in j_st["stats"]
+            body_txt = r_ok.text
+            assert settings.telegram_api_hash not in body_txt
+            assert settings.cliproxy_api_key not in body_txt
+            assert settings.opencode_go_api_key not in body_txt
+            assert settings.web_panel_token not in body_txt
 
-        # Activity table GET + POST add/set/reset
-        r_act = tc.get("/api/chats/-1001/activity", headers=hdrs)
-        assert r_act.status_code == 200 and r_act.json()["dynamic_active"] is True
-        r_set = tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 4242, "action": "set", "value": 30})
-        assert r_set.status_code == 200
-        sub_after = await db.get_subscription(-1001, 4242)
-        cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], False)
-        assert cap_after == 30, f"Expected cap 30 after set, got {cap_after}"
-        r_rst = tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 5001, "action": "reset", "value": 0})
-        assert r_rst.status_code == 200
+            # Activity table GET + POST add/set/reset
+            r_act = await tc.get("/api/chats/-1001/activity", headers=hdrs)
+            assert r_act.status_code == 200 and r_act.json()["dynamic_active"] is True
+            r_set = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 4242, "action": "set", "value": 30})
+            assert r_set.status_code == 200
+            sub_after = await db.get_subscription(-1001, 4242)
+            cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], False)
+            assert cap_after == 30, f"Expected cap 30 after set, got {cap_after}"
+            r_rst = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 5001, "action": "reset", "value": 0})
+            assert r_rst.status_code == 200
         print("[PASS] Web Panel v1.1 API (auth, zero-secret, cache stats, art_jobs, activity set/reset)")
 
         await llm.close()
