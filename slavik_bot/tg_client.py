@@ -56,7 +56,10 @@ MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
 PROACTIVE_MIN_GAP_SEC = 2 * 3600  # at most one unsolicited agenda ping per chat per 2h
 # Model sometimes echoes the history line format back ("[#123 14:02] Славик (ты): ...") — strip it
-_ECHO_PREFIX_RE = re.compile(r"^\s*(?:\[#\d+[^\]]*\]\s*)?(?:Славик(?:\s*\(ты\))?|Slavik)\s*:\s*", re.I)
+_ECHO_PREFIX_RE = re.compile(
+    r"^\s*(?:\[#\d+[^\]]*\]\s*)*(?:Славик(?:\s*\(ты\))?|Slavik)(?:\s*\(@[\w]+\))?(?:\s*\[[^\]]+\])*\s*:\s*",
+    re.I,
+)
 
 SLAVIK_CLEAN_STICKER_PACKS: list[tuple[str, str, int]] = [
     ("kittenkkittek", "котик мем реакция хайповый кот", 12),
@@ -707,16 +710,20 @@ class SlavikUserbot:
         ukey = (chat_id, sender_id)
         st_inf = self._user_inflight.get(ukey)
         if st_inf is not None:
-            st_inf["count"] += 1
-            if st_inf["count"] >= 3 and not st_inf["warned"]:
-                st_inf["warned"] = True
-                await self.sender.send_burst(
-                    self.client, chat_id,
-                    "Подожди, скорострел, я ещё на прошлое не ответил",
-                    reply_to=event.id, burst_enabled=False,
-                )
-            return
-        self._user_inflight[ukey] = {"count": 1, "warned": False}
+            if st_inf["active"] >= 2:
+                st_inf["dropped"] = st_inf.get("dropped", 0) + 1
+                if not st_inf["warned"]:
+                    st_inf["warned"] = True
+                    await self.sender.send_burst(
+                        self.client, chat_id,
+                        "Подожди, скорострел, я ещё на прошлое не ответил",
+                        reply_to=event.id, burst_enabled=False,
+                    )
+                return
+            st_inf["active"] += 1
+        else:
+            st_inf = {"active": 1, "dropped": 0, "warned": False}
+            self._user_inflight[ukey] = st_inf
 
         try:
             q = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
@@ -753,7 +760,11 @@ class SlavikUserbot:
                     quote_text=quote_text,
                 )
         finally:
-            self._user_inflight.pop(ukey, None)
+            cur_inf = self._user_inflight.get(ukey)
+            if cur_inf is not None:
+                cur_inf["active"] -= 1
+                if cur_inf["active"] <= 0:
+                    self._user_inflight.pop(ukey, None)
 
     async def _cache_single_message(self, msg, chat_id: int, chat: dict[str, Any], describe_media: bool = True) -> None:
         cached = await self.db.get_message_by_id(chat_id, msg.id)
@@ -991,9 +1002,9 @@ class SlavikUserbot:
         t = (text or "").strip()
         if not t:
             return ""
-        t = _ECHO_PREFIX_RE.sub("", t, count=1)
-        # Some providers leak reasoning blocks into content
+        # Strip leaked reasoning blocks first, then any echoed chat-log prefix (incl. [ответ на #123])
         t = re.sub(r"<think>.*?</think>", "", t, flags=re.S | re.I).strip()
+        t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
         return t
 
     async def simulate_reply(
