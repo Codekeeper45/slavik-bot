@@ -25,7 +25,7 @@ from .quotas import QuotaManager, TIER_SPECS, today_str
 from .tools import public_error
 
 
-def h(s: Any) -> str:
+def esc_html(s: Any) -> str:
     """HTML-escape anything interpolated into parse_mode='html' replies (names, titles, LLM output...)."""
     return html.escape(str(s if s is not None else ""), quote=False)
 
@@ -384,7 +384,7 @@ class CommandHandler:
                     client, chat_id, bio, reply_to=event.id, voice_note=True, action="record-audio"
                 )
             except Exception as e:
-                await reply_html(f"Не вышло озвучить: {h(public_error(e))}")
+                await reply_html(f"Не вышло озвучить: {esc_html(public_error(e))}")
             return True
 
         if cmd in ("сейф", "медиа", "vault"):
@@ -393,10 +393,10 @@ class CommandHandler:
             if not items:
                 await reply_html("Медиа-сейф этого чата пока пуст. Ответь на фото/гифку/видео словами <code>славик сохрани это [тег]</code>.")
                 return True
-            hdr = f"<b>Медиа-сейф чата ({h(q_mv)}):</b>" if q_mv else "<b>Медиа-сейф этого чата:</b>"
+            hdr = f"<b>Медиа-сейф чата ({esc_html(q_mv)}):</b>" if q_mv else "<b>Медиа-сейф этого чата:</b>"
             lines = [hdr]
             for it in items:
-                lines.append(f"• <code>#{it['id']}</code> [{h(it['media_kind'])}] <b>{h(it['title'])}</b>" + (f" — {h(it['tags'])}" if it.get("tags") else ""))
+                lines.append(f"• <code>#{it['id']}</code> [{esc_html(it['media_kind'])}] <b>{esc_html(it['title'])}</b>" + (f" — {esc_html(it['tags'])}" if it.get("tags") else ""))
             await reply_html("\n".join(lines))
             return True
 
@@ -407,7 +407,7 @@ class CommandHandler:
             q_voice = body[len(parts[0]):].strip()
             if not q_voice:
                 c = await self.db.get_chat(chat_id) or {}
-                await reply_html(f"Текущий голос чата: <code>{h(c.get('voice_override') or 'по умолчанию')}</code>\nПример: <code>/голос спокойный</code>, <code>/голос &lt;fish_id&gt;</code> или <code>/голос edge</code>")
+                await reply_html(f"Текущий голос чата: <code>{esc_html(c.get('voice_override') or 'по умолчанию')}</code>\nПример: <code>/голос спокойный</code>, <code>/голос &lt;fish_id&gt;</code> или <code>/голос edge</code>")
                 return True
             if q_voice.lower() == "edge":
                 await self.db.update_chat(chat_id, voice_override="ru-RU-DmitryNeural")
@@ -423,7 +423,7 @@ class CommandHandler:
                 return True
             lines = ["<b>Найдены голоса Fish Audio:</b>"]
             for it in items:
-                lines.append(f"• <b>{h(it['title'])}</b> — <code>{h(it['voice_id'])}</code> (исп: {h(it['uses'])})")
+                lines.append(f"• <b>{esc_html(it['title'])}</b> — <code>{esc_html(it['voice_id'])}</code> (исп: {esc_html(it['uses'])})")
             lines.append("\nЧтобы выбрать: <code>/голос &lt;voice_id&gt;</code>")
             await reply_html("\n".join(lines))
             return True
@@ -472,7 +472,7 @@ class CommandHandler:
                 for s in active[:25]:
                     who = s["display_name"] or (f"@{s['username']}" if s["username"] else str(s["user_id"]))
                     b = f" (бонус {s['bonus_msg']:+d})" if s["bonus_msg"] else ""
-                    lines.append(f"• {h(who)}: <b>{h(str(s['tier']).upper())}</b>{b}")
+                    lines.append(f"• {esc_html(who)}: <b>{esc_html(str(s['tier']).upper())}</b>{b}")
             else:
                 lines.append("\nПока все участники на тарифе <b>FREE</b>")
             await reply_html("\n".join(lines))
@@ -573,40 +573,40 @@ class CommandHandler:
                     return True
                 lines = ["<b>Включённые чаты:</b>"]
                 for c in en:
-                    lines.append(f"• {h(c['title'] or c['chat_id'])} (<code>{c['chat_id']}</code>) — модель: <code>{h(c['model_override'] or 'default')}</code>")
+                    lines.append(f"• {esc_html(c['title'] or c['chat_id'])} (<code>{c['chat_id']}</code>) — модель: <code>{esc_html(c['model_override'] or 'default')}</code>")
                 await reply_html("\n".join(lines))
                 return True
             if sub == "model":
                 if len(args) < 2:
                     cur = await self.db.get_chat(chat_id)
                     g = await self.db.get_setting("chat_model", self.settings.default_chat_model)
-                    await reply_html(f"Модель чата: <code>{h((cur or {}).get('model_override') or g)}</code>")
+                    await reply_html(f"Модель чата: <code>{esc_html((cur or {}).get('model_override') or g)}</code>")
                     return True
                 mdl = args[1][:120]
                 val = "" if mdl == "default" else mdl
                 await self.db.update_chat(chat_id, model_override=val)
-                await reply_html(f"Поставил модель для этого чата: <code>{h(mdl)}</code>")
+                await reply_html(f"Поставил модель для этого чата: <code>{esc_html(mdl)}</code>")
                 return True
             if sub == "persona":
                 if len(args) < 2 or args[1] == "list":
                     ps = await self.db.list_personas()
                     lines = ["<b>Доступные пресеты характера:</b>"]
                     for p in ps:
-                        lines.append(f"• <code>{h(p['id'])}</code> — {h(p['name'])}: {h(p['description'])}")
+                        lines.append(f"• <code>{esc_html(p['id'])}</code> — {esc_html(p['name'])}: {esc_html(p['description'])}")
                     await reply_html("\n".join(lines))
                     return True
                 pid = args[1]
                 p = await self.db.get_persona(pid)
                 if not p:
-                    await reply_html(f"Пресет <code>{h(pid)}</code> не найден. Глянь <code>/славик persona list</code>")
+                    await reply_html(f"Пресет <code>{esc_html(pid)}</code> не найден. Глянь <code>/славик persona list</code>")
                     return True
                 await self.db.update_chat(chat_id, persona_id=pid)
-                await reply_html(f"Переключил характер чата на <b>{h(p['name'])}</b> (<code>{h(pid)}</code>)")
+                await reply_html(f"Переключил характер чата на <b>{esc_html(p['name'])}</b> (<code>{esc_html(pid)}</code>)")
                 return True
             if sub == "pulse":
                 pulse = await self.memory.build_daily_pulse(chat_id)
                 # LLM output is untrusted markup: escape it for parse_mode=html
-                await reply_html(f"<b>Пульс дня обновлён:</b>\n{h(pulse)}")
+                await reply_html(f"<b>Пульс дня обновлён:</b>\n{esc_html(pulse)}")
                 return True
             if sub == "status":
                 c = await self.db.get_chat(chat_id) or {}
@@ -617,8 +617,8 @@ class CommandHandler:
                 await reply_html(
                     f"<b>Статус Славика в чате:</b>\n"
                     f"• Включён: <b>{'ДА' if c.get('enabled') else 'НЕТ'}</b>\n"
-                    f"• Модель: <code>{h(c.get('model_override') or g_mdl)}</code> (обвязка: <code>{h(aux_mdl)}</code>)\n"
-                    f"• Персона: <code>{h(c.get('persona_id') or 'slavik')}</code> | Кэш (24ч): <b>{st['cache_hit_pct']}%</b>\n"
+                    f"• Модель: <code>{esc_html(c.get('model_override') or g_mdl)}</code> (обвязка: <code>{esc_html(aux_mdl)}</code>)\n"
+                    f"• Персона: <code>{esc_html(c.get('persona_id') or 'slavik')}</code> | Кэш (24ч): <b>{st['cache_hit_pct']}%</b>\n"
                     f"• Лимиты: {c.get('user_daily_msg_limit', 8)}/чел, {c.get('user_daily_art_limit', 2)} арт/чел, динам.={'✅' if c.get('dynamic_limits_enabled', 1) else '❌'}\n"
                     f"• Права: арт={'✅' if c.get('allow_art',1) else '❌'}, голос={'✅' if c.get('allow_voice',1) else '❌'}, стикеры={'✅' if c.get('allow_stickers',1) else '❌'}, NSFW={'⚠️' if c.get('allow_nsfw',0) else '❌'}\n"
                     f"• Пульс дня: {sm.get('pulse_date') or 'не собирался'}"
