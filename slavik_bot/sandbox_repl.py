@@ -231,12 +231,17 @@ class SandboxManager:
                         sess.last_files = msg.get("files") or []
                         return msg
             except (asyncio.TimeoutError, RuntimeError) as e:
-                log.warning("Resetting sandbox chat=%s after error: %s", chat_id, e)
+                err_msg = (
+                    f"Sandbox execution timed out after {timeout_sec:.1f}s (container reset)"
+                    if isinstance(e, asyncio.TimeoutError)
+                    else (str(e) or repr(e))
+                )
+                log.warning("Resetting sandbox chat=%s after error: %s", chat_id, err_msg)
                 await self.reset_session(chat_id, wipe_files=False)
                 return {
                     "ok": False,
                     "stdout": "",
-                    "stderr": str(e),
+                    "stderr": err_msg,
                     "repr": "",
                     "files": [],
                     "vars": [],
