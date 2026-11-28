@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from typing import Any, Optional
+
+from .db import Database
+
+TZ_LOCAL = timezone(timedelta(hours=5))
+
+# Multipliers relative to chat's base free limit (or absolute minimums)
+TIER_SPECS: dict[str, dict[str, Any]] = {
+    "free":  {"msg_mult": 1,  "min_5h_msg": 5,  "art_mult": 1,  "label": "FREE"},
+    "plus":  {"msg_mult": 3,  "min_5h_msg": 12, "art_mult": 2,  "label": "PLUS (x3)"},
+    "pro":   {"msg_mult": 6,  "min_5h_msg": 24, "art_mult": 4,  "label": "PRO (x6)"},
+    "pro10": {"msg_mult": 12, "min_5h_msg": 45, "art_mult": 8,  "label": "PRO10 (x12)"},
+    "max":   {"msg_mult": 20, "min_5h_msg": 80, "art_mult": 15, "label": "MAX (x20)"},
+}
+TIER_LIMITS = TIER_SPECS  # backward-compatible alias
+
+
+def today_str() -> str:
+    return datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+
+
+@dataclass
+class QuotaDecision:
+    allowed: bool
+    should_warn: bool = False
+    warning_text: str = ""
+    reason: str = ""
+    tier: str = "free"
+    dynamic_throttled: bool = False
+    remaining_daily: int = 0
+    remaining_5h: int = 0
+    remaining_art: int = 0
+
+
+class QuotaManager:
+    def __init__(self, db: Database, owner_id: int):
+        self.db = db
+        self.owner_id = owner_id
+
+    async def get_effective_tier(self, chat_id: int, user_id: int) -> tuple[str, int, int, Optional[float]]:
+        if user_id == self.owner_id:
+            return "owner", 9999, 9999, None
+        sub = await self.db.get_subscription(chat_id, user_id)
+        if not sub:
+            return "free", 0, 0, None
+        tier = sub["tier"] if sub["tier"] in TIER_SPECS else "free"
+        exp = sub["expires_at"]
+        if exp and exp < time.time():
+            tier = "free"
+            exp = None
+        return tier, int(sub["bonus_msg"] or 0), int(sub["bonus_art"] or 0), exp
+
+    async def is_dynamic_throttle_active(self, chat: Optional[dict[str, Any]], day: str, now: float) -> tuple[bool, int, int]:
+        """Dynamic limits (Orbitum-style): under peak chat activity, VIP tiers compress toward FREE."""
+        if not chat or not chat.get("dynamic_limits_enabled", 1):
+            return False, 0, 0
+        chat_id = int(chat["chat_id"])
+        active_users = await self.db.count_active_users_in_window(chat_id, now - 5 * 3600)
+        threshold = int(chat.get("dynamic_active_users_threshold") or 4)
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        chat_cap = int(chat.get("daily_msg_limit") or 0) + int(cb.get("extra_msg") or 0)
+        budget_pct = int((cb["msg_used"] / chat_cap) * 100) if chat_cap > 0 else 0
+        pct_threshold = int(chat.get("dynamic_chat_budget_pct") or 60)
+        active = (active_users >= threshold) or (chat_cap > 0 and budget_pct >= pct_threshold)
+        return active, active_users, budget_pct
+
+    def compute_user_caps(
+        self,
+        chat: Optional[dict[str, Any]],
+        tier: str,
+        bonus_msg: int,
+        bonus_art: int,
+        dynamic_active: bool,
+    ) -> tuple[int, int, int]:
+        base_msg = int((chat or {}).get("user_daily_msg_limit") or 8)
+        base_art = int((chat or {}).get("user_daily_art_limit") or 2)
+        eff_tier = "free" if (dynamic_active and tier != "free") else tier
+        spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
+
+        daily_msg_cap = max(0, base_msg * spec["msg_mult"] + bonus_msg)
+        w5h_msg_cap = max(0, min(daily_msg_cap, max(base_msg, spec["min_5h_msg"]) + max(0, bonus_msg)))
+        daily_art_cap = max(0, base_art * spec["art_mult"] + bonus_art)
+        return daily_msg_cap, w5h_msg_cap, daily_art_cap
+
+    async def check_and_consume(
+        self, chat_id: int, user_id: int, kind: str = "msg", is_dm: bool = False
+    ) -> QuotaDecision:
+        if user_id == self.owner_id:
+            return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
+
+        day = today_str()
+        now = time.time()
+        chat = await self.db.get_chat(chat_id)
+        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id)
+        dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
+        user_daily_cap, user_5h_cap, user_art_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+
+        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+
+        raw_chat_msg = int((chat or {}).get("daily_msg_limit") or 0)
+        raw_chat_art = int((chat or {}).get("daily_art_limit") or 0)
+        chat_msg_cap = (raw_chat_msg + int(cb["extra_msg"])) if raw_chat_msg > 0 else 0
+        chat_art_cap = (raw_chat_art + int(cb["extra_art"])) if raw_chat_art > 0 else 0
+        custom_stub = ((chat or {}).get("limit_stub_text") or "").strip()
+
+        if kind == "msg":
+            if not is_dm and chat_msg_cap > 0 and cb["msg_used"] >= chat_msg_cap:
+                warn = not bool(usage["warned_msg"])
+                if warn:
+                    await self.db.mark_user_warned(day, chat_id, user_id, "msg")
+                return QuotaDecision(
+                    allowed=False,
+                    should_warn=warn,
+                    warning_text=custom_stub or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра",
+                    reason="chat_daily_msg_limit",
+                    tier=tier,
+                    dynamic_throttled=dyn_active,
+                )
+            if usage["msg_used"] >= user_daily_cap:
+                warn = not bool(usage["warned_msg"])
+                if warn:
+                    await self.db.mark_user_warned(day, chat_id, user_id, "msg")
+                stub = custom_stub or "Лимит на сегодня всё, выдыхай. Глянь /подписка если интересно"
+                if dyn_active and tier != "free":
+                    stub += " (сейчас в чате пик активности, включён динамический лимит)"
+                return QuotaDecision(
+                    allowed=False,
+                    should_warn=warn,
+                    warning_text=stub,
+                    reason="user_daily_msg_limit",
+                    tier=tier,
+                    dynamic_throttled=dyn_active,
+                )
+            if w5h_msg >= user_5h_cap:
+                warn = not bool(usage["warned_msg"])
+                if warn:
+                    await self.db.mark_user_warned(day, chat_id, user_id, "msg")
+                return QuotaDecision(
+                    allowed=False,
+                    should_warn=warn,
+                    warning_text=custom_stub or "Притормози немного, 5-часовой лимит выбил. Попозже продолжим",
+                    reason="user_5h_msg_limit",
+                    tier=tier,
+                    dynamic_throttled=dyn_active,
+                )
+
+            await self.db.increment_usage(day, chat_id, user_id, "msg", now)
+            return QuotaDecision(
+                allowed=True,
+                tier=tier,
+                dynamic_throttled=dyn_active,
+                remaining_daily=max(0, user_daily_cap - (usage["msg_used"] + 1)),
+                remaining_5h=max(0, user_5h_cap - (w5h_msg + 1)),
+                remaining_art=max(0, user_art_cap - usage["art_used"]),
+            )
+
+        # kind == "art"
+        # 1. Per-chat art cooldown check
+        cd_sec = int((chat or {}).get("art_cooldown_sec") or 0)
+        if not is_dm and cd_sec > 0 and cb.get("last_art_ts"):
+            since_art = now - float(cb["last_art_ts"])
+            if since_art < cd_sec:
+                rem = max(1, int(cd_sec - since_art))
+                return QuotaDecision(
+                    allowed=False,
+                    should_warn=True,
+                    warning_text=f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
+                    reason="chat_art_cooldown",
+                    tier=tier,
+                )
+        if not is_dm and chat_art_cap > 0 and cb["art_used"] >= chat_art_cap:
+            warn = not bool(usage["warned_art"])
+            if warn:
+                await self.db.mark_user_warned(day, chat_id, user_id, "art")
+            return QuotaDecision(
+                allowed=False,
+                should_warn=warn,
+                warning_text="Дневной лимит картинок по чату уже всё на сегодня",
+                reason="chat_daily_art_limit",
+                tier=tier,
+            )
+        if usage["art_used"] >= user_art_cap:
+            warn = not bool(usage["warned_art"])
+            if warn:
+                await self.db.mark_user_warned(day, chat_id, user_id, "art")
+            return QuotaDecision(
+                allowed=False,
+                should_warn=warn,
+                warning_text="По картинкам у тебя лимит на сегодня кончился, завтра нарисую",
+                reason="user_daily_art_limit",
+                tier=tier,
+            )
+
+        await self.db.increment_usage(day, chat_id, user_id, "art", now)
+        return QuotaDecision(
+            allowed=True,
+            tier=tier,
+            dynamic_throttled=dyn_active,
+            remaining_daily=max(0, user_daily_cap - usage["msg_used"]),
+            remaining_5h=max(0, user_5h_cap - w5h_msg),
+            remaining_art=max(0, user_art_cap - (usage["art_used"] + 1)),
+        )
+
+    async def format_user_status(self, chat_id: int, user_id: int, display_name: str = "") -> str:
+        if user_id == self.owner_id:
+            return "Тариф: <b>OWNER</b> (безлимит по сообщениям и картинкам)"
+        day = today_str()
+        now = time.time()
+        chat = await self.db.get_chat(chat_id)
+        tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id)
+        dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
+        d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
+
+        exp_txt = ""
+        if exp:
+            exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})"
+        who = f" ({display_name})" if display_name else ""
+        dyn_line = ""
+        if dyn_active and tier != "free":
+            dyn_line = f"\n⚠️ <i>Динамический лимит активен ({act_users} чел. за 5ч, бюджет {pct}%) — тариф временно сжат до FREE</i>"
+        return (
+            f"Тариф{who}: <b>{tier.upper()}</b>{exp_txt}\n"
+            f"• Сообщения (день): <b>{usage['msg_used']}/{d_cap}</b> (осталось {max(0, d_cap - usage['msg_used'])})\n"
+            f"• Сообщения (5ч окно): <b>{w5h_msg}/{w_cap}</b>\n"
+            f"• Картинки (день): <b>{usage['art_used']}/{a_cap}</b> (осталось {max(0, a_cap - usage['art_used'])})"
+            f"{dyn_line}"
+        )
+
+    async def format_chat_limits(self, chat_id: int) -> str:
+        day = today_str()
+        now = time.time()
+        chat = await self.db.get_chat(chat_id) or {}
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        raw_m = int(chat.get("daily_msg_limit") or 0)
+        raw_a = int(chat.get("daily_art_limit") or 0)
+        m_cap_s = f"{raw_m + cb['extra_msg']}" if raw_m > 0 else "без лимита"
+        a_cap_s = f"{raw_a + cb['extra_art']}" if raw_a > 0 else "без лимита"
+        dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
+        top_users = await self.db.get_top_daily_users(day, chat_id, limit=10)
+        lines = [
+            f"<b>Бюджет чата за {day}:</b>",
+            f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (база/чел: {chat.get('user_daily_msg_limit', 8)})",
+            f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (база/чел: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 25)}с)",
+            f"• Динамический лимит: <b>{'АКТИВЕН ⚠️' if dyn_active else 'спокойно ✅'}</b> ({act_users} чел. за 5ч, бюджет {pct}%)",
+        ]
+        if top_users:
+            lines.append("\n<b>Активность сегодня:</b>")
+            for u in top_users:
+                lines.append(f"• {u['name']} [{u['tier'].upper()}]: {u['msg_used']} сообщ., {u['art_used']} арт.")
+        return "\n".join(lines)
+
+    async def get_chat_activity_rows(self, chat_id: int) -> dict[str, Any]:
+        day = today_str()
+        now = time.time()
+        chat = await self.db.get_chat(chat_id)
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
+        rows = await self.db.get_top_daily_users(day, chat_id, limit=50)
+        out = []
+        for r in rows:
+            d_cap, _, a_cap = self.compute_user_caps(
+                chat, r["tier"], int(r["bonus_msg"]), int(r["bonus_art"]), dyn_active
+            )
+            rem = max(0, d_cap - int(r["msg_used"]))
+            out.append({
+                "user_id": r["user_id"],
+                "name": r["name"],
+                "username": r["username"],
+                "tier": r["tier"],
+                "msg_used": r["msg_used"],
+                "art_used": r["art_used"],
+                "bonus_msg": r["bonus_msg"],
+                "bonus_art": r["bonus_art"],
+                "total_available": d_cap,
+                "remaining": rem,
+                "art_available": a_cap,
+                "status": "В ЛИМИТЕ" if rem > 0 else "ИСЧЕРПАН",
+            })
+        return {
+            "day": day,
+            "chat_budget": cb,
+            "dynamic_active": dyn_active,
+            "active_users_5h": act_users,
+            "budget_pct": pct,
+            "users": out,
+        }

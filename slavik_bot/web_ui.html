@@ -1,0 +1,2724 @@
+<!DOCTYPE html>
+<html lang="ru" data-astryx-theme="neutral">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Slavik — Astryx Control Surface</title>
+<script>
+(function(){
+  try {
+    var scheme = localStorage.getItem('slavik_color_scheme');
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (scheme === 'light' || scheme === 'dark') {
+      meta.content = scheme;
+      document.documentElement.setAttribute('data-theme', scheme);
+    } else {
+      meta.content = 'light dark';
+      document.documentElement.removeAttribute('data-theme');
+    }
+    var valid = ['neutral','stone','matcha','chocolate','butter','gothic','y2k'];
+    var th = localStorage.getItem('slavik_astryx_theme');
+    if (th && valid.indexOf(th) !== -1) {
+      document.documentElement.setAttribute('data-astryx-theme', th);
+    }
+  } catch (e) {}
+})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/static/astryx/fonts.css">
+<link id="astryxThemeLink" rel="stylesheet" href="/static/astryx/theme-neutral.css">
+<script>
+(function(){
+  try {
+    var th = document.documentElement.getAttribute('data-astryx-theme') || 'neutral';
+    if (th !== 'neutral') {
+      document.getElementById('astryxThemeLink').href = '/static/astryx/theme-' + th + '.css';
+    }
+  } catch (e) {}
+})();
+</script>
+<style>
+@layer reset, astryx-base, astryx-theme, astryx-app;
+
+/* Meta Astryx Core Foundational Scale (@astryxdesign/core@0.7.17) */
+@layer astryx-base {
+  :root {
+    color-scheme: light dark;
+    --font-weight-normal: 400;
+    --font-weight-medium: 500;
+    --font-weight-semibold: 600;
+    --font-weight-bold: 700;
+    --size-element-sm: 28px;
+    --size-element-md: 32px;
+    --size-element-lg: 36px;
+    --spacing-0: 0rem;
+    --spacing-0-5: 0.125rem;
+    --spacing-1: 0.25rem;
+    --spacing-1-5: 0.375rem;
+    --spacing-2: 0.5rem;
+    --spacing-3: 0.75rem;
+    --spacing-4: 1rem;
+    --spacing-5: 1.25rem;
+    --spacing-6: 1.5rem;
+    --spacing-7: 1.75rem;
+    --spacing-8: 2rem;
+    --spacing-9: 2.25rem;
+    --spacing-10: 2.5rem;
+    --spacing-12: 3rem;
+    --ax-sidebar-w: 248px;
+    --ax-topbar-h: 56px;
+    --ax-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  :root:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+@layer astryx-app {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html[data-astryx-theme] {
+    --ax-font-sans: 'Figtree', 'Onest', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--ax-font-sans);
+    background-color: var(--color-background-body);
+    color: var(--color-text-primary);
+    accent-color: var(--color-info);
+    scrollbar-color: var(--color-border-emphasized) transparent;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--color-background-body);
+    color: var(--color-text-primary);
+    font-family: var(--ax-font-sans);
+    font-size: var(--text-body-size, 0.875rem);
+    line-height: var(--text-body-leading, 1.45);
+  }
+
+  ::selection {
+    background-color: var(--color-info-muted);
+    color: var(--color-on-info-muted);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-info);
+    outline-offset: 2px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code {
+    font-family: var(--font-family-code, ui-monospace, "SF Mono", Consolas, monospace);
+    font-size: 0.8125rem;
+    background-color: var(--color-neutral);
+    color: var(--color-text-primary);
+    padding: 0.125rem 0.375rem;
+    border-radius: var(--radius-inner, 6px);
+  }
+
+  /* ---- Shell Layout ---- */
+  .ax-shell {
+    display: grid;
+    grid-template-columns: var(--ax-sidebar-w) minmax(0, 1fr);
+    min-height: 100dvh;
+  }
+
+  .ax-sidebar {
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+    background-color: var(--color-background-surface);
+    border-right: 1px solid var(--color-border);
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    z-index: 20;
+  }
+
+  .ax-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2-5, 0.625rem);
+    height: var(--ax-topbar-h);
+    padding: 0 var(--spacing-4);
+    border-bottom: 1px solid var(--color-border);
+    flex-shrink: 0;
+  }
+
+  .ax-brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-inner, 6px);
+    background-color: var(--color-accent);
+    color: var(--color-on-accent);
+    display: grid;
+    place-items: center;
+    font-weight: var(--font-weight-bold);
+    font-size: 0.875rem;
+    letter-spacing: -0.02em;
+    flex-shrink: 0;
+  }
+
+  .ax-brand-title {
+    font-weight: var(--font-weight-semibold);
+    font-size: 0.9375rem;
+    letter-spacing: -0.02em;
+    color: var(--color-text-primary);
+    line-height: 1.2;
+  }
+
+  .ax-brand-sub {
+    font-size: 0.75rem;
+    color: var(--color-text-secondary);
+    line-height: 1.2;
+  }
+
+  .ax-nav {
+    padding: var(--spacing-3) var(--spacing-2);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+  }
+
+  .ax-nav-group {
+    font-size: 0.6875rem;
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-secondary);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: var(--spacing-3) var(--spacing-3) var(--spacing-1);
+    user-select: none;
+  }
+
+  .ax-nav-group:first-child {
+    padding-top: var(--spacing-1);
+  }
+
+  .ax-nav-item {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    width: 100%;
+    height: var(--size-element-lg);
+    padding: 0 var(--spacing-3);
+    border: none;
+    border-radius: var(--radius-element, 10px);
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-family: inherit;
+    font-size: 0.875rem;
+    font-weight: var(--font-weight-medium);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--duration-fast, 125ms) var(--ax-ease-out),
+                color var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-nav-item svg {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    color: var(--color-icon-secondary);
+    transition: color var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-nav-item:hover {
+    background-color: var(--color-overlay-hover);
+    color: var(--color-text-primary);
+  }
+
+  .ax-nav-item:hover svg {
+    color: var(--color-icon-primary);
+  }
+
+  .ax-nav-item[aria-current="page"] {
+    background-color: var(--color-neutral);
+    color: var(--color-text-primary);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .ax-nav-item[aria-current="page"] svg {
+    color: var(--color-icon-accent);
+  }
+
+  .ax-nav-count {
+    margin-left: auto;
+    font-size: 0.75rem;
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-secondary);
+    background-color: var(--color-background-body);
+    padding: 1px 7px;
+    border-radius: var(--radius-full, 9999px);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ax-sidebar-foot {
+    padding: var(--spacing-3);
+    border-top: 1px solid var(--color-border);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-2);
+  }
+
+  .ax-account-pill {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-2);
+    border-radius: var(--radius-element, 10px);
+    background-color: var(--color-background-body);
+    font-size: 0.8125rem;
+  }
+
+  .ax-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-full);
+    background-color: var(--color-error);
+    flex-shrink: 0;
+  }
+
+  .ax-status-dot.online {
+    background-color: var(--color-success);
+  }
+
+  .ax-account-meta {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ax-account-name {
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ax-account-sub {
+    font-size: 0.75rem;
+    color: var(--color-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---- Main Workspace ---- */
+  .ax-workspace {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .ax-topbar {
+    position: sticky;
+    top: 0;
+    height: var(--ax-topbar-h);
+    padding: 0 var(--spacing-6);
+    background-color: var(--color-background-surface);
+    border-bottom: 1px solid var(--color-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    z-index: 15;
+  }
+
+  .ax-topbar-left {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-3);
+    min-width: 0;
+  }
+
+  .ax-mobile-menu-btn {
+    display: none;
+  }
+
+  .ax-page-title {
+    margin: 0;
+    font-size: var(--text-heading-2-size, 1.125rem);
+    font-weight: var(--font-weight-semibold);
+    letter-spacing: -0.02em;
+    color: var(--color-text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ax-topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    flex-shrink: 0;
+  }
+
+  .ax-content {
+    padding: var(--spacing-6);
+    max-width: 1360px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  /* ---- Astryx Surfaces & Sections ---- */
+  .ax-surface {
+    background-color: var(--color-background-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-container, 12px);
+    padding: var(--spacing-5);
+    margin-bottom: var(--spacing-4);
+  }
+
+  .ax-surface-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    margin-bottom: var(--spacing-4);
+    flex-wrap: wrap;
+  }
+
+  .ax-surface-title {
+    margin: 0;
+    font-size: var(--text-heading-4-size, 0.9375rem);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .ax-surface-desc {
+    margin: var(--spacing-1) 0 0;
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+  }
+
+  /* ---- KPI Strip (Astryx clean hairline grid, no card clutter) ---- */
+  .ax-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 1px;
+    background-color: var(--color-border);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-container, 12px);
+    overflow: hidden;
+    margin-bottom: var(--spacing-5);
+  }
+
+  .ax-kpi-cell {
+    background-color: var(--color-background-surface);
+    padding: var(--spacing-4) var(--spacing-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+  }
+
+  .ax-kpi-label {
+    font-size: 0.75rem;
+    font-weight: var(--font-weight-medium);
+    color: var(--color-text-secondary);
+  }
+
+  .ax-kpi-value {
+    font-size: 1.5rem;
+    font-weight: var(--font-weight-semibold);
+    letter-spacing: -0.025em;
+    color: var(--color-text-primary);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+  }
+
+  .ax-kpi-sub {
+    font-size: 0.75rem;
+    color: var(--color-text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ax-progress {
+    height: 6px;
+    border-radius: var(--radius-full);
+    background-color: var(--color-border-emphasized);
+    overflow: hidden;
+    margin-top: var(--spacing-1);
+  }
+
+  .ax-progress-fill {
+    height: 100%;
+    border-radius: var(--radius-full);
+    background-color: var(--color-info);
+    transition: width var(--duration-medium, 300ms) var(--ax-ease-out);
+  }
+
+  .ax-progress-fill.good {
+    background-color: var(--color-success);
+  }
+
+  /* ---- Buttons (Exact Astryx Variants & Heights) ---- */
+  .ax-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-1-5);
+    height: var(--size-element-md);
+    padding: 0 var(--spacing-3);
+    border-radius: var(--radius-element, 10px);
+    border: 1px solid transparent;
+    font-family: inherit;
+    font-size: 0.8125rem;
+    font-weight: var(--font-weight-semibold);
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    user-select: none;
+    transition: background-color var(--duration-fast, 125ms) var(--ax-ease-out),
+                border-color var(--duration-fast, 125ms) var(--ax-ease-out),
+                color var(--duration-fast, 125ms) var(--ax-ease-out),
+                transform 80ms var(--ax-ease-out);
+  }
+
+  .ax-btn svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+  }
+
+  .ax-btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .ax-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ax-btn.lg { height: var(--size-element-lg); padding: 0 var(--spacing-4); font-size: 0.875rem; }
+  .ax-btn.sm { height: var(--size-element-sm); padding: 0 var(--spacing-2); font-size: 0.75rem; border-radius: var(--radius-inner, 6px); }
+  .ax-btn.icon-only { width: var(--size-element-md); height: var(--size-element-md); padding: 0; flex-shrink: 0; }
+  .ax-mobile-menu-btn { display: none; }
+
+  .ax-btn.primary {
+    background-color: var(--color-accent);
+    color: var(--color-on-accent);
+  }
+  .ax-btn.primary:hover:not(:disabled) {
+    filter: opacity(0.9);
+  }
+
+  .ax-btn.secondary {
+    background-color: var(--color-neutral);
+    color: var(--color-text-primary);
+  }
+  .ax-btn.secondary:hover:not(:disabled) {
+    background-color: var(--color-overlay-pressed);
+  }
+
+  .ax-btn.outline {
+    background-color: transparent;
+    border-color: var(--color-border-emphasized);
+    color: var(--color-text-primary);
+  }
+  .ax-btn.outline:hover:not(:disabled) {
+    background-color: var(--color-overlay-hover);
+  }
+
+  .ax-btn.ghost {
+    background-color: transparent;
+    color: var(--color-text-secondary);
+  }
+  .ax-btn.ghost:hover:not(:disabled) {
+    background-color: var(--color-overlay-hover);
+    color: var(--color-text-primary);
+  }
+
+  .ax-btn.destructive {
+    background-color: var(--color-error-muted);
+    color: var(--color-on-error-muted);
+  }
+  .ax-btn.destructive:hover:not(:disabled) {
+    filter: brightness(0.96);
+  }
+
+  /* ---- Badges (Exact Astryx Semantic Ramp) ---- */
+  .ax-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-full, 9999px);
+    font-size: 0.75rem;
+    font-weight: var(--font-weight-semibold);
+    line-height: 1.4;
+    white-space: nowrap;
+    background-color: var(--color-background-gray);
+    color: var(--color-text-gray);
+  }
+  .ax-badge.green { background-color: var(--color-background-green); color: var(--color-text-green); }
+  .ax-badge.blue { background-color: var(--color-background-blue); color: var(--color-text-blue); }
+  .ax-badge.yellow { background-color: var(--color-background-yellow); color: var(--color-text-yellow); }
+  .ax-badge.red { background-color: var(--color-background-red); color: var(--color-text-red); }
+  .ax-badge.purple { background-color: var(--color-background-purple); color: var(--color-text-purple); }
+  .ax-badge.teal { background-color: var(--color-background-teal); color: var(--color-text-teal); }
+
+  /* ---- Form Controls (Astryx Inputs, Selects, Switches) ---- */
+  .ax-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    min-width: 0;
+  }
+
+  .ax-label {
+    font-size: 0.75rem;
+    font-weight: var(--font-weight-medium);
+    color: var(--color-text-secondary);
+  }
+
+  .ax-input, .ax-select, .ax-textarea {
+    width: 100%;
+    background-color: var(--color-background-surface);
+    color: var(--color-text-primary);
+    border: 1px solid var(--color-border-emphasized);
+    border-radius: var(--radius-element, 10px);
+    padding: 0 var(--spacing-3);
+    height: var(--size-element-lg);
+    font-family: inherit;
+    font-size: 0.875rem;
+    transition: border-color var(--duration-fast, 125ms) var(--ax-ease-out),
+                box-shadow var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-input.sm, .ax-select.sm {
+    height: var(--size-element-sm);
+    padding: 0 var(--spacing-2);
+    font-size: 0.8125rem;
+    border-radius: var(--radius-inner, 6px);
+  }
+
+  .ax-textarea {
+    height: auto;
+    min-height: 96px;
+    padding: var(--spacing-2) var(--spacing-3);
+    resize: vertical;
+    line-height: 1.5;
+  }
+
+  .ax-input::placeholder, .ax-textarea::placeholder {
+    color: var(--color-text-disabled);
+  }
+
+  .ax-input:hover:not(:disabled), .ax-select:hover:not(:disabled), .ax-textarea:hover:not(:disabled) {
+    border-color: var(--color-text-secondary);
+  }
+
+  .ax-input:focus-visible, .ax-select:focus-visible, .ax-textarea:focus-visible {
+    outline: none;
+    border-color: var(--color-info);
+    box-shadow: var(--shadow-inset-selected);
+  }
+
+  .ax-input:not([type="range"]):user-invalid, .ax-textarea:user-invalid {
+    border-color: var(--color-error);
+    box-shadow: var(--shadow-inset-error);
+  }
+
+  /* Native Astryx Switch */
+  .ax-switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    padding: var(--spacing-1-5) var(--spacing-3);
+    border-radius: var(--radius-element, 10px);
+    background-color: var(--color-background-body);
+    border: 1px solid var(--color-border);
+    cursor: pointer;
+    font-size: 0.8125rem;
+    font-weight: var(--font-weight-medium);
+    color: var(--color-text-primary);
+    user-select: none;
+    transition: background-color var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-switch-label:hover {
+    background-color: var(--color-overlay-hover);
+  }
+
+  .ax-switch {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 34px;
+    height: 20px;
+    border-radius: var(--radius-full);
+    background-color: var(--color-border-emphasized);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    margin: 0;
+    transition: background-color var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: var(--radius-full);
+    background-color: var(--color-on-dark, #ffffff);
+    box-shadow: var(--shadow-low);
+    transition: transform var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-switch:checked {
+    background-color: var(--color-accent);
+  }
+
+  .ax-switch:checked::after {
+    transform: translateX(14px);
+    background-color: var(--color-on-accent);
+  }
+
+  /* ---- Astryx Segmented Control ---- */
+  .ax-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: var(--spacing-1);
+    border-radius: var(--radius-element, 10px);
+    background-color: var(--color-neutral);
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .ax-seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-family: inherit;
+    font-size: 0.8125rem;
+    font-weight: var(--font-weight-medium);
+    height: 28px;
+    padding: 0 var(--spacing-3);
+    border-radius: var(--radius-inner, 6px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color var(--duration-fast, 125ms) var(--ax-ease-out),
+                color var(--duration-fast, 125ms) var(--ax-ease-out);
+  }
+
+  .ax-seg-btn:hover {
+    color: var(--color-text-primary);
+  }
+
+  .ax-seg-btn[aria-selected="true"], .ax-seg-btn.active {
+    background-color: var(--color-background-surface);
+    color: var(--color-text-primary);
+    font-weight: var(--font-weight-semibold);
+    box-shadow: var(--shadow-low);
+  }
+
+  /* ---- Grid Utilities ---- */
+  .ax-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--spacing-3); }
+  .ax-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--spacing-3); }
+  .ax-grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: var(--spacing-3); }
+  .ax-row { display: flex; align-items: center; gap: var(--spacing-2); flex-wrap: wrap; }
+  .ax-spacer { flex: 1; }
+
+  /* ---- Responsive Data Tables (modern-web-guidance: responsive-table) ---- */
+  .ax-table-wrap {
+    overflow: auto;
+    max-inline-size: 100%;
+    max-block-size: min(560px, 72vh);
+    container-type: inline-size;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-element, 10px);
+  }
+
+  .ax-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 0.8125rem;
+  }
+
+  .ax-table thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background-color: var(--color-background-body);
+  }
+
+  .ax-table th {
+    text-align: left;
+    padding: var(--spacing-2) var(--spacing-3);
+    font-size: 0.75rem;
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-secondary);
+    border-bottom: 1px solid var(--color-border);
+    white-space: nowrap;
+  }
+
+  .ax-table td {
+    padding: var(--spacing-2-5, 0.625rem) var(--spacing-3);
+    border-bottom: 1px solid var(--color-border);
+    color: var(--color-text-primary);
+    vertical-align: middle;
+  }
+
+  .ax-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .ax-table tbody tr:hover td {
+    background-color: var(--color-overlay-hover);
+  }
+
+  @container (width < 580px) {
+    .ax-table.stackable,
+    .ax-table.stackable thead,
+    .ax-table.stackable tbody,
+    .ax-table.stackable tr,
+    .ax-table.stackable td {
+      display: block;
+    }
+    .ax-table.stackable thead {
+      display: none;
+    }
+    .ax-table.stackable tr {
+      border-bottom: 1px solid var(--color-border);
+      padding: var(--spacing-2) 0;
+    }
+    .ax-table.stackable td {
+      border-bottom: none;
+      padding: var(--spacing-1) var(--spacing-3);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--spacing-2);
+    }
+    .ax-table.stackable td[data-label]::before {
+      content: attr(data-label);
+      font-size: 0.75rem;
+      font-weight: var(--font-weight-semibold);
+      color: var(--color-text-secondary);
+      flex-shrink: 0;
+    }
+  }
+
+  /* ---- Chat Item Panel ---- */
+  .ax-chat-item {
+    background-color: var(--color-background-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-container, 12px);
+    margin-bottom: var(--spacing-3);
+    overflow: hidden;
+  }
+
+  .ax-chat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    padding: var(--spacing-4) var(--spacing-5);
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .ax-chat-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .ax-chat-body {
+    padding: var(--spacing-4) var(--spacing-5);
+  }
+
+  .ax-subpanel { display: none; }
+  .ax-subpanel.active { display: block; }
+
+  /* ---- Sandbox Chat ---- */
+  .ax-chatbox {
+    background-color: var(--color-background-body);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-container, 12px);
+    padding: var(--spacing-4);
+    height: 400px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-2);
+    margin-bottom: var(--spacing-3);
+  }
+
+  .ax-msg {
+    max-width: min(78%, 62ch);
+    padding: var(--spacing-2-5, 0.625rem) var(--spacing-3-5, 0.875rem);
+    border-radius: var(--radius-container, 12px);
+    white-space: pre-wrap;
+    line-height: 1.45;
+  }
+
+  .ax-msg.user {
+    align-self: flex-end;
+    background-color: var(--color-accent);
+    color: var(--color-on-accent);
+    border-bottom-right-radius: var(--radius-inner, 6px);
+  }
+
+  .ax-msg.bot {
+    align-self: flex-start;
+    background-color: var(--color-background-surface);
+    color: var(--color-text-primary);
+    border: 1px solid var(--color-border);
+    border-bottom-left-radius: var(--radius-inner, 6px);
+  }
+
+  .ax-msg-meta {
+    font-size: 0.7rem;
+    color: var(--color-text-secondary);
+    margin-top: var(--spacing-1);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- Tabs ---- */
+  .ax-tab-panel { display: none; }
+  .ax-tab-panel.active { display: block; }
+
+  /* ---- Empty State ---- */
+  .ax-empty {
+    padding: var(--spacing-8) var(--spacing-4);
+    text-align: center;
+    color: var(--color-text-secondary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--spacing-2);
+  }
+  .ax-empty svg {
+    width: 28px;
+    height: 28px;
+    color: var(--color-icon-disabled);
+  }
+
+  /* ---- Theme & Appearance Popover ---- */
+  #appearancePopover {
+    border: 1px solid var(--color-border-emphasized);
+    border-radius: var(--radius-container, 12px);
+    background-color: var(--color-background-popover);
+    color: var(--color-text-primary);
+    box-shadow: var(--shadow-high);
+    padding: var(--spacing-4);
+    width: min(330px, calc(100vw - 24px));
+    margin: auto;
+  }
+
+  #appearancePopover:is(:popover-open, .\:popover-open) {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-3);
+  }
+
+  @supports not selector(:popover-open) {
+    [popover]:not(.\:popover-open) { display: none; }
+  }
+
+  .ax-theme-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--spacing-1-5);
+  }
+
+  .ax-theme-opt {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-2-5, 0.625rem);
+    border-radius: var(--radius-element, 10px);
+    border: 1px solid var(--color-border);
+    background-color: var(--color-background-surface);
+    color: var(--color-text-primary);
+    font-family: inherit;
+    font-size: 0.8125rem;
+    font-weight: var(--font-weight-medium);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .ax-theme-opt:hover {
+    background-color: var(--color-overlay-hover);
+  }
+
+  .ax-theme-opt[aria-pressed="true"] {
+    border-color: var(--color-info);
+    box-shadow: var(--shadow-inset-selected);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .ax-swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--color-border-emphasized);
+    flex-shrink: 0;
+  }
+
+  /* ---- Native <dialog> Modals (modern-web-guidance: dialog) ---- */
+  dialog.ax-dialog {
+    padding: 0;
+    border: 1px solid var(--color-border-emphasized);
+    border-radius: var(--radius-container, 12px);
+    background-color: var(--color-background-popover);
+    color: var(--color-text-primary);
+    box-shadow: var(--shadow-high);
+    width: min(440px, calc(100vw - 24px));
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
+  }
+
+  dialog.ax-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    background-color: var(--color-overlay, rgba(0, 0, 0, 0.55));
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .ax-dialog-body {
+    padding: var(--spacing-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-3);
+  }
+
+  .ax-dialog-title {
+    margin: 0;
+    font-size: var(--text-heading-2-size, 1.125rem);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-primary);
+  }
+
+  .ax-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--spacing-2);
+    padding: var(--spacing-3) var(--spacing-5);
+    border-top: 1px solid var(--color-border);
+    background-color: var(--color-background-body);
+  }
+
+  /* ---- Manual Popover Toast Region (modern-web-guidance: persistent-toast-notifications) ---- */
+  #toastRegion {
+    position: fixed;
+    inset-block-end: var(--spacing-5);
+    inset-inline-end: var(--spacing-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-2);
+    z-index: 60;
+    pointer-events: none;
+    max-width: min(360px, calc(100vw - 24px));
+  }
+
+  .ax-toast[popover] {
+    position: fixed;
+    inset: auto var(--spacing-5) var(--spacing-5) auto;
+    margin: 0;
+    pointer-events: auto;
+    background-color: var(--color-background-popover);
+    color: var(--color-text-primary);
+    border: 1px solid var(--color-border-emphasized);
+    border-radius: var(--radius-element, 10px);
+    box-shadow: var(--shadow-med);
+    padding: var(--spacing-2-5, 0.625rem) var(--spacing-3);
+    font-size: 0.8125rem;
+    max-width: min(360px, calc(100vw - 24px));
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity var(--duration-fast, 125ms) var(--ax-ease-out),
+                transform var(--duration-fast, 125ms) var(--ax-ease-out),
+                display var(--duration-fast, 125ms);
+    transition-behavior: allow-discrete;
+  }
+
+  .ax-toast[popover]:is(:popover-open, .\:popover-open) {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  @starting-style {
+    .ax-toast[popover]:popover-open {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+
+  /* ---- Mobile Navigation Drawer ---- */
+  @media (max-width: 960px) {
+    .ax-shell {
+      grid-template-columns: 1fr;
+    }
+    .ax-sidebar {
+      display: none;
+    }
+    .ax-sidebar.drawer-open {
+      display: flex;
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: min(280px, 84vw);
+      box-shadow: var(--shadow-high);
+      z-index: 50;
+    }
+    .ax-drawer-scrim {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background-color: var(--color-overlay, rgba(0,0,0,0.45));
+      z-index: 45;
+    }
+    .ax-drawer-scrim.open {
+      display: block;
+    }
+    .ax-mobile-menu-btn {
+      display: inline-flex;
+    }
+    .ax-topbar {
+      padding: 0 var(--spacing-4);
+    }
+    .ax-content {
+      padding: var(--spacing-4);
+    }
+  }
+
+  @media (max-width: 640px) {
+    .ax-topbar-actions .ax-btn-label {
+      display: none;
+    }
+    .ax-topbar-actions .ax-btn {
+      width: var(--size-element-md);
+      padding: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
+}
+</style>
+</head>
+<body>
+
+<div class="ax-drawer-scrim" id="drawerScrim" onclick="toggleMobileNav(false)"></div>
+
+<div class="ax-shell">
+  <!-- SIDEBAR -->
+  <aside class="ax-sidebar" id="sidebar" aria-label="Навигация панели">
+    <div class="ax-brand">
+      <div class="ax-brand-mark" aria-hidden="true">S</div>
+      <div style="min-width:0">
+        <div class="ax-brand-title">Slavik Surface</div>
+        <div class="ax-brand-sub">Meta Astryx · Tailscale</div>
+      </div>
+    </div>
+
+    <nav class="ax-nav" id="sideNav">
+      <div class="ax-nav-group">Мониторинг</div>
+      <button type="button" class="ax-nav-item" data-tab="dash" aria-current="page" onclick="openTab('dash',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        <span>Обзор и кэш</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="jobs" onclick="openTab('jobs',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+        <span>Арт-задания</span>
+        <span class="ax-nav-count" id="navJobsCount">0</span>
+      </button>
+
+      <div class="ax-nav-group">Контент и чаты</div>
+      <button type="button" class="ax-nav-item" data-tab="chats" onclick="openTab('chats',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>Чаты и лимиты</span>
+        <span class="ax-nav-count" id="navChatsCount">0</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="sandbox" onclick="openTab('sandbox',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v7.31"/><path d="M14 9.3V1.99"/><path d="M8.5 2h7"/><path d="M14 9.3a6.5 6.5 0 1 1-4 0"/></svg>
+        <span>Песочница</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="dossiers" onclick="openTab('dossiers',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>Люди чата</span>
+        <span class="ax-nav-count" id="navDossiersCount">0</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="stickers" onclick="openTab('stickers',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+        <span>Медиа / Стикеры</span>
+        <span class="ax-nav-count" id="navStickersCount">0</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="lore" onclick="openTab('lore',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>Фандом-БД</span>
+        <span class="ax-nav-count" id="navLoreCount">0</span>
+      </button>
+
+      <div class="ax-nav-group">Интеллект</div>
+      <button type="button" class="ax-nav-item" data-tab="personas" onclick="openTab('personas',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"/><path d="M6 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/></svg>
+        <span>Персоны</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="models" onclick="openTab('models',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Модели и TTS</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="subs" onclick="openTab('subs',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/></svg>
+        <span>Подписки</span>
+      </button>
+
+      <div class="ax-nav-group">Система</div>
+      <button type="button" class="ax-nav-item" data-tab="auth" onclick="openTab('auth',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>Telegram вход</span>
+      </button>
+    </nav>
+
+    <div class="ax-sidebar-foot">
+      <div class="ax-account-pill">
+        <span id="statusDot" class="ax-status-dot" aria-hidden="true"></span>
+        <div class="ax-account-meta">
+          <div class="ax-account-name" id="sideAccName">Подключение...</div>
+          <div class="ax-account-sub" id="sideAccSub">Юзербот · Tailscale</div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- WORKSPACE -->
+  <div class="ax-workspace">
+    <header class="ax-topbar">
+      <div class="ax-topbar-left">
+        <button type="button" class="ax-btn outline icon-only ax-mobile-menu-btn" aria-label="Открыть меню" onclick="toggleMobileNav(true)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+        <h1 class="ax-page-title" id="topbarTitle">Обзор и диагностика кэша</h1>
+      </div>
+
+      <div class="ax-topbar-actions">
+        <button type="button" class="ax-btn outline" popovertarget="appearancePopover" aria-label="Оформление и темы Meta Astryx">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+          <span class="ax-btn-label" id="themeBtnLabel">Astryx: Neutral</span>
+        </button>
+        <button type="button" class="ax-btn secondary" aria-label="Обновить данные" onclick="loadAll(true)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span class="ax-btn-label">Обновить</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="ax-content">
+      <!-- 1. DASHBOARD -->
+      <section id="tab-dash" class="ax-tab-panel active">
+        <div class="ax-kpi-strip" id="statGrid"></div>
+
+        <div class="ax-surface" id="livingCard">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Живой движок (Daily Life &amp; Дворец Памяти)</h2>
+              <p class="ax-surface-desc" id="livingVibe">Загрузка сегодняшнего дня Славика...</p>
+            </div>
+            <span class="ax-badge teal" id="palaceBadge">Дворец: 0</span>
+          </div>
+          <div id="livingBody" class="ax-grid-2"></div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Расход и эффективность кэша по моделям (24ч)</h2>
+              <p class="ax-surface-desc">Разбивка prompt-кэширования и средней задержки по каждому провайдеру</p>
+            </div>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Расход по моделям за 24 часа">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Модель</th>
+                  <th>Вызовы</th>
+                  <th>Ввод</th>
+                  <th>Кэш</th>
+                  <th>Хит %</th>
+                  <th>Вывод</th>
+                  <th>Ср. мс</th>
+                </tr>
+              </thead>
+              <tbody id="byModelBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Журнал событий (Audit Log)</h2>
+              <p class="ax-surface-desc">Последние вызовы LLM, генерации артов и ошибки выполнения</p>
+            </div>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Последние события аудита">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Тип</th>
+                  <th>Модель</th>
+                  <th>Ввод / Кэш / Вывод</th>
+                  <th>Задержка</th>
+                  <th>Детали</th>
+                </tr>
+              </thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. ART JOBS & PYTHON REPL SANDBOX -->
+      <section id="tab-jobs" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Постоянные IPython REPL-песочницы (Unharnessed Docker)</h2>
+              <p class="ax-surface-desc">Изолированные контейнеры (--network=none, --read-only, 512MB RAM) с RPC-мостом ко всем API бота</p>
+            </div>
+            <button type="button" class="ax-btn outline" onclick="loadAll(true)">Обновить</button>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Активные IPython-песочницы">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Чат</th>
+                  <th>Контейнер</th>
+                  <th>Запусков</th>
+                  <th>Простой</th>
+                  <th>Переменные</th>
+                  <th>Файлы /workspace</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="replBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Фоновые арт-задания (неблокирующие)</h2>
+              <p class="ax-surface-desc">Очередь Prompt Master, референсов (аватарки / чат / медиа-сейф / фандом / веб) и Visual QA</p>
+            </div>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Фоновые арт-задания">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Чат</th>
+                  <th>Автор</th>
+                  <th>Запрос</th>
+                  <th>Модель</th>
+                  <th>Рефы</th>
+                  <th>Visual QA</th>
+                  <th>Статус</th>
+                </tr>
+              </thead>
+              <tbody id="jobsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. CHATS & LIMITS -->
+      <section id="tab-chats" class="ax-tab-panel">
+        <div class="ax-surface" style="padding:var(--spacing-4)">
+          <div class="ax-row">
+            <input type="search" class="ax-input" id="chatFilterInput" placeholder="Поиск чата по названию или ID..." style="max-width:320px" oninput="renderChats()">
+            <div class="ax-segmented" role="tablist" aria-label="Фильтр чатов">
+              <button type="button" class="ax-seg-btn active" data-chatfilter="all" onclick="setChatFilter('all',this)">Все</button>
+              <button type="button" class="ax-seg-btn" data-chatfilter="enabled" onclick="setChatFilter('enabled',this)">Включённые</button>
+              <button type="button" class="ax-seg-btn" data-chatfilter="group" onclick="setChatFilter('group',this)">Группы</button>
+              <button type="button" class="ax-seg-btn" data-chatfilter="dm" onclick="setChatFilter('dm',this)">Личка</button>
+            </div>
+            <div class="ax-spacer"></div>
+            <button type="button" class="ax-btn primary" onclick="syncChats()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+              <span>Синхронизировать диалоги TG</span>
+            </button>
+          </div>
+        </div>
+        <div id="chatsList"></div>
+      </section>
+
+      <!-- 4. SANDBOX -->
+      <section id="tab-sandbox" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Песочница — живой тест Славика</h2>
+              <p class="ax-surface-desc">Проверка тона, разделения сообщений (||), моделей и кэш-хитов без отправки в Telegram</p>
+            </div>
+            <button type="button" class="ax-btn outline" onclick="clearSandbox()">Очистить диалог</button>
+          </div>
+
+          <div class="ax-grid-3" style="margin-bottom:var(--spacing-3)">
+            <div class="ax-field"><label class="ax-label" for="sbPersona">Персона</label><select id="sbPersona" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="sbModel">Модель</label><select id="sbModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="sbRole">Собеседник</label>
+              <select id="sbRole" class="ax-select">
+                <option value="1">владелец (@owner · владелец)</option>
+                <option value="0">Обычный участник чата</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="sbBox" class="ax-chatbox" aria-live="polite">
+            <div class="ax-empty">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Напиши Славику сообщение ниже, чтобы проверить характер и задержку ответа.</span>
+            </div>
+          </div>
+
+          <div class="ax-row">
+            <input id="sbInput" class="ax-input" style="flex:1;min-width:200px" placeholder="Напиши Славику..." onkeydown="if(event.key==='Enter')sendSandbox()">
+            <button type="button" id="sbSendBtn" class="ax-btn primary lg" onclick="sendSandbox()">Отправить</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. DOSSIERS -->
+      <section id="tab-dossiers" class="ax-tab-panel">
+        <div class="ax-surface" style="padding:var(--spacing-4)">
+          <div class="ax-row">
+            <input type="search" class="ax-input" id="dossierFilterInput" placeholder="Поиск по имени, @username или факту..." style="max-width:360px" oninput="renderDossiers()">
+          </div>
+        </div>
+        <div id="dossiersList"></div>
+      </section>
+
+      <!-- 6. STICKERS & UNIVERSAL MEDIA VAULT -->
+      <section id="tab-stickers" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Медиа-сейф чата (сохранённые мемы, фото, гифки, видео)</h2>
+              <p class="ax-surface-desc">Славик сам сохраняет и использует эти файлы в чате или как референсы для артов</p>
+            </div>
+            <input type="search" class="ax-input sm" id="vaultFilterInput" placeholder="Поиск по медиа-сейфу..." style="width:230px" oninput="renderVault()">
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Медиа-сейф чата">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Превью</th>
+                  <th>Название / Теги / Описание</th>
+                  <th>Тип</th>
+                  <th>Исп.</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="vaultBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Медиатека стикеров Славика</h2>
+              <p class="ax-surface-desc">Описания, теги эмоций и допуск к использованию в чатах</p>
+            </div>
+            <div class="ax-row">
+              <input type="search" class="ax-input sm" id="stickerFilterInput" placeholder="Фильтр по паку или описанию..." style="width:230px" oninput="renderStickers()">
+              <button type="button" class="ax-btn primary" onclick="seedStickers()">Загрузить 7 паков Славика</button>
+            </div>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Медиатека стикеров">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Эмодзи</th>
+                  <th>Пак</th>
+                  <th>Описание / теги настроения</th>
+                  <th>Исп.</th>
+                  <th>Статус</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="stickersBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. FANDOM LORE -->
+      <section id="tab-lore" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Добавить / обновить карточку Фандом-БД</h2>
+              <p class="ax-surface-desc">Лор сообщества, персонажи и локальные референс-картинки для арт-пайплайна</p>
+            </div>
+          </div>
+          <div class="ax-grid-3">
+            <div class="ax-field"><label class="ax-label" for="lSlug">Slug (уникальный ID)</label><input id="lSlug" class="ax-input" placeholder="toster_cat"></div>
+            <div class="ax-field"><label class="ax-label" for="lTitle">Название</label><input id="lTitle" class="ax-input" placeholder="Талисман чата"></div>
+            <div class="ax-field"><label class="ax-label" for="lAlias">Синонимы / ключевые слова</label><input id="lAlias" class="ax-input" placeholder="кот, талисман, маскот"></div>
+          </div>
+          <div class="ax-field" style="margin-top:var(--spacing-3)">
+            <label class="ax-label" for="lImgUrl">URL картинки (опционально — скачается локально в data/fandom/)</label>
+            <input id="lImgUrl" class="ax-input" placeholder="https://example.com/character.jpg">
+          </div>
+          <div class="ax-field" style="margin-top:var(--spacing-3)">
+            <label class="ax-label" for="lContent">Описание / факты</label>
+            <textarea id="lContent" class="ax-textarea" placeholder="Короткое фактическое описание персонажа, мема или правила сообщества..."></textarea>
+          </div>
+          <div style="margin-top:var(--spacing-4)">
+            <button type="button" class="ax-btn primary" onclick="saveLore()">Сохранить карточку</button>
+          </div>
+        </div>
+        <div id="loreList"></div>
+      </section>
+
+      <!-- 8. PERSONAS -->
+      <section id="tab-personas" class="ax-tab-panel">
+        <div id="personasList"></div>
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Редактор пресета характера</h2>
+              <p class="ax-surface-desc">Системный промпт автоматически помещается в статический кэшируемый блок</p>
+            </div>
+          </div>
+          <div class="ax-grid-4">
+            <div class="ax-field"><label class="ax-label" for="pId">ID пресета</label><input id="pId" class="ax-input" placeholder="slavik_mode"></div>
+            <div class="ax-field"><label class="ax-label" for="pName">Название</label><input id="pName" class="ax-input"></div>
+            <div class="ax-field"><label class="ax-label" for="pTemp">Температура</label><input id="pTemp" class="ax-input tabular" type="number" step="0.05" value="0.85"></div>
+            <div class="ax-field"><label class="ax-label" for="pBurst">Макс. очередь (||)</label><input id="pBurst" class="ax-input tabular" type="number" min="1" max="5" value="3"></div>
+          </div>
+          <div class="ax-field" style="margin-top:var(--spacing-3)">
+            <label class="ax-label" for="pDesc">Описание</label>
+            <input id="pDesc" class="ax-input">
+          </div>
+          <div class="ax-field" style="margin-top:var(--spacing-3)">
+            <label class="ax-label" for="pPrompt">Системный промпт</label>
+            <textarea id="pPrompt" class="ax-textarea" style="min-height:240px"></textarea>
+          </div>
+          <div style="margin-top:var(--spacing-4)">
+            <button type="button" class="ax-btn primary" onclick="savePersona()">Сохранить персону</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. MODELS & TTS -->
+      <section id="tab-models" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Глобальные модели, Visual QA и TTS</h2>
+              <p class="ax-surface-desc">Используются по умолчанию для всех чатов, если не задано переопределение</p>
+            </div>
+          </div>
+
+          <div class="ax-grid-3">
+            <div class="ax-field"><label class="ax-label" for="setChatModel">Основная модель чата</label><select id="setChatModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setAuxModel">Обвязка / досье / промпт-мастер</label><select id="setAuxModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setImgModel">Генератор картинок</label><select id="setImgModel" class="ax-select"></select></div>
+          </div>
+
+          <div class="ax-grid-3" style="margin-top:var(--spacing-3)">
+            <div class="ax-field">
+              <label class="ax-label" for="setEffort">Reasoning Effort</label>
+              <select id="setEffort" class="ax-select">
+                <option value="none">none (макс. скорость)</option>
+                <option value="low">low (быстро + умно)</option>
+                <option value="medium">medium</option>
+              </select>
+            </div>
+            <div class="ax-field">
+              <label class="ax-label" for="setTtsProv">TTS провайдер</label>
+              <select id="setTtsProv" class="ax-select">
+                <option value="edge">Edge TTS (бесплатный)</option>
+                <option value="fish">Fish Audio</option>
+                <option value="grok">Grok Voice TTS</option>
+              </select>
+            </div>
+            <div class="ax-field"><label class="ax-label" for="setTtsVoice">Голос TTS (Edge / Fish voice_id)</label><input id="setTtsVoice" class="ax-input"></div>
+          </div>
+
+          <div class="ax-row" style="margin-top:var(--spacing-4)">
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setVqa"> Visual QA + авто-ремонт артов</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setWebRefs"> Веб-референсы для публичных персонажей</label>
+          </div>
+
+          <div class="ax-grid-2" style="margin-top:var(--spacing-3)">
+            <div class="ax-field"><label class="ax-label" for="setAliases">Триггер-имена (через запятую)</label><input id="setAliases" class="ax-input"></div>
+            <div class="ax-field"><label class="ax-label" for="setArtStyle">Дефолтный стиль-префикс для артов</label><input id="setArtStyle" class="ax-input" placeholder="напр.: expressive anime illustration, clean lines"></div>
+          </div>
+
+          <div style="margin-top:var(--spacing-4)">
+            <button type="button" class="ax-btn primary" onclick="saveSettings()">Сохранить настройки</button>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Каталог голосов Fish Audio</h2>
+              <p class="ax-surface-desc">Поиск русскоязычных и персонажных голосов с подстановкой voice_id в один клик</p>
+            </div>
+          </div>
+          <div class="ax-row" style="margin-bottom:var(--spacing-3)">
+            <input id="fishQ" class="ax-input" style="flex:1;min-width:220px" placeholder="Например: спокойный, диктор, парень, русский..." onkeydown="if(event.key==='Enter')searchFish()">
+            <button type="button" class="ax-btn primary lg" onclick="searchFish()">Найти в Fish Audio</button>
+          </div>
+          <div id="fishRes"></div>
+        </div>
+      </section>
+
+      <!-- 10. SUBSCRIPTIONS -->
+      <section id="tab-subs" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Выдать или изменить подписку</h2>
+              <p class="ax-surface-desc">Тарифы: FREE (x1), PLUS (x3), PRO (x6), PRO10 (x12), MAX (x20) + ручные бонусы</p>
+            </div>
+          </div>
+          <div class="ax-grid-3">
+            <div class="ax-field"><label class="ax-label" for="subChat">Chat ID</label><input id="subChat" class="ax-input tabular" type="number" placeholder="-1001000001526"></div>
+            <div class="ax-field"><label class="ax-label" for="subUser">User ID</label><input id="subUser" class="ax-input tabular" type="number"></div>
+            <div class="ax-field"><label class="ax-label" for="subTier">Тариф</label>
+              <select id="subTier" class="ax-select"><option value="free">FREE</option><option value="plus">PLUS (x3)</option><option value="pro">PRO (x6)</option><option value="pro10">PRO10 (x12)</option><option value="max">MAX (x20)</option></select>
+            </div>
+            <div class="ax-field"><label class="ax-label" for="subDays">Срок в днях (0 = бессрочно)</label><input id="subDays" class="ax-input tabular" type="number" value="0"></div>
+            <div class="ax-field"><label class="ax-label" for="subBM">Бонус сообщений</label><input id="subBM" class="ax-input tabular" type="number" value="0"></div>
+            <div class="ax-field"><label class="ax-label" for="subBA">Бонус артов</label><input id="subBA" class="ax-input tabular" type="number" value="0"></div>
+          </div>
+          <div style="margin-top:var(--spacing-4)">
+            <button type="button" class="ax-btn primary" onclick="saveSub()">Сохранить подписку</button>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <h2 class="ax-surface-title">Активные подписки</h2>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Список подписок">
+            <table class="ax-table stackable">
+              <thead><tr><th>Чат</th><th>Пользователь</th><th>Тариф</th><th>Бонусы</th></tr></thead>
+              <tbody id="subsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. TELEGRAM AUTH -->
+      <section id="tab-auth" class="ax-tab-panel">
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Статус Telegram-сессии</h2>
+              <p class="ax-surface-desc">Подключённый MTProto аккаунт юзербота (выделенный App ID)</p>
+            </div>
+          </div>
+          <div id="authStatusBox" style="margin-bottom:var(--spacing-4)"></div>
+          <div class="ax-grid-3">
+            <div class="ax-field"><label class="ax-label" for="authPhone">Телефон</label><input id="authPhone" class="ax-input" placeholder="+7777..."></div>
+            <div class="ax-field"><label class="ax-label" for="authCode">Код из Telegram</label><input id="authCode" class="ax-input tabular" placeholder="12345"></div>
+            <div class="ax-field"><label class="ax-label" for="authPass">Облачный пароль 2FA</label><input id="authPass" class="ax-input" type="password"></div>
+          </div>
+          <div class="ax-row" style="margin-top:var(--spacing-4)">
+            <button type="button" class="ax-btn outline" onclick="sendCode()">Отправить код</button>
+            <button type="button" class="ax-btn primary" onclick="verifyCode()">Подтвердить вход</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- APPEARANCE POPOVER (Meta Astryx Theme + Color Scheme) -->
+<div id="appearancePopover" popover="auto" aria-label="Настройки темы Meta Astryx">
+  <div class="ax-row" style="justify-content:space-between">
+    <strong style="font-size:0.875rem">Оформление Meta Astryx</strong>
+    <button type="button" class="ax-btn ghost sm" popovertarget="appearancePopover" popovertargetaction="hide" aria-label="Закрыть">✕</button>
+  </div>
+
+  <div class="ax-field">
+    <span class="ax-label">Цветовая схема</span>
+    <div class="ax-segmented" style="width:100%" role="radiogroup" aria-label="Цветовая схема">
+      <button type="button" class="ax-seg-btn" style="flex:1" data-scheme="system" onclick="setColorScheme('system')">Система</button>
+      <button type="button" class="ax-seg-btn" style="flex:1" data-scheme="light" onclick="setColorScheme('light')">Светлая</button>
+      <button type="button" class="ax-seg-btn" style="flex:1" data-scheme="dark" onclick="setColorScheme('dark')">Тёмная</button>
+    </div>
+    <small id="schemeSystemHint" style="font-size:0.72rem;color:var(--color-text-secondary)"></small>
+  </div>
+
+  <div class="ax-field">
+    <span class="ax-label">Официальная тема Astryx (@astryxdesign)</span>
+    <div class="ax-theme-grid" id="astryxThemeGrid">
+      <button type="button" class="ax-theme-opt" data-axtheme="neutral" onclick="setAstryxTheme('neutral')"><span class="ax-swatch" style="background:linear-gradient(135deg,#f1f1f1 50%,#1b1b1b 50%)"></span>Neutral</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="stone" onclick="setAstryxTheme('stone')"><span class="ax-swatch" style="background:linear-gradient(135deg,#f0f0f7 50%,#25252a 50%)"></span>Stone</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="matcha" onclick="setAstryxTheme('matcha')"><span class="ax-swatch" style="background:linear-gradient(135deg,#f0f0e0 50%,#3e481d 50%)"></span>Matcha</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="chocolate" onclick="setAstryxTheme('chocolate')"><span class="ax-swatch" style="background:linear-gradient(135deg,#fffcf7 50%,#8c5927 50%)"></span>Chocolate</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="butter" onclick="setAstryxTheme('butter')"><span class="ax-swatch" style="background:linear-gradient(135deg,#fdfbe4 50%,#225bff 50%)"></span>Butter</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="gothic" onclick="setAstryxTheme('gothic')"><span class="ax-swatch" style="background:linear-gradient(135deg,#101314 50%,#e8f1f6 50%)"></span>Gothic</button>
+      <button type="button" class="ax-theme-opt" data-axtheme="y2k" onclick="setAstryxTheme('y2k')"><span class="ax-swatch" style="background:linear-gradient(135deg,#cccffa 50%,#16182b 50%)"></span>Y2K</button>
+    </div>
+  </div>
+</div>
+
+<!-- LOGIN MODAL DIALOG -->
+<dialog id="loginDialog" class="ax-dialog" closedby="none" aria-labelledby="loginTitle">
+  <form onsubmit="event.preventDefault();doLogin();">
+    <div class="ax-dialog-body">
+      <div class="ax-row" style="gap:var(--spacing-3)">
+        <div class="ax-brand-mark" aria-hidden="true">S</div>
+        <div>
+          <h1 id="loginTitle" class="ax-dialog-title">Вход в Slavik Surface</h1>
+          <p class="ax-surface-desc" style="margin:2px 0 0">Доступ ограничен сетью Tailscale и токеном панели</p>
+        </div>
+      </div>
+      <div class="ax-field">
+        <label class="ax-label" for="tokenInput">Токен доступа (WEB_PANEL_TOKEN)</label>
+        <input id="tokenInput" class="ax-input" type="password" required autofocus placeholder="Вставь токен из .env">
+      </div>
+      <div id="loginErr" style="font-size:0.8125rem;color:var(--color-text-error);min-height:1.2em"></div>
+    </div>
+    <div class="ax-dialog-actions">
+      <button type="submit" class="ax-btn primary lg" style="width:100%">Войти в панель</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- CONFIRM MODAL DIALOG -->
+<dialog id="confirmDialog" class="ax-dialog" closedby="any" aria-labelledby="confirmTitle">
+  <div class="ax-dialog-body">
+    <h1 id="confirmTitle" class="ax-dialog-title">Подтверждение действия</h1>
+    <p id="confirmMsg" style="margin:0;color:var(--color-text-secondary)"></p>
+  </div>
+  <form method="dialog" class="ax-dialog-actions">
+    <button value="cancel" class="ax-btn outline" autofocus>Отмена</button>
+    <button value="confirm" id="confirmOkBtn" class="ax-btn destructive">Подтвердить</button>
+  </form>
+</dialog>
+
+<!-- PULSE VIEW MODAL DIALOG -->
+<dialog id="pulseDialog" class="ax-dialog" closedby="any" aria-labelledby="pulseTitle">
+  <div class="ax-dialog-body">
+    <h1 id="pulseTitle" class="ax-dialog-title">Пульс дня</h1>
+    <pre id="pulseContent" style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:0.875rem;line-height:1.5;color:var(--color-text-primary)"></pre>
+  </div>
+  <form method="dialog" class="ax-dialog-actions">
+    <button value="close" class="ax-btn primary" autofocus>Готово</button>
+  </form>
+</dialog>
+
+<!-- TOAST STACK & SR LIVE REGION -->
+<div id="toastRegion" role="region" aria-label="Уведомления"></div>
+<p class="sr-only">Системные уведомления панели</p>
+<div id="srAnnounce" class="sr-only" aria-live="polite"></div>
+
+<script>
+// Progressive enhancement fallback for <dialog closedby="any">
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutside = (e, d) => {
+    const r = d.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  document.querySelectorAll('dialog[closedby="any"]').forEach(d => {
+    let downOut = false;
+    d.addEventListener('pointerdown', e => { downOut = isOutside(e, d); });
+    d.addEventListener('pointerup', e => { if (downOut && isOutside(e, d)) d.close(); });
+  });
+}
+
+// ---- Theme & Color Scheme Engine (Meta Astryx + modern-web-guidance: dark-mode-toggle) ----
+const ASTRYX_LABELS = {
+  neutral: 'Neutral', stone: 'Stone', matcha: 'Matcha',
+  chocolate: 'Chocolate', butter: 'Butter', gothic: 'Gothic', y2k: 'Y2K'
+};
+
+function syncAppearanceUI() {
+  const storedScheme = (function(){ try { return localStorage.getItem('slavik_color_scheme'); } catch(e){ return null; } })();
+  const mode = (storedScheme === 'light' || storedScheme === 'dark') ? storedScheme : 'system';
+  const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  document.querySelectorAll('#appearancePopover [data-scheme]').forEach(b => {
+    const active = b.dataset.scheme === mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  const hint = document.getElementById('schemeSystemHint');
+  if (hint) hint.textContent = mode === 'system'
+    ? `Сейчас по системе: ${sysDark ? 'тёмная' : 'светлая'}`
+    : `Закреплена вручную (${mode === 'dark' ? 'тёмная' : 'светлая'})`;
+
+  const curTheme = document.documentElement.getAttribute('data-astryx-theme') || 'neutral';
+  document.querySelectorAll('#astryxThemeGrid [data-axtheme]').forEach(b => {
+    b.setAttribute('aria-pressed', b.dataset.axtheme === curTheme ? 'true' : 'false');
+  });
+  const lbl = document.getElementById('themeBtnLabel');
+  if (lbl) lbl.textContent = 'Astryx: ' + (ASTRYX_LABELS[curTheme] || curTheme);
+}
+
+function setColorScheme(mode) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  try {
+    if (mode === 'light' || mode === 'dark') {
+      localStorage.setItem('slavik_color_scheme', mode);
+      meta.content = mode;
+      document.documentElement.setAttribute('data-theme', mode);
+    } else {
+      localStorage.removeItem('slavik_color_scheme');
+      meta.content = 'light dark';
+      document.documentElement.removeAttribute('data-theme');
+    }
+  } catch (e) {}
+  syncAppearanceUI();
+}
+
+function setAstryxTheme(name) {
+  if (!ASTRYX_LABELS[name]) return;
+  document.getElementById('astryxThemeLink').href = `/static/astryx/theme-${name}.css`;
+  document.documentElement.setAttribute('data-astryx-theme', name);
+  try { localStorage.setItem('slavik_astryx_theme', name); } catch (e) {}
+  syncAppearanceUI();
+  toast(`Тема переключена на Meta Astryx · ${ASTRYX_LABELS[name]}`);
+}
+
+window.addEventListener('storage', (e) => {
+  if (e.key === 'slavik_color_scheme') {
+    const v = e.newValue;
+    setColorScheme(v === 'light' || v === 'dark' ? v : 'system');
+  }
+  if (e.key === 'slavik_astryx_theme' && e.newValue && ASTRYX_LABELS[e.newValue]) {
+    document.getElementById('astryxThemeLink').href = `/static/astryx/theme-${e.newValue}.css`;
+    document.documentElement.setAttribute('data-astryx-theme', e.newValue);
+    syncAppearanceUI();
+  }
+});
+
+// ---- State ----
+let MODELS = [];
+let PERSONAS = [];
+let CHATS = [];
+let DOSSIERS = [];
+let STICKERS = [];
+let VAULT = [];
+let CHAT_FILTER = 'all';
+let SB_HIST = [];
+
+const TAB_TITLES = {
+  dash: 'Обзор и диагностика кэша',
+  jobs: 'Фоновые арт-задания',
+  chats: 'Чаты, лимиты и активность',
+  sandbox: 'Песочница Славика',
+  dossiers: 'Люди чата (досье)',
+  stickers: 'Медиатека стикеров',
+  lore: 'Фандом-БД',
+  personas: 'Персоны и характер',
+  models: 'Модели, Visual QA и TTS',
+  subs: 'Подписки и тарифы',
+  auth: 'Telegram вход',
+};
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+
+// ---- Accessible Top-Layer Popover Toast (modern-web-guidance: persistent-toast-notifications) ----
+function toast(msg, tone = 'neutral') {
+  if (document.querySelector('dialog[open]')) {
+    document.getElementById('srAnnounce').textContent = msg;
+    return;
+  }
+  const region = document.getElementById('toastRegion');
+  const el = document.createElement('div');
+  const tid = 'toast_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  el.id = tid;
+  el.className = 'ax-toast';
+  el.setAttribute('popover', 'manual');
+  const dotColor = tone === 'error' ? 'var(--color-error)' : (tone === 'success' ? 'var(--color-success)' : 'var(--color-info)');
+  el.innerHTML = `<span style="width:8px;height:8px;border-radius:99px;background:${dotColor};flex-shrink:0"></span><span style="flex:1">${esc(msg)}</span><button type="button" class="ax-btn ghost sm" style="padding:0 5px;height:22px" popovertarget="${tid}" popovertargetaction="hide" aria-label="Закрыть уведомление">✕</button>`;
+  region.appendChild(el);
+  try { el.showPopover(); } catch (e) { el.classList.add(':popover-open'); }
+  if (typeof document.ariaNotify === 'function') {
+    try { document.ariaNotify(msg); } catch (e) {}
+  } else {
+    document.getElementById('srAnnounce').textContent = msg;
+  }
+
+  let timer = null;
+  const dismiss = () => {
+    if (el.contains(document.activeElement)) return;
+    try { el.hidePopover(); } catch (e) {}
+    setTimeout(() => el.remove(), 220);
+  };
+  const arm = () => { clearTimeout(timer); timer = setTimeout(dismiss, 3600); };
+  el.addEventListener('focusin', () => clearTimeout(timer));
+  el.addEventListener('focusout', arm);
+  el.addEventListener('toggle', (ev) => { if (ev.newState === 'closed') setTimeout(() => el.remove(), 200); });
+  arm();
+}
+
+// ---- Reusable Native Confirm Dialog ----
+function confirmAction(title, msg, okLabel = 'Подтвердить') {
+  return new Promise((resolve) => {
+    const dlg = document.getElementById('confirmDialog');
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmMsg').textContent = msg;
+    document.getElementById('confirmOkBtn').textContent = okLabel;
+    dlg.returnValue = '';
+    const onClose = () => {
+      const ok = dlg.returnValue === 'confirm';
+      dlg.returnValue = '';
+      dlg.removeEventListener('close', onClose);
+      resolve(ok);
+    };
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+  });
+}
+
+// ---- API Helper ----
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (res.status === 401 && url !== '/api/login') {
+    const dlg = document.getElementById('loginDialog');
+    if (!dlg.open) dlg.showModal();
+    throw new Error('Unauthorized');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+async function doLogin() {
+  const tok = document.getElementById('tokenInput').value.trim();
+  const errEl = document.getElementById('loginErr');
+  errEl.textContent = '';
+  try {
+    await api('/api/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
+    document.getElementById('loginDialog').close();
+    document.getElementById('tokenInput').value = '';
+    loadAll();
+  } catch (e) {
+    errEl.textContent = e.message || 'Неверный токен';
+  }
+}
+
+// ---- Navigation ----
+function toggleMobileNav(open) {
+  document.getElementById('sidebar').classList.toggle('drawer-open', open);
+  document.getElementById('drawerScrim').classList.toggle('open', open);
+}
+
+function openTab(id, btn) {
+  document.querySelectorAll('.ax-tab-panel').forEach(x => x.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  document.querySelectorAll('#sideNav .ax-nav-item').forEach(x => x.removeAttribute('aria-current'));
+  if (btn) btn.setAttribute('aria-current', 'page');
+  document.getElementById('topbarTitle').textContent = TAB_TITLES[id] || id;
+  toggleMobileNav(false);
+}
+
+function openChatSubtab(chatId, sub, btn) {
+  const card = document.getElementById('chatCard_' + chatId);
+  if (!card) return;
+  card.querySelectorAll('.ax-subpanel').forEach(p => p.classList.remove('active'));
+  const target = document.getElementById(`cs_${chatId}_${sub}`);
+  if (target) target.classList.add('active');
+  const seg = btn.parentElement;
+  seg.querySelectorAll('.ax-seg-btn').forEach(b => {
+    b.classList.remove('active');
+    b.setAttribute('aria-selected', 'false');
+  });
+  btn.classList.add('active');
+  btn.setAttribute('aria-selected', 'true');
+}
+
+function setChatFilter(f, btn) {
+  CHAT_FILTER = f;
+  btn.parentElement.querySelectorAll('.ax-seg-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderChats();
+}
+
+// ---- Load All Data ----
+async function loadAll(notify = false) {
+  const st = await api('/api/status');
+  const [md, ch, ps, au, sb, ds, sk, lr, mv] = await Promise.all([
+    api('/api/models'), api('/api/chats'), api('/api/personas'),
+    api('/api/audit'), api('/api/subscriptions'), api('/api/dossiers'), api('/api/stickers'), api('/api/lore'),
+    api('/api/media_vault'),
+  ]);
+  MODELS = md.models || [];
+  PERSONAS = ps.personas || [];
+  CHATS = ch.chats || [];
+  DOSSIERS = ds.dossiers || [];
+  STICKERS = sk.stickers || [];
+  VAULT = mv.items || [];
+
+  // Account status in sidebar
+  const dot = document.getElementById('statusDot');
+  dot.classList.toggle('online', !!st.tg_authorized);
+  document.getElementById('sideAccName').textContent = st.tg_authorized && st.me
+    ? `${st.me.first_name}${st.me.username ? ' @' + st.me.username : ''}`
+    : 'Не авторизован';
+  document.getElementById('sideAccSub').textContent = st.tg_authorized && st.me
+    ? `ID ${st.me.id} · ${st.settings?.chat_model?.split('/').pop() || 'LLM'}`
+    : 'Нужен вход в Telegram';
+
+  // Sidebar counters
+  document.getElementById('navJobsCount').textContent = (st.art_jobs || []).length;
+  document.getElementById('navChatsCount').textContent = CHATS.filter(c => c.enabled).length + '/' + CHATS.length;
+  document.getElementById('navDossiersCount').textContent = DOSSIERS.length;
+  document.getElementById('navStickersCount').textContent = STICKERS.length;
+  document.getElementById('navLoreCount').textContent = (lr.lore || []).length;
+
+  // KPI strip
+  const upM = Math.floor((st.uptime_sec || 0) / 60);
+  const hit = st.stats.cache_hit_pct || 0;
+  document.getElementById('statGrid').innerHTML = `
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Активные чаты</div>
+      <div class="ax-kpi-value">${st.stats.enabled_chats}</div>
+      <div class="ax-kpi-sub">Всего диалогов: ${CHATS.length}</div>
+    </div>
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Ответов за 24ч</div>
+      <div class="ax-kpi-value">${st.stats.replies_24h}</div>
+      <div class="ax-kpi-sub">Средний ответ: ${st.stats.avg_latency_ms_24h} мс</div>
+    </div>
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Промпт-кэш (24ч)</div>
+      <div class="ax-kpi-value">${hit}%</div>
+      <div class="ax-progress"><div class="ax-progress-fill ${hit >= 50 ? 'good' : ''}" style="width:${Math.min(100, hit)}%"></div></div>
+      <div class="ax-kpi-sub">${(st.stats.cached_tokens_24h || 0).toLocaleString()} из ${(st.stats.prompt_tokens_24h || 0).toLocaleString()} ток.</div>
+    </div>
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Всего токенов (24ч)</div>
+      <div class="ax-kpi-value">${(st.stats.prompt_tokens_24h + st.stats.completion_tokens_24h).toLocaleString()}</div>
+      <div class="ax-kpi-sub">Вывод: ${(st.stats.completion_tokens_24h || 0).toLocaleString()} ток.</div>
+    </div>
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Медиа / Фандом</div>
+      <div class="ax-kpi-value">${st.stats.stickers_count} / ${st.stats.lore_count}</div>
+      <div class="ax-kpi-sub">Досье людей: ${st.stats.dossiers_count}</div>
+    </div>
+    <div class="ax-kpi-cell">
+      <div class="ax-kpi-label">Аптайм сервиса</div>
+      <div class="ax-kpi-value">${Math.floor(upM / 60)}ч ${upM % 60}м</div>
+      <div class="ax-kpi-sub">Модель: ${esc((st.settings?.chat_model || '').split('/').pop())}</div>
+    </div>
+  `;
+
+  // Living Engine (Daily Life & Agenda)
+  const dl = st.daily_life || {};
+  document.getElementById('livingVibe').textContent = dl.date ? `${dl.date} (${dl.weekday || ''}) · Настрой: ${dl.vibe || 'ровный'}` : 'Ожидание генерации дня...';
+  document.getElementById('palaceBadge').textContent = `Дворец Памяти: ${st.stats.palace_count || 0} · Сейф: ${st.stats.media_vault_count || 0}`;
+  const blocksHtml = (dl.blocks || []).slice(0, 6).map(b => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><code class="tabular">${String(b.from_hour).padStart(2,'0')}:00–${String(b.to_hour).padStart(2,'0')}:00</code> ${esc(b.activity)} <small style="color:var(--color-text-secondary)">(${esc(b.mood || '')})</small></div>`).join('');
+  const agendaHtml = (st.agenda || []).slice(0, 6).map(a => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'neutral')}">${esc(a.status)}</span> <strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Запланированных фоллоу-апов пока нет.</div>';
+  document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:6px">Расписание дня Славика</div>${blocksHtml}</div><div><div class="ax-label" style="margin-bottom:6px">Мелочи дня и Agenda</div><div style="font-size:0.8125rem;margin-bottom:8px;color:var(--color-text-secondary)">${(dl.events || []).map(esc).join(' · ') || '—'}</div>${agendaHtml}</div>`;
+
+  // Models 24h table
+  document.getElementById('byModelBody').innerHTML = (st.stats.by_model || []).map(m => {
+    const pct = m.pt > 0 ? Math.round((m.cat / m.pt) * 100) : 0;
+    return `<tr>
+      <td data-label="Модель"><code>${esc(m.model)}</code></td>
+      <td data-label="Вызовы" class="tabular">${m.calls}</td>
+      <td data-label="Ввод" class="tabular">${m.pt.toLocaleString()}</td>
+      <td data-label="Кэш" class="tabular">${m.cat.toLocaleString()}</td>
+      <td data-label="Хит %"><span class="ax-badge ${pct >= 50 ? 'green' : (pct > 0 ? 'blue' : 'neutral')}">${pct}%</span></td>
+      <td data-label="Вывод" class="tabular">${m.ct.toLocaleString()}</td>
+      <td data-label="Ср. мс" class="tabular">${Math.round(m.avg_ms)} мс</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">За последние 24 часа вызовов моделей не было.</td></tr>';
+
+  // Audit table
+  document.getElementById('auditBody').innerHTML = (au.items || []).map(a => `<tr>
+    <td data-label="Время" class="tabular">${new Date(a.ts * 1000).toLocaleTimeString()}</td>
+    <td data-label="Тип"><span class="ax-badge ${a.error ? 'red' : 'neutral'}">${esc(a.kind)}</span></td>
+    <td data-label="Модель"><code>${esc(a.model)}</code></td>
+    <td data-label="Токены" class="tabular">${a.prompt_tokens} / <strong style="color:var(--color-text-success)">${a.cached_tokens || 0}</strong> / ${a.completion_tokens}</td>
+    <td data-label="Задержка" class="tabular">${a.latency_ms} мс</td>
+    <td data-label="Детали">${esc(a.error || a.summary)}</td>
+  </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Журнал пока пуст.</td></tr>';
+
+  // Active IPython REPL Sandbox sessions
+  document.getElementById('replBody').innerHTML = (st.sandbox_sessions || []).map(s => `<tr>
+    <td data-label="Чат" class="tabular"><code>${s.chat_id}</code></td>
+    <td data-label="Контейнер"><code>${esc(s.container)}</code> <span class="ax-badge ${s.alive ? 'green' : 'red'}">${s.alive ? 'live' : 'stopped'}</span></td>
+    <td data-label="Запусков" class="tabular">${s.exec_count}</td>
+    <td data-label="Простой" class="tabular">${s.idle_sec} с</td>
+    <td data-label="Переменные">${(s.vars || []).slice(0, 8).map(v => `<code>${esc(v)}</code>`).join(' ') || '—'}</td>
+    <td data-label="Файлы">${(s.files || []).slice(0, 6).map(f => `<code>${esc(f)}</code>`).join(' ') || '—'}</td>
+    <td data-label="Действия">
+      <div class="ax-row" style="flex-wrap:nowrap">
+        <button type="button" class="ax-btn outline sm" onclick="resetRepl(${s.chat_id},0)">Рестарт</button>
+        <button type="button" class="ax-btn destructive sm" onclick="resetRepl(${s.chat_id},1)">Сброс + файлы</button>
+      </div>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Контейнеры IPython запускаются автоматически при первом вызове python_repl в чате (в простое 0 МБ RAM).</td></tr>';
+
+  // Art Jobs table
+  document.getElementById('jobsBody').innerHTML = (st.art_jobs || []).map(j => `<tr>
+    <td data-label="ID"><code>${esc(j.job_id)}</code></td>
+    <td data-label="Чат" class="tabular"><code>${j.chat_id}</code></td>
+    <td data-label="Автор">${esc(j.user_name)}</td>
+    <td data-label="Запрос">${esc(j.raw_request)}</td>
+    <td data-label="Модель"><code>${esc(j.model)}</code></td>
+    <td data-label="Рефы" class="tabular">${j.refs_count}</td>
+    <td data-label="Visual QA"><span class="ax-badge ${j.qa_verdict === 'OK' ? 'green' : 'yellow'}">${esc(j.qa_verdict || '—')}</span></td>
+    <td data-label="Статус"><span class="ax-badge ${j.status === 'done' ? 'green' : (j.status === 'failed' ? 'red' : 'blue')}">${esc(j.status)}</span> ${esc(j.error)}</td>
+  </tr>`).join('') || '<tr><td colspan="8" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Фоновых арт-заданий пока не запускалось.</td></tr>';
+
+  // Auth status
+  document.getElementById('authStatusBox').innerHTML = st.tg_authorized && st.me
+    ? `<span class="ax-badge green">АВТОРИЗОВАН</span> <strong style="margin-left:8px">${esc(st.me.first_name)}</strong> (@${esc(st.me.username || 'нет')}, <code>${st.me.id}</code>)`
+    : `<span class="ax-badge red">НЕ АВТОРИЗОВАН</span>`;
+
+  // Global Settings dropdowns
+  const fillSel = (id, cur, allowEmpty = false) => {
+    const el = document.getElementById(id);
+    const opts = (allowEmpty ? [''] : []).concat(MODELS);
+    if (cur && !opts.includes(cur)) opts.push(cur);
+    el.innerHTML = opts.map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(m || '(по умолчанию)')}</option>`).join('');
+  };
+  const cfg = st.settings || {};
+  fillSel('setChatModel', cfg.chat_model || 'opencode-go/glm-5.3-flash');
+  fillSel('setAuxModel', cfg.aux_model || 'opencode-go/deepseek-v4.1-flash');
+  fillSel('setImgModel', cfg.image_model || 'gpt-image-2.6');
+  fillSel('sbModel', '', true);
+  document.getElementById('setEffort').value = cfg.reasoning_effort || 'low';
+  document.getElementById('setTtsProv').value = cfg.tts_provider || 'edge';
+  document.getElementById('setTtsVoice').value = cfg.tts_voice || 'ru-RU-DmitryNeural';
+  document.getElementById('setAliases').value = cfg.trigger_aliases || '';
+  document.getElementById('setArtStyle').value = cfg.art_style_prefix || '';
+  document.getElementById('setVqa').checked = (cfg.visual_qa_enabled || '1') === '1';
+  document.getElementById('setWebRefs').checked = (cfg.web_refs_enabled || '1') === '1';
+  document.getElementById('sbPersona').innerHTML = PERSONAS.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+
+  // Render dynamic lists
+  renderChats();
+  renderDossiers();
+  renderStickers();
+  renderVault();
+
+  // Personas list
+  document.getElementById('personasList').innerHTML = PERSONAS.map(p => `
+    <div class="ax-surface" style="padding:var(--spacing-4)">
+      <div class="ax-row" style="justify-content:space-between">
+        <div>
+          <strong>${esc(p.name)}</strong> <code style="margin-left:6px">${esc(p.id)}</code>
+          <div class="ax-surface-desc">${esc(p.description)} · temp=${p.temperature} · burst=${p.max_burst}</div>
+        </div>
+        <button type="button" class="ax-btn outline" onclick='loadPersonaForm(${JSON.stringify(p)})'>Редактировать</button>
+      </div>
+    </div>`).join('');
+
+  // Subscriptions table
+  document.getElementById('subsBody').innerHTML = (sb.subscriptions || []).map(s => `<tr>
+    <td data-label="Чат" class="tabular"><code>${s.chat_id}</code></td>
+    <td data-label="Пользователь">${esc(s.display_name || s.username || s.user_id)} (<code>${s.user_id}</code>)</td>
+    <td data-label="Тариф"><span class="ax-badge purple">${esc(s.tier.toUpperCase())}</span></td>
+    <td data-label="Бонусы" class="tabular">сообщ: ${s.bonus_msg}, арты: ${s.bonus_art}</td>
+  </tr>`).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Пока все участники на тарифе FREE.</td></tr>';
+
+  // Fandom Lore list
+  document.getElementById('loreList').innerHTML = (lr.lore || []).map(l => `
+    <div class="ax-surface" style="padding:var(--spacing-4)">
+      <div class="ax-row" style="justify-content:space-between;align-items:flex-start">
+        <div class="ax-row" style="align-items:flex-start;gap:var(--spacing-3);flex:1;min-width:200px">
+          ${l.image_path ? `<img src="/api/lore/${encodeURIComponent(l.slug)}/image" alt="${esc(l.title)}" style="width:56px;height:56px;object-fit:cover;border-radius:var(--radius-element);border:1px solid var(--color-border)">` : ''}
+          <div>
+            <strong>${esc(l.title)}</strong> <code style="margin-left:6px">${esc(l.slug)}</code>
+            <div class="ax-surface-desc">Ключи: ${esc(l.aliases || '—')}</div>
+            <p style="margin:var(--spacing-2) 0 0;font-size:0.8125rem">${esc(l.content)}</p>
+          </div>
+        </div>
+        <button type="button" class="ax-btn destructive sm" onclick="delLore('${esc(l.slug)}')">Удалить</button>
+      </div>
+    </div>`).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Фандом-БД пока пуста — добавь первую карточку выше.</span></div></div>';
+
+  if (notify) toast('Данные обновлены', 'success');
+}
+
+// ---- Render Chats with Astryx Sub-Tabs & Today Activity Table ----
+function renderChats() {
+  const q = (document.getElementById('chatFilterInput')?.value || '').trim().toLowerCase();
+  const filtered = CHATS.filter(c => {
+    if (CHAT_FILTER === 'enabled' && !c.enabled) return false;
+    if (CHAT_FILTER === 'group' && c.chat_type === 'dm') return false;
+    if (CHAT_FILTER === 'dm' && c.chat_type !== 'dm') return false;
+    if (q && !(String(c.title || '').toLowerCase().includes(q) || String(c.chat_id).includes(q))) return false;
+    return true;
+  });
+
+  const sorted = filtered.slice().sort((a, b) => (b.enabled - a.enabled) || String(a.title || '').localeCompare(String(b.title || '')));
+
+  document.getElementById('chatsList').innerHTML = sorted.map(c => {
+    const act = c.activity || { users: [], chat_budget: { msg_used: 0, art_used: 0 }, dynamic_active: false, active_users_5h: 0, budget_pct: 0 };
+    const actRows = (act.users || []).map(u => `<tr>
+      <td data-label="Участник"><strong>${esc(u.name)}</strong><br><small style="color:var(--color-text-secondary)">ID ${u.user_id} · ${esc(u.tier.toUpperCase())}</small></td>
+      <td data-label="Исп." class="tabular">${u.msg_used} <small style="color:var(--color-text-secondary)">(${u.art_used} арт)</small></td>
+      <td data-label="Бонус" class="tabular">${u.bonus_msg >= 0 ? '+' : ''}${u.bonus_msg}</td>
+      <td data-label="Доступно" class="tabular">${u.total_available}</td>
+      <td data-label="Осталось" class="tabular">${u.remaining}</td>
+      <td data-label="Статус"><span class="ax-badge ${u.remaining > 0 ? 'green' : 'red'}">${esc(u.status)}</span></td>
+      <td data-label="Действия">
+        <div class="ax-row" style="flex-wrap:nowrap">
+          <input id="an_${c.chat_id}_${u.user_id}" class="ax-input sm tabular" type="number" value="5" style="width:62px">
+          <button type="button" class="ax-btn secondary sm" onclick="actUser(${c.chat_id},${u.user_id},'add')">± Доб.</button>
+          <button type="button" class="ax-btn outline sm" onclick="actUser(${c.chat_id},${u.user_id},'set')">Задать</button>
+          <button type="button" class="ax-btn destructive sm" onclick="actUser(${c.chat_id},${u.user_id},'reset')">Сброс</button>
+        </div>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-4)">Сегодня в этом чате ещё не было обращений к Славику.</td></tr>';
+
+    const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+
+    return `
+    <article class="ax-chat-item" id="chatCard_${c.chat_id}">
+      <div class="ax-chat-header">
+        <div class="ax-chat-meta">
+          <strong style="font-size:0.9375rem">${esc(c.title || c.chat_id)}</strong>
+          <code class="tabular">${c.chat_id}</code>
+          <span class="ax-badge ${c.enabled ? 'green' : 'neutral'}">${c.enabled ? 'Включён' : 'Выкл'}</span>
+          <span class="ax-badge ${act.dynamic_active ? 'yellow' : 'neutral'}">${act.dynamic_active ? 'Динамика активна' : `Динамика: ${c.dynamic_limits_enabled ? 'вкл' : 'выкл'}`}</span>
+          <span class="ax-badge blue tabular">Бюджет: ${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} · арт ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'}</span>
+        </div>
+        <div class="ax-row">
+          <label class="ax-switch-label" style="padding:4px 10px">
+            <input type="checkbox" role="switch" class="ax-switch" ${c.enabled ? 'checked' : ''} onchange="toggleChat(${c.chat_id}, this.checked ? 1 : 0)">
+            <span>${c.enabled ? 'Активен' : 'Пауза'}</span>
+          </label>
+          <button type="button" class="ax-btn outline sm" onclick="pulseChat(${c.chat_id})">Пульс дня</button>
+          <button type="button" class="ax-btn destructive sm" onclick="resetChat(${c.chat_id})">Сбросить контекст</button>
+        </div>
+      </div>
+
+      <div class="ax-chat-body">
+        <div class="ax-row" style="justify-content:space-between;margin-bottom:var(--spacing-4)">
+          <div class="ax-segmented" role="tablist">
+            <button type="button" class="ax-seg-btn active" aria-selected="true" onclick="openChatSubtab(${c.chat_id},'limits',this)">Лимиты и динамика</button>
+            <button type="button" class="ax-seg-btn" aria-selected="false" onclick="openChatSubtab(${c.chat_id},'models',this)">Модели (6 ролей) и голос</button>
+            <button type="button" class="ax-seg-btn" aria-selected="false" onclick="openChatSubtab(${c.chat_id},'rights',this)">Права и заметка</button>
+            <button type="button" class="ax-seg-btn" aria-selected="false" onclick="openChatSubtab(${c.chat_id},'activity',this)">Активность сегодня (${(act.users || []).length})</button>
+          </div>
+          <button type="button" class="ax-btn primary sm" onclick="saveChat(${c.chat_id})">Сохранить чат</button>
+        </div>
+
+        <!-- Subtab 1: Limits & Dynamic -->
+        <div id="cs_${c.chat_id}_limits" class="ax-subpanel active">
+          <div class="ax-grid-4">
+            <div class="ax-field"><label class="ax-label">Бюджет чата/день (0=∞)</label><input class="ax-input sm tabular" type="number" id="cdm_${c.chat_id}" value="${c.daily_msg_limit}"></div>
+            <div class="ax-field"><label class="ax-label">Бюджет артов/день</label><input class="ax-input sm tabular" type="number" id="cda_${c.chat_id}" value="${c.daily_art_limit}"></div>
+            <div class="ax-field"><label class="ax-label">Лимит юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cudm_${c.chat_id}" value="${c.user_daily_msg_limit ?? 8}"></div>
+            <div class="ax-field"><label class="ax-label">Артов юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cuda_${c.chat_id}" value="${c.user_daily_art_limit ?? 2}"></div>
+            <div class="ax-field"><label class="ax-label">Кулдаун артов (сек)</label><input class="ax-input sm tabular" type="number" id="cacd_${c.chat_id}" value="${c.art_cooldown_sec ?? 25}"></div>
+            <div class="ax-field"><label class="ax-label">Динамика: юзеров за 5ч</label><input class="ax-input sm tabular" type="number" id="cdthr_${c.chat_id}" value="${c.dynamic_active_users_threshold ?? 4}"></div>
+            <div class="ax-field"><label class="ax-label">Динамика: порог бюджета %</label><input class="ax-input sm tabular" type="number" id="cdpct_${c.chat_id}" value="${c.dynamic_chat_budget_pct ?? 60}"></div>
+            <div class="ax-field"><label class="ax-label">Часы работы (напр. 09-23)</label><input class="ax-input sm tabular" id="chrs_${c.chat_id}" value="${esc(c.active_hours || '')}" placeholder="круглосуточно"></div>
+          </div>
+          <div class="ax-grid-2" style="margin-top:var(--spacing-3)">
+            <div class="ax-field"><label class="ax-label">Свой текст заглушки при исчерпании лимита</label><input class="ax-input sm" id="cstub_${c.chat_id}" value="${esc(c.limit_stub_text || '')}" placeholder="Пусто = стандартная фраза Славика"></div>
+            <div class="ax-field"><label class="ax-label">Шанс спонтанного сообщения (0.01–0.2)</label><input class="ax-input sm tabular" type="number" step="0.01" min="0" max="1" id="cspch_${c.chat_id}" value="${c.spontaneous_chance ?? 0.03}"></div>
+          </div>
+        </div>
+
+        <!-- Subtab 2: 6 Model Roles & Voice -->
+        <div id="cs_${c.chat_id}_models" class="ax-subpanel">
+          <div class="ax-grid-4">
+            <div class="ax-field"><label class="ax-label">Персона</label><select class="ax-select sm" id="cp_${c.chat_id}">${pOpts}</select></div>
+            <div class="ax-field"><label class="ax-label">Модель: Чат</label><input class="ax-input sm" id="cm_${c.chat_id}" value="${esc(c.model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Модель: Обвязка / Память</label><input class="ax-input sm" id="caux_${c.chat_id}" value="${esc(c.aux_model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Модель: Зрение / QA</label><input class="ax-input sm" id="cvis_${c.chat_id}" value="${esc(c.vision_model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Модель: Аудио / Голос</label><input class="ax-input sm" id="caud_${c.chat_id}" value="${esc(c.audio_model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Модель: Промпт-мастер</label><input class="ax-input sm" id="csup_${c.chat_id}" value="${esc(c.supervisor_model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Модель: Картинки</label><input class="ax-input sm" id="cimg_${c.chat_id}" value="${esc(c.image_model_override || '')}" placeholder="наследует глобал"></div>
+            <div class="ax-field"><label class="ax-label">Голос чата (Edge / Fish ID)</label><input class="ax-input sm" id="cvov_${c.chat_id}" value="${esc(c.voice_override || '')}" placeholder="наследует глобал"></div>
+          </div>
+        </div>
+
+        <!-- Subtab 3: Rights & Note -->
+        <div id="cs_${c.chat_id}_rights" class="ax-subpanel">
+          <div class="ax-row" style="margin-bottom:var(--spacing-3)">
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cdyn_${c.chat_id}" ${c.dynamic_limits_enabled ? 'checked' : ''}> Динам. лимиты</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cart_${c.chat_id}" ${c.allow_art ? 'checked' : ''}> Генерация артов</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cvoc_${c.chat_id}" ${c.allow_voice ? 'checked' : ''}> Голосовые</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cstk_${c.chat_id}" ${c.allow_stickers ? 'checked' : ''}> Стикеры</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csav_${c.chat_id}" ${c.allow_user_save_stickers ? 'checked' : ''}> Юзеры сохр. стикеры</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cspon_${c.chat_id}" ${c.allow_spontaneous ? 'checked' : ''}> Спонтанные реплики</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbx_${c.chat_id}" ${c.allow_sandbox !== 0 ? 'checked' : ''}> Песочница Python REPL</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbxo_${c.chat_id}" ${c.sandbox_owner_only ? 'checked' : ''}> REPL только владельцу</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="ctypo_${c.chat_id}" ${c.human_typos ? 'checked' : ''}> Живые опечатки</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cdel_${c.chat_id}" ${c.allow_deletion_react !== 0 ? 'checked' : ''}> Реакция на удаления</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cpro_${c.chat_id}" ${c.allow_proactive ? 'checked' : ''}> Проактивные пинги</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cnsfw_${c.chat_id}" ${c.allow_nsfw ? 'checked' : ''}> NSFW</label>
+          </div>
+          <div class="ax-field">
+            <label class="ax-label">Особые правила / заметка для этого чата</label>
+            <input class="ax-input" id="cn_${c.chat_id}" value="${esc(c.custom_note || '')}" placeholder="Например: локальные мемы чата, запрещённые темы, стиль обращения...">
+          </div>
+        </div>
+
+        <!-- Subtab 4: Today Activity Table -->
+        <div id="cs_${c.chat_id}_activity" class="ax-subpanel">
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Активность участников за сегодня">
+            <table class="ax-table stackable">
+              <thead><tr><th>Участник</th><th>Исп.</th><th>Бонус</th><th>Доступно</th><th>Осталось</th><th>Статус</th><th>Управление квотой</th></tr></thead>
+              <tbody>${actRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </article>`;
+  }).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Подходящих чатов не найдено. Нажми «Синхронизировать диалоги TG».</span></div></div>';
+}
+
+function renderDossiers() {
+  const q = (document.getElementById('dossierFilterInput')?.value || '').trim().toLowerCase();
+  const list = DOSSIERS.filter(d => !q || `${d.display_name} ${d.username} ${(d.facts || []).join(' ')}`.toLowerCase().includes(q));
+  document.getElementById('dossiersList').innerHTML = list.map(d => `
+    <div class="ax-surface">
+      <div class="ax-row" style="justify-content:space-between;margin-bottom:var(--spacing-3)">
+        <div>
+          <strong>${esc(d.display_name || d.user_id)}</strong>
+          <span style="color:var(--color-text-secondary);margin-left:6px">@${esc(d.username || 'без_юзернейма')}</span>
+          <code class="tabular" style="margin-left:6px">${d.user_id}</code>
+        </div>
+        <div class="ax-row">
+          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${d.user_id},'${esc(d.display_name)}','${esc(d.username)}')">Сохранить</button>
+          <button type="button" class="ax-btn destructive sm" onclick="delDossier(${d.user_id})">Удалить</button>
+        </div>
+      </div>
+      <textarea id="df_${d.user_id}" class="ax-textarea" style="min-height:76px">${esc((d.facts || []).join('\n'))}</textarea>
+    </div>`).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Досье наполняются автоматически по мере общения в чатах.</span></div></div>';
+}
+
+function renderStickers() {
+  const q = (document.getElementById('stickerFilterInput')?.value || '').trim().toLowerCase();
+  const list = STICKERS.filter(s => !q || `${s.pack_short} ${s.pack_title} ${s.description} ${s.mood_tags}`.toLowerCase().includes(q));
+  document.getElementById('stickersBody').innerHTML = list.map(s => `<tr>
+    <td data-label="Эмодзи" style="font-size:1.25rem">${esc(s.alt_emoji || '·')}</td>
+    <td data-label="Пак"><code>${esc(s.pack_short)}</code><br><small style="color:var(--color-text-secondary)">${esc(s.pack_title)}</small></td>
+    <td data-label="Описание">
+      <input id="sd_${s.doc_id}" class="ax-input sm" value="${esc(s.description)}">
+      <input id="sm_${s.doc_id}" class="ax-input sm" value="${esc(s.mood_tags)}" style="margin-top:4px" placeholder="Теги эмоций">
+    </td>
+    <td data-label="Исп." class="tabular">${s.use_count}</td>
+    <td data-label="Статус"><span class="ax-badge ${s.approved ? 'green' : 'red'}">${s.approved ? 'Активен' : 'Выкл'}</span></td>
+    <td data-label="Действия">
+      <div class="ax-row" style="flex-wrap:nowrap">
+        <button type="button" class="ax-btn primary sm" onclick="saveSticker(${s.doc_id},${s.approved ? 1 : 0})">Сохр.</button>
+        <button type="button" class="ax-btn outline sm" onclick="saveSticker(${s.doc_id},${s.approved ? 0 : 1})">${s.approved ? 'Выкл' : 'Вкл'}</button>
+      </div>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Стикеров по фильтру не найдено.</td></tr>';
+}
+
+function renderVault() {
+  const q = (document.getElementById('vaultFilterInput')?.value || '').trim().toLowerCase();
+  const list = VAULT.filter(v => !q || `${v.title} ${v.tags} ${v.note} ${v.vision_desc} ${v.media_kind}`.toLowerCase().includes(q));
+  document.getElementById('vaultBody').innerHTML = list.map(v => {
+    const isImg = (v.mime_type || '').startsWith('image/');
+    const thumb = isImg
+      ? `<img src="/api/media_vault/${v.id}/file" alt="${esc(v.title)}" style="width:52px;height:52px;object-fit:cover;border-radius:var(--radius-inner);border:1px solid var(--color-border)">`
+      : `<span class="ax-badge blue">${esc(v.media_kind)}</span>`;
+    return `<tr>
+      <td data-label="Превью">${thumb}</td>
+      <td data-label="Данные">
+        <input id="vt_${v.id}" class="ax-input sm" value="${esc(v.title)}" placeholder="Название">
+        <input id="vg_${v.id}" class="ax-input sm" value="${esc(v.tags)}" style="margin-top:4px" placeholder="Теги">
+        <div class="ax-surface-desc">ID #${v.id} · ${esc(v.vision_desc || v.note || '')}</div>
+      </td>
+      <td data-label="Тип"><span class="ax-badge neutral">${esc(v.media_kind)}</span></td>
+      <td data-label="Исп." class="tabular">${v.use_count}</td>
+      <td data-label="Действия">
+        <div class="ax-row" style="flex-wrap:nowrap">
+          <button type="button" class="ax-btn primary sm" onclick="saveVault(${v.id})">Сохр.</button>
+          <button type="button" class="ax-btn destructive sm" onclick="delVault(${v.id})">Удалить</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Медиа-сейф пока пуст. Ответь в чате на фото/гифку/видео словами «славик сохрани это» или попроси Славика сохранить мем.</td></tr>';
+}
+
+async function saveVault(id) {
+  await api('/api/media_vault/' + id, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      title: document.getElementById('vt_' + id).value,
+      tags: document.getElementById('vg_' + id).value,
+      note: '',
+    }),
+  });
+  toast('Медиа-сейф обновлён', 'success');
+  loadAll();
+}
+
+async function delVault(id) {
+  const ok = await confirmAction('Удалить из медиа-сейфа?', 'Файл и запись будут удалены с диска.', 'Удалить');
+  if (!ok) return;
+  await api('/api/media_vault/' + id, { method: 'DELETE' });
+  toast('Удалено из медиа-сейфа', 'success');
+  loadAll();
+}
+
+async function resetRepl(chatId, wipe) {
+  const ok = await confirmAction(
+    wipe ? 'Сбросить песочницу и файлы?' : 'Перезапустить IPython-песочницу?',
+    wipe ? 'Контейнер и все файлы в /workspace этого чата будут удалены.' : 'Переменные в памяти сбросятся, файлы в /workspace сохранятся.',
+    'Выполнить'
+  );
+  if (!ok) return;
+  await api(`/api/sandbox/reset/${chatId}?wipe=${wipe}`, { method: 'POST' });
+  toast('Песочница перезапущена', 'success');
+  loadAll();
+}
+
+// ---- Actions ----
+async function syncChats() {
+  const r = await api('/api/chats/sync', { method: 'POST' });
+  toast(`Синхронизировано диалогов: ${r.count}`, 'success');
+  loadAll();
+}
+
+async function toggleChat(id, en) {
+  await api('/api/chats/' + id, { method: 'PATCH', body: JSON.stringify({ enabled: en }) });
+  toast(en ? 'Чат включён' : 'Чат поставлен на паузу', 'success');
+  loadAll();
+}
+
+async function actUser(cid, uid, action) {
+  const val = +(document.getElementById(`an_${cid}_${uid}`)?.value || 0);
+  await api(`/api/chats/${cid}/activity`, { method: 'POST', body: JSON.stringify({ user_id: uid, action, value: val }) });
+  toast('Лимит участника обновлён', 'success');
+  loadAll();
+}
+
+async function saveChat(id) {
+  await api('/api/chats/' + id, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      persona_id: document.getElementById('cp_' + id).value,
+      daily_msg_limit: +document.getElementById('cdm_' + id).value,
+      daily_art_limit: +document.getElementById('cda_' + id).value,
+      user_daily_msg_limit: +document.getElementById('cudm_' + id).value,
+      user_daily_art_limit: +document.getElementById('cuda_' + id).value,
+      art_cooldown_sec: +document.getElementById('cacd_' + id).value,
+      dynamic_active_users_threshold: +document.getElementById('cdthr_' + id).value,
+      dynamic_chat_budget_pct: +document.getElementById('cdpct_' + id).value,
+      active_hours: document.getElementById('chrs_' + id).value.trim(),
+      limit_stub_text: document.getElementById('cstub_' + id).value.trim(),
+      spontaneous_chance: +document.getElementById('cspch_' + id).value,
+      model_override: document.getElementById('cm_' + id).value.trim(),
+      aux_model_override: document.getElementById('caux_' + id).value.trim(),
+      vision_model_override: document.getElementById('cvis_' + id).value.trim(),
+      audio_model_override: document.getElementById('caud_' + id).value.trim(),
+      supervisor_model_override: document.getElementById('csup_' + id).value.trim(),
+      image_model_override: document.getElementById('cimg_' + id).value.trim(),
+      voice_override: document.getElementById('cvov_' + id).value.trim(),
+      dynamic_limits_enabled: document.getElementById('cdyn_' + id).checked ? 1 : 0,
+      allow_art: document.getElementById('cart_' + id).checked ? 1 : 0,
+      allow_voice: document.getElementById('cvoc_' + id).checked ? 1 : 0,
+      allow_stickers: document.getElementById('cstk_' + id).checked ? 1 : 0,
+      allow_user_save_stickers: document.getElementById('csav_' + id).checked ? 1 : 0,
+      allow_spontaneous: document.getElementById('cspon_' + id).checked ? 1 : 0,
+      allow_sandbox: document.getElementById('csbx_' + id).checked ? 1 : 0,
+      sandbox_owner_only: document.getElementById('csbxo_' + id).checked ? 1 : 0,
+      human_typos: document.getElementById('ctypo_' + id).checked ? 1 : 0,
+      allow_deletion_react: document.getElementById('cdel_' + id).checked ? 1 : 0,
+      allow_proactive: document.getElementById('cpro_' + id).checked ? 1 : 0,
+      allow_nsfw: document.getElementById('cnsfw_' + id).checked ? 1 : 0,
+      custom_note: document.getElementById('cn_' + id).value,
+    }),
+  });
+  toast('Настройки чата сохранены', 'success');
+  loadAll();
+}
+
+async function resetChat(id) {
+  const ok = await confirmAction('Очистить контекст чата?', 'История буфера сообщений и сжатая выжимка для этого чата будут очищены.', 'Очистить');
+  if (!ok) return;
+  await api('/api/chats/' + id + '/reset', { method: 'POST' });
+  toast('Контекст чата очищен', 'success');
+  loadAll();
+}
+
+async function pulseChat(id) {
+  toast('Собираю пульс дня...');
+  try {
+    const r = await api('/api/chats/' + id + '/pulse', { method: 'POST' });
+    document.getElementById('pulseContent').textContent = r.pulse || 'Нет новых сообщений для пульса.';
+    document.getElementById('pulseDialog').showModal();
+    loadAll();
+  } catch (e) {
+    toast('Ошибка пульса: ' + e.message, 'error');
+  }
+}
+
+function loadPersonaForm(p) {
+  document.getElementById('pId').value = p.id;
+  document.getElementById('pName').value = p.name;
+  document.getElementById('pDesc').value = p.description;
+  document.getElementById('pTemp').value = p.temperature;
+  document.getElementById('pBurst').value = p.max_burst;
+  document.getElementById('pPrompt').value = p.system_prompt;
+  document.getElementById('pPrompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+async function savePersona() {
+  await api('/api/personas', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: document.getElementById('pId').value.trim(),
+      name: document.getElementById('pName').value.trim(),
+      description: document.getElementById('pDesc').value.trim(),
+      temperature: +document.getElementById('pTemp').value,
+      max_burst: +document.getElementById('pBurst').value,
+      system_prompt: document.getElementById('pPrompt').value,
+    }),
+  });
+  toast('Персона сохранена', 'success');
+  loadAll();
+}
+
+async function saveSettings() {
+  await api('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({
+      values: {
+        chat_model: document.getElementById('setChatModel').value,
+        aux_model: document.getElementById('setAuxModel').value,
+        image_model: document.getElementById('setImgModel').value,
+        reasoning_effort: document.getElementById('setEffort').value,
+        tts_provider: document.getElementById('setTtsProv').value,
+        tts_voice: document.getElementById('setTtsVoice').value,
+        trigger_aliases: document.getElementById('setAliases').value,
+        art_style_prefix: document.getElementById('setArtStyle').value,
+        visual_qa_enabled: document.getElementById('setVqa').checked ? '1' : '0',
+        web_refs_enabled: document.getElementById('setWebRefs').checked ? '1' : '0',
+      },
+    }),
+  });
+  toast('Глобальные настройки сохранены', 'success');
+  loadAll();
+}
+
+async function searchFish() {
+  const q = document.getElementById('fishQ').value.trim();
+  const box = document.getElementById('fishRes');
+  box.innerHTML = '<div style="color:var(--color-text-secondary);padding:var(--spacing-2)">Поиск в каталоге Fish Audio...</div>';
+  try {
+    const r = await api('/api/fish/search?q=' + encodeURIComponent(q));
+    box.innerHTML = (r.items || []).map(it => `
+      <div style="padding:var(--spacing-3) 0;border-bottom:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;gap:var(--spacing-3)">
+        <div style="min-width:0">
+          <strong>${esc(it.title)}</strong> <code style="margin-left:6px">${esc(it.voice_id)}</code>
+          <span class="ax-badge neutral tabular" style="margin-left:6px">${it.uses.toLocaleString()} исп.</span>
+          <div class="ax-surface-desc">${esc(it.description || '')}</div>
+        </div>
+        <button type="button" class="ax-btn outline sm" onclick="pickFishVoice('${esc(it.voice_id)}')">Выбрать</button>
+      </div>`).join('') || '<div style="color:var(--color-text-secondary)">Голосов по этому запросу не найдено.</div>';
+  } catch (e) {
+    box.innerHTML = `<div style="color:var(--color-text-error)">Ошибка поиска: ${esc(e.message)}</div>`;
+  }
+}
+
+function pickFishVoice(vid) {
+  document.getElementById('setTtsProv').value = 'fish';
+  document.getElementById('setTtsVoice').value = vid;
+  toast('Voice ID подставлен — нажми «Сохранить настройки»');
+}
+
+async function saveSub() {
+  await api('/api/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify({
+      chat_id: +document.getElementById('subChat').value,
+      user_id: +document.getElementById('subUser').value,
+      tier: document.getElementById('subTier').value,
+      days: +document.getElementById('subDays').value,
+      bonus_msg: +document.getElementById('subBM').value,
+      bonus_art: +document.getElementById('subBA').value,
+    }),
+  });
+  toast('Подписка сохранена', 'success');
+  loadAll();
+}
+
+async function saveDossier(uid, dn, un) {
+  const facts = document.getElementById('df_' + uid).value.split('\n').map(x => x.trim()).filter(Boolean);
+  await api('/api/dossiers/' + uid, { method: 'POST', body: JSON.stringify({ display_name: dn, username: un, facts }) });
+  toast('Досье сохранено', 'success');
+}
+
+async function delDossier(uid) {
+  const ok = await confirmAction('Удалить досье?', 'Все накопленные факты об этом участнике будут удалены.', 'Удалить');
+  if (!ok) return;
+  await api('/api/dossiers/' + uid, { method: 'DELETE' });
+  toast('Досье удалено', 'success');
+  loadAll();
+}
+
+async function seedStickers() {
+  toast('Загружаю 7 паков Славика...');
+  const r = await api('/api/stickers/seed', { method: 'POST' });
+  toast(`Загружено стикеров: ${r.added}`, 'success');
+  loadAll();
+}
+
+async function saveSticker(id, appr) {
+  await api('/api/stickers/' + id, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      description: document.getElementById('sd_' + id).value,
+      mood_tags: document.getElementById('sm_' + id).value,
+      approved: appr,
+    }),
+  });
+  toast('Стикер обновлён', 'success');
+  loadAll();
+}
+
+async function saveLore() {
+  await api('/api/lore', {
+    method: 'POST',
+    body: JSON.stringify({
+      slug: document.getElementById('lSlug').value.trim(),
+      title: document.getElementById('lTitle').value.trim(),
+      aliases: document.getElementById('lAlias').value.trim(),
+      content: document.getElementById('lContent').value.trim(),
+      image_url: document.getElementById('lImgUrl').value.trim(),
+    }),
+  });
+  toast('Карточка Фандом-БД сохранена', 'success');
+  loadAll();
+}
+
+async function delLore(slug) {
+  const ok = await confirmAction('Удалить карточку Фандом-БД?', `Запись «${slug}» и её локальная картинка будут удалены.`, 'Удалить');
+  if (!ok) return;
+  await api('/api/lore/' + encodeURIComponent(slug), { method: 'DELETE' });
+  toast('Карточка удалена', 'success');
+  loadAll();
+}
+
+function clearSandbox() {
+  SB_HIST = [];
+  document.getElementById('sbBox').innerHTML = '';
+}
+
+async function sendSandbox() {
+  const inp = document.getElementById('sbInput');
+  const btn = document.getElementById('sbSendBtn');
+  const msg = inp.value.trim();
+  if (!msg) return;
+  inp.value = '';
+  btn.disabled = true;
+  const box = document.getElementById('sbBox');
+  if (box.querySelector('.ax-empty')) box.innerHTML = '';
+  box.innerHTML += `<div class="ax-msg user">${esc(msg)}</div>`;
+  box.scrollTop = box.scrollHeight;
+  try {
+    const r = await api('/api/sandbox', {
+      method: 'POST',
+      body: JSON.stringify({
+        message: msg,
+        as_owner: document.getElementById('sbRole').value === '1',
+        persona_id: document.getElementById('sbPersona').value,
+        model: document.getElementById('sbModel').value,
+        history: SB_HIST,
+      }),
+    });
+    SB_HIST.push({ role: 'user', content: msg }, { role: 'assistant', content: r.raw });
+    (r.chunks || [r.raw]).forEach((ch, i) => {
+      const meta = i === (r.chunks.length - 1)
+        ? `<div class="ax-msg-meta">${esc(r.model)} · ${r.latency_ms} мс · ${r.tokens} ток. (кэш: ${r.cached_tokens || 0})</div>`
+        : '';
+      box.innerHTML += `<div class="ax-msg bot">${esc(ch)}${meta}</div>`;
+    });
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    toast('Ошибка песочницы: ' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    inp.focus();
+  }
+}
+
+async function sendCode() {
+  try {
+    const r = await api('/api/auth/send_code', { method: 'POST', body: JSON.stringify({ phone: document.getElementById('authPhone').value }) });
+    toast('Код отправлен на ' + r.phone, 'success');
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+async function verifyCode() {
+  try {
+    const r = await api('/api/auth/verify_code', {
+      method: 'POST',
+      body: JSON.stringify({ code: document.getElementById('authCode').value, password: document.getElementById('authPass').value }),
+    });
+    toast('Статус авторизации: ' + r.status, 'success');
+    loadAll();
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+syncAppearanceUI();
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncAppearanceUI);
+loadAll().catch(() => {});
+</script>
+</body>
+</html>

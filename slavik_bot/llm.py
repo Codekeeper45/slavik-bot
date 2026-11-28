@@ -1,0 +1,447 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+from .config import Settings
+
+log = logging.getLogger("slavik.llm")
+
+FALLBACK_CHAT_MODELS = (
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/gpt-6-luna",
+    "gpt-6.2-sol",
+    "gpt-6-luna",
+    "grok-4.6",
+)
+
+NSFW_BLOCKLIST_PATTERNS = [
+    r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
+    r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|член|пизд|расчлен)",
+]
+SAFE_ART_SUFFIX = (
+    " Style guidelines: clean, expressive, safe-for-work illustration suitable for a public group chat. "
+    "Strictly NO nudity, NO sexualized poses, NO suggestive clothing, NO fetish content, NO gore."
+)
+
+
+def is_nsfw_prompt(text: str) -> bool:
+    low = (text or "").lower()
+    return any(re.search(pat, low, re.IGNORECASE) for pat in NSFW_BLOCKLIST_PATTERNS)
+
+
+class LLMClient:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0))
+        self._default_opencode_session = "ses_slavik_" + uuid.uuid4().hex[:12]
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    def _cliproxy_headers(self) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self.settings.cliproxy_api_key:
+            h["Authorization"] = f"Bearer {self.settings.cliproxy_api_key}"
+        return h
+
+    def _opencode_headers(self, session_key: str = "") -> dict[str, str]:
+        sid = self._default_opencode_session
+        if session_key:
+            sid = "ses_slavik_" + hashlib.sha256(session_key.encode()).hexdigest()[:16]
+        h = {
+            "Content-Type": "application/json",
+            "x-opencode-session": sid,
+        }
+        if self.settings.opencode_go_api_key:
+            h["Authorization"] = f"Bearer {self.settings.opencode_go_api_key}"
+        return h
+
+    def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
+        if model_spec.startswith("opencode-go/") and self.settings.opencode_go_api_key:
+            return (
+                self.settings.opencode_go_base_url,
+                self._opencode_headers(session_key),
+                model_spec.split("/", 1)[1],
+            )
+        return (
+            self.settings.cliproxy_base_url,
+            self._cliproxy_headers(),
+            model_spec,
+        )
+
+    async def list_models(self) -> list[str]:
+        found: list[str] = []
+        # 1. OpenCode Go models
+        if self.settings.opencode_go_api_key:
+            try:
+                r = await self._http.get(
+                    f"{self.settings.opencode_go_base_url}/models",
+                    headers=self._opencode_headers("models_list"),
+                    timeout=10.0,
+                )
+                r.raise_for_status()
+                for m in (r.json().get("data") or []):
+                    mid = m.get("id")
+                    if mid and "embedding" not in str(mid):
+                        found.append(f"opencode-go/{mid}")
+            except Exception as e:
+                log.warning("opencode-go list_models failed: %s", e)
+
+        # 2. Local cli-proxy-api models
+        try:
+            r = await self._http.get(
+                f"{self.settings.cliproxy_base_url}/models",
+                headers=self._cliproxy_headers(),
+                timeout=10.0,
+            )
+            r.raise_for_status()
+            for m in (r.json().get("data") or []):
+                if m.get("id"):
+                    found.append(str(m["id"]))
+        except Exception as e:
+            log.warning("cliproxy list_models failed: %s", e)
+
+        if not found:
+            return list(FALLBACK_CHAT_MODELS) + [self.settings.default_image_model]
+        # Preserve OpenCode Go models at the top for convenience
+        og = sorted({x for x in found if x.startswith("opencode-go/")})
+        cp = sorted({x for x in found if not x.startswith("opencode-go/")})
+        return og + cp
+
+    async def chat_complete(
+        self,
+        messages: list[dict[str, Any]],
+        model: Optional[str] = None,
+        tools: Optional[list[dict[str, Any]]] = None,
+        temperature: float = 0.85,
+        reasoning_effort: Optional[str] = "low",
+        max_tokens: int = 1200,
+        session_key: str = "",
+    ) -> dict[str, Any]:
+        primary = model or self.settings.default_chat_model
+        candidates = [primary] + [m for m in FALLBACK_CHAT_MODELS if m != primary]
+        last_err: Optional[Exception] = None
+
+        for mdl_spec in candidates:
+            base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
+            payload: dict[str, Any] = {
+                "model": wire_model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            if reasoning_effort and reasoning_effort not in ("off", "none", ""):
+                payload["reasoning_effort"] = reasoning_effort
+
+            t0 = time.monotonic()
+            try:
+                r = await self._http.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+                if r.status_code == 400 and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    r = await self._http.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                if r.status_code in (400, 402, 403, 429, 502, 503, 504):
+                    log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:120])
+                    last_err = httpx.HTTPStatusError(
+                        f"{r.status_code} on {mdl_spec}", request=r.request, response=r
+                    )
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                usage = data.get("usage") or {}
+                pt_det = usage.get("prompt_tokens_details") or {}
+                oc_tok = (usage.get("opencode") or {}).get("tokens") or {}
+                cached_tok = int(pt_det.get("cached_tokens") or oc_tok.get("cache_read") or 0)
+                return {
+                    "content": msg.get("content") or "",
+                    "tool_calls": msg.get("tool_calls") or [],
+                    "raw_message": msg,
+                    "model": mdl_spec,
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "cached_tokens": cached_tok,
+                    "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    "latency_ms": latency_ms,
+                }
+            except httpx.TimeoutException as e:
+                log.warning("Model %s timed out, trying fallback...", mdl_spec)
+                last_err = e
+                continue
+
+        raise last_err or RuntimeError("Все модели сейчас недоступны")
+
+    async def vision_describe(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        prompt: str = "Кратко и точно опиши на русском, что изображено на картинке (1–2 предложения, только суть).",
+        model: Optional[str] = None,
+    ) -> str:
+        mdl = model or self.settings.default_aux_model
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ]
+        res = await self.chat_complete(
+            messages, model=mdl, temperature=0.2, reasoning_effort="none", max_tokens=220, session_key="vision"
+        )
+        return (res.get("content") or "").strip()
+
+    async def transcribe_audio(
+        self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None
+    ) -> str:
+        mdl = model or self.settings.default_audio_model
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        fmt = "ogg" if "ogg" in mime_type else ("mp3" if "mp3" in mime_type else "wav")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."},
+                    {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
+                ],
+            }
+        ]
+        try:
+            res = await self.chat_complete(
+                messages, model=mdl, temperature=0.1, reasoning_effort="none", max_tokens=400, session_key="audio"
+            )
+            return (res.get("content") or "").strip()
+        except Exception as e:
+            log.warning("Audio transcription via %s failed: %s", mdl, e)
+            return ""
+
+    async def generate_image(
+        self,
+        prompt: str,
+        ref_images: Optional[list[tuple[bytes, str]]] = None,
+        model: Optional[str] = None,
+    ) -> tuple[bytes, str]:
+        if is_nsfw_prompt(prompt):
+            raise ValueError("NSFW/неприемлемый контент для публичного чата заблокирован фильтром")
+
+        mdl = model or self.settings.default_image_model
+        safe_prompt = prompt.strip() + SAFE_ART_SUFFIX
+
+        if ref_images and "gemini" in mdl:
+            content: list[dict[str, Any]] = [{"type": "text", "text": safe_prompt}]
+            for raw_bytes, mime in ref_images[:4]:
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+                content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            body = {"model": mdl, "messages": [{"role": "user", "content": content}], "modalities": ["image", "text"]}
+            r = await self._http.post(
+                f"{self.settings.cliproxy_base_url}/chat/completions",
+                headers=self._cliproxy_headers(),
+                json=body,
+                timeout=httpx.Timeout(180.0, connect=15.0),
+            )
+            if r.is_success:
+                parsed = await self._extract_chat_image(r.json())
+                if parsed:
+                    return parsed
+
+        if ref_images and "gpt-image" in mdl:
+            try:
+                files = []
+                for idx, (raw_bytes, mime) in enumerate(ref_images[:4]):
+                    ext = "png" if "png" in mime else "jpg"
+                    files.append(("image[]", (f"ref_{idx}.{ext}", raw_bytes, mime)))
+                hdr_auth = {"Authorization": f"Bearer {self.settings.cliproxy_api_key}"} if self.settings.cliproxy_api_key else {}
+                r_ed = await self._http.post(
+                    f"{self.settings.cliproxy_base_url}/images/edits",
+                    headers=hdr_auth,
+                    data={"model": mdl, "prompt": safe_prompt, "n": "1"},
+                    files=files,
+                    timeout=httpx.Timeout(180.0, connect=15.0),
+                )
+                if r_ed.is_success:
+                    out = await self._extract_images_api(r_ed.json())
+                    if out:
+                        return out
+            except Exception as e:
+                log.warning("/images/edits failed on %s, enriching prompt via vision: %s", mdl, e)
+
+            ref_descs = []
+            for idx, (raw_bytes, mime) in enumerate(ref_images[:3], 1):
+                try:
+                    d = await self.vision_describe(
+                        raw_bytes, mime_type=mime,
+                        prompt="Describe the exact visual appearance of the character/person in this avatar (hair, clothes, accessories, style, colors) in 2 concise English sentences.",
+                    )
+                    if d:
+                        ref_descs.append(f"Character {idx} appearance: {d}")
+                except Exception:
+                    pass
+            if ref_descs:
+                safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
+
+        for imdl in [mdl] + [m for m in ("gpt-image-2.6", "gpt-image-2", "gpt-image-1.5") if m != mdl]:
+            try:
+                r2 = await self._http.post(
+                    f"{self.settings.cliproxy_base_url}/images/generations",
+                    headers=self._cliproxy_headers(),
+                    json={"model": imdl, "prompt": safe_prompt, "n": 1},
+                    timeout=httpx.Timeout(180.0, connect=15.0),
+                )
+                if r2.is_success:
+                    out = await self._extract_images_api(r2.json())
+                    if out:
+                        return out
+            except Exception as e:
+                log.warning("Image gen via %s failed: %s", imdl, e)
+                continue
+
+        raise RuntimeError("Не удалось сгенерировать изображение ни через одну доступную модель")
+
+    async def _extract_chat_image(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
+        msg = ((res.get("choices") or [{}])[0]).get("message") or {}
+        for item in msg.get("images") or []:
+            url = ((item.get("image_url") or {}).get("url") or item.get("url") or "")
+            m = re.fullmatch(r"data:([^;,]+);base64,(.+)", url, flags=re.S)
+            if m:
+                return base64.b64decode(m.group(2)), m.group(1)
+            if url.startswith(("http://", "https://")):
+                ir = await self._http.get(url, timeout=60.0)
+                ir.raise_for_status()
+                return ir.content, ir.headers.get("content-type", "image/png").split(";")[0]
+        text = msg.get("content")
+        if isinstance(text, str):
+            m = re.search(r"data:([^;,\s]+);base64,([A-Za-z0-9+/=]+)", text)
+            if m:
+                return base64.b64decode(m.group(2)), m.group(1)
+        return None
+
+    async def _extract_images_api(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
+        d0 = (res.get("data") or [{}])[0]
+        if d0.get("b64_json"):
+            return base64.b64decode(d0["b64_json"]), "image/png"
+        if d0.get("url"):
+            ir = await self._http.get(d0["url"], timeout=60.0)
+            ir.raise_for_status()
+            return ir.content, ir.headers.get("content-type", "image/png").split(";")[0]
+        return None
+
+    async def synthesize_voice_ogg(
+        self,
+        text: str,
+        provider: Optional[str] = None,
+        voice: Optional[str] = None,
+    ) -> bytes:
+        clean = re.sub(r"[*_`~|]+", " ", (text or "")).strip()
+        if not clean:
+            raise ValueError("Пустой текст для озвучки")
+        clean = clean[:900]
+        prov = (provider or self.settings.default_tts_provider or "edge").lower()
+        vc = voice or self.settings.default_tts_voice
+
+        raw_audio: Optional[bytes] = None
+        ext = "mp3"
+
+        if prov == "fish" and self.settings.fish_audio_api_key:
+            try:
+                body: dict[str, Any] = {"text": clean, "format": "mp3"}
+                if vc and not vc.startswith("ru-RU-"):
+                    body["reference_id"] = vc
+                r = await self._http.post(
+                    "https://api.fish.audio/v1/tts",
+                    headers={
+                        "Authorization": f"Bearer {self.settings.fish_audio_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=45.0,
+                )
+                r.raise_for_status()
+                raw_audio = r.content
+                ext = "mp3"
+            except Exception as e:
+                log.warning("Fish TTS failed, falling back to edge-tts: %s", e)
+
+        elif prov == "grok":
+            try:
+                r = await self._http.post(
+                    f"{self.settings.cliproxy_base_url}/audio/speech",
+                    headers=self._cliproxy_headers(),
+                    json={"model": "grok-voice-tts-1.0", "input": clean, "voice": vc or "leo", "response_format": "mp3"},
+                    timeout=45.0,
+                )
+                r.raise_for_status()
+                raw_audio = r.content
+                ext = "mp3"
+            except Exception as e:
+                log.warning("Grok TTS failed, falling back to edge-tts: %s", e)
+
+        if raw_audio is None:
+            import edge_tts
+            primary_voice = vc if (vc and vc.startswith("ru-")) else "ru-RU-DmitryNeural"
+            attempts = [
+                (primary_voice, {}),
+                ("ru-RU-DmitryNeural", {}),
+                ("ru-RU-SvetlanaNeural", {}),
+                ("kk-KZ-DauletNeural", {}),
+            ]
+            seen = set()
+            last_err: Optional[Exception] = None
+            for ev, kw in attempts:
+                if ev in seen:
+                    continue
+                seen.add(ev)
+                try:
+                    comm = edge_tts.Communicate(clean, voice=ev, **kw)
+                    buf = bytearray()
+                    async for chunk in comm.stream():
+                        if chunk["type"] == "audio":
+                            buf.extend(chunk["data"])
+                    if len(buf) > 400:
+                        raw_audio = bytes(buf)
+                        ext = "mp3"
+                        break
+                except Exception as ee:
+                    last_err = ee
+                    log.warning("edge-tts voice %s failed: %s", ev, ee)
+            if not raw_audio:
+                raise RuntimeError(f"TTS недоступен: {last_err}")
+
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / f"in.{ext}"
+            out = Path(td) / "out.ogg"
+            inp.write_bytes(raw_audio)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", str(inp), "-c:a", "libopus", "-b:a", "36k", "-vbr", "on", "-ac", "1", str(out),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await proc.wait()
+            if rc != 0 or not out.exists():
+                raise RuntimeError("ffmpeg не смог сконвертировать голосовое в ogg/opus")
+            return out.read_bytes()

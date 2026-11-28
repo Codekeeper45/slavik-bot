@@ -1,0 +1,1456 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import logging
+import re
+import shutil
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from telethon import TelegramClient
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import (
+    DocumentAttributeAnimated,
+    DocumentAttributeAudio,
+    DocumentAttributeFilename,
+    DocumentAttributeSticker,
+    DocumentAttributeVideo,
+    InputDocument,
+    InputMessagesFilterDocument,
+    InputMessagesFilterPhotos,
+    InputMessagesFilterVideo,
+    InputMessagesFilterVoice,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    ReactionEmoji,
+)
+
+from .art_pipeline import ArtPipeline
+from .burst_sender import AntiBanSender
+from .config import Settings
+from .db import Database
+from .fish_voice import FishVoiceCatalog
+from .llm import LLMClient, is_nsfw_prompt
+from .memory import MemoryManager, format_history_lines
+from .quotas import QuotaManager
+from .sandbox_repl import SandboxManager
+
+log = logging.getLogger("slavik.tools")
+
+SSRF_BLOCKED_HOSTS = (
+    "127.0.0.1", "localhost", "0.0.0.0", "::1", "169.254.", "100.85.", "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.",
+)
+
+
+def _is_ssrf_blocked(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not u.startswith(("http://", "https://")):
+        return True
+    host_part = u.split("://", 1)[1].split("/", 1)[0].split("@")[-1].split(":")[0]
+    return any(host_part == h.rstrip(".") or host_part.startswith(h) for h in SSRF_BLOCKED_HOSTS)
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    # ---- 1. UNHARNESSED PERSISTENT IPYTHON SANDBOX ----
+    {
+        "type": "function",
+        "function": {
+            "name": "python_repl",
+            "description": (
+                "Постоянная изолированная IPython-песочница (в стиле Unharnessed) для ЛЮБОЙ нестандартной, "
+                "многошаговой, расчётной, графической или медиа-задачи! Переменные, функции и файлы в /workspace "
+                "сохраняются между вызовами. Доступны библиотеки: Pillow (PIL), matplotlib, numpy, pandas, sympy, "
+                "qrcode, BeautifulSoup4, pypdf, ffmpeg. Предустановлены прямые функции ко всем подключённым API бота: "
+                "generate_image(prompt, refs=None), vision(path_or_msg_id, question), llm(prompt), "
+                "web_search(query, topic='general', time_range='', max_results=5), web_extract(urls), web_crawl(url), web_map(url), fetch_url(url), "
+                "chat_search(query, sender='', media_filter='all'), chat_context(msg_id, before=6, after=6), chat_semantic_search(query), "
+                "download_chat_media(msg_id), download_avatar(user_ref='sender'), "
+                "send_photo(path, caption=''), send_file(path, caption=''), send_voice(text), send_sticker(doc_id), react(msg_id, emoji), "
+                "save_media(msg_id_or_path, title, tags='', note=''), list_media(query=''), send_saved_media(media_id, caption=''), "
+                "remember_user(target, fact), get_dossier(target), save_memory(title, content, aliases='', image_path=''), search_memory(query), help_api(). "
+                "Также заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python-код для выполнения в постоянной IPython-среде этого чата.",
+                    },
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    # ---- 2. MULTIMODAL ART & VOICE ----
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_art",
+            "description": (
+                "Запустить фоновую генерацию картинки/арта через промпт-мастера с аватарками, фандом-БД, "
+                "медиа из чата (ref_msg_ids), сохранённым медиа из сейфа (ref_media_ids), веб-референсами и Visual QA. "
+                "НЕ блокирует чат — сразу шлёт ack_text и досылает фото как готово."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Описание сцены/арта (на русском или английском)."},
+                    "ack_text": {"type": "string", "description": "Короткая фраза Славика сразу до генерации."},
+                    "participant_names": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Имена или @username участников чата для подтягивания аватарок.",
+                    },
+                    "include_sender_avatar": {"type": "boolean", "description": "Подтянуть аватарку автора просьбы."},
+                    "ref_msg_ids": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "Список #msg_id сообщений из чата с картинками/стикерами, которые нужно взять как визуальные референсы.",
+                    },
+                    "ref_media_ids": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "Список ID картинок из твоего Медиа-сейфа (media_vault), которые нужно взять как референсы.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_voice",
+            "description": "Отправить голосовое сообщение (TTS). Используй когда просят сказать голосом или реально уместно.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Естественный разговорный текст без markdown и без ||."},
+                    "voice_id": {"type": "string", "description": "Опциональный voice_id (Fish Audio или Edge) только на этот ответ."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fish_voice_search",
+            "description": "Найти доступные голоса в каталоге Fish Audio по названию или стилю.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Поисковый запрос (например: 'парень', 'спокойный', 'русский')."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fish_voice_select",
+            "description": "Переключить голос (voice_id Fish Audio или 'edge') для этого чата (только по просьбе владельца владельца).",
+            "parameters": {
+                "type": "object",
+                "properties": {"voice_id": {"type": "string"}},
+                "required": ["voice_id"],
+            },
+        },
+    },
+    # ---- 3. UNIVERSAL MEDIA VAULT & STICKERS & REACTIONS ----
+    {
+        "type": "function",
+        "function": {
+            "name": "save_chat_media",
+            "description": (
+                "Забрать ЛЮБОЕ медиа из сообщения чата (#message_id: фото, мем, GIF, видео, кружок, голосовое, стикер, файл) "
+                "и сохранить себе в постоянный Медиа-сейф, чтобы потом кидать в чат когда захочется или брать как референс для артов."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#id сообщения в чате, из которого забираем медиа."},
+                    "title": {"type": "string", "description": "Короткое понятное название (напр. 'Кот смотрит с осуждением')."},
+                    "tags": {"type": "string", "description": "Теги через запятую (напр. 'мем, кот, осуждение, реакция')."},
+                    "note": {"type": "string", "description": "Когда уместно кидать или кто на картинке."},
+                },
+                "required": ["message_id", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_saved_media",
+            "description": "Посмотреть или найти сохранённые картинки, мемы, гифки и видео в твоём Медиа-сейфе.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Поиск по названию, тегам или описанию (пусто = последние 15)."},
+                    "limit": {"type": "integer", "description": "Сколько вернуть (по умолчанию 15)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_saved_media",
+            "description": "Скинуть в чат сохранённый мем, картинку, гифку, видео или файл из твоего Медиа-сейфа по его media_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "media_id": {"type": "integer", "description": "ID элемента из Медиа-сейфа."},
+                    "caption": {"type": "string", "description": "Короткая подпись в стиле Славика (опционально)."},
+                },
+                "required": ["media_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_fandom_image",
+            "description": "Скинуть готовую картинку/аватарку персонажа прямо из локальной Фандом-БД.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Имя персонажа или маскота."},
+                    "caption": {"type": "string", "description": "Короткая подпись (опционально)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_sticker",
+            "description": "Отправить стикер из утверждённой медиатеки Славика по его числовому doc_id. Используй умеренно и точно в эмоцию.",
+            "parameters": {
+                "type": "object",
+                "properties": {"doc_id": {"type": "integer", "description": "Числовой id стикера из списка медиатеки."}},
+                "required": ["doc_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "react_to_message",
+            "description": "Поставить короткую эмодзи-реакцию на сообщение в чате.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer"},
+                    "emoji": {"type": "string", "description": "Один стандартный эмодзи (🔥, 👍, 😂, 🤔, ❤️, 💀, 🗿)."},
+                },
+                "required": ["message_id", "emoji"],
+            },
+        },
+    },
+    # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE) ----
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_search",
+            "description": (
+                "Глубокий поиск по истории этого чата (сначала в локальной БД до 4000 сообщений + живой поиск по Telegram). "
+                "Поддерживает фильтр по автору и типу медиа (all, photo, document, voice, video)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Ключевое слово/фраза (может быть пустым при фильтре медиа/автора)."},
+                    "sender": {"type": "string", "description": "Опционально: имя или @username автора."},
+                    "media_filter": {
+                        "type": "string",
+                        "enum": ["all", "photo", "document", "voice", "video"],
+                        "description": "Фильтр медиа: all (по умолчанию), photo, document, voice, video.",
+                    },
+                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (до 25)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_read_context",
+            "description": "Прочитать сообщения ДО и ПОСЛЕ конкретного #message_id в этом чате, чтобы восстановить полный контекст спора/разговора.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#id сообщения в чате."},
+                    "before": {"type": "integer", "description": "Сообщений ДО (1-15, по умолчанию 6)."},
+                    "after": {"type": "integer", "description": "Сообщений ПОСЛЕ (1-15, по умолчанию 6)."},
+                },
+                "required": ["message_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_inspect_image",
+            "description": "Скачать и детально рассмотреть картинку/фото/стикер из сообщения #message_id через Vision-модель (OCR, мем, скриншот, детали).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#id сообщения с картинкой."},
+                    "question": {"type": "string", "description": "Что конкретно нужно разглядеть или прочитать (опционально)."},
+                },
+                "required": ["message_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_ant_search",
+            "description": "Умный семантический (смысловой) поиск по недавней истории чата, когда точные слова неизвестны (напр. 'кто кидал мем с котом', 'где спорили про видеокарту').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Что ищем по смыслу."},
+                    "limit": {"type": "integer", "description": "Глубина просмотра сообщений (по умолчанию 60, макс 120)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    # ---- 5. PROACTIVE SELF-WRITING LIVING MEMORY ----
+    {
+        "type": "function",
+        "function": {
+            "name": "update_user_fact",
+            "description": (
+                "Записать новый устойчивый нейтральный факт в досье участника чата (интересы, стек, игры, шутки, предпочтения, имя). "
+                "НЕ записывай личные секреты, оскорбления или интимные темы. Используй проактивно, когда узнаёшь что-то интересное о человеке."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "user_id, @username или имя участника (или 'sender' для текущего собеседника)."},
+                    "fact": {"type": "string", "description": "Короткий проверяемый нейтральный факт (до 140 символов)."},
+                },
+                "required": ["target", "fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory_note",
+            "description": (
+                "Записать важную заметку, локальный мем чата, договорённость, правило или факт в долговременную память (Фандом-БД/Лор), "
+                "чтобы помнить это спустя недели и месяцы."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Короткий заголовок факта/мема."},
+                    "content": {"type": "string", "description": "Суть того, что нужно запомнить."},
+                    "aliases": {"type": "string", "description": "Ключевые слова через запятую, по которым это вспоминать."},
+                    "scope": {"type": "string", "enum": ["chat", "global"], "description": "chat (для этого чата) или global."},
+                    "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"], "description": "Зал Дворца Памяти (open_loops — незакрытая ветка/план)."},
+                    "salience": {"type": "integer", "description": "Важность 1..10 (по умолчанию 6)."},
+                },
+                "required": ["title", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_lore",
+            "description": "Найти факты в долговременной памяти: Фандом-БД/Лоре, досье участников и Медиа-сейфе.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_daily_pulse",
+            "description": "Получить краткую сводку (пульс дня) по тому, что сегодня происходило в этом чате.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_chat_digest",
+            "description": "Вытащить свежие сообщения этого чата для подведения итогов последних обсуждений.",
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "description": "Сколько сообщений (20..120)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_followup",
+            "description": (
+                "Поставить себе живое напоминание (agenda) написать позже и спросить как прошло важное дело участника "
+                "(экзамен, сборка, релиз, поездка, дедлайн). Работает если в чате включены проактивные пинги."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "about": {"type": "string", "description": "О чём вспомнить и спросить позже."},
+                    "delay_minutes": {"type": "integer", "description": "Через сколько минут напомнить (15..2880)."},
+                    "target_user": {"type": "string", "description": "Кого упомянуть (имя или @username)."},
+                },
+                "required": ["about", "delay_minutes"],
+            },
+        },
+    },
+    # ---- 6. WEB RESEARCH SUITE (POCKET_BITIK TAVILY SUITE) ----
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Поиск в интернете через Tavily (до 8 результатов + краткий ответ). Для свежих новостей ставь topic='news' и time_range."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Конкретный поисковый запрос."},
+                    "topic": {"type": "string", "enum": ["general", "news"]},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                    "max_results": {"type": "integer", "description": "1-8 (по умолчанию 5)."},
+                    "search_depth": {"type": "string", "enum": ["basic", "advanced"]},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_extract",
+            "description": "Скачать и извлечь полный текст веб-страниц по URL (до 5 штук за раз) в markdown. Идеально для ссылок из чата, статей и доков.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Список от 1 до 5 URL."},
+                },
+                "required": ["urls"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_crawl",
+            "description": "Обойти раздел сайта по ссылкам начиная с URL (до 6 страниц) для изучения документации/каталога.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "instructions": {"type": "string", "description": "Что именно искать на сайте (опционально)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_map",
+            "description": "Построить карту URL сайта (до 40 ссылок), чтобы выбрать нужные страницы для web_extract.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Быстро прочитать публичную веб-страницу напрямую по HTTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+@dataclass
+class ToolContext:
+    client: TelegramClient
+    db: Database
+    llm: LLMClient
+    memory: MemoryManager
+    quotas: QuotaManager
+    sender: AntiBanSender
+    art: ArtPipeline
+    fish: FishVoiceCatalog
+    sandbox: SandboxManager
+    settings: Settings
+    chat: dict[str, Any]
+    chat_id: int
+    msg_id: int
+    sender_id: int
+    sender_name: str
+    sender_username: str = ""
+    is_dm: bool = False
+    sent_media_in_turn: bool = False
+    sent_ack_in_turn: bool = False
+
+
+class ToolExecutor:
+    def __init__(self, ctx: ToolContext):
+        self.ctx = ctx
+        self.vault_dir = ctx.settings.db_path.parent / "media_vault"
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- Shared Internal Implementations (Used by BOTH Direct Tools & Sandbox RPC!) ----------
+    async def _do_web_search(
+        self, query: str, topic: str = "general", time_range: str = "", max_results: int = 5, search_depth: str = "basic"
+    ) -> dict[str, Any]:
+        q = (query or "").strip()
+        if not q:
+            return {"error": "Пустой поисковый запрос"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        payload: dict[str, Any] = {
+            "api_key": self.ctx.settings.tavily_api_key,
+            "query": q,
+            "topic": topic if topic in ("general", "news") else "general",
+            "search_depth": search_depth if search_depth in ("basic", "advanced") else "basic",
+            "max_results": max(1, min(8, int(max_results or 5))),
+            "include_answer": True,
+        }
+        if time_range in ("day", "week", "month", "year"):
+            payload["time_range"] = time_range
+        async with httpx.AsyncClient(timeout=22.0) as hc:
+            r = await hc.post("https://api.tavily.com/search", json=payload)
+            r.raise_for_status()
+            data = r.json()
+        return {
+            "answer": data.get("answer") or "",
+            "results": [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "published_date": item.get("published_date", ""),
+                    "snippet": (item.get("content") or "")[:420],
+                }
+                for item in (data.get("results") or [])[:8]
+            ],
+        }
+
+    async def _do_fetch_url(self, url: str) -> str:
+        if _is_ssrf_blocked(url):
+            raise ValueError("URL заблокирован (разрешены только публичные http/https адреса)")
+        async with httpx.AsyncClient(
+            timeout=18.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; SlavikAgent/2.0)"},
+        ) as hc:
+            r = await hc.get(url)
+            r.raise_for_status()
+            txt = r.text
+        txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", txt, flags=re.S | re.I)
+        txt = re.sub(r"<[^>]+>", " ", txt)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        return txt[:6000]
+
+    async def _do_web_extract(self, urls: list[str]) -> dict[str, Any]:
+        clean_urls = [u.strip() for u in (urls or []) if u and not _is_ssrf_blocked(u)][:5]
+        if not clean_urls:
+            return {"error": "Нет допустимых публичных URL"}
+        if self.ctx.settings.tavily_api_key:
+            try:
+                async with httpx.AsyncClient(timeout=28.0) as hc:
+                    r = await hc.post(
+                        "https://api.tavily.com/extract",
+                        json={"api_key": self.ctx.settings.tavily_api_key, "urls": clean_urls},
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                pages = [
+                    {"url": x.get("url", ""), "content": (x.get("raw_content") or "")[:4500]}
+                    for x in (data.get("results") or [])
+                ]
+                if pages:
+                    return {"pages": pages}
+            except Exception as e:
+                log.debug("Tavily extract fallback to HTTP: %s", e)
+        # Fallback direct HTTP
+        pages = []
+        for u in clean_urls[:3]:
+            try:
+                pages.append({"url": u, "content": await self._do_fetch_url(u)})
+            except Exception as e:
+                pages.append({"url": u, "error": str(e)})
+        return {"pages": pages}
+
+    async def _do_web_crawl(self, url: str, instructions: str = "") -> dict[str, Any]:
+        if _is_ssrf_blocked(url):
+            return {"error": "Недопустимый URL"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        payload: dict[str, Any] = {
+            "api_key": self.ctx.settings.tavily_api_key,
+            "url": url,
+            "max_depth": 2,
+            "limit": 6,
+        }
+        if instructions.strip():
+            payload["instructions"] = instructions.strip()
+        async with httpx.AsyncClient(timeout=40.0) as hc:
+            r = await hc.post("https://api.tavily.com/crawl", json=payload)
+            r.raise_for_status()
+            data = r.json()
+        return {
+            "pages": [
+                {"url": x.get("url", ""), "content": (x.get("raw_content") or "")[:2000]}
+                for x in (data.get("results") or [])[:6]
+            ]
+        }
+
+    async def _do_web_map(self, url: str) -> dict[str, Any]:
+        if _is_ssrf_blocked(url):
+            return {"error": "Недопустимый URL"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        async with httpx.AsyncClient(timeout=25.0) as hc:
+            r = await hc.post(
+                "https://api.tavily.com/map",
+                json={"api_key": self.ctx.settings.tavily_api_key, "url": url, "limit": 40},
+            )
+            r.raise_for_status()
+            data = r.json()
+        return {"urls": (data.get("results") or [])[:40]}
+
+    async def _do_chat_search(
+        self, query: str = "", sender: str = "", media_filter: str = "all", limit: int = 20
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(25, int(limit or 20)))
+        mf = (media_filter or "all").lower()
+        results: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        # 1. Local SQLite search (fast, includes vision descriptions!)
+        if mf == "all" and query.strip():
+            db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, query, sender_filter=sender, limit=lim)
+            for h in db_hits:
+                mid = int(h["msg_id"])
+                seen_ids.add(mid)
+                results.append(
+                    {
+                        "msg_id": mid,
+                        "sender": h.get("sender_name") or str(h.get("sender_id")),
+                        "username": h.get("sender_username") or "",
+                        "text": (h.get("text") or "")[:260],
+                        "media_type": h.get("media_type") or "",
+                        "media_desc": (h.get("media_desc") or "")[:160],
+                        "ts": int(h.get("ts") or 0),
+                    }
+                )
+
+        # 2. Live Telegram search via Telethon (fills older history or media filters!)
+        if len(results) < lim and self.ctx.client:
+            tl_filter = {
+                "photo": InputMessagesFilterPhotos(),
+                "document": InputMessagesFilterDocument(),
+                "voice": InputMessagesFilterVoice(),
+                "video": InputMessagesFilterVideo(),
+            }.get(mf)
+            try:
+                sf_low = sender.strip().lstrip("@").lower()
+                async for m in self.ctx.client.iter_messages(
+                    self.ctx.chat_id,
+                    search=(query.strip() or None),
+                    filter=tl_filter,
+                    limit=lim * (3 if sf_low else 1),
+                ):
+                    if m.id in seen_ids:
+                        continue
+                    s = await m.get_sender()
+                    sname = f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip() if s else str(m.sender_id or 0)
+                    suname = getattr(s, "username", "") or ""
+                    if sf_low and sf_low not in sname.lower() and sf_low not in suname.lower():
+                        continue
+                    seen_ids.add(m.id)
+                    results.append(
+                        {
+                            "msg_id": m.id,
+                            "sender": sname,
+                            "username": suname,
+                            "text": (m.raw_text or "")[:260],
+                            "media_type": type(m.media).__name__ if m.media else "",
+                            "media_desc": "",
+                            "ts": int(m.date.timestamp()) if m.date else 0,
+                        }
+                    )
+                    if len(results) >= lim:
+                        break
+            except Exception as e:
+                log.debug("Live Telegram chat_search partial error: %s", e)
+
+        return results[:lim]
+
+    async def _do_chat_read_context(self, msg_id: int, before: int = 6, after: int = 6) -> list[dict[str, Any]]:
+        b = max(1, min(15, int(before or 6)))
+        a = max(1, min(15, int(after or 6)))
+        ids = list(range(max(1, msg_id - b), msg_id + a + 1))
+        out: list[dict[str, Any]] = []
+        try:
+            msgs = await self.ctx.client.get_messages(self.ctx.chat_id, ids=ids)
+            for m in msgs:
+                if not m:
+                    continue
+                s = await m.get_sender()
+                sname = f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip() if s else str(m.sender_id or 0)
+                out.append(
+                    {
+                        "msg_id": m.id,
+                        "sender": sname,
+                        "reply_to": m.reply_to_msg_id,
+                        "text": (m.raw_text or "")[:360],
+                        "has_media": bool(m.media),
+                        "media_type": type(m.media).__name__ if m.media else "",
+                    }
+                )
+        except Exception as e:
+            log.debug("chat_read_context live error: %s", e)
+        return out
+
+    async def _do_inspect_image(self, target: int | str, question: str = "") -> str:
+        raw: Optional[bytes] = None
+        mime = "image/jpeg"
+        if isinstance(target, int) or (isinstance(target, str) and target.isdigit()):
+            mid = int(target)
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+            if not msg or not msg.media:
+                return f"В сообщении #{mid} нет медиа."
+            raw = await self.ctx.client.download_media(msg, file=bytes)
+            if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
+                dm = msg.media.document.mime_type or ""
+                if dm in ("image/png", "image/webp", "image/jpeg"):
+                    mime = dm
+                elif "video" in dm or "gif" in dm:
+                    # Download thumbnail if video/gif
+                    raw = await self.ctx.client.download_media(msg, file=bytes, thumb=-1)
+                    mime = "image/jpeg"
+        else:
+            fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(target))
+            if not fp.is_file():
+                return f"Файл не найден в песочнице: {target}"
+            raw = fp.read_bytes()
+            ext = fp.suffix.lower()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+
+        if not raw:
+            return "Не удалось скачать изображение."
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        q = question.strip() or "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст, суть мема или скриншота."
+        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl)
+        return desc or "Не удалось распознать изображение."
+
+    async def _do_chat_ant_search(self, query: str, limit: int = 60) -> str:
+        lim = max(20, min(120, int(limit or 60)))
+        recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=lim)
+        if not recent:
+            return "В буфере чата пока нет сообщений."
+        lines = format_history_lines(recent, char_budget=20000)
+        aux_mdl = self.ctx.chat.get("aux_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        prompt = (
+            f"Найди в логе чата все релевантные сообщения по смысловому запросу: «{query}».\n"
+            "Верни краткий список найденных #msg_id, авторов и суть (до 8 пунктов). "
+            "Если ничего подходящего нет — честно напиши «Ничего не найдено».\n\n"
+            + "\n".join(lines)
+        )
+        res = await self.ctx.llm.chat_complete(
+            [{"role": "user", "content": prompt}],
+            model=aux_mdl,
+            temperature=0.1,
+            reasoning_effort="none",
+            max_tokens=500,
+            session_key="ant_search",
+        )
+        return (res.get("content") or "Ничего не найдено").strip()
+
+    async def _resolve_user(self, target: str | int) -> tuple[int, str, str]:
+        """Resolve 'sender', integer user_id, @username, or display_name -> (user_id, display_name, username)."""
+        t_str = str(target or "").strip()
+        if not t_str or t_str.lower() in ("sender", "me", "author", "текущий"):
+            return self.ctx.sender_id, self.ctx.sender_name, self.ctx.sender_username
+        if t_str.isdigit():
+            uid = int(t_str)
+            d = await self.ctx.db.get_dossier(uid)
+            if d:
+                return uid, d.get("display_name") or str(uid), d.get("username") or ""
+            return uid, str(uid), ""
+        d = await self.ctx.db.find_dossier_by_name(t_str)
+        if d:
+            return int(d["user_id"]), d.get("display_name") or t_str, d.get("username") or ""
+        # Fallback: inspect recent messages in this chat
+        low = t_str.lstrip("@").lower()
+        recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=150)
+        for m in reversed(recent):
+            if m.get("is_bot"):
+                continue
+            sn = (m.get("sender_name") or "").lower()
+            su = (m.get("sender_username") or "").lower()
+            if low in sn or (su and low == su):
+                return int(m["sender_id"]), m.get("sender_name") or t_str, m.get("sender_username") or ""
+        raise ValueError(f"Участник '{target}' не найден в этом чате")
+
+    async def _do_remember_user(self, target: str | int, fact: str) -> dict[str, Any]:
+        clean = (fact or "").strip()[:160]
+        if not clean:
+            return {"ok": False, "error": "Пустой факт"}
+        uid, dname, uname = await self._resolve_user(target)
+        d = await self.ctx.db.get_dossier(uid)
+        facts = list((d or {}).get("facts") or [])
+        if clean not in facts:
+            facts.append(clean)
+        await self.ctx.db.save_dossier_facts(uid, facts[-14:], dname, uname)
+        return {"ok": True, "user_id": uid, "name": dname, "facts_count": len(facts[-14:])}
+
+    async def _detect_media_meta(self, msg) -> tuple[str, str, str]:
+        """Return (media_kind, ext, mime_type) for a Telethon message."""
+        if isinstance(msg.media, MessageMediaPhoto):
+            return "photo", "jpg", "image/jpeg"
+        if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
+            doc = msg.media.document
+            mime = doc.mime_type or "application/octet-stream"
+            attrs = doc.attributes or []
+            if any(isinstance(a, DocumentAttributeSticker) for a in attrs):
+                ext = "webp" if "webp" in mime else ("tgs" if "tgsticker" in mime else "webm")
+                return "sticker", ext, mime
+            if any(isinstance(a, DocumentAttributeAnimated) for a in attrs) or mime == "image/gif":
+                ext = "mp4" if "mp4" in mime else "gif"
+                return "gif", ext, mime
+            if any(isinstance(a, DocumentAttributeVideo) for a in attrs) or mime.startswith("video/"):
+                return "video", "mp4", mime
+            if any(isinstance(a, DocumentAttributeAudio) for a in attrs) or mime.startswith("audio/"):
+                ext = "ogg" if "ogg" in mime else "mp3"
+                return "voice", ext, mime
+            if mime.startswith("image/"):
+                ext = "png" if "png" in mime else ("webp" if "webp" in mime else "jpg")
+                return "photo", ext, mime
+            fname_attr = next((a for a in attrs if isinstance(a, DocumentAttributeFilename)), None)
+            ext = Path(fname_attr.file_name).suffix.lstrip(".") if fname_attr and fname_attr.file_name else "bin"
+            return "document", ext or "bin", mime
+        return "document", "bin", "application/octet-stream"
+
+    async def _do_save_media(
+        self, source: int | str, title: str, tags: str = "", note: str = ""
+    ) -> dict[str, Any]:
+        uid_hex = uuid.uuid4().hex[:10]
+        src_msg_id = 0
+        vision_desc = ""
+
+        if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
+            src_msg_id = int(source)
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=src_msg_id)
+            if not msg or not msg.media:
+                raise ValueError(f"В сообщении #{src_msg_id} нет медиа")
+            kind, ext, mime = await self._detect_media_meta(msg)
+            dest = self.vault_dir / f"mv_{self.ctx.chat_id}_{src_msg_id}_{uid_hex}.{ext}"
+            saved_p = await self.ctx.client.download_media(msg, file=str(dest))
+            if not saved_p or not Path(saved_p).is_file():
+                raise RuntimeError("Не удалось скачать медиа из Telegram")
+            dest = Path(saved_p)
+            if dest.stat().st_size > 25_000_000:
+                dest.unlink(missing_ok=True)
+                raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")
+
+            # Vision auto-description for images/stickers/video thumbnails
+            try:
+                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+                    "aux_model", self.ctx.settings.default_aux_model
+                )
+                if kind in ("photo", "sticker") and mime in ("image/jpeg", "image/png", "image/webp"):
+                    vision_desc = await self.ctx.llm.vision_describe(
+                        dest.read_bytes(), mime_type=mime,
+                        prompt="Кратко (1-2 предложения) опиши что на картинке/меме и какая эмоция.",
+                        model=vis_mdl,
+                    )
+                elif kind in ("gif", "video"):
+                    thumb = await self.ctx.client.download_media(msg, file=bytes, thumb=-1)
+                    if thumb:
+                        vision_desc = await self.ctx.llm.vision_describe(
+                            thumb, mime_type="image/jpeg",
+                            prompt="Кратко (1 предложение) опиши этот кадр из гифки/видео.",
+                            model=vis_mdl,
+                        )
+            except Exception:
+                pass
+        else:
+            src_fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(source))
+            if not src_fp.is_file():
+                raise ValueError(f"Файл не найден в песочнице: {source}")
+            ext = src_fp.suffix.lstrip(".").lower() or "bin"
+            kind = "photo" if ext in ("jpg", "jpeg", "png", "webp") else ("gif" if ext == "gif" else ("video" if ext in ("mp4", "webm") else ("voice" if ext in ("ogg", "mp3") else "document")))
+            mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif", "mp4": "video/mp4", "ogg": "audio/ogg"}.get(ext, "application/octet-stream")
+            dest = self.vault_dir / f"mv_{self.ctx.chat_id}_ws_{uid_hex}.{ext}"
+            shutil.copy2(src_fp, dest)
+
+        mid = await self.ctx.db.save_media_item(
+            chat_id=self.ctx.chat_id,
+            source_msg_id=src_msg_id,
+            media_kind=kind,
+            title=title.strip()[:120] or f"Медиа #{src_msg_id}",
+            tags=tags.strip()[:200],
+            note=note.strip()[:300],
+            vision_desc=(vision_desc or "")[:300],
+            file_path=str(dest),
+            mime_type=mime,
+            added_by=self.ctx.sender_id,
+        )
+        return {"ok": True, "media_id": mid, "kind": kind, "title": title, "vision_desc": vision_desc}
+
+    async def _do_send_saved_media(self, media_id: int, caption: str = "") -> dict[str, Any]:
+        item = await self.ctx.db.get_media_item(int(media_id))
+        if not item:
+            return {"ok": False, "error": f"Медиа #{media_id} не найдено в сейфе"}
+        fp = Path(item["file_path"])
+        if not fp.is_file():
+            return {"ok": False, "error": "Файл на диске отсутствует"}
+        kind = item.get("media_kind") or "document"
+        action = "record-audio" if kind == "voice" else ("video" if kind in ("video", "gif") else "photo")
+        sent_id = await self.ctx.sender.send_file_safe(
+            self.ctx.client,
+            self.ctx.chat_id,
+            str(fp),
+            caption=(caption.strip() or None),
+            reply_to=self.ctx.msg_id,
+            voice_note=(kind == "voice"),
+            action=action,
+        )
+        await self.ctx.db.bump_media_use(int(media_id))
+        self.ctx.sent_media_in_turn = True
+        return {"ok": True, "sent_msg_id": sent_id, "title": item["title"]}
+
+    # ---------- Host-Side RPC Handler for Persistent IPython Sandbox ----------
+    async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
+        c = self.ctx
+        if method == "web_search":
+            return await self._do_web_search(
+                args.get("query", ""),
+                topic=args.get("topic", "general"),
+                time_range=args.get("time_range", ""),
+                max_results=int(args.get("max_results") or 5),
+                search_depth=args.get("search_depth", "basic"),
+            )
+        if method == "web_extract":
+            return await self._do_web_extract(args.get("urls") or [])
+        if method == "web_crawl":
+            return await self._do_web_crawl(args.get("url", ""), args.get("instructions", ""))
+        if method == "web_map":
+            return await self._do_web_map(args.get("url", ""))
+        if method == "fetch_url":
+            return await self._do_fetch_url(args.get("url", ""))
+
+        if method == "chat_search":
+            return await self._do_chat_search(
+                query=args.get("query", ""),
+                sender=args.get("sender", ""),
+                media_filter=args.get("media_filter", "all"),
+                limit=int(args.get("limit") or 20),
+            )
+        if method == "chat_context":
+            return await self._do_chat_read_context(
+                int(args.get("msg_id") or 0),
+                before=int(args.get("before") or 6),
+                after=int(args.get("after") or 6),
+            )
+        if method == "chat_semantic_search":
+            return await self._do_chat_ant_search(args.get("query", ""), int(args.get("limit") or 60))
+
+        if method == "vision":
+            return await self._do_inspect_image(args.get("target"), args.get("question", ""))
+
+        if method == "llm":
+            mdl = (args.get("model") or "").strip() or c.chat.get("aux_model_override") or await c.db.get_setting(
+                "aux_model", c.settings.default_aux_model
+            )
+            res = await c.llm.chat_complete(
+                [{"role": "user", "content": str(args.get("prompt") or "")[:14000]}],
+                model=mdl,
+                temperature=float(args.get("temperature") or 0.4),
+                reasoning_effort="none",
+                max_tokens=1200,
+                session_key=f"sandbox_llm_{c.chat_id}",
+            )
+            return (res.get("content") or "").strip()
+
+        if method == "generate_image":
+            if not c.chat.get("allow_art", 1):
+                raise RuntimeError("Генерация картинок выключена в этом чате")
+            q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+            if not q.allowed:
+                raise RuntimeError(q.warning_text or "Лимит картинок исчерпан")
+            prompt = str(args.get("prompt") or "").strip()
+            if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
+                raise RuntimeError("Запрос заблокирован NSFW-фильтром")
+            ref_paths: list[Path] = []
+            for rf in (args.get("refs") or [])[:4]:
+                if isinstance(rf, int) or (isinstance(rf, str) and rf.isdigit()):
+                    item = await c.db.get_media_item(int(rf))
+                    if item and Path(item["file_path"]).is_file():
+                        ref_paths.append(Path(item["file_path"]))
+                else:
+                    p = c.sandbox.resolve_workspace_path(c.chat_id, str(rf))
+                    if p.is_file():
+                        ref_paths.append(p)
+            img_bytes, mime = await c.art.generate_sync(
+                client=c.client,
+                chat=c.chat,
+                user_id=c.sender_id,
+                user_name=c.sender_name,
+                raw_request=prompt,
+                extra_ref_paths=ref_paths,
+                use_prompt_master=bool(args.get("use_prompt_master", True)),
+            )
+            ext = "png" if "png" in mime else "jpg"
+            fname = re.sub(r"[^a-zA-Z0-9._-]", "_", str(args.get("filename") or "")) or f"gen_{uuid.uuid4().hex[:8]}.{ext}"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
+            dest.write_bytes(img_bytes)
+            return f"/workspace/{dest.name}"
+
+        if method == "download_chat_media":
+            mid = int(args.get("msg_id") or 0)
+            msg = await c.client.get_messages(c.chat_id, ids=mid)
+            if not msg or not msg.media:
+                raise ValueError(f"В сообщении #{mid} нет медиа")
+            _, ext, _ = await self._detect_media_meta(msg)
+            fname = re.sub(r"[^a-zA-Z0-9._-]", "_", str(args.get("filename") or "")) or f"msg_{mid}.{ext}"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
+            saved = await c.client.download_media(msg, file=str(dest))
+            if not saved or not Path(saved).is_file():
+                raise RuntimeError("Не удалось скачать файл из Telegram")
+            return f"/workspace/{Path(saved).name}"
+
+        if method == "download_avatar":
+            uref = args.get("user_ref", "sender")
+            uid, _, _ = await self._resolve_user(uref)
+            buf = io.BytesIO()
+            res = await c.client.download_profile_photo(uid, file=buf)
+            if not res or not buf.getvalue():
+                raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
+            fname = re.sub(r"[^a-zA-Z0-9._-]", "_", str(args.get("filename") or "")) or f"avatar_{uid}.jpg"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
+            dest.write_bytes(buf.getvalue())
+            return f"/workspace/{dest.name}"
+
+        if method in ("send_photo", "send_file"):
+            fp = c.sandbox.resolve_workspace_path(c.chat_id, str(args.get("path") or ""))
+            if not fp.is_file():
+                raise ValueError(f"Файл не найден: {args.get('path')}")
+            if fp.stat().st_size > 25_000_000:
+                raise ValueError("Файл больше 25 МБ")
+            cap = str(args.get("caption") or "").strip() or None
+            is_voice = bool(args.get("voice_note", False))
+            act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
+            sent_id = await c.sender.send_file_safe(
+                c.client, c.chat_id, str(fp), caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act
+            )
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id}
+
+        if method == "send_voice":
+            if not c.chat.get("allow_voice", 1):
+                raise RuntimeError("Голосовые выключены в этом чате")
+            txt = str(args.get("text") or "").strip()
+            voice = str(args.get("voice_id") or "").strip() or (c.chat.get("voice_override") or "").strip() or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+            prov = "fish" if (voice and not voice.startswith("ru-")) else await c.db.get_setting("tts_provider", c.settings.default_tts_provider)
+            ogg = await c.llm.synthesize_voice_ogg(txt, provider=prov, voice=voice)
+            bio = io.BytesIO(ogg)
+            bio.name = "slavik_voice.ogg"
+            sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id}
+
+        if method == "send_sticker":
+            out = await self._send_sticker_by_id(int(args.get("doc_id") or 0))
+            return {"result": out}
+
+        if method == "react":
+            mid = int(args.get("msg_id") or c.msg_id)
+            em = str(args.get("emoji") or "👍").strip()
+            await c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)]))
+            return {"ok": True}
+
+        if method == "save_media":
+            return await self._do_save_media(
+                args.get("source"),
+                title=str(args.get("title") or "Медиа"),
+                tags=str(args.get("tags") or ""),
+                note=str(args.get("note") or ""),
+            )
+
+        if method == "list_media":
+            return await c.db.search_media_vault(args.get("query", ""), limit=int(args.get("limit") or 20))
+
+        if method == "send_saved_media":
+            return await self._do_send_saved_media(int(args.get("media_id") or 0), str(args.get("caption") or ""))
+
+        if method == "remember_user":
+            return await self._do_remember_user(args.get("target", "sender"), str(args.get("fact") or ""))
+
+        if method == "get_dossier":
+            uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
+            d = await c.db.get_dossier(uid)
+            return d or {"user_id": uid, "display_name": dname, "username": uname, "facts": []}
+
+        if method == "save_memory":
+            title = str(args.get("title") or "").strip()
+            content = str(args.get("content") or "").strip()
+            aliases = str(args.get("aliases") or "").strip()
+            scope = "global" if args.get("scope") == "global" else f"chat_{c.chat_id}"
+            raw_slug = str(args.get("slug") or "").strip() or f"mem_{uuid.uuid4().hex[:8]}"
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_slug)
+            img_path = ""
+            if args.get("image_path"):
+                src_fp = c.sandbox.resolve_workspace_path(c.chat_id, str(args["image_path"]))
+                if src_fp.is_file():
+                    fdir = c.settings.db_path.parent / "fandom"
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    ext = src_fp.suffix.lstrip(".") or "jpg"
+                    dst = fdir / f"{slug}.{ext}"
+                    shutil.copy2(src_fp, dst)
+                    img_path = str(dst)
+            await c.db.upsert_lore(slug, title, aliases, content, img_path, scope)
+            return {"ok": True, "slug": slug}
+
+        if method == "search_memory":
+            q = str(args.get("query") or "")
+            return {
+                "lore": await c.db.search_lore(q, limit=6),
+                "media": await c.db.search_media_vault(q, limit=6),
+                "dossiers": await c.db.search_dossiers(q, limit=5),
+            }
+
+        raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
+
+    async def _send_sticker_by_id(self, doc_id: int) -> str:
+        c = self.ctx
+        if not c.chat.get("allow_stickers", 1):
+            return "Стикеры выключены в этом чате."
+        rows = await c.db.list_stickers(approved_only=True)
+        match = next((r for r in rows if int(r["doc_id"]) == doc_id), None)
+        if not match:
+            return f"Стикер doc_id={doc_id} не найден."
+        fref = base64.b64decode(match["file_reference_b64"]) if match["file_reference_b64"] else b""
+        inp = InputDocument(id=int(match["doc_id"]), access_hash=int(match["access_hash"]), file_reference=fref)
+        await c.sender.send_file_safe(c.client, c.chat_id, inp, reply_to=c.msg_id, action="typing")
+        await c.db.bump_sticker_use(doc_id)
+        c.sent_media_in_turn = True
+        return f"Стикер {match['alt_emoji']} отправлен."
+
+    # ---------- Main Direct Tool Dispatcher ----------
+    async def execute(self, name: str, args: dict[str, Any]) -> str:
+        c = self.ctx
+        try:
+            # 1. UNHARNESSED PERSISTENT IPYTHON REPL
+            if name == "python_repl":
+                if not c.chat.get("allow_sandbox", 1):
+                    return "Песочница Python отключена в настройках этого чата."
+                if c.chat.get("sandbox_owner_only", 0) and c.sender_id != c.settings.owner_id:
+                    return "В этом чате запуск Python-песочницы разрешён только владельцу."
+                code = str(args.get("code") or "").strip()
+                if not code:
+                    return "Пустой код."
+                t0 = time.monotonic()
+                res = await c.sandbox.execute(
+                    chat_id=c.chat_id,
+                    code=code,
+                    context={
+                        "chat_id": c.chat_id,
+                        "chat_title": c.chat.get("title") or str(c.chat_id),
+                        "sender_id": c.sender_id,
+                        "sender_name": c.sender_name,
+                        "sender_username": c.sender_username,
+                        "msg_id": c.msg_id,
+                    },
+                    rpc_handler=self._sandbox_rpc,
+                )
+                await c.db.log_audit(
+                    "python_repl",
+                    chat_id=c.chat_id,
+                    user_id=c.sender_id,
+                    model="slavik-sandbox",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    summary=code.replace("\n", " ")[:160],
+                    error=(res.get("stderr") or "")[:200] if not res.get("ok") else "",
+                )
+                parts = []
+                if res.get("stdout"):
+                    parts.append(f"STDOUT:\n{res['stdout'][:6000]}")
+                if res.get("repr"):
+                    parts.append(f"RESULT:\n{res['repr'][:2000]}")
+                if res.get("stderr"):
+                    parts.append(f"STDERR:\n{res['stderr'][:2500]}")
+                if res.get("files"):
+                    parts.append(f"WORKSPACE FILES: {', '.join(res['files'][:20])}")
+                if res.get("vars"):
+                    parts.append(f"PERSISTENT VARS: {', '.join(res['vars'][:20])}")
+                return "\n".join(parts) or ("Выполнено без вывода." if res.get("ok") else "Ошибка выполнения.")
+
+            # 2. GENERATE ART (with chat msg refs & media_vault refs!)
+            if name == "generate_art":
+                if not c.chat.get("allow_art", 1):
+                    return "Генерация картинок отключена в этом чате."
+                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                if not q.allowed:
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
+                prompt = str(args.get("prompt") or "").strip()
+                if not prompt:
+                    return "Не указано описание картинки."
+                ack = str(args.get("ack_text") or "").strip() or "Ща прогоню через промпт-мастера и нарисую, секунду"
+                await c.sender.send_burst(c.client, c.chat_id, ack, reply_to=c.msg_id, burst_enabled=False)
+                c.sent_ack_in_turn = True
+                job = c.art.spawn_background_art(
+                    client=c.client,
+                    chat=c.chat,
+                    chat_id=c.chat_id,
+                    reply_to_msg_id=c.msg_id,
+                    user_id=c.sender_id,
+                    user_name=c.sender_name,
+                    raw_request=prompt,
+                    participant_names=args.get("participant_names") or [],
+                    include_sender_avatar=bool(args.get("include_sender_avatar", False)),
+                    ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()],
+                    ref_media_ids=[int(x) for x in (args.get("ref_media_ids") or []) if str(x).isdigit()],
+                    use_prompt_master=True,
+                )
+                return f"Фоновое задание #{job.job_id} запущено. Ты уже отправил '{ack}', больше не дублируй."
+
+            # 3. MEDIA VAULT & FANDOM & STICKERS
+            if name == "save_chat_media":
+                res = await self._do_save_media(
+                    int(args.get("message_id") or 0),
+                    title=str(args.get("title") or "Медиа"),
+                    tags=str(args.get("tags") or ""),
+                    note=str(args.get("note") or ""),
+                )
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "list_saved_media":
+                items = await c.db.search_media_vault(str(args.get("query") or ""), limit=int(args.get("limit") or 15))
+                if not items:
+                    return "Медиа-сейф пока пуст или по запросу ничего не найдено."
+                return "\n".join(
+                    f"• id={x['id']} [{x['media_kind']}] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
+                    for x in items
+                )
+
+            if name == "send_saved_media":
+                res = await self._do_send_saved_media(int(args.get("media_id") or 0), str(args.get("caption") or ""))
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "send_fandom_image":
+                q = str(args.get("query") or "").strip()
+                cap = str(args.get("caption") or "").strip() or None
+                hits = await c.db.search_lore(q, limit=3)
+                for h in hits:
+                    ip = (h.get("image_path") or "").strip()
+                    if ip and Path(ip).is_file():
+                        await c.sender.send_file_safe(c.client, c.chat_id, ip, caption=cap, reply_to=c.msg_id, action="photo")
+                        c.sent_media_in_turn = True
+                        return f"Картинка персонажа «{h['title']}» отправлена."
+                return f"В Фандом-БД нет картинки по запросу '{q}'."
+
+            if name == "send_sticker":
+                return await self._send_sticker_by_id(int(args.get("doc_id") or 0))
+
+            if name == "react_to_message":
+                if not c.chat.get("allow_reactions", 1):
+                    return "Реакции выключены."
+                mid = int(args.get("message_id") or c.msg_id)
+                em = str(args.get("emoji") or "👍").strip()
+                await c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)]))
+                return f"Реакция {em} поставлена."
+
+            # 4. VOICE & FISH AUDIO
+            if name == "send_voice":
+                if not c.chat.get("allow_voice", 1):
+                    return "Голосовые сообщения отключены в этом чате."
+                txt = str(args.get("text") or "").strip()
+                voice = str(args.get("voice_id") or "").strip() or (c.chat.get("voice_override") or "").strip() or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+                prov = "fish" if (voice and not voice.startswith("ru-")) else await c.db.get_setting("tts_provider", c.settings.default_tts_provider)
+                ogg = await c.llm.synthesize_voice_ogg(txt, provider=prov, voice=voice)
+                bio = io.BytesIO(ogg)
+                bio.name = "slavik_voice.ogg"
+                await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
+                c.sent_media_in_turn = True
+                return "Голосовое отправлено. Не дублируй тот же текст текстом."
+
+            if name == "fish_voice_search":
+                items = await c.fish.search(str(args.get("query") or ""), limit=8)
+                if not items:
+                    return "Голосов Fish Audio по этому запросу не найдено."
+                return "\n".join(f"• {it['title']} | id={it['voice_id']} | исп={it['uses']}" for it in items)
+
+            if name == "fish_voice_select":
+                if c.sender_id != c.settings.owner_id:
+                    return "Менять голос чата может только владелец."
+                vid = str(args.get("voice_id") or "").strip()
+                await c.db.update_chat(c.chat_id, voice_override=("" if vid.lower() in ("edge", "default") else vid))
+                return f"Голос чата обновлён на: {vid}"
+
+            # 5. DEEP CHAT SEARCH & INSPECTION
+            if name == "chat_search":
+                hits = await self._do_chat_search(
+                    query=str(args.get("query") or ""),
+                    sender=str(args.get("sender") or ""),
+                    media_filter=str(args.get("media_filter") or "all"),
+                    limit=int(args.get("limit") or 18),
+                )
+                if not hits:
+                    return "По этому запросу в истории чата ничего не найдено."
+                return "\n".join(
+                    f"[#{h['msg_id']}] {h['sender']}{(' @'+h['username']) if h['username'] else ''}"
+                    f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {h['text']} {h['media_desc']}"
+                    for h in hits
+                )
+
+            if name == "chat_read_context":
+                rows = await self._do_chat_read_context(
+                    int(args.get("message_id") or 0),
+                    before=int(args.get("before") or 6),
+                    after=int(args.get("after") or 6),
+                )
+                if not rows:
+                    return "Не удалось загрузить контекст вокруг сообщения."
+                return "\n".join(
+                    f"[#{r['msg_id']}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
+                    f"{(' ['+r['media_type']+']') if r['has_media'] else ''}"
+                    for r in rows
+                )
+
+            if name == "chat_inspect_image":
+                return await self._do_inspect_image(int(args.get("message_id") or 0), str(args.get("question") or ""))
+
+            if name == "chat_ant_search":
+                return await self._do_chat_ant_search(str(args.get("query") or ""), int(args.get("limit") or 60))
+
+            # 6. PROACTIVE LIVING MEMORY
+            if name == "update_user_fact":
+                res = await self._do_remember_user(args.get("target", "sender"), str(args.get("fact") or ""))
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "save_memory_note":
+                title = str(args.get("title") or "").strip()
+                content = str(args.get("content") or "").strip()
+                aliases = str(args.get("aliases") or "").strip()
+                hall = str(args.get("hall") or "facts").strip()
+                salience = int(args.get("salience") or 6)
+                scope = "global" if args.get("scope") == "global" else f"chat_{c.chat_id}"
+                slug = re.sub(r"[^a-zA-Z0-9_-]", "_", f"note_{uuid.uuid4().hex[:8]}")
+                await c.db.upsert_lore(slug, title, aliases, content, "", scope)
+                await c.db.add_palace_drawer(
+                    chat_id=(0 if scope == "global" else c.chat_id),
+                    hall=hall,
+                    room=slug,
+                    quote=f"{title}: {content}",
+                    keywords=aliases or title,
+                    salience=salience,
+                )
+                return f"Запомнил во Дворец Памяти [{hall}] ({slug}): {title}"
+
+            if name == "schedule_followup":
+                about = str(args.get("about") or "").strip()
+                mins = max(15, min(2880, int(args.get("delay_minutes") or 90)))
+                target = str(args.get("target_user") or c.sender_name).strip()
+                ping_ts = time.time() + mins * 60
+                aid = await c.db.create_agenda_item(c.chat_id, target, about, ping_ts)
+                await c.db.add_palace_drawer(c.chat_id, "open_loops", "agenda", f"{target}: {about}", target, salience=8)
+                return f"Запланировал живой фоллоу-ап #{aid} через {mins} мин ({target}: {about})."
+
+            if name == "search_lore":
+                q = str(args.get("query") or "")
+                lore = await c.db.search_lore(q, limit=5)
+                media = await c.db.search_media_vault(q, limit=5)
+                doss = await c.db.search_dossiers(q, limit=5)
+                blocks = []
+                if lore:
+                    blocks.append("ЛОР / ЗАМЕТКИ:\n" + "\n".join(f"• {r['title']}: {r['content']}" for r in lore))
+                if doss:
+                    blocks.append("ДОСЬЕ:\n" + "\n".join(f"• {d['display_name']} (@{d['username']}): {'; '.join(d['facts'][:8])}" for d in doss))
+                if media:
+                    blocks.append("МЕДИА-СЕЙФ:\n" + "\n".join(f"• id={m['id']} [{m['media_kind']}] {m['title']} ({m['tags']})" for m in media))
+                return "\n\n".join(blocks) or "В памяти ничего не найдено."
+
+            if name == "get_daily_pulse":
+                sm = await c.db.get_summary(c.chat_id)
+                return sm.get("daily_pulse") or await c.memory.build_daily_pulse(c.chat_id)
+
+            if name == "get_chat_digest":
+                lim = max(15, min(120, int(args.get("limit") or 60)))
+                recent = await c.db.get_recent_messages(c.chat_id, limit=lim)
+                return "\n".join(format_history_lines(recent, char_budget=14000)) or "Сообщений пока мало."
+
+            # 7. WEB RESEARCH SUITE
+            if name == "web_search":
+                data = await self._do_web_search(
+                    str(args.get("query") or ""),
+                    topic=str(args.get("topic") or "general"),
+                    time_range=str(args.get("time_range") or ""),
+                    max_results=int(args.get("max_results") or 5),
+                    search_depth=str(args.get("search_depth") or "basic"),
+                )
+                if data.get("error"):
+                    return data["error"]
+                lines = []
+                if data.get("answer"):
+                    lines.append(f"Краткий ответ: {data['answer']}")
+                for r in data.get("results") or []:
+                    dt = f" [{r['published_date']}]" if r.get("published_date") else ""
+                    lines.append(f"• {r['title']}{dt} ({r['url']}): {r['snippet']}")
+                return "\n".join(lines) or "Ничего не найдено."
+
+            if name == "web_extract":
+                data = await self._do_web_extract(args.get("urls") or [])
+                if data.get("error"):
+                    return data["error"]
+                return "\n\n---\n\n".join(
+                    f"URL: {p['url']}\n{p.get('content') or p.get('error', '')}" for p in (data.get("pages") or [])
+                )
+
+            if name == "web_crawl":
+                data = await self._do_web_crawl(str(args.get("url") or ""), str(args.get("instructions") or ""))
+                if data.get("error"):
+                    return data["error"]
+                return "\n\n---\n\n".join(f"URL: {p['url']}\n{p['content']}" for p in (data.get("pages") or [])) or "Ничего не собрано."
+
+            if name == "web_map":
+                data = await self._do_web_map(str(args.get("url") or ""))
+                if data.get("error"):
+                    return data["error"]
+                return "Карта URL:\n" + "\n".join(data.get("urls") or [])
+
+            if name == "fetch_url":
+                return await self._do_fetch_url(str(args.get("url") or ""))
+
+            return f"Неизвестный инструмент: {name}"
+        except Exception as e:
+            log.warning("Tool %s error: %s", name, e)
+            return f"Ошибка инструмента {name}: {e}"

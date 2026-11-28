@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
+@dataclass
+class Settings:
+    telegram_api_id: int = int(os.getenv("TELEGRAM_API_ID", "0"))
+    telegram_api_hash: str = os.getenv("TELEGRAM_API_HASH", "")
+    telegram_phone: str = os.getenv("TELEGRAM_PHONE", "")
+    telegram_device_model: str = os.getenv("TELEGRAM_DEVICE_MODEL", "MindGame Desktop")
+    session_path: Path = BASE_DIR / "data" / "slavik"
+
+    owner_id: int = int(os.getenv("OWNER_ID", "1000000001"))
+    owner_username: str = os.getenv("OWNER_USERNAME", "owner")
+    bot_name: str = os.getenv("BOT_NAME", "Славик")
+
+    opencode_go_base_url: str = os.getenv("OPENCODE_GO_BASE_URL", "https://opencode.ai/zen/go/v1").rstrip("/")
+    opencode_go_api_key: str = os.getenv("OPENCODE_GO_API_KEY", "")
+
+    cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
+    cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
+    fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
+    tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
+
+    web_host: str = os.getenv("WEB_HOST", "127.0.0.1")
+    web_port: int = int(os.getenv("WEB_PORT", "8790"))
+    web_panel_token: str = os.getenv("WEB_PANEL_TOKEN", "")
+
+    db_path: Path = BASE_DIR / "data" / "slavik.db"
+    cache_dir: Path = BASE_DIR / "data" / "cache"
+
+    # Runtime defaults (editable live in Web Panel / SQLite settings)
+    default_chat_model: str = "opencode-go/glm-5.3-flash"
+    default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
+    default_audio_model: str = "opencode-go/mimo-v2.6-flash"
+    default_image_model: str = "gpt-image-2.6"
+    default_tts_provider: str = "edge"  # edge | grok | fish
+    default_tts_voice: str = "ru-RU-DmitryNeural"
+    default_reasoning_effort: str = "low"
+    default_aliases: tuple[str, ...] = ("славик", "слава", "слав", "рейнхард", "slavik")
+
+    # Anti-ban safety limits
+    global_max_msgs_per_min: int = 14
+    min_cross_chat_gap_sec: float = 2.5
+    max_burst_messages: int = 3
+    live_context_char_budget: int = 28000
+    max_stored_msgs_per_chat: int = 4000
+
+
+settings = Settings()

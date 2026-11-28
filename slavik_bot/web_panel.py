@@ -1,0 +1,447 @@
+from __future__ import annotations
+
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .config import Settings
+from .db import Database
+from .llm import LLMClient
+from .quotas import today_str
+from .tg_client import SlavikUserbot
+
+UI_PATH = Path(__file__).resolve().parent / "web_ui.html"
+
+
+class LoginReq(BaseModel):
+    token: str
+
+
+class ChatUpdateReq(BaseModel):
+    enabled: Optional[int] = None
+    daily_msg_limit: Optional[int] = None
+    daily_art_limit: Optional[int] = None
+    user_daily_msg_limit: Optional[int] = None
+    user_daily_art_limit: Optional[int] = None
+    art_cooldown_sec: Optional[int] = None
+    limit_stub_text: Optional[str] = None
+    dynamic_limits_enabled: Optional[int] = None
+    dynamic_active_users_threshold: Optional[int] = None
+    dynamic_chat_budget_pct: Optional[int] = None
+    model_override: Optional[str] = None
+    aux_model_override: Optional[str] = None
+    vision_model_override: Optional[str] = None
+    audio_model_override: Optional[str] = None
+    supervisor_model_override: Optional[str] = None
+    image_model_override: Optional[str] = None
+    voice_override: Optional[str] = None
+    persona_id: Optional[str] = None
+    allow_art: Optional[int] = None
+    allow_voice: Optional[int] = None
+    allow_stickers: Optional[int] = None
+    allow_user_save_stickers: Optional[int] = None
+    allow_reactions: Optional[int] = None
+    allow_spontaneous: Optional[int] = None
+    allow_nsfw: Optional[int] = None
+    allow_sandbox: Optional[int] = None
+    sandbox_owner_only: Optional[int] = None
+    human_typos: Optional[int] = None
+    allow_deletion_react: Optional[int] = None
+    allow_proactive: Optional[int] = None
+    spontaneous_chance: Optional[float] = None
+    cross_chat_visible: Optional[int] = None
+    active_hours: Optional[str] = None
+    custom_note: Optional[str] = None
+
+
+class ActivityActionReq(BaseModel):
+    user_id: int
+    action: str  # add | set | reset
+    value: int = 0
+
+
+class PersonaUpsertReq(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    system_prompt: str
+    burst_enabled: int = 1
+    max_burst: int = 3
+    temperature: float = 0.85
+    is_default: int = 0
+
+
+class SettingsUpdateReq(BaseModel):
+    values: dict[str, str]
+
+
+class SubUpdateReq(BaseModel):
+    chat_id: int
+    user_id: int
+    tier: str = "free"
+    days: int = 0
+    bonus_msg: int = 0
+    bonus_art: int = 0
+
+
+class DossierUpdateReq(BaseModel):
+    display_name: str = ""
+    username: str = ""
+    facts: list[str]
+
+
+class LoreUpsertReq(BaseModel):
+    slug: str
+    title: str
+    aliases: str = ""
+    content: str
+    image_url: str = ""
+    scope: str = "global"
+
+
+class MediaVaultUpdateReq(BaseModel):
+    title: str = ""
+    tags: str = ""
+    note: str = ""
+
+
+class StickerUpdateReq(BaseModel):
+    description: str
+    mood_tags: str
+    approved: int
+
+
+class SandboxReq(BaseModel):
+    message: str
+    as_owner: bool = True
+    persona_id: str = "slavik"
+    model: str = ""
+    history: list[dict[str, str]] = []
+
+
+class AuthPhoneReq(BaseModel):
+    phone: str = ""
+
+
+class AuthCodeReq(BaseModel):
+    code: str
+    password: str = ""
+
+
+class AuthPassReq(BaseModel):
+    password: str
+
+
+def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUserbot) -> FastAPI:
+    app = FastAPI(title="Slavik Control Panel", docs_url=None, redoc_url=None)
+    static_dir = Path(__file__).resolve().parent / "static"
+    if static_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    fandom_dir = settings.db_path.parent / "fandom"
+    fandom_dir.mkdir(parents=True, exist_ok=True)
+
+    def require_auth(request: Request) -> None:
+        expected = settings.web_panel_token
+        if not expected:
+            return
+        auth_h = request.headers.get("authorization", "")
+        bearer = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
+        cookie = request.cookies.get("slavik_token", "")
+        if not (secrets.compare_digest(bearer, expected) or secrets.compare_digest(cookie, expected)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index():
+        return HTMLResponse(UI_PATH.read_text(encoding="utf-8"))
+
+    @app.post("/api/login")
+    async def login(req: LoginReq, response: Response):
+        if not secrets.compare_digest(req.token.strip(), settings.web_panel_token):
+            raise HTTPException(status_code=401, detail="Неверный токен панели")
+        response.set_cookie(
+            "slavik_token",
+            settings.web_panel_token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400 * 30,
+        )
+        return {"ok": True}
+
+    @app.post("/api/logout")
+    async def logout(response: Response):
+        response.delete_cookie("slavik_token")
+        return {"ok": True}
+
+    @app.get("/api/status", dependencies=[Depends(require_auth)])
+    async def status():
+        st = await db.get_stats_summary()
+        me_info = None
+        if bot.me:
+            me_info = {
+                "id": bot.me.id,
+                "first_name": bot.me.first_name,
+                "username": bot.me.username,
+            }
+        return {
+            "uptime_sec": int(time.time() - bot.started_at),
+            "tg_connected": bot.connected,
+            "tg_authorized": bot.authorized,
+            "me": me_info,
+            "owner_id": settings.owner_id,
+            "owner_username": settings.owner_username,
+            "stats": st,
+            "art_jobs": bot.art.list_jobs(limit=20),
+            "sandbox_sessions": bot.sandbox.list_sessions(),
+            "daily_life": bot.living._cached_daily or await bot.living.get_or_generate_daily_life(),
+            "agenda": await db.list_agenda(limit=15),
+            "settings": await db.get_all_settings(),
+        }
+
+    @app.get("/api/audit", dependencies=[Depends(require_auth)])
+    async def audit(limit: int = 60):
+        return {"items": await db.get_audit_log(limit=min(limit, 200))}
+
+    @app.get("/api/models", dependencies=[Depends(require_auth)])
+    async def models():
+        return {"models": await llm.list_models()}
+
+    @app.get("/api/fish/search", dependencies=[Depends(require_auth)])
+    async def fish_search(q: str = "", lang: str = "ru"):
+        return {"items": await bot.fish.search(query=q, language=lang, limit=12)}
+
+    @app.post("/api/settings", dependencies=[Depends(require_auth)])
+    async def update_settings(req: SettingsUpdateReq):
+        allowed = {
+            "chat_model", "aux_model", "image_model", "tts_provider", "tts_voice",
+            "reasoning_effort", "trigger_aliases", "art_style_prefix",
+            "visual_qa_enabled", "web_refs_enabled",
+        }
+        for k, v in req.values.items():
+            if k in allowed:
+                await db.set_setting(k, str(v))
+        return {"ok": True, "settings": await db.get_all_settings()}
+
+    # ---- Chats & Today Activity Table ----
+    @app.get("/api/chats", dependencies=[Depends(require_auth)])
+    async def list_chats():
+        chats = await db.list_chats()
+        for c in chats:
+            c["summary"] = await db.get_summary(c["chat_id"])
+            c["activity"] = await bot.quotas.get_chat_activity_rows(c["chat_id"])
+        return {"chats": chats}
+
+    @app.post("/api/chats/sync", dependencies=[Depends(require_auth)])
+    async def sync_chats():
+        chats = await bot.sync_dialogs()
+        return {"ok": True, "count": len(chats)}
+
+    @app.patch("/api/chats/{chat_id}", dependencies=[Depends(require_auth)])
+    async def patch_chat(chat_id: int, req: ChatUpdateReq):
+        fields = {k: v for k, v in req.model_dump().items() if v is not None}
+        updated = await db.update_chat(chat_id, **fields)
+        return {"ok": True, "chat": updated}
+
+    @app.get("/api/chats/{chat_id}/activity", dependencies=[Depends(require_auth)])
+    async def chat_activity(chat_id: int):
+        return await bot.quotas.get_chat_activity_rows(chat_id)
+
+    @app.post("/api/chats/{chat_id}/activity", dependencies=[Depends(require_auth)])
+    async def chat_activity_action(chat_id: int, req: ActivityActionReq):
+        day = today_str()
+        if req.action == "reset":
+            await db.reset_user_daily_usage(day, chat_id, req.user_id)
+        elif req.action == "add":
+            await db.adjust_user_bonus(chat_id, req.user_id, delta_msg=req.value)
+        elif req.action == "set":
+            chat = await db.get_chat(chat_id) or {}
+            sub = await db.get_subscription(chat_id, req.user_id)
+            tier = sub["tier"] if sub else "free"
+            exp = sub["expires_at"] if sub else None
+            cur_bonus_art = int(sub["bonus_art"]) if sub else 0
+            tier_base_daily, _, _ = bot.quotas.compute_user_caps(chat, tier, 0, 0, False)
+            await db.set_subscription(
+                chat_id, req.user_id, tier, exp, bonus_msg=req.value - tier_base_daily, bonus_art=cur_bonus_art
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Unknown action")
+        return {"ok": True, "activity": await bot.quotas.get_chat_activity_rows(chat_id)}
+
+    @app.post("/api/chats/{chat_id}/reset", dependencies=[Depends(require_auth)])
+    async def reset_chat(chat_id: int):
+        await db.clear_chat_context(chat_id)
+        return {"ok": True}
+
+    @app.post("/api/chats/{chat_id}/pulse", dependencies=[Depends(require_auth)])
+    async def refresh_pulse(chat_id: int):
+        pulse = await bot.memory.build_daily_pulse(chat_id)
+        return {"ok": True, "pulse": pulse}
+
+    # ---- Personas ----
+    @app.get("/api/personas", dependencies=[Depends(require_auth)])
+    async def list_personas():
+        return {"personas": await db.list_personas()}
+
+    @app.post("/api/personas", dependencies=[Depends(require_auth)])
+    async def save_persona(req: PersonaUpsertReq):
+        await db.upsert_persona(
+            req.id.strip(), req.name.strip(), req.description.strip(), req.system_prompt,
+            req.burst_enabled, req.max_burst, req.temperature, req.is_default,
+        )
+        return {"ok": True}
+
+    # ---- Subscriptions / Quotas ----
+    @app.get("/api/subscriptions", dependencies=[Depends(require_auth)])
+    async def list_subs(chat_id: Optional[int] = None):
+        return {"subscriptions": await db.list_subscriptions(chat_id)}
+
+    @app.post("/api/subscriptions", dependencies=[Depends(require_auth)])
+    async def save_sub(req: SubUpdateReq):
+        exp = (time.time() + req.days * 86400) if req.days > 0 else None
+        await db.set_subscription(req.chat_id, req.user_id, req.tier, exp, req.bonus_msg, req.bonus_art)
+        return {"ok": True}
+
+    # ---- Dossiers ----
+    @app.get("/api/dossiers", dependencies=[Depends(require_auth)])
+    async def list_dossiers():
+        return {"dossiers": await db.list_dossiers()}
+
+    @app.post("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
+    async def save_dossier(user_id: int, req: DossierUpdateReq):
+        await db.save_dossier_facts(user_id, req.facts, req.display_name, req.username)
+        return {"ok": True}
+
+    @app.delete("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
+    async def del_dossier(user_id: int):
+        await db.delete_dossier(user_id)
+        return {"ok": True}
+
+    # ---- Stickers ----
+    @app.get("/api/stickers", dependencies=[Depends(require_auth)])
+    async def list_stickers():
+        return {"stickers": await db.list_stickers(approved_only=False)}
+
+    @app.post("/api/stickers/seed", dependencies=[Depends(require_auth)])
+    async def seed_stickers():
+        res = await bot.seed_slavik_stickers(describe_with_vision=True)
+        return {"ok": True, **res}
+
+    @app.patch("/api/stickers/{doc_id}", dependencies=[Depends(require_auth)])
+    async def patch_sticker(doc_id: int, req: StickerUpdateReq):
+        await db.update_sticker_meta(doc_id, req.description, req.mood_tags, req.approved)
+        return {"ok": True}
+
+    # ---- Lore / Fandom (with local image download!) ----
+    @app.get("/api/lore", dependencies=[Depends(require_auth)])
+    async def list_lore():
+        return {"lore": await db.list_lore()}
+
+    @app.get("/api/lore/{slug}/image", dependencies=[Depends(require_auth)])
+    async def lore_image(slug: str):
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
+        for ext in ("jpg", "png", "webp"):
+            fp = fandom_dir / f"{safe}.{ext}"
+            if fp.is_file():
+                return FileResponse(fp)
+        raise HTTPException(status_code=404, detail="No image")
+
+    @app.post("/api/lore", dependencies=[Depends(require_auth)])
+    async def save_lore(req: LoreUpsertReq):
+        slug = re.sub(r"[^a-zA-Z0-9_-]", "_", req.slug.strip())
+        img_path = ""
+        if req.image_url.strip().startswith(("http://", "https://")):
+            url = req.image_url.strip()
+            if any(h in url.lower() for h in ("127.0.0.1", "localhost", "100.85.", "192.168.", "10.")):
+                raise HTTPException(status_code=400, detail="Local URL blocked")
+            try:
+                async with httpx.AsyncClient(
+                    timeout=15.0,
+                    follow_redirects=True,
+                    headers={"User-Agent": "SlavikControlPanel/1.1 (+https://t.me/slavik_userbot)"},
+                ) as hc:
+                    ir = await hc.get(url)
+                    ir.raise_for_status()
+                    ct = ir.headers.get("content-type", "").lower()
+                    ext = "png" if "png" in ct else ("webp" if "webp" in ct else "jpg")
+                    fp = fandom_dir / f"{slug}.{ext}"
+                    fp.write_bytes(ir.content[:6_000_000])
+                    img_path = str(fp)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Не удалось скачать картинку: {e}")
+        await db.upsert_lore(slug, req.title.strip(), req.aliases.strip(), req.content.strip(), img_path, req.scope)
+        return {"ok": True, "image_path": img_path}
+
+    @app.delete("/api/lore/{slug}", dependencies=[Depends(require_auth)])
+    async def del_lore(slug: str):
+        await db.delete_lore(slug)
+        return {"ok": True}
+
+
+    # ---- Universal Media Vault & Sandbox REPL Control ----
+    @app.get("/api/media_vault", dependencies=[Depends(require_auth)])
+    async def list_media_vault():
+        return {"items": await db.list_media_vault(limit=100)}
+
+    @app.get("/api/media_vault/{media_id}/file", dependencies=[Depends(require_auth)])
+    async def media_vault_file(media_id: int):
+        item = await db.get_media_item(media_id)
+        if not item or not item.get("file_path") or not Path(item["file_path"]).is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(Path(item["file_path"]))
+
+    @app.patch("/api/media_vault/{media_id}", dependencies=[Depends(require_auth)])
+    async def patch_media_vault(media_id: int, req: MediaVaultUpdateReq):
+        await db.update_media_item(media_id, req.title, req.tags, req.note)
+        return {"ok": True}
+
+    @app.delete("/api/media_vault/{media_id}", dependencies=[Depends(require_auth)])
+    async def delete_media_vault(media_id: int):
+        fp = await db.delete_media_item(media_id)
+        if fp and Path(fp).is_file():
+            try:
+                Path(fp).unlink()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    @app.get("/api/sandbox/sessions", dependencies=[Depends(require_auth)])
+    async def list_sandbox_sessions():
+        return {"sessions": bot.sandbox.list_sessions()}
+
+    @app.post("/api/sandbox/reset/{chat_id}", dependencies=[Depends(require_auth)])
+    async def reset_sandbox_session(chat_id: int, wipe: int = 0):
+        await bot.sandbox.reset_session(chat_id, wipe_files=bool(wipe))
+        return {"ok": True, "sessions": bot.sandbox.list_sessions()}
+
+    # ---- Sandbox Test Chat ----
+    @app.post("/api/sandbox", dependencies=[Depends(require_auth)])
+    async def sandbox(req: SandboxReq):
+        return await bot.simulate_reply(
+            req.message,
+            as_owner=req.as_owner,
+            persona_id=req.persona_id,
+            model_override=req.model,
+            history=req.history,
+        )
+
+    # ---- Telegram Auth ----
+    @app.post("/api/auth/send_code", dependencies=[Depends(require_auth)])
+    async def auth_send_code(req: AuthPhoneReq):
+        return await bot.auth_send_code(req.phone)
+
+    @app.post("/api/auth/verify_code", dependencies=[Depends(require_auth)])
+    async def auth_verify_code(req: AuthCodeReq):
+        return await bot.auth_verify_code(req.code, req.password)
+
+    @app.post("/api/auth/verify_password", dependencies=[Depends(require_auth)])
+    async def auth_verify_password(req: AuthPassReq):
+        return await bot.auth_verify_password(req.password)
+
+    return app

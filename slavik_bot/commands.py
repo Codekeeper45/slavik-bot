@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+import base64
+import io
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from telethon import TelegramClient
+from telethon.tl.functions.messages import GetStickerSetRequest
+from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID, MessageMediaDocument
+
+from .art_pipeline import ArtPipeline
+from .burst_sender import AntiBanSender
+from .config import Settings
+from .db import Database
+from .fish_voice import FishVoiceCatalog
+from .llm import LLMClient
+from .memory import MemoryManager
+from .quotas import QuotaManager, TIER_SPECS, today_str
+
+USER_HELP_TEXT = """<b>Славик — команды для участников (префикс . или /):</b>
+
+<code>/подписка</code> или <code>/тариф</code> — узнать свою подписку и остаток квот (текст + картинки)
+<code>/подписки</code> — посмотреть тарифы и подписчиков чата
+<code>/лимит</code> или <code>/лимиты</code> — проверить свой остаток сообщений и бюджет чата на сегодня
+<code>славик арт &lt;запрос&gt;</code> или <code>/арт &lt;запрос&gt;</code> — быстрая генерация картинки напрямую через промпт-мастера
+<code>/say &lt;текст&gt;</code> — озвучить текст голосовым
+<code>/команды</code> или <code>/help</code> — список команд
+
+<b>Стикеры:</b>
+Ответь на любой стикер словами <code>славик сохрани стикер</code> или <code>сохрани этот стикер</code>, чтобы я запомнил его в медиатеку (если включено в правах чата)."""
+
+ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
+<code>/славик on|off|status|reset|list</code>
+<code>/славик model &lt;id&gt;</code> · <code>/славик persona &lt;id|list&gt;</code> · <code>/славик pulse</code>
+<code>/славик динамика on|off</code> — динамический лимит в пик активности
+<code>/подписка plus|pro|pro10|max|free [дней]</code> (в ответ)
+<code>/лимит +N|-N</code> (в ответ) · <code>/чатлимит +N</code> · <code>/артлимит +N</code>
+<code>/голос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
+<code>/alive</code> · <code>/ping</code>"""
+
+
+class CommandHandler:
+    def __init__(
+        self,
+        db: Database,
+        llm: LLMClient,
+        memory: MemoryManager,
+        quotas: QuotaManager,
+        sender: AntiBanSender,
+        art: ArtPipeline,
+        fish: FishVoiceCatalog,
+        settings: Settings,
+        started_at: float,
+    ):
+        self.db = db
+        self.llm = llm
+        self.memory = memory
+        self.quotas = quotas
+        self.sender = sender
+        self.art = art
+        self.fish = fish
+        self.settings = settings
+        self.started_at = started_at
+
+    async def handle_save_sticker(self, client: TelegramClient, event, sender_id: int) -> bool:
+        chat = await self.db.get_chat(event.chat_id) or {}
+        is_owner = sender_id == self.settings.owner_id
+        if not is_owner and not chat.get("allow_user_save_stickers", 0):
+            await self.sender.send_burst(
+                client, event.chat_id, "В этом чате сохранять стикеры в базу может только владелец",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+        if not event.is_reply:
+            return False
+        replied = await event.get_reply_message()
+        if not replied or not isinstance(replied.media, MessageMediaDocument) or not replied.media.document:
+            await self.sender.send_burst(
+                client, event.chat_id, "Это не стикер, ответь реплаем именно на стикер",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+        doc = replied.media.document
+        st_attr = next((a for a in (doc.attributes or []) if isinstance(a, DocumentAttributeSticker)), None)
+        if not st_attr:
+            await self.sender.send_burst(
+                client, event.chat_id, "В этом файле нет атрибута стикера",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        pack_short, pack_title = "", ""
+        if isinstance(st_attr.stickerset, InputStickerSetID):
+            try:
+                ss = await client(GetStickerSetRequest(stickerset=st_attr.stickerset, hash=0))
+                pack_short = ss.set.short_name or ""
+                pack_title = ss.set.title or ""
+            except Exception:
+                pass
+
+        desc = ""
+        try:
+            raw = await client.download_media(replied, file=bytes, thumb=-1)
+            if raw:
+                mime = "image/webp" if doc.mime_type == "image/webp" else "image/jpeg"
+                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                desc = await self.llm.vision_describe(
+                    raw, mime_type=mime,
+                    prompt="Кратко (до 12 слов) опиши этот Telegram-стикер и эмоцию, чтобы бот знал, когда его отправлять.",
+                    model=vis_mdl,
+                )
+        except Exception:
+            desc = f"Стикер {st_attr.alt or ''} из пака {pack_title or pack_short}"
+
+        await self.db.upsert_sticker(
+            doc_id=doc.id,
+            access_hash=doc.access_hash,
+            file_reference_b64=base64.b64encode(doc.file_reference or b"").decode("ascii"),
+            pack_short=pack_short,
+            pack_title=pack_title,
+            alt_emoji=st_attr.alt or "",
+            description=desc,
+            mood_tags=st_attr.alt or "",
+            mime_type=doc.mime_type or "image/webp",
+            approved=1,
+            added_by=sender_id,
+        )
+        await self.sender.send_burst(
+            client, event.chat_id, f"Забрал стикер в базу ({desc or st_attr.alt})",
+            reply_to=event.id, burst_enabled=False,
+        )
+        return True
+
+    async def _run_direct_art(
+        self, client: TelegramClient, event, art_query: str, sender_id: int, sender_name: str, is_dm: bool
+    ) -> bool:
+        chat = await self.db.get_chat(event.chat_id) or {"chat_id": event.chat_id, "allow_art": 1}
+        if not chat.get("enabled") and not (is_dm and sender_id == self.settings.owner_id):
+            return False
+        if not chat.get("allow_art", 1):
+            await self.sender.send_burst(
+                client, event.chat_id, "Рисование в этом чате сейчас выключено",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+        if not art_query.strip():
+            await self.sender.send_burst(
+                client, event.chat_id, "Напиши, что именно нарисовать после /арт",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        q = await self.quotas.check_and_consume(event.chat_id, sender_id, kind="art", is_dm=is_dm)
+        if not q.allowed:
+            if q.should_warn and q.warning_text:
+                await self.sender.send_burst(
+                    client, event.chat_id, q.warning_text, reply_to=event.id, burst_enabled=False
+                )
+            return True
+
+        await self.sender.send_burst(
+            client, event.chat_id, "Ща прогоню через промпт-мастера и нарисую, секунду",
+            reply_to=event.id, burst_enabled=False,
+        )
+        self.art.spawn_background_art(
+            client=client,
+            chat=chat,
+            chat_id=event.chat_id,
+            reply_to_msg_id=event.id,
+            user_id=sender_id,
+            user_name=sender_name,
+            raw_request=art_query.strip(),
+            use_prompt_master=True,
+        )
+        return True
+
+    async def try_handle(
+        self, client: TelegramClient, event, text: str, sender_id: int, sender_name: str, is_dm: bool
+    ) -> bool:
+        raw = (text or "").strip()
+        if not raw:
+            return False
+
+        low = raw.lower()
+        # 1. Natural sticker save command
+        if event.is_reply and any(
+            k in low for k in ("славик сохрани стикер", "слава сохрани стикер", "сохрани стикер", "сохрани этот стикер")
+        ):
+            return await self.handle_save_sticker(client, event, sender_id)
+
+        # 2. Direct natural art command: "славик арт <запрос>" / "слава арт <запрос>"
+        m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)
+        if m_art:
+            return await self._run_direct_art(client, event, m_art.group(1), sender_id, sender_name, is_dm)
+
+        if not raw.startswith(("/", ".")):
+            return False
+
+        body = raw[1:].strip()
+        if not body:
+            return False
+        parts = body.split()
+        cmd = parts[0].lower().split("@")[0]
+        args = parts[1:]
+        is_owner = sender_id == self.settings.owner_id
+        chat_id = event.chat_id
+
+        async def reply_html(msg: str) -> None:
+            await self.sender.send_burst(
+                client, chat_id, msg, reply_to=event.id, burst_enabled=False, parse_mode="html"
+            )
+
+        # ---- Direct /арт /art ----
+        if cmd in ("арт", "art"):
+            art_q = body[len(parts[0]):].strip()
+            return await self._run_direct_art(client, event, art_q, sender_id, sender_name, is_dm)
+
+        # ---- Public utility commands ----
+        if cmd in ("help", "команды"):
+            await reply_html(USER_HELP_TEXT)
+            return True
+
+        if cmd == "alive":
+            up = int(time.time() - self.started_at)
+            h, rem = divmod(up, 3600)
+            m, s = divmod(rem, 60)
+            st = await self.db.get_stats_summary()
+            await reply_html(
+                f"Живой вроде. Аптайм: <b>{h}ч {m}м {s}с</b>\n"
+                f"Активных чатов: {st['enabled_chats']} | Ответов за 24ч: {st['replies_24h']} | "
+                f"Кэш: <b>{st['cache_hit_pct']}%</b> | Средний ответ: {st['avg_latency_ms_24h']} мс"
+            )
+            return True
+
+        if cmd == "ping":
+            t0 = time.monotonic()
+            await client.get_me()
+            ms = int((time.monotonic() - t0) * 1000)
+            await reply_html(f"Понг: <b>{ms} мс</b> до Telegram")
+            return True
+
+        if cmd == "say":
+            say_text = body[len(parts[0]):].strip()
+            if not say_text:
+                await reply_html("Напиши текст после <code>/say</code>")
+                return True
+            q = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
+            if not q.allowed:
+                if q.should_warn:
+                    await reply_html(q.warning_text)
+                return True
+            chat = await self.db.get_chat(chat_id) or {}
+            voice = (chat.get("voice_override") or "").strip() or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
+            prov = "fish" if (voice and not voice.startswith("ru-")) else await self.db.get_setting("tts_provider", self.settings.default_tts_provider)
+            try:
+                ogg = await self.llm.synthesize_voice_ogg(say_text, provider=prov, voice=voice)
+                bio = io.BytesIO(ogg)
+                bio.name = "say.ogg"
+                await self.sender.send_file_safe(
+                    client, chat_id, bio, reply_to=event.id, voice_note=True, action="record-audio"
+                )
+            except Exception as e:
+                await reply_html(f"Не вышло озвучить: {e}")
+            return True
+
+        if cmd == "голос":
+            if not is_owner:
+                await reply_html("Настраивать голос может только владелец")
+                return True
+            q_voice = body[len(parts[0]):].strip()
+            if not q_voice:
+                c = await self.db.get_chat(chat_id) or {}
+                await reply_html(f"Текущий голос чата: <code>{c.get('voice_override') or 'по умолчанию'}</code>\nПример: <code>/голос спокойный</code>, <code>/голос &lt;fish_id&gt;</code> или <code>/голос edge</code>")
+                return True
+            if q_voice.lower() == "edge":
+                await self.db.update_chat(chat_id, voice_override="ru-RU-DmitryNeural")
+                await reply_html("Переключил голос чата на <code>ru-RU-DmitryNeural</code> (Edge TTS)")
+                return True
+            if re.fullmatch(r"[a-f0-9]{24,40}", q_voice):
+                await self.db.update_chat(chat_id, voice_override=q_voice)
+                await reply_html(f"Поставил Fish Audio голос <code>{q_voice}</code> для этого чата")
+                return True
+            items = await self.fish.search(q_voice, language="ru", limit=6)
+            if not items:
+                await reply_html("В Fish Audio по этому запросу ничего не нашлось")
+                return True
+            lines = ["<b>Найдены голоса Fish Audio:</b>"]
+            for it in items:
+                lines.append(f"• <b>{it['title']}</b> — <code>{it['voice_id']}</code> (исп: {it['uses']})")
+            lines.append("\nЧтобы выбрать: <code>/голос &lt;voice_id&gt;</code>")
+            await reply_html("\n".join(lines))
+            return True
+
+        # ---- Quotas & Subscriptions (/подписка, /тариф, /подписки, /лимит, /лимиты) ----
+        if cmd in ("подписка", "тариф"):
+            if not args:
+                st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+                await reply_html(st)
+                return True
+            if not is_owner:
+                await reply_html("Выдавать подписки может только владелец")
+                return True
+            tier = args[0].lower()
+            if tier not in TIER_SPECS:
+                await reply_html("Тарифы: <code>free | plus | pro | pro10 | max</code>")
+                return True
+            if not event.is_reply:
+                await reply_html("Ответь реплаем на сообщение человека, которому меняешь тариф")
+                return True
+            rep = await event.get_reply_message()
+            target_id = rep.sender_id
+            days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 0
+            exp = (time.time() + days * 86400) if days > 0 else None
+            await self.db.set_subscription(chat_id, target_id, tier, expires_at=exp)
+            d_txt = f" на {days} дн." if days else ""
+            await reply_html(f"Выдал тариф <b>{tier.upper()}</b>{d_txt} пользователю <code>{target_id}</code>")
+            return True
+
+        if cmd == "подписки":
+            subs = await self.db.list_subscriptions(chat_id)
+            chat = await self.db.get_chat(chat_id) or {}
+            base_m = int(chat.get("user_daily_msg_limit") or 8)
+            base_a = int(chat.get("user_daily_art_limit") or 2)
+            lines = [
+                f"<b>Тарифы этого чата (база FREE: {base_m} сообщ., {base_a} арт.):</b>",
+                "• <b>PLUS</b> — x3 сообщ., x2 арты · <b>PRO</b> — x6 / x4",
+                "• <b>PRO10</b> — x12 / x8 · <b>MAX</b> — x20 / x15",
+            ]
+            active = [s for s in subs if s["tier"] != "free" or s["bonus_msg"] != 0 or s["bonus_art"] != 0]
+            if active:
+                lines.append("\n<b>Подписчики:</b>")
+                for s in active[:25]:
+                    who = s["display_name"] or (f"@{s['username']}" if s["username"] else str(s["user_id"]))
+                    b = f" (бонус {s['bonus_msg']:+d})" if s["bonus_msg"] else ""
+                    lines.append(f"• {who}: <b>{s['tier'].upper()}</b>{b}")
+            else:
+                lines.append("\nПока все участники на тарифе <b>FREE</b>")
+            await reply_html("\n".join(lines))
+            return True
+
+        if cmd == "лимит":
+            if not event.is_reply:
+                st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+                await reply_html(st)
+                return True
+            rep = await event.get_reply_message()
+            target_id = rep.sender_id
+            if not args:
+                st = await self.quotas.format_user_status(chat_id, target_id)
+                await reply_html(st)
+                return True
+            if not is_owner:
+                await reply_html("Менять чужие лимиты может только владелец")
+                return True
+            try:
+                delta = int(args[0])
+            except ValueError:
+                await reply_html("Укажи число, например <code>/лимит +10</code> или <code>/лимит -5</code>")
+                return True
+            await self.db.adjust_user_bonus(chat_id, target_id, delta_msg=delta)
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await reply_html(f"Изменил лимит на <b>{delta:+d}</b>:\n{st}")
+            return True
+
+        if cmd == "чатлимит":
+            if not is_owner:
+                await reply_html("Бюджет чата меняет только владелец")
+                return True
+            delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
+            if not delta:
+                await reply_html("Пример: <code>/чатлимит +50</code>")
+                return True
+            await self.db.add_chat_budget(today_str(), chat_id, extra_msg=delta)
+            await reply_html(f"Добавил <b>{delta:+d}</b> сообщений к дневному бюджету чата")
+            return True
+
+        if cmd == "артлимит":
+            if not is_owner:
+                await reply_html("Арт-бюджет меняет только владелец")
+                return True
+            delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
+            if not delta:
+                await reply_html("Пример: <code>/артлимит +10</code>")
+                return True
+            await self.db.add_chat_budget(today_str(), chat_id, extra_art=delta)
+            await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
+            return True
+
+        if cmd == "лимиты":
+            if is_owner:
+                txt = await self.quotas.format_chat_limits(chat_id)
+            else:
+                my_st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+                ch_st = await self.quotas.format_chat_limits(chat_id)
+                txt = f"{my_st}\n\n{ch_st}"
+            await reply_html(txt)
+            return True
+
+        # ---- Main owner control commands (/славик /slavik) ----
+        if cmd in ("славик", "slavik"):
+            if not is_owner:
+                await reply_html("Настройки Славика доступны только владельцу")
+                return True
+            sub = args[0].lower() if args else "status"
+            if sub in ("help", "команды"):
+                await reply_html(ADMIN_HELP_TEXT)
+                return True
+            if sub == "on":
+                await self.db.update_chat(chat_id, enabled=1)
+                await reply_html("Окей, я в этом чате <b>включён</b>")
+                return True
+            if sub == "off":
+                await self.db.update_chat(chat_id, enabled=0)
+                await reply_html("Выключил себя в этом чате")
+                return True
+            if sub == "reset":
+                await self.db.clear_chat_context(chat_id)
+                await reply_html("Контекст и выжимка этого чата очищены")
+                return True
+            if sub == "динамика":
+                val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл")) else 0
+                await self.db.update_chat(chat_id, dynamic_limits_enabled=val)
+                await reply_html(f"Динамические лимиты в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ'}</b>")
+                return True
+            if sub == "list":
+                chats = await self.db.list_chats()
+                en = [c for c in chats if c["enabled"]]
+                if not en:
+                    await reply_html("Сейчас нет ни одного включённого чата")
+                    return True
+                lines = ["<b>Включённые чаты:</b>"]
+                for c in en:
+                    lines.append(f"• {c['title'] or c['chat_id']} (<code>{c['chat_id']}</code>) — модель: <code>{c['model_override'] or 'default'}</code>")
+                await reply_html("\n".join(lines))
+                return True
+            if sub == "model":
+                if len(args) < 2:
+                    cur = await self.db.get_chat(chat_id)
+                    g = await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                    await reply_html(f"Модель чата: <code>{(cur or {}).get('model_override') or g}</code>")
+                    return True
+                mdl = args[1]
+                val = "" if mdl == "default" else mdl
+                await self.db.update_chat(chat_id, model_override=val)
+                await reply_html(f"Поставил модель для этого чата: <code>{mdl}</code>")
+                return True
+            if sub == "persona":
+                if len(args) < 2 or args[1] == "list":
+                    ps = await self.db.list_personas()
+                    lines = ["<b>Доступные пресеты характера:</b>"]
+                    for p in ps:
+                        lines.append(f"• <code>{p['id']}</code> — {p['name']}: {p['description']}")
+                    await reply_html("\n".join(lines))
+                    return True
+                pid = args[1]
+                p = await self.db.get_persona(pid)
+                if not p:
+                    await reply_html(f"Пресет <code>{pid}</code> не найден. Глянь <code>/славик persona list</code>")
+                    return True
+                await self.db.update_chat(chat_id, persona_id=pid)
+                await reply_html(f"Переключил характер чата на <b>{p['name']}</b> (<code>{pid}</code>)")
+                return True
+            if sub == "pulse":
+                pulse = await self.memory.build_daily_pulse(chat_id)
+                await reply_html(f"<b>Пульс дня обновлён:</b>\n{pulse}")
+                return True
+            if sub == "status":
+                c = await self.db.get_chat(chat_id) or {}
+                g_mdl = await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                aux_mdl = c.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                sm = await self.db.get_summary(chat_id)
+                st = await self.db.get_stats_summary()
+                await reply_html(
+                    f"<b>Статус Славика в чате:</b>\n"
+                    f"• Включён: <b>{'ДА' if c.get('enabled') else 'НЕТ'}</b>\n"
+                    f"• Модель: <code>{c.get('model_override') or g_mdl}</code> (обвязка: <code>{aux_mdl}</code>)\n"
+                    f"• Персона: <code>{c.get('persona_id') or 'slavik'}</code> | Кэш (24ч): <b>{st['cache_hit_pct']}%</b>\n"
+                    f"• Лимиты: {c.get('user_daily_msg_limit', 8)}/чел, {c.get('user_daily_art_limit', 2)} арт/чел, динам.={'✅' if c.get('dynamic_limits_enabled', 1) else '❌'}\n"
+                    f"• Права: арт={'✅' if c.get('allow_art',1) else '❌'}, голос={'✅' if c.get('allow_voice',1) else '❌'}, стикеры={'✅' if c.get('allow_stickers',1) else '❌'}, NSFW={'⚠️' if c.get('allow_nsfw',0) else '❌'}\n"
+                    f"• Пульс дня: {sm.get('pulse_date') or 'не собирался'}"
+                )
+                return True
+
+        return False
