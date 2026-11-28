@@ -1,7 +1,7 @@
 """
 Host-side Unharnessed Persistent IPython Sandbox Manager.
 Spawns per-chat locked-down Docker containers (--network=none, --read-only,
---cap-drop=ALL, --memory=512m, --cpus=1.0, --pids-limit=64) and bridges
+--cap-drop=ALL, --memory=512m, --cpus=1.0, --pids-limit=64, ulimits) and bridges
 capability-based JSON-RPC calls back to Slavik's trusted APIs.
 """
 from __future__ import annotations
@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -20,8 +22,16 @@ from typing import Any, Awaitable, Callable, Optional
 log = logging.getLogger("slavik.sandbox")
 
 SANDBOX_IMAGE = "slavik-sandbox:latest"
+CONTAINER_PREFIX = "slavik-repl-"
 DEFAULT_EXEC_TIMEOUT_SEC = 55.0
+RPC_EXTRA_BUDGET_SEC = 240.0  # RPC time (art generation, web) is not "CPU time", but is capped too
 IDLE_TTL_SEC = 1800.0  # 30 minutes
+REAP_INTERVAL_SEC = 300.0
+MAX_RPC_PER_EXEC = 20
+WORKSPACE_MAX_BYTES = 200 * 1024 * 1024
+WORKSPACE_MAX_FILES = 400
+MAX_FILE_BYTES = 100 * 1024 * 1024  # RLIMIT_FSIZE inside the container
+PROTOCOL_LINE_LIMIT = 8 * 1024 * 1024
 
 
 @dataclass
@@ -36,10 +46,14 @@ class ReplSession:
     exec_count: int = 0
     last_vars: list[str] = field(default_factory=list)
     last_files: list[str] = field(default_factory=list)
+    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=200))
+    stderr_seq: int = 0
+    stderr_task: Optional[asyncio.Task] = None
+    dead: bool = False
 
     @property
     def alive(self) -> bool:
-        return self.proc.returncode is None
+        return not self.dead and self.proc.returncode is None
 
 
 class SandboxManager:
@@ -48,7 +62,8 @@ class SandboxManager:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.worker_script = Path(worker_script).resolve()
         self._sessions: dict[int, ReplSession] = {}
-        self._start_lock = asyncio.Lock()
+        self._spawn_locks: dict[int, asyncio.Lock] = {}
+        self._reaper_task: Optional[asyncio.Task] = None
 
     def workspace_for(self, chat_id: int) -> Path:
         safe = re.sub(r"[^0-9-]", "", str(chat_id)) or "0"
@@ -65,6 +80,8 @@ class SandboxManager:
         """Safely map '/workspace/foo.png' or 'foo.png' strictly inside chat's workspace dir."""
         ws = self.workspace_for(chat_id).resolve()
         raw = (sandbox_path or "").strip()
+        if "\x00" in raw:
+            raise ValueError("Недопустимый путь")
         if raw.startswith("/workspace/"):
             rel = raw[len("/workspace/"):]
         elif raw == "/workspace":
@@ -85,6 +102,7 @@ class SandboxManager:
                     "chat_id": cid,
                     "container": s.container_name,
                     "alive": s.alive,
+                    "busy": s.lock.locked(),
                     "exec_count": s.exec_count,
                     "idle_sec": int(now - s.last_used_at),
                     "uptime_sec": int(now - s.created_at),
@@ -94,25 +112,96 @@ class SandboxManager:
             )
         return out
 
-    async def _force_rm_container(self, name: str) -> None:
+    # ---------- docker helpers ----------
+    async def _docker(self, *args: str, timeout: float = 10.0) -> tuple[int, str]:
         try:
             p = await asyncio.create_subprocess_exec(
-                "docker", "rm", "-f", name,
-                stdout=asyncio.subprocess.DEVNULL,
+                "docker", *args,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(p.wait(), timeout=8.0)
+            out, _ = await asyncio.wait_for(p.communicate(), timeout=timeout)
+            return p.returncode or 0, (out or b"").decode("utf-8", errors="replace")
+        except Exception as e:
+            log.debug("docker %s failed: %s", args[:2], e)
+            return -1, ""
+
+    async def _force_rm_container(self, name: str) -> None:
+        await self._docker("rm", "-f", name, timeout=10.0)
+
+    async def cleanup_orphans(self) -> int:
+        """Remove sandbox containers left over from a previous process (crash / kill -9 / restart)."""
+        rc, out = await self._docker("ps", "-aq", "--filter", f"name=^{CONTAINER_PREFIX}", timeout=10.0)
+        ids = [x.strip() for x in out.split() if x.strip()]
+        known = {s.container_name for s in self._sessions.values()}
+        removed = 0
+        if rc == 0 and ids:
+            _, names_out = await self._docker("inspect", "--format", "{{.Name}}", *ids, timeout=10.0)
+            for cid, nm in zip(ids, names_out.split()):
+                if nm.lstrip("/") in known:
+                    continue
+                await self._force_rm_container(cid)
+                removed += 1
+        if removed:
+            log.info("Removed %d orphaned sandbox containers", removed)
+        return removed
+
+    def start_reaper(self) -> None:
+        """Periodically stop idle/dead sandboxes (idempotent)."""
+        if self._reaper_task and not self._reaper_task.done():
+            return
+
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(REAP_INTERVAL_SEC)
+                try:
+                    n = await self.reap_idle()
+                    if n:
+                        log.info("Reaped %d idle sandbox sessions", n)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning("Sandbox reaper error: %s", e)
+
+        self._reaper_task = asyncio.create_task(_loop())
+
+    async def _drain_stderr(self, sess: ReplSession) -> None:
+        """Continuously read container stderr. Without this the 64 KB pipe fills up (ffmpeg logs,
+        warnings, stray prints) and the container blocks forever on write."""
+        stream = sess.proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                for ln in chunk.decode("utf-8", errors="replace").splitlines():
+                    if ln.strip():
+                        sess.stderr_tail.append(ln[:500])
+                        sess.stderr_seq += 1
         except Exception:
             pass
 
+    def _stderr_since(self, sess: ReplSession, seq0: int, limit_chars: int = 1500) -> str:
+        new = sess.stderr_seq - seq0
+        if new <= 0:
+            return ""
+        lines = list(sess.stderr_tail)[-min(new, len(sess.stderr_tail)):]
+        txt = "\n".join(lines)
+        return txt[-limit_chars:]
+
     async def _get_or_spawn(self, chat_id: int) -> ReplSession:
-        async with self._start_lock:
+        lock = self._spawn_locks.setdefault(chat_id, asyncio.Lock())  # per chat: spawns don't block others
+        async with lock:
             existing = self._sessions.get(chat_id)
             if existing and existing.alive:
                 return existing
+            if existing:
+                await self.reset_session(chat_id, wipe_files=False)
 
             ws = self.workspace_for(chat_id)
-            cname = f"slavik-repl-{abs(int(chat_id))}-{uuid.uuid4().hex[:6]}"
+            cname = f"{CONTAINER_PREFIX}{abs(int(chat_id))}-{uuid.uuid4().hex[:6]}"
             cmd = [
                 "docker", "run",
                 "--rm", "-i",
@@ -125,6 +214,12 @@ class SandboxManager:
                 "--memory-swap=512m",
                 "--cpus=1.0",
                 "--pids-limit=64",
+                "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
+                "--ulimit", "nofile=256:256",
+                "--ulimit", "core=0:0",
+                "-e", "PYTHONIOENCODING=utf-8",
+                "-e", "LANG=C.UTF-8",
+                "-e", "LC_ALL=C.UTF-8",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
                 "-v", f"{ws}:/workspace:rw",
                 "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
@@ -137,32 +232,44 @@ class SandboxManager:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                limit=8 * 1024 * 1024,
+                limit=PROTOCOL_LINE_LIMIT,
             )
+            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc)
+            sess.stderr_task = asyncio.create_task(self._drain_stderr(sess))
             # Wait for {"type": "ready"}
             try:
                 assert proc.stdout is not None
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
-                if not raw:
-                    err_txt = ""
-                    if proc.stderr:
-                        err_txt = (await proc.stderr.read()).decode("utf-8", errors="replace")[:400]
-                    raise RuntimeError(f"Sandbox container exited early: {err_txt}")
-                msg = json.loads(raw.decode("utf-8", errors="replace"))
-                if msg.get("type") != "ready":
-                    raise RuntimeError(f"Unexpected sandbox handshake: {msg}")
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                await self._force_rm_container(cname)
+                deadline = time.monotonic() + 20.0
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise asyncio.TimeoutError("sandbox handshake timeout")
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                    if not raw:
+                        await asyncio.sleep(0.2)
+                        err_txt = "\n".join(list(sess.stderr_tail)[-6:])[:400]
+                        raise RuntimeError(f"Sandbox container exited early: {err_txt}")
+                    try:
+                        msg = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue  # stray output before the worker took over the protocol fds
+                    if msg.get("type") == "ready":
+                        break
+                    raise RuntimeError(f"Unexpected sandbox handshake: {str(msg)[:200]}")
+            except BaseException:
+                sess.dead = True
+                await self._kill_session_proc(sess)
                 raise
 
-            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc)
             self._sessions[chat_id] = sess
+            self.start_reaper()
             log.info("Spawned persistent IPython sandbox %s for chat=%s", cname, chat_id)
             return sess
+
+    async def _write_line(self, sess: ReplSession, obj: dict[str, Any]) -> None:
+        assert sess.proc.stdin is not None
+        sess.proc.stdin.write((json.dumps(obj, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+        await sess.proc.stdin.drain()
 
     async def execute(
         self,
@@ -173,93 +280,201 @@ class SandboxManager:
         rpc_handler: Callable[[str, dict[str, Any]], Awaitable[Any]],
         timeout_sec: float = DEFAULT_EXEC_TIMEOUT_SEC,
     ) -> dict[str, Any]:
-        sess = await self._get_or_spawn(chat_id)
-        async with sess.lock:
-            if not sess.alive:
-                sess = await self._get_or_spawn(chat_id)
+        # Acquire the CURRENT session's lock; if it was replaced/killed meanwhile, retry on the new one
+        for _ in range(3):
+            sess = await self._get_or_spawn(chat_id)
+            await sess.lock.acquire()
+            if sess.alive and self._sessions.get(chat_id) is sess:
+                break
+            sess.lock.release()
+        else:
+            return {"ok": False, "stdout": "", "stderr": "Песочница не смогла стартовать", "repr": "", "files": [], "vars": []}
 
-            exec_id = uuid.uuid4().hex[:8]
-            req = {"type": "exec", "id": exec_id, "code": code, "context": context}
-            assert sess.proc.stdin is not None and sess.proc.stdout is not None
+        try:
+            return await self._execute_locked(sess, chat_id, code, context, rpc_handler, timeout_sec)
+        finally:
+            sess.lock.release()
 
-            sess.proc.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-            await sess.proc.stdin.drain()
+    async def _execute_locked(
+        self,
+        sess: ReplSession,
+        chat_id: int,
+        code: str,
+        context: dict[str, Any],
+        rpc_handler: Callable[[str, dict[str, Any]], Awaitable[Any]],
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        exec_id = uuid.uuid4().hex[:8]
+        assert sess.proc.stdout is not None
+        t_start = time.monotonic()
+        deadline = t_start + timeout_sec  # "CPU" deadline, extended by time spent inside host RPCs
+        hard_deadline = t_start + timeout_sec + RPC_EXTRA_BUDGET_SEC
+        rpc_calls_used = 0
+        noise: list[str] = []
+        stderr_seq0 = sess.stderr_seq
 
-            deadline = time.monotonic() + timeout_sec
-            rpc_calls_used = 0
-            MAX_RPC_PER_EXEC = 20
+        try:
+            await self._write_line(sess, {"type": "exec", "id": exec_id, "code": code, "context": context})
+            while True:
+                now = time.monotonic()
+                rem = min(deadline, hard_deadline) - now
+                if rem <= 0:
+                    raise asyncio.TimeoutError("Sandbox execution timed out")
 
-            try:
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise asyncio.TimeoutError("Sandbox execution timed out")
-
-                    raw = await asyncio.wait_for(sess.proc.stdout.readline(), timeout=rem)
-                    if not raw:
-                        raise RuntimeError("Sandbox container crashed or exceeded memory/CPU limit")
-
+                raw = await asyncio.wait_for(sess.proc.stdout.readline(), timeout=rem)
+                if not raw:
+                    raise RuntimeError("Sandbox container crashed or exceeded memory/CPU limit")
+                try:
                     msg = json.loads(raw.decode("utf-8", errors="replace"))
-                    mtype = msg.get("type")
+                    if not isinstance(msg, dict):
+                        raise ValueError("not an object")
+                except ValueError:
+                    # Garbage on the protocol channel (user code wrote to the raw fd): keep a little as output
+                    if len(noise) < 20:
+                        noise.append(raw.decode("utf-8", errors="replace").rstrip()[:300])
+                    continue
+                mtype = msg.get("type")
 
-                    if mtype == "rpc":
-                        req_id = msg.get("req_id", "")
-                        method = msg.get("method", "")
-                        args = msg.get("args") or {}
-                        rpc_calls_used += 1
-                        if rpc_calls_used > MAX_RPC_PER_EXEC:
-                            rpc_reply = {
-                                "type": "rpc_res",
-                                "req_id": req_id,
-                                "ok": False,
-                                "error": f"Превышен лимит вызовов API за один запуск ({MAX_RPC_PER_EXEC})",
-                            }
-                        else:
-                            try:
-                                res = await rpc_handler(method, args)
-                                rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": True, "result": res}
-                            except Exception as e:
-                                rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": str(e)}
-                        sess.proc.stdin.write((json.dumps(rpc_reply, ensure_ascii=False) + "\n").encode("utf-8"))
-                        await sess.proc.stdin.drain()
-                        continue
+                if mtype == "rpc":
+                    req_id = msg.get("req_id", "")
+                    method = str(msg.get("method", ""))
+                    args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+                    rpc_calls_used += 1
+                    t_rpc = time.monotonic()
+                    if rpc_calls_used > MAX_RPC_PER_EXEC:
+                        rpc_reply = {
+                            "type": "rpc_res",
+                            "req_id": req_id,
+                            "ok": False,
+                            "error": f"Превышен лимит вызовов API за один запуск ({MAX_RPC_PER_EXEC})",
+                        }
+                    else:
+                        try:
+                            budget = max(1.0, hard_deadline - t_rpc)
+                            res = await asyncio.wait_for(rpc_handler(method, args), timeout=budget)
+                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": True, "result": res}
+                        except asyncio.TimeoutError:
+                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": f"RPC {method}: превышено время"}
+                        except Exception as e:
+                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": str(e)[:500]}
+                    # Time the container spent waiting for the host does not count against its CPU budget
+                    deadline += time.monotonic() - t_rpc
+                    try:
+                        json.dumps(rpc_reply, ensure_ascii=False, default=str)
+                    except Exception:
+                        rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": "Результат RPC не сериализуется"}
+                    await self._write_line(sess, rpc_reply)
+                    continue
 
-                    if mtype == "result" and msg.get("id") == exec_id:
-                        sess.last_used_at = time.time()
-                        sess.exec_count += 1
-                        sess.last_vars = msg.get("vars") or []
-                        sess.last_files = msg.get("files") or []
-                        return msg
-            except (asyncio.TimeoutError, RuntimeError) as e:
-                err_msg = (
-                    f"Sandbox execution timed out after {timeout_sec:.1f}s (container reset)"
-                    if isinstance(e, asyncio.TimeoutError)
-                    else (str(e) or repr(e))
-                )
-                log.warning("Resetting sandbox chat=%s after error: %s", chat_id, err_msg)
-                await self.reset_session(chat_id, wipe_files=False)
-                return {
-                    "ok": False,
-                    "stdout": "",
-                    "stderr": err_msg,
-                    "repr": "",
-                    "files": [],
-                    "vars": [],
-                }
+                if mtype == "result" and msg.get("id") == exec_id:
+                    sess.last_used_at = time.time()
+                    sess.exec_count += 1
+                    sess.last_vars = [str(v) for v in (msg.get("vars") or [])][:30]
+                    sess.last_files = [str(v) for v in (msg.get("files") or [])][:40]
+                    extra = []
+                    if noise:
+                        extra.append("[сырой вывод]\n" + "\n".join(noise))
+                    fd_out = self._stderr_since(sess, stderr_seq0)
+                    if fd_out:
+                        extra.append("[вывод подпроцессов/stderr контейнера]\n" + fd_out)
+                    quota_note = await asyncio.to_thread(self._enforce_workspace_quota, sess.workspace_dir)
+                    if quota_note:
+                        extra.append(quota_note)
+                    if extra:
+                        msg["stderr"] = ((msg.get("stderr") or "") + "\n" + "\n".join(extra)).strip()
+                    return msg
+        except (asyncio.TimeoutError, RuntimeError, OSError, ValueError, asyncio.LimitOverrunError) as e:
+            if isinstance(e, asyncio.TimeoutError):
+                spent = time.monotonic() - t_start
+                err_msg = f"Sandbox execution timed out after {min(spent, timeout_sec + RPC_EXTRA_BUDGET_SEC):.1f}s (container reset)"
+            elif isinstance(e, (BrokenPipeError, ConnectionResetError)):
+                err_msg = "Sandbox container died (pipe closed) — container reset"
+            elif isinstance(e, (ValueError, asyncio.LimitOverrunError)):
+                err_msg = "Sandbox produced an oversized protocol line — container reset"
+            else:
+                err_msg = str(e) or repr(e)
+            tail = self._stderr_since(sess, stderr_seq0, limit_chars=600)
+            if tail:
+                err_msg += f"\n{tail}"
+            log.warning("Resetting sandbox chat=%s after error: %s", chat_id, err_msg[:200])
+            await self.reset_session(chat_id, wipe_files=False, only=sess)
+            return {
+                "ok": False,
+                "stdout": "",
+                "stderr": err_msg,
+                "repr": "",
+                "files": [],
+                "vars": [],
+            }
 
-    async def reset_session(self, chat_id: int, wipe_files: bool = False) -> None:
-        sess = self._sessions.pop(chat_id, None)
-        if sess:
+    @staticmethod
+    def _enforce_workspace_quota(ws: Path) -> str:
+        """Disk quota for the bind-mounted /workspace (Docker can't quota bind mounts): drop the oldest
+        files until total size / count are within limits. Never follows symlinks."""
+        entries: list[tuple[float, int, str]] = []
+        total = 0
+        for root, dirs, files in os.walk(ws, followlinks=False):
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
+                fp = os.path.join(root, name)
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, fp))
+                total += st.st_size
+        if total <= WORKSPACE_MAX_BYTES and len(entries) <= WORKSPACE_MAX_FILES:
+            return ""
+        entries.sort()
+        removed = 0
+        while entries and (total > WORKSPACE_MAX_BYTES or len(entries) > WORKSPACE_MAX_FILES):
+            _, size, fp = entries.pop(0)
             try:
+                os.unlink(fp)
+                total -= size
+                removed += 1
+            except OSError:
+                continue
+        return (
+            f"[квота /workspace: удалено {removed} самых старых файлов, лимит "
+            f"{WORKSPACE_MAX_BYTES // 1_048_576} МБ / {WORKSPACE_MAX_FILES} файлов]"
+        )
+
+    async def _kill_session_proc(self, sess: ReplSession) -> None:
+        sess.dead = True
+        try:
+            if sess.proc.stdin and not sess.proc.stdin.is_closing():
+                sess.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if sess.proc.returncode is None:
                 sess.proc.kill()
-            except Exception:
-                pass
-            await self._force_rm_container(sess.container_name)
+        except Exception:
+            pass
+        # Killing the docker CLI does not necessarily stop the container -> force remove it
+        await self._force_rm_container(sess.container_name)
+        try:
+            await asyncio.wait_for(sess.proc.wait(), timeout=5.0)
+        except Exception:
+            pass
+        if sess.stderr_task and not sess.stderr_task.done():
+            sess.stderr_task.cancel()
+
+    async def reset_session(self, chat_id: int, wipe_files: bool = False, only: Optional[ReplSession] = None) -> None:
+        sess = self._sessions.get(chat_id)
+        if only is not None and sess is not only:
+            # A newer session already replaced the broken one: just make sure the old one is dead
+            await self._kill_session_proc(only)
+            sess = None
+        else:
+            self._sessions.pop(chat_id, None)
+        if sess:
+            await self._kill_session_proc(sess)
         if wipe_files:
             ws = self.workspace_for(chat_id)
             for item in ws.iterdir():
                 try:
-                    if item.is_dir():
+                    if item.is_dir() and not item.is_symlink():
                         shutil.rmtree(item)
                     else:
                         item.unlink()
@@ -271,11 +486,15 @@ class SandboxManager:
         reaped = 0
         for cid in list(self._sessions.keys()):
             s = self._sessions.get(cid)
-            if s and (not s.alive or (now - s.last_used_at) > IDLE_TTL_SEC):
-                await self.reset_session(cid, wipe_files=False)
+            if not s or s.lock.locked():
+                continue  # never kill a session that is executing right now
+            if not s.alive or (now - s.last_used_at) > IDLE_TTL_SEC:
+                await self.reset_session(cid, wipe_files=False, only=s)
                 reaped += 1
         return reaped
 
     async def stop_all(self) -> None:
+        if self._reaper_task and not self._reaper_task.done():
+            self._reaper_task.cancel()
         for cid in list(self._sessions.keys()):
             await self.reset_session(cid, wipe_files=False)

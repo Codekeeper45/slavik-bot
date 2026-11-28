@@ -138,12 +138,26 @@ class LivingEngine:
             m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
             if m:
                 parsed = json.loads(m.group(0))
-                if isinstance(parsed, dict) and parsed.get("blocks"):
+                blocks = parsed.get("blocks") if isinstance(parsed, dict) else None
+                clean_blocks = []
+                for b in (blocks if isinstance(blocks, list) else [])[:9]:
+                    if not isinstance(b, dict):
+                        continue
+                    try:
+                        clean_blocks.append({
+                            "from_hour": max(0, min(24, int(b.get("from_hour", 0)))),
+                            "to_hour": max(0, min(24, int(b.get("to_hour", 24)))),
+                            "activity": str(b.get("activity") or "")[:140],
+                            "mood": str(b.get("mood") or "")[:40],
+                        })
+                    except (TypeError, ValueError):
+                        continue
+                if clean_blocks:
                     dl = {
                         "date": day_str,
                         "weekday": weekday,
                         "vibe": str(parsed.get("vibe") or dl["vibe"])[:140],
-                        "blocks": parsed.get("blocks")[:9],
+                        "blocks": clean_blocks,
                         "events": [str(x)[:140] for x in (parsed.get("events") or [])[:3]],
                         "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
                     }
@@ -163,8 +177,11 @@ class LivingEngine:
         blocks = dl.get("blocks") or []
         cur = None
         for b in blocks:
-            fh = int(b.get("from_hour", 0))
-            th = int(b.get("to_hour", 24))
+            try:  # cached day files from older versions may contain "9:00"-style hours
+                fh = int(str(b.get("from_hour", 0)).split(":")[0])
+                th = int(str(b.get("to_hour", 24)).split(":")[0])
+            except (TypeError, ValueError, AttributeError):
+                continue
             if fh <= hour < th or (fh > th and (hour >= fh or hour < th)):
                 cur = b
                 break
@@ -194,7 +211,24 @@ class LivingEngine:
             if overlap > 0 or r.get("hall") == "open_loops":
                 scored.append((score, r))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [r for _, r in scored[:limit]]
+        out: list[dict[str, Any]] = []
+        seen_quotes: set[str] = set()
+        unrelated_loops = 0
+        for _, r in scored:
+            qkey = re.sub(r"\W+", " ", str(r.get("quote") or "").lower()).strip()
+            if qkey in seen_quotes:
+                continue  # legacy duplicates in the DB must not eat the context budget
+            hay = f"{r['hall']} {r['room']} {r['quote']} {r['keywords']}".lower()
+            if not any(k in hay for k in kws):
+                # Unrelated open loops are background only: cap them so they don't crowd out real recall
+                if unrelated_loops >= 2:
+                    continue
+                unrelated_loops += 1
+            seen_quotes.add(qkey)
+            out.append(r)
+            if len(out) >= limit:
+                break
+        return out
 
     # ---- Reaction Categorization ----
     def classify_reaction(self, emoji: str) -> tuple[str, int, int]:

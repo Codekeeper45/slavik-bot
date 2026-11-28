@@ -1870,6 +1870,9 @@ const TAB_TITLES = {
 };
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+// Safe JS string argument inside an inline on*="" handler. esc() alone is NOT enough there: the browser
+// decodes &#39; back to ' before running the handler, so a Telegram nickname like  ');alert(1);('  escaped.
+const jsArg = v => esc(JSON.stringify(String(v ?? '')));
 
 // ---- Accessible Top-Layer Popover Toast (modern-web-guidance: persistent-toast-notifications) ----
 function toast(msg, tone = 'neutral') {
@@ -2162,7 +2165,7 @@ async function loadAll(notify = false) {
           <strong>${esc(p.name)}</strong> <code style="margin-left:6px">${esc(p.id)}</code>
           <div class="ax-surface-desc">${esc(p.description)} · temp=${p.temperature} · burst=${p.max_burst}</div>
         </div>
-        <button type="button" class="ax-btn outline" onclick='loadPersonaForm(${JSON.stringify(p)})'>Редактировать</button>
+        <button type="button" class="ax-btn outline" onclick="loadPersonaById(${jsArg(p.id)})">Редактировать</button>
       </div>
     </div>`).join('');
 
@@ -2186,7 +2189,7 @@ async function loadAll(notify = false) {
             <p style="margin:var(--spacing-2) 0 0;font-size:0.8125rem">${esc(l.content)}</p>
           </div>
         </div>
-        <button type="button" class="ax-btn destructive sm" onclick="delLore('${esc(l.slug)}')">Удалить</button>
+        <button type="button" class="ax-btn destructive sm" onclick="delLore(${jsArg(l.slug)})">Удалить</button>
       </div>
     </div>`).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Фандом-БД пока пуста — добавь первую карточку выше.</span></div></div>';
 
@@ -2338,7 +2341,7 @@ function renderDossiers() {
           <code class="tabular" style="margin-left:6px">${d.user_id}</code>
         </div>
         <div class="ax-row">
-          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${d.user_id},'${esc(d.display_name)}','${esc(d.username)}')">Сохранить</button>
+          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${Number(d.user_id)})">Сохранить</button>
           <button type="button" class="ax-btn destructive sm" onclick="delDossier(${d.user_id})">Удалить</button>
         </div>
       </div>
@@ -2353,15 +2356,15 @@ function renderStickers() {
     <td data-label="Эмодзи" style="font-size:1.25rem">${esc(s.alt_emoji || '·')}</td>
     <td data-label="Пак"><code>${esc(s.pack_short)}</code><br><small style="color:var(--color-text-secondary)">${esc(s.pack_title)}</small></td>
     <td data-label="Описание">
-      <input id="sd_${s.doc_id}" class="ax-input sm" value="${esc(s.description)}">
-      <input id="sm_${s.doc_id}" class="ax-input sm" value="${esc(s.mood_tags)}" style="margin-top:4px" placeholder="Теги эмоций">
+      <input id="sd_${esc(s.doc_id)}" class="ax-input sm" value="${esc(s.description)}">
+      <input id="sm_${esc(s.doc_id)}" class="ax-input sm" value="${esc(s.mood_tags)}" style="margin-top:4px" placeholder="Теги эмоций">
     </td>
     <td data-label="Исп." class="tabular">${s.use_count}</td>
     <td data-label="Статус"><span class="ax-badge ${s.approved ? 'green' : 'red'}">${s.approved ? 'Активен' : 'Выкл'}</span></td>
     <td data-label="Действия">
       <div class="ax-row" style="flex-wrap:nowrap">
-        <button type="button" class="ax-btn primary sm" onclick="saveSticker(${s.doc_id},${s.approved ? 1 : 0})">Сохр.</button>
-        <button type="button" class="ax-btn outline sm" onclick="saveSticker(${s.doc_id},${s.approved ? 0 : 1})">${s.approved ? 'Выкл' : 'Вкл'}</button>
+        <button type="button" class="ax-btn primary sm" onclick="saveSticker(${jsArg(s.doc_id)},${s.approved ? 1 : 0})">Сохр.</button>
+        <button type="button" class="ax-btn outline sm" onclick="saveSticker(${jsArg(s.doc_id)},${s.approved ? 0 : 1})">${s.approved ? 'Выкл' : 'Вкл'}</button>
       </div>
     </td>
   </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Стикеров по фильтру не найдено.</td></tr>';
@@ -2395,12 +2398,13 @@ function renderVault() {
 }
 
 async function saveVault(id) {
+  const existing = VAULT.find(x => Number(x.id) === Number(id)) || {};
   await api('/api/media_vault/' + id, {
     method: 'PATCH',
     body: JSON.stringify({
       title: document.getElementById('vt_' + id).value,
       tags: document.getElementById('vg_' + id).value,
-      note: '',
+      note: existing.note || '',
     }),
   });
   toast('Медиа-сейф обновлён', 'success');
@@ -2508,6 +2512,11 @@ async function pulseChat(id) {
   }
 }
 
+function loadPersonaById(id) {
+  const p = PERSONAS.find(x => x.id === id);
+  if (p) loadPersonaForm(p);
+}
+
 function loadPersonaForm(p) {
   document.getElementById('pId').value = p.id;
   document.getElementById('pName').value = p.name;
@@ -2566,10 +2575,10 @@ async function searchFish() {
       <div style="padding:var(--spacing-3) 0;border-bottom:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;gap:var(--spacing-3)">
         <div style="min-width:0">
           <strong>${esc(it.title)}</strong> <code style="margin-left:6px">${esc(it.voice_id)}</code>
-          <span class="ax-badge neutral tabular" style="margin-left:6px">${it.uses.toLocaleString()} исп.</span>
+          <span class="ax-badge neutral tabular" style="margin-left:6px">${esc(Number(it.uses || 0).toLocaleString())} исп.</span>
           <div class="ax-surface-desc">${esc(it.description || '')}</div>
         </div>
-        <button type="button" class="ax-btn outline sm" onclick="pickFishVoice('${esc(it.voice_id)}')">Выбрать</button>
+        <button type="button" class="ax-btn outline sm" onclick="pickFishVoice(${jsArg(it.voice_id)})">Выбрать</button>
       </div>`).join('') || '<div style="color:var(--color-text-secondary)">Голосов по этому запросу не найдено.</div>';
   } catch (e) {
     box.innerHTML = `<div style="color:var(--color-text-error)">Ошибка поиска: ${esc(e.message)}</div>`;
@@ -2598,9 +2607,10 @@ async function saveSub() {
   loadAll();
 }
 
-async function saveDossier(uid, dn, un) {
+async function saveDossier(uid) {
+  const d = DOSSIERS.find(x => Number(x.user_id) === Number(uid)) || {};
   const facts = document.getElementById('df_' + uid).value.split('\n').map(x => x.trim()).filter(Boolean);
-  await api('/api/dossiers/' + uid, { method: 'POST', body: JSON.stringify({ display_name: dn, username: un, facts }) });
+  await api('/api/dossiers/' + uid, { method: 'POST', body: JSON.stringify({ display_name: d.display_name || '', username: d.username || '', facts }) });
   toast('Досье сохранено', 'success');
 }
 
@@ -2620,7 +2630,7 @@ async function seedStickers() {
 }
 
 async function saveSticker(id, appr) {
-  await api('/api/stickers/' + id, {
+  await api('/api/stickers/' + encodeURIComponent(id), {
     method: 'PATCH',
     body: JSON.stringify({
       description: document.getElementById('sd_' + id).value,

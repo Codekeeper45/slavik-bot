@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +14,8 @@ from pydantic import BaseModel
 from .config import Settings
 from .db import Database
 from .llm import LLMClient
-from .quotas import today_str
+from .netguard import SSRFError, safe_get
+from .quotas import TIER_SPECS, today_str
 from .tg_client import SlavikUserbot
 
 UI_PATH = Path(__file__).resolve().parent / "web_ui.html"
@@ -148,10 +148,23 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     fandom_dir = settings.db_path.parent / "fandom"
     fandom_dir.mkdir(parents=True, exist_ok=True)
 
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if request.url.path.startswith("/api/"):
+            resp.headers.setdefault("Cache-Control", "no-store")
+        return resp
+
     def require_auth(request: Request) -> None:
         expected = settings.web_panel_token
         if not expected:
-            return
+            # Fail closed: an empty WEB_PANEL_TOKEN used to leave the whole admin API (Telegram auth,
+            # personas, quotas) open to anyone who can reach the port.
+            raise HTTPException(status_code=401, detail="WEB_PANEL_TOKEN не настроен — панель заблокирована")
         auth_h = request.headers.get("authorization", "")
         bearer = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
         cookie = request.cookies.get("slavik_token", "")
@@ -164,7 +177,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/login")
     async def login(req: LoginReq, response: Response):
-        if not secrets.compare_digest(req.token.strip(), settings.web_panel_token):
+        if not settings.web_panel_token or not secrets.compare_digest(req.token.strip(), settings.web_panel_token):
             raise HTTPException(status_code=401, detail="Неверный токен панели")
         response.set_cookie(
             "slavik_token",
@@ -304,7 +317,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/subscriptions", dependencies=[Depends(require_auth)])
     async def save_sub(req: SubUpdateReq):
-        exp = (time.time() + req.days * 86400) if req.days > 0 else None
+        if req.tier not in TIER_SPECS:
+            raise HTTPException(status_code=400, detail="Неизвестный тариф")
+        exp = (time.time() + min(req.days, 3650) * 86400) if req.days > 0 else None
         await db.set_subscription(req.chat_id, req.user_id, req.tier, exp, req.bonus_msg, req.bonus_art)
         return {"ok": True}
 
@@ -326,7 +341,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # ---- Stickers ----
     @app.get("/api/stickers", dependencies=[Depends(require_auth)])
     async def list_stickers():
-        return {"stickers": await db.list_stickers(approved_only=False)}
+        rows = await db.list_stickers(approved_only=False)
+        for r in rows:
+            # 64-bit Telegram ids exceed JS Number precision (2^53): ship them as strings
+            r["doc_id"] = str(r["doc_id"])
+            r["access_hash"] = str(r["access_hash"])
+            r.pop("file_reference_b64", None)
+        return {"stickers": rows}
 
     @app.post("/api/stickers/seed", dependencies=[Depends(require_auth)])
     async def seed_stickers():
@@ -354,28 +375,30 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/lore", dependencies=[Depends(require_auth)])
     async def save_lore(req: LoreUpsertReq):
-        slug = re.sub(r"[^a-zA-Z0-9_-]", "_", req.slug.strip())
+        slug = re.sub(r"[^a-zA-Z0-9_-]", "_", req.slug.strip())[:64]
+        if not slug or not req.title.strip():
+            raise HTTPException(status_code=400, detail="Нужны slug и title")
+        scope = req.scope.strip() if re.fullmatch(r"global|chat_-?\d+", req.scope.strip() or "") else "global"
         img_path = ""
-        if req.image_url.strip().startswith(("http://", "https://")):
+        if req.image_url.strip():
             url = req.image_url.strip()
-            if any(h in url.lower() for h in ("127.0.0.1", "localhost", "100.85.", "192.168.", "10.")):
-                raise HTTPException(status_code=400, detail="Local URL blocked")
             try:
-                async with httpx.AsyncClient(
-                    timeout=15.0,
-                    follow_redirects=True,
-                    headers={"User-Agent": "SlavikControlPanel/1.1 (+https://t.me/slavik_userbot)"},
-                ) as hc:
-                    ir = await hc.get(url)
-                    ir.raise_for_status()
-                    ct = ir.headers.get("content-type", "").lower()
-                    ext = "png" if "png" in ct else ("webp" if "webp" in ct else "jpg")
-                    fp = fandom_dir / f"{slug}.{ext}"
-                    fp.write_bytes(ir.content[:6_000_000])
-                    img_path = str(fp)
+                # Same SSRF guard as the bot tools: DNS check, IP pinning, per-hop redirect validation, size cap
+                ir = await safe_get(url, max_bytes=6_000_000, timeout=15.0)
+                ir.raise_for_status()
+            except SSRFError as e:
+                raise HTTPException(status_code=400, detail=f"URL заблокирован: {e}")
             except Exception as e:
-                raise HTTPException(status_code=400, detail=f"Не удалось скачать картинку: {e}")
-        await db.upsert_lore(slug, req.title.strip(), req.aliases.strip(), req.content.strip(), img_path, req.scope)
+                raise HTTPException(status_code=400, detail=f"Не удалось скачать картинку: {type(e).__name__}")
+            ext = {"image/png": "png", "image/webp": "webp", "image/jpeg": "jpg"}.get(ir.content_type)
+            if not ext or ir.truncated:
+                raise HTTPException(status_code=400, detail="По ссылке не картинка jpg/png/webp до 6 МБ")
+            for old_ext in ("jpg", "png", "webp"):
+                (fandom_dir / f"{slug}.{old_ext}").unlink(missing_ok=True)
+            fp = fandom_dir / f"{slug}.{ext}"
+            fp.write_bytes(ir.content)
+            img_path = str(fp)
+        await db.upsert_lore(slug, req.title.strip(), req.aliases.strip(), req.content.strip(), img_path, scope)
         return {"ok": True, "image_path": img_path}
 
     @app.delete("/api/lore/{slug}", dependencies=[Depends(require_auth)])
@@ -394,7 +417,15 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         item = await db.get_media_item(media_id)
         if not item or not item.get("file_path") or not Path(item["file_path"]).is_file():
             raise HTTPException(status_code=404, detail="Not found")
-        return FileResponse(Path(item["file_path"]))
+        fp = Path(item["file_path"])
+        mime = (item.get("mime_type") or "").lower()
+        if mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+            resp = FileResponse(fp, media_type=mime)
+        else:
+            # Vault files come from untrusted chats/sandbox (could be .html/.svg): never render them inline
+            resp = FileResponse(fp, media_type="application/octet-stream", filename=fp.name)
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; sandbox"
+        return resp
 
     @app.patch("/api/media_vault/{media_id}", dependencies=[Depends(require_auth)])
     async def patch_media_vault(media_id: int, req: MediaVaultUpdateReq):
@@ -423,12 +454,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # ---- Sandbox Test Chat ----
     @app.post("/api/sandbox", dependencies=[Depends(require_auth)])
     async def sandbox(req: SandboxReq):
+        history = [
+            {"role": t.get("role"), "content": str(t.get("content") or "")[:4000]}
+            for t in (req.history or [])[-12:]
+            if t.get("role") in ("user", "assistant")
+        ]
         return await bot.simulate_reply(
-            req.message,
+            req.message[:4000],
             as_owner=req.as_owner,
             persona_id=req.persona_id,
             model_override=req.model,
-            history=req.history,
+            history=history,
         )
 
     # ---- Telegram Auth ----

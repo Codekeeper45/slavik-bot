@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import html
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -41,6 +43,9 @@ class QuotaManager:
     def __init__(self, db: Database, owner_id: int):
         self.db = db
         self.owner_id = owner_id
+        # check-then-consume must be atomic: otherwise parallel requests (direct tool + sandbox RPC,
+        # or two handlers) both read "1 left" and both pass.
+        self._lock = asyncio.Lock()
 
     async def get_effective_tier(self, chat_id: int, user_id: int) -> tuple[str, int, int, Optional[float]]:
         if user_id == self.owner_id:
@@ -92,7 +97,12 @@ class QuotaManager:
     ) -> QuotaDecision:
         if user_id == self.owner_id:
             return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
+        async with self._lock:
+            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm)
 
+    async def _check_and_consume_locked(
+        self, chat_id: int, user_id: int, kind: str, is_dm: bool
+    ) -> QuotaDecision:
         day = today_str()
         now = time.time()
         chat = await self.db.get_chat(chat_id)
@@ -152,6 +162,9 @@ class QuotaManager:
                 )
 
             await self.db.increment_usage(day, chat_id, user_id, "msg", now)
+            if usage.get("warned_msg"):
+                # The 5h window freed up again: re-arm the one-time warning for the next exhaustion
+                await self.db.clear_user_warned(day, chat_id, user_id, "msg")
             return QuotaDecision(
                 allowed=True,
                 tier=tier,
@@ -223,7 +236,8 @@ class QuotaManager:
         exp_txt = ""
         if exp:
             exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})"
-        who = f" ({display_name})" if display_name else ""
+        # Output is sent with parse_mode=html: user-controlled names must be escaped
+        who = f" ({html.escape(display_name)})" if display_name else ""
         dyn_line = ""
         if dyn_active and tier != "free":
             dyn_line = f"\n⚠️ <i>Динамический лимит активен ({act_users} чел. за 5ч, бюджет {pct}%) — тариф временно сжат до FREE</i>"
@@ -255,7 +269,10 @@ class QuotaManager:
         if top_users:
             lines.append("\n<b>Активность сегодня:</b>")
             for u in top_users:
-                lines.append(f"• {u['name']} [{u['tier'].upper()}]: {u['msg_used']} сообщ., {u['art_used']} арт.")
+                lines.append(
+                    f"• {html.escape(str(u['name']))} [{html.escape(str(u['tier']).upper())}]: "
+                    f"{u['msg_used']} сообщ., {u['art_used']} арт."
+                )
         return "\n".join(lines)
 
     async def get_chat_activity_rows(self, chat_id: int) -> dict[str, Any]:
