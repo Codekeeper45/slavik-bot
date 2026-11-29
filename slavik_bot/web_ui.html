@@ -1434,6 +1434,21 @@
 
       <!-- 5. DOSSIERS -->
       <section id="tab-dossiers" class="ax-tab-panel">
+        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
+          <div class="ax-surface-header">
+            <div>
+              <h3 class="ax-surface-title">Чёрный список (полный игнор)</h3>
+              <p class="ax-surface-desc">Славик полностью игнорирует сообщения и реакции этих аккаунтов (например, других юзерботов вроде @murka_hd).</p>
+            </div>
+            <span class="ax-badge neutral tabular" id="ignoreCountBadge">0</span>
+          </div>
+          <div class="ax-row" style="margin-bottom:var(--spacing-3)">
+            <input id="ignTarget" class="ax-input" style="max-width:240px" placeholder="@username или user_id">
+            <input id="ignReason" class="ax-input" style="flex:1;min-width:180px" placeholder="Причина (например: юзербот, не цапаться)">
+            <button type="button" class="ax-btn primary" onclick="addIgnore()">В игнор</button>
+          </div>
+          <div id="ignoreList"></div>
+        </div>
         <div class="ax-surface" style="padding:var(--spacing-4)">
           <div class="ax-row">
             <input type="search" class="ax-input" id="dossierFilterInput" placeholder="Поиск по имени, @username или факту..." style="max-width:360px" oninput="renderDossiers()">
@@ -1852,6 +1867,7 @@ let CHATS = [];
 let DOSSIERS = [];
 let STICKERS = [];
 let VAULT = [];
+let IGNORED = [];
 let CHAT_FILTER = 'all';
 let SB_HIST = [];
 
@@ -1999,10 +2015,10 @@ function setChatFilter(f, btn) {
 // ---- Load All Data ----
 async function loadAll(notify = false) {
   const st = await api('/api/status');
-  const [md, ch, ps, au, sb, ds, sk, lr, mv] = await Promise.all([
+  const [md, ch, ps, au, sb, ds, sk, lr, mv, ig] = await Promise.all([
     api('/api/models'), api('/api/chats'), api('/api/personas'),
     api('/api/audit'), api('/api/subscriptions'), api('/api/dossiers'), api('/api/stickers'), api('/api/lore'),
-    api('/api/media_vault'),
+    api('/api/media_vault'), api('/api/ignore'),
   ]);
   MODELS = md.models || [];
   PERSONAS = ps.personas || [];
@@ -2010,6 +2026,7 @@ async function loadAll(notify = false) {
   DOSSIERS = ds.dossiers || [];
   STICKERS = sk.stickers || [];
   VAULT = mv.items || [];
+  IGNORED = ig.ignored || [];
 
   // Account status in sidebar
   const dot = document.getElementById('statusDot');
@@ -2153,6 +2170,7 @@ async function loadAll(notify = false) {
 
   // Render dynamic lists
   renderChats();
+  renderIgnored();
   renderDossiers();
   renderStickers();
   renderVault();
@@ -2327,6 +2345,40 @@ function renderChats() {
       </div>
     </article>`;
   }).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Подходящих чатов не найдено. Нажми «Синхронизировать диалоги TG».</span></div></div>';
+}
+
+function renderIgnored() {
+  const b = document.getElementById('ignoreCountBadge');
+  if (b) b.textContent = String(IGNORED.length);
+  const el = document.getElementById('ignoreList');
+  if (!el) return;
+  el.innerHTML = IGNORED.map(x => `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:var(--spacing-3);padding:var(--spacing-2) 0;border-bottom:1px solid var(--color-border)">
+      <div>
+        <strong>${x.username ? '@' + esc(x.username) : 'ID'}</strong>
+        ${x.user_id ? `<code class="tabular" style="margin-left:6px">${Number(x.user_id)}</code>` : ''}
+        ${x.reason ? `<span style="color:var(--color-text-secondary);font-size:0.8125rem;margin-left:8px">${esc(x.reason)}</span>` : ''}
+      </div>
+      <button type="button" class="ax-btn destructive sm" onclick="delIgnore(${Number(x.id)})">Убрать</button>
+    </div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Чёрный список пуст.</div>';
+}
+
+async function addIgnore() {
+  const raw = document.getElementById('ignTarget').value.trim();
+  const reason = document.getElementById('ignReason').value.trim();
+  if (!raw) return toast('Укажи @username или user_id', 'warning');
+  const body = /^\d+$/.test(raw) ? { user_id: Number(raw), username: '', reason } : { user_id: 0, username: raw.replace(/^@/, ''), reason };
+  await api('/api/ignore', { method: 'POST', body: JSON.stringify(body) });
+  document.getElementById('ignTarget').value = '';
+  document.getElementById('ignReason').value = '';
+  toast('Добавлено в чёрный список', 'success');
+  loadAll();
+}
+
+async function delIgnore(id) {
+  await api('/api/ignore/' + Number(id), { method: 'DELETE' });
+  toast('Убрано из чёрного списка', 'success');
+  loadAll();
 }
 
 function renderDossiers() {

@@ -189,6 +189,17 @@ CREATE TABLE IF NOT EXISTS memory_palace (
 );
 CREATE INDEX IF NOT EXISTS idx_palace_chat ON memory_palace(chat_id, salience DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS ignored_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    username TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    added_by INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ignored_uid ON ignored_users(user_id);
+CREATE INDEX IF NOT EXISTS idx_ignored_uname ON ignored_users(username);
+
 CREATE TABLE IF NOT EXISTS agenda_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER NOT NULL,
@@ -1166,6 +1177,83 @@ class Database:
             (chat_id, room),
         )
         await self.conn.commit()
+
+    # ---- Ignored Users (Blacklist) ----
+    async def add_ignored_user(
+        self,
+        user_id: int = 0,
+        username: str = "",
+        reason: str = "",
+        added_by: int = 0,
+    ) -> int:
+        uid = int(user_id or 0)
+        un = (username or "").strip().lstrip("@").lower()
+        if uid <= 0 and not un:
+            raise ValueError("Нужен user_id или username")
+        # Deduplicate by user_id or username
+        if uid > 0:
+            cur = await self.conn.execute("SELECT id FROM ignored_users WHERE user_id = ?", (uid,))
+            row = await cur.fetchone()
+            if row:
+                await self.conn.execute(
+                    "UPDATE ignored_users SET username = CASE WHEN ? != '' THEN ? ELSE username END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
+                    (un, un, reason, reason, row["id"]),
+                )
+                await self.conn.commit()
+                return int(row["id"])
+        if un:
+            cur = await self.conn.execute("SELECT id FROM ignored_users WHERE LOWER(username) = ?", (un,))
+            row = await cur.fetchone()
+            if row:
+                await self.conn.execute(
+                    "UPDATE ignored_users SET user_id = CASE WHEN ? > 0 THEN ? ELSE user_id END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
+                    (uid, uid, reason, reason, row["id"]),
+                )
+                await self.conn.commit()
+                return int(row["id"])
+        cur = await self.conn.execute(
+            "INSERT INTO ignored_users(user_id, username, reason, added_by, created_at) VALUES(?, ?, ?, ?, ?)",
+            (uid, un, (reason or "").strip()[:200], int(added_by or 0), time.time()),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def remove_ignored_user(self, *, item_id: int = 0, user_id: int = 0, username: str = "") -> int:
+        if item_id > 0:
+            cur = await self.conn.execute("DELETE FROM ignored_users WHERE id = ?", (int(item_id),))
+            await self.conn.commit()
+            return int(cur.rowcount or 0)
+        uid = int(user_id or 0)
+        un = (username or "").strip().lstrip("@").lower()
+        deleted = 0
+        if uid > 0:
+            cur = await self.conn.execute("DELETE FROM ignored_users WHERE user_id = ?", (uid,))
+            deleted += int(cur.rowcount or 0)
+        if un:
+            cur = await self.conn.execute("DELETE FROM ignored_users WHERE LOWER(username) = ?", (un,))
+            deleted += int(cur.rowcount or 0)
+        await self.conn.commit()
+        return deleted
+
+    async def list_ignored_users(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM ignored_users ORDER BY id DESC")
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def is_user_ignored(self, user_id: int = 0, username: str = "") -> bool:
+        uid = int(user_id or 0)
+        un = (username or "").strip().lstrip("@").lower()
+        if uid > 0 and un:
+            cur = await self.conn.execute(
+                "SELECT 1 FROM ignored_users WHERE user_id = ? OR LOWER(username) = ? LIMIT 1",
+                (uid, un),
+            )
+        elif uid > 0:
+            cur = await self.conn.execute("SELECT 1 FROM ignored_users WHERE user_id = ? LIMIT 1", (uid,))
+        elif un:
+            cur = await self.conn.execute("SELECT 1 FROM ignored_users WHERE LOWER(username) = ? LIMIT 1", (un,))
+        else:
+            return False
+        return (await cur.fetchone()) is not None
 
     async def list_palace_drawers(self, chat_id: Optional[int] = None, limit: int = 80) -> list[dict[str, Any]]:
         if chat_id is not None:

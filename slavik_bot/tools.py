@@ -359,6 +359,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_self_settings",
+            "description": (
+                "Управление чёрным списком (игнор-листом) и собственными настройками Славика (текущего чата и глобальными). "
+                "ДОСТУПНО СТРОГО ТОЛЬКО ПО ПРОСЬБЕ ВЛАДЕЛЬЦА (владельца, проверка по Telegram user_id в коде — для остальных участников всегда отказ)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings"],
+                        "description": "Действие: добавить/убрать/показать ЧС, изменить настройки текущего чата, глобальные настройки или посмотреть текущие.",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Для ignore_add / ignore_remove: @username, user_id, имя или 'replied'.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Причина добавления в ЧС (опционально).",
+                    },
+                    "settings": {
+                        "type": "object",
+                        "description": (
+                            "Для update_chat: поля текущего чата (allow_spontaneous, spontaneous_chance, human_typos, "
+                            "allow_deletion_react, allow_proactive, allow_sandbox, sandbox_owner_only, allow_art, allow_voice, "
+                            "allow_stickers, allow_reactions, allow_user_save_stickers, user_daily_msg_limit, user_daily_art_limit, "
+                            "daily_msg_limit, daily_art_limit, art_cooldown_sec, dynamic_limits_enabled, persona_id, model_override, "
+                            "active_hours, custom_note). Для update_global: reasoning_effort, chat_model, aux_model, visual_qa_enabled, web_refs_enabled, trigger_aliases."
+                        ),
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
     # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE) ----
     {
         "type": "function",
@@ -1702,6 +1741,14 @@ class ToolExecutor:
             aid = await c.db.add_agenda_item(c.chat_id, target_user=t_user, about=about, due_at=time.time() + delay * 60)
             return {"ok": True, "id": aid, "due_in_minutes": delay}
 
+        if method == "manage_self_settings":
+            return await self._do_manage_self_settings(
+                action=str(args.get("action") or ""),
+                target=str(args.get("target") or ""),
+                reason=str(args.get("reason") or ""),
+                settings_patch=args.get("settings") if isinstance(args.get("settings"), dict) else None,
+            )
+
         if method == "save_media":
             return await self._do_save_media(
                 args.get("source"),
@@ -1849,6 +1896,110 @@ class ToolExecutor:
         )
         return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
+    async def _do_manage_self_settings(
+        self,
+        action: str,
+        target: str = "",
+        reason: str = "",
+        settings_patch: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        c = self.ctx
+        if not c.is_owner:
+            raise PermissionError("Менять чёрный список и настройки Славика может только владелец.")
+
+        act = (action or "").strip().lower()
+        me = await c.client.get_me()
+        me_id = int(me.id) if me else 0
+
+        async def _resolve_any_target(raw_t: str) -> tuple[int, str]:
+            t = (raw_t or "").strip()
+            if not t:
+                raise ValueError("Укажи @username, user_id или 'replied'")
+            if t.lower() in ("replied", "reply", "реплай"):
+                uid, _, un = await self._resolve_user("replied")
+                return uid, un
+            if t.isdigit():
+                uid = int(t)
+                un = ""
+                try:
+                    u = await c.client.get_entity(uid)
+                    un = getattr(u, "username", "") or ""
+                except Exception:
+                    pass
+                return uid, un
+            clean_un = t.lstrip("@")
+            try:
+                u = await c.client.get_entity(clean_un)
+                return int(u.id), (getattr(u, "username", "") or clean_un)
+            except Exception:
+                try:
+                    uid, _, un = await self._resolve_user(t)
+                    return uid, un or clean_un
+                except Exception:
+                    return 0, clean_un
+
+        if act == "ignore_list":
+            rows = await c.db.list_ignored_users()
+            return {"ok": True, "ignored": rows}
+
+        if act == "ignore_add":
+            uid, un = await _resolve_any_target(target)
+            if uid and (uid == c.settings.owner_id or uid == me_id):
+                raise ValueError("Нельзя добавить владельца или самого Славика в чёрный список")
+            iid = await c.db.add_ignored_user(user_id=uid, username=un, reason=reason, added_by=c.sender_id)
+            await c.db.log_audit("ignore_add", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Added uid={uid} @{un} ({reason[:80]})")
+            return {"ok": True, "id": iid, "user_id": uid, "username": un}
+
+        if act == "ignore_remove":
+            uid, un = await _resolve_any_target(target)
+            cnt = await c.db.remove_ignored_user(user_id=uid, username=un)
+            await c.db.log_audit("ignore_remove", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Removed uid={uid} @{un} (cnt={cnt})")
+            return {"ok": True, "removed": cnt, "user_id": uid, "username": un}
+
+        if act == "get_settings":
+            ch = await c.db.get_chat(c.chat_id) or {}
+            glob = {
+                k: await c.db.get_setting(k, "")
+                for k in ("chat_model", "aux_model", "image_model", "reasoning_effort", "visual_qa_enabled", "web_refs_enabled", "trigger_aliases")
+            }
+            ign = await c.db.list_ignored_users()
+            return {"ok": True, "chat": ch, "global": glob, "ignored": ign}
+
+        if act == "update_chat":
+            allowed_chat = {
+                "enabled", "allow_spontaneous", "spontaneous_chance", "human_typos", "allow_deletion_react",
+                "allow_proactive", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
+                "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw",
+                "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
+                "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override",
+                "active_hours", "custom_note", "limit_stub_text",
+            }
+            patch = {k: v for k, v in (settings_patch or {}).items() if k in allowed_chat}
+            if not patch:
+                raise ValueError("Нет допустимых параметров для изменения настроек чата")
+            if "spontaneous_chance" in patch:
+                patch["spontaneous_chance"] = max(0.0, min(0.5, float(patch["spontaneous_chance"])))
+            await c.db.update_chat(c.chat_id, **patch)
+            await c.db.log_audit("self_settings_chat", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Updated chat: {patch}")
+            return {"ok": True, "updated": patch}
+
+        if act == "update_global":
+            allowed_global = {
+                "reasoning_effort", "chat_model", "aux_model", "image_model",
+                "visual_qa_enabled", "web_refs_enabled", "trigger_aliases",
+            }
+            patch = {k: str(v) for k, v in (settings_patch or {}).items() if k in allowed_global}
+            if not patch:
+                raise ValueError("Нет допустимых глобальных параметров")
+            if "reasoning_effort" in patch and patch["reasoning_effort"] not in ("none", "low", "medium", "high"):
+                raise ValueError("reasoning_effort должен быть none, low, medium или high")
+            for k, v in patch.items():
+                await c.db.set_setting(k, v)
+            await c.db.log_audit("self_settings_global", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Updated global: {patch}")
+            return {"ok": True, "updated": patch}
+
+        raise ValueError(f"Неизвестное действие: {act}")
+
     async def _do_send_voice(self, text: str, voice_id: str = "") -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
@@ -1925,7 +2076,7 @@ class ToolExecutor:
             key = f"{name}:{args!r}"
         side_effect_free = name not in (
             "python_repl", "generate_art", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
-            "react_to_message", "delete_my_message", "fish_voice_select", "save_chat_media", "update_user_fact", "save_memory_note",
+            "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media", "update_user_fact", "save_memory_note",
             "schedule_followup",
         )
         cached = self.ctx.tool_cache.get(key)
@@ -2075,6 +2226,15 @@ class ToolExecutor:
                     args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None,
                     int(args.get("last_n") or 1),
                 )
+
+            if name == "manage_self_settings":
+                res = await self._do_manage_self_settings(
+                    action=str(args.get("action") or ""),
+                    target=str(args.get("target") or ""),
+                    reason=str(args.get("reason") or ""),
+                    settings_patch=args.get("settings") if isinstance(args.get("settings"), dict) else None,
+                )
+                return json.dumps(res, ensure_ascii=False, default=str)
 
             # 4. VOICE & FISH AUDIO
             if name == "send_voice":

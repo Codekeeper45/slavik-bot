@@ -327,6 +327,22 @@ class SlavikSandboxAPI:
             target_user=str(target_user or ""),
         )
 
+    def manage_self_settings(
+        self,
+        action: str,
+        target: str = "",
+        reason: str = "",
+        settings: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Owner-only (Owner) self-management: ignore_add, ignore_remove, ignore_list, update_chat, update_global, get_settings."""
+        return _rpc_call(
+            "manage_self_settings",
+            action=str(action),
+            target=str(target or ""),
+            reason=str(reason or ""),
+            settings=settings,
+        )
+
     # --- Universal Media Vault & Living Memory ---
     def save_media(self, source: int | str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         """Save ANY chat message media (#msg_id) or /workspace file path to Slavik's permanent Media Vault."""

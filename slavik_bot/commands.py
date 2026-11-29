@@ -51,6 +51,7 @@ ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
 <code>/сллимит +N|-N</code> (реплаем) · <code>/слчатлимит +N</code> · <code>/слартлимит +N</code>
 <code>/слголос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
 <code>/слудали [1..10]</code> — удалить мои последние N сообщений (или реплаем конкретное)
+<code>/слигнор [@user|id|реплай]</code> · <code>/слразигнор</code> · <code>/слчс</code> — чёрный список
 <code>/слалив</code> · <code>/слпинг</code>"""
 
 class CommandHandler:
@@ -410,6 +411,90 @@ class CommandHandler:
             await self.sender.send_burst(
                 client, chat_id, msg, reply_to=event.id, burst_enabled=False, parse_mode="html"
             )
+
+        # ---- Owner Blacklist (/слигнор, /слразигнор, /слчс) ----
+        if cmd in ("слчс", "slignorelist"):
+            if not is_owner:
+                await reply_html("Чёрный список доступен только владельцу")
+                return True
+            rows = await self.db.list_ignored_users()
+            if not rows:
+                await reply_html("Чёрный список пуст")
+                return True
+            lines = ["<b>Чёрный список Славика (полный игнор):</b>"]
+            for r in rows:
+                who = (f"@{r['username']}" if r.get("username") else "") + (f" (<code>{r['user_id']}</code>)" if r.get("user_id") else "")
+                rsn = f" — {esc_html(r['reason'])}" if r.get("reason") else ""
+                lines.append(f"• {esc_html(who.strip())}{rsn}")
+            await reply_html("\n".join(lines))
+            return True
+
+        if cmd in ("слигнор", "slignore"):
+            if not is_owner:
+                await reply_html("Менять чёрный список может только владелец")
+                return True
+            uid, un, rsn = 0, "", ""
+            if event.is_reply and not args:
+                rep = await event.get_reply_message()
+                if rep and rep.sender_id:
+                    snd = await rep.get_sender()
+                    uid = int(rep.sender_id)
+                    un = getattr(snd, "username", "") or ""
+            elif args:
+                t = args[0].strip()
+                rsn = " ".join(args[1:]).strip()
+                if t.isdigit():
+                    uid = int(t)
+                else:
+                    un = t.lstrip("@")
+                try:
+                    u = await client.get_entity(uid if uid else un)
+                    uid = int(u.id)
+                    un = getattr(u, "username", "") or un
+                except Exception:
+                    pass
+            elif event.is_reply:
+                rep = await event.get_reply_message()
+                if rep and rep.sender_id:
+                    snd = await rep.get_sender()
+                    uid = int(rep.sender_id)
+                    un = getattr(snd, "username", "") or ""
+                    rsn = " ".join(args).strip()
+            if not uid and not un:
+                await reply_html("Пример: <code>/слигнор @murka_hd не цапаться</code> или реплаем <code>/слигнор</code>")
+                return True
+            me = await client.get_me()
+            if uid in (self.settings.owner_id, getattr(me, "id", 0)):
+                await reply_html("Нельзя добавить в ЧС владельца или самого себя")
+                return True
+            await self.db.add_ignored_user(user_id=uid, username=un, reason=rsn, added_by=sender_id)
+            label = f"@{un}" if un else str(uid)
+            await reply_html(f"Добавил <b>{esc_html(label)}</b> (<code>{uid}</code>) в чёрный список — буду полностью игнорить")
+            return True
+
+        if cmd in ("слразигнор", "slunignore"):
+            if not is_owner:
+                await reply_html("Менять чёрный список может только владелец")
+                return True
+            uid, un = 0, ""
+            if event.is_reply and not args:
+                rep = await event.get_reply_message()
+                if rep and rep.sender_id:
+                    snd = await rep.get_sender()
+                    uid = int(rep.sender_id)
+                    un = getattr(snd, "username", "") or ""
+            elif args:
+                t = args[0].strip()
+                if t.isdigit():
+                    uid = int(t)
+                else:
+                    un = t.lstrip("@")
+            if not uid and not un:
+                await reply_html("Пример: <code>/слразигнор @username</code> или реплаем")
+                return True
+            cnt = await self.db.remove_ignored_user(user_id=uid, username=un)
+            await reply_html("Убрал из чёрного списка" if cnt else "Такого пользователя не было в ЧС")
+            return True
 
         # ---- Fast self-delete (/слудали [N]) ----
         if cmd in ("слудали", "sldel"):
