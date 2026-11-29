@@ -138,20 +138,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "Постоянная изолированная IPython-песочница (в стиле Unharnessed) для ЛЮБОЙ нестандартной, "
-                "многошаговой, расчётной, графической или медиа-задачи! Переменные, функции и файлы в /workspace "
-                "сохраняются между вызовами. Доступны библиотеки: Pillow (PIL), matplotlib, numpy, sympy, "
-                "qrcode, BeautifulSoup4, pypdf и стандартная библиотека Python (csv, json, sqlite3, math, statistics, re, io). Предустановлены прямые функции ко всем подключённым API бота: "
-                "generate_image(prompt, refs=None), vision(path_or_msg_id, question), llm(prompt), "
-                "web_search(query, topic='general', time_range='', max_results=5), web_extract(urls), web_crawl(url), web_map(url), fetch_url(url), "
-                "chat_search(query, sender='', media_filter='all'), chat_context(msg_id, before=6, after=6), chat_semantic_search(query), "
-                "download_chat_media(msg_id), download_avatar(user_ref='sender'), "
-                "send_photo(path, caption=''), send_file(path, caption=''), send_voice(text), send_sticker(doc_id), react(msg_id, emoji), "
-                "save_media(msg_id_or_path, title, tags='', note=''), list_media(query=''), send_saved_media(media_id, caption=''), "
-                "remember_user(target, fact), get_dossier(target), save_memory(title, content, aliases='', image_path=''), search_memory(query), "
-                "ls() — список файлов /workspace с размерами, show(fig_or_path=None, caption='') — сохранить текущий matplotlib-график/PIL-картинку и сразу отправить в чат, help_api(). "
-                "Также заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace'. "
-                "За один ход можно отправить в чат не больше 4 медиа."
+                "Постоянная изолированная IPython-песочница (в стиле Unharnessed) с ПОЛНЫМ безопасным управлением "
+                "ТЕКУЩИМ чатом на время запроса — используй её для ЛЮБОЙ нестандартной, аналитической, медиа-, игровой "
+                "или многошаговой задачи! Переменные и файлы в /workspace сохраняются между запусками. "
+                "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, csv, json, sqlite3, math, statistics. "
+                "Глобальные функции SDK (строго внутри текущего чата CHAT_ID): "
+                "ЧАТ (чтение): chat_recent(limit=50), chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
+                "chat_search(...), chat_context(msg_id), chat_semantic_search(query), download_chat_media(msg_id), download_avatar(user_ref). "
+                "ЧАТ (действия): send_message(text, reply_to=None, quote_text=''), send_quote(...), edit_my_message(msg_id, text), delete_my_message(msg_ids=None, last_n=1), "
+                "send_photo(path, caption=''), send_album(paths, caption=''), send_file(path, caption=''), send_voice(text), "
+                "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None), send_dice(emoji='🎲'), "
+                "list_stickers(query=''), send_sticker(doc_id), react(msg_id, emoji), show(fig_or_path=None, caption=''), ls(). "
+                "AI/ВЕБ/ФАЙЛЫ: generate_image(prompt, refs=None), vision(path_or_msg_id, question), llm(prompt), transcribe_audio(path_or_msg_id), "
+                "web_search(...), web_extract(urls), web_crawl(url), web_map(url), fetch_url(url), fetch_file(url, filename='') (скачать PDF/картинку/CSV в /workspace). "
+                "ПАМЯТЬ/СЕЙФ: save_media(...), list_media(...), send_saved_media(...), remember_user(...), get_dossier(...), "
+                "save_memory(...), search_memory(...), search_palace(...), save_palace(...), schedule_followup(...), help_api(). "
+                "Также заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace'. До 4 отправок в чат за ход."
             ),
             "parameters": {
                 "type": "object",
@@ -1320,6 +1322,320 @@ class ToolExecutor:
                 await self._record_bot_media(sent_ids[-1], "", "", caption=txt)
                 c.sent_media_in_turn = True
             return {"ok": True, "sent_msg_ids": sent_ids}
+
+        if method == "edit_my_message":
+            mid = int(args.get("msg_id") or 0)
+            new_txt = str(args.get("text") or "").strip()[:4000]
+            if not mid or not new_txt:
+                raise ValueError("Нужны msg_id и непустой text")
+            me = await c.client.get_me()
+            if not me:
+                raise RuntimeError("Не удалось определить свой аккаунт")
+            m = await c.client.get_messages(c.chat_id, ids=mid)
+            if not m or getattr(m, "sender_id", None) != me.id:
+                raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
+            await c.client.edit_message(c.chat_id, mid, new_txt)
+            await c.db.update_message_text(c.chat_id, mid, new_txt)
+            await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
+            return {"ok": True, "msg_id": mid}
+
+        if method == "send_poll":
+            from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
+            q_txt = str(args.get("question") or "").strip()[:255]
+            raw_opts = [str(o).strip()[:100] for o in (args.get("options") or []) if str(o).strip()]
+            if not q_txt or len(raw_opts) < 2:
+                raise ValueError("Для опроса нужен вопрос и минимум 2 варианта ответа")
+            raw_opts = raw_opts[:10]
+            self._consume_media_send()
+            is_quiz = args.get("quiz_correct_index") is not None
+            multi = bool(args.get("multiple_choice", False)) and not is_quiz
+            anon = bool(args.get("anonymous", False))
+            answers = [PollAnswer(text=TextWithEntities(opt, []), option=str(i).encode("ascii")) for i, opt in enumerate(raw_opts)]
+            poll = Poll(
+                id=0,
+                question=TextWithEntities(q_txt, []),
+                answers=answers,
+                hash=0,
+                public_voters=not anon,
+                multiple_choice=multi,
+                quiz=is_quiz,
+            )
+            correct = None
+            if is_quiz:
+                ci = int(args["quiz_correct_index"])
+                if not (0 <= ci < len(raw_opts)):
+                    raise ValueError(f"quiz_correct_index должен быть от 0 до {len(raw_opts) - 1}")
+                correct = [ci]
+            expl = str(args.get("explanation") or "").strip()[:200] or None
+            media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl)
+            sent_msg = await c.client.send_file(c.chat_id, media_poll, reply_to=c.msg_id)
+            sent_id = sent_msg.id if sent_msg else None
+            await self._record_bot_media(sent_id, "poll", f"Опрос: {q_txt} ({', '.join(raw_opts[:4])})", caption=q_txt)
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id}
+
+        if method == "send_album":
+            raw_paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()][:4]
+            if len(raw_paths) < 2:
+                raise ValueError("Для альбома нужно 2..4 файла в /workspace")
+            cap = str(args.get("caption") or "").strip()[:1000] or None
+            self._consume_media_send()
+            bios: list[io.BytesIO] = []
+            names: list[str] = []
+            for rp in raw_paths:
+                fp, data = self._read_ws_file(rp)
+                b = io.BytesIO(data)
+                b.name = _safe_fname(fp.name, "img.png")
+                bios.append(b)
+                names.append(b.name)
+            sent = await c.client.send_file(c.chat_id, bios, caption=cap, reply_to=c.msg_id)
+            ids = [m.id for m in (sent if isinstance(sent, list) else [sent]) if m]
+            if ids:
+                await self._record_bot_media(ids[-1], "photo", f"Альбом ({len(ids)} фото: {', '.join(names)})", caption=cap or "")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_ids": ids}
+
+        if method == "send_dice":
+            from telethon.tl.types import InputMediaDice
+            em = str(args.get("emoji") or "🎲").strip()
+            if em not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
+                em = "🎲"
+            self._consume_media_send()
+            sent = await c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=c.msg_id)
+            val = getattr(getattr(sent, "media", None), "value", None)
+            sent_id = sent.id if sent else None
+            await self._record_bot_media(sent_id, "dice", f"{em} выпало {val}", caption="")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val}
+
+        if method == "chat_recent":
+            lim = max(1, min(200, int(args.get("limit") or 50)))
+            off = int(args.get("offset_id") or 0)
+            msgs = await c.client.get_messages(c.chat_id, limit=lim, offset_id=off)
+            out_m: list[dict[str, Any]] = []
+            for m in reversed(list(msgs or [])):
+                if not m:
+                    continue
+                snd = await m.get_sender()
+                sname = (
+                    f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
+                    or getattr(snd, "title", "") or str(m.sender_id or 0)
+                )
+                suname = getattr(snd, "username", "") or ""
+                reacts = []
+                if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
+                    for rr in m.reactions.results[:10]:
+                        em = getattr(rr.reaction, "emoticon", None) or "custom"
+                        reacts.append({"emoji": em, "count": int(rr.count or 0)})
+                mk = ""
+                if m.media:
+                    mk = "photo" if m.photo else ("voice" if m.voice else ("sticker" if m.sticker else ("gif" if m.gif else ("video" if m.video else type(m.media).__name__))))
+                out_m.append({
+                    "msg_id": int(m.id),
+                    "date": m.date.isoformat() if m.date else "",
+                    "sender_id": int(m.sender_id or 0),
+                    "sender_name": sname[:64],
+                    "username": suname[:40],
+                    "text": (m.raw_text or "")[:800],
+                    "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
+                    "media_kind": mk,
+                    "reactions": reacts,
+                })
+            return out_m
+
+        if method == "chat_get_message":
+            mid = int(args.get("msg_id") or 0)
+            if not mid:
+                raise ValueError("Нужен msg_id")
+            m = await c.client.get_messages(c.chat_id, ids=mid)
+            if not m:
+                return {"found": False, "msg_id": mid}
+            snd = await m.get_sender()
+            sname = (
+                f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
+                or getattr(snd, "title", "") or str(m.sender_id or 0)
+            )
+            reacts = []
+            if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
+                for rr in m.reactions.results[:12]:
+                    reacts.append({"emoji": getattr(rr.reaction, "emoticon", None) or "custom", "count": int(rr.count or 0)})
+            return {
+                "found": True,
+                "msg_id": int(m.id),
+                "date": m.date.isoformat() if m.date else "",
+                "sender_id": int(m.sender_id or 0),
+                "sender_name": sname[:64],
+                "username": getattr(snd, "username", "") or "",
+                "text": (m.raw_text or "")[:3000],
+                "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
+                "quote_text": (getattr(m.reply_to, "quote_text", None) or "") if m.reply_to else "",
+                "forwarded": bool(getattr(m, "fwd_from", None)),
+                "has_media": bool(m.media),
+                "media_kind": ("photo" if m.photo else ("voice" if m.voice else ("sticker" if m.sticker else ("video" if m.video else (type(m.media).__name__ if m.media else ""))))),
+                "reactions": reacts,
+            }
+
+        if method == "chat_pinned":
+            from telethon.tl.types import InputMessagesFilterPinned
+            lim = max(1, min(15, int(args.get("limit") or 10)))
+            msgs = await c.client.get_messages(c.chat_id, limit=lim, filter=InputMessagesFilterPinned())
+            res_p = []
+            for m in (msgs or []):
+                if not m:
+                    continue
+                res_p.append({
+                    "msg_id": int(m.id),
+                    "date": m.date.isoformat() if m.date else "",
+                    "sender_id": int(m.sender_id or 0),
+                    "text": (m.raw_text or "")[:1200],
+                    "has_media": bool(m.media),
+                })
+            return res_p
+
+        if method == "chat_info":
+            ent = await c.client.get_entity(c.chat_id)
+            about = ""
+            p_cnt = getattr(ent, "participants_count", None)
+            try:
+                from telethon.tl.functions.channels import GetFullChannelRequest
+                from telethon.tl.types import Channel
+                if isinstance(ent, Channel):
+                    full = await c.client(GetFullChannelRequest(ent))
+                    about = (getattr(full.full_chat, "about", "") or "")[:600]
+                    p_cnt = getattr(full.full_chat, "participants_count", p_cnt)
+            except Exception:
+                pass
+            return {
+                "chat_id": int(c.chat_id),
+                "title": getattr(ent, "title", None) or c.chat.get("title") or "",
+                "username": getattr(ent, "username", "") or "",
+                "about": about,
+                "participants_count": p_cnt,
+                "rights": {
+                    "allow_art": bool(c.chat.get("allow_art", 1)),
+                    "allow_voice": bool(c.chat.get("allow_voice", 1)),
+                    "allow_stickers": bool(c.chat.get("allow_stickers", 1)),
+                    "allow_reactions": bool(c.chat.get("allow_reactions", 1)),
+                    "allow_proactive": bool(c.chat.get("allow_proactive", 0)),
+                },
+                "limits": {
+                    "user_daily_msg_limit": int(c.chat.get("user_daily_msg_limit") or 8),
+                    "user_daily_art_limit": int(c.chat.get("user_daily_art_limit") or 2),
+                    "daily_msg_limit": int(c.chat.get("daily_msg_limit") or 150),
+                    "daily_art_limit": int(c.chat.get("daily_art_limit") or 20),
+                },
+            }
+
+        if method == "chat_members":
+            q = str(args.get("query") or "").strip()[:60]
+            lim = max(1, min(100, int(args.get("limit") or 50)))
+            parts = await c.client.get_participants(c.chat_id, limit=lim, search=q)
+            out_u = []
+            for u in (parts or []):
+                out_u.append({
+                    "user_id": int(u.id),
+                    "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
+                    "username": getattr(u, "username", "") or "",
+                    "is_bot": bool(getattr(u, "bot", False)),
+                })
+            return out_u
+
+        if method == "get_user_info":
+            uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
+            bio = ""
+            try:
+                from telethon.tl.functions.users import GetFullUserRequest
+                fu = await c.client(GetFullUserRequest(uid))
+                bio = (getattr(fu.full_user, "about", "") or "")[:400]
+            except Exception:
+                pass
+            dos = await c.db.get_dossier(uid) or {}
+            sub = await c.db.get_subscription(c.chat_id, uid) or {}
+            return {
+                "user_id": uid,
+                "display_name": dname,
+                "username": uname,
+                "bio": bio,
+                "facts": dos.get("facts") or [],
+                "rapport": dos.get("rapport", 0),
+                "annoyance": dos.get("annoyance", 0),
+                "tier": sub.get("tier", "free"),
+            }
+
+        if method == "fetch_file":
+            url = str(args.get("url") or "").strip()
+            ir = await safe_get(url, max_bytes=15 * 1024 * 1024, timeout=22.0)
+            ir.raise_for_status()
+            if ir.truncated:
+                raise RuntimeError("Файл превышает лимит 15 МБ")
+            ext = mimetypes.guess_extension(ir.content_type) or ".bin"
+            if ir.content_type == "image/jpeg":
+                ext = ".jpg"
+            fname = _safe_fname(args.get("filename"), f"web_{uuid.uuid4().hex[:8]}{ext}")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
+            safe_write_workspace(dest, ir.content)
+            return f"/workspace/{dest.name}"
+
+        if method == "transcribe_audio":
+            tgt = args.get("target")
+            if isinstance(tgt, int) or (isinstance(tgt, str) and tgt.strip().lstrip("#").isdigit()):
+                mid = int(str(tgt).strip().lstrip("#"))
+                m = await c.client.get_messages(c.chat_id, ids=mid)
+                if not m or not m.media:
+                    raise ValueError(f"В сообщении #{mid} нет аудио/голосового")
+                raw = await self._download_msg_media(m, max_bytes=8 * 1024 * 1024)
+                mime = getattr(getattr(m, "file", None), "mime_type", None) or "audio/ogg"
+            else:
+                fp, raw = self._read_ws_file(str(tgt or ""), max_bytes=8 * 1024 * 1024)
+                mime = mimetypes.guess_type(fp.name)[0] or "audio/ogg"
+            aud_mdl = c.chat.get("audio_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            return await c.llm.transcribe_audio(raw, mime_type=mime, model=aud_mdl)
+
+        if method == "list_stickers":
+            q = str(args.get("query") or "").strip().lower()
+            lim = max(1, min(40, int(args.get("limit") or 25)))
+            all_st = await c.db.list_stickers(approved_only=True)
+            if q:
+                all_st = [
+                    s for s in all_st
+                    if q in f"{s.get('alt_emoji','')} {s.get('description','')} {s.get('mood_tags','')} {s.get('pack_short','')} {s.get('pack_title','')}".lower()
+                ]
+            return [
+                {"doc_id": int(s["doc_id"]), "emoji": s.get("alt_emoji", ""), "desc": s.get("description", ""), "mood": s.get("mood_tags", ""), "pack": s.get("pack_short", "")}
+                for s in all_st[:lim]
+            ]
+
+        if method == "search_palace":
+            q = str(args.get("query") or "").strip().lower()
+            lim = max(1, min(30, int(args.get("limit") or 10)))
+            rows = await c.db.list_palace_drawers(chat_id=c.chat_id, limit=120)
+            if q:
+                rows = [r for r in rows if q in f"{r.get('hall','')} {r.get('room','')} {r.get('quote','')} {r.get('keywords','')}".lower()]
+            return rows[:lim]
+
+        if method == "save_palace":
+            hall = str(args.get("hall") or "facts").strip().lower()
+            if hall not in ("facts", "events", "preferences", "promises", "open_loops", "memes"):
+                hall = "facts"
+            quote = str(args.get("quote") or "").strip()[:300]
+            if not quote:
+                raise ValueError("Пустой текст для Дворца Памяти")
+            room = str(args.get("room") or "general").strip()[:40]
+            kws = str(args.get("keywords") or "").strip()[:120]
+            sal = max(1, min(10, int(args.get("salience") or 6)))
+            pid = await c.db.add_palace_drawer(c.chat_id, hall=hall, room=room, quote=quote, keywords=kws, salience=sal)
+            return {"ok": True, "id": pid, "hall": hall}
+
+        if method == "schedule_followup":
+            if not c.chat.get("allow_proactive", 0) and not c.is_owner:
+                raise PermissionError("Проактивные напоминания выключены в этом чате")
+            about = str(args.get("about") or "").strip()[:240]
+            if not about:
+                raise ValueError("Пустое описание напоминания")
+            delay = max(5, min(7 * 24 * 60, int(args.get("delay_minutes") or 60)))
+            t_user = str(args.get("target_user") or c.sender_name).strip()[:64]
+            aid = await c.db.add_agenda_item(c.chat_id, target_user=t_user, about=about, due_at=time.time() + delay * 60)
+            return {"ok": True, "id": aid, "due_in_minutes": delay}
 
         if method == "save_media":
             return await self._do_save_media(
