@@ -8,7 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/workspace
 
 COPY site_packages /usr/local/lib/python3.12/site-packages
-RUN useradd -m -u 10001 -s /bin/sh sandbox && mkdir -p /workspace /app && chown -R sandbox:sandbox /workspace /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir imageio \
+    && useradd -m -u 10001 -s /bin/sh sandbox && mkdir -p /workspace /app && chown -R sandbox:sandbox /workspace /app
 
 USER sandbox
 WORKDIR /workspace

@@ -1,0 +1,325 @@
+"""Comprehensive test suite for ALL Slavik v3.0 features:
+- MediaEgressGate (multi-frame GIF/MP4 via ffmpeg + SHA-256 & 64-bit perceptual dHash SQLite cache)
+- HybridVectorMemory (FTS5 BM25 + gemini-embedding-2 768d + RRF + gemini-decision-1 rerank + chat_id/thread_id isolation)
+- Auto-STT video_note ffmpeg audio extraction
+- Interactive Chat Games (danetki, quiz, spy, crop_guess progressive Pillow crops + leaderboard)
+- Sandbox ffmpeg + imageio + make_sticker_webp (512x512 WebP) + video_to_gif
+- Smart Link Digest (YouTube ID, PDF pypdf, live GitHub repo digest)
+- Natural Russian Date/Time & Recurring Reminders (UTC+5)
+- Switchable Role Modes with Bound Voices
+- User Privacy Self-Service (/слпамять, /слзабудь, 180-day auto-expiry)
+- Smart res#N Tool Result Handles
+- Telegram Forum Topics (thread_id)
+- Self-Growing Skills Forge (draft -> approve -> /skills/*.md)
+- DiagnosticsMonitor (Turn Traces + Throttled Owner Alerts + Meta Astryx v3 API endpoints)
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import subprocess
+import tempfile
+import time
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from slavik_bot.burst_sender import AntiBanSender
+from slavik_bot.config import Settings
+from slavik_bot.db import Database
+from slavik_bot.diagnostics import DiagnosticsMonitor, compute_next_recurrence, parse_natural_when
+from slavik_bot.games import ChatGameManager, make_progressive_crop
+from slavik_bot.link_digest import _extract_pdf_text_sync, digest_link, extract_youtube_id
+from slavik_bot.llm import LLMClient
+from slavik_bot.media_gate import MediaEgressGate, compute_dhash, extract_video_frames, hamming_hex64, sniff_media_kind
+from slavik_bot.persona import DEFAULT_PERSONAS
+from slavik_bot.sandbox_repl import SandboxManager
+from slavik_bot.skills_forge import SkillsForge
+from slavik_bot.tg_client import SlavikUserbot
+from slavik_bot.tools import ToolContext, ToolExecutor
+from slavik_bot.vector_memory import HybridVectorMemory
+from slavik_bot.web_panel import create_app
+
+TZ_LOCAL = timezone(timedelta(hours=5))
+
+
+def _make_png(color=(40, 120, 210), size=(240, 180), box=True) -> bytes:
+    im = Image.new("RGB", size, color)
+    if box:
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((20, 20, size[0] - 20, size[1] - 20), fill=(240, 200, 60))
+        dr.ellipse((60, 40, size[0] - 60, size[1] - 40), fill=(25, 45, 90))
+    b = io.BytesIO()
+    im.save(b, format="PNG")
+    return b.getvalue()
+
+
+def _make_sample_mp4_with_audio(out_path: Path) -> bytes:
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=1.5:size=240x180:rate=10",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+        str(out_path),
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+    assert r.returncode == 0 and out_path.is_file(), f"ffmpeg failed: {r.stderr.decode('utf-8', 'ignore')[-300:]}"
+    return out_path.read_bytes()
+
+
+async def run_all() -> None:
+    settings = Settings()
+    llm = LLMClient(settings)
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        db = Database(tdir / "v3_test.db")
+        await db.connect()
+        try:
+            await _run_inner(settings, llm, db, tdir)
+        finally:
+            await db.close()
+            await llm.close()
+    print("\nALL V3 FEATURE TESTS PASSED!")
+
+
+async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Path) -> None:
+
+        # 1. MediaEgressGate: perceptual dHash + SQLite cache + MP4 multi-frame extraction
+        class CountingLLM:
+            def __init__(self):
+                self.calls = 0
+
+            async def check_image_safety(self, raw: bytes, mime_type: str = "image/jpeg", vision_model=None, threshold: float = 0.35):
+                self.calls += 1
+                return {"safe": True, "category": "safe", "score": 0.01, "frames_checked": 1, "model": "mock_gate", "latency_ms": 5, "reason": ""}
+
+        cllm = CountingLLM()
+        gate = MediaEgressGate(db, cllm)  # type: ignore[arg-type]
+        png1 = _make_png(size=(240, 180))
+        # Resized/re-encoded version of the SAME image -> different SHA-256, identical/near dHash!
+        with Image.open(io.BytesIO(png1)) as im1:
+            b2 = io.BytesIO()
+            im1.resize((180, 135)).save(b2, format="JPEG", quality=85)
+            jpg_resized = b2.getvalue()
+
+        assert hamming_hex64(compute_dhash(png1), compute_dhash(jpg_resized)) <= 4
+        v1 = await gate.check_bytes(png1, mime_hint="image/png", label="orig")
+        assert v1["safe"] and cllm.calls == 1
+        v2 = await gate.check_bytes(jpg_resized, mime_hint="image/jpeg", label="resized")
+        assert v2["safe"] and v2.get("cached") is True and cllm.calls == 1, f"Expected dHash cache hit! calls={cllm.calls} v2={v2}"
+
+        # Real MP4 multi-frame extraction via ffmpeg + video_note audio extraction (Our #3 + Claude #1)
+        mp4_bytes = _make_sample_mp4_with_audio(tdir / "clip.mp4")
+        kind, mime = sniff_media_kind(mp4_bytes)
+        assert kind == "video" and mime == "video/mp4"
+        frames = await extract_video_frames(mp4_bytes, max_frames=3)
+        assert len(frames) >= 2, f"Expected >=2 extracted frames, got {len(frames)}"
+        v_vid = await gate.check_bytes(mp4_bytes, mime_hint="video/mp4", label="test_mp4")
+        assert v_vid["safe"] and v_vid.get("frames_checked", 0) >= 2
+        ogg_audio = await SlavikUserbot._extract_video_audio_ogg(mp4_bytes)
+        assert len(ogg_audio) > 300 and ogg_audio[:4] == b"OggS", f"Expected OggS audio from video_note, got {len(ogg_audio)}b"
+        print(f"[PASS] MediaEgressGate (dHash near-dup cache + MP4 {len(frames)} frames) & video_note OGG audio ({len(ogg_audio)}b)")
+
+        # 2. HybridVectorMemory (live gemini-embedding-2 + FTS5 + gemini-decision-1 rerank + strict chat_id/thread_id isolation!)
+        vec_mem = HybridVectorMemory(db, llm)
+        await db.upsert_chat(-1001, title="Chat A")
+        await db.update_chat(-1001, enabled=1)
+        await db.upsert_chat(-1002, title="Chat B")
+        await db.update_chat(-1002, enabled=1)
+        await db.save_message(-1001, 10, 1, "Ареле", "arele", None, "Вчера мы обсуждали квантовый покер с нейросетями и ставки на пельмени", thread_id=55)
+        await db.save_message(-1001, 11, 2, "Влада", "vlada", None, "Я заказала новый эспрессо-кофемашину для кухни", thread_id=77)
+        await db.save_message(-1002, 20, 9, "Секрет", "sec", None, "СЕКРЕТНЫЙ_ПАРОЛЬ_ИЗ_ЧАТА_Б_9988 про квантовый покер и пельмени", thread_id=0)
+        ix_a = await vec_mem.sync_chat_index(-1001)
+        ix_b = await vec_mem.sync_chat_index(-1002)
+        assert ix_a["messages"] == 2 and ix_b["messages"] == 1
+        res_h = await vec_mem.hybrid_search(-1001, "карточная игра с ИИ и едой", limit=5)
+        assert res_h["hits"], f"Hybrid search returned empty: {res_h}"
+        assert res_h["meta"]["vec"] >= 1, f"Expected real vector search hits: {res_h['meta']}"
+        assert res_h["hits"][0]["ref_id"] == 10, f"Expected msg #10 top hit, got {res_h['hits']}"
+        assert all("СЕКРЕТНЫЙ_ПАРОЛЬ" not in h["text"] for h in res_h["hits"]), "CROSS-CHAT LEAK IN HYBRID SEARCH!"
+        # Thread isolation check (Claude #6)
+        res_t77 = await vec_mem.hybrid_search(-1001, "кофе", thread_id=77, limit=5)
+        assert res_t77["hits"] and all(h["thread_id"] == 77 for h in res_t77["hits"])
+        rec_t55 = await db.get_recent_messages(-1001, limit=10, thread_id=55)
+        assert len(rec_t55) == 1 and rec_t55[0]["msg_id"] == 10
+        print(f"[PASS] HybridVectorMemory (gemini-embedding-2 768d + FTS5 + decision rerank={res_h['meta']['reranked']}, strict chat_id & thread_id isolation)")
+
+        # 3. Interactive Chat Games + Progressive Pillow Crop + Leaderboard (Our #4)
+        gm = ChatGameManager(db, llm)
+        g_dan = await gm.start_game(-1001, "данетки", starter_id=101, starter_name="владелец")
+        assert g_dan["ok"] and g_dan["game_type"] == "danetki"
+        h1 = await gm.advance_action(-1001, "hint")
+        assert h1["ok"] and h1.get("hint")
+        aw = await gm.advance_action(-1001, "award", user_id=101, user_name="владелец", points=250)
+        assert aw["ok"] and aw["finished"] and aw["total_score"] == 250
+        lb = await gm.leaderboard(-1001)
+        assert lb and lb[0]["user_id"] == 101 and lb[0]["points"] == 250
+
+        sample_img = tdir / "vault_cat.png"
+        sample_img.write_bytes(_make_png(size=(400, 300)))
+        c1 = make_progressive_crop(sample_img.read_bytes(), 1)
+        c3 = make_progressive_crop(sample_img.read_bytes(), 3)
+        c4 = make_progressive_crop(sample_img.read_bytes(), 4)
+        with Image.open(io.BytesIO(c1)) as i1, Image.open(io.BytesIO(c3)) as i3, Image.open(io.BytesIO(c4)) as i4:
+            assert i1.width < i3.width < i4.width
+        g_cr = await gm.start_game(-1001, "crop_guess", starter_id=101, starter_name="владелец", image_path=str(sample_img), secret_label="Жёлтый квадрат")
+        assert g_cr["ok"] and g_cr.get("crop_bytes")
+        nxt_cr = await gm.advance_action(-1001, "next_crop")
+        assert nxt_cr["ok"] and nxt_cr["stage"] == 2 and nxt_cr.get("crop_bytes")
+        print("[PASS] ChatGameManager (danetki + hints + leaderboard + progressive crop_guess)")
+
+        # 4. Natural Russian Dates & Recurring Reminders in UTC+5 (Our #8)
+        ref_now = datetime(2026, 11, 27, 15, 0, tzinfo=TZ_LOCAL)  # Friday 15:00
+        ts1, rec1, lbl1 = parse_natural_when("через 45 минут", now_loc=ref_now)
+        assert rec1 == "" and lbl1 == "2026-11-27 15:45"
+        ts2, rec2, lbl2 = parse_natural_when("завтра в 10:00", now_loc=ref_now)
+        assert rec2 == "" and lbl2 == "2026-11-28 10:00"
+        ts3, rec3, lbl3 = parse_natural_when("каждый день в 09:00", now_loc=ref_now)
+        assert rec3 == "daily" and lbl3 == "2026-11-28 09:00"
+        ts4, rec4, lbl4 = parse_natural_when("по будням в 09:30", now_loc=ref_now)
+        assert rec4 == "weekdays" and lbl4 == "2026-11-30 09:30"  # Monday!
+        ts5, rec5, lbl5 = parse_natural_when("в пятницу в 19:00", now_loc=ref_now)
+        assert lbl5 == "2026-11-27 19:00"
+        nxt_wd = compute_next_recurrence(datetime(2026, 11, 27, 9, 30, tzinfo=TZ_LOCAL).timestamp(), "weekdays")
+        assert nxt_wd and datetime.fromtimestamp(nxt_wd, TZ_LOCAL).weekday() < 5
+        aid = await db.create_agenda_item(-1001, "владелец", "проверить деплой", ts2, recurrence="daily", created_by=101, thread_id=55)
+        pend = await db.list_chat_agenda(-1001)
+        assert any(a["id"] == aid and a["recurrence"] == "daily" and a["thread_id"] == 55 for a in pend)
+        assert await db.cancel_agenda_item(aid, chat_id=-1001) is True
+        print("[PASS] Natural Russian reminders & recurring schedules (UTC+5 + weekdays skip + DB CRUD)")
+
+        # 5. User Privacy Self-Service + 180-day Auto-Expiry (Claude #3)
+        await db.save_dossier_facts(5001, ["любит кофе", "живёт в Алматы"], "ТестЮзер", "testu", chat_id=-1001)
+        await db.save_dossier_facts(5001, ["секретный факт другого чата"], "ТестЮзер", "testu", chat_id=-1002)
+        await db.save_dossier_facts(5002, ["чужой факт"], "Другой", "other", chat_id=-1001)
+        fg = await db.forget_user_in_chat(-1001, 5001, all_chats=False)
+        assert fg["facts_deleted"] == 2
+        d_a = await db.get_dossier(5001, chat_id=-1001)
+        d_b = await db.get_dossier(5001, chat_id=-1002)
+        d_o = await db.get_dossier(5002, chat_id=-1001)
+        assert not (d_a and d_a["facts"]), f"Chat A facts should be wiped: {d_a}"
+        assert d_b and "секретный факт другого чата" in d_b["facts"]
+        assert d_o and "чужой факт" in d_o["facts"]
+        # Expired fact pruning test
+        await db.conn.execute(
+            "INSERT INTO dossier_facts(chat_id, user_id, fact, updated_at, expires_at) VALUES(?, ?, ?, ?, ?)",
+            (-1001, 5002, "протухший факт", time.time() - 999999, time.time() - 10),
+        )
+        await db.conn.commit()
+        pr = await db.prune_old_records()
+        assert pr["expired_facts"] >= 1
+        print("[PASS] User Privacy Self-Service (forget_user_in_chat isolated + 180d expiry prune)")
+
+        # 6. Smart Link Digest (YouTube ID parser + live GitHub repo digest) (Our #6)
+        assert extract_youtube_id("https://youtu.be/dQw4w9WgXcQ?t=10") == "dQw4w9WgXcQ"
+        assert extract_youtube_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1") == "dQw4w9WgXcQ"
+        assert extract_youtube_id("https://youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+        gh_dig = await digest_link(llm, "https://github.com/psf/requests", focus="главные фичи")
+        assert "[GITHUB] psf/requests" in gh_dig and len(gh_dig) > 120
+        print(f"[PASS] Smart Link Digest (YouTube parser + live GitHub psf/requests: {len(gh_dig)} chars)")
+
+        # 7. Skills Forge (Claude #9)
+        sk_dir = tdir / "skills"
+        forge = SkillsForge(db, sk_dir)
+        dr = await forge.create_draft(slug="test_sticker_glow", title="Неоновый стикер", description="Добавляет неон", code_recipe="print('ok')", source_chat_id=-1001, proposed_by=101)
+        assert dr["ok"] and dr["status"] == "pending"
+        ap = await forge.approve_draft(dr["draft_id"])
+        assert ap["ok"] and Path(ap["path"]).is_file()
+        assert "Неоновый стикер" in Path(ap["path"]).read_text(encoding="utf-8")
+        print("[PASS] SkillsForge (draft -> approve -> /skills/<slug>.md)")
+
+        # 8. Role Modes with Bound Voices (Our #9) + DiagnosticsMonitor (Our #10 + Claude #10)
+        for p in DEFAULT_PERSONAS:
+            await db.upsert_persona(
+                p["id"], p["name"], p["description"], p["system_prompt"],
+                p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
+                voice_id=str(p.get("voice_id") or ""), tts_provider=str(p.get("tts_provider") or ""),
+            )
+        p_noir = await db.get_persona("noir_detective")
+        assert p_noir and p_noir.get("voice_id") == "ru-RU-DmitryNeural"
+        diag = DiagnosticsMonitor(db, owner_id=settings.owner_id)
+        alerts: list[str] = []
+        async def _fake_alert(m: str):
+            alerts.append(m)
+        for i in range(4):
+            await diag.record_llm_error(f"err {i}", alert_fn=_fake_alert)
+        assert len(alerts) == 1, f"Expected exactly 1 throttled alert, got {len(alerts)}"
+        tid = await diag.record_turn_trace(
+            chat_id=-1001, user_id=101, trigger_msg_id=10, model="glm-5.3-flash",
+            steps=[{"step": 1, "tool": "hybrid_search", "ms": 320, "ok": True, "out_len": 400}],
+            prompt_tokens=1200, cached_tokens=900, completion_tokens=80, total_ms=950,
+        )
+        traces = await db.list_turn_traces(limit=10, chat_id=-1001)
+        assert traces and traces[0]["id"] == tid and traces[0]["steps"][0]["tool"] == "hybrid_search"
+        print("[PASS] Role modes with bound voices + DiagnosticsMonitor (traces + throttled alerts)")
+
+        # 9. Smart res#N Tool Handle RPC + Forum Topic thread_id extractor (Claude #5 & #6)
+        fake_msg_forum = types.SimpleNamespace(reply_to=types.SimpleNamespace(forum_topic=True, reply_to_top_id=777, reply_to_msg_id=778))
+        fake_msg_plain = types.SimpleNamespace(reply_to=types.SimpleNamespace(forum_topic=False, reply_to_msg_id=123))
+        assert SlavikUserbot._extract_thread_id(fake_msg_forum) == 777
+        assert SlavikUserbot._extract_thread_id(fake_msg_plain) == 0
+
+        sbx = SandboxManager(tdir, Path(__file__).resolve().parent.parent / "slavik_bot" / "sandbox_worker.py")
+        tctx = ToolContext(
+            client=None, db=db, llm=llm, memory=None, quotas=None, sender=AntiBanSender(), art=None, fish=None,  # type: ignore[arg-type]
+            sandbox=sbx, settings=settings, chat={"chat_id": -1001, "allow_sandbox": 1},
+            chat_id=-1001, msg_id=1, sender_id=settings.owner_id, sender_name="владелец",
+            media_gate=gate, vec_mem=vec_mem, games=gm, skills_forge=forge, thread_id=55,
+            tool_results={"res#1": "FULL_BIG_PAYLOAD_12345"},
+        )
+        tex = ToolExecutor(tctx)
+        got_res = await tex._sandbox_rpc("get_tool_result", {"ref_key": "res#1"})
+        assert got_res == "FULL_BIG_PAYLOAD_12345"
+
+        # 10. Real Docker Sandbox test: make_sticker_webp (512x512 WebP) + imageio + ffmpeg video_to_gif (Our #5)
+        ws_dir = sbx.workspace_for(-1001)
+        (ws_dir / "src_av.png").write_bytes(_make_png(size=(300, 300)))
+        (ws_dir / "src_vid.mp4").write_bytes(mp4_bytes)
+        code = """
+import imageio.v2 as imageio
+from PIL import Image
+st = make_sticker_webp("/workspace/src_av.png", "/workspace/test_st.webp", caption="ТЕСТ СТИКЕР", circle=True, outline=True)
+im_st = Image.open(st)
+gif = video_to_gif("/workspace/src_vid.mp4", "/workspace/test_meme.gif", start_sec=0, duration_sec=1.2, fps=8, width=240, top_text="ДЕПЛОЙ")
+im_g = Image.open(gif)
+r1 = get_tool_result("res#1")
+print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{getattr(im_g,'n_frames',1)} RES={r1}")
+"""
+        sres = await sbx.execute(
+            chat_id=-1001,
+            code=code,
+            context={"chat_id": -1001, "sender_id": settings.owner_id, "sender_name": "владелец", "msg_id": 1},
+            rpc_handler=tex._sandbox_rpc,
+            timeout_sec=45.0,
+        )
+        await sbx.stop_all()
+        assert sres.get("ok"), f"Sandbox v3 test failed: {sres}"
+        assert "STICKER=(512, 512),WEBP,RGBA" in sres["stdout"], f"Bad sticker output: {sres}"
+        assert "GIF=GIF," in sres["stdout"] and "RES=FULL_BIG_PAYLOAD_12345" in sres["stdout"], f"Bad gif/res output: {sres}"
+        print(f"[PASS] Docker Sandbox v3 ({sres['stdout'].strip()})")
+
+        # 11. Meta Astryx v3 Panel API smoke test
+        bot = SlavikUserbot(settings, db, llm)
+        bot.diag = diag
+        bot.skills_forge = forge
+        bot.vec_mem = vec_mem
+        app = create_app(settings, db, llm, bot)
+        client = TestClient(app)
+        hdrs = {"Authorization": f"Bearer {settings.web_panel_token}"}
+        r_h = client.get("/api/health", headers=hdrs)
+        assert r_h.status_code == 200 and r_h.json()["vector_stats"]["total"] >= 3
+        r_t = client.get("/api/traces?limit=10", headers=hdrs)
+        assert r_t.status_code == 200 and len(r_t.json()["traces"]) >= 1
+        r_s = client.get("/api/skills/drafts", headers=hdrs)
+        assert r_s.status_code == 200 and len(r_s.json()["published"]) >= 1
+        r_idx = client.post("/api/chats/-1001/reindex", headers=hdrs)
+        assert r_idx.status_code == 200 and r_idx.json()["ok"] is True
+        print("[PASS] Meta Astryx v3 API (/api/health, /api/traces, /api/skills/drafts, /api/chats/{id}/reindex)")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_all())

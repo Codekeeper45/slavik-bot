@@ -1298,6 +1298,31 @@
         <div class="ax-surface">
           <div class="ax-surface-head">
             <div>
+              <h2 class="ax-surface-title">Трассы ходов (Turn Traces)</h2>
+              <p class="ax-surface-desc">Пошаговая телеметрия инструментов, кэша и задержки каждого ответа Славика</p>
+            </div>
+            <span class="ax-badge green" id="healthBadge">Здоровье: OK</span>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Трассы ходов">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Чат</th>
+                  <th>Модель</th>
+                  <th>Шаги и инструменты</th>
+                  <th>Токены (кэш)</th>
+                  <th>Итого мс</th>
+                </tr>
+              </thead>
+              <tbody id="tracesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
               <h2 class="ax-surface-title">Журнал событий (Audit Log)</h2>
               <p class="ax-surface-desc">Последние вызовы LLM, генерации артов и ошибки выполнения</p>
             </div>
@@ -1372,6 +1397,18 @@
               <tbody id="jobsBody"></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Кузница скиллов (Skills Forge)</h2>
+              <p class="ax-surface-desc">Черновики новых рецептов Python-песочницы от Славика — после одобрения сохраняются в <code>/skills/*.md</code></p>
+            </div>
+            <span class="ax-badge blue" id="publishedSkillsBadge">Опубликовано: 0</span>
+          </div>
+          <div id="publishedSkillsList" class="ax-row" style="padding:0 var(--spacing-4) var(--spacing-3);gap:6px;flex-wrap:wrap"></div>
+          <div id="skillDraftsList" style="padding:0 var(--spacing-4) var(--spacing-4)"></div>
         </div>
       </section>
 
@@ -2015,10 +2052,12 @@ function setChatFilter(f, btn) {
 // ---- Load All Data ----
 async function loadAll(notify = false) {
   const st = await api('/api/status');
-  const [md, ch, ps, au, sb, ds, sk, lr, mv, ig] = await Promise.all([
+  const [md, ch, ps, au, sb, ds, sk, lr, mv, ig, trc, skd] = await Promise.all([
     api('/api/models'), api('/api/chats'), api('/api/personas'),
     api('/api/audit'), api('/api/subscriptions'), api('/api/dossiers'), api('/api/stickers'), api('/api/lore'),
     api('/api/media_vault'), api('/api/ignore'),
+    api('/api/traces?limit=30').catch(() => ({ traces: [] })),
+    api('/api/skills/drafts').catch(() => ({ drafts: [], published: [] })),
   ]);
   MODELS = md.models || [];
   PERSONAS = ps.personas || [];
@@ -2084,11 +2123,58 @@ async function loadAll(notify = false) {
 
   // Living Engine (Daily Life & Agenda)
   const dl = st.daily_life || {};
+  const vs = st.vector_stats || {};
+  const hl = st.health || { status: 'ok' };
   document.getElementById('livingVibe').textContent = dl.date ? `${dl.date} (${dl.weekday || ''}) · Настрой: ${dl.vibe || 'ровный'}` : 'Ожидание генерации дня...';
-  document.getElementById('palaceBadge').textContent = `Дворец Памяти: ${st.stats.palace_count || 0} · Сейф: ${st.stats.media_vault_count || 0}`;
+  document.getElementById('palaceBadge').textContent = `Дворец: ${st.stats.palace_count || 0} · Векторы: ${vs.with_vec || 0}/${vs.total || 0} · Safety-кэш: ${vs.safety_cache || 0}`;
+  const hb = document.getElementById('healthBadge');
+  if (hb) {
+    hb.className = 'ax-badge ' + (hl.status === 'ok' ? 'green' : 'red');
+    hb.textContent = `Здоровье: ${(hl.status || 'ok').toUpperCase()} · LLM-ош/1ч: ${hl.llm_errors_1h || 0} · Векторы: ${vs.with_vec || 0}`;
+  }
   const blocksHtml = (dl.blocks || []).slice(0, 6).map(b => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><code class="tabular">${String(b.from_hour).padStart(2,'0')}:00–${String(b.to_hour).padStart(2,'0')}:00</code> ${esc(b.activity)} <small style="color:var(--color-text-secondary)">(${esc(b.mood || '')})</small></div>`).join('');
-  const agendaHtml = (st.agenda || []).slice(0, 6).map(a => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'neutral')}">${esc(a.status)}</span> <strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Запланированных фоллоу-апов пока нет.</div>';
-  document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:6px">Расписание дня Славика</div>${blocksHtml}</div><div><div class="ax-label" style="margin-bottom:6px">Мелочи дня и Agenda</div><div style="font-size:0.8125rem;margin-bottom:8px;color:var(--color-text-secondary)">${(dl.events || []).map(esc).join(' · ') || '—'}</div>${agendaHtml}</div>`;
+  const agendaHtml = (st.agenda || []).slice(0, 8).map(a => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;gap:8px"><div><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'neutral')}">${esc(a.status)}</span> ${a.recurrence ? `<span class="ax-badge purple">${esc(a.recurrence)}</span> ` : ''}<strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>${a.status==='pending' ? `<button type="button" class="ax-btn destructive sm" onclick="cancelAgenda(${a.id})">×</button>` : ''}</div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Запланированных напоминаний пока нет.</div>';
+  document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:6px">Расписание дня Славика</div>${blocksHtml}</div><div><div class="ax-label" style="margin-bottom:6px">Мелочи дня и Напоминания (Agenda)</div><div style="font-size:0.8125rem;margin-bottom:8px;color:var(--color-text-secondary)">${(dl.events || []).map(esc).join(' · ') || '—'}</div>${agendaHtml}</div>`;
+
+  // Turn Traces table
+  const tb = document.getElementById('tracesBody');
+  if (tb) {
+    tb.innerHTML = (trc.traces || []).map(t => {
+      const stepsHtml = (t.steps || []).map(s => `<span class="ax-badge ${s.ok ? 'neutral' : 'red'}" style="margin:1px 2px">${esc(s.tool)} (${s.ms || 0}мс)</span>`).join('') || '—';
+      return `<tr>
+        <td data-label="Время" class="tabular">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
+        <td data-label="Чат" class="tabular"><code>${t.chat_id}</code></td>
+        <td data-label="Модель"><code>${esc((t.model || '').split('/').pop())}</code></td>
+        <td data-label="Шаги">${stepsHtml}${t.error ? `<div style="color:var(--color-text-danger);font-size:0.75rem">${esc(t.error)}</div>` : ''}</td>
+        <td data-label="Токены" class="tabular">${t.prompt_tokens} (<strong style="color:var(--color-text-success)">${t.cached_tokens || 0}</strong>) / ${t.completion_tokens}</td>
+        <td data-label="Итого мс" class="tabular">${t.total_ms} мс</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Трассы появятся после первых ответов Славика.</td></tr>';
+  }
+
+  // Skills Forge (published + drafts)
+  const pubSkills = skd.published || [];
+  const pubBadge = document.getElementById('publishedSkillsBadge');
+  if (pubBadge) pubBadge.textContent = `Опубликовано: ${pubSkills.length}`;
+  const pubList = document.getElementById('publishedSkillsList');
+  if (pubList) {
+    pubList.innerHTML = pubSkills.map(s => `<span class="ax-badge teal" title="${esc(s.title)}">${esc(s.slug)}.md</span>`).join('');
+  }
+  const drList = document.getElementById('skillDraftsList');
+  if (drList) {
+    drList.innerHTML = (skd.drafts || []).map(d => `
+      <div style="border:1px solid var(--color-border);border-radius:var(--radius-element);padding:var(--spacing-3);margin-top:8px">
+        <div class="ax-row" style="justify-content:space-between;align-items:center">
+          <div>
+            <strong>${esc(d.title)}</strong> <code>${esc(d.slug)}.md</code>
+            <span class="ax-badge ${d.status==='approved'?'green':(d.status==='pending'?'yellow':'neutral')}">${esc(d.status)}</span>
+            <div class="ax-surface-desc">${esc(d.description || '')}</div>
+          </div>
+          ${d.status === 'pending' ? `<div class="ax-row"><button type="button" class="ax-btn primary sm" onclick="approveSkillDraft(${d.id})">Одобрить → /skills</button><button type="button" class="ax-btn destructive sm" onclick="rejectSkillDraft(${d.id})">Отклонить</button></div>` : ''}
+        </div>
+        <details style="margin-top:6px"><summary style="cursor:pointer;font-size:0.75rem;color:var(--color-text-secondary)">Показать markdown рецепта</summary><pre style="font-size:0.75rem;white-space:pre-wrap;margin-top:6px;padding:8px;background:var(--color-surface-sunken);border-radius:6px">${esc(d.markdown)}</pre></details>
+      </div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Черновиков новых скиллов пока нет — Славик сможет предлагать удачные рецепты сам.</div>';
+  }
 
   // Models 24h table
   document.getElementById('byModelBody').innerHTML = (st.stats.by_model || []).map(m => {
@@ -2180,7 +2266,7 @@ async function loadAll(notify = false) {
     <div class="ax-surface" style="padding:var(--spacing-4)">
       <div class="ax-row" style="justify-content:space-between">
         <div>
-          <strong>${esc(p.name)}</strong> <code style="margin-left:6px">${esc(p.id)}</code>
+          <strong>${esc(p.name)}</strong> <code style="margin-left:6px">${esc(p.id)}</code>${p.voice_id ? ` <span class="ax-badge teal">${esc(p.voice_id)}</span>` : ''}
           <div class="ax-surface-desc">${esc(p.description)} · temp=${p.temperature} · burst=${p.max_burst}</div>
         </div>
         <button type="button" class="ax-btn outline" onclick="loadPersonaById(${jsArg(p.id)})">Редактировать</button>
@@ -2263,6 +2349,7 @@ function renderChats() {
             <input type="checkbox" role="switch" class="ax-switch" ${c.enabled ? 'checked' : ''} onchange="toggleChat(${c.chat_id}, this.checked ? 1 : 0)">
             <span>${c.enabled ? 'Активен' : 'Пауза'}</span>
           </label>
+          <button type="button" class="ax-btn outline sm" onclick="reindexChat(${c.chat_id})">Вектор-индекс</button>
           <button type="button" class="ax-btn outline sm" onclick="pulseChat(${c.chat_id})">Пульс дня</button>
           <button type="button" class="ax-btn destructive sm" onclick="resetChat(${c.chat_id})">Сбросить контекст</button>
         </div>
@@ -2774,6 +2861,40 @@ async function verifyCode() {
       body: JSON.stringify({ code: document.getElementById('authCode').value, password: document.getElementById('authPass').value }),
     });
     toast('Статус авторизации: ' + r.status, 'success');
+    loadAll();
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+async function reindexChat(cid) {
+  toast('Индексирую векторную память чата...', 'info');
+  try {
+    const r = await api(`/api/chats/${cid}/reindex`, { method: 'POST' });
+    const ix = r.indexed || {};
+    toast(`Индекс обновлён: сообщ=${ix.messages || 0}, дворец=${ix.palace || 0}, сейф=${ix.vault || 0}, лор=${ix.lore || 0}`, 'success');
+    loadAll();
+  } catch (e) { toast('Ошибка индексации: ' + e.message, 'error'); }
+}
+
+async function cancelAgenda(aid) {
+  try {
+    await api(`/api/agenda/${aid}`, { method: 'DELETE' });
+    toast(`Напоминание #${aid} отменено`, 'success');
+    loadAll();
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+async function approveSkillDraft(did) {
+  try {
+    const r = await api(`/api/skills/drafts/${did}/approve`, { method: 'POST', body: JSON.stringify({}) });
+    toast(`Скилл ${r.slug}.md опубликован в /skills!`, 'success');
+    loadAll();
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+async function rejectSkillDraft(did) {
+  try {
+    await api(`/api/skills/drafts/${did}/reject`, { method: 'POST' });
+    toast(`Черновик #${did} отклонён`, 'info');
     loadAll();
   } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
 }

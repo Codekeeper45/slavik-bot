@@ -27,6 +27,7 @@ from telethon.tl.types import (
     DocumentAttributeSticker,
     DocumentAttributeVideo,
     InputDocument,
+    InputStickerSetEmpty,
     InputStickerSetShortName,
     InputMessagesFilterDocument,
     InputMessagesFilterPhotos,
@@ -41,12 +42,16 @@ from .art_pipeline import ArtPipeline
 from .burst_sender import AntiBanSender, render_telegram_html
 from .config import Settings
 from .db import Database
+from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
+from .link_digest import digest_link
 from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_query_or_url
+from .media_gate import MediaEgressGate
 from .memory import MemoryManager, format_history_lines, merge_facts, name_match_score, ru_to_lat
 from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocked, safe_get
 from .quotas import QuotaManager, today_str
 from .sandbox_repl import SandboxManager
+from .vector_memory import HybridVectorMemory
 
 TZ_LOCAL = timezone(timedelta(hours=5))
 log = logging.getLogger("slavik.tools")
@@ -148,18 +153,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Постоянная изолированная IPython-песочница (в стиле Unharnessed) с ПОЛНЫМ безопасным управлением "
                 "ТЕКУЩИМ чатом на время запроса — используй её для ЛЮБОЙ нестандартной, аналитической, медиа-, игровой "
                 "или многошаговой задачи! Переменные и файлы в /workspace сохраняются между запусками. "
-                "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, csv, json, sqlite3, math, statistics. "
+                "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, imageio, ffmpeg, csv, json, sqlite3, math, statistics. "
                 "Глобальные функции SDK (строго внутри текущего чата CHAT_ID): "
                 "ЧАТ (чтение): chat_recent(limit=50, offset_id=0), chat_history_by_date(period='yesterday', date_from='', date_to='', max_messages=800), chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
-                "chat_search(...), chat_context(msg_id), chat_semantic_search(query), download_chat_media(msg_id), download_avatar(user_ref). "
-                "ЧАТ (действия): send_message(text, reply_to=None, quote_text=''), send_quote(...), edit_my_message(msg_id, text), delete_my_message(msg_ids=None, last_n=1), "
+                "chat_search(...), chat_context(msg_id), chat_semantic_search(query), hybrid_search(query, kinds=None, limit=10), download_chat_media(msg_id), download_avatar(user_ref). "
+                "ЧАТ (действия и стикеры/GIF): make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True), send_sticker_file(path), video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4, top_text='', bottom_text=''), "
+                "send_message(text, reply_to=None, quote_text=''), send_quote(...), edit_my_message(msg_id, text), delete_my_message(msg_ids=None, last_n=1), "
                 "send_photo(path, caption=''), send_album(paths, caption=''), send_file(path, caption=''), send_voice(text), "
                 "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None), send_dice(emoji='🎲'), "
                 "list_stickers(query=''), send_sticker(doc_id), react(msg_id, emoji), show(fig_or_path=None, caption=''), ls(). "
                 "AI/ВЕБ/ФАЙЛЫ: generate_image(prompt, refs=None), vision(path_or_msg_id, question), llm(prompt), transcribe_audio(path_or_msg_id), "
-                "web_search(...), web_image_search(query), web_inspect_image(url), send_web_image(url, caption='', save_to_vault=False), save_web_image(url, title), web_extract(urls), web_crawl(url), web_map(url), fetch_url(url), fetch_file(url, filename=''). "
-                "ПАМЯТЬ/СЕЙФ: save_media(...), list_media(...), send_saved_media(...), remember_user(...), get_dossier(...), "
-                "save_memory(...), search_memory(...), search_palace(...), save_palace(...), schedule_followup(...), help_api(). "
+                "web_search(...), web_image_search(query), web_inspect_image(url), send_web_image(url, caption='', save_to_vault=False), save_web_image(url, title), web_extract(urls), web_digest_link(url, focus=''), web_crawl(url), web_map(url), fetch_url(url), fetch_file(url, filename=''). "
+                "ПАМЯТЬ/СЕЙФ/СКИЛЛЫ: save_media(...), list_media(...), send_saved_media(...), remember_user(...), get_dossier(...), "
+                "save_memory(...), search_memory(...), search_palace(...), save_palace(...), schedule_followup(..., when=''), get_tool_result('res#N'), propose_skill(...), help_api(). "
                 "Также заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace'. До 4 отправок в чат за ход."
             ),
             "parameters": {
@@ -596,17 +602,173 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "schedule_followup",
             "description": (
-                "Поставить себе живое напоминание (agenda) написать позже и спросить как прошло важное дело участника "
-                "(экзамен, сборка, релиз, поездка, дедлайн). Работает если в чате включены проактивные пинги."
+                "Поставить напоминание (одноразовое или повторяющееся) в этом чате (UTC+5). "
+                "Поддерживает естественные русские даты в параметре `when`: 'через 30 минут', 'завтра в 10:00', "
+                "'в пятницу 19:00', 'каждый день 09:00', 'по будням 09:30', '2026-12-01 18:00' ИЛИ `delay_minutes`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "about": {"type": "string", "description": "О чём вспомнить и спросить позже."},
-                    "delay_minutes": {"type": "integer", "description": "Через сколько минут напомнить (15..2880)."},
+                    "about": {"type": "string", "description": "О чём напомнить или спросить позже."},
+                    "when": {"type": "string", "description": "Когда напомнить по-русски или датой в UTC+5 (напр. 'завтра в 10:00', 'каждый день в 09:00', 'в пятницу в 19:00')."},
+                    "delay_minutes": {"type": "integer", "description": "Если `when` не указан — через сколько минут напомнить (1..43200)."},
                     "target_user": {"type": "string", "description": "Кого упомянуть (имя или @username)."},
                 },
-                "required": ["about", "delay_minutes"],
+                "required": ["about"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_reminders",
+            "description": "Показать список всех активных (pending) напоминаний в этом чате (с их ID, датой UTC+5 и повторением).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_reminder",
+            "description": "Отменить активное напоминание по его ID в этом чате.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reminder_id": {"type": "integer", "description": "ID напоминания из list_reminders."}},
+                "required": ["reminder_id"],
+            },
+        },
+    },
+    # ---- 5b. V3 HYBRID ETERNAL MEMORY, GAMES, PRIVACY & SKILLS FORGE ----
+    {
+        "type": "function",
+        "function": {
+            "name": "hybrid_search",
+            "description": (
+                "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторные эмбеддинги gemini-embedding-2 + "
+                "переранжирование gemini-decision-1). Ищет одновременно по сообщениям, Дворцу Памяти, лору и медиа-сейфу "
+                "ТОЛЬКО текущего чата. Используй, когда нужно вспомнить давний эпизод, шутку, обещание или тему по смыслу!"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Смысловой или ключевой поисковый запрос."},
+                    "kinds": {
+                        "type": "string",
+                        "enum": ["all", "msg", "palace", "lore", "vault"],
+                        "description": "Где искать (по умолчанию 'all' — везде в этом чате).",
+                    },
+                    "period": {"type": "string", "description": "Опциональный фильтр периода ('today', 'yesterday', 'last_7d', 'YYYY-MM-DD')."},
+                    "limit": {"type": "integer", "description": "Сколько лучших совпадений вернуть (1..20, по умолчанию 10)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_digest_link",
+            "description": (
+                "Умный разбор ссылки: YouTube (вытаскивает реальные субтитры!), GitHub-репозиторий (мета + README), "
+                "PDF-файл или длинная статья -> 5 чётких тезисов без воды + честный вердикт «стоит читать/смотреть или вода»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "http/https ссылка на YouTube, GitHub, PDF или статью."},
+                    "focus": {"type": "string", "description": "На чём сделать акцент (опционально)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "game_start",
+            "description": (
+                "Запустить интерактивную чат-игру с сохранением состояния и лидербордом: "
+                "'danetki' (Данетки), 'spy' (Шпион), 'quiz' (Викторина/Своя игра), 'crop_guess' (Угадай картинку по кропу)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess"]},
+                    "topic": {"type": "string", "description": "Тема викторины/данетки или локация (опционально)."},
+                    "players": {"type": "array", "items": {"type": "string"}, "description": "Список имён игроков (для Шпиона)."},
+                },
+                "required": ["game_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "game_action",
+            "description": (
+                "Управлять активной игрой в этом чате: выдать подсказку ('hint'), расширить кроп ('next_crop'), "
+                "засчитать правильный ответ и начислить очки победителю ('award'), пропустить вопрос ('next_question') или завершить ('finish')."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"]},
+                    "user": {"type": "string", "description": "Имя или @username победителя (для 'award', по умолчанию текущий собеседник)."},
+                    "points": {"type": "integer", "description": "Сколько очков начислить (0 = автоматически по игре)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "game_status",
+            "description": "Посмотреть состояние активной игры в этом чате.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "game_leaderboard",
+            "description": "Показать таблицу лидеров (очки и победы) по играм в этом чате.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_me",
+            "description": (
+                "Приватность: немедленно удалить сохранённые факты о текущем собеседнике в этом чате "
+                "(или во всех чатах, если scope='all' и это ЛС). Вызывай сразу, если участник просит «забудь меня / сотри досье»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["chat", "all"], "default": "chat"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_skill",
+            "description": (
+                "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик нового скилла "
+                "(появится в Meta Astryx UI на одобрение владельцу владельцу)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string", "description": "Латинский идентификатор (напр. 'gif_captions')."},
+                    "title": {"type": "string", "description": "Короткое название скилла."},
+                    "description": {"type": "string", "description": "Когда использовать этот рецепт."},
+                    "code_recipe": {"type": "string", "description": "Чистый рабочий Python-код рецепта."},
+                },
+                "required": ["slug", "title", "code_recipe"],
             },
         },
     },
@@ -790,6 +952,13 @@ class ToolContext:
     media_sends_in_turn: int = 0
     rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)
+    tool_results: dict[str, str] = field(default_factory=dict)
+    media_gate: Optional[MediaEgressGate] = None
+    vec_mem: Optional[HybridVectorMemory] = None
+    games: Any = None
+    skills_forge: Any = None
+    thread_id: int = 0
+    persona: Optional[dict[str, Any]] = None
 
     @property
     def is_owner(self) -> bool:
@@ -835,14 +1004,24 @@ class ToolExecutor:
             raise ValueError(f"Превышен лимит объёма медиа-сейфа этого чата ({MAX_VAULT_BYTES_PER_CHAT // (1024*1024)} МБ).")
 
     async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
-        """Unified fail-closed MediaEgressGate (H2): checks image/GIF bytes via cached multi-frame check_image_safety."""
+        """Unified fail-closed MediaEgressGate (H2 + Claude #1):
+        Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache."""
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        if self.ctx.media_gate is not None:
+            return await self.ctx.media_gate.assert_safe(
+                raw,
+                mime_hint=mime,
+                vision_model=vis_mdl,
+                chat_id=self.ctx.chat_id,
+                user_id=self.ctx.sender_id,
+                label=label,
+            )
         sniff_mime, _ = self._sniff_img_bytes(raw)
         eff_mime = sniff_mime or (mime if (mime or "").lower().startswith("image/") else "")
         if not eff_mime:
             return {"safe": True, "category": "non_image", "score": 0.0, "model": "skip"}
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
         verdict = await self.ctx.llm.check_image_safety(raw, mime_type=eff_mime, vision_model=vis_mdl)
         try:
             await self.ctx.db.log_audit(
@@ -1751,6 +1930,8 @@ class ToolExecutor:
             if want <= 0:
                 break
             kwargs: dict[str, Any] = {"limit": want}
+            if c.thread_id:
+                kwargs["reply_to"] = int(c.thread_id)
             if cur_offset_id:
                 kwargs["offset_id"] = cur_offset_id
             elif cur_offset_date is not None:
@@ -2560,6 +2741,28 @@ class ToolExecutor:
         if method == "send_sticker":
             return {"result": await self._send_sticker_by_id(int(args.get("doc_id") or 0))}
 
+        if method == "send_sticker_file":
+            if not c.chat.get("allow_stickers", 1):
+                raise RuntimeError("Стикеры выключены в этом чате")
+            fp, data = self._read_ws_file(str(args.get("path") or ""), max_bytes=2_000_000)
+            if fp.suffix.lower() != ".webp" and not (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+                raise ValueError("Стикер должен быть в формате .webp (512x512). Используй make_sticker_webp().")
+            if not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(data, mime="image/webp", label=f"sticker:{fp.name}")
+            self._consume_media_send()
+            bio = io.BytesIO(data)
+            bio.name = "sticker.webp"
+            attrs = [
+                DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
+                DocumentAttributeFilename(file_name="sticker.webp"),
+            ]
+            sent_id = await c.sender.send_file_safe(
+                c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs,
+            )
+            await self._record_bot_media(sent_id, "sticker", f"Стикер из python_repl ({fp.name})")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id}
+
         if method == "react":
             return {"ok": True, "result": await self._do_react(int(args.get("msg_id") or c.msg_id), str(args.get("emoji") or "👍"))}
 
@@ -2898,18 +3101,53 @@ class ToolExecutor:
             return {"ok": True, "id": pid, "hall": hall}
 
         if method == "schedule_followup":
-            if not c.chat.get("allow_proactive", 0) and not c.is_owner:
-                raise PermissionError("Проактивные напоминания выключены в этом чате")
-            about = str(args.get("about") or "").strip()[:240]
-            if not about:
-                raise ValueError("Пустое описание напоминания")
-            pending = await c.db.count_pending_agenda(c.chat_id)
-            if pending >= 8:
-                raise RuntimeError("В этом чате уже максимум запланированных напоминаний (8)")
-            delay = max(15, min(2880, int(args.get("delay_minutes") or 60)))
-            t_user = str(args.get("target_user") or c.sender_name).strip()[:64]
-            aid = await c.db.create_agenda_item(c.chat_id, t_user, about, time.time() + delay * 60)
-            return {"ok": True, "id": aid, "due_in_minutes": delay}
+            return await self._do_schedule_followup(
+                about=str(args.get("about") or ""),
+                when=str(args.get("when") or ""),
+                delay_minutes=int(args.get("delay_minutes") or 0),
+                target_user=str(args.get("target_user") or ""),
+            )
+
+        if method == "hybrid_search":
+            if c.vec_mem is None:
+                raise RuntimeError("Гибридный индекс памяти ещё не инициализирован")
+            q = str(args.get("query") or "").strip()
+            raw_k = args.get("kinds")
+            kinds = [str(k) for k in raw_k] if isinstance(raw_k, list) and raw_k else None
+            lim = max(1, min(20, int(args.get("limit") or 10)))
+            return await c.vec_mem.hybrid_search(
+                c.chat_id, q, kinds=kinds, thread_id=(c.thread_id or None), limit=lim
+            )
+
+        if method == "web_digest_link":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            return await digest_link(
+                c.llm,
+                str(args.get("url") or ""),
+                focus=str(args.get("focus") or ""),
+                aux_model=aux_mdl,
+                tavily_api_key=c.settings.tavily_api_key,
+            )
+
+        if method == "get_tool_result":
+            rk = str(args.get("ref_key") or "").strip()
+            if rk not in c.tool_results:
+                avail = ", ".join(sorted(c.tool_results.keys())) or "пусто"
+                raise KeyError(f"Хэндл '{rk}' не найден (доступны: {avail})")
+            return c.tool_results[rk]
+
+        if method == "propose_skill":
+            if c.skills_forge is None:
+                raise RuntimeError("SkillsForge не инициализирован")
+            return await c.skills_forge.create_draft(
+                slug=str(args.get("slug") or ""),
+                title=str(args.get("title") or ""),
+                description=str(args.get("description") or ""),
+                code_recipe=str(args.get("code_recipe") or ""),
+                source_chat_id=c.chat_id,
+                proposed_by=c.sender_id,
+            )
 
         if method == "manage_self_settings":
             return await self._do_manage_self_settings(
@@ -3231,6 +3469,43 @@ class ToolExecutor:
 
         raise ValueError(f"Неизвестное действие: {act}")
 
+    async def _do_schedule_followup(
+        self, *, about: str, when: str = "", delay_minutes: int = 0, target_user: str = ""
+    ) -> dict[str, Any]:
+        c = self.ctx
+        clean_about = (about or "").strip()[:260]
+        if not clean_about:
+            raise ValueError("Не указано, о чём напомнить.")
+        pending = await c.db.count_pending_agenda(c.chat_id)
+        if pending >= 12 and not c.is_owner:
+            raise RuntimeError("В этом чате уже максимум активных напоминаний (12).")
+        recurrence = ""
+        if (when or "").strip():
+            ping_ts, recurrence, when_lbl = parse_natural_when(when)
+        else:
+            mins = max(1, min(43200, int(delay_minutes or 60)))
+            ping_ts = time.time() + mins * 60
+            when_lbl = datetime.fromtimestamp(ping_ts, TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+        target = (target_user or c.sender_name).strip()[:80]
+        aid = await c.db.create_agenda_item(
+            c.chat_id,
+            target,
+            clean_about,
+            ping_ts,
+            recurrence=recurrence,
+            created_by=c.sender_id,
+            thread_id=c.thread_id,
+        )
+        await c.db.add_palace_drawer(c.chat_id, "open_loops", f"agenda_{aid}", f"{target}: {clean_about}", target, salience=8)
+        return {
+            "ok": True,
+            "id": aid,
+            "when_local": when_lbl,
+            "recurrence": recurrence or "once",
+            "target_user": target,
+            "about": clean_about,
+        }
+
     async def _do_send_voice(self, text: str, voice_id: str = "") -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
@@ -3239,8 +3514,19 @@ class ToolExecutor:
         if not txt:
             raise ValueError("Пустой текст для голосового")
         self._consume_media_send()
-        voice = (voice_id or "").strip() or (c.chat.get("voice_override") or "").strip() or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
-        prov = "fish" if (voice and not voice.startswith(("ru-", "kk-", "uk-", "en-"))) else await c.db.get_setting("tts_provider", c.settings.default_tts_provider)
+        p_voice = str((c.persona or {}).get("voice_id") or "").strip()
+        p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
+        explicit_v = (voice_id or "").strip()
+        chat_v = (c.chat.get("voice_override") or "").strip()
+        voice = explicit_v or chat_v or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+        if voice and voice.startswith(("ru-", "kk-", "uk-", "en-")):
+            prov = "edge"
+        elif not explicit_v and not chat_v and p_voice and p_prov:
+            prov = p_prov
+        elif voice:
+            prov = "fish"
+        else:
+            prov = await c.db.get_setting("tts_provider", c.settings.default_tts_provider)
         ogg = await c.llm.synthesize_voice_ogg(txt, provider=prov, voice=voice)
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
@@ -3307,8 +3593,10 @@ class ToolExecutor:
             key = f"{name}:{args!r}"
         side_effect_free = name not in (
             "python_repl", "generate_art", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
-            "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media", "update_user_fact", "save_memory_note",
-            "schedule_followup",
+            "send_web_image", "save_web_image",
+            "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
+            "update_user_fact", "save_memory_note", "schedule_followup", "cancel_reminder",
+            "game_start", "game_action", "forget_me", "propose_skill",
         )
         cached = self.ctx.tool_cache.get(key)
         if cached is not None:
@@ -3585,21 +3873,153 @@ class ToolExecutor:
                 return f"Запомнил во Дворец Памяти [{hall}] ({slug}{', обновил' if existing else ''}): {title}"
 
             if name == "schedule_followup":
-                about = str(args.get("about") or "").strip()[:280]
-                if not about:
-                    return "Не указано, о чём напомнить."
-                try:
-                    mins = max(15, min(2880, int(args.get("delay_minutes") or 90)))
-                except (TypeError, ValueError):
-                    mins = 90
-                target = str(args.get("target_user") or c.sender_name).strip()[:80]
-                pending = await c.db.count_pending_agenda(c.chat_id)
-                if pending >= 8:
-                    return "В этом чате уже слишком много запланированных фоллоу-апов (8) — не плоди новые."
-                ping_ts = time.time() + mins * 60
-                aid = await c.db.create_agenda_item(c.chat_id, target, about, ping_ts)
-                await c.db.add_palace_drawer(c.chat_id, "open_loops", f"agenda_{aid}", f"{target}: {about}", target, salience=8)
-                return f"Запланировал живой фоллоу-ап #{aid} через {mins} мин ({target}: {about})."
+                res = await self._do_schedule_followup(
+                    about=str(args.get("about") or ""),
+                    when=str(args.get("when") or ""),
+                    delay_minutes=int(args.get("delay_minutes") or 0),
+                    target_user=str(args.get("target_user") or ""),
+                )
+                rec_lbl = f" (повтор: {res['recurrence']})" if res["recurrence"] != "once" else ""
+                return f"Поставил напоминание #{res['id']} на {res['when_local']} UTC+5{rec_lbl} ({res['target_user']}: {res['about']})."
+
+            if name == "list_reminders":
+                items = await c.db.list_chat_agenda(c.chat_id, status="pending", limit=20)
+                if not items:
+                    return "В этом чате сейчас нет активных напоминаний."
+                lines = []
+                for it in items:
+                    dt_s = datetime.fromtimestamp(float(it["ping_at"]), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+                    rec = f" [{it['recurrence']}]" if it.get("recurrence") else ""
+                    lines.append(f"• #{it['id']} | {dt_s} UTC+5{rec} | {it.get('target_user','')}: {it.get('about','')}")
+                return "\n".join(lines)
+
+            if name == "cancel_reminder":
+                rid = int(args.get("reminder_id") or 0)
+                ok = await c.db.cancel_agenda_item(rid, chat_id=c.chat_id)
+                return f"Напоминание #{rid} отменено." if ok else f"Активное напоминание #{rid} в этом чате не найдено."
+
+            if name == "hybrid_search":
+                if c.vec_mem is None:
+                    return "Векторная память ещё не инициализирована."
+                q = str(args.get("query") or "").strip()
+                k_raw = str(args.get("kinds") or "all").strip().lower()
+                kinds = None if k_raw in ("", "all") else [k_raw]
+                period = str(args.get("period") or "").strip()
+                start_ts = end_ts = None
+                if period:
+                    s_dt, e_dt, _ = self._resolve_time_bounds(period=period)
+                    start_ts = s_dt.timestamp() if s_dt else None
+                    end_ts = e_dt.timestamp() if e_dt else None
+                lim = max(1, min(20, int(args.get("limit") or 10)))
+                res = await c.vec_mem.hybrid_search(
+                    c.chat_id, q, kinds=kinds, thread_id=(c.thread_id or None),
+                    start_ts=start_ts, end_ts=end_ts, limit=lim,
+                )
+                hits = res.get("hits") or []
+                if not hits:
+                    return f"В гибридной памяти этого чата ничего не найдено по запросу «{q}»."
+                meta = res.get("meta") or {}
+                lines = [f"Найдено {len(hits)} (bm25={meta.get('bm25')}, vec={meta.get('vec')}, rerank={meta.get('reranked')}, {meta.get('ms')}мс):"]
+                for h in hits:
+                    dp = f" rel={h['decision_p']:.2f}" if h.get("decision_p") is not None else ""
+                    lines.append(f"[{h['kind']} #{h['ref_id']} {h['date_local']}{dp}] {h['author']}: {h['text']}")
+                return wrap_untrusted("гибридная память чата", "\n".join(lines))
+
+            if name == "web_digest_link":
+                self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+                aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+                res_txt = await digest_link(
+                    c.llm,
+                    str(args.get("url") or ""),
+                    focus=str(args.get("focus") or ""),
+                    aux_model=aux_mdl,
+                    tavily_api_key=c.settings.tavily_api_key,
+                )
+                return wrap_untrusted("разбор ссылки (YouTube/GitHub/PDF/статья)", res_txt)
+
+            if name == "game_start":
+                if c.games is None:
+                    return "Игровой движок не инициализирован."
+                aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+                res = await c.games.start_game(
+                    c.chat_id,
+                    str(args.get("game_type") or "quiz"),
+                    starter_id=c.sender_id,
+                    starter_name=c.sender_name,
+                    topic=str(args.get("topic") or ""),
+                    players=args.get("players") if isinstance(args.get("players"), list) else None,
+                    aux_model=aux_mdl,
+                )
+                if not res.get("ok"):
+                    return str(res.get("message") or "Не удалось запустить игру.")
+                crop_b = res.pop("crop_bytes", None)
+                if crop_b:
+                    self._consume_media_send()
+                    bio = io.BytesIO(crop_b)
+                    bio.name = "crop_stage1.jpg"
+                    await c.sender.send_file_safe(c.client, c.chat_id, bio, caption=res.get("public_prompt") or "", reply_to=c.msg_id, action="photo")
+                    c.sent_media_in_turn = True
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "game_action":
+                if c.games is None:
+                    return "Игровой движок не инициализирован."
+                act = str(args.get("action") or "").strip().lower()
+                uid_a, uname_a = c.sender_id, c.sender_name
+                if args.get("user"):
+                    try:
+                        uid_a, uname_a, _ = await self._resolve_user(str(args["user"]))
+                    except Exception:
+                        uname_a = str(args["user"])
+                res = await c.games.advance_action(
+                    c.chat_id, act, user_id=uid_a, user_name=uname_a, points=int(args.get("points") or 0),
+                )
+                crop_b = res.pop("crop_bytes", None)
+                if crop_b:
+                    self._consume_media_send()
+                    bio = io.BytesIO(crop_b)
+                    bio.name = f"crop_stage{res.get('stage', 2)}.jpg"
+                    cap = f"Этап {res.get('stage')}/4 ({res.get('points')} очков)!" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}"
+                    await c.sender.send_file_safe(c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, action="photo")
+                    c.sent_media_in_turn = True
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "game_status":
+                if c.games is None:
+                    return "Игровой движок не инициализирован."
+                g = await c.games.get_active(c.chat_id)
+                if not g:
+                    return "Активной игры в этом чате сейчас нет."
+                return json.dumps({"game_id": g["id"], "game_type": g["game_type"], "state": g["state"]}, ensure_ascii=False)
+
+            if name == "game_leaderboard":
+                if c.games is None:
+                    return "Игровой движок не инициализирован."
+                lb = await c.games.leaderboard(c.chat_id, limit=10)
+                if not lb:
+                    return "Таблица лидеров в этом чате пока пуста — сыграйте первую партию!"
+                lines = [f"{i}. {r['display_name'] or r['user_id']} — {r['points']} очк. (побед: {r['wins']})" for i, r in enumerate(lb, 1)]
+                return "Топ игроков этого чата:\n" + "\n".join(lines)
+
+            if name == "forget_me":
+                scope = str(args.get("scope") or "chat").strip().lower()
+                all_c = (scope == "all") and bool(c.is_dm)
+                res = await c.db.forget_user_in_chat(c.chat_id, c.sender_id, all_chats=all_c)
+                scope_lbl = "во всех чатах" if all_c else "в этом чате"
+                return f"Готово: удалено фактов ({scope_lbl}): {res['facts_deleted']}."
+
+            if name == "propose_skill":
+                if c.skills_forge is None:
+                    return "SkillsForge не инициализирован."
+                res = await c.skills_forge.create_draft(
+                    slug=str(args.get("slug") or ""),
+                    title=str(args.get("title") or ""),
+                    description=str(args.get("description") or ""),
+                    code_recipe=str(args.get("code_recipe") or ""),
+                    source_chat_id=c.chat_id,
+                    proposed_by=c.sender_id,
+                )
+                return f"Черновик скилла #{res['draft_id']} ({res['slug']}) сохранён и отправлен владельцу в Meta Astryx UI на одобрение."
 
             if name == "search_lore":
                 q = str(args.get("query") or "")

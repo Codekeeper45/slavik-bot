@@ -183,6 +183,28 @@ class SlavikSandboxAPI:
         u_list = [urls] if isinstance(urls, str) else list(urls)
         return _rpc_call("web_extract", urls=u_list[:5])
 
+    def web_digest_link(self, url: str, focus: str = "") -> str:
+        """Digest a YouTube video (transcript), GitHub repo (README+meta), PDF, or article into 5 points + verdict."""
+        return str(_rpc_call("web_digest_link", url=str(url), focus=str(focus or "")))
+
+    def hybrid_search(self, query: str, kinds: Optional[list[str]] = None, limit: int = 10) -> dict[str, Any]:
+        """Hybrid eternal memory search (FTS5 BM25 + gemini-embedding-2 + gemini-decision-1 rerank) for THIS chat."""
+        return _rpc_call("hybrid_search", query=str(query), kinds=list(kinds) if kinds else None, limit=int(limit))
+
+    def get_tool_result(self, ref_key: str) -> str:
+        """Retrieve a full compacted tool output handle (e.g. 'res#1') saved during this turn."""
+        return str(_rpc_call("get_tool_result", ref_key=str(ref_key)))
+
+    def propose_skill(self, slug: str, title: str, description: str, code_recipe: str) -> dict[str, Any]:
+        """Save a reusable Python recipe as a skill draft for owner approval in Meta Astryx UI."""
+        return _rpc_call(
+            "propose_skill",
+            slug=str(slug),
+            title=str(title),
+            description=str(description),
+            code_recipe=str(code_recipe),
+        )
+
     def web_crawl(self, url: str, instructions: str = "") -> dict[str, Any]:
         """Crawl a website section via Tavily."""
         return _rpc_call("web_crawl", url=url, instructions=instructions)
@@ -268,6 +290,10 @@ class SlavikSandboxAPI:
     def send_sticker(self, doc_id: int) -> dict[str, Any]:
         """Send an approved sticker from Slavik's library."""
         return _rpc_call("send_sticker", doc_id=int(doc_id))
+
+    def send_sticker_file(self, path: str) -> dict[str, Any]:
+        """Send a custom 512x512 WebP sticker created in /workspace as a Telegram sticker (MediaEgressGate-checked)."""
+        return _rpc_call("send_sticker_file", path=str(path))
 
     def react(self, msg_id: int, emoji: str) -> dict[str, Any]:
         """React to a message in the current chat."""
@@ -387,13 +413,14 @@ class SlavikSandboxAPI:
             salience=int(salience),
         )
 
-    def schedule_followup(self, about: str, delay_minutes: int = 60, target_user: str = "") -> dict[str, Any]:
-        """Schedule a proactive follow-up reminder in THIS chat."""
+    def schedule_followup(self, about: str, delay_minutes: int = 60, target_user: str = "", when: str = "") -> dict[str, Any]:
+        """Schedule a proactive follow-up reminder in THIS chat (supports Russian natural dates via `when`, e.g. 'завтра в 10:00', 'каждый день 09:00')."""
         return _rpc_call(
             "schedule_followup",
             about=str(about),
             delay_minutes=int(delay_minutes),
             target_user=str(target_user or ""),
+            when=str(when or ""),
         )
 
     def manage_self_settings(
@@ -487,6 +514,152 @@ class SlavikSandboxAPI:
                 dest = WORKSPACE / dest
         return self.send_photo(str(dest), caption=caption)
 
+    def make_sticker_webp(
+        self,
+        src_path: str,
+        out_path: str = "/workspace/sticker.webp",
+        caption: str = "",
+        circle: bool = True,
+        outline: bool = True,
+    ) -> str:
+        """Build a 512x512 RGBA Telegram sticker WebP from any image/avatar with optional circle crop, white outline, and bold caption."""
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+        src = Path(str(src_path))
+        if not src.is_absolute():
+            src = WORKSPACE / src
+        dst = Path(str(out_path or "/workspace/sticker.webp"))
+        if not dst.is_absolute():
+            dst = WORKSPACE / dst
+        if dst.suffix.lower() != ".webp":
+            dst = dst.with_suffix(".webp")
+
+        with Image.open(src) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        pad = 24 if outline else 8
+        bottom_pad = 72 if caption.strip() else pad
+        box_w = 512 - 2 * pad
+        box_h = 512 - pad - bottom_pad
+        side = min(box_w, box_h)
+
+        if circle:
+            cropped = ImageOps.fit(im, (side, side), method=Image.Resampling.LANCZOS)
+            mask = Image.new("L", (side, side), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, side - 1, side - 1), fill=255)
+            fg = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+            fg.paste(cropped, (0, 0), mask)
+            ox = (512 - side) // 2
+            oy = pad + max(0, (box_h - side) // 2)
+        else:
+            fg = im.copy()
+            fg.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+            ox = (512 - fg.width) // 2
+            oy = pad + max(0, (box_h - fg.height) // 2)
+
+        if outline:
+            alpha = fg.getchannel("A")
+            expanded = alpha.filter(ImageFilter.MaxFilter(15))
+            border_layer = Image.new("RGBA", fg.size, (255, 255, 255, 255))
+            border_layer.putalpha(expanded)
+            canvas.alpha_composite(border_layer, (ox, oy))
+        canvas.alpha_composite(fg, (ox, oy))
+
+        cap = (caption or "").strip()
+        if cap:
+            draw = ImageDraw.Draw(canvas)
+            font_path = "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf"
+            fsize = 42
+            font = ImageFont.truetype(font_path, fsize) if Path(font_path).is_file() else ImageFont.load_default()
+            while fsize > 18 and Path(font_path).is_file():
+                font = ImageFont.truetype(font_path, fsize)
+                bb = draw.textbbox((0, 0), cap, font=font, stroke_width=4)
+                if (bb[2] - bb[0]) <= 480:
+                    break
+                fsize -= 3
+            bb = draw.textbbox((0, 0), cap, font=font, stroke_width=4)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            tx = max(8, (512 - tw) // 2)
+            ty = min(504 - th, 512 - th - 14)
+            draw.text((tx, ty), cap, font=font, fill=(255, 255, 255, 255), stroke_width=4, stroke_fill=(15, 18, 26, 255))
+
+        canvas.save(dst, format="WEBP", quality=92, method=4)
+        return str(dst)
+
+    def video_to_gif(
+        self,
+        src_path: str,
+        out_path: str = "/workspace/meme.gif",
+        start_sec: float = 0.0,
+        duration_sec: float = 4.0,
+        fps: int = 12,
+        width: int = 420,
+        top_text: str = "",
+        bottom_text: str = "",
+    ) -> str:
+        """Convert/trim a video or GIF in /workspace into an optimized GIF meme using ffmpeg + optional Pillow captions."""
+        import subprocess
+        from PIL import Image, ImageDraw, ImageFont, ImageSequence
+
+        src = Path(str(src_path))
+        if not src.is_absolute():
+            src = WORKSPACE / src
+        if not src.is_file():
+            raise FileNotFoundError(f"Файл не найден: {src}")
+        dst = Path(str(out_path or "/workspace/meme.gif"))
+        if not dst.is_absolute():
+            dst = WORKSPACE / dst
+        if dst.suffix.lower() != ".gif":
+            dst = dst.with_suffix(".gif")
+
+        dur = max(0.5, min(12.0, float(duration_sec or 4.0)))
+        fps_c = max(6, min(20, int(fps or 12)))
+        w_c = max(160, min(640, int(width or 420)))
+        ss = max(0.0, float(start_sec or 0.0))
+
+        raw_gif = WORKSPACE / f".tmp_gif_{uuid.uuid4().hex[:6]}.gif"
+        vf = f"fps={fps_c},scale={w_c}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
+        cmd = ["ffmpeg", "-y", "-ss", f"{ss:.2f}", "-t", f"{dur:.2f}", "-i", str(src), "-vf", vf, str(raw_gif)]
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=35, check=False)
+        if proc.returncode != 0 or not raw_gif.is_file():
+            raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode('utf-8', errors='ignore')[-300:]}")
+
+        top_t = (top_text or "").strip()
+        bot_t = (bottom_text or "").strip()
+        if not top_t and not bot_t:
+            raw_gif.replace(dst)
+            return str(dst)
+
+        font_path = "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf"
+        frames = []
+        durations = []
+        with Image.open(raw_gif) as im:
+            for fr in ImageSequence.Iterator(im):
+                rgb = fr.convert("RGBA")
+                draw = ImageDraw.Draw(rgb)
+                W, H = rgb.size
+                fsize = max(16, min(36, W // 13))
+                font = ImageFont.truetype(font_path, fsize) if Path(font_path).is_file() else ImageFont.load_default()
+                for txt, is_top in ((top_t, True), (bot_t, False)):
+                    if not txt:
+                        continue
+                    bb = draw.textbbox((0, 0), txt, font=font, stroke_width=3)
+                    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+                    tx = max(6, (W - tw) // 2)
+                    ty = 10 if is_top else max(10, H - th - 14)
+                    draw.text((tx, ty), txt, font=font, fill=(255, 255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255))
+                frames.append(rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
+                durations.append(int(fr.info.get("duration") or int(1000 / fps_c)))
+        try:
+            raw_gif.unlink()
+        except OSError:
+            pass
+        if not frames:
+            raise RuntimeError("Не удалось собрать кадры GIF")
+        frames[0].save(dst, save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
+        return str(dst)
+
     def list_skills(self) -> list[dict[str, str]]:
         """List available skill playbooks in /skills with one-line summaries."""
         if not SKILLS_DIR.is_dir():
@@ -522,14 +695,16 @@ class SlavikSandboxAPI:
             "=== AI & Web (SSRF-safe) ===",
             "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
             "transcribe_audio(path_or_msg_id)",
-            "web_search(...) / web_image_search(query) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls)",
+            "web_search(...) / web_image_search(query) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls) / web_digest_link(url, focus='')",
             "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
             "=== Полное чтение текущего чата (только CHAT_ID) ===",
             "chat_recent(limit=50, offset_id=0) / chat_history_by_date(period='yesterday'|'today'|'YYYY-MM-DD', max_messages=600) — реальная история Telegram (UTC+5)",
             "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target)",
-            "chat_search(query, sender='', media_filter='all', limit=20) / chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
+            "chat_search(query, sender='', media_filter='all', limit=20) / chat_context(msg_id, before=6, after=6) / chat_semantic_search(query) / hybrid_search(query, kinds=None, limit=10)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
-            "=== Действия и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
+            "=== Действия, стикеры, GIF-мемы и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
+            "make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True) / send_sticker_file(path)",
+            "video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4.0, fps=12, width=420, top_text='', bottom_text='')",
             "send_message(text, reply_to=None, quote_text='') / send_quote(text, reply_to=None, quote_text='')",
             "edit_my_message(msg_id, text) / delete_my_message(msg_ids=None, last_n=1) / react(msg_id, emoji)",
             "send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text)",
@@ -537,11 +712,12 @@ class SlavikSandboxAPI:
             "send_dice(emoji='🎲') — 🎲🎯🏀⚽🎳🎰 (возвращает реальное value!)",
             "list_stickers(query='', limit=25) / send_sticker(doc_id)",
             "show(fig_or_path=None, caption='') — отправить matplotlib/PIL/файл одной строкой · ls('/workspace')",
-            "=== Память, Дворец Памяти, Медиа-сейф и Agenda ===",
+            "=== Память, Дворец Памяти, Скиллы, Хэндлы и Agenda ===",
             "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",
             "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
             "search_palace(query='', limit=10) / save_palace(hall, quote, room='general', keywords='', salience=6)",
-            "schedule_followup(about, delay_minutes=60, target_user='')",
+            "schedule_followup(about, delay_minutes=60, target_user='', when='')",
+            "get_tool_result('res#N') — прочитать полный сжатый вывод прошлого инструмента · propose_skill(slug, title, description, code_recipe)",
             "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 50 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)

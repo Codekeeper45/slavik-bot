@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+import tempfile
 import time
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -33,8 +34,11 @@ from .burst_sender import AntiBanSender, render_telegram_html, split_into_burst,
 from .commands import CommandHandler
 from .config import Settings
 from .db import Database
+from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
 from .fish_voice import FishVoiceCatalog
+from .games import ChatGameManager
 from .llm import LLMClient
+from .media_gate import MediaEgressGate
 from .memory import MemoryManager, format_history_lines
 from .persona import (
     DEFAULT_LORE,
@@ -44,8 +48,10 @@ from .persona import (
 )
 from .quotas import QuotaManager
 from .sandbox_repl import SandboxManager
+from .skills_forge import SkillsForge
 from .living_engine import LivingEngine
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
+from .vector_memory import HybridVectorMemory
 
 log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -103,7 +109,12 @@ class SlavikUserbot:
             max_msgs_per_min=settings.global_max_msgs_per_min,
             min_cross_chat_gap_sec=settings.min_cross_chat_gap_sec,
         )
-        self.art = ArtPipeline(settings, db, llm, self.sender)
+        self.media_gate = MediaEgressGate(db, llm)
+        self.vec_mem = HybridVectorMemory(db, llm)
+        self.games = ChatGameManager(db, llm)
+        self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills")
+        self.diag = DiagnosticsMonitor(db, settings.owner_id)
+        self.art = ArtPipeline(settings, db, llm, self.sender, media_gate=self.media_gate)
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
         self.living = LivingEngine(db, llm, settings.db_path.parent, settings.default_aux_model)
@@ -119,6 +130,7 @@ class SlavikUserbot:
             settings,
             self.started_at,
             on_chat_enabled=lambda cid: self._spawn_bg(self.backfill_chat_history(int(cid), limit=150)),
+            games=self.games,
         )
 
         self.client: Optional[TelegramClient] = None
@@ -151,6 +163,8 @@ class SlavikUserbot:
                 await self.db.upsert_persona(
                     p["id"], p["name"], p["description"], p["system_prompt"],
                     p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
+                    voice_id=str(p.get("voice_id") or ""),
+                    tts_provider=str(p.get("tts_provider") or ""),
                 )
         existing_lore = {r["slug"] for r in await self.db.list_lore()}
         for item in DEFAULT_LORE:
@@ -288,6 +302,7 @@ class SlavikUserbot:
                 saved += 1
             if saved:
                 await self.db.conn.commit()
+                self._spawn_bg(self.vec_mem.sync_chat_index(chat_id))
             log.info("Backfilled %d recent messages for chat=%s", saved, chat_id)
         except Exception as e:
             log.warning("backfill_chat_history failed chat=%s: %s", chat_id, e)
@@ -450,6 +465,101 @@ class SlavikUserbot:
             return f"файл:{mime or 'unknown'}", ""
         return type(media).__name__, ""
 
+    @staticmethod
+    def _extract_thread_id(msg) -> int:
+        """Extract Telegram Forum Topic ID (reply_to_top_id) when message lives in a forum topic, else 0."""
+        rt = getattr(msg, "reply_to", None)
+        if not rt or not getattr(rt, "forum_topic", False):
+            return 0
+        return int(getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None) or 0)
+
+    async def _send_owner_alert(self, text: str) -> None:
+        if not self.client or not self.authorized or not self.settings.owner_id:
+            return
+        try:
+            await self.sender.send_burst(
+                self.client, int(self.settings.owner_id), text, burst_enabled=False
+            )
+        except Exception as e:
+            log.debug("Owner DM alert skipped: %s", e)
+
+    @staticmethod
+    async def _extract_video_audio_ogg(video_bytes: bytes) -> bytes:
+        """Extract mono 16kHz OGG audio track from a Telegram video_note (кружок) via host ffmpeg."""
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "vnote.mp4"
+            out = Path(td) / "vnote.ogg"
+            inp.write_bytes(video_bytes)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", str(inp), "-vn", "-ac", "1", "-ar", "16000",
+                "-c:a", "libopus", "-b:a", "24k", str(out),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return b""
+            return out.read_bytes() if out.is_file() and out.stat().st_size > 100 else b""
+
+    async def _auto_transcribe_incoming(
+        self,
+        msg,
+        *,
+        chat_id: int,
+        chat: dict[str, Any],
+        thread_id: int,
+        sender_id: int,
+        sender_name: str,
+        sender_username: str,
+        reply_to_id: Optional[int],
+        stored_text: str,
+        media_label: str,
+    ) -> None:
+        """Our #3: Background auto-transcription of incoming voice & round video_note messages in enabled chats."""
+        try:
+            size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+            if size > 8_000_000:
+                return
+            doc = getattr(getattr(msg, "media", None), "document", None)
+            attrs = getattr(doc, "attributes", None) or []
+            dur = 0
+            for a in attrs:
+                if hasattr(a, "duration") and a.duration:
+                    dur = max(dur, int(a.duration))
+            if dur > 120:
+                return
+            aud_mdl = chat.get("audio_model_override") or self.settings.default_audio_model
+            raw = await self.client.download_media(msg, file=bytes)
+            if not raw or len(raw) > 8_000_000:
+                return
+            if media_label == "кружок":
+                audio_raw = await self._extract_video_audio_ogg(raw)
+                if not audio_raw:
+                    return
+                tr = await self.llm.transcribe_audio(audio_raw, mime_type="audio/ogg", model=aud_mdl)
+            else:
+                mime = (getattr(doc, "mime_type", None) or "audio/ogg") if doc else "audio/ogg"
+                tr = await self.llm.transcribe_audio(raw, mime_type=mime, model=aud_mdl)
+            tr = (tr or "").strip()
+            if not tr:
+                return
+            desc = f"Расшифровка ({media_label}): {tr}"
+            await self.db.save_message(
+                chat_id=chat_id, msg_id=msg.id, sender_id=sender_id,
+                sender_name=sender_name, sender_username=sender_username,
+                reply_to_msg_id=reply_to_id, text=stored_text,
+                media_type=media_label, media_desc=desc, is_bot=False,
+                thread_id=thread_id,
+            )
+            await self.vec_mem.index_single_message(
+                chat_id=chat_id, msg_id=msg.id, author=sender_name,
+                text=stored_text, media_desc=desc, thread_id=thread_id,
+            )
+        except Exception as e:
+            log.debug("Auto-STT skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
+
     async def _describe_incoming_media(self, msg, chat: dict[str, Any]) -> tuple[str, str]:
         if not msg or not msg.media:
             return "", ""
@@ -496,7 +606,26 @@ class SlavikUserbot:
                         tr = await self.llm.transcribe_audio(raw, mime_type=mime or "audio/ogg", model=aud_mdl)
                         return label or "голосовое", tr
                     return label or "голосовое", ""
-                if label in ("гифка", "видео", "кружок"):
+                if label == "кружок":
+                    parts_desc: list[str] = []
+                    if size <= 8_000_000:
+                        raw_v = await self.client.download_media(msg, file=bytes)
+                        if raw_v and len(raw_v) <= 8_000_000:
+                            ogg = await self._extract_video_audio_ogg(raw_v)
+                            if ogg:
+                                tr = (await self.llm.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_mdl) or "").strip()
+                                if tr:
+                                    parts_desc.append(f"Речь в кружке: {tr}")
+                    thumb = await self.client.download_media(msg, file=bytes, thumb=-1)
+                    if thumb:
+                        vd = await self.llm.vision_describe(
+                            thumb, mime_type="image/jpeg",
+                            prompt="Кратко (1 предложение) опиши этот кадр кружка.", model=vis_mdl,
+                        )
+                        if vd:
+                            parts_desc.append(f"Кадр: {vd}")
+                    return label, " | ".join(parts_desc)
+                if label in ("гифка", "видео"):
                     thumb = await self.client.download_media(msg, file=bytes, thumb=-1)
                     if thumb:
                         vd = await self.llm.vision_describe(
@@ -632,9 +761,12 @@ class SlavikUserbot:
             if r_delta or a_delta:
                 await self.db.adjust_user_attitude(int(uid), r_delta, a_delta)
 
-    async def _save_bot_message(self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int]) -> None:
+    async def _save_bot_message(
+        self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int], thread_id: int = 0
+    ) -> None:
         if not self.me:
             return
+        clean_t = text.replace("||", "\n")
         await self.db.save_message(
             chat_id=chat_id,
             msg_id=msg_id,
@@ -642,9 +774,15 @@ class SlavikUserbot:
             sender_name=self.settings.bot_name,
             sender_username=self.me.username or "",
             reply_to_msg_id=reply_to,
-            text=text.replace("||", "\n"),
+            text=clean_t,
             is_bot=True,
             max_keep=self.settings.max_stored_msgs_per_chat,
+            thread_id=thread_id,
+        )
+        self._spawn_bg(
+            self.vec_mem.index_single_message(
+                chat_id=chat_id, msg_id=msg_id, author=self.settings.bot_name, text=clean_t, thread_id=thread_id
+            )
         )
 
     async def _agenda_ticker(self) -> None:
@@ -654,23 +792,34 @@ class SlavikUserbot:
                 if not self.client or not self.authorized:
                     continue
                 _, hour, _ = self.living._today_local()
-                if 1 <= hour < 9:
-                    continue  # Respect quiet night hours
                 now = time.time()
-                due = await self.db.list_due_agenda(now, limit=5)
+                due = await self.db.list_due_agenda(now, limit=8)
                 for item in due:
                     iid = int(item["id"])
                     cid = int(item["chat_id"])
+                    is_explicit = int(item.get("created_by") or 0) > 0
+                    rec = str(item.get("recurrence") or "").strip()
+                    tid = int(item.get("thread_id") or 0)
                     chat = await self.db.get_chat(cid)
-                    if not chat or not chat.get("enabled") or not chat.get("allow_proactive", 0):
+                    if not chat or not chat.get("enabled"):
                         await self.db.mark_agenda_status(iid, "skipped")
                         continue
-                    if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
-                        await self.db.mark_agenda_status(iid, "expired")
-                        await self.db.close_palace_loop(cid, f"agenda_{iid}")
+                    if not is_explicit and not chat.get("allow_proactive", 0):
+                        await self.db.mark_agenda_status(iid, "skipped")
                         continue
-                    if not _in_active_hours(chat.get("active_hours", "")) or (
-                        now - self._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC
+                    if not is_explicit and 1 <= hour < 9:
+                        continue  # Respect quiet night hours for unprompted proactive pings
+                    if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
+                        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+                        if nxt:
+                            await self.db.reschedule_agenda(iid, nxt)
+                        else:
+                            await self.db.mark_agenda_status(iid, "expired")
+                            await self.db.close_palace_loop(cid, f"agenda_{iid}")
+                        continue
+                    if not is_explicit and (
+                        not _in_active_hours(chat.get("active_hours", ""))
+                        or (now - self._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC)
                     ):
                         # Outside the chat's hours or pinged recently: postpone instead of spamming
                         await self.db.reschedule_agenda(iid, now + 30 * 60)
@@ -680,22 +829,29 @@ class SlavikUserbot:
                         mdl = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
                         res = await self.llm.chat_complete(
                             [{"role": "user", "content": (
-                                f"Ты Славик. Ты раньше запомнил про {item['target_user']}: «{item['about']}». "
-                                "Напиши короткое, естественное, не навязчивое сообщение в чат (1 короткая фраза, как живой друг, "
-                                "без пафоса и без напоминания про «будильник/напоминалку»)."
+                                f"Ты Славик. Наступило время напоминания для {item['target_user']}: «{item['about']}». "
+                                "Напиши короткое, естественное и понятное сообщение в чат (1–2 короткие фразы, как живой друг)."
                             )}],
-                            model=mdl, temperature=0.85, reasoning_effort="none", max_tokens=80, session_key=f"agenda_{cid}",
+                            model=mdl, temperature=0.8, reasoning_effort="none", max_tokens=110, session_key=f"agenda_{cid}",
                         )
-                        txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip())
-                        if txt:
-                            sent = await self.sender.send_burst(
-                                self.client, cid, txt, burst_enabled=False, human_typos=bool(chat.get("human_typos", 0))
-                            )
-                            if sent:
-                                await self._save_bot_message(cid, sent[-1], txt, None)
-                        self._last_proactive[cid] = time.time()
-                        await self.db.mark_agenda_status(iid, "sent")
-                        await self.db.close_palace_loop(cid, f"agenda_{iid}")
+                        txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip()) or f"⏰ {item['target_user']}, напоминаю: {item['about']}"
+                        sent = await self.sender.send_burst(
+                            self.client, cid, txt,
+                            reply_to=(tid if tid > 0 else None),
+                            burst_enabled=False,
+                            human_typos=bool(chat.get("human_typos", 0)),
+                        )
+                        if sent:
+                            await self._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
+                        if not is_explicit:
+                            self._last_proactive[cid] = time.time()
+                        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+                        if nxt:
+                            await self.db.reschedule_agenda(iid, nxt)
+                            await self.db.mark_agenda_status(iid, "pending")
+                        else:
+                            await self.db.mark_agenda_status(iid, "sent")
+                            await self.db.close_palace_loop(cid, f"agenda_{iid}")
                     except Exception as e:
                         log.warning("agenda item %s failed: %s", iid, e)
                         await self.db.mark_agenda_status(iid, "failed")
@@ -762,6 +918,7 @@ class SlavikUserbot:
             return
 
         reply_to_id = event.reply_to.reply_to_msg_id if event.reply_to else None
+        thread_id = self._extract_thread_id(event.message)
         quote_text = (getattr(event.reply_to, "quote_text", None) or "").strip() if event.reply_to else ""
         stored_text = self._format_forwarded_text(event.message, text)
         m_label, m_cheap = self._media_label(event.message) if event.media else ("", "")
@@ -777,7 +934,15 @@ class SlavikUserbot:
             media_desc=m_cheap,
             is_bot=False,
             max_keep=self.settings.max_stored_msgs_per_chat,
+            thread_id=thread_id,
         )
+        if stored_text.strip() or m_cheap.strip():
+            self._spawn_bg(
+                self.vec_mem.index_single_message(
+                    chat_id=chat_id, msg_id=event.id, author=sender_name,
+                    text=stored_text, media_desc=m_cheap, thread_id=thread_id,
+                )
+            )
         msg_cnt = await self.db.touch_user(sender_id, sender_name, sender_username)
 
         if msg_cnt >= 15:
@@ -787,6 +952,21 @@ class SlavikUserbot:
 
         triggered = await self._is_triggered(event, text, chat, is_dm)
         if not triggered:
+            if event.media and m_label in ("голосовое", "кружок"):
+                self._spawn_bg(
+                    self._auto_transcribe_incoming(
+                        event.message,
+                        chat_id=chat_id,
+                        chat=chat,
+                        thread_id=thread_id,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        sender_username=sender_username,
+                        reply_to_id=reply_to_id,
+                        stored_text=stored_text,
+                        media_label=m_label,
+                    )
+                )
             return
 
         # Anti-flood "скорострел" check (Orbitum-style!) before spending tokens.
@@ -828,6 +1008,13 @@ class SlavikUserbot:
                             sender_name=sender_name, sender_username=sender_username,
                             reply_to_msg_id=reply_to_id, text=stored_text,
                             media_type=m_type, media_desc=m_desc, is_bot=False,
+                            thread_id=thread_id,
+                        )
+                        self._spawn_bg(
+                            self.vec_mem.index_single_message(
+                                chat_id=chat_id, msg_id=event.id, author=sender_name,
+                                text=stored_text, media_desc=m_desc, thread_id=thread_id,
+                            )
                         )
                 if event.is_reply:
                     await self._ensure_reply_target_cached(event, chat_id, chat)
@@ -843,6 +1030,7 @@ class SlavikUserbot:
                     is_dm=is_dm,
                     reply_to_id=reply_to_id,
                     quote_text=quote_text,
+                    thread_id=thread_id,
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -874,6 +1062,7 @@ class SlavikUserbot:
             is_bot=bool(self.me and msg.sender_id == self.me.id),
             ts=msg.date.timestamp() if msg.date else None,
             commit=commit,
+            thread_id=self._extract_thread_id(msg),
         )
 
     async def _ensure_reply_target_cached(self, event, chat_id: int, chat: dict[str, Any]) -> None:
@@ -907,9 +1096,12 @@ class SlavikUserbot:
         is_dm: bool,
         reply_to_id: Optional[int] = None,
         quote_text: str = "",
+        thread_id: int = 0,
     ) -> None:
         persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        recent = await self.db.get_recent_messages(chat_id, limit=75)
+        recent = await self.db.get_recent_messages(chat_id, limit=75, thread_id=(thread_id or None))
+        if thread_id and len(recent) < 10:
+            recent = await self.db.get_recent_messages(chat_id, limit=75)
         summary_row = await self.db.get_summary(chat_id)
         active_uids = list({int(m["sender_id"]) for m in recent if not m["is_bot"]})
         dossiers = await self.db.get_dossiers_for_users(active_uids, chat_id=chat_id)
@@ -919,6 +1111,7 @@ class SlavikUserbot:
         lore_hits = await self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id)
         stickers = await self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else []
         vault_items = await self.db.list_media_vault(limit=12, chat_id=chat_id)
+        active_game = await self.games.get_active(chat_id)
         dl = await self.living.get_or_generate_daily_life()
         dl_hint = self.living.format_daily_life_hint(dl)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
@@ -945,6 +1138,7 @@ class SlavikUserbot:
             vault_items=vault_items,
             daily_life_hint=dl_hint,
             palace_drawers=palace_hits,
+            active_game=active_game,
         )
 
         reply_block = ""
@@ -1005,6 +1199,12 @@ class SlavikUserbot:
             sender_name=sender_name,
             sender_username=sender_username,
             is_dm=is_dm,
+            media_gate=self.media_gate,
+            vec_mem=self.vec_mem,
+            games=self.games,
+            skills_forge=self.skills_forge,
+            thread_id=thread_id,
+            persona=persona,
         )
         executor = ToolExecutor(tctx)
 
@@ -1012,6 +1212,9 @@ class SlavikUserbot:
         used_model = model
         total_pt, total_cat, total_ct, total_ms = 0, 0, 0, 0
         tool_names: list[str] = []
+        trace_steps: list[dict[str, Any]] = []
+        tool_msg_handles: dict[int, str] = {}
+        res_counter = 0
         err_txt = ""
 
         turn_t0 = time.monotonic()
@@ -1028,13 +1231,25 @@ class SlavikUserbot:
                         "role": "user",
                         "content": "Инструменты на этом шаге отключены. НЕ пиши никаких тегов вызова функций/XML/DSML — сразу дай короткий живой ответ по уже собранным данным.",
                     })
-                # Compact older tool results after 6+ tool outputs so context doesn't grow quadratically across 50 steps (M4)
+                # Smart res#N handle compaction (Claude #5 + M4): keep last 4 tool results intact, compact older ones with res#N pointers
                 tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-                if len(tool_idxs) > 6:
-                    for ti in tool_idxs[:-6]:
+                total_msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
+                if len(tool_idxs) > 4 or total_msg_chars > 60000:
+                    keep_tail = 4 if len(tool_idxs) > 4 else 2
+                    for ti in tool_idxs[:-keep_tail]:
                         raw_c = str(messages[ti].get("content") or "")
-                        if len(raw_c) > 700:
-                            messages[ti]["content"] = raw_c[:320] + "\n...[сжато для экономии контекста]...\n" + raw_c[-220:]
+                        if len(raw_c) > 650:
+                            rk = tool_msg_handles.get(ti)
+                            if not rk:
+                                res_counter += 1
+                                rk = f"res#{res_counter}"
+                                tctx.tool_results[rk] = raw_c
+                                tool_msg_handles[ti] = rk
+                            messages[ti]["content"] = (
+                                raw_c[:280]
+                                + f"\n...[сжато для бюджета токенов; полный вывод сохранён в {rk} — прочитай через get_tool_result('{rk}') в python_repl]...\n"
+                                + raw_c[-160:]
+                            )
 
                 res = await self.llm.chat_complete(
                     messages,
@@ -1055,28 +1270,54 @@ class SlavikUserbot:
                 tcalls = res.get("tool_calls") or []
                 if not tcalls or last_step:
                     final_text = (res.get("content") or "").strip()
+                    trace_steps.append({
+                        "step": step + 1, "tool": "final_answer", "ms": res["latency_ms"],
+                        "ok": bool(final_text or tctx.sent_media_in_turn), "out_len": len(final_text),
+                    })
                     break
 
                 messages.append(res["raw_message"])
                 for tc in tcalls:
                     fn = (tc.get("function") or {}).get("name", "")
                     raw_args = (tc.get("function") or {}).get("arguments", "{}")
+                    tc_t0 = time.monotonic()
+                    tc_ok = True
                     try:
                         parsed_args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
                         if not isinstance(parsed_args, dict):
                             parsed_args = {}
                         tool_out = await executor.execute(fn, parsed_args)
                     except json.JSONDecodeError as e:
+                        tc_ok = False
                         tool_out = f"Ошибка: аргументы {fn} — невалидный JSON ({e.msg}). Повтори вызов с корректным JSON."
-                    if "уже выполнен в этом ходе" in str(tool_out):
+                    out_s = str(tool_out)
+                    if out_s.startswith("Ошибка"):
+                        tc_ok = False
+                    if "уже выполнен в этом ходе" in out_s:
                         consec_dups += 1
                     else:
                         consec_dups = 0
                     tool_names.append(fn)
-                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(tool_out)})
+                    trace_steps.append({
+                        "step": step + 1,
+                        "tool": fn,
+                        "args": str(raw_args)[:140],
+                        "ms": int((time.monotonic() - tc_t0) * 1000),
+                        "ok": tc_ok,
+                        "out_len": len(out_s),
+                    })
+                    msg_idx = len(messages)
+                    if len(out_s) > 2000:
+                        res_counter += 1
+                        rk = f"res#{res_counter}"
+                        tctx.tool_results[rk] = out_s
+                        tool_msg_handles[msg_idx] = rk
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
+            self.diag.record_ok()
         except Exception as e:
             err_txt = str(e)[:300]
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
+            await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
 
         raw_before_clean = final_text
         final_text = self._clean_final_text(final_text)
@@ -1121,7 +1362,9 @@ class SlavikUserbot:
                     chunk_txt = parts_txt[idx_s] if idx_s < len(parts_txt) else clean_full
                     rendered_s, pm_s = render_telegram_html(chunk_txt)
                     stored_s = strip_html_tags(rendered_s) if pm_s == "html" else rendered_s
-                    await self._save_bot_message(chat_id, sid, stored_s or chunk_txt, msg_id if idx_s == 0 else None)
+                    await self._save_bot_message(
+                        chat_id, sid, stored_s or chunk_txt, msg_id if idx_s == 0 else None, thread_id=thread_id
+                    )
 
         await self.db.log_audit(
             "chat_reply",
@@ -1135,6 +1378,21 @@ class SlavikUserbot:
             summary=((final_text or "[media only]")[:150] + (f" | tools: {','.join(tool_names[:8])}" if tool_names else ""))[:300],
             error=err_txt,
         )
+        try:
+            await self.diag.record_turn_trace(
+                chat_id=chat_id,
+                user_id=sender_id,
+                trigger_msg_id=msg_id,
+                model=used_model,
+                steps=trace_steps,
+                prompt_tokens=total_pt,
+                cached_tokens=total_cat,
+                completion_tokens=total_ct,
+                total_ms=int((time.monotonic() - turn_t0) * 1000),
+                error=err_txt,
+            )
+        except Exception as e:
+            log.debug("record_turn_trace skipped: %s", e)
 
     @staticmethod
     def _clean_final_text(text: str) -> str:

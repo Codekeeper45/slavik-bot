@@ -533,6 +533,7 @@ class AntiBanSender:
         reply_to: Optional[int] = None,
         voice_note: bool = False,
         action: str = "photo",
+        attributes: Optional[list] = None,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
@@ -548,9 +549,10 @@ class AntiBanSender:
                         file_obj.seek(0)
                     except Exception:
                         pass
-                return await client.send_file(
-                    chat_id, file_obj, caption=caption, reply_to=rt, voice_note=voice_note, parse_mode=cap_pm,
-                )
+                kw = dict(caption=caption, reply_to=rt, voice_note=voice_note, parse_mode=cap_pm)
+                if attributes is not None:
+                    kw["attributes"] = attributes
+                return await client.send_file(chat_id, file_obj, **kw)
             return _do
 
         async with self._lock:

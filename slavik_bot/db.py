@@ -265,6 +265,93 @@ CREATE TABLE IF NOT EXISTS audit_log (
     error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+CREATE TABLE IF NOT EXISTS media_safety_cache (
+    sha256 TEXT PRIMARY KEY,
+    dhash TEXT NOT NULL DEFAULT '',
+    safe INTEGER NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 0.0,
+    model TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    frames_checked INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_safety_dhash ON media_safety_cache(dhash);
+
+CREATE TABLE IF NOT EXISTS vec_index (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'msg',
+    ref_id INTEGER NOT NULL,
+    ts REAL NOT NULL DEFAULT 0,
+    author TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    vec BLOB,
+    dim INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(chat_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vec_chat_kind ON vec_index(chat_id, kind, ts DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vec_fts USING fts5(
+    text,
+    author,
+    vec_id UNINDEXED,
+    chat_id UNINDEXED,
+    kind UNINDEXED
+);
+
+CREATE TABLE IF NOT EXISTS game_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    game_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    state_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_games_chat_status ON game_sessions(chat_id, status);
+
+CREATE TABLE IF NOT EXISTS game_scores (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    points INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS turn_traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    trigger_msg_id INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_traces_ts ON turn_traces(ts DESC);
+
+CREATE TABLE IF NOT EXISTS skill_drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    markdown TEXT NOT NULL,
+    source_chat_id INTEGER NOT NULL DEFAULT 0,
+    proposed_by INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_drafts_status ON skill_drafts(status, id DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -292,6 +379,15 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("user_dossiers", "rapport", "INTEGER NOT NULL DEFAULT 0"),
     ("user_dossiers", "annoyance", "INTEGER NOT NULL DEFAULT 0"),
     ("audit_log", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "thread_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("memory_palace", "thread_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("agenda_items", "recurrence", "TEXT NOT NULL DEFAULT ''"),
+    ("agenda_items", "created_by", "INTEGER NOT NULL DEFAULT 0"),
+    ("agenda_items", "thread_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("personas", "voice_id", "TEXT NOT NULL DEFAULT ''"),
+    ("personas", "tts_provider", "TEXT NOT NULL DEFAULT ''"),
+    ("dossier_facts", "shareable", "INTEGER NOT NULL DEFAULT 0"),
+    ("dossier_facts", "expires_at", "REAL NOT NULL DEFAULT 0"),
 ]
 
 
@@ -415,6 +511,7 @@ class Database:
         ts: Optional[float] = None,
         max_keep: int = 4000,
         commit: bool = True,
+        thread_id: int = 0,
     ) -> None:
         now = ts or time.time()
         # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
@@ -423,8 +520,8 @@ class Database:
         await self.conn.execute(
             """
             INSERT INTO messages
-            (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                 sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
                 sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
@@ -436,7 +533,7 @@ class Database:
             (
                 chat_id, msg_id, sender_id, sender_name or "", sender_username or "",
                 reply_to_msg_id, text or "", media_type or "", media_desc or "",
-                1 if is_bot else 0, now,
+                1 if is_bot else 0, now, int(thread_id or 0),
             ),
         )
         if msg_id % 100 == 0:
@@ -451,11 +548,19 @@ class Database:
         if commit:
             await self.conn.commit()
 
-    async def get_recent_messages(self, chat_id: int, limit: int = 80) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
-            "SELECT * FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?",
-            (chat_id, limit),
-        )
+    async def get_recent_messages(
+        self, chat_id: int, limit: int = 80, thread_id: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        if thread_id is not None and int(thread_id) > 0:
+            cur = await self.conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND thread_id = ? ORDER BY ts DESC LIMIT ?",
+                (chat_id, int(thread_id), limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?",
+                (chat_id, limit),
+            )
         rows = [dict(r) for r in await cur.fetchall()]
         rows.reverse()
         return rows
@@ -1288,11 +1393,19 @@ class Database:
         c3 = await self.conn.execute(
             "DELETE FROM agenda_items WHERE status != 'pending' AND ping_at < ?", (now - 30 * 86400,)
         )
+        c4 = await self.conn.execute(
+            "DELETE FROM dossier_facts WHERE (expires_at > 0 AND expires_at < ?) OR (updated_at > 0 AND updated_at < ?)",
+            (now, now - 180 * 86400),
+        )
+        await self.conn.execute(
+            "DELETE FROM turn_traces WHERE id NOT IN (SELECT id FROM turn_traces ORDER BY id DESC LIMIT 1500)"
+        )
         await self.conn.commit()
         return {
             "usage_window": int(c1.rowcount or 0),
             "audit_log": int(c2.rowcount or 0),
             "agenda_items": int(c3.rowcount or 0),
+            "expired_facts": int(c4.rowcount or 0),
         }
 
     # ---- Memory Palace, Attitude & Proactive Agenda (girl-agent inspired) ----
@@ -1440,13 +1553,45 @@ class Database:
         )
         await self.conn.commit()
 
-    async def create_agenda_item(self, chat_id: int, target_user: str, about: str, ping_at: float) -> int:
+    async def create_agenda_item(
+        self,
+        chat_id: int,
+        target_user: str,
+        about: str,
+        ping_at: float,
+        *,
+        recurrence: str = "",
+        created_by: int = 0,
+        thread_id: int = 0,
+    ) -> int:
         cur = await self.conn.execute(
-            "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at) VALUES(?, ?, ?, ?, 'pending', ?)",
-            (chat_id, target_user[:80], about[:280], ping_at, time.time()),
+            "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id) "
+            "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+            (chat_id, target_user[:80], about[:280], ping_at, time.time(), (recurrence or "")[:20], int(created_by or 0), int(thread_id or 0)),
         )
         await self.conn.commit()
         return int(cur.lastrowid or 0)
+
+    async def list_chat_agenda(self, chat_id: int, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM agenda_items WHERE chat_id = ? AND status = ? ORDER BY ping_at ASC LIMIT ?",
+            (int(chat_id), status, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def cancel_agenda_item(self, item_id: int, chat_id: Optional[int] = None) -> bool:
+        if chat_id is not None:
+            cur = await self.conn.execute(
+                "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND chat_id = ? AND status = 'pending'",
+                (int(item_id), int(chat_id)),
+            )
+        else:
+            cur = await self.conn.execute(
+                "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+                (int(item_id),),
+            )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
 
     async def list_due_agenda(self, now_ts: float, limit: int = 5) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -1485,17 +1630,22 @@ class Database:
         max_burst: int = 3,
         temperature: float = 0.85,
         is_default: int = 0,
+        voice_id: str = "",
+        tts_provider: str = "",
     ) -> None:
         await self.conn.execute(
             """
-            INSERT INTO personas(id, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO personas(id, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id, tts_provider, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, description=excluded.description, system_prompt=excluded.system_prompt,
                 burst_enabled=excluded.burst_enabled, max_burst=excluded.max_burst,
-                temperature=excluded.temperature, is_default=excluded.is_default, updated_at=excluded.updated_at
+                temperature=excluded.temperature, is_default=excluded.is_default,
+                voice_id=CASE WHEN excluded.voice_id != '' THEN excluded.voice_id ELSE personas.voice_id END,
+                tts_provider=CASE WHEN excluded.tts_provider != '' THEN excluded.tts_provider ELSE personas.tts_provider END,
+                updated_at=excluded.updated_at
             """,
-            (pid, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, time.time()),
+            (pid, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id or "", tts_provider or "", time.time()),
         )
         await self.conn.commit()
 
@@ -1593,3 +1743,365 @@ class Database:
             "db_size_mb": db_size_mb,
             "by_model": by_model,
         }
+
+    # ---- v3: Media Safety Persistent Cache (SHA-256 + Perceptual dHash) ----
+    async def get_media_safety_cache(
+        self, sha256: str, *, dhash: str = "", max_hamming: int = 4
+    ) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM media_safety_cache WHERE sha256 = ?", (sha256,))
+        row = await cur.fetchone()
+        if row:
+            r = dict(row)
+            r["safe"] = bool(r["safe"])
+            return r
+        if dhash and len(dhash) == 16:
+            cur2 = await self.conn.execute("SELECT * FROM media_safety_cache WHERE dhash = ? LIMIT 1", (dhash,))
+            row2 = await cur2.fetchone()
+            if row2:
+                r = dict(row2)
+                r["safe"] = bool(r["safe"])
+                return r
+            # Near-duplicate perceptual match (Hamming <= max_hamming) over recent 1000 cached items
+            cur3 = await self.conn.execute(
+                "SELECT * FROM media_safety_cache WHERE length(dhash) = 16 ORDER BY updated_at DESC LIMIT 1000"
+            )
+            try:
+                dh_int = int(dhash, 16)
+                for rr in await cur3.fetchall():
+                    if (dh_int ^ int(rr["dhash"], 16)).bit_count() <= max_hamming:
+                        r = dict(rr)
+                        r["safe"] = bool(r["safe"])
+                        return r
+            except ValueError:
+                pass
+        return None
+
+    async def save_media_safety_cache(
+        self,
+        *,
+        sha256: str,
+        dhash: str,
+        safe: bool,
+        category: str,
+        score: float,
+        model: str,
+        reason: str,
+        frames_checked: int = 1,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO media_safety_cache(sha256, dhash, safe, category, score, model, reason, frames_checked, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                dhash=excluded.dhash, safe=excluded.safe, category=excluded.category,
+                score=excluded.score, model=excluded.model, reason=excluded.reason,
+                frames_checked=excluded.frames_checked, updated_at=excluded.updated_at
+            """,
+            (sha256, dhash or "", 1 if safe else 0, category[:60], float(score), model[:80], reason[:240], int(frames_checked), time.time()),
+        )
+        await self.conn.commit()
+
+    # ---- v3: Hybrid Vector + FTS5 Memory Index ----
+    async def upsert_vec_item(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int,
+        kind: str,
+        ref_id: int,
+        ts: float,
+        author: str,
+        text: str,
+        vec_blob: Optional[bytes],
+        dim: int,
+        commit: bool = True,
+    ) -> int:
+        cur = await self.conn.execute(
+            """
+            INSERT INTO vec_index(chat_id, thread_id, kind, ref_id, ts, author, text, vec, dim)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, kind, ref_id) DO UPDATE SET
+                thread_id=excluded.thread_id, ts=excluded.ts, author=excluded.author,
+                text=excluded.text,
+                vec=COALESCE(excluded.vec, vec_index.vec),
+                dim=CASE WHEN excluded.dim > 0 THEN excluded.dim ELSE vec_index.dim END
+            """,
+            (int(chat_id), int(thread_id), kind, int(ref_id), float(ts), author[:64], text[:900], vec_blob, int(dim)),
+        )
+        row_cur = await self.conn.execute(
+            "SELECT id FROM vec_index WHERE chat_id = ? AND kind = ? AND ref_id = ?",
+            (int(chat_id), kind, int(ref_id)),
+        )
+        row = await row_cur.fetchone()
+        vid = int(row["id"]) if row else int(cur.lastrowid or 0)
+        await self.conn.execute("DELETE FROM vec_fts WHERE vec_id = ?", (vid,))
+        await self.conn.execute(
+            "INSERT INTO vec_fts(text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?)",
+            (text[:900], author[:64], vid, int(chat_id), kind),
+        )
+        if commit:
+            await self.conn.commit()
+        return vid
+
+    async def list_unindexed_messages(self, chat_id: int, limit: int = 1500) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT m.* FROM messages m
+            LEFT JOIN vec_index v ON v.chat_id = m.chat_id AND v.kind = 'msg' AND v.ref_id = m.msg_id
+            WHERE m.chat_id = ? AND (v.id IS NULL OR v.vec IS NULL)
+              AND (length(trim(m.text)) >= 4 OR length(trim(m.media_desc)) >= 4)
+            ORDER BY m.ts DESC LIMIT ?
+            """,
+            (int(chat_id), int(limit)),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def fts_search_vec(
+        self,
+        chat_id: int,
+        fts_query: str,
+        *,
+        kinds: Optional[list[str]] = None,
+        thread_id: Optional[int] = None,
+        start_ts: Optional[float] = None,
+        end_ts: Optional[float] = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        sql = [
+            "SELECT v.id, v.chat_id, v.thread_id, v.kind, v.ref_id, v.ts, v.author, v.text, bm25(vec_fts) AS rank",
+            "FROM vec_fts JOIN vec_index v ON v.id = vec_fts.vec_id",
+            "WHERE vec_fts MATCH ? AND v.chat_id = ?",
+        ]
+        params: list[Any] = [fts_query, int(chat_id)]
+        if kinds:
+            ph = ",".join("?" for _ in kinds)
+            sql.append(f"AND v.kind IN ({ph})")
+            params.extend(kinds)
+        if thread_id is not None and int(thread_id) > 0:
+            sql.append("AND v.thread_id = ?")
+            params.append(int(thread_id))
+        if start_ts is not None:
+            sql.append("AND v.ts >= ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            sql.append("AND v.ts < ?")
+            params.append(float(end_ts))
+        sql.append("ORDER BY rank ASC LIMIT ?")
+        params.append(int(limit))
+        try:
+            cur = await self.conn.execute(" ".join(sql), params)
+            return [dict(r) for r in await cur.fetchall()]
+        except Exception:
+            return []
+
+    async def load_vec_candidates(
+        self,
+        chat_id: int,
+        *,
+        kinds: Optional[list[str]] = None,
+        thread_id: Optional[int] = None,
+        start_ts: Optional[float] = None,
+        end_ts: Optional[float] = None,
+        limit: int = 15000,
+    ) -> list[dict[str, Any]]:
+        sql = ["SELECT id, chat_id, thread_id, kind, ref_id, ts, author, text, vec FROM vec_index WHERE chat_id = ? AND vec IS NOT NULL"]
+        params: list[Any] = [int(chat_id)]
+        if kinds:
+            ph = ",".join("?" for _ in kinds)
+            sql.append(f"AND kind IN ({ph})")
+            params.extend(kinds)
+        if thread_id is not None and int(thread_id) > 0:
+            sql.append("AND thread_id = ?")
+            params.append(int(thread_id))
+        if start_ts is not None:
+            sql.append("AND ts >= ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            sql.append("AND ts < ?")
+            params.append(float(end_ts))
+        sql.append("ORDER BY ts DESC LIMIT ?")
+        params.append(int(limit))
+        cur = await self.conn.execute(" ".join(sql), params)
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_vector_stats(self) -> dict[str, Any]:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS total, SUM(CASE WHEN vec IS NOT NULL THEN 1 ELSE 0 END) AS with_vec, COUNT(DISTINCT chat_id) AS chats FROM vec_index"
+        )
+        r = dict(await cur.fetchone() or {})
+        cur_sc = await self.conn.execute("SELECT COUNT(*) AS cnt FROM media_safety_cache")
+        r["safety_cache"] = int((await cur_sc.fetchone())["cnt"])
+        return r
+
+    # ---- v3: User Privacy Self-Service ("Славик, забудь меня") ----
+    async def forget_user_in_chat(self, chat_id: int, user_id: int, *, all_chats: bool = False) -> dict[str, int]:
+        if all_chats:
+            c1 = await self.conn.execute("DELETE FROM dossier_facts WHERE user_id = ?", (int(user_id),))
+            await self.conn.execute("UPDATE user_dossiers SET facts_json = '[]' WHERE user_id = ?", (int(user_id),))
+            await self.conn.commit()
+            return {"facts_deleted": int(c1.rowcount or 0), "scope": 0}
+        c1 = await self.conn.execute(
+            "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (int(user_id), int(chat_id))
+        )
+        await self.conn.commit()
+        return {"facts_deleted": int(c1.rowcount or 0), "scope": int(chat_id)}
+
+    # ---- v3: Interactive Chat Games & Leaderboard ----
+    async def create_game(self, chat_id: int, game_type: str, state: dict[str, Any]) -> int:
+        now = time.time()
+        cur = await self.conn.execute(
+            "INSERT INTO game_sessions(chat_id, game_type, status, state_json, created_at, updated_at) VALUES(?, ?, 'active', ?, ?, ?)",
+            (int(chat_id), game_type[:32], json.dumps(state, ensure_ascii=False), now, now),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def get_active_game(self, chat_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM game_sessions WHERE chat_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+            (int(chat_id),),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["state"] = json.loads(d.get("state_json") or "{}")
+        except Exception:
+            d["state"] = {}
+        return d
+
+    async def update_game_state(self, game_id: int, state: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "UPDATE game_sessions SET state_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(state, ensure_ascii=False), time.time(), int(game_id)),
+        )
+        await self.conn.commit()
+
+    async def finish_game(self, game_id: int, status: str = "finished") -> None:
+        await self.conn.execute(
+            "UPDATE game_sessions SET status = ?, updated_at = ? WHERE id = ?",
+            (status[:24], time.time(), int(game_id)),
+        )
+        await self.conn.commit()
+
+    async def add_game_score(self, chat_id: int, user_id: int, display_name: str, points: int, *, win: bool = False) -> int:
+        now = time.time()
+        await self.conn.execute(
+            """
+            INSERT INTO game_scores(chat_id, user_id, display_name, points, wins, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE game_scores.display_name END,
+                points = game_scores.points + excluded.points,
+                wins = game_scores.wins + excluded.wins,
+                updated_at = excluded.updated_at
+            """,
+            (int(chat_id), int(user_id), (display_name or "")[:64], int(points), 1 if win else 0, now),
+        )
+        await self.conn.commit()
+        cur = await self.conn.execute(
+            "SELECT points FROM game_scores WHERE chat_id = ? AND user_id = ?", (int(chat_id), int(user_id))
+        )
+        r = await cur.fetchone()
+        return int(r["points"]) if r else int(points)
+
+    async def get_game_leaderboard(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM game_scores WHERE chat_id = ? ORDER BY points DESC, wins DESC LIMIT ?",
+            (int(chat_id), int(limit)),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ---- v3: Turn Traces (Observability in Meta Astryx) ----
+    async def save_turn_trace(
+        self,
+        *,
+        chat_id: int,
+        user_id: int,
+        trigger_msg_id: int,
+        model: str,
+        steps: list[dict[str, Any]],
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        total_ms: int,
+        error: str = "",
+    ) -> int:
+        cur = await self.conn.execute(
+            """
+            INSERT INTO turn_traces(ts, chat_id, user_id, trigger_msg_id, model, steps_json, prompt_tokens, cached_tokens, completion_tokens, total_ms, error)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
+                json.dumps(steps[:60], ensure_ascii=False),
+                int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
+            ),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def list_turn_traces(self, limit: int = 40, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
+        if chat_id is not None:
+            cur = await self.conn.execute(
+                "SELECT * FROM turn_traces WHERE chat_id = ? ORDER BY id DESC LIMIT ?", (int(chat_id), int(limit))
+            )
+        else:
+            cur = await self.conn.execute("SELECT * FROM turn_traces ORDER BY id DESC LIMIT ?", (int(limit),))
+        out = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["steps"] = json.loads(d.get("steps_json") or "[]")
+            except Exception:
+                d["steps"] = []
+            out.append(d)
+        return out
+
+    # ---- v3: Self-Growing Skill Drafts ----
+    async def create_skill_draft(
+        self,
+        *,
+        slug: str,
+        title: str,
+        description: str,
+        markdown: str,
+        source_chat_id: int = 0,
+        proposed_by: int = 0,
+    ) -> int:
+        now = time.time()
+        cur = await self.conn.execute(
+            "INSERT INTO skill_drafts(slug, title, description, markdown, source_chat_id, proposed_by, status, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (slug[:48], title[:120], description[:300], markdown[:12000], int(source_chat_id), int(proposed_by), now, now),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def get_skill_draft(self, draft_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM skill_drafts WHERE id = ?", (int(draft_id),))
+        r = await cur.fetchone()
+        return dict(r) if r else None
+
+    async def list_skill_drafts(self, status: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
+        if status:
+            cur = await self.conn.execute(
+                "SELECT * FROM skill_drafts WHERE status = ? ORDER BY id DESC LIMIT ?", (status, int(limit))
+            )
+        else:
+            cur = await self.conn.execute("SELECT * FROM skill_drafts ORDER BY id DESC LIMIT ?", (int(limit),))
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def set_skill_draft_status(self, draft_id: int, status: str, markdown: Optional[str] = None) -> None:
+        if markdown is not None:
+            await self.conn.execute(
+                "UPDATE skill_drafts SET status = ?, markdown = ?, updated_at = ? WHERE id = ?",
+                (status[:24], markdown[:12000], time.time(), int(draft_id)),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE skill_drafts SET status = ?, updated_at = ? WHERE id = ?",
+                (status[:24], time.time(), int(draft_id)),
+            )
+        await self.conn.commit()

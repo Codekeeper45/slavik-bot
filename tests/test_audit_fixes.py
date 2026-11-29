@@ -75,6 +75,11 @@ def test_h1_static_ast_signatures() -> None:
         "fish": "FishVoiceCatalog",
         "settings": "Settings",
         "bot": "SlavikUserbot",
+        "media_gate": "MediaEgressGate",
+        "vec_mem": "HybridVectorMemory",
+        "games": "ChatGameManager",
+        "skills_forge": "SkillsForge",
+        "diag": "DiagnosticsMonitor",
     }
 
     errors: list[str] = []

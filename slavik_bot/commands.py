@@ -8,6 +8,7 @@ import mimetypes
 import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +20,14 @@ from .art_pipeline import ArtPipeline
 from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
+from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
 from .llm import LLMClient
 from .memory import MemoryManager
 from .quotas import QuotaManager, TIER_SPECS, today_str
 from .tools import public_error
+
+TZ_LOCAL = timezone(timedelta(hours=5))
 
 
 def esc_html(s: Any) -> str:
@@ -38,6 +42,10 @@ USER_HELP_TEXT = """<b>Славик — команды для участнико
 <code>славик арт &lt;запрос&gt;</code> или <code>/сларт &lt;запрос&gt;</code> — быстрая генерация картинки через промпт-мастера
 <code>/слскажи &lt;текст&gt;</code> — озвучить текст голосовым
 <code>/слсейф [поиск]</code> — посмотреть медиа-сейф чата
+<code>/слигра [данетки|шпион|викторина|кроп|подсказка|стоп|топ] [тема]</code> — игры в чате и таблица лидеров
+<code>/слнапомни &lt;когда&gt; | &lt;о чём&gt;</code> · <code>/слнапоминания [отмена ID]</code> — напоминания (UTC+5) и повторы
+<code>/слрежим [список|id]</code> — посмотреть или переключить ролевой режим и голос Славика
+<code>/слпамять</code> · <code>/слзабудь</code> — что я помню о тебе в этом чате / стереть факты о себе
 <code>/слудали</code> (реплаем) или <code>славик удали</code> — удалить моё сообщение
 <code>/слпомощь</code> или <code>/слкоманды</code> — список команд
 
@@ -69,6 +77,7 @@ class CommandHandler:
         settings: Settings,
         started_at: float,
         on_chat_enabled=None,
+        games=None,
     ):
         self.db = db
         self.llm = llm
@@ -80,6 +89,7 @@ class CommandHandler:
         self.settings = settings
         self.started_at = started_at
         self.on_chat_enabled = on_chat_enabled
+        self.games = games
         self._auto_del_tasks: set[asyncio.Task] = set()
 
     def _schedule_auto_delete(self, client: TelegramClient, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
@@ -880,6 +890,196 @@ class CommandHandler:
                     return True
             await self.db.add_chat_budget(today_str(), chat_id, extra_art=delta)
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
+            return True
+
+        # ---- v3: Role modes with bound voices (/слрежим) ----
+        if cmd in ("слрежим", "slmode", "слперсона"):
+            ps = await self.db.list_personas()
+            cur_chat = await self.db.get_chat(chat_id) or {}
+            cur_pid = cur_chat.get("persona_id") or "slavik"
+            if not args or args[0].lower() in ("list", "список"):
+                lines = [f"<b>Режимы Славика (сейчас в чате: <code>{esc_html(cur_pid)}</code>):</b>"]
+                for p in ps:
+                    mark = " ✅" if p["id"] == cur_pid else ""
+                    v_lbl = f" · голос: <code>{esc_html(p['voice_id'])}</code>" if p.get("voice_id") else ""
+                    lines.append(f"• <code>{esc_html(p['id'])}</code>{mark} — <b>{esc_html(p['name'])}</b>{v_lbl}\n  {esc_html(p['description'])}")
+                lines.append("\nПереключить: <code>/слрежим noir_detective</code> (владелец или в ЛС)")
+                await reply_html("\n".join(lines), auto_delete_sec=45.0)
+                return True
+            if not is_owner and not is_dm:
+                await reply_html("Переключать режим Славика в общем чате может только владелец")
+                return True
+            alias_map = {
+                "нуар": "noir_detective", "детектив": "noir_detective", "noir": "noir_detective",
+                "тимлид": "tech_lead", "техлид": "tech_lead", "lead": "tech_lead",
+                "радио": "radio_host", "ведущий": "radio_host", "radio": "radio_host",
+                "база": "slavik", "обычный": "slavik", "славик": "slavik",
+                "критик": "slavik_critic", "чилл": "slavik_chill",
+            }
+            req_id = alias_map.get(args[0].lower(), args[0].strip())
+            p = await self.db.get_persona(req_id)
+            if not p:
+                await reply_html(f"Режим <code>{esc_html(req_id)}</code> не найден. Глянь <code>/слрежим список</code>")
+                return True
+            await self.db.update_chat(chat_id, persona_id=p["id"])
+            v_note = f" (голос: <code>{esc_html(p['voice_id'])}</code>)" if p.get("voice_id") else ""
+            await reply_html(f"Переключил режим на <b>{esc_html(p['name'])}</b> (<code>{esc_html(p['id'])}</code>){v_note}", auto_delete_sec=0.0)
+            return True
+
+        # ---- v3: Interactive Chat Games (/слигра) ----
+        if cmd in ("слигра", "slgame"):
+            if self.games is None:
+                await reply_html("Игровой движок ещё не подключён")
+                return True
+            sub = args[0].lower() if args else "status"
+            if sub in ("топ", "top", "лидеры", "leaderboard"):
+                lb = await self.games.leaderboard(chat_id, limit=10)
+                if not lb:
+                    await reply_html("Таблица лидеров пока пуста — запусти <code>/слигра викторина</code> или <code>/слигра данетки</code>!", auto_delete_sec=0.0)
+                    return True
+                lines = ["<b>Таблица лидеров чата:</b>"]
+                for idx, r in enumerate(lb, 1):
+                    lines.append(f"{idx}. <b>{esc_html(r['display_name'] or r['user_id'])}</b> — {r['points']} очк. (побед: {r['wins']})")
+                await reply_html("\n".join(lines), auto_delete_sec=0.0)
+                return True
+            if sub in ("стоп", "stop", "отмена"):
+                res = await self.games.stop_game(chat_id)
+                await reply_html(esc_html(res.get("message") or "Игра остановлена."), auto_delete_sec=0.0)
+                return True
+            if sub in ("подсказка", "hint"):
+                res = await self.games.advance_action(chat_id, "hint")
+                await reply_html(f"💡 <b>Подсказка:</b> {esc_html(res.get('hint') or res.get('message') or '—')}", auto_delete_sec=0.0)
+                return True
+            if sub in ("дальше", "next", "кроп+"):
+                active = await self.games.get_active(chat_id)
+                if not active:
+                    await reply_html("Нет активной игры.")
+                    return True
+                act_name = "next_crop" if active["game_type"] == "crop_guess" else "next_question"
+                res = await self.games.advance_action(chat_id, act_name)
+                crop_b = res.pop("crop_bytes", None)
+                if crop_b:
+                    bio = io.BytesIO(crop_b)
+                    bio.name = f"crop_stage{res.get('stage', 2)}.jpg"
+                    cap = f"Этап {res.get('stage')}/4 ({res.get('points')} очк.)" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}"
+                    await self.sender.send_file_safe(client, chat_id, bio, caption=cap, reply_to=event.id, action="photo")
+                    return True
+                txt_out = res.get("next_question") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
+                await reply_html(esc_html(txt_out), auto_delete_sec=0.0)
+                return True
+            if sub == "status":
+                active = await self.games.get_active(chat_id)
+                if not active:
+                    await reply_html(
+                        "<b>Чат-игры Славика:</b>\n"
+                        "• <code>/слигра данетки [тема]</code> — детективная загадка\n"
+                        "• <code>/слигра шпион [локация]</code> — поиск шпиона\n"
+                        "• <code>/слигра викторина [тема]</code> — 5 вопросов с очками\n"
+                        "• <code>/слигра кроп</code> — угадай картинку из сейфа по кропу\n"
+                        "• <code>/слигра подсказка</code> · <code>/слигра дальше</code> · <code>/слигра стоп</code> · <code>/слигра топ</code>",
+                        auto_delete_sec=45.0,
+                    )
+                    return True
+                await reply_html(f"Сейчас идёт игра <b>{esc_html(active['game_type'])}</b> (#{active['id']}). Отвечайте в чат или жмите <code>/слигра подсказка</code> / <code>/слигра стоп</code>.", auto_delete_sec=0.0)
+                return True
+            topic = " ".join(args[1:]).strip()
+            chat_row = await self.db.get_chat(chat_id) or {}
+            aux_mdl = chat_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+            res = await self.games.start_game(
+                chat_id, sub, starter_id=sender_id, starter_name=sender_name, topic=topic, aux_model=aux_mdl,
+            )
+            if not res.get("ok"):
+                await reply_html(esc_html(res.get("message") or "Не удалось запустить игру."))
+                return True
+            crop_b = res.pop("crop_bytes", None)
+            if crop_b:
+                bio = io.BytesIO(crop_b)
+                bio.name = "crop_stage1.jpg"
+                await self.sender.send_file_safe(client, chat_id, bio, caption=res.get("public_prompt") or "", reply_to=event.id, action="photo")
+                return True
+            await reply_html(esc_html(res.get("public_prompt") or "Игра запущена!"), auto_delete_sec=0.0)
+            return True
+
+        # ---- v3: Natural Russian Reminders & Recurring (/слнапомни, /слнапоминания) ----
+        if cmd in ("слнапомни", "slremind"):
+            rem_body = " ".join(args).strip()
+            if not rem_body:
+                await reply_html(
+                    "Формат: <code>/слнапомни когда | о чём</code>\n"
+                    "Примеры:\n"
+                    "• <code>/слнапомни через 30 минут | проверить деплой</code>\n"
+                    "• <code>/слнапомни завтра в 10:00 | созвон по проекту</code>\n"
+                    "• <code>/слнапомни каждый день в 09:00 | утренняя сводка</code>",
+                    auto_delete_sec=45.0,
+                )
+                return True
+            if "|" in rem_body:
+                when_part, about_part = [x.strip() for x in rem_body.split("|", 1)]
+            else:
+                await reply_html("Раздели время и текст вертикальной чертой <code>|</code>, например:\n<code>/слнапомни завтра в 10:00 | созвон</code>")
+                return True
+            try:
+                ping_ts, recurrence, human_lbl = parse_natural_when(when_part)
+            except ValueError as e:
+                await reply_html(esc_html(str(e)))
+                return True
+            pending = await self.db.count_pending_agenda(chat_id)
+            if pending >= 12 and not is_owner:
+                await reply_html("В этом чате уже максимум активных напоминаний (12). Отмени старые через <code>/слнапоминания</code>")
+                return True
+            rt_obj = getattr(event, "reply_to", None)
+            tid = int(getattr(rt_obj, "reply_to_top_id", None) or getattr(rt_obj, "reply_to_msg_id", None) or 0) if getattr(rt_obj, "forum_topic", False) else 0
+            aid = await self.db.create_agenda_item(
+                chat_id, sender_name, about_part[:260], ping_ts,
+                recurrence=recurrence, created_by=sender_id, thread_id=tid,
+            )
+            rec_txt = f" · повтор: <b>{esc_html(recurrence)}</b>" if recurrence else ""
+            await reply_html(
+                f"⏰ Поставил напоминание <b>#{aid}</b> на <code>{esc_html(human_lbl)} UTC+5</code>{rec_txt}\n"
+                f"Текст: {esc_html(about_part[:260])}",
+                auto_delete_sec=0.0,
+            )
+            return True
+
+        if cmd in ("слнапоминания", "slreminders"):
+            if args and args[0].lower() in ("отмена", "cancel", "удали", "del") and len(args) > 1 and args[1].lstrip("#").isdigit():
+                rid = int(args[1].lstrip("#"))
+                ok = await self.db.cancel_agenda_item(rid, chat_id=chat_id)
+                await reply_html(f"Отменил напоминание <b>#{rid}</b>" if ok else f"Активное напоминание <b>#{rid}</b> в этом чате не найдено.")
+                return True
+            items = await self.db.list_chat_agenda(chat_id, status="pending", limit=20)
+            if not items:
+                await reply_html("В этом чате нет активных напоминаний. Создать: <code>/слнапомни завтра в 10:00 | текст</code>")
+                return True
+            lines = ["<b>Активные напоминания этого чата (UTC+5):</b>"]
+            for it in items:
+                dt_s = datetime.fromtimestamp(float(it["ping_at"]), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+                rec = f" [{esc_html(it['recurrence'])}]" if it.get("recurrence") else ""
+                lines.append(f"• <code>#{it['id']}</code> | {dt_s}{rec} | <b>{esc_html(it.get('target_user',''))}</b>: {esc_html(it.get('about',''))}")
+            lines.append("\nОтменить: <code>/слнапоминания отмена ID</code>")
+            await reply_html("\n".join(lines), auto_delete_sec=45.0)
+            return True
+
+        # ---- v3: User Privacy Self-Service (/слпамять, /слзабудь) ----
+        if cmd in ("слпамять", "slmemory"):
+            d = await self.db.get_dossier(sender_id, chat_id=chat_id)
+            facts = list((d or {}).get("facts") or [])
+            if not facts:
+                await reply_html("В этом чате у меня нет сохранённых фактов о тебе.")
+                return True
+            lines = [f"<b>Что я помню о тебе ({esc_html(sender_name)}) в этом чате ({len(facts)}):</b>"]
+            for f in facts[:25]:
+                lines.append(f"• {esc_html(f)}")
+            lines.append("\nЧтобы стереть все эти факты в этом чате, напиши <code>/слзабудь</code>.")
+            await reply_html("\n".join(lines), auto_delete_sec=45.0)
+            return True
+
+        if cmd in ("слзабудь", "slforget"):
+            rem_args = " ".join(args).lower()
+            all_c = is_dm and any(w in rem_args for w in ("все", "всё", "all"))
+            res = await self.db.forget_user_in_chat(chat_id, sender_id, all_chats=all_c)
+            scope_lbl = "во всех чатах" if all_c else "в этом чате"
+            await reply_html(f"🧹 Готово: удалил твои сохранённые факты ({scope_lbl}): <b>{res['facts_deleted']}</b>.", auto_delete_sec=45.0)
             return True
 
         # ---- Main owner control commands (/славик /slavik) ----
