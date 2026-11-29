@@ -2884,8 +2884,10 @@ class ToolExecutor:
             raise
         return {"ok": True, "media_id": mid, "kind": kind, "title": title, "vision_desc": vision_desc}
 
+    _UNSET = object()
+
     async def _record_bot_media(
-        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Optional[int] = None
+        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Any = _UNSET
     ) -> None:
         if not sent_id:
             return
@@ -2893,13 +2895,14 @@ class ToolExecutor:
             me = await self.ctx.client.get_me()
             me_id = me.id if me else 0
             me_un = (getattr(me, "username", "") or "") if me else ""
+            resolved_reply = self.ctx.msg_id if reply_to is self._UNSET else (int(reply_to) if reply_to else None)
             await self.ctx.db.save_message(
                 chat_id=self.ctx.chat_id,
                 msg_id=int(sent_id),
                 sender_id=me_id,
                 sender_name=self.ctx.settings.bot_name,
                 sender_username=me_un,
-                reply_to_msg_id=(int(reply_to) if reply_to else self.ctx.msg_id),
+                reply_to_msg_id=resolved_reply,
                 text=(caption or "").strip(),
                 media_type=media_type,
                 media_desc=(media_desc or "")[:240],
@@ -3229,8 +3232,13 @@ class ToolExecutor:
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Голосовые выключены в этом чате")
-            # Validate voice_note bytes so an attacker can't smuggle an image/video past MediaEgressGate!
-            is_real_audio = is_voice and data[:4] in (b"OggS", b"ID3\x03", b"ID3\x04", b"RIFF") and not (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+            # Validate voice_note bytes strictly (audio-only containers: Ogg Opus/Vorbis without video, MP3, FLAC, RIFF..WAVE — NEVER RIFF..AVI/WEBP!)
+            is_real_audio = is_voice and (
+                (data[:4] == b"OggS" and b"theora" not in data[:512].lower() and b"\x80theora" not in data[:512])
+                or data[:3] == b"ID3"
+                or data[:4] == b"fLaC"
+                or (data[:4] == b"RIFF" and data[8:12] == b"WAVE")
+            )
             if is_voice and not is_real_audio:
                 is_voice = False
             if not is_voice and not c.chat.get("allow_nsfw", 0):
@@ -4398,7 +4406,15 @@ class ToolExecutor:
         out = await self._execute_inner(name, args)
         if len(out) > MAX_TOOL_OUTPUT_CHARS:
             out = out[:MAX_TOOL_OUTPUT_CHARS] + "\n…[вывод обрезан]"
-        is_failed = out.startswith("Ошибка") or out.startswith("ОТКАЗ") or '"ok": false' in out[:120].lower()
+        is_failed = (
+            out.startswith("Ошибка")
+            or out.startswith("ОТКАЗ")
+            or out.startswith("STDERR:")
+            or "Traceback (most recent call last):" in out[:500]
+            or out.startswith("Удалять можно только")
+            or out.startswith("Не нашёл своих сообщений")
+            or '"ok": false' in out[:120].lower()
+        )
         if not side_effect_free:
             # Invalidate read-only cached entries after any mutating tool so follow-up reads see fresh state!
             for k_old in list(self.ctx.tool_cache.keys()):

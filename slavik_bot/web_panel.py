@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -174,9 +175,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             resp.headers.setdefault("Cache-Control", "no-store")
         return resp
 
-    # Revocable server-side sessions (cookie never stores the raw master WEB_PANEL_TOKEN!) + login rate limit
+    # Revocable server-side sessions (cookie never stores the raw master WEB_PANEL_TOKEN!) + thread-safe login rate limit
     _active_sessions: dict[str, float] = {}
     _login_failures: dict[str, list[float]] = {}
+    _auth_lock = threading.Lock()
     SESSION_TTL_SEC = 86400 * 30
 
     def _const_eq(a: str, b: str) -> bool:
@@ -185,31 +187,39 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     def _client_ip(request: Request) -> str:
         return (request.client.host if request.client else "unknown") or "unknown"
 
-    def _check_auth_rate(ip: str) -> list[float]:
+    def _check_auth_rate(ip: str) -> None:
         now = time.time()
-        fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
-        if fails:
-            _login_failures[ip] = fails
-        else:
-            _login_failures.pop(ip, None)
-        if len(fails) >= 10:
-            raise HTTPException(status_code=429, detail="Слишком много неудачных попыток входа — подожди 5 минут")
-        return fails
+        with _auth_lock:
+            fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
+            if fails:
+                _login_failures[ip] = fails
+            else:
+                _login_failures.pop(ip, None)
+            if len(fails) >= 10:
+                raise HTTPException(status_code=429, detail="Слишком много неудачных попыток входа — подожди 5 минут")
 
-    def _record_auth_fail(ip: str, fails: list[float]) -> None:
-        fails.append(time.time())
-        _login_failures[ip] = fails
+    def _record_auth_fail(ip: str) -> None:
+        now = time.time()
+        with _auth_lock:
+            fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
+            fails.append(now)
+            _login_failures[ip] = fails
+
+    def _clear_auth_fail(ip: str) -> None:
+        with _auth_lock:
+            _login_failures.pop(ip, None)
 
     def _is_valid_session(tok: str) -> bool:
         if not tok:
             return False
-        exp = _active_sessions.get(tok)
-        if not exp:
-            return False
-        if exp < time.time():
-            _active_sessions.pop(tok, None)
-            return False
-        return True
+        with _auth_lock:
+            exp = _active_sessions.get(tok)
+            if not exp:
+                return False
+            if exp < time.time():
+                _active_sessions.pop(tok, None)
+                return False
+            return True
 
     def require_auth(request: Request) -> None:
         expected = settings.web_panel_token
@@ -221,11 +231,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         cookie = request.cookies.get("slavik_token", "")
         if bearer:
             ip = _client_ip(request)
-            fails = _check_auth_rate(ip)
+            _check_auth_rate(ip)
             if _const_eq(bearer, expected):
-                _login_failures.pop(ip, None)
+                _clear_auth_fail(ip)
                 return
-            _record_auth_fail(ip, fails)
+            _record_auth_fail(ip)
             raise HTTPException(status_code=401, detail="Unauthorized")
         if cookie and _is_valid_session(cookie):
             return
@@ -239,16 +249,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def login(req: LoginReq, request: Request, response: Response):
         ip = _client_ip(request)
         now = time.time()
-        fails = _check_auth_rate(ip)
+        _check_auth_rate(ip)
         if not settings.web_panel_token or not _const_eq(req.token.strip(), settings.web_panel_token):
-            _record_auth_fail(ip, fails)
+            _record_auth_fail(ip)
             raise HTTPException(status_code=401, detail="Неверный токен панели")
-        _login_failures.pop(ip, None)
+        _clear_auth_fail(ip)
         # Prune expired sessions and issue a fresh random revocable session token
-        for k in [sk for sk, exp in _active_sessions.items() if exp < now]:
-            _active_sessions.pop(k, None)
-        sid = secrets.token_urlsafe(32)
-        _active_sessions[sid] = now + SESSION_TTL_SEC
+        with _auth_lock:
+            for k in [sk for sk, exp in _active_sessions.items() if exp < now]:
+                _active_sessions.pop(k, None)
+            sid = secrets.token_urlsafe(32)
+            _active_sessions[sid] = now + SESSION_TTL_SEC
         is_https = (request.url.scheme == "https") or (request.headers.get("x-forwarded-proto", "").lower() == "https")
         response.set_cookie(
             "slavik_token",
@@ -429,10 +440,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             await db.adjust_user_bonus(chat_id, req.user_id, delta_msg=req.value)
         elif req.action == "set":
             chat = await db.get_chat(chat_id) or {}
-            sub = await db.get_subscription(chat_id, req.user_id)
-            tier = await bot.quotas.get_effective_tier(chat_id, req.user_id)
-            exp = sub["expires_at"] if (sub and sub.get("tier") == tier) else None
-            cur_bonus_art = int(sub["bonus_art"]) if sub else 0
+            tier, _, cur_bonus_art, exp = await bot.quotas.get_effective_tier(chat_id, req.user_id)
             act_info = await bot.quotas.get_chat_activity_rows(chat_id)
             dyn_active = bool(act_info.get("dynamic_active"))
             tier_base_daily, _, _ = bot.quotas.compute_user_caps(chat, tier, 0, 0, dyn_active)
@@ -598,10 +606,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.delete("/api/lore/{slug}", dependencies=[Depends(require_auth)])
     async def del_lore(slug: str):
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
-        await db.delete_lore(slug)
-        if safe:
-            for ext in ("jpg", "png", "webp"):
-                (fandom_dir / f"{safe}.{ext}").unlink(missing_ok=True)
+        if not safe or safe != slug:
+            raise HTTPException(status_code=400, detail="Некорректный slug")
+        await db.delete_lore(safe)
+        for ext in ("jpg", "png", "webp"):
+            (fandom_dir / f"{safe}.{ext}").unlink(missing_ok=True)
         return {"ok": True}
 
 

@@ -827,7 +827,9 @@ class LLMClient:
                         if txt:
                             log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
                             return txt
-                    elif r.status_code in (401, 403, 429, 503):
+                    elif r.status_code in (401, 403, 429, 503) or (
+                        r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
+                    ):
                         log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
                         continue
                     else:

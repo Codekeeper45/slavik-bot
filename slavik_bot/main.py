@@ -41,10 +41,12 @@ async def run() -> None:
     emit_event("lifecycle", data={"phase": "starting", "web_port": settings.web_port})
     db = Database(settings.db_path)
     await db.connect()
-    llm = LLMClient(settings)
-    bot = SlavikUserbot(settings, db, llm)
+    llm: LLMClient | None = None
+    bot: SlavikUserbot | None = None
     maint: asyncio.Task | None = None
     try:
+        llm = LLMClient(settings)
+        bot = SlavikUserbot(settings, db, llm)
         await bot.start()
 
         app = create_app(settings, db, llm, bot)
@@ -66,7 +68,13 @@ async def run() -> None:
         if maint is not None:
             maint.cancel()
             await asyncio.gather(maint, return_exceptions=True)
-        for closer_name, closer in (("bot.stop", bot.stop), ("llm.close", llm.close), ("db.close", db.close)):
+        closers = []
+        if bot is not None:
+            closers.append(("bot.stop", bot.stop))
+        if llm is not None:
+            closers.append(("llm.close", llm.close))
+        closers.append(("db.close", db.close))
+        for closer_name, closer in closers:
             try:
                 await closer()
             except Exception as e:
