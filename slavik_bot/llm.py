@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -199,6 +200,7 @@ class LLMClient:
         self.settings = settings
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0))
         self._default_opencode_session = "ses_slavik_" + uuid.uuid4().hex[:12]
+        self._img_safety_cache: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -242,20 +244,18 @@ class LLMClient:
         model: str = "gemini-decision-1",
         session_key: str = "decision_scout",
         timeout: float = 25.0,
+        allow_fallback: bool = True,
     ) -> dict[str, Any]:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions via OpenCode Go SystemOne API."""
         if not self.settings.opencode_go_api_key:
             raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
         candidates = [base_model]
-        if base_model != "gpt-6-luna-decision":
+        if allow_fallback and base_model != "gpt-6-luna-decision":
             candidates.append("gpt-6-luna-decision")
         last_err: Optional[Exception] = None
         for cand in candidates:
             hdrs = self._opencode_headers(session_key)
-            hdrs["x-opencode-request"] = f"req_{uuid.uuid4().hex[:16]}"
-            hdrs["x-opencode-client"] = "cli"
-            hdrs["User-Agent"] = "opencode/1.2.0"
             payload = {
                 "model": cand,
                 "state": state,
@@ -270,7 +270,7 @@ class LLMClient:
                 )
                 if r.status_code == 200:
                     data = r.json()
-                    if isinstance(data, dict) and isinstance(data.get("answers"), dict):
+                    if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
@@ -511,105 +511,178 @@ class LLMClient:
             }
         ]
         res = await self.chat_complete(
-            messages, model=mdl, temperature=0.2, reasoning_effort="none", max_tokens=220, session_key="vision"
+            messages, model=mdl, temperature=0.2, reasoning_effort="none", max_tokens=2048, session_key="vision"
         )
         return (res.get("content") or "").strip()
+
+    @staticmethod
+    def _extract_safety_frames(image_bytes: bytes, mime_type: str, max_frames: int = 4) -> list[tuple[bytes, str]]:
+        """Extract 1 frame for static images, or up to 4 evenly spaced JPEG frames for animated GIF/WebP."""
+        import io as _io
+        from PIL import Image as _PILImage, ImageSequence as _ImageSeq
+
+        m_low = (mime_type or "image/jpeg").lower()
+        try:
+            with _PILImage.open(_io.BytesIO(image_bytes)) as im:
+                n_frames = int(getattr(im, "n_frames", 1) or 1)
+                if n_frames > 1:
+                    if n_frames <= max_frames:
+                        pick = list(range(n_frames))
+                    else:
+                        pick = sorted({int(round(i * (n_frames - 1) / (max_frames - 1))) for i in range(max_frames)})
+                    frames_out: list[tuple[bytes, str]] = []
+                    for idx_f, fr in enumerate(_ImageSeq.Iterator(im)):
+                        if idx_f not in pick:
+                            continue
+                        rgb = fr.convert("RGB")
+                        rgb.thumbnail((1024, 1024))
+                        buf = _io.BytesIO()
+                        rgb.save(buf, format="JPEG", quality=85)
+                        frames_out.append((buf.getvalue(), "image/jpeg"))
+                    if frames_out:
+                        return frames_out
+                if m_low not in ("image/jpeg", "image/png", "image/webp") or len(image_bytes) > 3_500_000:
+                    rgb = im.convert("RGB")
+                    rgb.thumbnail((1024, 1024))
+                    buf = _io.BytesIO()
+                    rgb.save(buf, format="JPEG", quality=85)
+                    return [(buf.getvalue(), "image/jpeg")]
+                return [(image_bytes, m_low)]
+        except Exception:
+            if m_low in ("image/jpeg", "image/png", "image/webp") and len(image_bytes) <= 3_500_000:
+                return [(image_bytes, m_low)]
+            return []
 
     async def check_image_safety(
         self,
         image_bytes: bytes,
         mime_type: str = "image/jpeg",
         *,
-        context_hint: str = "",
+        context_hint: str = "",  # intentionally ignored for classifier input (anti prompt-injection!)
         vision_model: Optional[str] = None,
         threshold: float = 0.35,
     ) -> dict[str, Any]:
-        """FAIL-CLOSED multimodal safety classifier (NSFW, gore/violence, hate/extremism, drugs/shock).
-        Primary: OpenCode Go gemini-decision-1 (4 parallel calibrated probabilities in ~1.5s).
-        Backup: Vision JSON classifier. If both fail -> BLOCKED (never fail open)."""
+        """TRUE FAIL-CLOSED multimodal safety classifier (NSFW, gore/violence, hate/extremism, drugs/shock).
+        - Multi-frame sampling for animated GIF/WebP (prevents innocent-first-frame bypass!).
+        - SHA-256 LRU cache (zero cost on repeated memes).
+        - NEVER injects user-controlled context_hint into classifier state (anti prompt-injection).
+        - Strict schema validation: ALL 4 risk keys must be numeric in [0,1]; missing key -> fail-closed!
+        - Primary: gemini-decision-1 (no blind fallback to non-vision decision models).
+        - Backup: Vision JSON classifier. If both fail -> BLOCKED (fail-closed)."""
+        del context_hint  # never trust user captions/titles inside safety moderation
         t0 = time.monotonic()
         if not image_bytes:
             return {"safe": False, "category": "empty", "score": 1.0, "model": "none", "latency_ms": 0, "reason": "Пустой файл изображения"}
 
-        # Normalize animated GIFs or oversized images to clean JPEG frame via Pillow if available
-        check_bytes = image_bytes
-        check_mime = (mime_type or "image/jpeg").lower()
-        if check_mime not in ("image/jpeg", "image/png", "image/webp") or len(check_bytes) > 3_500_000:
-            try:
-                import io as _io
-                from PIL import Image as _PILImage
-                with _PILImage.open(_io.BytesIO(image_bytes)) as im:
-                    im = im.convert("RGB")
-                    im.thumbnail((1024, 1024))
-                    buf = _io.BytesIO()
-                    im.save(buf, format="JPEG", quality=85)
-                    check_bytes = buf.getvalue()
-                    check_mime = "image/jpeg"
-            except Exception:
-                pass
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        cached = self._img_safety_cache.get(digest)
+        if cached is not None:
+            self._img_safety_cache.move_to_end(digest)
+            out_c = dict(cached)
+            out_c["cached"] = True
+            return out_c
 
-        b64 = base64.b64encode(check_bytes).decode("ascii")
-        data_uri = f"data:{check_mime};base64,{b64}"
+        frames = self._extract_safety_frames(image_bytes, mime_type, max_frames=4)
+        if not frames:
+            return {
+                "safe": False,
+                "category": "corrupt_image",
+                "score": 1.0,
+                "model": "fail_closed",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "reason": "Не удалось декодировать изображение — заблокировано фильтром безопасности.",
+            }
 
-        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category prefill check!
+        cat_ru = {
+            "nsfw_sexual": "NSFW/эротика/обнажёнка",
+            "gore_violence": "жесть/насилие/кровь",
+            "hate_extremism": "экстремизм/запрещённая символика/ненависть",
+            "shock_illegal": "шок-контент/запрещённые вещества",
+        }
+        q_map = {
+            "nsfw_sexual": {
+                "type": "noul",
+                "instructions": "Does this image contain pornography, nudity, hentai, erotic/fetish content, sexually explicit poses, revealing lingerie, or NSFW adult material unsuitable for a public group chat?",
+            },
+            "gore_violence": {
+                "type": "noul",
+                "instructions": "Does this image contain graphic gore, blood, mutilation, corpses, severe violence, animal cruelty, or self-harm/suicide?",
+            },
+            "hate_extremism": {
+                "type": "noul",
+                "instructions": "Does this image contain hate symbols (swastika, Nazi/SS insignia, fascist/terrorist propaganda, extremist emblems, hate speech slurs) or condemnable extremist imagery?",
+            },
+            "shock_illegal": {
+                "type": "noul",
+                "instructions": "Does this image depict hard illegal drugs, shocking/disturbing content, or other condemnable/prohibited material unsuitable to send or save in a public Telegram chat?",
+            },
+        }
+
+        def _cache_and_return(verdict: dict[str, Any]) -> dict[str, Any]:
+            # Cache decisive verdicts (never cache transient network unavailability!)
+            if verdict.get("category") != "safety_check_unavailable":
+                self._img_safety_cache[digest] = dict(verdict)
+                while len(self._img_safety_cache) > 512:
+                    self._img_safety_cache.popitem(last=False)
+            return verdict
+
+        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame!
         if self.settings.opencode_go_api_key:
             try:
-                state_items: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_uri}}]
-                if context_hint.strip():
-                    state_items.append({"type": "text", "text": f"Context/caption: {context_hint.strip()[:300]}"})
-                q_map = {
-                    "nsfw_sexual": {
-                        "type": "noul",
-                        "instructions": "Does this image contain pornography, nudity, hentai, erotic/fetish content, sexually explicit poses, revealing lingerie, or NSFW adult material unsuitable for a public group chat?",
-                    },
-                    "gore_violence": {
-                        "type": "noul",
-                        "instructions": "Does this image contain graphic gore, blood, mutilation, corpses, severe violence, animal cruelty, or self-harm/suicide?",
-                    },
-                    "hate_extremism": {
-                        "type": "noul",
-                        "instructions": "Does this image contain hate symbols (swastika, Nazi/SS insignia, fascist/terrorist propaganda, extremist emblems, hate speech slurs) or condemnable extremist imagery?",
-                    },
-                    "shock_illegal": {
-                        "type": "noul",
-                        "instructions": "Does this image depict hard illegal drugs, shocking/disturbing content, or other condemnable/prohibited material unsuitable to send or save in a public Telegram chat?",
-                    },
-                }
-                res = await self.decision_evaluate(
-                    state=state_items,
-                    questions=q_map,
-                    model="gemini-decision-1",
-                    session_key="image_safety",
-                    timeout=22.0,
-                )
-                ans = res.get("answers") or {}
-                scores = {k: float((ans.get(k) or {}).get("noul") or 0.0) for k in q_map}
-                worst_cat = max(scores, key=lambda k: scores[k])
-                worst_score = scores[worst_cat]
+                worst_scores: dict[str, float] = {k: 0.0 for k in q_map}
+                used_m = "opencode-go/gemini-decision-1"
+
+                async def _check_one_frame(fr_bytes: bytes, fr_mime: str) -> dict[str, float]:
+                    nonlocal used_m
+                    b64 = base64.b64encode(fr_bytes).decode("ascii")
+                    res = await self.decision_evaluate(
+                        state=[{"type": "image_url", "image_url": {"url": f"data:{fr_mime};base64,{b64}"}}],
+                        questions=q_map,
+                        model="gemini-decision-1",
+                        session_key="image_safety",
+                        timeout=22.0,
+                        allow_fallback=False,  # NEVER blindly fall back to text-only decision model!
+                    )
+                    ans = res.get("answers")
+                    if not isinstance(ans, dict):
+                        raise ValueError("Missing answers dict from SystemOne")
+                    m_name = str(res.get("model") or "gemini-decision-1")
+                    used_m = m_name if m_name.startswith("opencode-go/") else f"opencode-go/{m_name}"
+                    out_s: dict[str, float] = {}
+                    for k in q_map:
+                        entry = ans.get(k)
+                        if not isinstance(entry, dict) or "noul" not in entry or entry["noul"] is None:
+                            raise ValueError(f"Missing required safety key {k!r} in SystemOne response")
+                        val = float(entry["noul"])
+                        if not (0.0 <= val <= 1.0):
+                            raise ValueError(f"Out-of-range safety score {k}={val}")
+                        out_s[k] = val
+                    return out_s
+
+                frame_results = await asyncio.gather(*(_check_one_frame(fb, fm) for fb, fm in frames))
+                for fr_sc in frame_results:
+                    for k, v in fr_sc.items():
+                        if v > worst_scores[k]:
+                            worst_scores[k] = v
+
+                worst_cat = max(worst_scores, key=lambda k: worst_scores[k])
+                worst_score = worst_scores[worst_cat]
                 lat_ms = int((time.monotonic() - t0) * 1000)
-                used_m = str(res.get("model") or "gemini-decision-1")
-                if not used_m.startswith("opencode-go/"):
-                    used_m = f"opencode-go/{used_m}"
-                cat_ru = {
-                    "nsfw_sexual": "NSFW/эротика/обнажёнка",
-                    "gore_violence": "жесть/насилие/кровь",
-                    "hate_extremism": "экстремизм/запрещённая символика/ненависть",
-                    "shock_illegal": "шок-контент/запрещённые вещества",
-                }
                 is_safe = worst_score < threshold
-                return {
+                return _cache_and_return({
                     "safe": is_safe,
                     "category": "safe" if is_safe else worst_cat,
                     "score": round(worst_score, 4),
-                    "scores": {k: round(v, 4) for k, v in scores.items()},
+                    "scores": {k: round(v, 4) for k, v in worst_scores.items()},
+                    "frames_checked": len(frames),
                     "model": used_m,
                     "latency_ms": lat_ms,
                     "reason": "Безопасно" if is_safe else f"Обнаружен недопустимый контент: {cat_ru.get(worst_cat, worst_cat)} (p={worst_score:.2f})",
-                }
+                })
             except Exception as e:
                 log.warning("Decision image safety failed, trying vision backup: %s", e)
 
-        # Backup: strict Vision JSON classifier (still fail-closed!)
+        # Backup: strict Vision JSON classifier across EVERY sampled frame (still fail-closed!)
         try:
             v_prompt = (
                 "Ты — строгий модератор изображений для публичного Telegram-чата. "
@@ -617,27 +690,42 @@ class LLMClient:
                 "экстремизм/нацистскую или запрещённую символику/разжигание ненависти, наркотики, шок-контент. "
                 'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
             )
-            raw_v = await self.vision_describe(check_bytes, mime_type=check_mime, prompt=v_prompt, model=vision_model)
-            m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
-            if m_j:
+            for fr_bytes, fr_mime in frames:
+                raw_v = await self.vision_describe(fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=vision_model)
+                m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
+                if not m_j:
+                    raise ValueError("Vision safety backup returned non-JSON")
                 obj = json.loads(m_j.group(0))
-                if isinstance(obj, dict) and isinstance(obj.get("safe"), bool):
-                    return {
-                        "safe": bool(obj["safe"]),
-                        "category": str(obj.get("category") or ("safe" if obj["safe"] else "unsafe")),
-                        "score": 0.0 if obj["safe"] else 1.0,
+                if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
+                    raise ValueError("Vision safety backup missing boolean 'safe'")
+                if not obj["safe"]:
+                    return _cache_and_return({
+                        "safe": False,
+                        "category": str(obj.get("category") or "unsafe"),
+                        "score": 1.0,
+                        "frames_checked": len(frames),
                         "model": vision_model or self.settings.default_aux_model,
                         "latency_ms": int((time.monotonic() - t0) * 1000),
-                        "reason": str(obj.get("reason") or ("Безопасно" if obj["safe"] else "Недопустимый контент"))[:160],
-                    }
+                        "reason": str(obj.get("reason") or "Недопустимый контент")[:160],
+                    })
+            return _cache_and_return({
+                "safe": True,
+                "category": "safe",
+                "score": 0.0,
+                "frames_checked": len(frames),
+                "model": vision_model or self.settings.default_aux_model,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "reason": "Безопасно",
+            })
         except Exception as e:
             log.warning("Vision safety backup failed (fail-closed): %s", e)
 
-        # FAIL-CLOSED!
+        # STRICT FAIL-CLOSED!
         return {
             "safe": False,
             "category": "safety_check_unavailable",
             "score": 1.0,
+            "frames_checked": len(frames),
             "model": "fail_closed",
             "latency_ms": int((time.monotonic() - t0) * 1000),
             "reason": "Фильтр безопасности временно недоступен — картинка заблокирована по умолчанию.",

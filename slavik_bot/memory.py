@@ -103,7 +103,7 @@ def _ru_stems(word: str) -> set[str]:
         out.add(lat)
     if len(w) >= 4:
         for suf in _RU_CASE_SUFFIXES:
-            if w.endswith(suf) and len(w) - len(suf) >= 3:
+            if w.endswith(suf) and len(w) - len(suf) >= 4:
                 st = w[: -len(suf)]
                 out.add(st)
                 out.add(_norm_ident(ru_to_lat(st)))
@@ -112,7 +112,8 @@ def _ru_stems(word: str) -> set[str]:
 
 
 def name_match_score(query: str, display_name: str, username: str = "") -> float:
-    """Score how well a Russian/Latin/declined query matches a Telegram display name or @username (0.0..1.0)."""
+    """Score how well a Russian/Latin/declined query matches a Telegram display name or @username (0.0..1.0).
+    Avoids false prefix collisions like 'Лика'->'Виктор', 'Ника'->'Никита', 'Марина'->'Мария'."""
     q_raw = (query or "").strip().lstrip("@").lower()
     if not q_raw:
         return 0.0
@@ -130,46 +131,69 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
     if not q_norm:
         return 0.0
 
-    # Direct exact/substring on original text
+    # Exact normalized matches
     if un_norm and q_norm == un_norm:
         return 0.98
     if dn_norm and q_norm == dn_norm:
         return 0.97
-    if len(q_norm) >= 3:
-        if un_norm and q_norm in un_norm:
-            return 0.92
-        if dn_norm and q_norm in dn_norm:
-            return 0.91
+
+    # Exact token match on multi-word display names (e.g. "Owner" in "Owner Dev")
+    dn_tokens = [_norm_ident(t) for t in re.split(r"[\s_\-.]+", dn_raw) if _norm_ident(t)]
+    if q_norm in dn_tokens:
+        return 0.95
 
     # Transliterated & Russian case-stemmed matching (e.g., "Ареле"/"Арелю" -> "Arele" / "member01")
     q_variants = _ru_stems(q_raw)
-    cands: set[str] = set()
-    for src_s in (dn_raw, un_raw):
-        if not src_s:
-            continue
-        cands.add(_norm_ident(src_s))
-        cands.add(_norm_ident(ru_to_lat(src_s)))
-        for tok in re.split(r"[\s_\-.]+", src_s):
+    cands_dn: set[str] = set()
+    cands_un: set[str] = set()
+    if dn_raw:
+        cands_dn.add(_norm_ident(dn_raw))
+        cands_dn.add(_norm_ident(ru_to_lat(dn_raw)))
+        for tok in dn_tokens:
+            if len(tok) >= 2:
+                cands_dn.add(tok)
+                cands_dn.add(_norm_ident(ru_to_lat(tok)))
+                # Also stem candidate display name (e.g. "Влада" -> "свет" matches "Влады" -> "свет"!)
+                for st in _ru_stems(tok):
+                    cands_dn.add(st)
+    if un_raw:
+        cands_un.add(un_norm)
+        un_nodig = re.sub(r"\d+$", "", un_norm)
+        if len(un_nodig) >= 4:
+            cands_un.add(un_nodig)
+        cands_un.add(_norm_ident(ru_to_lat(un_raw)))
+        for tok in re.split(r"[\s_\-.]+", un_raw):
             nt = _norm_ident(tok)
-            if len(nt) >= 2:
-                cands.add(nt)
-                cands.add(_norm_ident(ru_to_lat(nt)))
-    cands.discard("")
+            if len(nt) >= 3:
+                cands_un.add(nt)
+    cands_dn.discard("")
+    cands_un.discard("")
 
     best = 0.0
+    # 1. Exact stem/translit match (e.g. "ареле"->"arele", "стрелока"->"luchnik", "светы"->"svet"=="svet")
     for qv in q_variants:
-        for cv in cands:
-            if qv == cv:
-                return 0.94
-            if len(qv) >= 3 and (cv.startswith(qv) or qv.startswith(cv)):
-                # Prefix match like "avel" <-> "arele" or "arele" <-> "member01"
-                ratio = min(len(qv), len(cv)) / max(len(qv), len(cv))
-                best = max(best, 0.82 + 0.10 * ratio)
-            elif len(qv) >= 4 and (qv in cv or cv in qv):
-                best = max(best, 0.80)
-            elif len(qv) >= 3 and len(cv) >= 3:
+        if qv in cands_dn or qv in cands_un:
+            return 0.94
+
+    # 2. Strict ratio-gated prefix & fuzzy match (prevents Лика/Виктор, Ника/Никита, Марина/Мария!)
+    for qv in q_variants:
+        if len(qv) < 4:
+            continue
+        for cv in (cands_dn | cands_un):
+            if len(cv) < 4:
+                continue
+            ratio = min(len(qv), len(cv)) / max(len(qv), len(cv))
+            if (cv.startswith(qv) or qv.startswith(cv)):
+                # Allow username prefix >=5 chars (e.g. "arele"->"member01"), or single trailing vowel diff (e.g. "avel"->"arele")
+                diff_tail = cv[len(qv):] if cv.startswith(qv) else qv[len(cv):]
+                if cv in cands_un and len(qv) >= 5 and cv.startswith(qv):
+                    best = max(best, 0.86)
+                elif len(diff_tail) == 1 and diff_tail in "aeiouyаеёиоуыэюя" and ratio >= 0.75:
+                    best = max(best, round(0.82 + 0.10 * ratio, 4))
+            else:
                 sim = SequenceMatcher(None, qv, cv).ratio()
-                if sim >= 0.72:
+                # Strict fuzzy threshold >= 0.80 so Марина/Мария (0.67) and Лика/Виктор (0.60) never collide
+                if (len(qv) >= 5 and len(cv) >= 5 and sim >= 0.84) or (cv in cands_un and len(qv) >= 4 and sim >= 0.86):
                     best = max(best, round(sim * 0.92, 4))
     return round(best, 4)
 
@@ -336,7 +360,7 @@ class MemoryManager:
     async def _update_user_dossier(
         self, chat_id: int, user_id: int, display_name: str, username: str, force: bool = False
     ) -> bool:
-        d = await self.db.get_dossier(user_id)
+        d = await self.db.get_dossier(user_id, chat_id=chat_id)
         if not force and d and int(d.get("msg_count_since_update") or 0) < 14:
             return True  # not due yet: don't touch the counter
         user_msgs = await self.db.get_user_recent_messages(chat_id, user_id, limit=35)
@@ -383,7 +407,7 @@ class MemoryManager:
         merged = merge_facts([], [str(x) for x in facts if isinstance(x, (str, int, float))], limit=14)
         if not merged and existing:
             return False  # never wipe a dossier because the model returned []
-        await self.db.save_dossier_facts(user_id, merged, display_name, username)
+        await self.db.save_dossier_facts(user_id, merged, display_name, username, chat_id=chat_id)
         await self.db.log_audit(
             "update_dossier", chat_id=chat_id, user_id=user_id, model=mdl,
             prompt_tokens=res["prompt_tokens"], completion_tokens=res["completion_tokens"],

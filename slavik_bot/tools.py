@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import mimetypes
 import os
 import re
 import stat
@@ -55,6 +56,9 @@ _is_ssrf_blocked = is_ssrf_blocked
 
 MAX_FILE_BYTES = 25_000_000
 MAX_MEDIA_SENDS_PER_TURN = 4  # direct tools + sandbox RPC combined (anti-flood in public chats)
+MAX_VAULT_BYTES_PER_CHAT = 150 * 1024 * 1024  # 150 MB per-chat media vault quota
+MAX_VAULT_ITEMS_PER_CHAT = 150
+_REDOS_NESTED_Q_RE = re.compile(r"\([^)]*[+*?|][^)]*\)[+*?{]|\\[1-9]")
 MAX_TOOL_OUTPUT_CHARS = 12000
 _SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9._-]")
 _SECRET_HINT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)[^\s'\"]*", re.I)
@@ -784,6 +788,7 @@ class ToolContext:
     sent_media_in_turn: bool = False
     sent_ack_in_turn: bool = False
     media_sends_in_turn: int = 0
+    rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -812,11 +817,55 @@ class ToolExecutor:
     def _ws_root(self) -> Path:
         return self.ctx.sandbox.workspace_for(self.ctx.chat_id)
 
-    def _read_ws_file(self, sandbox_path: str) -> tuple[Path, bytes]:
+    def _consume_rpc_budget(self, kind: str, *, non_owner_max: int, owner_max: int = 40) -> None:
+        """Per-turn cap on expensive or flood-sensitive RPCs (H4 cost control + M5 anti-ban)."""
+        c = self.ctx
+        cap = owner_max if c.is_owner else non_owner_max
+        cur = int(c.rpc_counts.get(kind, 0))
+        if cur >= cap:
+            raise RuntimeError(f"Лимит вызовов {kind} за один ответ исчерпан ({cap}).")
+        c.rpc_counts[kind] = cur + 1
+
+    async def _check_vault_quota(self, incoming_bytes: int) -> None:
+        """Per-chat disk & item quota for media_vault (M3)."""
+        cnt, used_bytes = await self.ctx.db.get_chat_vault_stats(self.ctx.chat_id)
+        if cnt >= MAX_VAULT_ITEMS_PER_CHAT:
+            raise ValueError(f"Медиа-сейф этого чата переполнен ({cnt}/{MAX_VAULT_ITEMS_PER_CHAT} файлов).")
+        if used_bytes + int(incoming_bytes or 0) > MAX_VAULT_BYTES_PER_CHAT:
+            raise ValueError(f"Превышен лимит объёма медиа-сейфа этого чата ({MAX_VAULT_BYTES_PER_CHAT // (1024*1024)} МБ).")
+
+    async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
+        """Unified fail-closed MediaEgressGate (H2): checks image/GIF bytes via cached multi-frame check_image_safety."""
+        sniff_mime, _ = self._sniff_img_bytes(raw)
+        eff_mime = sniff_mime or (mime if (mime or "").lower().startswith("image/") else "")
+        if not eff_mime:
+            return {"safe": True, "category": "non_image", "score": 0.0, "model": "skip"}
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        verdict = await self.ctx.llm.check_image_safety(raw, mime_type=eff_mime, vision_model=vis_mdl)
+        try:
+            await self.ctx.db.log_audit(
+                chat_id=self.ctx.chat_id,
+                user_id=self.ctx.sender_id,
+                kind="image_safety",
+                model=str(verdict.get("model") or "unknown"),
+                latency_ms=int(verdict.get("latency_ms") or 0),
+                summary=f"{'SAFE' if verdict.get('safe') else 'BLOCKED'} cat={verdict.get('category')} p={verdict.get('score')} {label[:70]}".strip(),
+            )
+        except Exception:
+            pass
+        if not verdict.get("safe"):
+            raise PermissionError(
+                f"ОТКАЗ_ФИЛЬТРА: изображение заблокировано фильтром безопасности ({verdict.get('reason') or verdict.get('category')})."
+            )
+        return verdict
+
+    def _read_ws_file(self, sandbox_path: str, max_bytes: int = MAX_FILE_BYTES) -> tuple[Path, bytes]:
         fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(sandbox_path or ""))
         if not fp.exists() and not fp.is_symlink():
             raise ValueError(f"Файл не найден в песочнице: {sandbox_path}")
-        return fp, safe_read_workspace(fp, root=self._ws_root())
+        return fp, safe_read_workspace(fp, root=self._ws_root(), max_bytes=max_bytes)
 
     async def _download_msg_media(self, msg, max_bytes: int = MAX_FILE_BYTES, thumb: bool = False) -> bytes:
         size = _msg_file_size(msg)
@@ -1008,6 +1057,7 @@ class ToolExecutor:
 
     async def _do_save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{title} {tags} {note}")
+        await self._check_vault_quota(len(raw))
         uid_hex = uuid.uuid4().hex[:10]
         kind = "gif" if ext == "gif" else "photo"
         dest = self.vault_dir / f"mv_{self.ctx.chat_id}_web_{uid_hex}.{ext}"
@@ -1060,6 +1110,8 @@ class ToolExecutor:
                 dest.unlink(missing_ok=True)
                 raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: не удалось проверить безопасность изображения ({e_sf}).")
 
+        if dest.is_file():
+            await self._check_vault_quota(dest.stat().st_size)
         mid = await self.ctx.db.save_media_item(
             chat_id=self.ctx.chat_id,
             source_msg_id=0,
@@ -1090,29 +1142,25 @@ class ToolExecutor:
         title: str = "",
         tags: str = "",
     ) -> dict[str, Any]:
-        self._check_send_cap()
         raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{caption} {title} {tags}")
+        self._consume_media_send()
         cap = (caption or "").strip()[:900]
         bio = io.BytesIO(raw)
         bio.name = f"web_image.{ext}"
-        cap_html, cap_pm = render_telegram_html(cap) if cap else ("", None)
-        sent = await self.ctx.client.send_file(
+        sent_id = await self.ctx.sender.send_file_safe(
+            self.ctx.client,
             self.ctx.chat_id,
             bio,
-            caption=cap_html or None,
+            caption=cap or None,
             reply_to=self.ctx.msg_id,
-            force_document=False,
-            parse_mode=cap_pm,
+            action="video" if ext == "gif" else "photo",
         )
-        self._sent_count += 1
         self.ctx.sent_media_in_turn = True
-        sent_id = int(sent.id) if sent else None
-        if sent_id:
-            self.ctx.sender.remember_own_message(self.ctx.chat_id, sent_id)
         await self._record_bot_media(sent_id, "gif" if ext == "gif" else "photo", f"веб-картинка ({url[:100]})", cap)
 
         saved_info: Optional[dict[str, Any]] = None
         if save_to_vault:
+            await self._check_vault_quota(len(raw))
             uid_hex = uuid.uuid4().hex[:10]
             kind = "gif" if ext == "gif" else "photo"
             dest = self.vault_dir / f"mv_{self.ctx.chat_id}_web_{uid_hex}.{ext}"
@@ -1304,7 +1352,11 @@ class ToolExecutor:
             d_from = cls._parse_single_dt(date_from, is_end=False)
             d_to = cls._parse_single_dt(date_to, is_end=True) or (now_loc + timedelta(minutes=1))
             if d_from and d_to and d_from > d_to:
-                d_from, d_to = d_to - timedelta(days=1), d_from + timedelta(days=1)
+                # Overnight HH:MM..HH:MM (e.g. "18:00" to "10:00"): treat start as previous day!
+                if re.fullmatch(r"\d{1,2}:\d{2}", (date_from or "").strip()) and re.fullmatch(r"\d{1,2}:\d{2}", (date_to or "").strip()):
+                    d_from = d_from - timedelta(days=1)
+                else:
+                    d_from, d_to = d_to, d_from
             lbl_f = d_from.strftime("%Y-%m-%d %H:%M") if d_from else "начала"
             lbl_t = (d_to - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M") if d_to else "сейчас"
             return d_from, d_to, f"с {lbl_f} по {lbl_t}"
@@ -1349,14 +1401,27 @@ class ToolExecutor:
         return None, None, "последние сообщения"
 
     @staticmethod
-    def _text_matches(text: str, query: str, *, exact: bool = False, regex: bool = False, case_sensitive: bool = False) -> bool:
+    def _validate_safe_regex(pattern: str) -> str:
+        pat = str(pattern or "")
+        if len(pat) > 100:
+            raise ValueError("Регулярное выражение слишком длинное (макс. 100 символов)")
+        if _REDOS_NESTED_Q_RE.search(pat):
+            raise ValueError("Небезопасное регулярное выражение (вложенные квантификаторы или backreferences запрещены)")
+        return pat
+
+    @classmethod
+    def _text_matches(cls, text: str, query: str, *, exact: bool = False, regex: bool = False, case_sensitive: bool = False) -> bool:
         if not query:
             return True
-        hay = text or ""
+        hay = (text or "")[:1500]
         if regex:
+            try:
+                pat = cls._validate_safe_regex(query)
+            except ValueError:
+                return False
             flags = 0 if case_sensitive else re.I
             try:
-                return bool(re.search(query, hay, flags))
+                return bool(re.search(pat, hay, flags))
             except re.error:
                 return (query in hay) if case_sensitive else (query.lower() in hay.lower())
         if exact:
@@ -1388,6 +1453,8 @@ class ToolExecutor:
         lim = max(1, min(50, int(limit or 25)))
         mf = (media_filter or "all").lower()
         q_clean = (query or "").strip()
+        if regex and q_clean:
+            self._validate_safe_regex(q_clean)
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         start_ts = start_dt.timestamp() if start_dt else None
         end_ts = end_dt.timestamp() if end_dt else None
@@ -1538,32 +1605,38 @@ class ToolExecutor:
                     date_to=date_to,
                     limit=900 if has_time_filter else 500,
                 )
-                for r in reversed(scan_rows):
-                    mid = int(r["msg_id"])
-                    if mid in seen_ids:
-                        continue
-                    if not _media_ok(None, r.get("media_kind") or r.get("media_type") or ""):
-                        continue
-                    if not _sender_ok(int(r.get("sender_id") or 0), r.get("sender_name") or "", r.get("sender_username") or ""):
-                        continue
-                    hay_r = f"{r.get('text') or ''} {r.get('media_desc') or ''}"
-                    if q_clean and not self._text_matches(hay_r, q_clean, exact=exact, regex=regex, case_sensitive=case_sensitive):
-                        continue
-                    seen_ids.add(mid)
-                    results.append(
-                        {
-                            "msg_id": mid,
-                            "sender": r.get("sender_name") or str(r.get("sender_id")),
-                            "username": r.get("sender_username") or "",
-                            "text": (r.get("text") or "")[:320],
-                            "media_type": r.get("media_kind") or r.get("media_type") or "",
-                            "media_desc": (r.get("media_desc") or "")[:180],
-                            "ts": int(r.get("ts") or 0),
-                            "date_local": r.get("date_local") or "",
-                        }
-                    )
-                    if len(results) >= lim:
-                        break
+                def _scan_sync() -> list[dict[str, Any]]:
+                    found_local: list[dict[str, Any]] = []
+                    for r in reversed(scan_rows):
+                        mid = int(r["msg_id"])
+                        if mid in seen_ids:
+                            continue
+                        if not _media_ok(None, r.get("media_kind") or r.get("media_type") or ""):
+                            continue
+                        if not _sender_ok(int(r.get("sender_id") or 0), r.get("sender_name") or "", r.get("sender_username") or ""):
+                            continue
+                        hay_r = f"{r.get('text') or ''} {r.get('media_desc') or ''}"
+                        if q_clean and not self._text_matches(hay_r, q_clean, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                            continue
+                        seen_ids.add(mid)
+                        found_local.append(
+                            {
+                                "msg_id": mid,
+                                "sender": r.get("sender_name") or str(r.get("sender_id")),
+                                "username": r.get("sender_username") or "",
+                                "text": (r.get("text") or "")[:320],
+                                "media_type": r.get("media_kind") or r.get("media_type") or "",
+                                "media_desc": (r.get("media_desc") or "")[:180],
+                                "ts": int(r.get("ts") or 0),
+                                "date_local": r.get("date_local") or "",
+                            }
+                        )
+                        if len(results) + len(found_local) >= lim:
+                            break
+                    return found_local
+
+                extra_hits = await asyncio.wait_for(asyncio.to_thread(_scan_sync), timeout=1.5)
+                results.extend(extra_hits)
             except Exception as e:
                 log.debug("Range exact scan partial error: %s", e)
 
@@ -1704,6 +1777,9 @@ class ToolExecutor:
             cur_offset_date = None
             if reached_before or len(batch) < want:
                 break
+
+        if len(collected) >= max_total and (start_utc is not None or end_utc is not None):
+            label = f"{label} [обрезано до {len(collected)} новейших]"
 
         media_descs: dict[int, str] = {}
         try:
@@ -2132,13 +2208,13 @@ class ToolExecutor:
         if not clean:
             return {"ok": False, "error": "Пустой факт"}
         uid, dname, uname = await self._resolve_user(target)
-        d = await self.ctx.db.get_dossier(uid)
+        d = await self.ctx.db.get_dossier(uid, chat_id=self.ctx.chat_id)
         old = list((d or {}).get("facts") or [])
         facts = merge_facts(old, [clean], limit=14)
         if facts == old:
             return {"ok": True, "user_id": uid, "name": dname, "facts_count": len(facts), "note": "такой факт уже есть"}
         # Keep the dossier counter (don't reset auto-update cadence) while saving
-        await self.ctx.db.save_dossier_facts(uid, facts, dname, uname, reset_counter=False)
+        await self.ctx.db.save_dossier_facts(uid, facts, dname, uname, reset_counter=False, chat_id=self.ctx.chat_id)
         return {"ok": True, "user_id": uid, "name": dname, "facts_count": len(facts)}
 
     async def _detect_media_meta(self, msg) -> tuple[str, str, str]:
@@ -2266,8 +2342,10 @@ class ToolExecutor:
         fp = Path(item["file_path"])
         if not fp.is_file():
             return {"ok": False, "error": "Файл на диске отсутствует"}
-        self._consume_media_send()
         kind = item.get("media_kind") or "document"
+        if kind in ("photo", "sticker", "gif") and not self.ctx.chat.get("allow_nsfw", 0):
+            await self._assert_media_safe(fp.read_bytes(), mime=item.get("mime_type") or "", label=f"saved #{media_id}")
+        self._consume_media_send()
         action = "record-audio" if kind == "voice" else ("video" if kind in ("video", "gif") else "photo")
         sent_id = await self.ctx.sender.send_file_safe(
             self.ctx.client,
@@ -2290,6 +2368,7 @@ class ToolExecutor:
         c = self.ctx
         args = args if isinstance(args, dict) else {}
         if method == "web_search":
+            self._consume_rpc_budget("web", non_owner_max=6)
             return await self._do_web_search(
                 str(args.get("query") or ""),
                 topic=str(args.get("topic") or "general"),
@@ -2299,6 +2378,7 @@ class ToolExecutor:
                 include_images=bool(args.get("include_images", False)),
             )
         if method == "web_image_search":
+            self._consume_rpc_budget("web", non_owner_max=6)
             return await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
         if method == "web_inspect_image":
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
@@ -2346,6 +2426,7 @@ class ToolExecutor:
                 after=int(args.get("after") or 6),
             )
         if method == "chat_semantic_search":
+            self._consume_rpc_budget("semantic", non_owner_max=2)
             return await self._do_chat_ant_search(
                 str(args.get("query") or ""),
                 int(args.get("limit") or 400),
@@ -2356,9 +2437,11 @@ class ToolExecutor:
             )
 
         if method == "vision":
+            self._consume_rpc_budget("vision", non_owner_max=5)
             return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
 
         if method == "llm":
+            self._consume_rpc_budget("llm", non_owner_max=5)
             # Model choice from untrusted sandbox code is honoured only for the owner (cost control)
             req_mdl = str(args.get("model") or "").strip() if c.is_owner else ""
             mdl = req_mdl or c.chat.get("aux_model_override") or await c.db.get_setting(
@@ -2457,6 +2540,8 @@ class ToolExecutor:
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Голосовые выключены в этом чате")
+            if not is_voice and not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(data, label=f"repl:{fp.name}")
             self._consume_media_send()
             bio = io.BytesIO(data)
             bio.name = _safe_fname(fp.name, "file.bin")
@@ -2511,6 +2596,8 @@ class ToolExecutor:
             m = await c.client.get_messages(c.chat_id, ids=mid)
             if not m or getattr(m, "sender_id", None) != me.id:
                 raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
+            if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
+                raise PermissionError("Редактировать старые сообщения (>30 мин) может только владелец")
             edit_html, edit_pm = render_telegram_html(new_txt)
             await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
             await c.db.update_message_text(c.chat_id, mid, new_txt)
@@ -2546,7 +2633,7 @@ class ToolExecutor:
                 correct = [ci]
             expl = str(args.get("explanation") or "").strip()[:200] or None
             media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl)
-            sent_msg = await c.client.send_file(c.chat_id, media_poll, reply_to=c.msg_id)
+            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=c.msg_id))
             sent_id = sent_msg.id if sent_msg else None
             await self._record_bot_media(sent_id, "poll", f"Опрос: {q_txt} ({', '.join(raw_opts[:4])})", caption=q_txt)
             c.sent_media_in_turn = True
@@ -2557,17 +2644,18 @@ class ToolExecutor:
             if len(raw_paths) < 2:
                 raise ValueError("Для альбома нужно 2..4 файла в /workspace")
             cap = str(args.get("caption") or "").strip()[:1000] or None
-            self._consume_media_send()
             bios: list[io.BytesIO] = []
             names: list[str] = []
             for rp in raw_paths:
                 fp, data = self._read_ws_file(rp)
+                if not c.chat.get("allow_nsfw", 0):
+                    await self._assert_media_safe(data, label=f"album:{fp.name}")
                 b = io.BytesIO(data)
                 b.name = _safe_fname(fp.name, "img.png")
                 bios.append(b)
                 names.append(b.name)
-            sent = await c.client.send_file(c.chat_id, bios, caption=cap, reply_to=c.msg_id)
-            ids = [m.id for m in (sent if isinstance(sent, list) else [sent]) if m]
+            self._consume_media_send()
+            ids = await c.sender.send_album_safe(c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id)
             if ids:
                 await self._record_bot_media(ids[-1], "photo", f"Альбом ({len(ids)} фото: {', '.join(names)})", caption=cap or "")
             c.sent_media_in_turn = True
@@ -2579,7 +2667,7 @@ class ToolExecutor:
             if em not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
                 em = "🎲"
             self._consume_media_send()
-            sent = await c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=c.msg_id)
+            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=c.msg_id))
             val = getattr(getattr(sent, "media", None), "value", None)
             sent_id = sent.id if sent else None
             await self._record_bot_media(sent_id, "dice", f"{em} выпало {val}", caption="")
@@ -2740,11 +2828,17 @@ class ToolExecutor:
             }
 
         if method == "fetch_file":
+            self._consume_rpc_budget("web", non_owner_max=6)
             url = str(args.get("url") or "").strip()
+            bad_u, reason_u = is_unsafe_web_query_or_url(url)
+            if bad_u:
+                raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_u}).")
             ir = await safe_get(url, max_bytes=15 * 1024 * 1024, timeout=22.0)
             ir.raise_for_status()
             if ir.truncated:
                 raise RuntimeError("Файл превышает лимит 15 МБ")
+            if self._sniff_img_bytes(ir.content)[0]:
+                await self._assert_media_safe(ir.content, mime=ir.content_type, label=f"fetch:{url[:70]}")
             ext = mimetypes.guess_extension(ir.content_type) or ".bin"
             if ir.content_type == "image/jpeg":
                 ext = ".jpg"
@@ -2809,9 +2903,12 @@ class ToolExecutor:
             about = str(args.get("about") or "").strip()[:240]
             if not about:
                 raise ValueError("Пустое описание напоминания")
-            delay = max(5, min(7 * 24 * 60, int(args.get("delay_minutes") or 60)))
+            pending = await c.db.count_pending_agenda(c.chat_id)
+            if pending >= 8:
+                raise RuntimeError("В этом чате уже максимум запланированных напоминаний (8)")
+            delay = max(15, min(2880, int(args.get("delay_minutes") or 60)))
             t_user = str(args.get("target_user") or c.sender_name).strip()[:64]
-            aid = await c.db.add_agenda_item(c.chat_id, target_user=t_user, about=about, due_at=time.time() + delay * 60)
+            aid = await c.db.create_agenda_item(c.chat_id, t_user, about, time.time() + delay * 60)
             return {"ok": True, "id": aid, "due_in_minutes": delay}
 
         if method == "manage_self_settings":
@@ -2843,7 +2940,7 @@ class ToolExecutor:
 
         if method == "get_dossier":
             uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
-            d = await c.db.get_dossier(uid)
+            d = await c.db.get_dossier(uid, chat_id=c.chat_id)
             if not d:
                 return {"user_id": uid, "display_name": dname, "username": uname, "facts": []}
             return {k: d.get(k) for k in ("user_id", "display_name", "username", "facts", "rapport", "annoyance")}
@@ -2864,6 +2961,7 @@ class ToolExecutor:
                 ext = _safe_fname(src_fp.suffix.lstrip(".").lower(), "jpg")[:5]
                 if ext not in ("jpg", "jpeg", "png", "webp"):
                     raise ValueError("Картинка для памяти должна быть jpg/png/webp")
+                await self._assert_media_safe(data, label=f"lore:{slug}")
                 fdir = c.settings.db_path.parent / "fandom"
                 fdir.mkdir(parents=True, exist_ok=True)
                 dst = fdir / f"{slug}.{ext}"
@@ -2879,7 +2977,7 @@ class ToolExecutor:
                 "media": await c.db.search_media_vault(q, limit=6, chat_id=c.chat_id),
                 "dossiers": [
                     {k: d.get(k) for k in ("user_id", "display_name", "username", "facts")}
-                    for d in await c.db.search_dossiers(q, limit=5)
+                    for d in await c.db.search_dossiers(q, limit=5, chat_id=c.chat_id)
                 ],
             }
 
@@ -2901,8 +2999,13 @@ class ToolExecutor:
         c = self.ctx
         if not c.chat.get("allow_reactions", 1):
             return "Реакции выключены в этом чате."
+        self._consume_rpc_budget("react", non_owner_max=3, owner_max=5)
         em = (emoji or "👍").strip()[:8] or "👍"
-        await c.client(SendReactionRequest(peer=c.chat_id, msg_id=int(msg_id or c.msg_id), reaction=[ReactionEmoji(emoticon=em)]))
+        mid = int(msg_id or c.msg_id)
+        await c.sender.run_action_safe(
+            c.chat_id,
+            lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)])),
+        )
         return f"Реакция {em} поставлена."
 
     async def _do_delete_my_messages(
@@ -2923,9 +3026,6 @@ class ToolExecutor:
             if not m or getattr(m, "sender_id", None) != me.id:
                 return False
             if c.is_owner:
-                return True
-            age_sec = (now - m.date.timestamp()) if getattr(m, "date", None) else 0
-            if age_sec <= 900:
                 return True
             if m.reply_to and m.reply_to.reply_to_msg_id:
                 parent = await c.db.get_message_by_id(c.chat_id, int(m.reply_to.reply_to_msg_id))
@@ -3111,7 +3211,7 @@ class ToolExecutor:
             uid, un = await _resolve_any_target(target)
             if not uid:
                 raise ValueError("Не удалось найти участника для сброса лимитов")
-            await c.db.reset_user_usage(today_str(), c.chat_id, uid)
+            await c.db.reset_user_daily_usage(today_str(), c.chat_id, uid)
             await c.db.log_audit("reset_limits", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Reset limits uid={uid}")
             return {"ok": True, "scope": "user", "user_id": uid}
 
@@ -3505,7 +3605,7 @@ class ToolExecutor:
                 q = str(args.get("query") or "")
                 lore = await c.db.search_lore(q, limit=5, chat_id=c.chat_id)
                 media = await c.db.search_media_vault(q, limit=5, chat_id=c.chat_id)
-                doss = await c.db.search_dossiers(q, limit=5)
+                doss = await c.db.search_dossiers(q, limit=5, chat_id=c.chat_id)
                 blocks = []
                 if lore:
                     blocks.append("ЛОР / ЗАМЕТКИ:\n" + "\n".join(f"• {r['title']}: {r['content']}" for r in lore))

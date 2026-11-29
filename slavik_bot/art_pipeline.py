@@ -17,7 +17,7 @@ from telethon import TelegramClient
 from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
-from .llm import LLMClient, is_nsfw_prompt
+from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 
@@ -214,11 +214,21 @@ class ArtPipeline:
         if best_score >= 0.72 and best_hit:
             return best_hit
 
-        # 3. Fallback: user_dossiers
+        # 3. Fallback: user_dossiers ONLY if that user actually belongs to THIS chat!
         try:
             d = await self.db.find_dossier_by_name(q)
             if d:
-                return int(d["user_id"]), d.get("display_name") or q, d.get("username") or ""
+                cand_uid = int(d["user_id"])
+                recent_chat = await self.db.get_recent_messages(chat_id, limit=500)
+                in_chat = any(int(m.get("sender_id") or 0) == cand_uid for m in recent_chat)
+                if not in_chat:
+                    try:
+                        await client.get_permissions(chat_id, cand_uid)
+                        in_chat = True
+                    except Exception:
+                        in_chat = False
+                if in_chat:
+                    return cand_uid, d.get("display_name") or q, d.get("username") or ""
         except Exception:
             pass
         return None
@@ -243,14 +253,21 @@ class ArtPipeline:
                 imgs = r.json().get("images") or []
             out: list[tuple[bytes, str]] = []
             for u in imgs[:6]:
-                url = u.get("url") if isinstance(u, dict) else str(u)
+                url = str(u.get("url") if isinstance(u, dict) else u or "").strip()
+                bad_u, _ = is_unsafe_web_query_or_url(url)
+                if bad_u:
+                    continue
                 try:
                     # Image URLs come from arbitrary web pages: fetch through the SSRF guard
-                    ir = await safe_get(str(url or ""), max_bytes=4_500_000, timeout=10.0)
+                    ir = await safe_get(url, max_bytes=4_500_000, timeout=10.0)
                 except Exception:
                     continue
                 ct = ir.content_type
                 if ir.is_success and not ir.truncated and ct in ("image/jpeg", "image/png", "image/webp") and len(ir.content) > 4000:
+                    v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
+                    if not v_ref.get("safe"):
+                        log.warning("Blocked unsafe web reference image %s (%s)", url[:80], v_ref.get("category"))
+                        continue
                     out.append((ir.content, ct))
                     if len(out) >= limit:
                         break
@@ -307,7 +324,7 @@ class ArtPipeline:
                 model=aux_model,
                 temperature=0.35,
                 reasoning_effort="none",
-                max_tokens=450,
+                max_tokens=900,
                 session_key="prompt_master",
             )
             m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
@@ -419,7 +436,7 @@ class ArtPipeline:
             if not allow_nsfw and is_nsfw_prompt(job.raw_request + " " + direct_prompt):
                 raise ValueError("Запрос заблокирован NSFW-фильтром этого чата")
 
-            lore_rows = await self.db.list_lore()
+            lore_rows = await self.db.list_lore_for_chat(int(job.chat_id))
             roster = await self._get_chat_roster(client, job.chat_id, limit=25)
             roster_lines = [
                 f"{r['name']}{(' (@' + r['username'] + ')') if r.get('username') else ''}"
@@ -457,16 +474,24 @@ class ArtPipeline:
             # 2. Mentioned chat participants' avatars (supports Cyrillic translit, Russian declensions & live Telegram roster!)
             all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
 
-            # Auto-detect mentioned roster members in raw_request if prompt explicitly mentions avatars/memes about someone
-            if len(all_pnames) < 4:
-                req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{3,}", job.raw_request or "")
+            # Auto-detect mentioned roster members ONLY when prompt mentions avatars/memes/participants or uses @username / strong match
+            req_low = (job.raw_request or "").lower()
+            has_av_cue = bool(re.search(r"(ав[ауойы]|аватар|мем\s+про|про\s+|участник|портрет|@\w+)", req_low))
+            if len(all_pnames) < 4 and has_av_cue:
+                req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{4,}", job.raw_request or "")
+                _stop_art = {
+                    "славик", "славика", "мем", "арт", "аву", "авой", "аватар", "аватарку",
+                    "про", "его", "него", "вопросы", "нужно", "сказать", "нарисуй", "сгенерируй",
+                    "сделай", "кота", "котик", "кот", "мафия", "совет", "стиле", "нуар", "комикс",
+                }
                 for r_item in roster:
                     if int(r_item["user_id"]) in seen_uids:
                         continue
                     for tok in req_tokens:
-                        if tok.lower() in ("славик", "славика", "мем", "арт", "аву", "авой", "аватар", "аватарку", "про", "его", "него", "вопросы", "нужно", "сказать", "нарисуй", "сгенерируй"):
+                        if tok.lower().lstrip("@") in _stop_art:
                             continue
-                        if name_match_score(tok, r_item["name"], r_item.get("username") or "") >= 0.82:
+                        thr = 0.84 if tok.startswith("@") else 0.88
+                        if name_match_score(tok, r_item["name"], r_item.get("username") or "") >= thr:
                             if r_item["name"] not in all_pnames:
                                 all_pnames.append(r_item["name"])
                             break
@@ -564,6 +589,11 @@ class ArtPipeline:
             ext = "png" if "png" in mime else "jpg"
             bio = io.BytesIO(img_bytes)
             bio.name = f"slavik_art_{job.job_id}.{ext}"
+            # Fail-closed safety gate on generated art before posting in SFW chats (H2)
+            if not allow_nsfw:
+                v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
+                if not v_gen.get("safe"):
+                    raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
             sent_id = await self.sender.send_file_safe(
                 client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
             )
@@ -627,7 +657,7 @@ class ArtPipeline:
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         if not allow_nsfw and is_nsfw_prompt(raw_request):
             raise ValueError("Запрос заблокирован NSFW-фильтром")
-        lore_rows = await self.db.list_lore()
+        lore_rows = await self.db.list_lore_for_chat(int(chat.get('chat_id') or 0))
         if use_prompt_master:
             plan = await self.run_prompt_master(raw_request, chat, user_name, [r["title"] for r in lore_rows])
         else:
@@ -654,4 +684,8 @@ class ArtPipeline:
                     img_bytes, mime = await self.llm.generate_image(f"{prompt}\nImportant fix: {hint}", ref_images=ref_images, model=img_model)
                 except Exception:
                     pass
+        if not allow_nsfw:
+            v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
+            if not v_gen.get("safe"):
+                raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
         return img_bytes, mime
