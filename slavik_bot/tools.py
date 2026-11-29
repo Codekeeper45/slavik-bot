@@ -957,30 +957,75 @@ class ToolExecutor:
         )
         return (res.get("content") or "Ничего не найдено").strip()
 
+    async def _is_user_in_current_chat(self, uid: int) -> bool:
+        if uid == self.ctx.sender_id or self.ctx.is_owner:
+            return True
+        recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=250)
+        if any(int(m.get("sender_id") or 0) == uid for m in recent):
+            return True
+        try:
+            await self.ctx.client.get_permissions(self.ctx.chat_id, uid)
+            return True
+        except Exception:
+            return False
+
     async def _resolve_user(self, target: str | int) -> tuple[int, str, str]:
-        """Resolve 'sender', integer user_id, @username, or display_name -> (user_id, display_name, username)."""
+        """Resolve 'sender', 'replied', user_id, @username, or display_name strictly within THIS chat."""
         t_str = str(target or "").strip()
         if not t_str or t_str.lower() in ("sender", "me", "author", "текущий"):
             return self.ctx.sender_id, self.ctx.sender_name, self.ctx.sender_username
+
+        if t_str.lower() in ("replied", "reply", "parent", "реплай"):
+            cur = await self.ctx.client.get_messages(self.ctx.chat_id, ids=self.ctx.msg_id)
+            if cur and cur.reply_to and cur.reply_to.reply_to_msg_id:
+                rep = await self.ctx.client.get_messages(self.ctx.chat_id, ids=int(cur.reply_to.reply_to_msg_id))
+                if rep and rep.sender_id:
+                    snd = await rep.get_sender()
+                    nm = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() or str(rep.sender_id)
+                    return int(rep.sender_id), nm, getattr(snd, "username", "") or ""
+            raise ValueError("В текущем сообщении нет реплая на участника")
+
         if t_str.isdigit():
             uid = int(t_str)
+            if not await self._is_user_in_current_chat(uid):
+                raise PermissionError("Этот пользователь не найден в текущем чате")
             d = await self.ctx.db.get_dossier(uid)
             if d:
                 return uid, d.get("display_name") or str(uid), d.get("username") or ""
-            return uid, str(uid), ""
-        d = await self.ctx.db.find_dossier_by_name(t_str)
-        if d:
-            return int(d["user_id"]), d.get("display_name") or t_str, d.get("username") or ""
-        # Fallback: inspect recent messages in this chat
+            try:
+                u = await self.ctx.client.get_entity(uid)
+                nm = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip() or str(uid)
+                return uid, nm, getattr(u, "username", "") or ""
+            except Exception:
+                return uid, str(uid), ""
+
         low = t_str.lstrip("@").lower()
-        recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=150)
+        # 1. Search recent messages in THIS chat first (always chat-scoped!)
+        recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=250)
         for m in reversed(recent):
             if m.get("is_bot"):
                 continue
             sn = (m.get("sender_name") or "").lower()
             su = (m.get("sender_username") or "").lower()
-            if low in sn or (su and low == su):
+            if (su and low == su) or (low and low in sn):
                 return int(m["sender_id"]), m.get("sender_name") or t_str, m.get("sender_username") or ""
+
+        # 2. Live search among Telegram participants of THIS chat (works even before they speak!)
+        try:
+            parts = await self.ctx.client.get_participants(self.ctx.chat_id, search=t_str.lstrip("@"), limit=10)
+            for u in (parts or []):
+                un = (getattr(u, "username", "") or "").lower()
+                fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+                if (un and un == low) or (low in fn.lower()) or len(parts) == 1:
+                    return int(u.id), fn or str(u.id), getattr(u, "username", "") or ""
+        except Exception:
+            pass
+
+        # 3. Dossier lookup only if the matched user belongs to THIS chat
+        d = await self.ctx.db.find_dossier_by_name(t_str)
+        if d and await self._is_user_in_current_chat(int(d["user_id"])):
+            return int(d["user_id"]), d.get("display_name") or t_str, d.get("username") or ""
+
         raise ValueError(f"Участник '{target}' не найден в этом чате")
 
     async def _do_remember_user(self, target: str | int, fact: str) -> dict[str, Any]:
@@ -1543,10 +1588,26 @@ class ToolExecutor:
         if method == "get_user_info":
             uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
             bio = ""
+            is_premium = False
+            is_bot = False
+            has_avatar = False
+            status_name = ""
             try:
                 from telethon.tl.functions.users import GetFullUserRequest
                 fu = await c.client(GetFullUserRequest(uid))
                 bio = (getattr(fu.full_user, "about", "") or "")[:400]
+                u_obj = next((u for u in (getattr(fu, "users", None) or []) if int(u.id) == uid), None)
+                if u_obj:
+                    is_premium = bool(getattr(u_obj, "premium", False))
+                    is_bot = bool(getattr(u_obj, "bot", False))
+                    has_avatar = bool(getattr(u_obj, "photo", None))
+                    st = getattr(u_obj, "status", None)
+                    status_name = type(st).__name__.replace("UserStatus", "").lower() if st else ""
+                    fn = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip()
+                    if fn:
+                        dname = fn
+                    if getattr(u_obj, "username", None):
+                        uname = u_obj.username
             except Exception:
                 pass
             dos = await c.db.get_dossier(uid) or {}
@@ -1556,6 +1617,10 @@ class ToolExecutor:
                 "display_name": dname,
                 "username": uname,
                 "bio": bio,
+                "is_premium": is_premium,
+                "is_bot": is_bot,
+                "has_avatar": has_avatar,
+                "status": status_name,
                 "facts": dos.get("facts") or [],
                 "rapport": dos.get("rapport", 0),
                 "annoyance": dos.get("annoyance", 0),
