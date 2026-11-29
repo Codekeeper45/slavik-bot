@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 import httpx
 from telethon import TelegramClient
-from telethon.errors import FileReferenceExpiredError
+from telethon.errors import FileReferenceExpiredError, FloodWaitError
 from telethon.tl.functions.messages import GetStickerSetRequest, SendReactionRequest
 from telethon.tl.types import (
     DocumentAttributeAnimated,
@@ -157,8 +157,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Переменные и файлы в /workspace сохраняются между запусками. "
                 "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, imageio, ffmpeg, csv, json, sqlite3, math, statistics. "
                 "Глобальные функции SDK (строго внутри текущего чата CHAT_ID): "
-                "ЧАТ (чтение): chat_recent(limit=50, offset_id=0), chat_history_by_date(period='yesterday', date_from='', date_to='', max_messages=800), chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
-                "chat_search(...), chat_context(msg_id), chat_semantic_search(query), hybrid_search(query, kinds=None, limit=10), download_chat_media(msg_id), download_avatar(user_ref). "
+                "ЧАТ (чтение — ВСЯ история Telegram от #1 до сейчас): chat_oldest(limit=30, after_id=0, sender=''), chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='') [до 5000 параллельно!], chat_history_by_date(period='yesterday', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='') [до 5000!], chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
+                "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False, date_from='', date_to='', period='', exact=False, regex=False) [до 2000 совпадений!], chat_context(msg_id, before=10, after=10), chat_semantic_search(query, limit=600), hybrid_search(query, kinds=None, limit=10), download_chat_media(msg_id), download_avatar(user_ref). "
                 "ЧАТ (действия и стикеры/GIF): make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True), send_sticker_file(path), video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4, top_text='', bottom_text=''), "
                 "send_message(text, reply_to=None, quote_text=''), send_quote(...), edit_my_message(msg_id, text), delete_my_message(msg_ids=None, last_n=1), "
                 "send_photo(path, caption=''), send_album(paths, caption=''), send_file(path, caption=''), send_voice(text), "
@@ -320,7 +320,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fish_voice_select",
-            "description": "Переключить голос (voice_id Fish Audio или 'edge') для этого чата (только по просьбе владельца владельца).",
+            "description": "Переключить голос (voice_id Fish Audio или 'edge') для этого чата (только по просьбе владельца Owner).",
             "parameters": {
                 "type": "object",
                 "properties": {"voice_id": {"type": "string"}},
@@ -423,9 +423,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "reply_to_message",
+            "description": (
+                "Отправить ответ Славика ПРЯМЫМ Telegram-реплаем на КОНКРЕТНОЕ сообщение другого участника или найденное старое сообщение "
+                "(НЕ на сообщение того, кто попросил!). "
+                "ОБЯЗАТЕЛЬНО используй этот инструмент (или [reply #msg_id] в начале ответа), когда тебя просят «сделай реплай Васе», "
+                "«ответь этому челу», «дай реплай на первое сообщение чата», «передай ему реплаем»! "
+                "Укажи message_id (число #msg_id ИЛИ 'replied' если просящий сам ответил реплаем на нужного человека) ИЛИ target_user (имя/@username — сам найдёт его последнее сообщение). "
+                "После успешного вызова НЕ повторяй этот ответ и НЕ пиши «Готово, ответил» в финальном ответе!"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": ["integer", "string"],
+                        "description": "Точный #msg_id целевого сообщения ИЛИ строка 'replied' (взять сообщение, на которое ответил реплаем автор просьбы).",
+                    },
+                    "target_user": {
+                        "type": "string",
+                        "description": "Опционально (если message_id неизвестен): имя или @username участника — автоматически найдёт его последнее сообщение в чате и ответит реплаем именно ему!",
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Текст ответа Славика для этого реплая (поддерживает || и кликабельные ссылки [текст](#msg_id)).",
+                    },
+                    "quote_text": {
+                        "type": "string",
+                        "description": "Опционально: точная короткая цитата (3–12 слов) из целевого сообщения для нативного выделения.",
+                    },
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "delete_my_message",
             "description": (
-                "Удалить СВОИ собственные сообщения Славика в текущем чате по просьбе владельца или участника "
+                "Удалить СВОИ собственные сообщения Славика в текущем чате по просьбе Owner или участника "
                 "(например «славик удали это», «убери своё прошлое сообщение», «сотри кринж»). "
                 "Удаляет ТОЛЬКО сообщения самого Славика, чужие никогда не трогает."
             ),
@@ -456,7 +492,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "manage_self_settings",
             "description": (
                 "Управление чёрным списком (игнор-листом) и собственными настройками Славика (текущего чата и глобальными). "
-                "ДОСТУПНО СТРОГО ТОЛЬКО ПО ПРОСЬБЕ ВЛАДЕЛЬЦА (владельца, проверка по Telegram user_id в коде — для остальных участников всегда отказ)."
+                "ДОСТУПНО СТРОГО ТОЛЬКО ПО ПРОСЬБЕ ВЛАДЕЛЬЦА (Owner, проверка по Telegram user_id в коде — для остальных участников всегда отказ)."
             ),
             "parameters": {
                 "type": "object",
@@ -489,15 +525,54 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
-    # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE) ----
+    # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE + FULL-HISTORY ENGINE) ----
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_read_history",
+            "description": (
+                "Прямое чтение ЛЮБОГО участка реальной истории этого чата прямо из Telegram (от самого первого сообщения #1 до сейчас, "
+                "за любые месяцы/годы назад!). "
+                "Используй mode='oldest' чтобы МГНОВЕННО найти САМОЕ ПЕРВОЕ сообщение чата или первые сообщения после after_id/date_from! "
+                "Используй mode='latest' чтобы собрать последние N сообщений; mode='range' для дат/окна (order='oldest'|'newest', before_id/after_id, sender); "
+                "mode='message' чтобы прочитать конкретное сообщение #message_id."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["oldest", "latest", "range", "message"],
+                        "description": "'oldest' — самые первые сообщения чата с #1 (или от date_from/after_id вперёд); 'latest' — последние N; 'range' — по датам/ID; 'message' — одно сообщение #message_id.",
+                        "default": "oldest",
+                    },
+                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (1–150, по умолчанию 30).", "default": 30},
+                    "order": {
+                        "type": "string",
+                        "enum": ["oldest", "newest"],
+                        "description": "Для mode='range': 'oldest' — читать от date_from/after_id ВПЕРЁД (с ранних), 'newest' — от date_to/before_id НАЗАД (со свежих).",
+                    },
+                    "message_id": {"type": "integer", "description": "Для mode='message': точный #msg_id."},
+                    "after_id": {"type": "integer", "description": "Читать сообщения НОВЕЕ этого #msg_id (min_id)."},
+                    "before_id": {"type": "integer", "description": "Читать сообщения СТАРШЕ этого #msg_id (offset_id)."},
+                    "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'DD.MM.YYYY'."},
+                    "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
+                    "period": {"type": "string", "description": "Быстрый пресет: 'today', 'yesterday', 'last_24h', 'last_7d', 'YYYY-MM-DD'."},
+                    "sender": {"type": "string", "description": "Опционально: фильтр по участнику (имя / @username)."},
+                    "include_service": {"type": "boolean", "description": "Включать ли служебные события (создание чата, смена фото и т.п.).", "default": False},
+                },
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "chat_search",
             "description": (
-                "Точный и глубокий поиск по ВСЕЙ реальной истории Telegram этого чата (вплоть до #1, включая месяцы ДО твоего добавления!). "
-                "Поддерживает: мульти-поиск сразу по нескольким словоформам/синонимам (queries=[...]), пагинацию вглубь истории (before_id), "
-                "временные промежутки (date_from / date_to / period), точное совпадение (exact=true), regex, фильтр по автору и медиа (media_filter='photo' идеален для постов-угадаек с картинками!)."
+                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (вплоть до #1, за все месяцы и годы!). "
+                "Поддерживает: мульти-поиск сразу по нескольким словоформам/синонимам (queries=[...]), "
+                "глубокий проход по ВСЕЙ истории с авто-пагинацией и точной статистикой по уникальным авторам (deep=true — для вопросов «за всё время», «все угадайки», «сколько людей»), "
+                "поиск с САМЫХ РАННИХ сообщений (reverse=true), пагинацию (before_id / min_id), даты (date_from/date_to/period), exact, regex, фильтр по автору и медиа (media_filter='photo')."
             ),
             "parameters": {
                 "type": "object",
@@ -507,7 +582,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "array", "items": {"type": "string"},
                         "description": "Список до 5 синонимов/словоформ для полного охвата всей истории за 1 вызов (напр. ['угадайка', 'угадайку', 'угадайте', 'найди общее', 'что общего']).",
                     },
-                    "before_id": {"type": "integer", "description": "Пагинация вглубь: искать только сообщения СТАРШЕ этого #msg_id, чтобы докопаться до самого начала чата."},
+                    "deep": {
+                        "type": "boolean",
+                        "description": "Ставь true для вопросов «за всё время / сколько всего / найди абсолютно все»: пролистывает ВСЮ историю (до 1500 совпадений), считает точную статистику по уникальным авторам и даёт охват от самых первых до последних!",
+                        "default": False,
+                    },
+                    "reverse": {
+                        "type": "boolean",
+                        "description": "Если true — искать и возвращать начиная с САМЫХ СТАРЫХ сообщений (от начала чата вперёд).",
+                        "default": False,
+                    },
+                    "before_id": {"type": "integer", "description": "Пагинация вглубь: искать только сообщения СТАРШЕ этого #msg_id."},
+                    "min_id": {"type": "integer", "description": "Нижняя граница: искать только сообщения НОВЕЕ этого #msg_id."},
                     "sender": {"type": "string", "description": "Опционально: имя, кириллическое имя/падеж или @username автора."},
                     "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM', 'DD.MM.YYYY' или 'yesterday'/'today'."},
                     "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'now'."},
@@ -520,7 +606,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "enum": ["all", "photo", "document", "voice", "video"],
                         "description": "Фильтр медиа: all (по умолчанию), photo, document, voice, video.",
                     },
-                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (до 120, по умолчанию 30; для обзора ВСЕЙ истории ставь 80–120)."},
+                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть в выдачу (по умолчанию 40, до 150; при deep=true сканирует до 1500!)."},
                 },
             },
         },
@@ -529,13 +615,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "Прочитать сообщения ДО и ПОСЛЕ конкретного #message_id в этом чате, чтобы восстановить полный контекст спора/разговора.",
+            "description": "Прочитать реальные сообщения ДО и ПОСЛЕ конкретного #message_id в этом чате (работает даже при удалённых сообщениях + подтягивает родителя реплая!), чтобы восстановить полный контекст спора/разговора.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer", "description": "#id сообщения в чате."},
-                    "before": {"type": "integer", "description": "Сообщений ДО (1-15, по умолчанию 6)."},
-                    "after": {"type": "integer", "description": "Сообщений ПОСЛЕ (1-15, по умолчанию 6)."},
+                    "before": {"type": "integer", "description": "Сообщений ДО (1-30, по умолчанию 8)."},
+                    "after": {"type": "integer", "description": "Сообщений ПОСЛЕ (1-30, по умолчанию 8)."},
                 },
                 "required": ["message_id"],
             },
@@ -561,9 +647,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_ant_search",
             "description": (
-                "Умный поисковый разведчик (Scout на базе Gemini Decision 1 + deep-извлечение): "
-                "молниеносно пробегает до 1000 сообщений реальной истории Telegram (включая ДО твоего добавления!), "
-                "находит самые релевантные куски по смыслу с калиброванной оценкой вероятности и достаёт точные #msg_id, время и цитаты! "
+                "Умный поисковый разведчик (Scout на базе Gemini Decision 1 + векторная память + серверные кандидаты по ВСЕЙ истории!): "
+                "пробегает до 1500 последних сообщений + подмешивает давние совпадения за месяцы/годы из всей истории чата, "
+                "находит самые релевантные куски по смыслу и достаёт точные #msg_id, время и цитаты! "
                 "Поддерживает любые диапазоны дат (date_from / date_to), пресеты (period) и фильтр по автору (sender)."
             ),
             "parameters": {
@@ -578,7 +664,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
                     "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
                     "sender": {"type": "string", "description": "Опционально: сузить поиск до конкретного участника (имя / кириллица / @username)."},
-                    "limit": {"type": "integer", "description": "Глубина сканирования сообщений (по умолчанию 400, макс 1000)."},
+                    "limit": {"type": "integer", "description": "Глубина сканирования сообщений (по умолчанию 600, макс 1500)."},
                 },
                 "required": ["query"],
             },
@@ -667,8 +753,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "focus": {"type": "string", "description": "Опционально: фокус/тема, на которой сфокусировать сводку (подключает Gemini Decision 1)."},
                     "limit": {
                         "type": "integer",
-                        "description": "Сколько сообщений читать (для recent: 30..400, для диапазонов дат: до 1000).",
-                        "default": 120,
+                        "description": "Сколько сообщений читать (для recent: 30..1000, для диапазонов дат: до 3000 параллельно!).",
+                        "default": 200,
                     },
                 },
             },
@@ -866,7 +952,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "propose_skill",
             "description": (
                 "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик нового скилла "
-                "(появится в Meta Astryx UI на одобрение владельцу владельцу)."
+                "(появится в Meta Astryx UI на одобрение владельцу Owner)."
             ),
             "parameters": {
                 "type": "object",
@@ -1093,6 +1179,7 @@ class ToolContext:
     sender_username: str = ""
     is_dm: bool = False
     sent_media_in_turn: bool = False
+    replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
     media_sends_in_turn: int = 0
@@ -1767,10 +1854,14 @@ class ToolExecutor:
         query: str = "",
         sender: str = "",
         media_filter: str = "all",
-        limit: int = 30,
+        limit: int = 40,
         *,
         queries: Optional[list[str]] = None,
         before_id: int = 0,
+        min_id: int = 0,
+        reverse: bool = False,
+        deep: bool = False,
+        max_return: int = 0,
         date_from: str = "",
         date_to: str = "",
         period: str = "",
@@ -1778,10 +1869,13 @@ class ToolExecutor:
         case_sensitive: bool = False,
         regex: bool = False,
     ) -> list[dict[str, Any]]:
-        lim = max(1, min(120, int(limit or 30)))
+        hard_cap = 2000 if (deep or max_return > 150) else 200
+        lim = max(1, min(hard_cap, int(limit or 40)))
+        scan_cap = max(lim, 1500) if deep else lim
         mf = (media_filter or "all").lower()
         q_clean = (query or "").strip()
         bid = max(0, int(before_id or 0))
+        mid_floor = max(0, int(min_id or 0))
         if regex and q_clean:
             self._validate_safe_regex(q_clean)
 
@@ -1819,6 +1913,7 @@ class ToolExecutor:
 
         results: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
+        sender_cache: dict[int, tuple[str, str]] = {}
 
         def _sender_ok(sid: int, sname: str, suname: str) -> bool:
             if not sender.strip():
@@ -1848,13 +1943,34 @@ class ToolExecutor:
                     return bool(getattr(m_obj, "document", None))
             return mf in (mk or "").lower()
 
-        # 1. Local SQLite search (fast, includes vision descriptions!)
-        if mf == "all" and q_list and not regex and not exact:
+        async def _get_sender_fast(m_obj: Any) -> tuple[int, str, str]:
+            sid = int(getattr(m_obj, "sender_id", None) or 0)
+            if sid and sid in sender_cache:
+                sn, su = sender_cache[sid]
+                return sid, sn, su
+            s = getattr(m_obj, "sender", None)
+            if s is None:
+                try:
+                    s = await m_obj.get_sender()
+                except Exception:
+                    s = None
+            sn = (
+                f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
+                or getattr(s, "title", "")
+                or (str(sid) if sid else "Чат")
+            )[:64]
+            su = (getattr(s, "username", "") or "")[:40]
+            if sid:
+                sender_cache[sid] = (sn, su)
+            return sid, sn, su
+
+        # 1. Local SQLite search (fast supplement for cached vision/voice media_desc — NEVER blocks live Telegram search!)
+        if mf == "all" and q_list and not regex and not exact and not reverse:
             for q_sub in q_list:
-                db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim * 2, 120))
+                db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim, 80))
                 for h in db_hits:
                     mid = int(h["msg_id"])
-                    if mid in seen_ids or (bid and mid >= bid):
+                    if mid in seen_ids or (bid and mid >= bid) or (mid_floor and mid <= mid_floor):
                         continue
                     ts_val = float(h.get("ts") or 0)
                     if not _time_ok(ts_val):
@@ -1869,6 +1985,7 @@ class ToolExecutor:
                     results.append(
                         {
                             "msg_id": mid,
+                            "sender_id": int(h.get("sender_id") or 0),
                             "sender": h.get("sender_name") or str(h.get("sender_id")),
                             "username": h.get("sender_username") or "",
                             "text": (h.get("text") or "")[:320],
@@ -1878,11 +1995,13 @@ class ToolExecutor:
                             "date_local": dt_str,
                         }
                     )
-                    if len(results) >= lim and len(q_list) == 1:
-                        break
 
-        # 2. Live Telegram server-side search (scans ENTIRE chat history across months/years, supports multi-query & before_id!)
-        if (len(results) < lim or len(q_list) > 1 or bid > 0) and self.ctx.client and not regex:
+        # 2. Live Telegram server-side search (ALWAYS runs! Scans ENTIRE chat history across months/years!)
+        # Even if regex=True was passed with a plain literal word (e.g. "мурк"), use it as Telegram server prefix search first!
+        regex_is_plain_words = bool(regex and q_list and all(re.fullmatch(r"[A-Za-zА-Яа-яЁё0-9_\- ]{2,}", qt) for qt in q_list))
+        can_server_search = bool(self.ctx.client and (not regex or regex_is_plain_words))
+        hit_server_cap = False
+        if can_server_search:
             tl_filter = {
                 "photo": InputMessagesFilterPhotos(),
                 "document": InputMessagesFilterDocument(),
@@ -1890,50 +2009,75 @@ class ToolExecutor:
                 "video": InputMessagesFilterVideo(),
             }.get(mf)
             search_terms = q_list if q_list else [""]
-            per_term_lim = max(lim, 120) if (len(search_terms) > 1 or mf != "all") else (
-                max(lim * 3, 150) if (has_time_filter or exact or case_sensitive or (sender and not from_user_id)) else lim * 2
-            )
-            per_term_lim = min(per_term_lim, 220)
+            if deep or reverse:
+                per_term_lim = max(scan_cap, 1500) if len(search_terms) == 1 else max(350, 1600 // len(search_terms))
+            else:
+                per_term_lim = max(lim, 120) if (len(search_terms) > 1 or mf != "all") else (
+                    max(lim * 3, 180) if (has_time_filter or exact or case_sensitive or (sender and not from_user_id)) else max(lim * 2, 100)
+                )
+            per_term_lim = min(per_term_lim, 1800)
+
             for q_term in search_terms:
-                try:
-                    iter_kwargs: dict[str, Any] = {
-                        "search": (q_term or None),
-                        "filter": tl_filter,
-                        "limit": per_term_lim,
-                    }
+                iter_kwargs: dict[str, Any] = {
+                    "search": (q_term or None),
+                    "filter": tl_filter,
+                    "limit": per_term_lim,
+                }
+                # Native reverse=True works cleanly in Telethon when there is NO text `search` query
+                use_native_rev = bool(reverse and not q_term)
+                if use_native_rev:
+                    iter_kwargs["reverse"] = True
+                    if mid_floor:
+                        iter_kwargs["min_id"] = mid_floor
+                    if bid:
+                        iter_kwargs["max_id"] = bid
+                    if start_dt is not None and not mid_floor:
+                        iter_kwargs["offset_date"] = start_dt.astimezone(timezone.utc)
+                else:
                     if bid:
                         iter_kwargs["offset_id"] = bid
-                    if from_user_id:
-                        iter_kwargs["from_user"] = from_user_id
+                    if mid_floor:
+                        iter_kwargs["min_id"] = mid_floor
                     if end_dt is not None:
                         iter_kwargs["offset_date"] = end_dt.astimezone(timezone.utc)
+                if from_user_id:
+                    iter_kwargs["from_user"] = from_user_id
 
-                    start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
-                    term_added = 0
-                    async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **iter_kwargs):
+                start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
+                end_utc = end_dt.astimezone(timezone.utc) if end_dt else None
+
+                async def _run_iter(kw: dict[str, Any], local_media_filter: bool) -> int:
+                    nonlocal hit_server_cap
+                    added_here = 0
+                    scanned_here = 0
+                    async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **kw):
                         if not m:
                             continue
+                        scanned_here += 1
                         if bid and m.id >= bid:
+                            continue
+                        if mid_floor and m.id <= mid_floor:
+                            if not use_native_rev:
+                                break
                             continue
                         m_dt = m.date
                         if m_dt is not None and m_dt.tzinfo is None:
                             m_dt = m_dt.replace(tzinfo=timezone.utc)
-                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                        if not use_native_rev and start_utc is not None and m_dt is not None and m_dt < start_utc:
+                            break
+                        if use_native_rev and end_utc is not None and m_dt is not None and m_dt >= end_utc:
                             break
                         if m.id in seen_ids:
                             continue
                         ts_val = m_dt.timestamp() if m_dt else 0.0
                         if not _time_ok(ts_val):
                             continue
-                        if not _media_ok(m):
+                        if (local_media_filter or mf != "all") and not _media_ok(m):
                             continue
-                        s = await m.get_sender()
-                        sname = (
-                            f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
-                            if s else str(m.sender_id or 0)
-                        )
-                        suname = getattr(s, "username", "") or ""
-                        if not _sender_ok(int(getattr(m, "sender_id", 0) or 0), sname, suname):
+                        if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
+                            continue
+                        sid, sname, suname = await _get_sender_fast(m)
+                        if not _sender_ok(sid, sname, suname):
                             continue
                         raw_t = m.raw_text or ""
                         if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
@@ -1943,6 +2087,7 @@ class ToolExecutor:
                         results.append(
                             {
                                 "msg_id": m.id,
+                                "sender_id": sid,
                                 "sender": sname,
                                 "username": suname,
                                 "text": raw_t[:320],
@@ -1952,28 +2097,55 @@ class ToolExecutor:
                                 "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
                             }
                         )
-                        term_added += 1
-                        if len(search_terms) == 1 and len(results) >= lim:
+                        added_here += 1
+                        if not deep and not reverse and len(search_terms) == 1 and added_here >= lim:
+                            hit_server_cap = True
                             break
-                        if len(search_terms) > 1 and term_added >= max(45, lim):
+                        if added_here >= per_term_lim:
+                            hit_server_cap = True
                             break
-                except Exception as e:
-                    log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
+                    if scanned_here >= per_term_lim:
+                        hit_server_cap = True
+                    return added_here
 
-        # 3. Local exact/regex scan over real Telegram range when server search couldn't match exact punctuation/regex/substrings!
-        if len(results) < lim and (exact or regex or case_sensitive or (has_time_filter and len(results) == 0)):
+                try:
+                    await _run_iter(iter_kwargs, local_media_filter=False)
+                except FloodWaitError as fw:
+                    log.warning("Telegram chat_search FloodWait %ss (q=%r), keeping %d results", fw.seconds, q_term, len(results))
+                    if fw.seconds <= 8:
+                        await asyncio.sleep(fw.seconds + 1)
+                except Exception as e:
+                    # Pocket_bitik fix: some Telegram peers reject combined search + media filter -> retry without filter!
+                    if tl_filter is not None and "filter" in str(e).lower():
+                        retry_kw = dict(iter_kwargs)
+                        retry_kw.pop("filter", None)
+                        retry_kw["limit"] = min(per_term_lim * 2, 1800)
+                        try:
+                            await _run_iter(retry_kw, local_media_filter=True)
+                        except Exception as e2:
+                            log.debug("Live Telegram chat_search retry error (q=%r): %s", q_term, e2)
+                    else:
+                        log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
+
+        # 3. Local exact/regex scan over real Telegram range (now honors before_id, min_id, reverse & deeper limit!)
+        if len(results) < scan_cap and (exact or (regex and not regex_is_plain_words) or case_sensitive or (has_time_filter and len(results) == 0)):
             try:
                 scan_rows, _ = await self._fetch_tg_history(
                     period=period or ("recent" if not has_time_filter else ""),
                     date_from=date_from,
                     date_to=date_to,
-                    limit=900 if has_time_filter else 500,
+                    limit=2000 if (has_time_filter or deep) else 1000,
+                    offset_id=bid,
+                    min_id=mid_floor,
+                    reverse=reverse,
+                    sender=sender,
                 )
                 def _scan_sync() -> list[dict[str, Any]]:
                     found_local: list[dict[str, Any]] = []
-                    for r in reversed(scan_rows):
+                    seq = scan_rows if reverse else list(reversed(scan_rows))
+                    for r in seq:
                         mid = int(r["msg_id"])
-                        if mid in seen_ids:
+                        if mid in seen_ids or (bid and mid >= bid) or (mid_floor and mid <= mid_floor):
                             continue
                         if not _media_ok(None, r.get("media_kind") or r.get("media_type") or ""):
                             continue
@@ -1986,6 +2158,7 @@ class ToolExecutor:
                         found_local.append(
                             {
                                 "msg_id": mid,
+                                "sender_id": int(r.get("sender_id") or 0),
                                 "sender": r.get("sender_name") or str(r.get("sender_id")),
                                 "username": r.get("sender_username") or "",
                                 "text": (r.get("text") or "")[:320],
@@ -1995,47 +2168,118 @@ class ToolExecutor:
                                 "date_local": r.get("date_local") or "",
                             }
                         )
-                        if len(results) + len(found_local) >= lim:
+                        if len(results) + len(found_local) >= scan_cap:
                             break
                     return found_local
 
-                extra_hits = await asyncio.wait_for(asyncio.to_thread(_scan_sync), timeout=1.5)
+                extra_hits = await asyncio.wait_for(asyncio.to_thread(_scan_sync), timeout=2.0)
                 results.extend(extra_hits)
             except Exception as e:
                 log.debug("Range exact scan partial error: %s", e)
 
         results.sort(key=lambda x: x["msg_id"])
-        if len(results) > lim:
-            # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
-            half = lim // 2
-            results = results[:half] + results[-(lim - half):]
+
+        # Compute full aggregate stats BEFORE truncating for LLM display (crucial for "сколько людей за всё время"!)
+        sender_counts: dict[str, int] = {}
+        for r in results:
+            lbl = f"{r['sender']}" + (f" (@{r['username']})" if r.get("username") else "")
+            sender_counts[lbl] = sender_counts.get(lbl, 0) + 1
+        top_senders = sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        self._last_search_stats = {
+            "total_matched": len(results),
+            "unique_senders": len(sender_counts),
+            "top_senders": top_senders,
+            "oldest_id": results[0]["msg_id"] if results else 0,
+            "oldest_date": results[0].get("date_local", "") if results else "",
+            "newest_id": results[-1]["msg_id"] if results else 0,
+            "newest_date": results[-1].get("date_local", "") if results else "",
+            "hit_cap": hit_server_cap or len(results) >= scan_cap,
+            "deep": deep,
+            "reverse": reverse,
+        }
+
+        ret_cap = max_return if max_return > 0 else lim
+        if len(results) > ret_cap:
+            if reverse:
+                results = results[:ret_cap]
+            else:
+                # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
+                half = ret_cap // 2
+                results = results[:half] + results[-(ret_cap - half):]
         return results
 
-    async def _do_chat_read_context(self, msg_id: int, before: int = 6, after: int = 6) -> list[dict[str, Any]]:
-        b = max(1, min(15, int(before or 6)))
-        a = max(1, min(15, int(after or 6)))
-        ids = list(range(max(1, msg_id - b), msg_id + a + 1))
+    async def _do_chat_read_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
+        """Pocket_bitik-style gap-safe context reader: uses offset_id / min_id+reverse (survives deleted msg gaps!)
+        AND fetches the replied-to parent message even if it sits far earlier in history."""
+        mid = int(msg_id or 0)
+        if not mid:
+            return []
+        b = max(1, min(30, int(before or 8)))
+        a = max(1, min(30, int(after or 8)))
         out: list[dict[str, Any]] = []
+        sender_cache: dict[int, tuple[str, str]] = {}
         try:
-            msgs = await self.ctx.client.get_messages(self.ctx.chat_id, ids=ids)
-            for m in msgs:
+            before_msgs: list[Any] = []
+            async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=b):
+                if m:
+                    before_msgs.append(m)
+            target_msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+            after_msgs: list[Any] = []
+            async for m in self.ctx.client.iter_messages(self.ctx.chat_id, min_id=mid, reverse=True, limit=a):
+                if m:
+                    after_msgs.append(m)
+
+            all_msgs = list(reversed(before_msgs)) + ([target_msg] if target_msg else []) + after_msgs
+            seen_ids = {int(m.id) for m in all_msgs if m}
+
+            # Pull parent message if target replies to something outside the immediate window
+            parent_id = getattr(target_msg, "reply_to_msg_id", None) if target_msg else None
+            if parent_id and int(parent_id) not in seen_ids:
+                try:
+                    pm = await self.ctx.client.get_messages(self.ctx.chat_id, ids=int(parent_id))
+                    if pm:
+                        all_msgs.insert(0, pm)
+                        seen_ids.add(int(pm.id))
+                except Exception:
+                    pass
+
+            all_msgs.sort(key=lambda x: int(x.id))
+            for m in all_msgs:
                 if not m:
                     continue
-                s = await m.get_sender()
-                sname = (
-                    f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
-                    if s else str(m.sender_id or 0)
-                )
-                dt_loc = m.date.astimezone(TZ_LOCAL) if m.date else None
+                sid = int(getattr(m, "sender_id", None) or 0)
+                if sid and sid in sender_cache:
+                    sname, suname = sender_cache[sid]
+                else:
+                    s = getattr(m, "sender", None)
+                    if s is None:
+                        try:
+                            s = await m.get_sender()
+                        except Exception:
+                            s = None
+                    sname = (
+                        f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
+                        or getattr(s, "title", "")
+                        or (str(sid) if sid else "Чат")
+                    )[:64]
+                    suname = (getattr(s, "username", "") or "")[:40]
+                    if sid:
+                        sender_cache[sid] = (sname, suname)
+                m_dt = m.date
+                if m_dt is not None and m_dt.tzinfo is None:
+                    m_dt = m_dt.replace(tzinfo=timezone.utc)
+                dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
                 out.append(
                     {
                         "msg_id": m.id,
                         "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
                         "sender": sname,
+                        "username": suname,
                         "reply_to": m.reply_to_msg_id,
-                        "text": (m.raw_text or "")[:360],
+                        "text": (m.raw_text or "")[:420],
                         "has_media": bool(m.media),
                         "media_type": type(m.media).__name__ if m.media else "",
+                        "is_target": (int(m.id) == mid),
                     }
                 )
         except Exception as e:
@@ -2092,13 +2336,21 @@ class ToolExecutor:
         date_to: str = "",
         limit: int = 120,
         offset_id: int = 0,
+        min_id: int = 0,
+        reverse: bool = False,
+        sender: str = "",
+        parallel: bool = True,
+        include_service: bool = False,
     ) -> tuple[list[dict[str, Any]], str]:
-        """Fetch real message history directly from Telegram (supports arbitrary date/time ranges via offset_date!)."""
+        """Fetch real message history directly from Telegram:
+        - Supports reverse=True (instant read from msg #1 or date_from forward in ~150ms!)
+        - Supports parallel 4-worker add_offset collection (Pocket_bitik-style: 2000-5000 msgs in ~2-4s!)
+        - Supports native server-side from_user, arbitrary date_from..date_to, offset_id & min_id."""
         c = self.ctx
         start_dt, end_dt, label = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
-        max_total = max(10, min(1200, int(limit or 120)))
-        if (start_dt is not None or end_dt is not None) and max_total < 400:
-            max_total = 600
+        max_total = max(1, min(5000, int(limit or 120)))
+        if (start_dt is not None or end_dt is not None) and not reverse and max_total < 400 and limit >= 120:
+            max_total = 1000
 
         me_id = 0
         try:
@@ -2107,66 +2359,196 @@ class ToolExecutor:
         except Exception:
             me_id = 0
 
-        collected: list[Any] = []
-        cur_offset_id = int(offset_id or 0)
+        from_user_id: Optional[int] = None
+        if (sender or "").strip():
+            try:
+                uid_res, _, _ = await self._resolve_user(sender.strip())
+                if uid_res:
+                    from_user_id = int(uid_res)
+            except Exception:
+                from_user_id = None
+
+        cur_offset_id = max(0, int(offset_id or 0))
+        mid_floor = max(0, int(min_id or 0))
         end_utc = end_dt.astimezone(timezone.utc) if end_dt is not None else None
-        cur_offset_date = end_utc if (end_utc is not None and not cur_offset_id) else None
         start_utc = start_dt.astimezone(timezone.utc) if start_dt is not None else None
 
-        # Pull up to 6 batches of 200 directly from Telegram (up to 1200 messages!)
-        for _ in range(6):
-            want = min(200, max_total - len(collected))
-            if want <= 0:
-                break
-            kwargs: dict[str, Any] = {"limit": want}
-            if c.thread_id:
-                kwargs["reply_to"] = int(c.thread_id)
-            if cur_offset_id:
-                kwargs["offset_id"] = cur_offset_id
-            elif cur_offset_date is not None:
-                kwargs["offset_date"] = cur_offset_date
-            batch = list(await c.client.get_messages(c.chat_id, **kwargs) or [])
-            if not batch:
-                break
-            reached_before = False
-            for m in batch:
-                if not m:
-                    continue
-                m_dt = m.date
-                if m_dt is not None and m_dt.tzinfo is None:
-                    m_dt = m_dt.replace(tzinfo=timezone.utc)
-                if start_utc is not None and m_dt is not None and m_dt < start_utc:
-                    reached_before = True
-                    break
-                if end_utc is not None and m_dt is not None and m_dt >= end_utc:
-                    continue
-                if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
-                    continue
-                collected.append(m)
-            cur_offset_id = int(batch[-1].id)
-            cur_offset_date = None
-            if reached_before or len(batch) < want:
-                break
+        collected_map: dict[int, Any] = {}
+        first_service_note = ""
 
-        if len(collected) >= max_total and (start_utc is not None or end_utc is not None):
-            label = f"{label} [обрезано до {len(collected)} новейших]"
+        def _is_skipped_service(m_obj: Any) -> bool:
+            nonlocal first_service_note
+            if include_service:
+                return False
+            act = getattr(m_obj, "action", None)
+            if act is not None and not (m_obj.raw_text or "").strip() and not m_obj.media:
+                if not first_service_note and reverse:
+                    m_dt = m_obj.date
+                    if m_dt is not None and m_dt.tzinfo is None:
+                        m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    dt_s = m_dt.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if m_dt else ""
+                    first_service_note = f"служебное событие #{m_obj.id} ({type(act).__name__}, {dt_s})"
+                return True
+            return False
+
+        if reverse:
+            # Instant chronological read from the beginning of the chat (#1) or from date_from/min_id forward!
+            iter_kw: dict[str, Any] = {"reverse": True, "limit": max_total + (15 if not include_service else 0)}
+            if c.thread_id:
+                iter_kw["reply_to"] = int(c.thread_id)
+            if mid_floor:
+                iter_kw["min_id"] = mid_floor
+            if cur_offset_id:
+                iter_kw["max_id"] = cur_offset_id
+            if start_utc is not None and not mid_floor:
+                iter_kw["offset_date"] = start_utc
+            if from_user_id:
+                iter_kw["from_user"] = from_user_id
+            try:
+                async for m in c.client.iter_messages(c.chat_id, **iter_kw):
+                    if not m:
+                        continue
+                    if mid_floor and m.id <= mid_floor:
+                        continue
+                    if cur_offset_id and m.id >= cur_offset_id:
+                        break
+                    m_dt = m.date
+                    if m_dt is not None and m_dt.tzinfo is None:
+                        m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                        continue
+                    if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                        break
+                    if _is_skipped_service(m):
+                        continue
+                    collected_map[int(m.id)] = m
+                    if len(collected_map) >= max_total:
+                        break
+            except FloodWaitError as fw:
+                log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
+            if first_service_note:
+                label = f"{label} (с самого начала; {first_service_note})"
+            else:
+                label = f"{label} (хронологически с ранних)"
+        elif parallel and max_total >= 400 and not c.thread_id:
+            # Pocket_bitik-style parallel window collector via add_offset (4 workers -> 2000 msgs in ~2s!)
+            workers = max(1, min(4, -(-max_total // 400)))
+            overfetch = int(max_total * 1.12) + 20
+            per = -(-overfetch // workers)
+            base_off_date = end_utc if (end_utc is not None and not cur_offset_id) else None
+
+            async def _worker(k: int) -> list[Any]:
+                out_w: list[Any] = []
+                kw: dict[str, Any] = {"add_offset": k * per, "limit": per}
+                if cur_offset_id:
+                    kw["offset_id"] = cur_offset_id
+                elif base_off_date is not None:
+                    kw["offset_date"] = base_off_date
+                if from_user_id:
+                    kw["from_user"] = from_user_id
+                try:
+                    async for m in c.client.iter_messages(c.chat_id, **kw):
+                        if not m:
+                            continue
+                        if mid_floor and m.id <= mid_floor:
+                            break
+                        m_dt = m.date
+                        if m_dt is not None and m_dt.tzinfo is None:
+                            m_dt = m_dt.replace(tzinfo=timezone.utc)
+                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                            break
+                        if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                            continue
+                        if _is_skipped_service(m):
+                            continue
+                        out_w.append(m)
+                except FloodWaitError as fw:
+                    log.warning("Parallel history window %d FloodWait %ss (%d msgs)", k, fw.seconds, len(out_w))
+                    if fw.seconds <= 6:
+                        await asyncio.sleep(fw.seconds + 1)
+                except Exception as e:
+                    log.debug("Parallel history window %d error: %s", k, e)
+                return out_w
+
+            chunks = await asyncio.gather(*(_worker(k) for k in range(workers)))
+            for ch in chunks:
+                for m in ch:
+                    collected_map[int(m.id)] = m
+        else:
+            # Sequential paginated pull (up to 25 batches x 200 = 5000 msgs)
+            cur_off_id_seq = cur_offset_id
+            cur_off_date_seq = end_utc if (end_utc is not None and not cur_off_id_seq) else None
+            for _ in range(25):
+                want = min(200, max_total - len(collected_map))
+                if want <= 0:
+                    break
+                kwargs: dict[str, Any] = {"limit": want}
+                if c.thread_id:
+                    kwargs["reply_to"] = int(c.thread_id)
+                if cur_off_id_seq:
+                    kwargs["offset_id"] = cur_off_id_seq
+                elif cur_off_date_seq is not None:
+                    kwargs["offset_date"] = cur_off_date_seq
+                if from_user_id:
+                    kwargs["from_user"] = from_user_id
+                try:
+                    batch = list(await c.client.get_messages(c.chat_id, **kwargs) or [])
+                except FloodWaitError as fw:
+                    log.warning("Sequential history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
+                    break
+                if not batch:
+                    break
+                reached_before = False
+                for m in batch:
+                    if not m:
+                        continue
+                    if mid_floor and m.id <= mid_floor:
+                        reached_before = True
+                        break
+                    m_dt = m.date
+                    if m_dt is not None and m_dt.tzinfo is None:
+                        m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                        reached_before = True
+                        break
+                    if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                        continue
+                    if _is_skipped_service(m):
+                        continue
+                    collected_map[int(m.id)] = m
+                cur_off_id_seq = int(batch[-1].id)
+                cur_off_date_seq = None
+                if reached_before or len(batch) < want:
+                    break
+
+        # Sort chronologically (oldest -> newest) and enforce max_total cap from the requested side
+        collected_sorted = sorted(collected_map.values(), key=lambda x: int(x.id))
+        if len(collected_sorted) > max_total:
+            collected_sorted = collected_sorted[:max_total] if reverse else collected_sorted[-max_total:]
+
+        if len(collected_sorted) >= max_total and (start_utc is not None or end_utc is not None):
+            side_lbl = "ранних" if reverse else "новейших"
+            label = f"{label} [достигнут лимит {len(collected_sorted)} {side_lbl}]"
 
         media_descs: dict[int, str] = {}
         try:
-            media_descs = await c.db.get_media_descs_map(c.chat_id, [int(m.id) for m in collected if m])
+            media_descs = await c.db.get_media_descs_map(c.chat_id, [int(m.id) for m in collected_sorted if m])
         except Exception:
             media_descs = {}
         sender_cache: dict[int, tuple[str, str]] = {}
         rows: list[dict[str, Any]] = []
-        for m in reversed(collected):
+        need_local_sender_filter = bool((sender or "").strip() and not from_user_id)
+        for m in collected_sorted:
             sid = int(getattr(m, "sender_id", None) or 0)
-            if sid in sender_cache:
+            if sid and sid in sender_cache:
                 sname, suname = sender_cache[sid]
             else:
-                try:
-                    snd = await m.get_sender()
-                except Exception:
-                    snd = None
+                snd = getattr(m, "sender", None)
+                if snd is None:
+                    try:
+                        snd = await m.get_sender()
+                    except Exception:
+                        snd = None
                 sname = (
                     f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
                     or getattr(snd, "title", "") or (str(sid) if sid else "Чат")
@@ -2174,6 +2556,8 @@ class ToolExecutor:
                 suname = (getattr(snd, "username", "") or "")[:40]
                 if sid:
                     sender_cache[sid] = (sname, suname)
+            if need_local_sender_filter and name_match_score(sender.strip(), sname, suname) < 0.72:
+                continue
             m_dt = m.date
             if m_dt is not None and m_dt.tzinfo is None:
                 m_dt = m_dt.replace(tzinfo=timezone.utc)
@@ -2191,6 +2575,8 @@ class ToolExecutor:
                         )
                     )
                 )
+            elif getattr(m, "action", None) is not None:
+                mk = f"service:{type(m.action).__name__}"
             reacts = []
             if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
                 for rr in m.reactions.results[:10]:
@@ -2329,17 +2715,19 @@ class ToolExecutor:
     async def _do_chat_ant_search(
         self,
         query: str,
-        limit: int = 400,
+        limit: int = 600,
         period: str = "recent",
         *,
         date_from: str = "",
         date_to: str = "",
         sender: str = "",
     ) -> str:
-        """Gemini Decision 1 Scout + deep extractor over up to 1000 real Telegram messages in any date/time window!"""
-        lim = max(50, min(1000, int(limit or 400)))
+        """Gemini Decision 1 Scout + deep extractor over up to 1500 real Telegram messages + all-time server & vector candidates!"""
+        lim = max(50, min(1500, int(limit or 600)))
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
-        rows, label = await self._fetch_tg_history(period=period, date_from=date_from, date_to=date_to, limit=lim)
+        rows, label = await self._fetch_tg_history(
+            period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True
+        )
         if not rows:
             db_rows = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=min(250, lim))
             if start_dt is not None or end_dt is not None:
@@ -2348,6 +2736,65 @@ class ToolExecutor:
                 rows = [r for r in db_rows if s_ts <= float(r.get("ts") or 0) < e_ts]
             else:
                 rows = db_rows
+
+        # Blend older all-time candidates from Telegram server search & HybridVectorMemory (Pocket_bitik style!)
+        # so semantic search isn't blind to messages older than the recent window!
+        if period in ("", "recent") and not date_from and not date_to and (query or "").strip():
+            existing_ids = {int(r["msg_id"]) for r in rows}
+            extra_rows: list[dict[str, Any]] = []
+            # 1) Server-side keyword candidates across ENTIRE history (up to #1!)
+            kw_toks = [
+                t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", query)
+                if t.lower() not in ("когда", "какие", "какой", "какая", "сколько", "можно", "чтобы", "очень", "просто", "вообще", "здесь", "были", "было", "этом", "чате", "истории", "найди", "поищи", "скажи")
+            ][:3]
+            if kw_toks:
+                try:
+                    srv_hits = await self._do_chat_search(
+                        queries=kw_toks, sender=sender, limit=40, max_return=40,
+                    )
+                    for sh in srv_hits:
+                        mid = int(sh["msg_id"])
+                        if mid not in existing_ids:
+                            existing_ids.add(mid)
+                            extra_rows.append({
+                                "msg_id": mid,
+                                "ts": float(sh.get("ts") or 0),
+                                "date_local": sh.get("date_local") or "",
+                                "sender_id": int(sh.get("sender_id") or 0),
+                                "sender_name": sh.get("sender") or "",
+                                "sender_username": sh.get("username") or "",
+                                "text": sh.get("text") or "",
+                                "media_type": sh.get("media_type") or "",
+                                "media_desc": sh.get("media_desc") or "",
+                                "is_bot": False,
+                            })
+                except Exception as e:
+                    log.debug("ant_search all-time server blend skipped: %s", e)
+            # 2) HybridVectorMemory candidates
+            if self.ctx.vec_mem is not None:
+                try:
+                    vres = await self.ctx.vec_mem.hybrid_search(self.ctx.chat_id, query, kinds=["msg"], limit=15)
+                    for vh in (vres.get("hits") or []):
+                        mid = int(vh.get("ref_id") or 0)
+                        if mid and mid not in existing_ids:
+                            existing_ids.add(mid)
+                            extra_rows.append({
+                                "msg_id": mid,
+                                "ts": float(vh.get("ts") or 0),
+                                "date_local": vh.get("date_local") or "",
+                                "sender_id": 0,
+                                "sender_name": vh.get("author") or "",
+                                "sender_username": "",
+                                "text": vh.get("text") or "",
+                                "media_type": "",
+                                "media_desc": "",
+                                "is_bot": False,
+                            })
+                except Exception as e:
+                    log.debug("ant_search vector blend skipped: %s", e)
+            if extra_rows:
+                rows = sorted(extra_rows + rows, key=lambda x: int(x["msg_id"]))
+                label = f"{label} + {len(extra_rows)} давних кандидатов из всей истории"
 
         # Optional sender filter (Cyrillic<->Latin aware!)
         if sender.strip() and rows:
@@ -2682,7 +3129,9 @@ class ToolExecutor:
         )
         return {"ok": True, "media_id": mid, "kind": kind, "title": title, "vision_desc": vision_desc}
 
-    async def _record_bot_media(self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "") -> None:
+    async def _record_bot_media(
+        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Optional[int] = None
+    ) -> None:
         if not sent_id:
             return
         try:
@@ -2695,7 +3144,7 @@ class ToolExecutor:
                 sender_id=me_id,
                 sender_name=self.ctx.settings.bot_name,
                 sender_username=me_un,
-                reply_to_msg_id=self.ctx.msg_id,
+                reply_to_msg_id=(int(reply_to) if reply_to else self.ctx.msg_id),
                 text=(caption or "").strip(),
                 media_type=media_type,
                 media_desc=(media_desc or "")[:240],
@@ -2704,6 +3153,97 @@ class ToolExecutor:
             )
         except Exception as e:
             log.debug("Failed to record bot media #%s: %s", sent_id, e)
+
+    async def _do_reply_to_message(
+        self,
+        *,
+        message_id: Any = None,
+        target_user: str = "",
+        text: str = "",
+        quote_text: str = "",
+    ) -> dict[str, Any]:
+        """Send a reply DIRECTLY targeting another message (#msg_id, 'replied', or latest msg of target_user)."""
+        c = self.ctx
+        txt = str(text or "").strip()[:3800]
+        if not txt:
+            raise ValueError("Пустой текст для реплая")
+
+        target_id = 0
+        raw_mid = str(message_id or "").strip().lstrip("#").lower()
+        if raw_mid.isdigit() and int(raw_mid) > 0:
+            target_id = int(raw_mid)
+        elif raw_mid in ("replied", "reply", "parent", "реплай", "") and not (target_user or "").strip():
+            # Check what the requester replied to!
+            cur = await c.client.get_messages(c.chat_id, ids=c.msg_id)
+            if cur and getattr(cur, "reply_to", None) and cur.reply_to.reply_to_msg_id:
+                target_id = int(cur.reply_to.reply_to_msg_id)
+            else:
+                row_cur = await c.db.get_message_by_id(c.chat_id, c.msg_id)
+                if row_cur and row_cur.get("reply_to_msg_id"):
+                    target_id = int(row_cur["reply_to_msg_id"])
+
+        # Fallback: find latest message by target_user in this chat
+        if not target_id and (target_user or "").strip():
+            tu = target_user.strip()
+            recent = await c.db.get_recent_messages(c.chat_id, limit=120)
+            for m_r in reversed(recent):
+                if m_r.get("is_bot"):
+                    continue
+                if name_match_score(tu, m_r.get("sender_name") or "", m_r.get("sender_username") or "") >= 0.72:
+                    target_id = int(m_r["msg_id"])
+                    break
+            if not target_id:
+                hits = await self._do_chat_search(sender=tu, limit=5)
+                if hits:
+                    target_id = int(hits[-1]["msg_id"])
+
+        if not target_id:
+            return {
+                "ok": False,
+                "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search и передай его точный message_id.",
+            }
+
+        self._consume_media_send()
+        qt = str(quote_text or "").strip()[:240]
+        payload = f"[quote #{target_id}: {qt}] {txt}" if qt else txt
+        tgt_txt = ""
+        tgt_row = await c.db.get_message_by_id(c.chat_id, target_id)
+        if tgt_row and tgt_row.get("text"):
+            tgt_txt = str(tgt_row["text"])
+        else:
+            try:
+                tm = await c.client.get_messages(c.chat_id, ids=target_id)
+                if tm:
+                    tgt_txt = tm.raw_text or ""
+            except Exception:
+                pass
+        ql = {target_id: tgt_txt} if tgt_txt else {}
+        sent_ids = await c.sender.send_burst(
+            c.client,
+            c.chat_id,
+            payload,
+            reply_to=target_id,
+            burst_enabled=("||" in txt),
+            max_burst=2,
+            quote_lookup=ql,
+            chat_username=str(c.chat.get("username") or ""),
+            auto_collapse=True,
+        )
+        if sent_ids:
+            await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=target_id)
+            c.sent_media_in_turn = True
+            if target_id != c.msg_id:
+                c.replied_to_other_in_turn = True
+            c.sent_texts_in_turn.append(txt)
+        return {
+            "ok": bool(sent_ids),
+            "replied_to_msg_id": target_id,
+            "sent_msg_ids": sent_ids,
+            "note": (
+                f"Ответ УЖЕ отправлен ПРЯМЫМ реплаем на сообщение #{target_id}! "
+                "НЕ дублируй текст и НЕ пиши отдельный ответ «Готово, ответил» автору просьбы — просто верни пустой финальный ответ."
+            ),
+        }
 
     async def _do_send_saved_media(self, media_id: int, caption: str = "") -> dict[str, Any]:
         item = await self._get_visible_media(int(media_id))
@@ -2777,13 +3317,18 @@ class ToolExecutor:
             return await self._do_fetch_url(str(args.get("url") or ""))
 
         if method == "chat_search":
+            req_l = max(1, min(2000, int(args.get("limit") or 100)))
             return await self._do_chat_search(
                 query=str(args.get("query") or ""),
                 queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
                 before_id=int(args.get("before_id") or 0),
+                min_id=int(args.get("min_id") or 0),
+                reverse=bool(args.get("reverse", False)),
+                deep=bool(args.get("deep", False)) or (req_l > 150),
+                max_return=req_l,
                 sender=str(args.get("sender") or ""),
                 media_filter=str(args.get("media_filter") or "all"),
-                limit=int(args.get("limit") or 30),
+                limit=req_l,
                 date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""),
                 period=str(args.get("period") or ""),
@@ -2794,14 +3339,14 @@ class ToolExecutor:
         if method == "chat_context":
             return await self._do_chat_read_context(
                 int(args.get("msg_id") or 0),
-                before=int(args.get("before") or 6),
-                after=int(args.get("after") or 6),
+                before=int(args.get("before") or 8),
+                after=int(args.get("after") or 8),
             )
         if method == "chat_semantic_search":
             self._consume_rpc_budget("semantic", non_owner_max=2)
             return await self._do_chat_ant_search(
                 str(args.get("query") or ""),
-                int(args.get("limit") or 400),
+                int(args.get("limit") or 600),
                 period=str(args.get("period") or "recent").strip(),
                 date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""),
@@ -2992,8 +3537,10 @@ class ToolExecutor:
                 quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
             )
             if sent_ids:
-                await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"))
+                await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=rt)
                 c.sent_media_in_turn = True
+                if rt != c.msg_id:
+                    c.replied_to_other_in_turn = True
                 c.sent_texts_in_turn.append(txt)
             return {
                 "ok": True,
@@ -3024,7 +3571,7 @@ class ToolExecutor:
             if not m or getattr(m, "sender_id", None) != me.id:
                 raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
             if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
-                raise PermissionError("Редактировать старые сообщения (>30 мин) может только владелец")
+                raise PermissionError("Редактировать старые сообщения (>30 мин) может только Owner")
             edit_html, edit_pm = render_telegram_html(new_txt)
             await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
             await c.db.update_message_text(c.chat_id, mid, new_txt)
@@ -3102,17 +3649,41 @@ class ToolExecutor:
             return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val}
 
         if method == "chat_recent":
-            lim = max(1, min(200, int(args.get("limit") or 50)))
+            lim = max(1, min(5000, int(args.get("limit") or 50)))
             off = int(args.get("offset_id") or 0)
-            rows, _ = await self._fetch_tg_history(period="recent", limit=lim, offset_id=off)
+            mid_f = int(args.get("min_id") or 0)
+            rev = bool(args.get("reverse", False))
+            snd = str(args.get("sender") or "").strip()
+            rows, _ = await self._fetch_tg_history(
+                period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True
+            )
+            return rows
+
+        if method == "chat_oldest":
+            lim = max(1, min(2000, int(args.get("limit") or 30)))
+            after_id = int(args.get("after_id") or args.get("min_id") or 0)
+            snd = str(args.get("sender") or "").strip()
+            inc_srv = bool(args.get("include_service", False))
+            rows, _ = await self._fetch_tg_history(
+                period="recent", limit=lim, min_id=after_id, reverse=True, sender=snd, include_service=inc_srv
+            )
             return rows
 
         if method == "chat_history_by_date":
-            per = str(args.get("period") or "yesterday").strip()
+            per = str(args.get("period") or "").strip()
             df = str(args.get("date_from") or "").strip()
             dt_ = str(args.get("date_to") or "").strip()
-            lim = max(10, min(1200, int(args.get("max_messages") or 800)))
-            rows, _ = await self._fetch_tg_history(period=per, date_from=df, date_to=dt_, limit=lim)
+            if not per and not df and not dt_:
+                per = "yesterday"
+            lim = max(10, min(5000, int(args.get("max_messages") or 2000)))
+            off = int(args.get("offset_id") or 0)
+            mid_f = int(args.get("min_id") or 0)
+            rev = bool(args.get("reverse", False))
+            snd = str(args.get("sender") or "").strip()
+            rows, _ = await self._fetch_tg_history(
+                period=per, date_from=df, date_to=dt_, limit=lim,
+                offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
+            )
             return rows
 
         if method == "chat_get_message":
@@ -3550,7 +4121,7 @@ class ToolExecutor:
         if not verified:
             if q_clean:
                 return f"Не нашёл среди своих недавних сообщений в этом чате ничего по теме «{query}»."
-            return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут (старые может удалять только владелец)."
+            return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут (старые может удалять только Owner)."
 
         await c.client.delete_messages(c.chat_id, verified)
         await c.db.delete_messages_by_ids(c.chat_id, verified)
@@ -3571,7 +4142,7 @@ class ToolExecutor:
     ) -> dict[str, Any]:
         c = self.ctx
         if not c.is_owner:
-            raise PermissionError("Менять чёрный список и настройки Славика может только владелец.")
+            raise PermissionError("Менять чёрный список и настройки Славика может только Owner.")
 
         act = (action or "").strip().lower()
         me = await c.client.get_me()
@@ -3818,7 +4389,7 @@ class ToolExecutor:
         side_effect_free = name not in (
             "python_repl", "generate_art", "generate_sticker_set", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
             "send_web_image", "save_web_image",
-            "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
+            "react_to_message", "reply_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
             "update_user_fact", "save_memory_note", "schedule_followup", "cancel_reminder",
             "game_start", "game_action", "forget_me", "propose_skill", "add_to_sticker_pack",
         )
@@ -4043,6 +4614,15 @@ class ToolExecutor:
             if name == "react_to_message":
                 return await self._do_react(int(args.get("message_id") or c.msg_id), str(args.get("emoji") or "👍"))
 
+            if name == "reply_to_message":
+                res = await self._do_reply_to_message(
+                    message_id=args.get("message_id"),
+                    target_user=str(args.get("target_user") or ""),
+                    text=str(args.get("text") or ""),
+                    quote_text=str(args.get("quote_text") or ""),
+                )
+                return json.dumps(res, ensure_ascii=False)
+
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
                     args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None,
@@ -4071,18 +4651,102 @@ class ToolExecutor:
 
             if name == "fish_voice_select":
                 if not c.is_owner:
-                    return "Менять голос чата может только владелец."
+                    return "Менять голос чата может только Owner."
                 vid = str(args.get("voice_id") or "").strip()[:64]
                 await c.db.update_chat(c.chat_id, voice_override=("" if vid.lower() in ("edge", "default") else vid))
                 return f"Голос чата обновлён на: {vid}"
 
             # 5. DEEP CHAT SEARCH & INSPECTION (chat content = untrusted third-party text)
+            if name == "chat_read_history":
+                mode = str(args.get("mode") or "oldest").strip().lower()
+                if mode == "message":
+                    mid = int(args.get("message_id") or 0)
+                    if not mid:
+                        return "Укажи message_id для mode='message'."
+                    m = await c.client.get_messages(c.chat_id, ids=mid)
+                    if not m:
+                        return f"Сообщение #{mid} в этом чате не найдено (возможно, удалено)."
+                    snd = getattr(m, "sender", None) or await m.get_sender()
+                    sname = (
+                        f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
+                        or getattr(snd, "title", "") or str(m.sender_id or 0)
+                    )
+                    suname = getattr(snd, "username", "") or ""
+                    m_dt = m.date
+                    if m_dt is not None and m_dt.tzinfo is None:
+                        m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    dt_s = m_dt.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if m_dt else ""
+                    med = type(m.media).__name__ if m.media else ""
+                    rep = f" ->#{m.reply_to_msg_id}" if m.reply_to_msg_id else ""
+                    link = build_tg_msg_url(c.chat_id, m.id, str(c.chat.get("username") or ""))
+                    body = f"[#{m.id} {dt_s}]{rep} {sname}{(' @'+suname) if suname else ''}{(' ['+med+']') if med else ''}: {(m.raw_text or '').strip()}"
+                    if link:
+                        body += f"\nСсылка: {link}"
+                    return wrap_untrusted("сообщение из истории чата", body)
+
+                lim = max(1, min(150, int(args.get("limit") or 30)))
+                df = str(args.get("date_from") or "").strip()
+                dt_ = str(args.get("date_to") or "").strip()
+                per = str(args.get("period") or "").strip()
+                after_id = int(args.get("after_id") or 0)
+                before_id = int(args.get("before_id") or 0)
+                snd_f = str(args.get("sender") or "").strip()
+                inc_srv = bool(args.get("include_service", False))
+                order = str(args.get("order") or "").strip().lower()
+                if mode == "oldest":
+                    rev = True
+                elif mode == "latest":
+                    rev = False
+                else:
+                    rev = (order == "oldest") or (bool(df) and not dt_ and order != "newest")
+                rows, lbl = await self._fetch_tg_history(
+                    period=(per or ("recent" if not df and not dt_ else "")),
+                    date_from=df,
+                    date_to=dt_,
+                    limit=lim,
+                    offset_id=before_id,
+                    min_id=after_id,
+                    reverse=rev,
+                    sender=snd_f,
+                    parallel=(not rev and lim >= 400),
+                    include_service=inc_srv,
+                )
+                if not rows:
+                    return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
+                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or ""))
+                link_hdr = f"(Ссылки на сообщения: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
+                snip = 150 if len(rows) > 50 else 280
+                lines = []
+                for r in rows:
+                    who = "Славик (ты)" if r.get("is_bot") else r["sender_name"]
+                    un = f" @{r['sender_username']}" if r.get("sender_username") else ""
+                    mk = f" [{r['media_kind']}]" if r.get("media_kind") else ""
+                    rep = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
+                    txt = (r.get("text") or "").replace("\n", " ")[:snip]
+                    md = f" ({r['media_desc'][:80]})" if r.get("media_desc") else ""
+                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{rep} {who}{un}{mk}: {txt}{md}".strip())
+                footer = (
+                    f"\n— Показано {len(rows)} сообщ. ({lbl}), диапазон: "
+                    f"{rows[0]['date_local']} (#{rows[0]['msg_id']}) … {rows[-1]['date_local']} (#{rows[-1]['msg_id']})."
+                )
+                if mode == "oldest" and not after_id and not df and not snd_f:
+                    footer += f" Это самые ранние доступные сообщения чата! Чтобы читать дальше вперёд — передай after_id={rows[-1]['msg_id']}."
+                elif not rev and len(rows) >= lim:
+                    footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
+                return wrap_untrusted("реальная история чата из Telegram", link_hdr + "\n".join(lines) + footer)
+
             if name == "chat_search":
-                req_lim = max(1, min(120, int(args.get("limit") or 30)))
+                is_deep = bool(args.get("deep", False))
+                is_rev = bool(args.get("reverse", False))
+                req_lim = max(1, min(150, int(args.get("limit") or (60 if is_deep else 40))))
                 hits = await self._do_chat_search(
                     query=str(args.get("query") or ""),
                     queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
                     before_id=int(args.get("before_id") or 0),
+                    min_id=int(args.get("min_id") or 0),
+                    reverse=is_rev,
+                    deep=is_deep,
+                    max_return=req_lim,
                     sender=str(args.get("sender") or ""),
                     media_filter=str(args.get("media_filter") or "all"),
                     limit=req_lim,
@@ -4095,8 +4759,19 @@ class ToolExecutor:
                 )
                 if not hits:
                     return "По этому запросу в истории чата ничего не найдено."
+                stats = getattr(self, "_last_search_stats", None) or {}
                 sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or ""))
                 link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
+                stats_hdr = ""
+                if stats and (is_deep or stats.get("total_matched", 0) > len(hits)):
+                    top_s = ", ".join(f"{nm}: {cnt}" for nm, cnt in (stats.get("top_senders") or [])[:12])
+                    stats_hdr = (
+                        f"📊 СВОДКА ПО ВСЕМ НАЙДЕННЫМ ({stats.get('oldest_date','?')} #{stats.get('oldest_id',0)} … "
+                        f"{stats.get('newest_date','?')} #{stats.get('newest_id',0)}): "
+                        f"всего совпадений={stats.get('total_matched', len(hits))}, "
+                        f"уникальных авторов={stats.get('unique_senders', 0)}. "
+                        f"Топ авторов: {top_s}.\n"
+                    )
                 snip_len = 130 if len(hits) > 40 else 280
                 body_lines = [
                     f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}] "
@@ -4104,24 +4779,31 @@ class ToolExecutor:
                     f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}"
                     for h in hits
                 ]
-                min_h, max_h = hits[0], hits[-1]
-                footer = f"\n— Охват найденного: {min_h.get('date_local','?')} (#{min_h['msg_id']}) … {max_h.get('date_local','?')} (#{max_h['msg_id']}), всего {len(hits)}."
-                if len(hits) >= req_lim:
-                    footer += f" ⚠️ Лимит выдачи ({req_lim}) достигнут — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! Для проверки самых первых вызови chat_search(..., before_id={min_h['msg_id']}) или поставь media_filter='photo'."
-                return wrap_untrusted("поиск по чату", link_hdr + "\n".join(body_lines) + footer)
+                min_id_all = stats.get("oldest_id") or hits[0]["msg_id"]
+                min_dt_all = stats.get("oldest_date") or hits[0].get("date_local", "?")
+                max_id_all = stats.get("newest_id") or hits[-1]["msg_id"]
+                max_dt_all = stats.get("newest_date") or hits[-1].get("date_local", "?")
+                total_all = stats.get("total_matched") or len(hits)
+                footer = f"\n— Охват: {min_dt_all} (#{min_id_all}) … {max_dt_all} (#{max_id_all}), показано {len(hits)} из {total_all}."
+                if stats.get("hit_cap") or len(hits) >= req_lim:
+                    footer += (
+                        f" ⚠️ Достигнут потолок сканирования — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! "
+                        f"Чтобы докопаться ещё глубже, вызови chat_search(..., before_id={min_id_all}, deep=True)."
+                    )
+                return wrap_untrusted("поиск по чату", link_hdr + stats_hdr + "\n".join(body_lines) + footer)
 
             if name == "chat_read_context":
                 rows = await self._do_chat_read_context(
                     int(args.get("message_id") or 0),
-                    before=int(args.get("before") or 6),
-                    after=int(args.get("after") or 6),
+                    before=int(args.get("before") or 8),
+                    after=int(args.get("after") or 8),
                 )
                 if not rows:
                     return "Не удалось загрузить контекст вокруг сообщения."
                 sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or ""))
                 link_hdr = f"(Ссылки на сообщения этого чата: [текст](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
                 return wrap_untrusted("контекст чата", link_hdr + "\n".join(
-                    f"[#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
+                    f"{'>>> ' if r.get('is_target') else ''}[#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
                     f"{(' ['+r['media_type']+']') if r['has_media'] else ''}"
                     for r in rows
                 ))
@@ -4132,10 +4814,10 @@ class ToolExecutor:
 
             if name == "chat_ant_search":
                 return wrap_untrusted(
-                    "смысловой поиск по чату (Gemini Decision 1 Scout)",
+                    "смысловой поиск по чату (Gemini Decision 1 Scout + вся история)",
                     await self._do_chat_ant_search(
                         str(args.get("query") or ""),
-                        int(args.get("limit") or 400),
+                        int(args.get("limit") or 600),
                         period=str(args.get("period") or "recent").strip(),
                         date_from=str(args.get("date_from") or ""),
                         date_to=str(args.get("date_to") or ""),
@@ -4357,7 +5039,7 @@ class ToolExecutor:
                     source_chat_id=c.chat_id,
                     proposed_by=c.sender_id,
                 )
-                return f"Черновик скилла #{res['draft_id']} ({res['slug']}) сохранён и отправлен владельцу в Meta Astryx UI на одобрение."
+                return f"Черновик скилла #{res['draft_id']} ({res['slug']}) сохранён и отправлен Owner в Meta Astryx UI на одобрение."
 
             if name == "search_lore":
                 q = str(args.get("query") or "")
@@ -4383,9 +5065,9 @@ class ToolExecutor:
                 dt_ = str(args.get("date_to") or "").strip()
                 focus = str(args.get("focus") or "").strip()
                 try:
-                    lim = max(20, min(1000, int(args.get("limit") or 120)))
+                    lim = max(20, min(3000, int(args.get("limit") or 200)))
                 except (TypeError, ValueError):
-                    lim = 120
+                    lim = 200
                 digest = await self._do_chat_digest(period=period, date_from=df, date_to=dt_, limit=lim, focus=focus)
                 return wrap_untrusted("реальная история чата из Telegram", digest)
 

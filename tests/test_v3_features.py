@@ -475,12 +475,12 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         ):
             assert expected_u in urls, f"Missing clickable URL {expected_u} in {urls}"
 
-        # Short message MUST NOT auto-collapse!
+        # Short message MUST NOT auto-collapse! Also verify [#1762](#msg_1762) variant renders cleanly!
         short_html, _ = render_telegram_html(
-            "Глянь [это сообщение](#1780) и [источник](https://example.com/a)",
+            "Глянь [это сообщение](#1780), [второе](#msg_1762) и [источник](https://example.com/a)",
             chat_id=-1001000001526, chat_username="", auto_collapse=True,
         )
-        assert "<blockquote" not in short_html and "https://t.me/c/1000001526/1780" in short_html
+        assert "<blockquote" not in short_html and "https://t.me/c/1000001526/1780" in short_html and "https://t.me/c/1000001526/1762" in short_html and "#msg_1762" not in short_html
         print(f"[PASS] Multi-message & web clickable citations ({len(urls)} TextUrl entities) + auto-collapsed <blockquote expandable>!")
 
         # 18. Malformed quote tag armor ('quote = ...', '[quote = ...]', '[qoute: ...]', mid-text quote, unclosed '[quote:')
@@ -501,6 +501,121 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         r_clean, _ = render_telegram_html("quote = тест\nНормальный ответ")
         assert "quote" not in r_clean.lower() and "Нормальный ответ" in r_clean
         print("[PASS] Malformed quote= / [qoute:] / mid-text / unclosed quote tag armor (0 leaks!)")
+
+        # 19. Full-history engine: reverse oldest read, gap-safe chat_read_context + parent, deep search stats, sandbox_worker signatures
+        import inspect
+        from types import SimpleNamespace
+        from slavik_bot import sandbox_worker as sw
+
+        sig_cs = inspect.signature(sw.SlavikSandboxAPI.chat_search)
+        for p_name in ("queries", "before_id", "min_id", "reverse", "deep"):
+            assert p_name in sig_cs.parameters, f"Missing {p_name} in sandbox chat_search"
+        assert hasattr(sw.SlavikSandboxAPI, "chat_oldest"), "Missing chat_oldest in sandbox_worker"
+        sig_cr = inspect.signature(sw.SlavikSandboxAPI.chat_recent)
+        assert "reverse" in sig_cr.parameters and "min_id" in sig_cr.parameters
+
+        def _mk_msg(mid, txt, sid=101, sname="Owner", rep=None, dt_day=1, action=None, photo=False):
+            s = SimpleNamespace(first_name=sname, last_name="", username=sname.lower(), title="")
+            return SimpleNamespace(
+                id=mid, raw_text=txt, sender_id=sid, sender=s,
+                date=datetime(2025, 4, dt_day, 12, 0, tzinfo=timezone.utc),
+                reply_to_msg_id=rep,
+                reply_to=(SimpleNamespace(reply_to_msg_id=rep) if rep else None),
+                media=(SimpleNamespace() if photo else None),
+                photo=photo, voice=False, sticker=False, gif=False, video=False, document=False,
+                action=action, reactions=None,
+            )
+
+        fake_msgs = [
+            _mk_msg(1, "", sid=0, sname="Chat", dt_day=1, action=SimpleNamespace()),
+            _mk_msg(3, "Самое первое сообщение чата!", sid=101, sname="Owner", dt_day=1),
+            _mk_msg(50, "Родительский пост угадайки", sid=102, sname="Mila", dt_day=2, photo=True),
+            _mk_msg(500, "Ответ через 450 дырок на #50", sid=101, sname="Owner", rep=50, dt_day=5),
+            _mk_msg(900, "Ещё одно упоминание угадайки", sid=103, sname="Alex", dt_day=10, photo=True),
+        ]
+
+        class _FakeClient:
+            async def get_me(self):
+                return SimpleNamespace(id=9999)
+            async def get_messages(self, cid, ids=None, **kw):
+                if isinstance(ids, int):
+                    return next((m for m in fake_msgs if m.id == ids), None)
+                return list(reversed(fake_msgs))
+            async def iter_messages(self, cid, **kw):
+                if kw.get("filter") is not None and kw.get("search"):
+                    raise Exception("Search query filter is invalid")
+                seq = list(fake_msgs)
+                if kw.get("reverse"):
+                    if kw.get("min_id"):
+                        seq = [m for m in seq if m.id > kw["min_id"]]
+                    if kw.get("max_id"):
+                        seq = [m for m in seq if m.id < kw["max_id"]]
+                else:
+                    seq = list(reversed(seq))
+                    if kw.get("offset_id"):
+                        seq = [m for m in seq if m.id < kw["offset_id"]]
+                    if kw.get("min_id"):
+                        seq = [m for m in seq if m.id > kw["min_id"]]
+                if kw.get("search"):
+                    q_l = str(kw["search"]).lower()
+                    seq = [m for m in seq if q_l in (m.raw_text or "").lower()]
+                add_off = int(kw.get("add_offset") or 0)
+                lim_i = int(kw.get("limit") or len(seq))
+                for m in seq[add_off : add_off + lim_i]:
+                    yield m
+
+        tctx_h = ToolContext(
+            client=_FakeClient(), db=db, llm=llm, memory=None, quotas=None,
+            sender=SimpleNamespace(is_own_message=lambda *a: False),
+            art=None, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100777, "title": "HistTest", "username": "hist_test"},
+            chat_id=-100777, msg_id=999, sender_id=101, sender_name="Owner", sender_username="owner", is_dm=False,
+        )
+        tex_h = ToolExecutor(tctx_h)
+        # a) reverse=True skips service #1 and instantly gets #3 as first real message
+        old_rows, old_lbl = await tex_h._fetch_tg_history(reverse=True, limit=5)
+        assert old_rows and old_rows[0]["msg_id"] == 3, f"Expected first real msg #3, got {old_rows}"
+        assert "#1" in old_lbl, f"Expected service creation note in label, got {old_lbl}"
+        # b) gap-safe context around #500 survives 450-ID gap AND pulls parent #50
+        ctx_rows = await tex_h._do_chat_read_context(500, before=1, after=1)
+        ctx_ids = [r["msg_id"] for r in ctx_rows]
+        assert 50 in ctx_ids and 500 in ctx_ids and 900 in ctx_ids, f"Gap-safe context failed: {ctx_ids}"
+        # c) deep search survives 'filter is invalid' + computes exact stats
+        shits = await tex_h._do_chat_search(query="угадайк", media_filter="photo", deep=True, limit=50)
+        assert len(shits) == 2 and tex_h._last_search_stats["unique_senders"] == 2, f"Deep search failed: {shits} / {tex_h._last_search_stats}"
+        print("[PASS] Full-history engine (reverse oldest #3, gap-safe context + parent, filter-invalid retry, deep stats & sandbox signatures!)")
+
+        # 20. Targeted reply override: [reply #msg_id], [reply #msg_id] [quote: ...], and reply_to_message tool (numeric, 'replied', target_user)
+        b_r1, rt_1, q_1, _ = parse_chunk_quote("[reply #3] Привет из начала чата!", 999, {})
+        assert b_r1 == "Привет из начала чата!" and rt_1 == 3 and q_1 is None, f"Failed [reply #3]: {(b_r1, rt_1, q_1)}"
+        b_r2, rt_2, q_2, _ = parse_chunk_quote("[reply #50] [quote: пост угадайки] Держи ответ!", 999, {50: "Родительский пост угадайки"})
+        assert b_r2 == "Держи ответ!" and rt_2 == 50 and q_2 == "пост угадайки", f"Failed [reply+quote]: {(b_r2, rt_2, q_2)}"
+        assert "[reply" not in strip_quote_tags("текст [reply #123] ещё текст").lower()
+
+        # Test direct reply_to_message resolving 'replied' (requester replied to #50 -> Slavik replies to #50, NOT #999!)
+        sent_capture: list[tuple[int, str]] = []
+        class _FakeSender:
+            async def send_burst(self, client, chat_id, text, reply_to=None, **kw):
+                sent_capture.append((int(reply_to or 0), text))
+                return [1001]
+        class _FakeClientRep(_FakeClient):
+            async def get_messages(self, cid, ids=None, **kw):
+                if ids == 999:
+                    return _mk_msg(999, "Славик ответь ему", sid=101, sname="Owner", rep=50)
+                return await super().get_messages(cid, ids=ids, **kw)
+        tctx_r = ToolContext(
+            client=_FakeClientRep(), db=db, llm=llm, memory=None, quotas=None, sender=_FakeSender(),
+            art=None, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100777, "title": "HistTest", "username": "hist_test"},
+            chat_id=-100777, msg_id=999, sender_id=101, sender_name="Owner", sender_username="owner", is_dm=False,
+        )
+        tex_r = ToolExecutor(tctx_r)
+        r_res = await tex_r._do_reply_to_message(message_id="replied", text="Отвечаю именно Лизе!")
+        assert r_res["ok"] and r_res["replied_to_msg_id"] == 50 and sent_capture[-1][0] == 50, f"reply_to_message('replied') failed: {r_res} {sent_capture}"
+        assert tctx_r.replied_to_other_in_turn is True
+        r_res2 = await tex_r._do_reply_to_message(target_user="Alex", text="Привет Алекс!")
+        assert r_res2["ok"] and r_res2["replied_to_msg_id"] == 900 and sent_capture[-1][0] == 900, f"reply_to_message(target_user) failed: {r_res2} {sent_capture}"
+        print("[PASS] Targeted reply_to_message (numeric, 'replied', target_user) & [reply #id] tag override (never replies to requester!)")
 
 
 if __name__ == "__main__":

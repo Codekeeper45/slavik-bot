@@ -1563,12 +1563,19 @@ class SlavikUserbot:
 
         raw_before_clean = final_text
         final_text = self._clean_final_text(final_text)
-        # Anti-duplicate guard: if python_repl already called send_message/send_quote in this turn,
-        # suppress duplicate final_answer repeating the same text!
+        # Anti-duplicate guard: if reply_to_message or python_repl send_message already sent a message in this turn,
+        # suppress duplicate final_answer OR redundant "Готово, ответил реплаем" meta-ack back to the requester!
         if final_text and tctx.sent_texts_in_turn:
             if self._is_duplicate_of_sent(final_text, tctx.sent_texts_in_turn):
-                log.info("Suppressed duplicate final_answer chat=%s (already sent via send_message)", chat_id)
+                log.info("Suppressed duplicate final_answer chat=%s (already sent via send_message/reply_to_message)", chat_id)
                 final_text = ""
+            elif tctx.replied_to_other_in_turn and len(final_text) <= 220:
+                if re.search(
+                    r"(?:готов\w*|сделал\w*|ответил\w*|отправил\w*|передал\w*|репла\w*|наш[её]л\w*|скинул\w*|done|sent|replied)",
+                    final_text.lower(),
+                ):
+                    log.info("Suppressed redundant post-reply ack final_answer chat=%s: %r", chat_id, final_text[:80])
+                    final_text = ""
         if not final_text and not tctx.sent_media_in_turn and not tctx.sent_ack_in_turn and not tctx.sent_texts_in_turn:
             if not err_txt:
                 try:
@@ -1699,7 +1706,7 @@ class SlavikUserbot:
             "allow_stickers": 1, "custom_note": "Это тестовый диалог в админ-панели.",
         }
         sender_id = self.settings.owner_id if as_owner else 999999
-        sender_name = "владелец" if as_owner else "Участник чата"
+        sender_name = "Owner" if as_owner else "Участник чата"
         sender_uname = self.settings.owner_username if as_owner else "guest_user"
         stickers = await self.db.list_stickers(approved_only=True)
 
