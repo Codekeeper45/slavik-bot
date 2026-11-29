@@ -32,20 +32,27 @@ from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 from .pinterest import get_pinterest_client
+from .telemetry import emit_event
 
 log = logging.getLogger("slavik.art")
 _INTERNAL_URL_RE = re.compile(r"https?://\S+", re.I)
 
 
 def _user_facing_error(e: BaseException) -> str:
-    """Short, leak-free reason for a public chat (no proxy URLs / hosts / stack details)."""
-    if isinstance(e, ValueError) and ("NSFW" in str(e) or "заблок" in str(e).lower()):
-        return str(e)[:90]
+    """Short, leak-free, natural Russian reason for a public chat (no raw safety tags / URLs / stack details)."""
+    msg = str(e) or ""
+    low = msg.lower()
+    if isinstance(e, ValueError) and ("nsfw" in low or "заблок" in low or "фильтр" in low):
+        if "nsfw" in low:
+            return "чат публичный, фильтр такое не пропустит"
+        if "hate_extremism" in low:
+            return "фильтр перестраховался на этом варианте — переформулируй чуть мягче или скинь референс"
+        return "фильтр безопасности завернул генерацию — попробуй описать сцену чуть мягче"
     if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)):
         return "генератор не ответил вовремя"
     if isinstance(e, httpx.HTTPError):
         return "генератор картинок сейчас недоступен"
-    return _INTERNAL_URL_RE.sub("<url>", str(e))[:90] or "внутренняя ошибка"
+    return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
 
 
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
@@ -776,6 +783,19 @@ class ArtPipeline:
             log.debug("Visual QA skipped: %s", e)
         return True, "qa_skipped"
 
+    def get_active_jobs(self, chat_id: int, max_age_sec: float = 180.0) -> list[dict[str, Any]]:
+        """Return currently running/queued background art jobs for THIS chat so Slavik never spawns duplicates."""
+        now = time.time()
+        out: list[dict[str, Any]] = []
+        for j in self.jobs:
+            if int(j.chat_id) != int(chat_id):
+                continue
+            if j.status in ("queued", "running", "qa_repair") and (now - float(j.created_at or 0.0)) <= max_age_sec:
+                d = j.to_dict()
+                d["age_sec"] = max(0, int(now - float(j.created_at or now)))
+                out.append(d)
+        return out
+
     def spawn_background_art(
         self,
         *,
@@ -1040,6 +1060,10 @@ class ArtPipeline:
                 else:
                     v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
                 if not v_gen.get("safe"):
+                    emit_event(
+                        "art_safety_block", chat_id=job.chat_id, user_id=job.user_id, ok=False,
+                        data={"job_id": job.job_id, "category": v_gen.get("category"), "score": v_gen.get("score"), "prompt": job.raw_request[:120]},
+                    )
                     raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)

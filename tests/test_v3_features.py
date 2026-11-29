@@ -1197,6 +1197,88 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
             f"Video/Circle Subtitled GIF ({gif_res['size_bytes']//1024}KB) & WEBM Sticker ({webm_res['size_bytes']//1024}KB, 512x512, {webm_res['duration']}s, no-audio)!"
         )
 
+        # 25. v3.8 Audit Hardening: P0 (reply tag armor, active art dedup, Pre-Art Agentic Gate, hate_extremism UX),
+        #     P1 #6 (active_art_jobs context), P2 (owner name normalization, clean STT models), P3 (RU subcommands & help)
+        from slavik_bot.art_pipeline import ArtJob as _AJ38, ArtPipeline as _AP38, _user_facing_error as _ufe38
+        from slavik_bot.memory import normalize_owner_name as _norm_own
+        from slavik_bot.tools import ToolContext as _TC38, ToolExecutor as _TE38
+        from slavik_bot.commands import CommandHandler as _CH38
+        from slavik_bot.burst_sender import AntiBanSender as _ABS38
+
+        # 25a. Owner name normalization (preserves unrelated words like 'эмираты')
+        assert _norm_own("Эмир сказал Эмиру и Эмиром про эмираты") == "Embro сказал Embro и Embro про эмираты"
+        assert _norm_own("Обычный текст") == "Обычный текст"
+
+        # 25b. Natural user-facing error for hate_extremism safety block (no raw English category dump)
+        ue_hate = _ufe38(ValueError("Сгенерированный арт заблокирован фильтром безопасности (hate_extremism)"))
+        assert "hate_extremism" not in ue_hate and "фильтр" in ue_hate.lower(), f"Raw error leaked: {ue_hate!r}"
+
+        # 25c. Active art job tracking + Pre-Generation Agentic Research Gate + duplicate art guard
+        ap38 = _AP38(settings, db, llm, _ABS38())
+        ap38.jobs.append(_AJ38(job_id="j1", chat_id=-100381, user_id=1, user_name="Embro", raw_request="Глава 2 манги чата", status="running"))
+        ap38.jobs.append(_AJ38(job_id="j2", chat_id=-100381, user_id=1, user_name="Embro", raw_request="Старый арт", status="done"))
+        ap38.jobs.append(_AJ38(job_id="j3", chat_id=-100382, user_id=2, user_name="X", raw_request="Чужой чат", status="running"))
+        act38 = ap38.get_active_jobs(-100381)
+        assert len(act38) == 1 and act38[0]["job_id"] == "j1", f"Bad active_jobs: {act38}"
+        dyn_art38 = _dyn37(
+            chat={"chat_id": -100381, "title": "ArtChat", "chat_type": "group", "allow_tg_links": 1},
+            owner_id=1529155574, owner_username="Embir1",
+            sender_id=2, sender_name="Nayne", sender_username="nayne",
+            summary_row={}, dossiers=[], matched_lore=[], active_art_jobs=act38,
+        )
+        assert "АКТИВНАЯ ГЕНЕРАЦИЯ В ЭТОМ ЧАТЕ" in dyn_art38 and "Глава 2 манги" in dyn_art38
+
+        # Pre-Art Research Gate blocks blind no-ref character generation WITHOUT consuming quota
+        class _DummyQuotas38:
+            def __init__(self):
+                self.consumed = 0
+            async def check_and_consume(self, *a, **kw):
+                self.consumed += 1
+                return type("Q", (), {"allowed": True, "warning_text": ""})()
+
+        dq38 = _DummyQuotas38()
+        tc38 = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100389, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
+            chat_id=-100389, msg_id=10, sender_id=1529155574, sender_name="Embro",
+        )
+        ex38 = _TE38(tc38)
+        gate_out = await ex38.execute("generate_art", {"prompt": "Нарисуй Миту Заводчанку из MiSide на заводе"})
+        assert gate_out.startswith("СТОП — АГЕНТНАЯ ПРОВЕРКА"), f"Pre-art research gate missed: {gate_out!r}"
+        assert dq38.consumed == 0, f"Quota should NOT be consumed on research gate nudge, got {dq38.consumed}"
+        # Duplicate art guard blocks non-owner re-trigger while active job is running in -100381
+        tc38_dup = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100381, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
+            chat_id=-100381, msg_id=11, sender_id=9999, sender_name="Nayne", is_owner_verified=False,
+        )
+        ex38_dup = _TE38(tc38_dup)
+        dup_out = await ex38_dup.execute("generate_art", {"prompt": "Глава 2 манги чата с капюшоном"})
+        assert "уже рисуется арт #j1" in dup_out and dq38.consumed == 0, f"Active art dedup failed: {dup_out!r}"
+
+        # 25d. Agentic Lazy-Analytics Pre-Flight Gate
+        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата и кто чаще всех пишет за месяц", set()) != ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата", {"get_chat_digest"}) == ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, собери все споры за неделю", set()) != ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, привет, как дела?", set()) == ""
+
+        # 25e. P3 Russian /славик subcommands & unknown subcommand hint (never leaks to LLM!)
+        sent_cmd38: list[str] = []
+        class _CmdSender38:
+            async def send_burst(self, client, cid, text, **kw):
+                sent_cmd38.append(text)
+                return [{"msg_id": 777, "text": text, "reply_to": kw.get("reply_to")}]
+        ch38 = _CH38(db, llm, mm37, dq38, _CmdSender38(), ap38, None, settings, time.time())
+        ev38 = type("Ev", (), {"chat_id": -100381, "id": 55, "is_reply": False, "media": None, "message": None})()
+        assert await ch38.try_handle(None, ev38, "/славик статус", settings.owner_id, "Embro", False, is_owner=True)
+        assert await ch38.try_handle(None, ev38, "/славик список", settings.owner_id, "Embro", False, is_owner=True)
+        assert await ch38.try_handle(None, ev38, "/славик абракадабра", settings.owner_id, "Embro", False, is_owner=True)
+        assert any("Неизвестная подкоманда" in s and "model" in s for s in sent_cmd38), f"Missing subcommand help: {sent_cmd38}"
+
+        print("[PASS] v3.8 P0/P1#6/P2/P3 + Agentic Pre-Art & Lazy-Analytics Gates + Active Art Dedup + RU Subcommands!")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())
