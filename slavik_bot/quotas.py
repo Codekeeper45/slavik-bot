@@ -88,7 +88,8 @@ class QuotaManager:
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
 
         daily_msg_cap = max(0, base_msg * spec["msg_mult"] + bonus_msg)
-        w5h_msg_cap = max(0, min(daily_msg_cap, max(base_msg, spec["min_5h_msg"]) + max(0, bonus_msg)))
+        raw_5h = max(spec["min_5h_msg"], (daily_msg_cap * 6) // 10)
+        w5h_msg_cap = max(0, min(daily_msg_cap, raw_5h))
         daily_art_cap = max(0, base_art * spec["art_mult"] + bonus_art)
         return daily_msg_cap, w5h_msg_cap, daily_art_cap
 
