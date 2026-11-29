@@ -26,8 +26,12 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
+from telethon.extensions import html as tl_html
+from telethon.tl.types import MessageEntityBlockquote
 
+from slavik_bot.art_pipeline import convert_image_to_sticker_webp
 from slavik_bot.burst_sender import AntiBanSender
+from slavik_bot.commands import ADMIN_HELP_TEXT, USER_HELP_TEXT
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.diagnostics import DiagnosticsMonitor, compute_next_recurrence, parse_natural_when
@@ -319,6 +323,28 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         r_idx = client.post("/api/chats/-1001/reindex", headers=hdrs)
         assert r_idx.status_code == 200 and r_idx.json()["ok"] is True
         print("[PASS] Meta Astryx v3 API (/api/health, /api/traces, /api/skills/drafts, /api/chats/{id}/reindex)")
+
+        # 12. Die-cut transparent 512x512 WebP sticker converter (white bg -> transparent, interior white preserved!)
+        st_src = Image.new("RGB", (400, 400), (255, 255, 255))
+        dr = ImageDraw.Draw(st_src)
+        dr.ellipse((80, 80, 320, 320), fill=(245, 200, 45), outline=(20, 20, 20), width=6)
+        dr.ellipse((150, 150, 185, 185), fill=(255, 255, 255))  # white eye inside subject must stay opaque!
+        buf_src = io.BytesIO()
+        st_src.save(buf_src, format="PNG")
+        st_webp = convert_image_to_sticker_webp(buf_src.getvalue(), outline=True)
+        assert len(st_webp) <= 500_000
+        with Image.open(io.BytesIO(st_webp)) as st_im:
+            assert st_im.size == (512, 512) and st_im.format == "WEBP" and st_im.mode == "RGBA"
+            assert st_im.getpixel((2, 2))[3] == 0, "Corner background must be transparent!"
+            assert st_im.getpixel((256, 256))[3] > 220, "Subject center must remain opaque!"
+
+        # 13. Expandable Telegram HTML handbook validation (<blockquote expandable>, < 4000 chars!)
+        full_guide = USER_HELP_TEXT + "\n\n" + ADMIN_HELP_TEXT
+        plain_g, ents_g = tl_html.parse(full_guide)
+        assert len(plain_g) < 3950, f"Handbook too long for single TG message: {len(plain_g)}"
+        bq = [e for e in ents_g if isinstance(e, MessageEntityBlockquote) and getattr(e, "collapsed", False)]
+        assert len(bq) == 2, f"Expected 2 collapsed blockquotes (user + admin), got {len(bq)}"
+        print(f"[PASS] Die-cut WebP sticker bg-removal ({len(st_webp)}b) + Expandable TG Handbook ({len(plain_g)} chars, 2 collapsed blockquotes)")
 
 
 if __name__ == "__main__":

@@ -5,11 +5,19 @@
 - собрать анимированный GIF-мем из кадров.
 
 ## 1. Сделать Telegram-стикер (512×512 WebP с белой обводкой и подписью) и отправить стикером
+- Из аватарки/фото (круглый):
 ```python
 av = download_avatar("Ареле")  # или download_chat_media(msg_id)
 st_path = make_sticker_webp(av, "/workspace/sticker.webp", caption="ПОДОЗРИТЕЛЬНЫЙ", circle=True, outline=True)
 send_sticker_file(st_path)
 ```
+- Вырезать фигурный стикер на прозрачном фоне из сгенерированной картинки на белом фоне (`remove_bg=True`):
+```python
+raw = generate_image("die-cut Telegram sticker of a cute round kolobok character in mafia hat, solid pure #FFFFFF white background, clean outline")
+st_path = make_sticker_webp(raw, "/workspace/sticker.webp", circle=False, outline=True, remove_bg=True)
+send_sticker_file(st_path)
+```
+*(Для стикеров по текстовому запросу с аватарками и референсами ещё быстрее вызвать напрямую `generate_art(..., as_sticker=true, participant_names=[...], ref_msg_ids=[...])`!)*
 
 ## 2. Нарезать видео из чата в GIF-мем с подписью через ffmpeg
 ```python

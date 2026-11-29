@@ -34,35 +34,64 @@ def esc_html(s: Any) -> str:
     """HTML-escape anything interpolated into parse_mode='html' replies (names, titles, LLM output...)."""
     return html.escape(str(s if s is not None else ""), quote=False)
 
-USER_HELP_TEXT = """<b>Славик — команды для участников (префикс . или /, без конфликта с Муркой):</b>
+USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
+<i>Нажми на свёрнутую цитату ниже, чтобы раскрыть все функции, игры, режимы и команды (префикс <code>/</code> или <code>.</code>)</i> 👇
 
-<code>/слтариф</code> или <code>/слподписка</code> — узнать свою подписку и остаток квот (текст + картинки)
-<code>/слподписки</code> — посмотреть тарифы и подписчиков чата
-<code>/сллимит</code> или <code>/сллимиты</code> — проверить свой остаток сообщений и бюджет чата на сегодня
-<code>славик арт &lt;запрос&gt;</code> или <code>/сларт &lt;запрос&gt;</code> — быстрая генерация картинки через промпт-мастера
-<code>/слскажи &lt;текст&gt;</code> — озвучить текст голосовым
-<code>/слсейф [поиск]</code> — посмотреть медиа-сейф чата
-<code>/слигра [данетки|шпион|викторина|кроп|подсказка|стоп|топ] [тема]</code> — игры в чате и таблица лидеров
-<code>/слнапомни &lt;когда&gt; | &lt;о чём&gt;</code> · <code>/слнапоминания [отмена ID]</code> — напоминания (UTC+5) и повторы
-<code>/слрежим [список|id]</code> — посмотреть или переключить ролевой режим и голос Славика
-<code>/слпамять</code> · <code>/слзабудь</code> — что я помню о тебе в этом чате / стереть факты о себе
-<code>/слудали</code> (реплаем) или <code>славик удали</code> — удалить моё сообщение
-<code>/слпомощь</code> или <code>/слкоманды</code> — список команд
+<blockquote expandable><b>🎭 1. Ролевые режимы и голоса</b>
+• <code>/слрежим список</code> — все 6 режимов и их голоса
+• <code>/слрежим &lt;режим&gt;</code> — переключить характер (владелец или в ЛС)
+  Доступны: <code>slavik</code> (база), <code>noir_detective</code> (нуар), <code>tech_lead</code> (техлид), <code>radio_host</code> (радио), <code>slavik_critic</code> (критик), <code>slavik_chill</code> (чилл)
+  <i>Можно и русскими словами:</i> <code>/слрежим нуар</code> · <code>/слрежим база</code>
 
-<b>Стикеры и медиа-сейф:</b>
-Ответь на стикер словами <code>славик сохрани стикер</code> или на любое фото/GIF/видео/голосовое словами <code>славик сохрани это [тег]</code>, чтобы я запомнил это в медиа-сейф."""
+<b>🎮 2. Игры в чате и лидерборд</b>
+• <code>/слигра данетки [тема]</code> — детективная загадка (да/нет вопросы)
+• <code>/слигра шпион [локация]</code> — найди шпиона среди участников
+• <code>/слигра викторина [тема]</code> — 5 вопросов с возрастающими очками
+• <code>/слигра кроп</code> — угадай картинку из медиа-сейфа по кропу
+• <code>/слигра подсказка</code> · <code>/слигра дальше</code> · <code>/слигра стоп</code> · <code>/слигра топ</code>
+  <i>Или просто напиши: «Славик, запусти викторину про кино»</i>
 
-ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
-<code>/славик on|off|status|reset|list</code>
-<code>/славик model &lt;id&gt;</code> · <code>/славик persona &lt;id|list&gt;</code> · <code>/славик pulse</code>
-<code>/славик динамика on|off</code> — динамический лимит в пик активности
-<code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
-<code>/сллимит + 2</code> / <code>- 2</code> / <code>=30</code> / <code>арт + 2</code> / <code>сброс</code> (реплаем, или <code>славик лимит + 2</code>)
-<code>/сллимиты сброс</code> — сбросить всем в чате · <code>/слчатлимит +50</code> · <code>/слартлимит +10</code>
-<code>/слголос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
-<code>/слудали [1..10]</code> — удалить мои последние N сообщений (или реплаем конкретное)
-<code>/слигнор [@user|id|реплай]</code> · <code>/слразигнор</code> · <code>/слчс</code> — чёрный список
-<code>/слалив</code> · <code>/слпинг</code>"""
+<b>🎨 3. Стикеры 512×512, арты, мемы и GIF</b>
+• <code>/слстикер &lt;описание&gt;</code> или <code>славик стикер &lt;описание&gt;</code> — нарисовать и вырезать <b>настоящий Telegram-стикер</b> (можно реплаем на фото/стикер как референс стиля!)
+• <code>/сларт &lt;описание&gt;</code> или <code>славик арт &lt;описание&gt;</code> — арт/мем с аватарками участников и Visual QA
+• <i>В обычной речи:</i> «сделай стикер из Николая в стиле…», «нарежь гифку из этого видео с подписью», «найди и скинь фото…» (с NSFW-фильтром)
+
+<b>🔗 4. Разбор ссылок (YouTube / GitHub / PDF / статьи)</b>
+• Кинь ссылку и напиши «Славик, разбери вкратце» → вытянет субтитры YouTube / README GitHub / текст PDF и даст 5 тезисов + вердикт «стоит смотреть или вода».
+
+<b>🧠 5. Вечная память, поиск по датам и медиа-сейф</b>
+• <i>В речи:</i> «что было вчера в чате?», «найди сообщения от X с 20 по 25 число», «вспомни по памяти про…»
+• Реплаем на фото/GIF/видео: <code>славик сохрани это [теги]</code> · на стикер: <code>славик сохрани стикер</code>
+• <code>/слсейф [поиск]</code> — посмотреть медиа-сейф этого чата
+
+<b>⏰ 6. Напоминания и повторы (UTC+5)</b>
+• <code>/слнапомни завтра в 10:00 | созвон</code>
+• <code>/слнапомни каждый день в 09:00 | утренняя сводка</code>
+• <code>/слнапомни по будням в 09:30 | стендап</code> · <code>через 45 минут | ...</code>
+• <code>/слнапоминания</code> — список · <code>/слнапоминания отмена ID</code> — удалить
+
+<b>🎙 7. Голосовые и кружочки</b>
+• <code>/слскажи &lt;текст&gt;</code> — озвучить голосом активного режима
+• Входящие голосовые и кружочки в чате Славик расшифровывает сам и помнит в поиске
+
+<b>🔒 8. Приватность, квоты и уборка</b>
+• <code>/слпамять</code> — что Славик помнит о тебе в этом чате
+• <code>/слзабудь</code> — стереть все факты о тебе (или скажи «Славик, забудь меня»)
+• <code>/слтариф</code> · <code>/слподписки</code> · <code>/сллимит</code> — твоя подписка и остаток квот
+• <code>/слудали</code> (реплаем) или <code>славик удали</code> — удалить сообщение Славика
+• <code>/слгайд</code> · <code>/слсправочник</code> · <code>/слпомощь</code> — этот справочник</blockquote>"""
+
+ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник владельца (владелец):</b>
+• <code>/славик on|off|status|reset|list|pulse</code> — управление чатом и пульсом
+• <code>/славик model &lt;id&gt;</code> · <code>/слрежим &lt;id&gt;</code> · <code>/славик динамика on|off</code>
+• <code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
+• <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем) · <code>/сллимиты сброс</code>
+• <code>/слчатлимит +50</code> · <code>/слартлимит +10</code>
+• <code>/слголос &lt;поиск|voice_id|edge&gt;</code> — смена голоса Fish Audio / Edge
+• <code>/слудали [1..10]</code> — удалить последние N сообщений Славика
+• <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> — чёрный список
+• <code>/слалив</code> · <code>/слпинг</code> — аптайм, кэш и пинг
+• Веб-панель <b>Meta Astryx</b>: трассы ходов, векторный индекс, одобрение черновиков скиллов</blockquote>"""
 
 class CommandHandler:
     def __init__(
@@ -130,7 +159,7 @@ class CommandHandler:
                 me = await client.get_me()
                 me_id = me.id if me else 0
                 me_un = (getattr(me, "username", "") or "") if me else ""
-                plain = re.sub(r"<[^>]+>", "", text or "").strip()
+                plain = html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
                 for sid in sent_ids:
                     await self.db.save_message(
                         chat_id=chat_id,
@@ -139,7 +168,7 @@ class CommandHandler:
                         sender_name=self.settings.bot_name,
                         sender_username=me_un,
                         reply_to_msg_id=reply_to,
-                        text=plain[:1500],
+                        text=plain[:4000],
                         is_bot=True,
                         max_keep=self.settings.max_stored_msgs_per_chat,
                     )
@@ -503,7 +532,14 @@ class CommandHandler:
         return True
 
     async def _run_direct_art(
-        self, client: TelegramClient, event, art_query: str, sender_id: int, sender_name: str, is_dm: bool
+        self,
+        client: TelegramClient,
+        event,
+        art_query: str,
+        sender_id: int,
+        sender_name: str,
+        is_dm: bool,
+        as_sticker: bool = False,
     ) -> bool:
         chat = await self.db.get_chat(event.chat_id) or {"chat_id": event.chat_id, "allow_art": 1}
         if not chat.get("enabled") and not (is_dm and sender_id == self.settings.owner_id):
@@ -515,8 +551,9 @@ class CommandHandler:
             )
             return True
         if not art_query.strip():
+            cmd_lbl = "/слстикер" if as_sticker else "/сларт"
             await self.sender.send_burst(
-                client, event.chat_id, "Напиши, что именно нарисовать после /арт",
+                client, event.chat_id, f"Напиши, что именно сделать после {cmd_lbl}",
                 reply_to=event.id, burst_enabled=False,
             )
             return True
@@ -529,8 +566,18 @@ class CommandHandler:
                 )
             return True
 
+        ref_mids: list[int] = []
+        if event.is_reply:
+            try:
+                rep = await event.get_reply_message()
+                if rep and rep.media:
+                    ref_mids.append(int(rep.id))
+            except Exception:
+                pass
+
+        ack_txt = "Ща нарисую и вырежу нормальный стикер 512×512, секунду" if as_sticker else "Ща прогоню через промпт-мастера и нарисую, секунду"
         await self._send_cmd_reply(
-            client, event.chat_id, "Ща прогоню через промпт-мастера и нарисую, секунду",
+            client, event.chat_id, ack_txt,
             reply_to=event.id, is_dm=is_dm, parse_mode=None, auto_delete_sec=25.0,
         )
         self.art.spawn_background_art(
@@ -541,7 +588,9 @@ class CommandHandler:
             user_id=sender_id,
             user_name=sender_name,
             raw_request=art_query.strip(),
+            ref_msg_ids=ref_mids,
             use_prompt_master=True,
+            as_sticker=as_sticker,
         )
         return True
 
@@ -593,10 +642,21 @@ class CommandHandler:
             if op_chk != "invalid":
                 return await self._apply_limit_command(client, event, lim_args, sender_id, sender_name, is_dm, show_chat_on_empty=False)
 
-        # 2. Direct natural art command: "славик арт <запрос>" / "слава арт <запрос>"
+        # 2. Direct natural art & sticker commands: "славик арт <запрос>", "славик стикер <запрос>"
         m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)
         if m_art:
-            return await self._run_direct_art(client, event, m_art.group(1), sender_id, sender_name, is_dm)
+            return await self._run_direct_art(client, event, m_art.group(1), sender_id, sender_name, is_dm, as_sticker=False)
+        m_st = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+стикер\s+(.+)$", raw, flags=re.I | re.S)
+        if m_st:
+            return await self._run_direct_art(client, event, m_st.group(1), sender_id, sender_name, is_dm, as_sticker=True)
+
+        # 2b. Natural handbook command: "славик гайд" / "славик справочник" / "славик команды"
+        if re.fullmatch(r"(?:славик|слава|слав|slavik)[,\s]+(?:гайд|справочник|инструкция|меню|помощь|команды)[!?]*", low):
+            full_guide = USER_HELP_TEXT + ("\n\n" + ADMIN_HELP_TEXT if is_owner else "")
+            await self._send_cmd_reply(
+                client, event.chat_id, full_guide, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=0.0
+            )
+            return True
 
         if not raw.startswith(("/", ".")):
             return False
@@ -703,14 +763,21 @@ class CommandHandler:
             n = int(args[0]) if (args and args[0].isdigit()) else 0
             return await self.handle_delete_own(client, event, sender_id, count=n)
 
-        # ---- Direct /сларт /slart ----
+        # ---- Direct /сларт /slart & /слстикер /slsticker ----
         if cmd in ("сларт", "slart"):
             art_q = body[len(parts[0]):].strip()
-            return await self._run_direct_art(client, event, art_q, sender_id, sender_name, is_dm)
+            return await self._run_direct_art(client, event, art_q, sender_id, sender_name, is_dm, as_sticker=False)
 
-        # ---- Public utility commands ----
-        if cmd in ("слпомощь", "слхелп", "слкоманды", "slhelp") or (is_dm and cmd in ("help", "команды")):
-            await reply_html(USER_HELP_TEXT)
+        if cmd in ("слстикер", "slsticker"):
+            st_q = body[len(parts[0]):].strip()
+            return await self._run_direct_art(client, event, st_q, sender_id, sender_name, is_dm, as_sticker=True)
+
+        # ---- Public expandable handbook (/слгайд, /слсправочник, /слпомощь) ----
+        if cmd in ("слгайд", "слсправочник", "слменю", "слпомощь", "слхелп", "слкоманды", "slhelp", "slguide") or (
+            is_dm and cmd in ("help", "команды", "guide", "гайд", "справочник")
+        ):
+            full_guide = USER_HELP_TEXT + ("\n\n" + ADMIN_HELP_TEXT if is_owner else "")
+            await reply_html(full_guide, auto_delete_sec=0.0)
             return True
 
         if cmd in ("слалив", "slalive") or (is_dm and cmd == "alive"):

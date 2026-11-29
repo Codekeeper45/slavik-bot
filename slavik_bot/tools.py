@@ -186,16 +186,28 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "Запустить фоновую генерацию картинки/арта/мема через промпт-мастера с аватарками участников чата, фандом-БД, "
-                "медиа из чата (ref_msg_ids), сохранённым медиа из сейфа (ref_media_ids), веб-референсами и Visual QA. "
-                "ОБЯЗАТЕЛЬНО передавай participant_names (даже если имя на русском, напр. ['Ареле'] -> само найдёт Arele и подтянет его аву!) "
-                "всегда, когда просят «с его авой / с авой X / про участника X»! Если в запросе есть надписи/текст для мема — включи их прямо в prompt."
+                "Запустить фоновую генерацию картинки/арта/мема ИЛИ настоящего Telegram-стикера (512x512 прозрачный WebP) "
+                "через промпт-мастера с аватарками участников чата, фандом-БД, медиа/стикерами из чата (ref_msg_ids), "
+                "медиа-сейфом (ref_media_ids), веб-референсами и Visual QA. "
+                "КРИТИЧНО: если пользователь просит сделать СТИКЕР — ОБЯЗАТЕЛЬНО передай as_sticker=true! "
+                "ОБЯЗАТЕЛЬНО передавай participant_names (даже по-русски, напр. ['Николай'], ['Ареле']) когда просят про участника или с его авой! "
+                "Если упомянут локальный стиль/стикерпак чата (напр. «в стиле колобков Влады») — сначала найди пример такого стикера/картинки "
+                "в истории чата (chat_search с media_filter='sticker' или query) и передай его #msg_id в ref_msg_ids!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Описание сцены/арта (на русском или английском)."},
+                    "prompt": {"type": "string", "description": "Описание сцены/арта/стикера (на русском или английском)."},
                     "ack_text": {"type": "string", "description": "Короткая фраза Славика сразу до генерации."},
+                    "as_sticker": {
+                        "type": "boolean",
+                        "description": "Ставь true ВСЕГДА, когда пользователь просит сделать СТИКЕР (сгенерирует на чистом фоне, вырежет в прозрачный 512x512 WebP с белой обводкой и отправит настоящим Telegram-стикером!).",
+                        "default": False,
+                    },
+                    "sticker_emoji": {
+                        "type": "string",
+                        "description": "Подходящий эмодзи для стикера (если as_sticker=true, по умолчанию '😎').",
+                    },
                     "participant_names": {
                         "type": "array", "items": {"type": "string"},
                         "description": "Имена или @username участников чата для подтягивания аватарок.",
@@ -203,7 +215,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "include_sender_avatar": {"type": "boolean", "description": "Подтянуть аватарку автора просьбы."},
                     "ref_msg_ids": {
                         "type": "array", "items": {"type": "integer"},
-                        "description": "Список #msg_id сообщений из чата с картинками/стикерами, которые нужно взять как визуальные референсы.",
+                        "description": "Список #msg_id сообщений из чата с картинками/стикерами, которые нужно взять как визуальные референсы стиля или персонажа.",
                     },
                     "ref_media_ids": {
                         "type": "array", "items": {"type": "integer"},
@@ -3688,6 +3700,12 @@ class ToolExecutor:
                         resolved_names.append(hit[1] if hit else pn)
                     except Exception:
                         resolved_names.append(pn)
+                as_sticker = bool(args.get("as_sticker", False))
+                if not as_sticker and c.chat.get("allow_stickers", 1):
+                    p_low = prompt.lower()
+                    if re.search(r"\b(?:стикер[ауоме]?|sticker)\b", p_low) and not re.search(r"\bне\s+стикер", p_low):
+                        as_sticker = True
+                st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 job = c.art.spawn_background_art(
                     client=c.client,
                     chat=c.chat,
@@ -3701,11 +3719,14 @@ class ToolExecutor:
                     ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3],
                     ref_media_ids=media_ids,
                     use_prompt_master=True,
+                    as_sticker=as_sticker,
+                    sticker_emoji=st_emoji,
                 )
                 av_note = f" (участники для аватарок: {', '.join(resolved_names)})" if resolved_names else ""
+                fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{av_note}. Ты уже отправил короткое '{ack}'. "
-                    "Если пользователь просил ТОЛЬКО картинку — не повторяй ack. "
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{av_note}. Ты уже отправил короткое '{ack}'. "
+                    "Если пользователь просил ТОЛЬКО картинку/стикер — не повторяй ack. "
                     "Если в запросе были ДОПОЛНИТЕЛЬНЫЕ текстовые пункты (вопросы, что сказать, список, разбор и т.д.) — ОБЯЗАТЕЛЬНО полноценно ответь на них сейчас!"
                 )
 

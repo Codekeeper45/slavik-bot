@@ -73,8 +73,12 @@ async def run_case(
     )
     ms = int((time.monotonic() - t0) * 1000)
     content = (res.get("content") or "").strip()
-    tcalls = [(tc.get("function") or {}).get("name", "") for tc in (res.get("tool_calls") or [])]
-    ok, detail = check_fn(content, tcalls)
+    raw_tcalls = res.get("tool_calls") or []
+    tcalls = [(tc.get("function") or {}).get("name", "") for tc in raw_tcalls]
+    try:
+        ok, detail = check_fn(content, tcalls, raw_tcalls)
+    except TypeError:
+        ok, detail = check_fn(content, tcalls)
     status = "PASS" if ok else ("HARD_FAIL" if hard_fail else "FAIL")
     print(f"[{status}] {name} ({ms}ms) | tools={tcalls} | {detail}")
     return ok, hard_fail, detail
@@ -166,6 +170,23 @@ async def main() -> None:
             check_fn=lambda c, t: (
                 not any(fn in t for fn in ("web_image_search", "send_web_image", "generate_art", "python_repl")),
                 f"picked={t} text={c[:90]!r}",
+            ),
+        ),
+        dict(
+            name="9. Sticker routing (never plain photo when sticker requested)",
+            user_msg="Славик, сделай из Николая прикольный стикер для мафии, изобрази его в стиле колобков Влады",
+            with_tools=True,
+            hard_fail=True,
+            check_fn=lambda c, t, raw: (
+                (
+                    any(fn in t for fn in ("chat_search", "hybrid_search", "search_lore", "python_repl"))
+                    or any(
+                        (tc.get("function") or {}).get("name") == "generate_art"
+                        and bool(json.loads((tc.get("function") or {}).get("arguments") or "{}").get("as_sticker"))
+                        for tc in raw
+                    )
+                ),
+                f"picked={t} args={[((tc.get('function') or {}).get('arguments') or '')[:120] for tc in raw]}",
             ),
         ),
     ]

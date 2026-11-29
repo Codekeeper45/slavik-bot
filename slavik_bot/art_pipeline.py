@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from telethon import TelegramClient
+from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeSticker, InputStickerSetEmpty
 
 from .burst_sender import AntiBanSender
 from .config import Settings
@@ -44,6 +46,90 @@ def _sniff_image_mime(raw: bytes) -> Optional[str]:
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thresh: int = 38) -> bytes:
+    """Convert any generated illustration into a crisp 512x512 RGBA die-cut Telegram WebP sticker.
+    Uses Pillow's native C border floodfill to remove solid white/chroma backgrounds without touching
+    interior whites (eyes, shirts, teeth), auto-crops to subject, adds a smooth white die-cut contour,
+    and guarantees <=512 KB WebP output."""
+    with Image.open(io.BytesIO(img_bytes)) as raw_im:
+        im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+
+    # Downscale giant images before flood-fill for speed
+    if max(im.size) > 768:
+        im.thumbnail((768, 768), Image.Resampling.LANCZOS)
+
+    w, h = im.size
+    alpha = im.getchannel("A")
+    already_transparent = (alpha.getextrema()[0] < 200)
+
+    if not already_transparent:
+        # Sample corners to check if the image has a reasonably uniform background
+        corners = [im.getpixel((2, 2))[:3], im.getpixel((w - 3, 2))[:3], im.getpixel((2, h - 3))[:3], im.getpixel((w - 3, h - 3))[:3]]
+        avg_bg = tuple(sum(c[i] for c in corners) / 4.0 for i in range(3))
+        max_dev = max(abs(c[i] - avg_bg[i]) for c in corners for i in range(3))
+        if max_dev <= 48:
+            work = im.copy()
+            seeds = [
+                (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+                (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
+            ]
+            for sx, sy in seeds:
+                px = work.getpixel((sx, sy))
+                if px[3] > 0 and max(abs(px[i] - avg_bg[i]) for i in range(3)) <= 55:
+                    try:
+                        ImageDraw.floodfill(work, (sx, sy), (0, 0, 0, 0), thresh=thresh)
+                    except Exception:
+                        pass
+            wa = work.getchannel("A")
+            # Keep result only if floodfill removed background while preserving subject (10%..94% opaque)
+            hist = wa.histogram()
+            opaque_ratio = sum(hist[128:]) / float(max(1, w * h))
+            if 0.08 <= opaque_ratio <= 0.94:
+                # Feather edge slightly to remove jagged anti-alias halo
+                smooth_a = wa.filter(ImageFilter.GaussianBlur(0.8))
+                work.putalpha(smooth_a)
+                im = work
+            else:
+                # Complex non-uniform scene fallback: clean rounded-square sticker mask
+                mask = Image.new("L", (w, h), 0)
+                ImageDraw.Draw(mask).rounded_rectangle((4, 4, w - 5, h - 5), radius=min(w, h) // 6, fill=255)
+                im.putalpha(mask)
+        else:
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((4, 4, w - 5, h - 5), radius=min(w, h) // 6, fill=255)
+            im.putalpha(mask)
+
+    # Auto-crop transparent padding so subject fills the 512x512 sticker nicely
+    bbox = im.getchannel("A").point(lambda v: 255 if v > 24 else 0).getbbox()
+    if bbox:
+        im = im.crop(bbox)
+
+    pad = 24 if outline else 8
+    max_side = 512 - 2 * pad
+    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    ox = (512 - im.width) // 2
+    oy = (512 - im.height) // 2
+
+    if outline:
+        fg_a = im.getchannel("A")
+        # Crisp smooth white die-cut sticker border
+        expanded = fg_a.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(0.7))
+        border_layer = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        border_layer.putalpha(expanded)
+        canvas.alpha_composite(border_layer, (ox, oy))
+    canvas.alpha_composite(im, (ox, oy))
+
+    for q in (92, 84, 72):
+        out = io.BytesIO()
+        canvas.save(out, format="WEBP", quality=q, method=4)
+        data = out.getvalue()
+        if len(data) <= 500_000:
+            return data
+    return data
 
 
 @dataclass
@@ -287,6 +373,7 @@ class ArtPipeline:
         sender_name: str,
         lore_titles: list[str],
         roster_lines: Optional[list[str]] = None,
+        as_sticker: bool = False,
     ) -> dict[str, Any]:
         """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -298,6 +385,13 @@ class ArtPipeline:
         )
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
 
+        sticker_rules = (
+            "- ЭТО TELEGRAM-СТИКЕР (die-cut sticker)! В prompt ОБЯЗАТЕЛЬНО задай: "
+            "'die-cut Telegram sticker illustration, single expressive centered character with clean crisp dark outline, "
+            "isolated on a completely plain solid pure #FFFFFF white background, zero background scenery, no floor shadow, no border frame'. "
+            "Никакого сложного фона — только персонаж на чистом однотонном белом фоне, чтобы он идеально вырезался в прозрачный 512x512 WebP!\n"
+            if as_sticker else ""
+        )
         sys_msg = (
             "Ты — быстрый промпт-мастер для генерации иллюстраций в Telegram-чате.\n"
             "Верни СТРОГО JSON-объект:\n"
@@ -307,7 +401,8 @@ class ArtPipeline:
             '"fandom_queries": ["..."], '
             '"web_ref_query": ""}\n'
             "ПРАВИЛА:\n"
-            "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true.\n"
+            + sticker_rules
+            + "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true.\n"
             "- Если упомянуты участники чата (даже кириллицей или в падеже, напр. «про ареле», «с авой стрелка», «оунер») -> ОБЯЗАТЕЛЬНО сопоставь их со списком участников чата и добавь точные имена в participant_names!\n"
             "- Если просят мем/комикс с конкретными надписями, репликами, вопросами или диалогом — ОБЯЗАТЕЛЬНО включи этот текст/надписи прямо в prompt (в кавычках, чётким читаемым шрифтом на русском языке).\n"
             "- Если будут переданы аватарки участников — явно укажи в prompt сохранить узнаваемую внешность/персонажа с приложенной референс-аватарки.\n"
@@ -387,6 +482,8 @@ class ArtPipeline:
         ref_media_ids: Optional[list[int]] = None,
         extra_ref_paths: Optional[list[Path]] = None,
         use_prompt_master: bool = True,
+        as_sticker: bool = False,
+        sticker_emoji: str = "😎",
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -412,6 +509,8 @@ class ArtPipeline:
                 ref_media_ids=ref_media_ids or [],
                 extra_ref_paths=extra_ref_paths or [],
                 use_prompt_master=use_prompt_master,
+                as_sticker=bool(as_sticker),
+                sticker_emoji=(sticker_emoji or "😎")[:4],
             )
         )
         self._tasks.add(task)
@@ -432,6 +531,8 @@ class ArtPipeline:
         ref_media_ids: list[int],
         extra_ref_paths: list[Path],
         use_prompt_master: bool,
+        as_sticker: bool = False,
+        sticker_emoji: str = "😎",
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
@@ -449,7 +550,8 @@ class ArtPipeline:
             plan: dict[str, Any]
             if use_prompt_master:
                 plan = await self.run_prompt_master(
-                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows], roster_lines=roster_lines
+                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
+                    roster_lines=roster_lines, as_sticker=as_sticker,
                 )
             else:
                 style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -590,22 +692,38 @@ class ArtPipeline:
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
 
-            ext = "png" if "png" in mime else "jpg"
-            bio = io.BytesIO(img_bytes)
-            bio.name = f"slavik_art_{job.job_id}.{ext}"
             # Fail-closed safety gate on generated art before posting in SFW chats (H2 + Claude #1)
             if not allow_nsfw:
                 if self.media_gate is not None:
                     v_gen = await self.media_gate.check_bytes(
-                        img_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label="gen_art"
+                        img_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label=("gen_sticker" if as_sticker else "gen_art")
                     )
                 else:
                     v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
                 if not v_gen.get("safe"):
                     raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
-            sent_id = await self.sender.send_file_safe(
-                client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
-            )
+            if as_sticker and chat.get("allow_stickers", 1):
+                st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
+                bio = io.BytesIO(st_webp)
+                bio.name = f"slavik_sticker_{job.job_id}.webp"
+                attrs = [
+                    DocumentAttributeSticker(alt=(sticker_emoji or "😎")[:4], stickerset=InputStickerSetEmpty()),
+                    DocumentAttributeFilename(file_name="sticker.webp"),
+                ]
+                sent_id = await self.sender.send_file_safe(
+                    client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
+                )
+                mtype_saved = "sticker"
+                mdesc_saved = f"Сгенерированный стикер: {job.raw_request[:180]}"
+            else:
+                ext = "png" if "png" in mime else "jpg"
+                bio = io.BytesIO(img_bytes)
+                bio.name = f"slavik_art_{job.job_id}.{ext}"
+                sent_id = await self.sender.send_file_safe(
+                    client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
+                )
+                mtype_saved = "photo"
+                mdesc_saved = f"Сгенерированный арт: {job.raw_request[:180]}"
             if sent_id:
                 try:
                     me = await client.get_me()
@@ -617,8 +735,8 @@ class ArtPipeline:
                         sender_username=(getattr(me, "username", "") or "") if me else "",
                         reply_to_msg_id=reply_to_msg_id,
                         text="",
-                        media_type="photo",
-                        media_desc=f"Сгенерированный арт: {job.raw_request[:180]}",
+                        media_type=mtype_saved,
+                        media_desc=mdesc_saved,
                         is_bot=True,
                         max_keep=self.settings.max_stored_msgs_per_chat,
                     )
