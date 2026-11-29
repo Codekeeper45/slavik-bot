@@ -50,7 +50,8 @@ from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
-MAX_TOOL_STEPS = 8
+MAX_TOOL_STEPS = 50
+MAX_TURN_WALL_SEC = 240.0
 MAX_AUDIO_BYTES = 4_000_000
 MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
@@ -963,9 +964,15 @@ class SlavikUserbot:
         tool_names: list[str] = []
         err_txt = ""
 
+        turn_t0 = time.monotonic()
+        consec_dups = 0
         try:
             for step in range(MAX_TOOL_STEPS + 1):
-                last_step = step == MAX_TOOL_STEPS
+                last_step = (
+                    step == MAX_TOOL_STEPS
+                    or (step > 0 and (time.monotonic() - turn_t0) >= MAX_TURN_WALL_SEC)
+                    or consec_dups >= 5
+                )
                 if last_step and tool_names:
                     messages.append({
                         "role": "user",
@@ -1004,6 +1011,10 @@ class SlavikUserbot:
                         tool_out = await executor.execute(fn, parsed_args)
                     except json.JSONDecodeError as e:
                         tool_out = f"Ошибка: аргументы {fn} — невалидный JSON ({e.msg}). Повтори вызов с корректным JSON."
+                    if "уже выполнен в этом ходе" in str(tool_out):
+                        consec_dups += 1
+                    else:
+                        consec_dups = 0
                     tool_names.append(fn)
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(tool_out)})
         except Exception as e:
