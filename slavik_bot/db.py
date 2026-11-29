@@ -1500,27 +1500,83 @@ class Database:
         q = (query or "").strip().lower()
         if not q:
             return await self.list_media_vault(limit=limit, chat_id=chat_id)
-        like = f"%{_escape_like(q)}%"
+        _mv_stop = {
+            "славик", "привет", "скинь", "кинь", "сделай", "пожалуйста", "спасибо",
+            "это", "этот", "эта", "эти", "как", "что", "чего", "где", "когда",
+            "просто", "меня", "тебя", "него", "неё", "очень", "давай", "можно",
+            "надо", "нужно", "вообще", "типа", "короче", "кстати", "будет", "было",
+            "есть", "нет", "для", "или", "под", "про", "при", "там", "тут", "вот",
+            "уже", "еще", "ещё", "тоже", "тебе", "мне", "его", "она", "они", "мы", "вы",
+        }
+        raw_words = [
+            w for w in re.findall(r"[a-zа-яё0-9]{3,}", q.replace("ё", "е"))
+            if w not in _mv_stop
+        ]
+        # Deduplicate while preserving order; include shorter stem for Russian inflections (>=5 chars)
+        toks: list[tuple[str, str]] = []
+        seen_w: set[str] = set()
+        for w in raw_words[:12]:
+            if w in seen_w:
+                continue
+            seen_w.add(w)
+            stem = w[:-1] if len(w) >= 6 else (w[:-1] if len(w) == 5 and w[-1] in "аяеиоуыюь" else w)
+            toks.append((w, stem))
+
         if chat_id is None:
             cur = await self.conn.execute(
-                """
-                SELECT * FROM media_vault
-                WHERE lower(title || ' ' || tags || ' ' || note || ' ' || vision_desc || ' ' || media_kind) LIKE ? ESCAPE '\\'
-                ORDER BY use_count DESC, id DESC LIMIT ?
-                """,
-                (like, limit),
+                "SELECT * FROM media_vault ORDER BY use_count DESC, id DESC LIMIT 250"
             )
         else:
             cur = await self.conn.execute(
-                f"""
-                SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id
-                WHERE lower(mv.title || ' ' || mv.tags || ' ' || mv.note || ' ' || mv.vision_desc || ' ' || mv.media_kind) LIKE ? ESCAPE '\\'
-                  AND {self._MV_VISIBLE_SQL}
-                ORDER BY mv.use_count DESC, mv.id DESC LIMIT ?
-                """,
-                (like, chat_id, limit),
+                f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
+                f"WHERE {self._MV_VISIBLE_SQL} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 250",
+                (chat_id, chat_id),
             )
-        return [dict(r) for r in await cur.fetchall()]
+        rows = [dict(r) for r in await cur.fetchall()]
+        if not rows:
+            return []
+
+        q_norm = q.replace("ё", "е")
+        scored: list[tuple[float, int, int, dict[str, Any]]] = []
+        for r in rows:
+            title_l = str(r.get("title") or "").lower().replace("ё", "е")
+            tags_l = str(r.get("tags") or "").lower().replace("ё", "е")
+            vis_l = str(r.get("vision_desc") or "").lower().replace("ё", "е")
+            note_l = str(r.get("note") or "").lower().replace("ё", "е")
+            kind_l = str(r.get("media_kind") or "").lower()
+            full_hay = f"{title_l} {tags_l} {note_l} {vis_l} {kind_l}"
+
+            score = 0.0
+            if len(q_norm) >= 3 and q_norm in full_hay:
+                score += 8.0
+            matched_toks = 0
+            for w, stem in toks:
+                hit = 0.0
+                if w in title_l or (len(stem) >= 4 and stem in title_l):
+                    hit = max(hit, 3.0)
+                if w in tags_l or (len(stem) >= 4 and stem in tags_l):
+                    hit = max(hit, 2.5)
+                if w in vis_l or (len(stem) >= 4 and stem in vis_l):
+                    hit = max(hit, 2.0)
+                if w in note_l or (len(stem) >= 4 and stem in note_l):
+                    hit = max(hit, 1.5)
+                if w == kind_l:
+                    hit = max(hit, 1.0)
+                if hit > 0.0:
+                    matched_toks += 1
+                    score += hit
+            if score <= 0.0:
+                continue
+            # Multi-token bonus for topical relevance
+            if matched_toks >= 2:
+                score += matched_toks * 1.2
+            if chat_id is not None and int(r.get("chat_id") or 0) == int(chat_id):
+                score += 1.0
+            score += min(10, int(r.get("use_count") or 0)) * 0.15
+            scored.append((score, int(r.get("use_count") or 0), int(r["id"]), r))
+
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        return [item[3] for item in scored[:limit]]
 
     async def update_media_item(self, media_id: int, title: str, tags: str, note: str) -> None:
         await self.conn.execute(
@@ -1627,15 +1683,28 @@ class Database:
         sal = max(1, min(10, int(salience)))
         quote = (quote or "")[:500]
         key = _norm_text(quote)
+        key_words = {w for w in key.split() if len(w) >= 3}
         cur = await self.conn.execute(
-            "SELECT id, quote, salience FROM memory_palace WHERE chat_id = ? AND hall = ? ORDER BY id DESC LIMIT 300",
+            "SELECT id, quote, salience, keywords FROM memory_palace WHERE chat_id = ? AND hall = ? ORDER BY id DESC LIMIT 300",
             (chat_id, hall),
         )
         for r in await cur.fetchall():
-            if key and _norm_text(r["quote"]) == key:
+            rk = _norm_text(r["quote"])
+            if not key or not rk:
+                continue
+            is_dup = (rk == key) or (len(key) >= 24 and len(rk) >= 24 and (key in rk or rk in key))
+            if not is_dup and len(key_words) >= 4:
+                rw = {w for w in rk.split() if len(w) >= 3}
+                if rw:
+                    jacc = len(key_words & rw) / float(len(key_words | rw))
+                    if jacc >= 0.78:
+                        is_dup = True
+            if is_dup:
+                better_q = quote if len(quote) > len(str(r["quote"] or "")) else str(r["quote"] or "")
+                merged_kw = " ".join(dict.fromkeys((f"{r['keywords'] or ''} {keywords or ''}").split()))[:300]
                 await self.conn.execute(
-                    "UPDATE memory_palace SET salience = MAX(salience, ?), keywords = ?, room = ?, created_at = ? WHERE id = ?",
-                    (sal, (keywords or "")[:300], room, time.time(), r["id"]),
+                    "UPDATE memory_palace SET quote = ?, salience = MAX(salience, ?), keywords = ?, room = ?, created_at = ? WHERE id = ?",
+                    (better_q, sal, merged_kw, room, time.time(), r["id"]),
                 )
                 await self.conn.commit()
                 return int(r["id"])

@@ -55,6 +55,12 @@ from .quotas import QuotaManager, today_str
 from .sandbox_repl import SandboxManager
 from .telemetry import emit_event
 from .vector_memory import HybridVectorMemory
+from .video_meme import (
+    build_subtitled_gif,
+    build_subtitled_video_sticker,
+    clean_subtitle_text,
+    extract_clip_audio_ogg,
+)
 
 TZ_LOCAL = timezone(timedelta(hours=5))
 log = logging.getLogger("slavik.tools")
@@ -391,6 +397,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": {"type": "string", "description": "Для add: краткое описание."},
                 },
                 "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "video_to_meme",
+            "description": (
+                "Кружок (video_note)/видео/GIF → анимированная GIF или видео-стикер (.webm VP9 512px ≤3с ≤256КБ) с субтитрами. "
+                "При subtitle_text='auto' сам расшифровывает речь из кружка/видео; без message_id берёт реплай или последний кружок/видео."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#msg_id кружка/видео (опц.)."},
+                    "output_format": {"type": "string", "enum": ["gif", "video_sticker"], "default": "gif"},
+                    "subtitle_text": {"type": "string", "default": "auto", "description": "'auto' (речь из видео), своя фраза или 'none'."},
+                    "top_text": {"type": "string", "description": "Верхняя подпись (опц.)."},
+                    "start_sec": {"type": "number", "default": 0},
+                    "duration_sec": {"type": "number", "description": "Длительность в сек (GIF ≤10с, sticker авто ≤2.95с)."},
+                    "add_to_pack": {"type": "boolean", "default": True, "description": "Для video_sticker: залить в видео-стикерпак."},
+                    "emoji": {"type": "string", "default": "😂"},
+                    "circle_mask": {"type": "boolean", "description": "Круглая маска (авто True для кружков в video_sticker)."},
+                    "caption": {"type": "string", "description": "Подпись в чат для GIF."},
+                },
+                "required": [],
             },
         },
     },
@@ -882,6 +914,7 @@ class ToolContext:
     skills_forge: Any = None
     sticker_pack: Any = None
     thread_id: int = 0
+    reply_to_id: Optional[int] = None
     persona: Optional[dict[str, Any]] = None
     turn_id: str = ""
     is_owner_verified: Optional[bool] = None
@@ -3047,6 +3080,212 @@ class ToolExecutor:
         self.ctx.sent_media_in_turn = True
         return {"ok": True, "sent_msg_id": sent_id, "title": item["title"]}
 
+    async def _do_video_to_meme(
+        self,
+        *,
+        message_id: int = 0,
+        output_format: str = "gif",
+        subtitle_text: str = "auto",
+        top_text: str = "",
+        start_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        add_to_pack: bool = True,
+        emoji: str = "😂",
+        circle_mask: Optional[bool] = None,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Turn a Telegram circle (video_note), video, or GIF into a subtitled animated GIF or WEBM video sticker."""
+        c = self.ctx
+        fmt = (output_format or "gif").strip().lower()
+        if fmt not in ("gif", "video_sticker"):
+            fmt = "video_sticker" if "stick" in fmt or "стик" in fmt or "webm" in fmt else "gif"
+
+        mid = int(message_id or 0) or int(c.reply_to_id or 0)
+        if not mid:
+            recent_m = await c.db.get_recent_messages(c.chat_id, limit=30, thread_id=(c.thread_id or None))
+            for rm in reversed(recent_m):
+                mt = str(rm.get("media_type") or "").lower()
+                if mt in ("кружок", "видео", "гифка", "video_note", "video", "gif"):
+                    mid = int(rm["msg_id"])
+                    break
+        if not mid:
+            return {"ok": False, "error": "Не нашёл кружок или видео в чате — ответь реплаем на нужный кружок/видео или укажи #message_id."}
+
+        m = await c.client.get_messages(c.chat_id, ids=mid)
+        if not m or not getattr(m, "media", None):
+            return {"ok": False, "error": f"В сообщении #{mid} нет видео/кружка."}
+        is_vnote = bool(getattr(m, "video_note", None))
+        doc = getattr(getattr(m, "media", None), "document", None)
+        mime_src = (getattr(doc, "mime_type", None) or "").lower() if doc else ""
+        if not is_vnote and not getattr(m, "video", None) and not getattr(m, "gif", None) and not mime_src.startswith("video/") and mime_src != "image/gif":
+            return {"ok": False, "error": f"Сообщение #{mid} — не видео и не кружок (mime={mime_src or 'unknown'})."}
+
+        raw_vid = await self._download_msg_media(m, max_bytes=18_000_000, thumb=False)
+        if not raw_vid:
+            return {"ok": False, "error": f"Не удалось скачать видео из #{mid}."}
+
+        # Resolve subtitles: explicit text vs 'none' vs 'auto' (DB cached transcript or fresh clip STT!)
+        sub_raw = (subtitle_text if subtitle_text is not None else "auto").strip()
+        resolved_sub = ""
+        sub_source = "none"
+        if sub_raw.lower() in ("none", "нет", "без текста", "-"):
+            resolved_sub = ""
+        elif sub_raw and sub_raw.lower() != "auto":
+            resolved_sub = clean_subtitle_text(sub_raw)
+            sub_source = "custom"
+        else:
+            # 1) Check cached auto-transcription in DB when starting from beginning
+            db_msg = await c.db.get_message_by_id(c.chat_id, mid)
+            cached_desc = str((db_msg or {}).get("media_desc") or "")
+            if float(start_sec or 0.0) <= 0.1 and "расшифровка" in cached_desc.lower():
+                resolved_sub = clean_subtitle_text(cached_desc)
+                if resolved_sub:
+                    sub_source = "db_transcript"
+            # 2) Otherwise extract OGG audio from the clip window and transcribe via STT!
+            if not resolved_sub:
+                try:
+                    clip_dur = float(duration_sec or 0.0)
+                    if clip_dur <= 0:
+                        clip_dur = 6.0 if fmt == "video_sticker" else 10.0
+                    ogg = await extract_clip_audio_ogg(raw_vid, start_sec=float(start_sec or 0.0), duration_sec=clip_dur)
+                    if ogg:
+                        aud_mdl = c.chat.get("audio_model_override") or c.settings.default_audio_model
+                        tr = (await c.llm.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_mdl) or "").strip()
+                        resolved_sub = clean_subtitle_text(tr)
+                        if resolved_sub:
+                            sub_source = "stt"
+                except Exception as stt_e:
+                    log.warning("video_to_meme STT skipped msg=#%s: %s", mid, stt_e)
+
+        eff_circle = bool(is_vnote) if circle_mask is None else bool(circle_mask)
+        if fmt == "video_sticker":
+            built = await build_subtitled_video_sticker(
+                raw_vid,
+                subtitle_text=resolved_sub,
+                top_text=top_text,
+                start_sec=float(start_sec or 0.0),
+                duration_sec=float(duration_sec or 0.0),
+                circle_mask=eff_circle,
+            )
+            out_bytes = built["bytes"]
+            # Always safety-check before public sticker pack or non-NSFW chat
+            if add_to_pack or not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(out_bytes, mime="video/webm", label=f"vsticker_{mid}")
+
+            em = (emoji or "😂").strip()[:8] or "😂"
+            desc = (resolved_sub or top_text or f"Видео-стикер из #{mid}")[:160]
+            pack_info: Optional[dict[str, Any]] = None
+            pack_err = ""
+            if add_to_pack and c.sticker_pack is not None:
+                try:
+                    pack_info = await c.sticker_pack.add_video_sticker(
+                        c.client, out_bytes, emoji=em, description=desc,
+                    )
+                except Exception as pe:
+                    pack_err = public_error(pe)
+                    log.warning("add_video_sticker failed msg=#%s: %s", mid, pe)
+
+            self._consume_media_send()
+            if pack_info and pack_info.get("input_doc") is not None:
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, pack_info["input_doc"],
+                    reply_to=c.msg_id, action="typing", thread_id=c.thread_id,
+                )
+                await self._record_bot_media(sent_id, "sticker", f"Видео-стикер из #{mid}: {desc}")
+                c.sent_media_in_turn = True
+                emit_event(
+                    "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+                    turn_id=c.turn_id, ok=True,
+                    data={"format": "video_sticker", "in_pack": True, "pack": pack_info["pack_short"], "size": built["size_bytes"], "sub_src": sub_source},
+                )
+                return {
+                    "ok": True,
+                    "format": "video_sticker",
+                    "sent_msg_id": sent_id,
+                    "subtitle": resolved_sub,
+                    "subtitle_source": sub_source,
+                    "duration": built["duration"],
+                    "size_kb": round(built["size_bytes"] / 1024.0, 1),
+                    "in_pack": True,
+                    "pack_title": pack_info["pack_title"],
+                    "pack_url": pack_info["pack_url"],
+                    "pack_count": pack_info["count"],
+                }
+
+            # Fallback: send standalone .webm video sticker directly (never claim it's in the pack!)
+            bio = io.BytesIO(out_bytes)
+            bio.name = "sticker.webm"
+            attrs = [
+                DocumentAttributeVideo(
+                    duration=max(1, int(round(built["duration"]))),
+                    w=int(built["width"]),
+                    h=int(built["height"]),
+                    supports_streaming=False,
+                ),
+                DocumentAttributeSticker(alt=em, stickerset=InputStickerSetEmpty()),
+                DocumentAttributeFilename(file_name="sticker.webm"),
+            ]
+            sent_id = await c.sender.send_file_safe(
+                c.client, c.chat_id, bio,
+                reply_to=c.msg_id, action="typing", attributes=attrs, thread_id=c.thread_id,
+            )
+            await self._record_bot_media(sent_id, "sticker", f"Видео-стикер (без пака) из #{mid}: {desc}")
+            c.sent_media_in_turn = True
+            emit_event(
+                "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+                turn_id=c.turn_id, ok=True,
+                data={"format": "video_sticker", "in_pack": False, "pack_err": pack_err[:120], "size": built["size_bytes"], "sub_src": sub_source},
+            )
+            return {
+                "ok": True,
+                "format": "video_sticker",
+                "sent_msg_id": sent_id,
+                "subtitle": resolved_sub,
+                "subtitle_source": sub_source,
+                "duration": built["duration"],
+                "size_kb": round(built["size_bytes"] / 1024.0, 1),
+                "in_pack": False,
+                "pack_note": (f"Отправил отдельным видео-стикером (в пак залить не вышло: {pack_err})" if pack_err else "Отправил отдельным видео-стикером (без добавления в пак)."),
+            }
+
+        # GIF meme output
+        built = await build_subtitled_gif(
+            raw_vid,
+            subtitle_text=resolved_sub,
+            top_text=top_text,
+            start_sec=float(start_sec or 0.0),
+            duration_sec=float(duration_sec or 5.5),
+            circle_safe=eff_circle,
+        )
+        out_bytes = built["bytes"]
+        if not c.chat.get("allow_nsfw", 0):
+            await self._assert_media_safe(out_bytes, mime="image/gif", label=f"vgif_{mid}")
+        self._consume_media_send()
+        bio = io.BytesIO(out_bytes)
+        bio.name = "meme.gif"
+        cap_txt = (caption or "").strip() or None
+        sent_id = await c.sender.send_file_safe(
+            c.client, c.chat_id, bio,
+            caption=cap_txt, reply_to=c.msg_id, action="video",
+            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)), thread_id=c.thread_id,
+        )
+        await self._record_bot_media(sent_id, "gif", f"GIF с субтитрами из #{mid}: {resolved_sub or top_text}", caption=(cap_txt or ""))
+        c.sent_media_in_turn = True
+        emit_event(
+            "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+            turn_id=c.turn_id, ok=True,
+            data={"format": "gif", "size": built["size_bytes"], "duration": built["duration"], "sub_src": sub_source},
+        )
+        return {
+            "ok": True,
+            "format": "gif",
+            "sent_msg_id": sent_id,
+            "subtitle": resolved_sub,
+            "subtitle_source": sub_source,
+            "duration": built["duration"],
+            "size_kb": round(built["size_bytes"] / 1024.0, 1),
+        }
+
     # ---------- Host-Side RPC Handler for Persistent IPython Sandbox ----------
     async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
         """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
@@ -3807,6 +4046,20 @@ class ToolExecutor:
                 code_recipe=str(args.get("code_recipe") or ""),
                 source_chat_id=c.chat_id,
                 proposed_by=c.sender_id,
+            )
+
+        if method == "video_to_meme":
+            return await self._do_video_to_meme(
+                message_id=int(args.get("message_id") or 0),
+                output_format=str(args.get("output_format") or "gif"),
+                subtitle_text=("auto" if args.get("subtitle_text") is None else str(args.get("subtitle_text"))),
+                top_text=str(args.get("top_text") or ""),
+                start_sec=float(args.get("start_sec") or 0.0),
+                duration_sec=float(args.get("duration_sec") or 0.0),
+                add_to_pack=bool(args.get("add_to_pack", True)),
+                emoji=str(args.get("emoji") or "😂"),
+                circle_mask=(None if args.get("circle_mask") is None else bool(args.get("circle_mask"))),
+                caption=str(args.get("caption") or ""),
             )
 
         if method == "manage_self_settings":
@@ -5160,9 +5413,39 @@ class ToolExecutor:
                 if c.sticker_pack is None:
                     return "Менеджер стикерпака ещё не инициализирован."
                 info = await c.sticker_pack.get_pack_info(c.client)
-                if not info.get("pack_url"):
+                lines = []
+                if info.get("pack_url"):
+                    lines.append(f"Обычный стикерпак: «{info['pack_title']}» ({info['count']} шт.) — {info['pack_url']}")
+                if info.get("video_pack_url"):
+                    lines.append(f"Видео-стикерпак: «{info['video_pack_title']}» ({info['video_count']} шт.) — {info['video_pack_url']}")
+                if not lines:
                     return "Стикерпак Славика ещё не создан — создастся автоматически при первом стикере через /слстикер или add_to_sticker_pack."
-                return f"Стикерпак: {info['pack_title']} ({info['count']} стикеров) — ссылка: {info['pack_url']}"
+                return "\n".join(lines)
+
+            if name == "video_to_meme":
+                res = await self._do_video_to_meme(
+                    message_id=int(args.get("message_id") or 0),
+                    output_format=str(args.get("output_format") or "gif"),
+                    subtitle_text=("auto" if args.get("subtitle_text") is None else str(args.get("subtitle_text"))),
+                    top_text=str(args.get("top_text") or ""),
+                    start_sec=float(args.get("start_sec") or 0.0),
+                    duration_sec=float(args.get("duration_sec") or 0.0),
+                    add_to_pack=bool(args.get("add_to_pack", True)),
+                    emoji=str(args.get("emoji") or "😂"),
+                    circle_mask=(None if args.get("circle_mask") is None else bool(args.get("circle_mask"))),
+                    caption=str(args.get("caption") or ""),
+                )
+                if not res.get("ok"):
+                    return f"Ошибка: {res.get('error') or 'не удалось собрать видео-мем'}"
+                sub_s = f" | субтитры ({res.get('subtitle_source')}): «{res['subtitle']}»" if res.get("subtitle") else " | без субтитров"
+                if res.get("format") == "video_sticker":
+                    if res.get("in_pack"):
+                        return (
+                            f"Готово! Сделал видео-стикер ({res['duration']}с, {res['size_kb']} КБ{sub_s}) и залил в видео-стикерпак "
+                            f"«{res['pack_title']}» ({res['pack_count']} шт.): {res['pack_url']}"
+                        )
+                    return f"Готово! Сделал видео-стикер ({res['duration']}с, {res['size_kb']} КБ{sub_s}). {res.get('pack_note', '')}"
+                return f"Готово! Сделал и отправил GIF ({res['duration']}с, {res['size_kb']} КБ{sub_s})."
 
             if name == "add_to_sticker_pack":
                 if c.sticker_pack is None:

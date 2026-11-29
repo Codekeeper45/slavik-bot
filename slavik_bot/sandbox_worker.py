@@ -799,16 +799,36 @@ class SlavikSandboxAPI:
                 rgb = fr.convert("RGBA")
                 draw = ImageDraw.Draw(rgb)
                 W, H = rgb.size
-                fsize = max(16, min(36, W // 13))
+                fsize = max(16, min(32, W // 14))
                 font = ImageFont.truetype(font_path, fsize) if Path(font_path).is_file() else ImageFont.load_default()
+                max_tw = int(W * 0.90)
+
+                def _wrap_gif_txt(raw_t: str) -> list[str]:
+                    words = raw_t.split()
+                    if not words:
+                        return []
+                    lns, cur = [], words[0]
+                    for w in words[1:]:
+                        bb0 = draw.textbbox((0, 0), f"{cur} {w}", font=font, stroke_width=3)
+                        if (bb0[2] - bb0[0]) <= max_tw:
+                            cur = f"{cur} {w}"
+                        else:
+                            lns.append(cur)
+                            cur = w
+                    lns.append(cur)
+                    return lns[:3]
+
                 for txt, is_top in ((top_t, True), (bot_t, False)):
                     if not txt:
                         continue
-                    bb = draw.textbbox((0, 0), txt, font=font, stroke_width=3)
-                    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-                    tx = max(6, (W - tw) // 2)
-                    ty = 10 if is_top else max(10, H - th - 14)
-                    draw.text((tx, ty), txt, font=font, fill=(255, 255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255))
+                    lns = _wrap_gif_txt(txt)
+                    metrics = [(ln, *(draw.textbbox((0, 0), ln, font=font, stroke_width=3)[2:])) for ln in lns]
+                    tot_h = sum(h_i for _, _, h_i in metrics) + max(0, len(metrics) - 1) * 4
+                    cy = 10 if is_top else max(10, H - tot_h - 14)
+                    for ln, lw, lh in metrics:
+                        tx = max(6, (W - lw) // 2)
+                        draw.text((tx, cy), ln, font=font, fill=(255, 255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255))
+                        cy += lh + 4
                 frames.append(rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
                 durations.append(int(fr.info.get("duration") or int(1000 / fps_c)))
         try:
@@ -819,6 +839,44 @@ class SlavikSandboxAPI:
             raise RuntimeError("Не удалось собрать кадры GIF")
         frames[0].save(dst, save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
         return str(dst)
+
+    def video_to_webm_sticker(
+        self,
+        src_path: str,
+        out_path: str = "/workspace/sticker.webm",
+        start_sec: float = 0.0,
+        duration_sec: float = 2.9,
+        fps: int = 20,
+    ) -> str:
+        """Convert/trim a video in /workspace into a Telegram WEBM VP9 video sticker (<=512px, <=2.95s, <=256KB, no audio)."""
+        import subprocess
+
+        src = Path(str(src_path))
+        if not src.is_absolute():
+            src = WORKSPACE / src
+        if not src.is_file():
+            raise FileNotFoundError(f"Файл не найден: {src}")
+        dst = Path(str(out_path or "/workspace/sticker.webm"))
+        if not dst.is_absolute():
+            dst = WORKSPACE / dst
+        if dst.suffix.lower() != ".webm":
+            dst = dst.with_suffix(".webm")
+
+        dur = max(0.4, min(2.95, float(duration_sec or 2.9)))
+        ss = max(0.0, float(start_sec or 0.0))
+        vf_base = "scale='if(gte(iw,ih),512,-2)':'if(gte(iw,ih),-2,512)':flags=lanczos"
+        last_err = ""
+        for fps_c, crf_c in ((max(12, min(28, int(fps or 20))), 36), (18, 44), (14, 52)):
+            cmd = [
+                "ffmpeg", "-y", "-ss", f"{ss:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
+                "-vf", f"fps={fps_c},{vf_base}", "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
+                "-crf", str(crf_c), "-b:v", "0", "-deadline", "good", "-cpu-used", "4", str(dst),
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=40, check=False)
+            if proc.returncode == 0 and dst.is_file() and dst.stat().st_size <= 256 * 1024:
+                return str(dst)
+            last_err = proc.stderr.decode("utf-8", errors="ignore")[-260:]
+        raise RuntimeError(f"ffmpeg video_to_webm_sticker failed or >256KB: {last_err}")
 
     def list_skills(self) -> list[dict[str, str]]:
         """List available skill playbooks in /skills with one-line summaries."""
@@ -867,6 +925,7 @@ class SlavikSandboxAPI:
             "=== Действия, стикеры, GIF-мемы и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
             "make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True) / send_sticker_file(path)",
             "video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4.0, fps=12, width=420, top_text='', bottom_text='')",
+            "video_to_webm_sticker(src_path, out_path='/workspace/sticker.webm', start_sec=0, duration_sec=2.9, fps=20)",
             "reply_to_message(text, message_id=None, target_user='', quote_text='') / send_message(text, reply_to=None, quote_text='') / send_quote(...)",
             "edit_my_message(msg_id, text) / delete_my_message(msg_ids=None, last_n=1) / react(msg_id, emoji)",
             "send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text)",

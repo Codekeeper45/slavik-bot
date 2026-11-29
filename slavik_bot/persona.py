@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
@@ -257,7 +258,13 @@ AUTONOMOUS_SKILLS_RULES = """
     3) Перед генерацией по локальному стилю/персам чата → **ОБЯЗАТЕЛЬНО** сначала `find_chat_references` + `get_chat_digest`/`chat_search`; по внешнему аниме/игре → `web_search` + `pinterest(action="search")` и передай `ref_urls`!
     4) Вырезать готовое фото/аватарку с подписью без перерисовки → в `python_repl`: `make_sticker_webp(..., circle=True или remove_bg=True)` + `send_sticker_file(...)`.
     5) **Официальный стикерпак Славика (`sticker_pack`):** проверить ссылку и реальное число стикеров → `sticker_pack(action="info")`; добавить ГОТОВОЕ фото/стикер из `#message_id` в твой пак → `sticker_pack(action="add", message_id=...)`.
-  - **ГИФКА / GIF / ВИДЕО-МЕМ / АНИМАЦИЯ** → в `python_repl`: `video_to_gif(...)` или `imageio` + `send_file(...)` (не статичную фотку!).
+  - **ВИДЕО / КРУЖОК → ГИФКА ИЛИ ВИДЕО-СТИКЕР С СУБТИТРАМИ (`video_to_meme`):**
+    - «сделай из этого кружка гифку / видео-стикер с тем, что он там сказал», «нарежь видео в гифку с субтитрами» → **СРАЗУ вызывай `video_to_meme(message_id=..., output_format="gif"|"video_sticker", subtitle_text="auto"|"<своя фраза>", add_to_pack=true|false)`**!
+    - При `subtitle_text="auto"` (по умолчанию) инструмент САМ берёт расшифровку кружка/видео (или расшифровывает аудио), накладывает жирные читаемые кириллические субтитры, делает круглую маску для кружков в видео-стикере (`.webm` VP9 512px ≤3с ≤256KB) и по желанию заливает прямо в официальный видео-стикерпак Славика!
+    - Для нестандартной многокадровой анимации с нуля — `python_repl` (`video_to_gif` / `video_to_webm_sticker` / `imageio` + `send_file`).
+  - **ЖИВАЯ МЕМНАЯ РЕАКЦИЯ И СОЦИАЛЬНЫЙ ТОН ЧАТА:**
+    - Обращай внимание на блок **«ОТНОШЕНИЕ К СОБЕСЕДНИКУ / ДОСЬЕ»** (`rapport`/`annoyance`): с близкими корешами (`rapport >= 8`) общайся теплее и свободнее; если собеседник тебя достал (`annoyance` высокий) — можно отвечать чуть суше или с лёгкой подколкой, но без хамства и токсичности.
+    - Если в блоке **«ПОДХОДЯЩИЕ ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА»** есть картинка/стикер/гифка, которая идеально попадает в шутку или реакцию момента — можешь органично кинуть её через `media_vault(action="send", media_id=...)` (умеренно — только когда реально в тему, не на каждое сообщение!).
   - **АРТ / КАРТИНКА / МЕМ / КОМИКС** → `generate_art(as_sticker=false, participant_names=[...], ref_msg_ids=[...], ref_media_ids=[...], ref_urls=[...])` или Pillow в `python_repl`.
   - **PINTEREST (эстетика, арты, обои, референсы, публичные доски и ссылки `pin.it`)** → `pinterest(action="search", query=...)` / `pinterest(action="board", board_or_url=...)` → затем `send_web_image` / `web_inspect_image` / `media_vault(action="save_web")` или передай `image_url` прямо в `ref_urls` в `generate_art` / `generate_sticker_set`! Команда для участников: `/слпин <запрос | доска | ссылка>`.
   - **КАРТИНКА ИЗ ИНТЕРНЕТА** → `web_image_search` (или `pinterest`) → (при необходимости `web_inspect_image`) → `send_web_image` / `media_vault(action="save_web")` (всегда через фильтр безопасности).
@@ -312,6 +319,41 @@ def build_static_system_prompt(
     return "\n".join(parts)
 
 
+def format_rapport_label(rapport: int, annoyance: int, *, is_owner: bool = False) -> str:
+    """Turn numeric (rapport, annoyance) into a concise human social-tone label (or '' if neutral)."""
+    r = int(rapport or 0)
+    a = int(annoyance or 0)
+    if is_owner:
+        return f"близкий бро (rapport={r:+d})" if r else "близкий бро"
+    if a >= 12 and a > r + 4:
+        return f"раздражает — можно отвечать суше/с подколкой (rapport={r:+d}, annoyance={a})"
+    if a >= 6 and r <= 1:
+        return f"настороженно/прохладно (rapport={r:+d}, annoyance={a})"
+    if r >= 20:
+        return f"близкий кореш чата — тёплый свойский тон (rapport={r:+d})"
+    if r >= 8:
+        return f"свой чел — дружелюбно и с шутками (rapport={r:+d})"
+    if r >= 3:
+        return f"хороший знакомый (rapport={r:+d})"
+    if r <= -5:
+        return f"прохладный контакт (rapport={r:+d})"
+    if a >= 3:
+        return f"слегка задел ранее (rapport={r:+d}, annoyance={a})"
+    return ""
+
+
+def _vault_line(v: dict[str, Any], *, desc_limit: int = 110) -> str:
+    title = str(v.get("title") or "").strip()[:80]
+    tags = str(v.get("tags") or "").strip()[:70]
+    vis = re.sub(r"\s+", " ", str(v.get("vision_desc") or "")).strip()
+    base = f"• media_id={v['id']} [{v.get('media_kind', 'photo')}] {title}"
+    if tags:
+        base += f" (теги: {tags})"
+    if vis and desc_limit > 0:
+        base += f" — {vis[:desc_limit]}"
+    return base
+
+
 def build_dynamic_context_block(
     chat: dict[str, Any],
     owner_id: int,
@@ -326,6 +368,7 @@ def build_dynamic_context_block(
     daily_life_hint: str = "",
     palace_drawers: Optional[list[dict[str, Any]]] = None,
     active_game: Optional[dict[str, Any]] = None,
+    meme_hits: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached."""
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M (UTC+5)")
@@ -342,6 +385,15 @@ def build_dynamic_context_block(
         f"- Чат: {chat.get('title') or chat.get('chat_id')} (тип: {chat.get('chat_type', 'group')})",
         f"- Текущий собеседник: {sender_name} (@{sender_username or 'без_юзернейма'}, id={sender_id})",
     ]
+    sender_dossier = next((d for d in (dossiers or []) if int(d.get("user_id") or 0) == int(sender_id)), None)
+    if sender_dossier is not None and sender_id != owner_id:
+        s_tone = format_rapport_label(
+            int(sender_dossier.get("rapport") or 0),
+            int(sender_dossier.get("annoyance") or 0),
+            is_owner=False,
+        )
+        if s_tone:
+            parts.append(f"- Отношение к собеседнику: {s_tone}")
     allow_tg_links = bool(chat.get("allow_tg_links", 1))
     if not allow_tg_links:
         parts.append(
@@ -364,12 +416,20 @@ def build_dynamic_context_block(
         d_lines = []
         for d in dossiers:
             facts = d.get("facts") or []
-            if not facts:
+            uid_d = int(d.get("user_id") or 0)
+            tone = format_rapport_label(
+                int(d.get("rapport") or 0),
+                int(d.get("annoyance") or 0),
+                is_owner=(uid_d == int(owner_id)),
+            )
+            if not facts and not tone:
                 continue
-            uname = f"@{d['username']}" if d.get("username") else f"id={d['user_id']}"
-            d_lines.append(f"• {d.get('display_name') or uname} ({uname}): " + "; ".join(facts[:8]))
+            uname = f"@{d['username']}" if d.get("username") else f"id={uid_d}"
+            tone_part = f"[{tone}] " if tone else ""
+            facts_part = "; ".join(facts[:8])
+            d_lines.append(f"• {d.get('display_name') or uname} ({uname}): {tone_part}{facts_part}".rstrip())
         if d_lines:
-            parts.append("\n### ДОСЬЕ УЧАСТНИКОВ (ТОЛЬКО ФАКТЫ)\n" + "\n".join(d_lines))
+            parts.append("\n### ДОСЬЕ УЧАСТНИКОВ (ФАКТЫ И СОЦИАЛЬНЫЙ ТОН)\n" + "\n".join(d_lines))
     if matched_lore:
         l_lines = [
             f"• {r['title']}" + (" [есть картинка в БД]" if r.get("image_path") else "") + f": {r['content']}"
@@ -381,12 +441,26 @@ def build_dynamic_context_block(
     if palace_drawers:
         p_lines = [f"• [{d['hall']}] {d['quote']}" for d in palace_drawers[:6]]
         parts.append("\n### ДВОРЕЦ ПАМЯТИ И ОТКРЫТЫЕ ВЕТКИ\n" + "\n".join(p_lines))
+    meme_ids: set[int] = set()
+    if meme_hits:
+        m_lines = []
+        for mv in meme_hits[:3]:
+            meme_ids.add(int(mv["id"]))
+            m_lines.append(_vault_line(mv, desc_limit=125))
+        if m_lines:
+            parts.append(
+                "\n### ПОДХОДЯЩИЕ ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА (можешь органично кинуть в тему через media_vault(action='send', media_id=...))\n"
+                + "\n".join(m_lines)
+            )
     if vault_items:
-        v_lines = [
-            f"• media_id={v['id']} [{v['media_kind']}] {v['title']} (теги: {v.get('tags') or '—'})"
-            for v in vault_items[:12]
-        ]
-        parts.append("\n### ТВОЙ МЕДИА-СЕЙФ (можно кидать через media_vault(action='send') или брать в ref_media_ids)\n" + "\n".join(v_lines))
+        rest_vault = [v for v in vault_items if int(v["id"]) not in meme_ids][:9]
+        if rest_vault:
+            v_lines = []
+            for v in rest_vault:
+                t_low = str(v.get("title") or "").lower()
+                generic_t = t_low.startswith(("фото от", "стикер (", "gif", "видео от", "кружок"))
+                v_lines.append(_vault_line(v, desc_limit=75 if generic_t else 0))
+            parts.append("\n### ТВОЙ МЕДИА-СЕЙФ (можно кидать через media_vault(action='send') или брать в ref_media_ids)\n" + "\n".join(v_lines))
     if active_game:
         try:
             st = active_game.get("state") if isinstance(active_game.get("state"), dict) else {}

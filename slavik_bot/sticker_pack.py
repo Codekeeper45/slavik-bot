@@ -28,7 +28,10 @@ log = logging.getLogger("slavik.sticker_pack")
 STICKERS_BOT = "Stickers"
 DEFAULT_PACK_TITLE = "Стикеры Славика"
 DEFAULT_PACK_BASE_SHORT = "slavik_userbot_pack"
+DEFAULT_VIDEO_PACK_TITLE = "Видео-стикеры Славика"
+DEFAULT_VIDEO_PACK_BASE_SHORT = "slavik_userbot_video"
 MAX_STICKERS_PER_PACK = 118  # Telegram static sticker pack hard cap is 120
+MAX_VIDEO_STICKERS_PER_PACK = 48  # Telegram video sticker pack hard cap is 50
 
 
 def prepare_sticker_png_for_bot(raw_bytes: bytes, *, convert_die_cut: bool = False) -> tuple[bytes, str]:
@@ -102,12 +105,30 @@ class SlavikStickerPackManager:
                     title = ss.set.title
             except Exception:
                 exists = False
+        v_short = (await self.db.get_setting("slavik_video_sticker_pack_short", "")).strip()
+        v_title = (await self.db.get_setting("slavik_video_sticker_pack_title", DEFAULT_VIDEO_PACK_TITLE)).strip() or DEFAULT_VIDEO_PACK_TITLE
+        v_count = 0
+        v_exists = False
+        if v_short and client is not None:
+            try:
+                vss = await client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=v_short), hash=0))
+                v_count = len(getattr(vss, "documents", None) or [])
+                v_exists = True
+                if getattr(vss, "set", None) and getattr(vss.set, "title", None):
+                    v_title = vss.set.title
+            except Exception:
+                v_exists = False
         return {
             "exists": exists,
             "pack_short": short,
             "pack_title": title,
             "pack_url": f"https://t.me/addstickers/{short}" if short else "",
             "count": count,
+            "video_exists": v_exists,
+            "video_pack_short": v_short,
+            "video_pack_title": v_title,
+            "video_pack_url": f"https://t.me/addstickers/{v_short}" if v_short else "",
+            "video_count": v_count,
         }
 
     async def _fetch_set_docs(self, client: TelegramClient, short_name: str):
@@ -481,6 +502,162 @@ class SlavikStickerPackManager:
                 "added_count": len(added_docs),
                 "total_count": len(new_docs),
                 "input_docs": input_docs,
+            }
+
+    async def _create_new_video_pack_locked(
+        self,
+        client: TelegramClient,
+        webm_bytes: bytes,
+        emoji: str,
+        *,
+        pack_index: int = 1,
+    ) -> tuple[str, str]:
+        import uuid
+        title = DEFAULT_VIDEO_PACK_TITLE if pack_index <= 1 else f"{DEFAULT_VIDEO_PACK_TITLE} #{pack_index}"
+        candidates = (
+            [DEFAULT_VIDEO_PACK_BASE_SHORT, "slavik_video_stickers", f"slavik_vid_{uuid.uuid4().hex[:6]}"]
+            if pack_index <= 1
+            else [f"{DEFAULT_VIDEO_PACK_BASE_SHORT}_{pack_index}", f"slavik_vid_{uuid.uuid4().hex[:6]}"]
+        )
+        async with client.conversation(STICKERS_BOT, timeout=30) as conv:
+            try:
+                await self._conv_exchange(conv, "/cancel")
+            except Exception:
+                pass
+            r1 = await self._conv_exchange(conv, "/newvideo")
+            log.info("@Stickers /newvideo -> %s", r1[:140])
+            if any(w in r1.lower() for w in ("regular", "type of sticker", "какие стикер")):
+                r1 = await self._conv_exchange(conv, "Regular")
+            r2 = await self._conv_exchange(conv, title)
+            log.info("@Stickers video title -> %s", r2[:140])
+            r3 = await self._conv_exchange(conv, file_bytes=webm_bytes, filename="sticker.webm")
+            log.info("@Stickers video file -> %s", r3[:140])
+            r3l = r3.lower()
+            if any(err in r3l for err in ("sorry", "invalid", "error", "dimensions", "too big", "duration", "audio", "512", "256")) and "emoji" not in r3l and "thanks" not in r3l:
+                raise RuntimeError(f"@Stickers rejected video sticker: {r3[:180]}")
+            r4 = await self._conv_exchange(conv, emoji)
+            log.info("@Stickers video emoji -> %s", r4[:140])
+            r5 = await self._conv_exchange(conv, "/publish")
+            log.info("@Stickers video /publish -> %s", r5[:140])
+            if "icon" in r5.lower() or "skip" in r5.lower() or "иконк" in r5.lower():
+                await self._conv_exchange(conv, "/skip")
+
+            chosen_short = ""
+            last_resp = ""
+            for cand in candidates:
+                last_resp = await self._conv_exchange(conv, cand)
+                log.info("@Stickers video short '%s' -> %s", cand, last_resp[:160])
+                m_url = re.search(r"t\.me/addstickers/([A-Za-z0-9_]+)", last_resp)
+                if m_url:
+                    chosen_short = m_url.group(1)
+                    break
+                low_r = last_resp.lower()
+                if not any(bad in low_r for bad in ("sorry", "already", "taken", "invalid", "unacceptable", "занят", "недопуст")):
+                    if any(k in low_r for k in ("kaboom", "published", "опубликован")):
+                        chosen_short = cand
+                        break
+            if not chosen_short:
+                raise RuntimeError(f"@Stickers не опубликовал видео-стикерпак: {last_resp[:200]}")
+
+        await self.db.set_setting("slavik_video_sticker_pack_short", chosen_short)
+        await self.db.set_setting("slavik_video_sticker_pack_title", title)
+        await self.db.set_setting("slavik_video_sticker_pack_index", str(pack_index))
+        log.info("Created official Slavik video sticker pack: https://t.me/addstickers/%s (%s)", chosen_short, title)
+        return chosen_short, title
+
+    async def add_video_sticker(
+        self,
+        client: TelegramClient,
+        webm_bytes: bytes,
+        *,
+        emoji: str = "😂",
+        description: str = "",
+    ) -> dict[str, Any]:
+        """Add a Telegram-compliant WEBM VP9 video sticker (<=512px, <=3s, <=256KB) to Slavik's official
+        video sticker pack via @Stickers with strict GetStickerSet verification."""
+        if not webm_bytes or len(webm_bytes) > 256 * 1024:
+            raise ValueError(f"Видео-стикер должен быть непустым и <= 256 КБ (сейчас {len(webm_bytes or b'')} Б).")
+        em = _sanitize_emoji(emoji)
+
+        async with self._lock:
+            short = (await self.db.get_setting("slavik_video_sticker_pack_short", "")).strip()
+            pack_idx = int((await self.db.get_setting("slavik_video_sticker_pack_index", "1")) or "1")
+            docs = None
+            title = DEFAULT_VIDEO_PACK_TITLE
+            if short:
+                docs, title = await self._fetch_set_docs(client, short)
+            before_ids: set[int] = {int(d.id) for d in (docs or []) if getattr(d, "id", None)}
+
+            if docs is None:
+                before_ids = set()
+                short, title = await self._create_new_video_pack_locked(client, webm_bytes, em, pack_index=pack_idx)
+            elif len(docs) >= MAX_VIDEO_STICKERS_PER_PACK:
+                before_ids = set()
+                short, title = await self._create_new_video_pack_locked(client, webm_bytes, em, pack_index=pack_idx + 1)
+            else:
+                need_recreate = False
+                async with client.conversation(STICKERS_BOT, timeout=30) as conv:
+                    try:
+                        await self._conv_exchange(conv, "/cancel")
+                    except Exception:
+                        pass
+                    r1 = await self._conv_exchange(conv, "/addsticker")
+                    log.info("@Stickers video /addsticker -> %s", r1[:140])
+                    r2 = await self._conv_exchange(conv, short)
+                    log.info("@Stickers video select '%s' -> %s", short, r2[:140])
+                    if "invalid set" in r2.lower() or "не найден" in r2.lower():
+                        need_recreate = True
+                    else:
+                        r3 = await self._conv_exchange(conv, file_bytes=webm_bytes, filename="sticker.webm")
+                        log.info("@Stickers video upload -> %s", r3[:140])
+                        r3l = r3.lower()
+                        if any(err in r3l for err in ("sorry", "invalid", "error", "dimensions", "too big", "duration", "audio")) and "emoji" not in r3l and "thanks" not in r3l:
+                            raise RuntimeError(f"@Stickers rejected video sticker: {r3[:180]}")
+                        await self._conv_exchange(conv, em)
+                        await self._conv_exchange(conv, "/done")
+                if need_recreate:
+                    before_ids = set()
+                    short, title = await self._create_new_video_pack_locked(client, webm_bytes, em, pack_index=pack_idx)
+
+            await asyncio.sleep(0.8)
+            new_docs, real_title = await self._fetch_set_docs(client, short)
+            added_only = [d for d in (new_docs or []) if int(getattr(d, "id", 0) or 0) not in before_ids]
+            if not added_only:
+                await asyncio.sleep(1.2)
+                new_docs, real_title = await self._fetch_set_docs(client, short)
+                added_only = [d for d in (new_docs or []) if int(getattr(d, "id", 0) or 0) not in before_ids]
+            if not added_only:
+                emit_event("sticker_pack", ok=False, data={"op": "add_video", "short": short, "verified_new": 0})
+                raise RuntimeError("@Stickers не подтвердил добавление видео-стикера в пак.")
+
+            title = real_title or title
+            doc = added_only[-1]
+            fref = doc.file_reference or b""
+            inp = InputDocument(id=int(doc.id), access_hash=int(doc.access_hash), file_reference=fref)
+            try:
+                await self.db.upsert_sticker(
+                    doc_id=int(doc.id),
+                    access_hash=int(doc.access_hash),
+                    file_reference_b64=base64.b64encode(fref).decode("ascii"),
+                    alt_emoji=em,
+                    pack_short=short,
+                    pack_title=title,
+                    description=(description or f"Видео-стикер Славика ({em})")[:200],
+                    mood_tags=f"славик видео стикер {em}".strip(),
+                    approved=1,
+                )
+            except Exception as e:
+                log.debug("upsert_sticker(video) skipped: %s", e)
+
+            emit_event("sticker_pack", ok=True, data={"op": "add_video", "short": short, "title": title, "total": len(new_docs)})
+            return {
+                "ok": True,
+                "pack_short": short,
+                "pack_title": title,
+                "pack_url": f"https://t.me/addstickers/{short}",
+                "count": len(new_docs),
+                "input_doc": inp,
+                "doc_id": int(doc.id),
             }
 
     async def delete_sticker(self, client: TelegramClient, sticker_msg) -> dict[str, Any]:
