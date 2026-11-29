@@ -19,6 +19,7 @@ from telethon.tl.types import InputDocument, InputStickerSetShortName
 
 from .art_pipeline import convert_image_to_sticker_webp
 from .db import Database
+from .memory import ru_to_lat
 
 log = logging.getLogger("slavik.sticker_pack")
 
@@ -283,6 +284,114 @@ class SlavikStickerPackManager:
                 "count": len(new_docs),
                 "input_doc": inp,
                 "doc_id": int(doc.id),
+            }
+
+    async def add_stickers_batch(
+        self,
+        client: TelegramClient,
+        items: list[tuple[bytes, str, str]],
+        *,
+        custom_pack_title: str = "",
+        convert_die_cut: bool = False,
+    ) -> dict[str, Any]:
+        """Upload a batch of 2..8 stickers in ONE @Stickers conversation!
+        - If custom_pack_title is provided, creates a brand-new standalone public Telegram sticker pack for this set.
+        - Otherwise appends all stickers to Slavik's main official sticker pack (rolling over if near 120 cap)."""
+        if not items:
+            raise ValueError("Пустой список стикеров")
+        prepared: list[tuple[bytes, str, str, str]] = []
+        for raw_b, raw_em, desc in items[:8]:
+            fb, fn = await asyncio.to_thread(prepare_sticker_png_for_bot, raw_b, convert_die_cut=convert_die_cut)
+            prepared.append((fb, fn, _sanitize_emoji(raw_em), (desc or "")[:180]))
+
+        async with self._lock:
+            import uuid
+            custom_t = (custom_pack_title or "").strip()[:60]
+            if custom_t:
+                # Create a dedicated standalone public sticker pack for this themed set!
+                slug_base = re.sub(r"[^a-z0-9]+", "_", ru_to_lat(custom_t).lower()).strip("_")[:28] or "set"
+                cand_short = f"slavik_{slug_base}_{uuid.uuid4().hex[:4]}"
+                async with client.conversation(STICKERS_BOT, timeout=35) as conv:
+                    try:
+                        await self._conv_exchange(conv, "/cancel")
+                    except Exception:
+                        pass
+                    await self._conv_exchange(conv, "/newpack")
+                    await self._conv_exchange(conv, custom_t)
+                    for fb, fn, em, _ in prepared:
+                        r_up = await self._conv_exchange(conv, file_bytes=fb, filename=fn)
+                        if any(err in r_up.lower() for err in ("sorry", "invalid", "error", "dimensions")) and "emoji" not in r_up.lower():
+                            raise RuntimeError(f"@Stickers rejected sheet sticker: {r_up[:180]}")
+                        await self._conv_exchange(conv, em)
+                    r_pub = await self._conv_exchange(conv, "/publish")
+                    if "icon" in r_pub.lower() or "skip" in r_pub.lower() or "иконк" in r_pub.lower():
+                        await self._conv_exchange(conv, "/skip")
+                    r_sh = await self._conv_exchange(conv, cand_short)
+                    m_url = re.search(r"t\.me/addstickers/([A-Za-z0-9_]+)", r_sh)
+                    short = m_url.group(1) if m_url else cand_short
+                title = custom_t
+            else:
+                short = (await self.db.get_setting("slavik_sticker_pack_short", "")).strip()
+                pack_idx = int((await self.db.get_setting("slavik_sticker_pack_index", "1")) or "1")
+                docs, title = (await self._fetch_set_docs(client, short)) if short else (None, DEFAULT_PACK_TITLE)
+                if docs is None or len(docs) + len(prepared) >= MAX_STICKERS_PER_PACK:
+                    new_idx = pack_idx if docs is None else (pack_idx + 1)
+                    fb0, fn0, em0, _ = prepared[0]
+                    short, title = await self._create_new_pack_locked(client, fb0, fn0, em0, pack_index=new_idx)
+                    rest = prepared[1:]
+                else:
+                    rest = prepared
+
+                if rest:
+                    async with client.conversation(STICKERS_BOT, timeout=35) as conv:
+                        try:
+                            await self._conv_exchange(conv, "/cancel")
+                        except Exception:
+                            pass
+                        await self._conv_exchange(conv, "/addsticker")
+                        r_sel = await self._conv_exchange(conv, short)
+                        if "invalid set" in r_sel.lower() or "не найден" in r_sel.lower():
+                            raise RuntimeError(f"@Stickers set not found: {short}")
+                        for fb, fn, em, _ in rest:
+                            r_up = await self._conv_exchange(conv, file_bytes=fb, filename=fn)
+                            if any(err in r_up.lower() for err in ("sorry", "invalid", "error", "dimensions")) and "emoji" not in r_up.lower():
+                                log.warning("Skipping one sheet sticker rejected by @Stickers: %s", r_up[:140])
+                                continue
+                            await self._conv_exchange(conv, em)
+                        await self._conv_exchange(conv, "/done")
+
+            await asyncio.sleep(0.6)
+            new_docs, real_title = await self._fetch_set_docs(client, short)
+            title = real_title or title
+            added_docs = list((new_docs or [])[-len(prepared):])
+            input_docs: list[InputDocument] = []
+            for idx_d, doc in enumerate(added_docs):
+                fref = doc.file_reference or b""
+                input_docs.append(InputDocument(id=int(doc.id), access_hash=int(doc.access_hash), file_reference=fref))
+                em_i = prepared[min(idx_d, len(prepared) - 1)][2]
+                desc_i = prepared[min(idx_d, len(prepared) - 1)][3]
+                try:
+                    await self.db.upsert_sticker(
+                        doc_id=int(doc.id),
+                        access_hash=int(doc.access_hash),
+                        file_reference_b64=base64.b64encode(fref).decode("ascii"),
+                        alt_emoji=em_i,
+                        pack_short=short,
+                        pack_title=title,
+                        description=desc_i or f"Стикер из сета ({title})",
+                        mood_tags=f"славик сет {em_i}".strip(),
+                        approved=1,
+                    )
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "pack_short": short,
+                "pack_title": title,
+                "pack_url": f"https://t.me/addstickers/{short}",
+                "added_count": len(added_docs),
+                "total_count": len(new_docs or []),
+                "input_docs": input_docs,
             }
 
     async def delete_sticker(self, client: TelegramClient, sticker_msg) -> dict[str, Any]:

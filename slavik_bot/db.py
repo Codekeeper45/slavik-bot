@@ -388,6 +388,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("personas", "tts_provider", "TEXT NOT NULL DEFAULT ''"),
     ("dossier_facts", "shareable", "INTEGER NOT NULL DEFAULT 0"),
     ("dossier_facts", "expires_at", "REAL NOT NULL DEFAULT 0"),
+    ("media_vault", "dhash", "TEXT NOT NULL DEFAULT ''"),
+    ("media_vault", "source_kind", "TEXT NOT NULL DEFAULT 'manual'"),
+    ("media_vault", "sender_name", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -1232,7 +1235,7 @@ class Database:
         return matched[:limit]
 
 
-    # ---- Universal Media Vault ----
+    # ---- Universal Per-Chat Visual Gallery (Media Vault) ----
     async def save_media_item(
         self,
         chat_id: int,
@@ -1245,16 +1248,105 @@ class Database:
         file_path: str,
         mime_type: str,
         added_by: int = 0,
+        *,
+        dhash: str = "",
+        source_kind: str = "manual",
+        sender_name: str = "",
     ) -> int:
         cur = await self.conn.execute(
             """
-            INSERT INTO media_vault(chat_id, source_msg_id, media_kind, title, tags, note, vision_desc, file_path, mime_type, added_by, created_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO media_vault(
+                chat_id, source_msg_id, media_kind, title, tags, note, vision_desc,
+                file_path, mime_type, added_by, created_at, dhash, source_kind, sender_name
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, source_msg_id, media_kind, title, tags, note, vision_desc, file_path, mime_type, added_by, time.time()),
+            (
+                chat_id, source_msg_id, media_kind, title[:160], tags[:300], note[:400], vision_desc[:600],
+                file_path, mime_type, added_by, time.time(), (dhash or "")[:32], (source_kind or "manual")[:24], (sender_name or "")[:64],
+            ),
         )
         await self.conn.commit()
         return int(cur.lastrowid or 0)
+
+    async def find_media_by_dhash(self, chat_id: int, dhash: str, max_hamming: int = 4) -> Optional[dict[str, Any]]:
+        if not dhash or len(dhash) != 16:
+            return None
+        cur = await self.conn.execute(
+            "SELECT * FROM media_vault WHERE chat_id = ? AND length(dhash) = 16 ORDER BY id DESC LIMIT 400",
+            (int(chat_id),),
+        )
+        try:
+            dh_int = int(dhash, 16)
+        except ValueError:
+            return None
+        for r in await cur.fetchall():
+            try:
+                if (dh_int ^ int(r["dhash"], 16)).bit_count() <= max_hamming:
+                    return dict(r)
+            except ValueError:
+                continue
+        return None
+
+    async def count_chat_auto_pack_stickers(self, chat_id: int, pack_short: str) -> int:
+        ps = (pack_short or "").strip().lower()
+        if not ps:
+            return 0
+        like = f"%pack:{_escape_like(ps)}%"
+        cur = await self.conn.execute(
+            "SELECT count(*) AS c FROM media_vault WHERE chat_id = ? AND source_kind = 'auto_sticker' AND lower(tags) LIKE ? ESCAPE '\\'",
+            (int(chat_id), like),
+        )
+        r = await cur.fetchone()
+        return int(r["c"]) if r else 0
+
+    async def rotate_chat_auto_gallery(self, chat_id: int, max_auto: int = 160) -> int:
+        """Keep per-chat auto-archived gallery bounded without ever deleting manual or generated items."""
+        cur = await self.conn.execute(
+            """
+            SELECT id, file_path FROM media_vault
+            WHERE chat_id = ? AND source_kind IN ('auto_photo', 'auto_sticker')
+            ORDER BY use_count DESC, id DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (int(chat_id), max(10, int(max_auto))),
+        )
+        old = await cur.fetchall()
+        if not old:
+            return 0
+        ids = [int(r["id"]) for r in old]
+        for r in old:
+            fp = Path(str(r["file_path"] or ""))
+            if fp.is_file():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+        ph = ",".join("?" for _ in ids)
+        await self.conn.execute(f"DELETE FROM media_vault WHERE id IN ({ph})", ids)
+        await self.conn.commit()
+        return len(ids)
+
+    async def list_chat_media_only(self, chat_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        """Strictly return gallery items belonging ONLY to this chat_id (for per-chat gallery UI & ref hunter)."""
+        cur = await self.conn.execute(
+            "SELECT * FROM media_vault WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (int(chat_id), int(limit)),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def list_media_messages_for_chat(self, chat_id: int, limit: int = 120) -> list[dict[str, Any]]:
+        """Recent messages containing visual media (photos, stickers, GIFs, images) strictly within chat_id."""
+        cur = await self.conn.execute(
+            """
+            SELECT msg_id, sender_id, sender_name, sender_username, text, media_type, media_desc, ts
+            FROM messages
+            WHERE chat_id = ? AND media_type IN ('photo', 'фото', 'стикер', 'картинка-файл', 'гифка', 'sticker')
+            ORDER BY ts DESC LIMIT ?
+            """,
+            (int(chat_id), int(limit)),
+        )
+        return [dict(r) for r in await cur.fetchall()]
 
     async def get_media_item(self, media_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM media_vault WHERE id = ?", (media_id,))

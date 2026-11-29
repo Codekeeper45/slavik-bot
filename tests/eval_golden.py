@@ -179,13 +179,23 @@ async def main() -> None:
             hard_fail=True,
             check_fn=lambda c, t, raw: (
                 (
-                    any(fn in t for fn in ("chat_search", "hybrid_search", "search_lore", "python_repl"))
+                    any(fn in t for fn in ("find_chat_references", "chat_search", "hybrid_search", "search_lore", "python_repl"))
                     or any(
                         (tc.get("function") or {}).get("name") == "generate_art"
                         and bool(json.loads((tc.get("function") or {}).get("arguments") or "{}").get("as_sticker"))
                         for tc in raw
                     )
                 ),
+                f"picked={t} args={[((tc.get('function') or {}).get('arguments') or '')[:120] for tc in raw]}",
+            ),
+        ),
+        dict(
+            name="10. Sticker set routing (multi-sticker consistent pack)",
+            user_msg="Славик, сгенерируй сразу 4 разных стикера с котом-детективом в одном стиле: радость, шок, фейспалм, подозрение",
+            with_tools=True,
+            hard_fail=True,
+            check_fn=lambda c, t, raw: (
+                "generate_sticker_set" in t,
                 f"picked={t} args={[((tc.get('function') or {}).get('arguments') or '')[:120] for tc in raw]}",
             ),
         ),
