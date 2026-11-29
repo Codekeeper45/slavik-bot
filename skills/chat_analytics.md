@@ -3,7 +3,9 @@
 
 ## Сбор данных
 ```python
-msgs = chat_recent(limit=200)  # свежие сообщения прямо из Telegram с sender_name, date, text, reactions
+msgs = chat_recent(limit=200)  # свежие сообщения прямо из Telegram (UTC+5) с sender_name, date_local, text, reactions
+# Или за конкретный день (вчера / сегодня / 'YYYY-MM-DD', даже если Славик зашёл в чат позже!):
+# msgs = chat_history_by_date(period='yesterday', max_messages=600)
 info = chat_info()
 ```
 

@@ -153,6 +153,31 @@ class SlavikSandboxAPI:
             search_depth=search_depth,
         )
 
+    def web_image_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
+        """Search safe images on the web (returns direct URLs, titles, descriptions; NSFW filtered)."""
+        return _rpc_call("web_image_search", query=query, max_results=int(max_results))
+
+    def web_inspect_image(self, url: str, question: str = "") -> str:
+        """Download, safety-check (NSFW/extremism blocked), and visually inspect a web image URL."""
+        return str(_rpc_call("web_inspect_image", url=url, question=question))
+
+    def send_web_image(
+        self, url: str, caption: str = "", save_to_vault: bool = False, title: str = "", tags: str = ""
+    ) -> dict[str, Any]:
+        """Safety-check (fail-closed NSFW/extremism filter) and send a web image directly to THIS chat."""
+        return _rpc_call(
+            "send_web_image",
+            url=url,
+            caption=caption,
+            save_to_vault=bool(save_to_vault),
+            title=title,
+            tags=tags,
+        )
+
+    def save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
+        """Safety-check (fail-closed NSFW/extremism filter) and save a web image to this chat's media vault."""
+        return _rpc_call("save_web_image", url=url, title=title, tags=tags, note=note)
+
     def web_extract(self, urls: list[str] | str) -> dict[str, Any]:
         """Extract full markdown text from 1..5 URLs via Tavily / HTTP."""
         u_list = [urls] if isinstance(urls, str) else list(urls)
@@ -172,20 +197,52 @@ class SlavikSandboxAPI:
 
     # --- Telegram Chat Inspection & History ---
     def chat_search(
-        self, query: str = "", sender: str = "", media_filter: str = "all", limit: int = 20
+        self,
+        query: str = "",
+        sender: str = "",
+        media_filter: str = "all",
+        limit: int = 25,
+        date_from: str = "",
+        date_to: str = "",
+        period: str = "",
+        exact: bool = False,
+        case_sensitive: bool = False,
+        regex: bool = False,
     ) -> list[dict[str, Any]]:
-        """Search chat history (SQLite + live Telegram). media_filter: all|photo|document|voice|video."""
+        """Exact/regex/date-range/sender search over real Telegram chat history (UTC+5)."""
         return _rpc_call(
-            "chat_search", query=query, sender=sender, media_filter=media_filter, limit=int(limit)
+            "chat_search",
+            query=query,
+            sender=sender,
+            media_filter=media_filter,
+            limit=int(limit),
+            date_from=date_from,
+            date_to=date_to,
+            period=period,
+            exact=bool(exact),
+            case_sensitive=bool(case_sensitive),
+            regex=bool(regex),
         )
 
     def chat_context(self, msg_id: int, before: int = 6, after: int = 6) -> list[dict[str, Any]]:
         """Read surrounding messages before & after #msg_id in this chat."""
         return _rpc_call("chat_context", msg_id=int(msg_id), before=int(before), after=int(after))
 
-    def chat_semantic_search(self, query: str, limit: int = 60) -> str:
-        """Semantic (meaning-based) search over recent chat messages."""
-        return str(_rpc_call("chat_semantic_search", query=query, limit=int(limit)))
+    def chat_semantic_search(
+        self, query: str, limit: int = 400, period: str = "recent", date_from: str = "", date_to: str = "", sender: str = ""
+    ) -> str:
+        """Gemini Decision 1 Scout semantic search over up to 1000 real Telegram chat messages in any date range."""
+        return str(
+            _rpc_call(
+                "chat_semantic_search",
+                query=query,
+                limit=int(limit),
+                period=str(period or "recent"),
+                date_from=str(date_from or ""),
+                date_to=str(date_to or ""),
+                sender=str(sender or ""),
+            )
+        )
 
     # --- Media, Avatars & Sending to THIS Chat ---
     def download_chat_media(self, msg_id: int, filename: str = "") -> str:
@@ -262,6 +319,18 @@ class SlavikSandboxAPI:
     def chat_recent(self, limit: int = 50, offset_id: int = 0) -> list[dict[str, Any]]:
         """Fetch up to 200 recent messages directly from Telegram for THIS chat (for stats, wordclouds, analysis)."""
         return _rpc_call("chat_recent", limit=int(limit), offset_id=int(offset_id))
+
+    def chat_history_by_date(
+        self, period: str = "yesterday", date_from: str = "", date_to: str = "", max_messages: int = 800
+    ) -> list[dict[str, Any]]:
+        """Fetch real Telegram messages for a period or arbitrary date_from..date_to range (UTC+5)."""
+        return _rpc_call(
+            "chat_history_by_date",
+            period=str(period or ""),
+            date_from=str(date_from or ""),
+            date_to=str(date_to or ""),
+            max_messages=int(max_messages),
+        )
 
     def chat_get_message(self, msg_id: int) -> dict[str, Any]:
         """Fetch full details of a specific message #msg_id in THIS chat."""
@@ -453,10 +522,10 @@ class SlavikSandboxAPI:
             "=== AI & Web (SSRF-safe) ===",
             "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
             "transcribe_audio(path_or_msg_id)",
-            "web_search(query, topic='general', time_range='', max_results=5) / web_extract(urls) / web_crawl(url) / web_map(url)",
+            "web_search(...) / web_image_search(query) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls)",
             "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
             "=== Полное чтение текущего чата (только CHAT_ID) ===",
-            "chat_recent(limit=50, offset_id=0) — до 200 свежих сообщений из Telegram с реакциями",
+            "chat_recent(limit=50, offset_id=0) / chat_history_by_date(period='yesterday'|'today'|'YYYY-MM-DD', max_messages=600) — реальная история Telegram (UTC+5)",
             "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target)",
             "chat_search(query, sender='', media_filter='all', limit=20) / chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",

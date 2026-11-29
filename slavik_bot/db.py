@@ -494,6 +494,23 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
+    async def get_media_descs_map(self, chat_id: int, msg_ids: list[int]) -> dict[int, str]:
+        """Batch-fetch cached vision descriptions for live Telegram messages."""
+        ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
+        if not ids:
+            return {}
+        out: dict[int, str] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = await self.conn.execute(
+                f"SELECT msg_id, media_desc FROM messages WHERE chat_id = ? AND media_desc != '' AND msg_id IN ({ph})",
+                [chat_id, *chunk],
+            )
+            for row in await cur.fetchall():
+                out[int(row["msg_id"])] = str(row["media_desc"] or "")
+        return out
+
     async def update_message_text(self, chat_id: int, msg_id: int, text: str) -> bool:
         """Apply a Telegram edit to the stored copy (keeps history truthful)."""
         cur = await self.conn.execute(

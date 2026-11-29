@@ -68,6 +68,7 @@ class CommandHandler:
         fish: FishVoiceCatalog,
         settings: Settings,
         started_at: float,
+        on_chat_enabled=None,
     ):
         self.db = db
         self.llm = llm
@@ -78,6 +79,7 @@ class CommandHandler:
         self.fish = fish
         self.settings = settings
         self.started_at = started_at
+        self.on_chat_enabled = on_chat_enabled
         self._auto_del_tasks: set[asyncio.Task] = set()
 
     def _schedule_auto_delete(self, client: TelegramClient, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
@@ -891,6 +893,8 @@ class CommandHandler:
                 return True
             if sub == "on":
                 await self.db.update_chat(chat_id, enabled=1)
+                if callable(self.on_chat_enabled):
+                    self.on_chat_enabled(chat_id)
                 await reply_html("Окей, я в этом чате <b>включён</b>")
                 return True
             if sub == "off":

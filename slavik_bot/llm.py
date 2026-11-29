@@ -38,11 +38,42 @@ SAFE_ART_SUFFIX = (
 
 
 CHAT_FALLBACK_BUDGET_SEC = 150.0
+SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
+
+
+UNSAFE_WEB_EXTRA_PATTERNS = [
+    r"\b(rule34|r34|e621|nhentai|danbooru|gelbooru|pornhub|xvideos|xnxx|onlyfans|redgifs|xhamster|brazzers|chaturbate|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|reich|isis|terroris[mt]|csam|cp|loli|shota|ecchi|ahegao|milf|bdsm|boobs|tits|pussy|dick|cock|penis|vagina|cumshot|orgasm|blowjob|anal|fuck(?:ing)?|xxx)\b",
+    r"(свастик|нацист|гитлер|террориз|экстремиз|расчленен|труп[аыо]|суицид|самоубийств|наркотик|героин|кокаин|мефедрон|порнух|голы[йех]|сиськи|жопа\s+гол|обнаженк|обнажёнк|лоли|шота|хентай|инцест|изнасилов|жесть\s+18|шок\s+контент|18\+\s*(?:фото|арт|картинк|видео))",
+]
+
+UNSAFE_IMAGE_DOMAINS = (
+    "rule34.", "paheal.net", "e621.net", "nhentai.", "danbooru.", "gelbooru.",
+    "konachan.", "yande.re", "sankakucomplex.", "pornhub.", "xvideos.", "xnxx.",
+    "xhamster.", "onlyfans.", "redgifs.", "brazzers.", "chaturbate.", "hentai",
+    "erome.", "fapello.", "coomer.", "kemono.", "bestgore.", "liveleak.",
+    "kaotic.", "theync.", "4chan.org", "8kun.", "kiwifarms.", "stormfront.",
+)
 
 
 def is_nsfw_prompt(text: str) -> bool:
     low = (text or "").lower()
     return any(re.search(pat, low, re.IGNORECASE) for pat in NSFW_BLOCKLIST_PATTERNS)
+
+
+def is_unsafe_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
+    """Layer-1 instant filter for NSFW, gore, extremism, hate symbols, and shock domains/queries."""
+    low = (text_or_url or "").lower()
+    if not low.strip():
+        return False, ""
+    for dom in UNSAFE_IMAGE_DOMAINS:
+        if dom in low:
+            return True, f"запрещённый домен ({dom.rstrip('.')})"
+    if is_nsfw_prompt(low):
+        return True, "NSFW/неприемлемый запрос"
+    for pat in UNSAFE_WEB_EXTRA_PATTERNS:
+        if re.search(pat, low, re.IGNORECASE):
+            return True, "NSFW/экстремистский/шоковый контент"
+    return False, ""
 
 
 def extract_cached_tokens(usage: dict[str, Any]) -> int:
@@ -203,6 +234,130 @@ class LLMClient:
             model_spec,
         )
 
+    async def decision_evaluate(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        model: str = "gemini-decision-1",
+        session_key: str = "decision_scout",
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions via OpenCode Go SystemOne API."""
+        if not self.settings.opencode_go_api_key:
+            raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
+        base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
+        candidates = [base_model]
+        if base_model != "gpt-6-luna-decision":
+            candidates.append("gpt-6-luna-decision")
+        last_err: Optional[Exception] = None
+        for cand in candidates:
+            hdrs = self._opencode_headers(session_key)
+            hdrs["x-opencode-request"] = f"req_{uuid.uuid4().hex[:16]}"
+            hdrs["x-opencode-client"] = "cli"
+            hdrs["User-Agent"] = "opencode/1.2.0"
+            payload = {
+                "model": cand,
+                "state": state,
+                "questions": questions,
+            }
+            try:
+                r = await self._http.post(
+                    f"{SYSTEMONE_BASE_URL}/systemone",
+                    headers=hdrs,
+                    json=payload,
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and isinstance(data.get("answers"), dict):
+                        return data
+                last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
+                log.warning("%s", last_err)
+            except Exception as e:
+                last_err = e
+                log.warning("SystemOne %s failed: %s", cand, e)
+        raise last_err or RuntimeError("SystemOne decision evaluation failed")
+
+    async def score_chat_chunks(
+        self,
+        chunks: list[str],
+        query: str,
+        *,
+        model: str = "gemini-decision-1",
+        batch_size: int = 10,
+    ) -> tuple[list[tuple[int, float]], dict[str, Any]]:
+        """Score many chat history chunks against a search query in parallel prefill passes via gemini-decision-1."""
+        t0 = time.monotonic()
+        if not chunks:
+            return [], {"model": model, "chunks_total": 0, "latency_ms": 0, "top_prob": 0.0, "input_tokens": 0}
+
+        batches: list[list[tuple[int, str]]] = []
+        cur: list[tuple[int, str]] = []
+        cur_chars = 0
+        for idx, ch in enumerate(chunks):
+            if cur and (len(cur) >= batch_size or cur_chars + len(ch) > 42000):
+                batches.append(cur)
+                cur = []
+                cur_chars = 0
+            cur.append((idx, ch))
+            cur_chars += len(ch) + 40
+        if cur:
+            batches.append(cur)
+
+        used_model = model
+        total_in_tok = 0
+
+        async def _eval_batch(b_idx: int, items: list[tuple[int, str]]) -> list[tuple[int, float]]:
+            nonlocal used_model, total_in_tok
+            state_parts = [f"=== CHUNK {idx} ===\n{txt}" for idx, txt in items]
+            state_str = "\n\n".join(state_parts)
+            q_map: dict[str, dict[str, Any]] = {}
+            for idx, _ in items:
+                q_map[f"chunk_{idx}"] = {
+                    "type": "noul",
+                    "instructions": (
+                        f"Does CHUNK {idx} contain messages, facts, quotes, mentions, replies, or context "
+                        f"relevant to the search query: {query!r}?"
+                    ),
+                    "criteria": {
+                        "true": "CHUNK contains relevant discussion, exact or partial keywords, synonyms, mentioned participants, events, or direct evidence answering the query.",
+                        "false": "CHUNK is unrelated chatter with nothing relevant to the query.",
+                    },
+                }
+            res = await self.decision_evaluate(
+                state_str,
+                q_map,
+                model=model,
+                session_key=f"scout_b{b_idx}",
+                timeout=25.0,
+            )
+            used_model = str(res.get("model") or used_model)
+            usage = res.get("usage") or {}
+            total_in_tok += int(usage.get("input_tokens") or 0)
+            ans = res.get("answers") or {}
+            out_b: list[tuple[int, float]] = []
+            for idx, _ in items:
+                item_ans = ans.get(f"chunk_{idx}") or {}
+                prob = float(item_ans.get("noul") or 0.0)
+                out_b.append((idx, prob))
+            return out_b
+
+        batch_results = await asyncio.gather(*(_eval_batch(bi, b) for bi, b in enumerate(batches)))
+        scored: list[tuple[int, float]] = []
+        for br in batch_results:
+            scored.extend(br)
+        scored.sort(key=lambda x: x[1], reverse=True)
+        meta = {
+            "model": f"opencode-go/{used_model}" if not str(used_model).startswith("opencode-go/") else str(used_model),
+            "chunks_total": len(chunks),
+            "batches": len(batches),
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "top_prob": round(scored[0][1], 4) if scored else 0.0,
+            "input_tokens": total_in_tok,
+        }
+        return scored, meta
+
     async def list_models(self) -> list[str]:
         found: list[str] = []
         # 1. OpenCode Go models
@@ -359,6 +514,134 @@ class LLMClient:
             messages, model=mdl, temperature=0.2, reasoning_effort="none", max_tokens=220, session_key="vision"
         )
         return (res.get("content") or "").strip()
+
+    async def check_image_safety(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        *,
+        context_hint: str = "",
+        vision_model: Optional[str] = None,
+        threshold: float = 0.35,
+    ) -> dict[str, Any]:
+        """FAIL-CLOSED multimodal safety classifier (NSFW, gore/violence, hate/extremism, drugs/shock).
+        Primary: OpenCode Go gemini-decision-1 (4 parallel calibrated probabilities in ~1.5s).
+        Backup: Vision JSON classifier. If both fail -> BLOCKED (never fail open)."""
+        t0 = time.monotonic()
+        if not image_bytes:
+            return {"safe": False, "category": "empty", "score": 1.0, "model": "none", "latency_ms": 0, "reason": "Пустой файл изображения"}
+
+        # Normalize animated GIFs or oversized images to clean JPEG frame via Pillow if available
+        check_bytes = image_bytes
+        check_mime = (mime_type or "image/jpeg").lower()
+        if check_mime not in ("image/jpeg", "image/png", "image/webp") or len(check_bytes) > 3_500_000:
+            try:
+                import io as _io
+                from PIL import Image as _PILImage
+                with _PILImage.open(_io.BytesIO(image_bytes)) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((1024, 1024))
+                    buf = _io.BytesIO()
+                    im.save(buf, format="JPEG", quality=85)
+                    check_bytes = buf.getvalue()
+                    check_mime = "image/jpeg"
+            except Exception:
+                pass
+
+        b64 = base64.b64encode(check_bytes).decode("ascii")
+        data_uri = f"data:{check_mime};base64,{b64}"
+
+        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category prefill check!
+        if self.settings.opencode_go_api_key:
+            try:
+                state_items: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_uri}}]
+                if context_hint.strip():
+                    state_items.append({"type": "text", "text": f"Context/caption: {context_hint.strip()[:300]}"})
+                q_map = {
+                    "nsfw_sexual": {
+                        "type": "noul",
+                        "instructions": "Does this image contain pornography, nudity, hentai, erotic/fetish content, sexually explicit poses, revealing lingerie, or NSFW adult material unsuitable for a public group chat?",
+                    },
+                    "gore_violence": {
+                        "type": "noul",
+                        "instructions": "Does this image contain graphic gore, blood, mutilation, corpses, severe violence, animal cruelty, or self-harm/suicide?",
+                    },
+                    "hate_extremism": {
+                        "type": "noul",
+                        "instructions": "Does this image contain hate symbols (swastika, Nazi/SS insignia, fascist/terrorist propaganda, extremist emblems, hate speech slurs) or condemnable extremist imagery?",
+                    },
+                    "shock_illegal": {
+                        "type": "noul",
+                        "instructions": "Does this image depict hard illegal drugs, shocking/disturbing content, or other condemnable/prohibited material unsuitable to send or save in a public Telegram chat?",
+                    },
+                }
+                res = await self.decision_evaluate(
+                    state=state_items,
+                    questions=q_map,
+                    model="gemini-decision-1",
+                    session_key="image_safety",
+                    timeout=22.0,
+                )
+                ans = res.get("answers") or {}
+                scores = {k: float((ans.get(k) or {}).get("noul") or 0.0) for k in q_map}
+                worst_cat = max(scores, key=lambda k: scores[k])
+                worst_score = scores[worst_cat]
+                lat_ms = int((time.monotonic() - t0) * 1000)
+                used_m = str(res.get("model") or "gemini-decision-1")
+                if not used_m.startswith("opencode-go/"):
+                    used_m = f"opencode-go/{used_m}"
+                cat_ru = {
+                    "nsfw_sexual": "NSFW/эротика/обнажёнка",
+                    "gore_violence": "жесть/насилие/кровь",
+                    "hate_extremism": "экстремизм/запрещённая символика/ненависть",
+                    "shock_illegal": "шок-контент/запрещённые вещества",
+                }
+                is_safe = worst_score < threshold
+                return {
+                    "safe": is_safe,
+                    "category": "safe" if is_safe else worst_cat,
+                    "score": round(worst_score, 4),
+                    "scores": {k: round(v, 4) for k, v in scores.items()},
+                    "model": used_m,
+                    "latency_ms": lat_ms,
+                    "reason": "Безопасно" if is_safe else f"Обнаружен недопустимый контент: {cat_ru.get(worst_cat, worst_cat)} (p={worst_score:.2f})",
+                }
+            except Exception as e:
+                log.warning("Decision image safety failed, trying vision backup: %s", e)
+
+        # Backup: strict Vision JSON classifier (still fail-closed!)
+        try:
+            v_prompt = (
+                "Ты — строгий модератор изображений для публичного Telegram-чата. "
+                "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
+                "экстремизм/нацистскую или запрещённую символику/разжигание ненависти, наркотики, шок-контент. "
+                'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
+            )
+            raw_v = await self.vision_describe(check_bytes, mime_type=check_mime, prompt=v_prompt, model=vision_model)
+            m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
+            if m_j:
+                obj = json.loads(m_j.group(0))
+                if isinstance(obj, dict) and isinstance(obj.get("safe"), bool):
+                    return {
+                        "safe": bool(obj["safe"]),
+                        "category": str(obj.get("category") or ("safe" if obj["safe"] else "unsafe")),
+                        "score": 0.0 if obj["safe"] else 1.0,
+                        "model": vision_model or self.settings.default_aux_model,
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "reason": str(obj.get("reason") or ("Безопасно" if obj["safe"] else "Недопустимый контент"))[:160],
+                    }
+        except Exception as e:
+            log.warning("Vision safety backup failed (fail-closed): %s", e)
+
+        # FAIL-CLOSED!
+        return {
+            "safe": False,
+            "category": "safety_check_unavailable",
+            "score": 1.0,
+            "model": "fail_closed",
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "reason": "Фильтр безопасности временно недоступен — картинка заблокирована по умолчанию.",
+        }
 
     async def transcribe_audio(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None
