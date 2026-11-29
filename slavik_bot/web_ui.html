@@ -2376,11 +2376,11 @@ function renderChats() {
           <div class="ax-grid-4">
             <div class="ax-field"><label class="ax-label">Бюджет чата/день (0=∞)</label><input class="ax-input sm tabular" type="number" id="cdm_${c.chat_id}" value="${c.daily_msg_limit}"></div>
             <div class="ax-field"><label class="ax-label">Бюджет артов/день</label><input class="ax-input sm tabular" type="number" id="cda_${c.chat_id}" value="${c.daily_art_limit}"></div>
-            <div class="ax-field"><label class="ax-label">Лимит юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cudm_${c.chat_id}" value="${c.user_daily_msg_limit ?? 8}"></div>
+            <div class="ax-field"><label class="ax-label">Лимит юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cudm_${c.chat_id}" value="${c.user_daily_msg_limit ?? 10}"></div>
             <div class="ax-field"><label class="ax-label">Артов юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cuda_${c.chat_id}" value="${c.user_daily_art_limit ?? 2}"></div>
-            <div class="ax-field"><label class="ax-label">Кулдаун артов (сек)</label><input class="ax-input sm tabular" type="number" id="cacd_${c.chat_id}" value="${c.art_cooldown_sec ?? 25}"></div>
+            <div class="ax-field"><label class="ax-label">Кулдаун артов (сек)</label><input class="ax-input sm tabular" type="number" id="cacd_${c.chat_id}" value="${c.art_cooldown_sec ?? 30}"></div>
             <div class="ax-field"><label class="ax-label">Динамика: юзеров за 5ч</label><input class="ax-input sm tabular" type="number" id="cdthr_${c.chat_id}" value="${c.dynamic_active_users_threshold ?? 4}"></div>
-            <div class="ax-field"><label class="ax-label">Динамика: порог бюджета %</label><input class="ax-input sm tabular" type="number" id="cdpct_${c.chat_id}" value="${c.dynamic_chat_budget_pct ?? 60}"></div>
+            <div class="ax-field"><label class="ax-label">Динамика: порог бюджета %</label><input class="ax-input sm tabular" type="number" id="cdpct_${c.chat_id}" value="${c.dynamic_chat_budget_pct ?? 55}"></div>
             <div class="ax-field"><label class="ax-label">Часы работы (напр. 09-23)</label><input class="ax-input sm tabular" id="chrs_${c.chat_id}" value="${esc(c.active_hours || '')}" placeholder="круглосуточно"></div>
           </div>
           <div class="ax-grid-2" style="margin-top:var(--spacing-3)">
