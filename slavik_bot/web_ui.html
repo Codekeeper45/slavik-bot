@@ -1499,10 +1499,15 @@
         <div class="ax-surface">
           <div class="ax-surface-head">
             <div>
-              <h2 class="ax-surface-title">Медиа-сейф чата (сохранённые мемы, фото, гифки, видео)</h2>
-              <p class="ax-surface-desc">Славик сам сохраняет и использует эти файлы в чате или как референсы для артов</p>
+              <h2 class="ax-surface-title">Визуальная галерея по чатам (строго изолирована по chat_id)</h2>
+              <p class="ax-surface-desc">Отдельная галерея фото, стикеров, артов и референсов для каждого чата — Славик учится стилю чата и подтягивает их через Gemini Decision</p>
             </div>
-            <input type="search" class="ax-input sm" id="vaultFilterInput" placeholder="Поиск по медиа-сейфу..." style="width:230px" oninput="renderVault()">
+            <div class="ax-row" style="gap:8px">
+              <select class="ax-select sm" id="vaultChatFilter" style="max-width:220px" onchange="renderVault()">
+                <option value="all">Все чаты</option>
+              </select>
+              <input type="search" class="ax-input sm" id="vaultFilterInput" placeholder="Поиск по галерее..." style="width:210px" oninput="renderVault()">
+            </div>
           </div>
           <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Медиа-сейф чата">
             <table class="ax-table stackable">
@@ -2510,16 +2515,41 @@ function renderStickers() {
 }
 
 function renderVault() {
+  const chatSel = document.getElementById('vaultChatFilter');
+  if (chatSel) {
+    const prevVal = chatSel.value || 'all';
+    const chatIds = Array.from(new Set(VAULT.map(v => String(v.chat_id || 0))));
+    const titleOf = (cid) => {
+      const c = CHATS.find(x => String(x.chat_id) === String(cid));
+      return c ? (c.title || cid) : (cid === '0' ? 'Глобальные' : cid);
+    };
+    chatSel.innerHTML = `<option value="all">Все чаты (${VAULT.length})</option>` +
+      chatIds.map(cid => {
+        const cnt = VAULT.filter(v => String(v.chat_id || 0) === cid).length;
+        return `<option value="${esc(cid)}" ${cid === prevVal ? 'selected' : ''}>${esc(titleOf(cid))} (${cnt})</option>`;
+      }).join('');
+  }
+  const selChat = chatSel ? chatSel.value : 'all';
   const q = (document.getElementById('vaultFilterInput')?.value || '').trim().toLowerCase();
-  const list = VAULT.filter(v => !q || `${v.title} ${v.tags} ${v.note} ${v.vision_desc} ${v.media_kind}`.toLowerCase().includes(q));
+  const list = VAULT.filter(v =>
+    (selChat === 'all' || String(v.chat_id || 0) === selChat) &&
+    (!q || `${v.title} ${v.tags} ${v.note} ${v.vision_desc} ${v.media_kind} ${v.sender_name || ''}`.toLowerCase().includes(q))
+  );
+  const chatName = (cid) => {
+    const c = CHATS.find(x => String(x.chat_id) === String(cid));
+    return c ? (c.title || cid) : String(cid);
+  };
   document.getElementById('vaultBody').innerHTML = list.map(v => {
     const isImg = (v.mime_type || '').startsWith('image/');
     const thumb = isImg
       ? `<img src="/api/media_vault/${v.id}/file" alt="${esc(v.title)}" style="width:52px;height:52px;object-fit:cover;border-radius:var(--radius-inner);border:1px solid var(--color-border)">`
       : `<span class="ax-badge blue">${esc(v.media_kind)}</span>`;
+    const sk = v.source_kind || 'manual';
+    const skBadge = sk === 'manual' ? 'green' : (sk === 'generated' ? 'purple' : 'blue');
     return `<tr>
       <td data-label="Превью">${thumb}</td>
       <td data-label="Данные">
+        <div style="margin-bottom:4px"><span class="ax-badge teal">${esc(chatName(v.chat_id))}</span> <span class="ax-badge ${skBadge}">${esc(sk)}</span>${v.sender_name ? ` <small style="color:var(--color-text-secondary)">от ${esc(v.sender_name)}</small>` : ''}</div>
         <input id="vt_${v.id}" class="ax-input sm" value="${esc(v.title)}" placeholder="Название">
         <input id="vg_${v.id}" class="ax-input sm" value="${esc(v.tags)}" style="margin-top:4px" placeholder="Теги">
         <div class="ax-surface-desc">ID #${v.id} · ${esc(v.vision_desc || v.note || '')}</div>
@@ -2533,7 +2563,7 @@ function renderVault() {
         </div>
       </td>
     </tr>`;
-  }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">Медиа-сейф пока пуст. Ответь в чате на фото/гифку/видео словами «славик сохрани это» или попроси Славика сохранить мем.</td></tr>';
+  }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--color-text-secondary);padding:var(--spacing-5)">В галерее этого чата пока пусто.</td></tr>';
 }
 
 async function saveVault(id) {

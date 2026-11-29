@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import random
 import re
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 from collections import OrderedDict
 
+from PIL import Image, ImageOps
 from telethon import TelegramClient, events, utils as tl_utils
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl.functions.messages import GetStickerSetRequest
@@ -38,7 +41,7 @@ from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
 from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
 from .llm import LLMClient
-from .media_gate import MediaEgressGate
+from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, format_history_lines
 from .persona import (
     DEFAULT_LORE,
@@ -116,7 +119,10 @@ class SlavikUserbot:
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills")
         self.sticker_pack = SlavikStickerPackManager(db)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
-        self.art = ArtPipeline(settings, db, llm, self.sender, media_gate=self.media_gate, sticker_pack=self.sticker_pack)
+        self.art = ArtPipeline(
+            settings, db, llm, self.sender,
+            media_gate=self.media_gate, sticker_pack=self.sticker_pack, vec_mem=self.vec_mem,
+        )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
         self.living = LivingEngine(db, llm, settings.db_path.parent, settings.default_aux_model)
@@ -150,6 +156,9 @@ class SlavikUserbot:
         # Reaction de-dup: UpdateMessageReactions re-sends the whole recent list on every change
         self._seen_reactions: "OrderedDict[tuple[int, int, int, str], float]" = OrderedDict()
         self._last_proactive: dict[int, float] = {}
+        self._last_gallery_ts: dict[int, float] = {}
+        self._gallery_dir = settings.db_path.parent / "media_vault"
+        self._gallery_dir.mkdir(parents=True, exist_ok=True)
 
     def _spawn_bg(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -564,6 +573,142 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("Auto-STT skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
 
+    async def _auto_archive_chat_media(
+        self,
+        msg,
+        *,
+        chat_id: int,
+        chat: dict[str, Any],
+        sender_id: int,
+        sender_name: str,
+        media_label: str,
+        caption: str = "",
+        existing_desc: str = "",
+    ) -> None:
+        """Self-learning per-chat visual gallery archiver (strictly isolated by chat_id!).
+        Quietly saves unique photos & representative stickers of each chat with dHash dedup,
+        MediaEgressGate NSFW protection, compact resizing, Vision description, and vector indexing."""
+        try:
+            now = time.time()
+            if now - self._last_gallery_ts.get(chat_id, 0.0) < 10.0:
+                return
+            self._last_gallery_ts[chat_id] = now
+
+            if media_label not in ("фото", "картинка-файл", "стикер"):
+                return
+            size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+            if size > 6_000_000:
+                return
+
+            pack_short = ""
+            st_emoji = ""
+            is_sticker = (media_label == "стикер")
+            if is_sticker and isinstance(getattr(msg, "media", None), MessageMediaDocument) and msg.media.document:
+                attrs = msg.media.document.attributes or []
+                st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
+                if st_attr:
+                    st_emoji = (getattr(st_attr, "alt", "") or "").strip()[:4]
+                    ss = getattr(st_attr, "stickerset", None)
+                    pack_short = str(getattr(ss, "short_name", "") or getattr(ss, "id", "") or "").strip()[:48]
+                if pack_short and await self.db.count_chat_auto_pack_stickers(chat_id, pack_short) >= 3:
+                    return
+
+            mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
+            if getattr(msg, "photo", None) or (mime.startswith("image/") and size <= 6_000_000):
+                raw = await self.client.download_media(msg, file=bytes)
+            else:
+                raw = await self.client.download_media(msg, file=bytes, thumb=-1)
+            if not raw or len(raw) < 400:
+                return
+
+            dh = compute_dhash(raw)
+            if not dh or await self.db.find_media_by_dhash(chat_id, dh):
+                return
+
+            # Fail-closed NSFW safety gate BEFORE saving into gallery!
+            if not chat.get("allow_nsfw", 0):
+                verdict = await self.media_gate.check_bytes(
+                    raw, mime_hint=mime or "image/jpeg", chat_id=chat_id, user_id=sender_id, label=f"auto_gallery:{media_label}"
+                )
+                if not verdict.get("safe"):
+                    return
+
+            # Compact resize so disk stays lean (~40-120 KB per item)
+            def _compress_sync(b: bytes, as_webp: bool) -> tuple[bytes, str, str]:
+                with Image.open(io.BytesIO(b)) as im_raw:
+                    im = ImageOps.exif_transpose(im_raw)
+                    if as_webp:
+                        im = im.convert("RGBA")
+                        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                        out = io.BytesIO()
+                        im.save(out, format="WEBP", quality=85, method=4)
+                        return out.getvalue(), "image/webp", "webp"
+                    im = im.convert("RGB")
+                    im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                    out = io.BytesIO()
+                    im.save(out, format="JPEG", quality=82, optimize=True)
+                    return out.getvalue(), "image/jpeg", "jpg"
+
+            comp_bytes, comp_mime, ext = await asyncio.to_thread(_compress_sync, raw, is_sticker)
+
+            desc = (existing_desc or "").strip()
+            if not desc or len(desc) < 12:
+                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                v_prompt = (
+                    "Кратко (1-2 предложения на русском) опиши стиль, персонажа, эмоции и текст этого стикера для базы референсов чата."
+                    if is_sticker else
+                    "Кратко (1-2 предложения на русском) опиши кто/что изображено, стиль и текст на этой картинке для визуальной памяти чата."
+                )
+                try:
+                    desc = (await self.llm.vision_describe(comp_bytes, mime_type=comp_mime, prompt=v_prompt, model=vis_mdl) or "").strip()
+                except Exception:
+                    desc = ""
+
+            cdir = self._gallery_dir / f"chat_{int(chat_id)}"
+            cdir.mkdir(parents=True, exist_ok=True)
+            fp = cdir / f"auto_{int(now)}_{uuid.uuid4().hex[:6]}.{ext}"
+            fp.write_bytes(comp_bytes)
+
+            tags_parts = [media_label, sender_name]
+            if pack_short:
+                tags_parts.append(f"pack:{pack_short}")
+            if st_emoji:
+                tags_parts.append(st_emoji)
+            tags_str = ", ".join(p for p in tags_parts if p)[:280]
+            title = (
+                f"Стикер ({sender_name}{': ' + pack_short if pack_short else ''})"
+                if is_sticker else
+                (caption[:80] if caption.strip() else f"Фото от {sender_name}")
+            )
+            vid = await self.db.save_media_item(
+                chat_id=chat_id,
+                source_msg_id=int(msg.id),
+                media_kind=("sticker" if is_sticker else "photo"),
+                title=title[:140],
+                tags=tags_str,
+                note=caption[:300],
+                vision_desc=desc[:500],
+                file_path=str(fp),
+                mime_type=comp_mime,
+                added_by=sender_id,
+                dhash=dh,
+                source_kind=("auto_sticker" if is_sticker else "auto_photo"),
+                sender_name=sender_name,
+            )
+            if vid:
+                await self.vec_mem.index_items([{
+                    "chat_id": chat_id,
+                    "thread_id": 0,
+                    "kind": "vault",
+                    "ref_id": int(vid),
+                    "ts": now,
+                    "author": f"галерея #{vid} [{media_label} от {sender_name}]",
+                    "text": f"{title} {tags_str} {desc} {caption}".strip(),
+                }])
+                await self.db.rotate_chat_auto_gallery(chat_id, max_auto=160)
+        except Exception as e:
+            log.debug("auto_archive_chat_media skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
+
     async def _describe_incoming_media(self, msg, chat: dict[str, Any]) -> tuple[str, str]:
         if not msg or not msg.media:
             return "", ""
@@ -971,6 +1116,18 @@ class SlavikUserbot:
                         media_label=m_label,
                     )
                 )
+            elif event.media and m_label in ("фото", "картинка-файл", "стикер"):
+                self._spawn_bg(
+                    self._auto_archive_chat_media(
+                        event.message,
+                        chat_id=chat_id,
+                        chat=chat,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        media_label=m_label,
+                        caption=stored_text,
+                    )
+                )
             return
 
         # Anti-flood "скорострел" check (Orbitum-style!) before spending tokens.
@@ -1018,6 +1175,19 @@ class SlavikUserbot:
                             self.vec_mem.index_single_message(
                                 chat_id=chat_id, msg_id=event.id, author=sender_name,
                                 text=stored_text, media_desc=m_desc, thread_id=thread_id,
+                            )
+                        )
+                    if m_type in ("фото", "картинка-файл", "стикер"):
+                        self._spawn_bg(
+                            self._auto_archive_chat_media(
+                                event.message,
+                                chat_id=chat_id,
+                                chat=chat,
+                                sender_id=sender_id,
+                                sender_name=sender_name,
+                                media_label=m_type,
+                                caption=stored_text,
+                                existing_desc=m_desc,
                             )
                         )
                 if event.is_reply:
@@ -1114,7 +1284,18 @@ class SlavikUserbot:
         )
         lore_hits = await self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id)
         stickers = await self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else []
-        vault_items = await self.db.list_media_vault(limit=12, chat_id=chat_id)
+        # Per-chat visual gallery: combine items matching current topic + newest items strictly from THIS chat!
+        v_matched = await self.db.search_media_vault(trigger_text[:120], limit=6, chat_id=chat_id) if trigger_text.strip() else []
+        v_recent = await self.db.list_chat_media_only(chat_id, limit=10)
+        seen_v: set[int] = set()
+        vault_items: list[dict[str, Any]] = []
+        for vi in v_matched + v_recent:
+            vid = int(vi["id"])
+            if vid not in seen_v and int(vi.get("chat_id") or 0) in (int(chat_id), 0):
+                seen_v.add(vid)
+                vault_items.append(vi)
+                if len(vault_items) >= 12:
+                    break
         active_game = await self.games.get_active(chat_id)
         dl = await self.living.get_or_generate_daily_life()
         dl_hint = self.living.format_daily_life_hint(dl)

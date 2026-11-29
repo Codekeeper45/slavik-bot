@@ -533,10 +533,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         return {"ok": True}
 
 
-    # ---- Universal Media Vault & Sandbox REPL Control ----
+    # ---- Universal Per-Chat Visual Gallery (Media Vault) & Sandbox REPL Control ----
     @app.get("/api/media_vault", dependencies=[Depends(require_auth)])
-    async def list_media_vault():
-        return {"items": await db.list_media_vault(limit=100)}
+    async def list_media_vault(chat_id: Optional[int] = None, limit: int = 250):
+        lim = max(1, min(400, int(limit)))
+        if chat_id is not None:
+            return {"items": await db.list_chat_media_only(int(chat_id), limit=lim)}
+        return {"items": await db.list_media_vault(limit=lim)}
 
     @app.get("/api/media_vault/{media_id}/file", dependencies=[Depends(require_auth)])
     async def media_vault_file(media_id: int):

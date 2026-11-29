@@ -29,7 +29,7 @@ from PIL import Image, ImageDraw
 from telethon.extensions import html as tl_html
 from telethon.tl.types import MessageEntityBlockquote
 
-from slavik_bot.art_pipeline import convert_image_to_sticker_webp
+from slavik_bot.art_pipeline import ArtPipeline, convert_image_to_sticker_webp, slice_sticker_sheet
 from slavik_bot.burst_sender import AntiBanSender
 from slavik_bot.commands import ADMIN_HELP_TEXT, USER_HELP_TEXT
 from slavik_bot.sticker_pack import prepare_sticker_png_for_bot
@@ -348,6 +348,48 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         png_bot, fn_bot = prepare_sticker_png_for_bot(st_webp, convert_die_cut=False)
         assert len(png_bot) <= 500_000 and fn_bot in ("sticker.png", "sticker.webp")
         print(f"[PASS] Die-cut WebP sticker ({len(st_webp)}b) + @Stickers PNG ({len(png_bot)}b) + Expandable Handbook ({len(plain_g)} chars)")
+
+        # 14. Sticker Sheet Slicer (2x2 = 4 stickers, 3x2 = 6 stickers)
+        sheet2x2 = Image.new("RGB", (800, 800), (255, 255, 255))
+        sdr = ImageDraw.Draw(sheet2x2)
+        for idx_c, (cx, cy, col) in enumerate([(200, 200, (240, 80, 60)), (600, 200, (60, 180, 90)), (200, 600, (60, 110, 230)), (600, 600, (230, 180, 40))]):
+            sdr.ellipse((cx - 110, cy - 110, cx + 110, cy + 110), fill=col, outline=(20, 20, 20), width=5)
+        sbuf = io.BytesIO()
+        sheet2x2.save(sbuf, format="PNG")
+        sliced4 = slice_sticker_sheet(sbuf.getvalue(), cols=2, rows=2)
+        assert len(sliced4) == 4
+        for wb in sliced4:
+            with Image.open(io.BytesIO(wb)) as si:
+                assert si.size == (512, 512) and si.mode == "RGBA" and si.getpixel((2, 2))[3] == 0
+
+        # 15. Per-Chat Isolated Visual Gallery + dHash dedup + Gemini Decision 1 Visual Reference Hunter!
+        gal_a = tdir / "kolobok_sveta.png"
+        gal_a.write_bytes(buf_src.getvalue())
+        gal_b = tdir / "secret_chat_b.png"
+        gal_b.write_bytes(_make_png(color=(10, 90, 200), size=(300, 300)))
+        dh_a = compute_dhash(gal_a.read_bytes())
+        vid_a = await db.save_media_item(
+            -1001, 501, "sticker", "Стикер (Влада: kolobki_svety)", "стикер, Влада, колобки, pack:kolobki_svety",
+            "", "Круглый жёлтый мультяшный колобок-смайлик с хитрой улыбкой в стиле колобков Влады",
+            str(gal_a), "image/png", 10, dhash=dh_a, source_kind="auto_sticker", sender_name="Влада",
+        )
+        await db.save_media_item(
+            -1002, 901, "photo", "СЕКРЕТ ЧАТА Б колобки", "колобки, секрет",
+            "", "Секретные колобки из чужого чата Б",
+            str(gal_b), "image/png", 20, dhash=compute_dhash(gal_b.read_bytes()), source_kind="auto_photo", sender_name="Чужой",
+        )
+        # dHash dedup inside chat -1001
+        dup_hit = await db.find_media_by_dhash(-1001, dh_a)
+        assert dup_hit and dup_hit["id"] == vid_a
+        assert await db.count_chat_auto_pack_stickers(-1001, "kolobki_svety") == 1
+        # Live Gemini Decision 1 ref hunt strictly scoped to chat -1001!
+        art_pipe = ArtPipeline(settings, db, llm, AntiBanSender(), media_gate=gate, vec_mem=vec_mem)
+        found_refs = await art_pipe.find_chat_visual_refs(
+            None, -1001, "стикер Николай в стиле колобков Влады", limit=3, download=True, min_prob=0.35
+        )
+        assert found_refs and found_refs[0]["vault_id"] == vid_a and found_refs[0].get("bytes"), f"Expected kolobki ref: {found_refs}"
+        assert all("ЧУЖОГО" not in r["label"].upper() and "СЕКРЕТ ЧАТА Б" not in r["label"].upper() for r in found_refs), "CROSS-CHAT GALLERY LEAK!"
+        print(f"[PASS] Sticker Sheet 2x2 Slicer + Per-Chat Visual Gallery dHash dedup + LIVE Gemini Decision Ref Hunter (p={found_refs[0]['prob']})")
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 <b>🎨 3. Стикеры 512×512, стикерпак Славика, арты и GIF</b>
 • <code>/слстикер</code> (реплаем на фото или подписью к фото) — мгновенно сделать <b>Telegram-стикер</b> и добавить в пак Славика
 • <code>/слстикер &lt;описание&gt;</code> (можно реплаем/с фото как референс) — нарисовать и вырезать стикер 512×512 в пак Славика
+• <code>/слсет [4|6] &lt;описание&gt;</code> — сгенерировать сразу серию из 4 или 6 стикеров в едином стиле и залить в стикерпак
 • <code>/слпак</code> — ссылка на общий стикерпак Славика · <code>/слпак добавить [эмодзи]</code> (реплаем/с фото)
 • <code>/сларт &lt;описание&gt;</code> или <code>славик арт &lt;описание&gt;</code> — арт/мем с аватарками и Visual QA
 • <i>В речи:</i> «сделай стикер из…», «нарежь гифку из видео», «найди и скинь фото…» (с NSFW-фильтром)
@@ -909,6 +910,50 @@ class CommandHandler:
         if cmd in ("слстикер", "slsticker"):
             st_q = body[len(parts[0]):].strip()
             return await self._run_direct_art(client, event, st_q, sender_id, sender_name, is_dm, as_sticker=True)
+
+        if cmd in ("слсет", "слстикерсет", "slset"):
+            chat_s = await self.db.get_chat(chat_id) or {"chat_id": chat_id, "allow_art": 1, "allow_stickers": 1}
+            if not chat_s.get("enabled") and not (is_dm and sender_id == self.settings.owner_id):
+                return False
+            if not chat_s.get("allow_art", 1) or not chat_s.get("allow_stickers", 1):
+                await reply_html("Генерация стикеров отключена в этом чате")
+                return True
+            cnt_s = 4
+            s_args = list(args)
+            if s_args and s_args[0] in ("4", "6"):
+                cnt_s = int(s_args.pop(0))
+            prompt_s = " ".join(s_args).strip()
+            if not prompt_s:
+                await reply_html("Пример: <code>/слсет 4 кот-детектив в нуарном стиле</code> или <code>/слсет 6 колобки мафии</code> (можно реплаем на фото/стикер как референс!)")
+                return True
+            q_s = await self.quotas.check_and_consume(chat_id, sender_id, kind="art", is_dm=is_dm)
+            if not q_s.allowed:
+                if q_s.should_warn and q_s.warning_text:
+                    await reply_html(esc_html(q_s.warning_text))
+                return True
+            ref_mids_s: list[int] = []
+            if getattr(event, "media", None):
+                ref_mids_s.append(int(event.id))
+            if event.is_reply:
+                try:
+                    rep_s = await event.get_reply_message()
+                    if rep_s and getattr(rep_s, "media", None):
+                        ref_mids_s.append(int(rep_s.id))
+                except Exception:
+                    pass
+            await reply_html(f"🎨 Запускаю генерацию сета из <b>{cnt_s} стикеров</b> в едином стиле — скоро нарежу и залью в стикерпак!", auto_delete_sec=30.0)
+            self.art.spawn_sticker_pack_sheet(
+                client=client,
+                chat=chat_s,
+                chat_id=chat_id,
+                reply_to_msg_id=event.id,
+                user_id=sender_id,
+                user_name=sender_name,
+                raw_request=prompt_s,
+                count=cnt_s,
+                ref_msg_ids=ref_mids_s[:2],
+            )
+            return True
 
         # ---- Official Public Slavik Sticker Pack (/слпак) ----
         if cmd in ("слпак", "слстикерпак", "slpack"):

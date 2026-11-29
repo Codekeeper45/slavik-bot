@@ -229,6 +229,60 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "generate_sticker_set",
+            "description": (
+                "Сгенерировать СРАЗУ серию из 4 (сетка 2x2) или 6 (сетка 3x2) разных стикеров ОДНОГО персонажа/темы в едином стиле "
+                "за 1 генерацию! Автоматически нарезает сетку на отдельные прозрачные 512x512 WebP стикеры с белой обводкой, "
+                "подтягивает аватарки и референсы стиля из чата через gemini-decision-1, и заливает весь сет в стикерпак Славика "
+                "(или создаёт ОТДЕЛЬНЫЙ публичный стикерпак, если задан custom_pack_title!)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Персонаж, стиль и общая тема стикер-сета."},
+                    "count": {"type": "integer", "enum": [4, 6], "default": 4, "description": "Сколько стикеров в сете: 4 (2x2) или 6 (3x2)."},
+                    "emotions": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Список эмоций/поз (напр. ['😂 ржёт', '😱 в шоке', '🤨 подозревает', '😎 мафиози']).",
+                    },
+                    "participant_names": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Имена/@username участников чата для подтягивания аватарок.",
+                    },
+                    "include_sender_avatar": {"type": "boolean", "default": False},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id сообщений со стикерами/фото-референсами стиля."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "ID картинок из галереи этого чата (media_vault)."},
+                    "custom_pack_title": {"type": "string", "description": "Если просят ОТДЕЛЬНЫЙ новый стикерпак — его название (напр. 'Колобки Мафии'). Пусто = залить в общий пак Славика."},
+                    "ack_text": {"type": "string", "description": "Короткая фраза сразу до генерации."},
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_chat_references",
+            "description": (
+                "Умный охотник за визуальными референсами (стикерами, фото, мемами, стилями) по ВСЕЙ галерее и истории "
+                "ТОЛЬКО этого чата на базе gemini-decision-1! Используй ПЕРЕД генерацией арта или стикеров, когда упомянут локальный "
+                "стиль/мем/стикерпак чата (напр. 'колобки Влады', 'та фотка с котом') — вернёт точные vault_id и #msg_id для ref_media_ids / ref_msg_ids."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Что именно ищем (стиль, персонаж, стикерпак, сцена)."},
+                    "sender": {"type": "string", "description": "Опциональный фильтр по отправителю (имя или @username, напр. 'Влада')."},
+                    "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
+                    "limit": {"type": "integer", "default": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_voice",
             "description": "Отправить голосовое сообщение (TTS). Используй когда просят сказать голосом или реально уместно.",
             "parameters": {
@@ -754,7 +808,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "forget_me",
             "description": (
                 "Приватность: немедленно удалить сохранённые факты о текущем собеседнике в этом чате "
-                "(или во всех чатах, если scope='all' и это ЛС). Вызывай сразу, если участник просит «забудь меня / сотри досье»."
+                "(или во всех чатах, если scope='all' и это ЛС). ВСЕГДА вызывай напрямую (НЕ через python_repl!), "
+                "если участник просит «забудь меня / сотри все факты обо мне / удали досье»."
             ),
             "parameters": {
                 "type": "object",
@@ -3651,7 +3706,7 @@ class ToolExecutor:
         except Exception:
             key = f"{name}:{args!r}"
         side_effect_free = name not in (
-            "python_repl", "generate_art", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
+            "python_repl", "generate_art", "generate_sticker_set", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
             "send_web_image", "save_web_image",
             "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
             "update_user_fact", "save_memory_note", "schedule_followup", "cancel_reminder",
@@ -3776,6 +3831,60 @@ class ToolExecutor:
                     "Если пользователь просил ТОЛЬКО картинку/стикер — не повторяй ack. "
                     "Если в запросе были ДОПОЛНИТЕЛЬНЫЕ текстовые пункты (вопросы, что сказать, список, разбор и т.д.) — ОБЯЗАТЕЛЬНО полноценно ответь на них сейчас!"
                 )
+
+            if name == "generate_sticker_set":
+                if not c.chat.get("allow_art", 1) or not c.chat.get("allow_stickers", 1):
+                    return "Генерация стикеров отключена в этом чате."
+                prompt = str(args.get("prompt") or "").strip()
+                if not prompt:
+                    return "Не указано описание стикер-сета."
+                if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
+                    return "ОТКАЗ: запрос не проходит NSFW-фильтр чата."
+                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                if not q.allowed:
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
+                cnt = 6 if int(args.get("count") or 4) >= 5 else 4
+                ack = str(args.get("ack_text") or "").strip()[:300] or f"Ща нарисую сет из {cnt} стикеров в едином стиле и залью в стикерпак, секунду"
+                await c.sender.send_burst(c.client, c.chat_id, ack, reply_to=c.msg_id, burst_enabled=False)
+                c.sent_ack_in_turn = True
+                media_ids: list[int] = []
+                for x in (args.get("ref_media_ids") or [])[:2]:
+                    if str(x).isdigit() and await self._get_visible_media(int(x)):
+                        media_ids.append(int(x))
+                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
+                job = c.art.spawn_sticker_pack_sheet(
+                    client=c.client,
+                    chat=c.chat,
+                    chat_id=c.chat_id,
+                    reply_to_msg_id=c.msg_id,
+                    user_id=c.sender_id,
+                    user_name=c.sender_name,
+                    raw_request=prompt,
+                    count=cnt,
+                    emotions=[str(e)[:60] for e in (args.get("emotions") or [])[:6]],
+                    participant_names=p_raw,
+                    include_sender_avatar=bool(args.get("include_sender_avatar", False)),
+                    ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2],
+                    ref_media_ids=media_ids,
+                    custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
+                )
+                return f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. Ты уже отправил '{ack}', не дублируй."
+
+            if name == "find_chat_references":
+                q_ref = str(args.get("query") or "").strip()
+                snd_f = str(args.get("sender") or "").strip()
+                mk_f = str(args.get("media_kind") or "all").strip().lower()
+                lim_f = max(1, min(8, int(args.get("limit") or 5)))
+                hits = await c.art.find_chat_visual_refs(
+                    c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.30
+                )
+                if not hits:
+                    return f"Визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
+                lines = []
+                for h in hits:
+                    id_tag = f"ref_media_ids=[{h['vault_id']}]" if h["source"] == "vault" else f"ref_msg_ids=[{h['msg_id']}]"
+                    lines.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
+                return wrap_untrusted("найденные визуальные референсы этого чата", "\n".join(lines))
 
             # 3. MEDIA VAULT & FANDOM & STICKERS
             if name == "save_chat_media":

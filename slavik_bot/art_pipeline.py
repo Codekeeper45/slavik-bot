@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import io
 import json
 import logging
@@ -12,14 +13,22 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from telethon import TelegramClient
-from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeSticker, InputStickerSetEmpty
+from telethon.tl.types import (
+    DocumentAttributeFilename,
+    DocumentAttributeSticker,
+    InputStickerSetEmpty,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+)
 
 from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
 from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
+from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 
@@ -132,6 +141,47 @@ def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thr
     return data
 
 
+def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[bytes]:
+    """Smartly slice a generated 2x2 (4) or 3x2 (6) sticker sheet into individual 512x512 RGBA WebP die-cut stickers.
+    Searches a +-6% band around each nominal grid seam for the brightest/whitest column or row so hats/ears never clip."""
+    with Image.open(io.BytesIO(img_bytes)) as raw_im:
+        rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
+    arr = np.asarray(rgb, dtype=np.float32)
+    h, w, _ = arr.shape
+    luma = arr.mean(axis=2)  # 0..255 (255 = pure white empty gutter)
+
+    def _find_seams(length: int, parts: int, axis_profile: np.ndarray) -> list[int]:
+        pts = [0]
+        band = max(4, int(length * 0.06))
+        for i in range(1, parts):
+            nom = int(round(length * i / parts))
+            lo = max(pts[-1] + 20, nom - band)
+            hi = min(length - 20, nom + band)
+            if hi > lo:
+                best = lo + int(np.argmax(axis_profile[lo:hi]))
+            else:
+                best = nom
+            pts.append(best)
+        pts.append(length)
+        return pts
+
+    x_pts = _find_seams(w, max(1, int(cols)), luma.mean(axis=0))
+    y_pts = _find_seams(h, max(1, int(rows)), luma.mean(axis=1))
+
+    out_stickers: list[bytes] = []
+    for r in range(len(y_pts) - 1):
+        for c in range(len(x_pts) - 1):
+            cell = rgb.crop((x_pts[c], y_pts[r], x_pts[c + 1], y_pts[r + 1]))
+            # Tiny outer trim (2px) to drop any residual hairline from neighbor gutter
+            cw, ch = cell.size
+            if cw > 40 and ch > 40:
+                cell = cell.crop((2, 2, cw - 2, ch - 2))
+            cbuf = io.BytesIO()
+            cell.save(cbuf, format="PNG")
+            out_stickers.append(convert_image_to_sticker_webp(cbuf.getvalue(), outline=True))
+    return out_stickers
+
+
 @dataclass
 class ArtJob:
     job_id: str
@@ -167,17 +217,237 @@ class ArtJob:
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None, vec_mem: Any = None):
         self.settings = settings
         self.db = db
         self.llm = llm
         self.sender = sender
         self.media_gate = media_gate
         self.sticker_pack = sticker_pack
+        self.vec_mem = vec_mem
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self.fandom_dir = settings.db_path.parent / "fandom"
         self.fandom_dir.mkdir(parents=True, exist_ok=True)
+        self.vault_dir = settings.db_path.parent / "media_vault"
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _archive_generated_to_chat_gallery(
+        self, chat_id: int, user_id: int, sent_msg_id: int, img_bytes: bytes, mime: str, title: str, tags: str, desc: str, kind: str = "photo"
+    ) -> None:
+        """Save generated art/sticker into THIS chat's isolated visual gallery (with dHash dedup + vector indexing)."""
+        try:
+            dh = compute_dhash(img_bytes)
+            if dh and await self.db.find_media_by_dhash(chat_id, dh):
+                return
+            cdir = self.vault_dir / f"chat_{int(chat_id)}"
+            cdir.mkdir(parents=True, exist_ok=True)
+            ext = "webp" if "webp" in mime else ("png" if "png" in mime else "jpg")
+            fp = cdir / f"gen_{int(time.time())}_{uuid.uuid4().hex[:6]}.{ext}"
+            fp.write_bytes(img_bytes)
+            vid = await self.db.save_media_item(
+                chat_id=chat_id,
+                source_msg_id=int(sent_msg_id or 0),
+                media_kind=kind,
+                title=title[:140],
+                tags=tags[:240],
+                note=f"Создано Славиком по запросу",
+                vision_desc=desc[:500],
+                file_path=str(fp),
+                mime_type=mime,
+                added_by=int(user_id or 0),
+                dhash=dh,
+                source_kind="generated",
+                sender_name=self.settings.bot_name,
+            )
+            if self.vec_mem is not None and vid:
+                await self.vec_mem.index_items([{
+                    "chat_id": chat_id,
+                    "thread_id": 0,
+                    "kind": "vault",
+                    "ref_id": int(vid),
+                    "ts": time.time(),
+                    "author": f"галерея #{vid} [{kind}]",
+                    "text": f"{title} {tags} {desc}".strip(),
+                }])
+        except Exception as e:
+            log.debug("archive_generated_to_chat_gallery skipped: %s", e)
+
+    async def find_chat_visual_refs(
+        self,
+        client: Optional[TelegramClient],
+        chat_id: int,
+        query: str,
+        *,
+        sender_hint: str = "",
+        media_kind: str = "all",
+        limit: int = 3,
+        download: bool = True,
+        min_prob: float = 0.42,
+    ) -> list[dict[str, Any]]:
+        """Gemini Decision 1 Visual Reference Hunter (strictly scoped to THIS chat_id!):
+        Scans:
+          1) THIS chat's private visual gallery (media_vault WHERE chat_id = ?)
+          2) Visual messages stored in DB for THIS chat (photos, stickers, GIFs)
+          3) Live recent Telegram photos/stickers in THIS chat (including sticker pack names & senders!)
+        Scores all candidates with opencode-go/gemini-decision-1 and optionally downloads top visual bytes."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        candidates: list[dict[str, Any]] = []
+        seen_msg_ids: set[int] = set()
+        sh_low = (sender_hint or "").strip().lstrip("@").lower()
+
+        # 1. Per-chat Visual Gallery (media_vault strictly for THIS chat_id)
+        try:
+            v_rows = await self.db.list_chat_media_only(chat_id, limit=120)
+            for v in v_rows:
+                mk = (v.get("media_kind") or "").lower()
+                if media_kind != "all" and media_kind not in mk:
+                    continue
+                if sh_low and sh_low not in f"{v.get('sender_name','')} {v.get('tags','')} {v.get('title','')}".lower():
+                    continue
+                fp = str(v.get("file_path") or "")
+                if not fp or not Path(fp).is_file():
+                    continue
+                if int(v.get("source_msg_id") or 0) > 0:
+                    seen_msg_ids.add(int(v["source_msg_id"]))
+                desc = (
+                    f"[ГАЛЕРЕЯ #{v['id']} | {mk} | от: {v.get('sender_name') or '?'}] "
+                    f"{v.get('title','')} | теги: {v.get('tags','')} | описание: {v.get('vision_desc','')} {v.get('note','')}"
+                ).strip()
+                candidates.append({
+                    "source": "vault",
+                    "vault_id": int(v["id"]),
+                    "msg_id": int(v.get("source_msg_id") or 0),
+                    "file_path": fp,
+                    "mime_type": v.get("mime_type") or "image/jpeg",
+                    "label": desc[:320],
+                })
+        except Exception as e:
+            log.debug("Ref hunter vault scan skipped: %s", e)
+
+        # 2. Stored visual messages in DB strictly for THIS chat_id
+        try:
+            m_rows = await self.db.list_media_messages_for_chat(chat_id, limit=100)
+            for m in m_rows:
+                mid = int(m["msg_id"])
+                if mid in seen_msg_ids:
+                    continue
+                mt = (m.get("media_type") or "").lower()
+                if media_kind == "sticker" and "стикер" not in mt and "sticker" not in mt:
+                    continue
+                if media_kind == "photo" and "фото" not in mt and "photo" not in mt and "картин" not in mt:
+                    continue
+                if sh_low and sh_low not in f"{m.get('sender_name','')} {m.get('sender_username','')}".lower():
+                    continue
+                seen_msg_ids.add(mid)
+                desc = (
+                    f"[ЧАТ #{mid} | {mt} | от: {m.get('sender_name') or '?'} (@{m.get('sender_username') or ''})] "
+                    f"текст: {(m.get('text') or '')[:140]} | описание: {(m.get('media_desc') or '')[:180]}"
+                ).strip()
+                candidates.append({"source": "msg", "msg_id": mid, "label": desc[:320]})
+        except Exception as e:
+            log.debug("Ref hunter DB media scan skipped: %s", e)
+
+        # 3. Live Telegram recent stickers & photos in THIS chat (catches sticker packs even if never described before!)
+        if client is not None and len(candidates) < 160:
+            try:
+                tg_msgs = await client.get_messages(chat_id, limit=120)
+                for m in (tg_msgs or []):
+                    if not m or not m.media or int(m.id) in seen_msg_ids:
+                        continue
+                    is_ph = isinstance(m.media, MessageMediaPhoto)
+                    is_st = False
+                    st_info = ""
+                    if isinstance(m.media, MessageMediaDocument) and m.media.document:
+                        attrs = m.media.document.attributes or []
+                        st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
+                        if st_attr:
+                            is_st = True
+                            ss = getattr(st_attr, "stickerset", None)
+                            ss_id = getattr(ss, "short_name", "") or getattr(ss, "id", "")
+                            st_info = f"стикер {getattr(st_attr, 'alt', '')} pack={ss_id}"
+                    if not is_ph and not is_st:
+                        continue
+                    if media_kind == "sticker" and not is_st:
+                        continue
+                    if media_kind == "photo" and not is_ph:
+                        continue
+                    snd = await m.get_sender()
+                    sn = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() if snd else ""
+                    su = getattr(snd, "username", "") or "" if snd else ""
+                    if sh_low and sh_low not in f"{sn} {su}".lower():
+                        continue
+                    seen_msg_ids.add(int(m.id))
+                    kind_s = "стикер" if is_st else "фото"
+                    desc = f"[ЧАТ #{m.id} | {kind_s} | от: {sn or '?'} (@{su})] {st_info} {(m.raw_text or '')[:140]}".strip()
+                    candidates.append({"source": "msg", "msg_id": int(m.id), "tg_msg": m, "label": desc[:320]})
+            except Exception as e:
+                log.debug("Ref hunter live TG scan skipped: %s", e)
+
+        if not candidates:
+            return []
+
+        # Score ALL visual candidates via opencode-go/gemini-decision-1!
+        ranked: list[tuple[dict[str, Any], float]] = []
+        if self.llm.settings.opencode_go_api_key:
+            try:
+                labels = [c["label"] for c in candidates[:96]]
+                score_q = (
+                    f"Подходит ли этот элемент (картинка, стикер, стиль или персонаж из чата) как визуальный референс "
+                    f"для запроса: «{q}»" + (f" (от участника {sender_hint})" if sender_hint else "")
+                )
+                scored, _ = await self.llm.score_chat_chunks(labels, score_q, model="gemini-decision-1", batch_size=12)
+                for idx_c, prob in scored:
+                    if prob >= min_prob:
+                        ranked.append((candidates[idx_c], float(prob)))
+            except Exception as e:
+                log.debug("Gemini Decision ref scoring fallback: %s", e)
+
+        # Lexical fallback if Decision returned empty
+        if not ranked:
+            toks = [t for t in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q.lower()) if t not in ("стикер", "арт", "сделай", "нарисуй", "стиле", "для")]
+            for c in candidates:
+                low_l = c["label"].lower()
+                hits = sum(1 for t in toks if t in low_l)
+                if hits > 0:
+                    ranked.append((c, min(0.85, 0.35 + 0.2 * hits)))
+            ranked.sort(key=lambda x: x[1], reverse=True)
+
+        results: list[dict[str, Any]] = []
+        for cand, prob in ranked[: max(1, min(6, int(limit)))]:
+            item = {
+                "source": cand["source"],
+                "vault_id": cand.get("vault_id", 0),
+                "msg_id": cand.get("msg_id", 0),
+                "prob": round(prob, 4),
+                "label": cand["label"],
+            }
+            if download:
+                raw_b = b""
+                mime_b = "image/jpeg"
+                if cand["source"] == "vault" and cand.get("file_path") and Path(cand["file_path"]).is_file():
+                    raw_b = Path(cand["file_path"]).read_bytes()
+                    mime_b = cand.get("mime_type") or _sniff_image_mime(raw_b) or "image/jpeg"
+                elif cand["source"] == "msg" and client is not None and cand.get("msg_id"):
+                    try:
+                        m_obj = cand.get("tg_msg") or await client.get_messages(chat_id, ids=int(cand["msg_id"]))
+                        if m_obj and m_obj.media:
+                            mime_doc = (getattr(getattr(m_obj, "file", None), "mime_type", "") or "").lower()
+                            size_doc = int(getattr(getattr(m_obj, "file", None), "size", 0) or 0)
+                            if (getattr(m_obj, "photo", None) or mime_doc.startswith("image/")) and size_doc <= 6_000_000:
+                                raw_b = await client.download_media(m_obj, file=bytes) or b""
+                            else:
+                                raw_b = await client.download_media(m_obj, file=bytes, thumb=-1) or b""
+                            mime_b = _sniff_image_mime(raw_b) or "image/jpeg"
+                    except Exception:
+                        raw_b = b""
+                if raw_b and _sniff_image_mime(raw_b):
+                    item["bytes"] = raw_b
+                    item["mime"] = mime_b
+            results.append(item)
+        return results
 
     def list_jobs(self, limit: int = 25) -> list[dict[str, Any]]:
         return [j.to_dict() for j in reversed(self.jobs[-limit:])]
@@ -665,6 +935,23 @@ class ArtPipeline:
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
 
+            # 3b. Auto visual reference hunt across THIS chat's gallery & sticker/photo history via gemini-decision-1!
+            if len(ref_images) < 5:
+                try:
+                    auto_refs = await self.find_chat_visual_refs(
+                        client, job.chat_id, job.raw_request, limit=min(2, 5 - len(ref_images)), download=True, min_prob=0.52
+                    )
+                    for ar in auto_refs:
+                        if ar.get("bytes") and len(ref_images) < 6:
+                            ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
+                            prompt = (
+                                f"Reference image #{len(ref_images)} is a style/subject visual reference found in THIS chat "
+                                f"({ar.get('label', '')[:120]}) — match its relevant style/details where requested.\n"
+                                + prompt
+                            )
+                except Exception as are:
+                    log.debug("Auto chat ref hunter skipped: %s", are)
+
             # 4. Safe public web reference image (Pocket_bitik superpower!)
             web_q = str(plan.get("web_ref_query") or "").strip()
             web_refs_on = (await self.db.get_setting("web_refs_enabled", "1")) == "1"
@@ -757,6 +1044,15 @@ class ArtPipeline:
                     )
                 except Exception:
                     pass
+                # Auto-archive generated art/sticker into THIS chat's isolated visual gallery (SFW only)
+                if not allow_nsfw:
+                    g_bytes = st_webp if (as_sticker and chat.get("allow_stickers", 1)) else img_bytes
+                    g_mime = "image/webp" if (as_sticker and chat.get("allow_stickers", 1)) else mime
+                    g_tags = ", ".join(filter(None, [mtype_saved, *all_pnames[:4]]))
+                    await self._archive_generated_to_chat_gallery(
+                        job.chat_id, job.user_id, int(sent_id), g_bytes, g_mime,
+                        title=job.raw_request[:120], tags=g_tags, desc=mdesc_saved, kind=mtype_saved,
+                    )
             job.status = "done"
             job.finished_at = time.time()
             await self.db.log_audit(
@@ -779,6 +1075,294 @@ class ArtPipeline:
             try:
                 await self.sender.send_burst(
                     client, job.chat_id, f"Не вышло с картинкой, сорян ({_user_facing_error(e)})",
+                    reply_to=reply_to_msg_id, burst_enabled=False,
+                )
+            except Exception:
+                pass
+
+    def spawn_sticker_pack_sheet(
+        self,
+        *,
+        client: TelegramClient,
+        chat: dict[str, Any],
+        chat_id: int,
+        reply_to_msg_id: int,
+        user_id: int,
+        user_name: str,
+        raw_request: str,
+        count: int = 4,
+        emotions: Optional[list[str]] = None,
+        participant_names: Optional[list[str]] = None,
+        include_sender_avatar: bool = False,
+        ref_msg_ids: Optional[list[int]] = None,
+        ref_media_ids: Optional[list[int]] = None,
+        custom_pack_title: str = "",
+    ) -> ArtJob:
+        """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
+        512x512 die-cut RGBA WebP stickers, upload ALL to Slavik's pack (or a brand-new themed pack), and post preview + link."""
+        n = 6 if int(count or 4) >= 5 else 4
+        job = ArtJob(
+            job_id=uuid.uuid4().hex[:8],
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=user_name,
+            raw_request=f"[SET x{n}] {raw_request}"[:140],
+        )
+        self.jobs.append(job)
+        if len(self.jobs) > 60:
+            self.jobs = self.jobs[-60:]
+        task = asyncio.create_task(
+            self._run_sticker_sheet_job(
+                job=job,
+                client=client,
+                chat=chat,
+                reply_to_msg_id=reply_to_msg_id,
+                raw_request=raw_request,
+                count=n,
+                emotions=list(emotions or []),
+                participant_names=list(participant_names or []),
+                include_sender_avatar=bool(include_sender_avatar),
+                ref_msg_ids=list(ref_msg_ids or []),
+                ref_media_ids=list(ref_media_ids or []),
+                custom_pack_title=(custom_pack_title or "").strip()[:60],
+            )
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return job
+
+    async def _run_sticker_sheet_job(
+        self,
+        *,
+        job: ArtJob,
+        client: TelegramClient,
+        chat: dict[str, Any],
+        reply_to_msg_id: int,
+        raw_request: str,
+        count: int,
+        emotions: list[str],
+        participant_names: list[str],
+        include_sender_avatar: bool,
+        ref_msg_ids: list[int],
+        ref_media_ids: list[int],
+        custom_pack_title: str,
+    ) -> None:
+        job.status = "running"
+        t0 = time.monotonic()
+        allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        cols, rows = (3, 2) if count >= 6 else (2, 2)
+        total = cols * rows
+        default_emos = [
+            ("😂", "laughing hysterically"),
+            ("😱", "shocked wide eyes"),
+            ("🤨", "suspicious squinting side-eye"),
+            ("😎", "cool confident smirk in sunglasses"),
+            ("😤", "angry puffed cheeks"),
+            ("☕", "tired sipping coffee"),
+        ]
+        slot_spec: list[tuple[str, str]] = []
+        for idx_s in range(total):
+            if idx_s < len(emotions) and str(emotions[idx_s]).strip():
+                raw_e = str(emotions[idx_s]).strip()
+                em_ch = next((ch for ch in raw_e if ord(ch) > 127), default_emos[idx_s][0])
+                slot_spec.append((em_ch, raw_e))
+            else:
+                slot_spec.append(default_emos[idx_s])
+
+        try:
+            if not allow_nsfw and is_nsfw_prompt(raw_request):
+                raise ValueError("Запрос заблокирован NSFW-фильтром этого чата")
+
+            ref_images: list[tuple[bytes, str]] = []
+            ref_labels: list[str] = []
+            seen_uids: set[int] = set()
+
+            if include_sender_avatar:
+                av = await self._fetch_avatar(client, job.user_id)
+                if av:
+                    ref_images.append(av)
+                    ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {job.user_name}")
+                    seen_uids.add(job.user_id)
+
+            for pname in participant_names[:3]:
+                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
+                if resolved and int(resolved[0]) not in seen_uids:
+                    uid_r, name_r, _ = resolved
+                    av = await self._fetch_avatar(client, uid_r)
+                    if av:
+                        ref_images.append(av)
+                        ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {name_r} — preserve their recognizable look!")
+                        seen_uids.add(uid_r)
+
+            for mid in ref_msg_ids[:2]:
+                if len(ref_images) >= 5:
+                    break
+                try:
+                    m = await client.get_messages(job.chat_id, ids=int(mid))
+                    if m and m.media:
+                        mime_doc = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower()
+                        raw_m = await client.download_media(m, file=bytes) if (getattr(m, "photo", None) or mime_doc.startswith("image/")) else await client.download_media(m, file=bytes, thumb=-1)
+                        sn = _sniff_image_mime(raw_m or b"")
+                        if raw_m and sn:
+                            ref_images.append((raw_m, sn))
+                            ref_labels.append(f"Reference image #{len(ref_images)} is a style/character reference from this chat — match its art style!")
+                except Exception:
+                    pass
+
+            for mv_id in ref_media_ids[:2]:
+                if len(ref_images) >= 5:
+                    break
+                it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                if it and it.get("file_path") and Path(it["file_path"]).is_file():
+                    rb = Path(it["file_path"]).read_bytes()
+                    sn = _sniff_image_mime(rb)
+                    if sn:
+                        ref_images.append((rb, sn))
+                        ref_labels.append(f"Reference image #{len(ref_images)} is from this chat's visual gallery ({it.get('title','')}).")
+
+            # Auto-hunt style/character references across THIS chat using gemini-decision-1!
+            if len(ref_images) < 4:
+                try:
+                    auto_refs = await self.find_chat_visual_refs(
+                        client, job.chat_id, raw_request, limit=min(2, 4 - len(ref_images)), download=True, min_prob=0.50
+                    )
+                    for ar in auto_refs:
+                        if ar.get("bytes") and len(ref_images) < 5:
+                            ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
+                            ref_labels.append(f"Reference image #{len(ref_images)} is a visual style reference from THIS chat ({ar.get('label','')[:100]}).")
+                except Exception:
+                    pass
+
+            panel_lines = "\n".join(f"- Panel {i+1}: {desc}" for i, (_, desc) in enumerate(slot_spec))
+            sheet_prompt = (
+                ("\n".join(ref_labels) + "\n\n" if ref_labels else "")
+                + f"Create a clean die-cut Telegram sticker sheet arranged in a STRICT {cols} columns x {rows} rows grid ({total} distinct stickers total).\n"
+                + f"Subject & style: {raw_request}\n"
+                + "STRICT LAYOUT RULES:\n"
+                + f"- Exactly {cols} evenly spaced columns and {rows} evenly spaced rows ({total} separate characters).\n"
+                + "- Completely solid pure #FFFFFF white background everywhere.\n"
+                + "- WIDE pure white empty margins between every sticker so none touch or overlap.\n"
+                + "- NO dividing grid lines, NO boxes, NO borders, NO panel numbers, NO background scenery, NO floor shadows.\n"
+                + "- 100% IDENTICAL character design, colors, line-weight, and art style across all stickers, changing ONLY expression/pose:\n"
+                + panel_lines
+            )
+
+            job.refs_count = len(ref_images)
+            img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+            job.model = img_model
+
+            sheet_bytes, mime = await self.llm.generate_image(sheet_prompt, ref_images=ref_images, model=img_model)
+
+            if not allow_nsfw:
+                if self.media_gate is not None:
+                    v_gen = await self.media_gate.check_bytes(
+                        sheet_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label="gen_sticker_sheet"
+                    )
+                else:
+                    v_gen = await self.llm.check_image_safety(sheet_bytes, mime_type=mime)
+                if not v_gen.get("safe"):
+                    raise ValueError(f"Сет стикеров заблокирован фильтром безопасности ({v_gen.get('category')})")
+
+            sliced_webps = await asyncio.to_thread(slice_sticker_sheet, sheet_bytes, cols=cols, rows=rows)
+            pack_items = [
+                (wb, slot_spec[i][0], f"{raw_request[:110]} ({slot_spec[i][1][:40]})")
+                for i, wb in enumerate(sliced_webps)
+            ]
+
+            pack_url = ""
+            pack_title = custom_pack_title or "Стикеры Славика"
+            input_docs = []
+            if self.sticker_pack is not None and not allow_nsfw:
+                try:
+                    bres = await self.sticker_pack.add_stickers_batch(
+                        client, pack_items, custom_pack_title=custom_pack_title, convert_die_cut=False
+                    )
+                    pack_url = bres.get("pack_url") or ""
+                    pack_title = bres.get("pack_title") or pack_title
+                    input_docs = bres.get("input_docs") or []
+                except Exception as pe:
+                    log.warning("Batch upload to @Stickers failed (sending standalone webps): %s", pe)
+
+            # Send up to 3 preview stickers from the pack so the chat isn't flooded + link to the full set!
+            sent_ids: list[int] = []
+            preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
+            for i in range(preview_n):
+                if input_docs:
+                    sid = await self.sender.send_file_safe(
+                        client, job.chat_id, input_docs[i], reply_to=(reply_to_msg_id if i == 0 else None), action="typing"
+                    )
+                else:
+                    bio = io.BytesIO(sliced_webps[i])
+                    bio.name = f"set_{job.job_id}_{i}.webp"
+                    attrs = [
+                        DocumentAttributeSticker(alt=slot_spec[i][0], stickerset=InputStickerSetEmpty()),
+                        DocumentAttributeFilename(file_name="sticker.webp"),
+                    ]
+                    sid = await self.sender.send_file_safe(
+                        client, job.chat_id, bio, reply_to=(reply_to_msg_id if i == 0 else None), action="typing", attributes=attrs
+                    )
+                if sid:
+                    sent_ids.append(int(sid))
+
+            summary_msg = (
+                f"🎨 Готово! Нарисовал и нарезал сет из <b>{len(sliced_webps)} стикеров</b> в едином стиле"
+                + (
+                    f" и залил все в <b>{_html.escape(pack_title)}</b>:\n"
+                    f"👉 <a href=\"{_html.escape(pack_url)}\">{_html.escape(pack_url)}</a>"
+                    if pack_url else "!"
+                )
+            )
+            sum_ids = await self.sender.send_burst(client, job.chat_id, summary_msg, reply_to=reply_to_msg_id, burst_enabled=False, parse_mode="html")
+            try:
+                me = await client.get_me()
+                me_id = me.id if me else 0
+                me_un = (getattr(me, "username", "") or "") if me else ""
+                for idx_s, sid_s in enumerate(sent_ids):
+                    await self.db.save_message(
+                        chat_id=job.chat_id, msg_id=int(sid_s), sender_id=me_id,
+                        sender_name=self.settings.bot_name, sender_username=me_un,
+                        reply_to_msg_id=(reply_to_msg_id if idx_s == 0 else None),
+                        text="", media_type="sticker",
+                        media_desc=f"Стикер #{idx_s+1}/{len(sliced_webps)} из сета: {raw_request[:140]}",
+                        is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
+                    )
+                if sum_ids:
+                    plain_sum = re.sub(r"<[^>]+>", "", summary_msg)
+                    await self.db.save_message(
+                        chat_id=job.chat_id, msg_id=int(sum_ids[-1]), sender_id=me_id,
+                        sender_name=self.settings.bot_name, sender_username=me_un,
+                        reply_to_msg_id=reply_to_msg_id, text=plain_sum,
+                        is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
+                    )
+            except Exception:
+                pass
+
+            # Archive first sticker of set to THIS chat's visual gallery
+            if not allow_nsfw and sliced_webps:
+                await self._archive_generated_to_chat_gallery(
+                    job.chat_id, job.user_id, (sent_ids[0] if sent_ids else 0),
+                    sliced_webps[0], "image/webp",
+                    title=f"Сет стикеров: {raw_request[:100]}",
+                    tags=", ".join(filter(None, ["стикер", "сет", *participant_names[:3]])),
+                    desc=f"Сет из {len(sliced_webps)} стикеров ({pack_title}): {raw_request[:220]}",
+                    kind="sticker",
+                )
+            job.status = "done"
+            job.finished_at = time.time()
+            await self.db.log_audit(
+                "sticker_set_job", chat_id=job.chat_id, user_id=job.user_id, model=img_model,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                summary=f"[{job.job_id}] x{len(sliced_webps)} refs={job.refs_count} pack={pack_url or 'standalone'} | {raw_request[:90]}",
+            )
+        except Exception as e:
+            job.status = "failed"
+            job.error = str(e)
+            job.finished_at = time.time()
+            log.warning("Sticker sheet job %s failed: %s", job.job_id, e)
+            await self.db.log_audit("sticker_set_error", chat_id=job.chat_id, user_id=job.user_id, model=job.model, summary=raw_request[:120], error=str(e))
+            try:
+                await self.sender.send_burst(
+                    client, job.chat_id, f"Не вышло собрать сет стикеров, сорян ({_user_facing_error(e)})",
                     reply_to=reply_to_msg_id, burst_enabled=False,
                 )
             except Exception:
