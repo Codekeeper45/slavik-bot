@@ -79,6 +79,7 @@ def test_h1_static_ast_signatures() -> None:
         "vec_mem": "HybridVectorMemory",
         "games": "ChatGameManager",
         "skills_forge": "SkillsForge",
+        "sticker_pack": "SlavikStickerPackManager",
         "diag": "DiagnosticsMonitor",
     }
 

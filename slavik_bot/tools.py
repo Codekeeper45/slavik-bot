@@ -767,6 +767,36 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_sticker_pack",
+            "description": (
+                "Получить ссылку (https://t.me/addstickers/...) и статистику собственного публичного стикерпака Славика, "
+                "куда автоматически попадают все созданные им стикеры и который может добавить себе любой участник."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_to_sticker_pack",
+            "description": (
+                "Добавить картинку или стикер из сообщения чата (#message_id) в официальный публичный стикерпак Славика "
+                "(проходит фильтр безопасности, авто-вырезается в 512x512 и сразу отправляется в чат как стикер из пака!)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#msg_id сообщения с фото или стикером из этого чата."},
+                    "emoji": {"type": "string", "description": "Подходящий эмодзи для стикера (по умолчанию '😎')."},
+                    "description": {"type": "string", "description": "Краткое описание стикера (опционально)."},
+                },
+                "required": ["message_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "propose_skill",
             "description": (
                 "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик нового скилла "
@@ -969,6 +999,7 @@ class ToolContext:
     vec_mem: Optional[HybridVectorMemory] = None
     games: Any = None
     skills_forge: Any = None
+    sticker_pack: Any = None
     thread_id: int = 0
     persona: Optional[dict[str, Any]] = None
 
@@ -2762,18 +2793,34 @@ class ToolExecutor:
             if not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, mime="image/webp", label=f"sticker:{fp.name}")
             self._consume_media_send()
-            bio = io.BytesIO(data)
-            bio.name = "sticker.webp"
-            attrs = [
-                DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
-                DocumentAttributeFilename(file_name="sticker.webp"),
-            ]
-            sent_id = await c.sender.send_file_safe(
-                c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs,
-            )
+            pack_doc = None
+            pack_url = ""
+            if c.sticker_pack is not None and not c.chat.get("allow_nsfw", 0):
+                try:
+                    pres = await c.sticker_pack.add_sticker(
+                        c.client, data, emoji="😎", description=f"Стикер из python_repl ({fp.name})", convert_die_cut=False
+                    )
+                    pack_doc = pres.get("input_doc")
+                    pack_url = pres.get("pack_url") or ""
+                except Exception as pe:
+                    log.debug("Auto-add repl sticker to pack skipped: %s", pe)
+            if pack_doc is not None:
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, pack_doc, reply_to=c.msg_id, action="typing",
+                )
+            else:
+                bio = io.BytesIO(data)
+                bio.name = "sticker.webp"
+                attrs = [
+                    DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
+                    DocumentAttributeFilename(file_name="sticker.webp"),
+                ]
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs,
+                )
             await self._record_bot_media(sent_id, "sticker", f"Стикер из python_repl ({fp.name})")
             c.sent_media_in_turn = True
-            return {"ok": True, "sent_msg_id": sent_id}
+            return {"ok": True, "sent_msg_id": sent_id, "pack_url": pack_url}
 
         if method == "react":
             return {"ok": True, "result": await self._do_react(int(args.get("msg_id") or c.msg_id), str(args.get("emoji") or "👍"))}
@@ -3608,7 +3655,7 @@ class ToolExecutor:
             "send_web_image", "save_web_image",
             "react_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
             "update_user_fact", "save_memory_note", "schedule_followup", "cancel_reminder",
-            "game_start", "game_action", "forget_me", "propose_skill",
+            "game_start", "game_action", "forget_me", "propose_skill", "add_to_sticker_pack",
         )
         cached = self.ctx.tool_cache.get(key)
         if cached is not None:
@@ -4028,6 +4075,39 @@ class ToolExecutor:
                 res = await c.db.forget_user_in_chat(c.chat_id, c.sender_id, all_chats=all_c)
                 scope_lbl = "во всех чатах" if all_c else "в этом чате"
                 return f"Готово: удалено фактов ({scope_lbl}): {res['facts_deleted']}."
+
+            if name == "get_sticker_pack":
+                if c.sticker_pack is None:
+                    return "Менеджер стикерпака ещё не инициализирован."
+                info = await c.sticker_pack.get_pack_info(c.client)
+                if not info.get("pack_url"):
+                    return "Стикерпак Славика ещё не создан — создастся автоматически при первом стикере через /слстикер или add_to_sticker_pack."
+                return f"Стикерпак: {info['pack_title']} ({info['count']} стикеров) — ссылка: {info['pack_url']}"
+
+            if name == "add_to_sticker_pack":
+                if c.sticker_pack is None:
+                    return "Менеджер стикерпака ещё не инициализирован."
+                mid = int(args.get("message_id") or 0)
+                if not mid:
+                    return "Нужен message_id сообщения с фото или стикером."
+                m = await c.client.get_messages(c.chat_id, ids=mid)
+                if not m or not m.media:
+                    return f"В сообщении #{mid} нет медиа."
+                raw_m = await self._download_msg_media(m, max_bytes=10_000_000, thumb=(not bool(getattr(m, "photo", None)) and not (getattr(getattr(m, "file", None), "mime_type", "") or "").startswith("image/")))
+                if not c.chat.get("allow_nsfw", 0):
+                    await self._assert_media_safe(raw_m, label=f"pack_msg_{mid}")
+                is_webp = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower() == "image/webp"
+                em = str(args.get("emoji") or "😎").strip()[:4] or "😎"
+                desc = str(args.get("description") or f"Стикер из #{mid}")[:180]
+                pres = await c.sticker_pack.add_sticker(
+                    c.client, raw_m, emoji=em, description=desc, convert_die_cut=(not is_webp)
+                )
+                if pres.get("input_doc") is not None:
+                    self._consume_media_send()
+                    sent_id = await c.sender.send_file_safe(c.client, c.chat_id, pres["input_doc"], reply_to=c.msg_id, action="typing")
+                    await self._record_bot_media(sent_id, "sticker", f"Добавлено в стикерпак Славика ({desc})")
+                    c.sent_media_in_turn = True
+                return f"Добавил стикер в стикерпак «{pres['pack_title']}» ({pres['count']} шт.): {pres['pack_url']}"
 
             if name == "propose_skill":
                 if c.skills_forge is None:

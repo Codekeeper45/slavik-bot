@@ -32,6 +32,7 @@ from telethon.tl.types import MessageEntityBlockquote
 from slavik_bot.art_pipeline import convert_image_to_sticker_webp
 from slavik_bot.burst_sender import AntiBanSender
 from slavik_bot.commands import ADMIN_HELP_TEXT, USER_HELP_TEXT
+from slavik_bot.sticker_pack import prepare_sticker_png_for_bot
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.diagnostics import DiagnosticsMonitor, compute_next_recurrence, parse_natural_when
@@ -344,7 +345,9 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert len(plain_g) < 3950, f"Handbook too long for single TG message: {len(plain_g)}"
         bq = [e for e in ents_g if isinstance(e, MessageEntityBlockquote) and getattr(e, "collapsed", False)]
         assert len(bq) == 2, f"Expected 2 collapsed blockquotes (user + admin), got {len(bq)}"
-        print(f"[PASS] Die-cut WebP sticker bg-removal ({len(st_webp)}b) + Expandable TG Handbook ({len(plain_g)} chars, 2 collapsed blockquotes)")
+        png_bot, fn_bot = prepare_sticker_png_for_bot(st_webp, convert_die_cut=False)
+        assert len(png_bot) <= 500_000 and fn_bot in ("sticker.png", "sticker.webp")
+        print(f"[PASS] Die-cut WebP sticker ({len(st_webp)}b) + @Stickers PNG ({len(png_bot)}b) + Expandable Handbook ({len(plain_g)} chars)")
 
 
 if __name__ == "__main__":

@@ -167,12 +167,13 @@ class ArtJob:
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None):
         self.settings = settings
         self.db = db
         self.llm = llm
         self.sender = sender
         self.media_gate = media_gate
+        self.sticker_pack = sticker_pack
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self.fandom_dir = settings.db_path.parent / "fandom"
@@ -704,15 +705,29 @@ class ArtPipeline:
                     raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
-                bio = io.BytesIO(st_webp)
-                bio.name = f"slavik_sticker_{job.job_id}.webp"
-                attrs = [
-                    DocumentAttributeSticker(alt=(sticker_emoji or "😎")[:4], stickerset=InputStickerSetEmpty()),
-                    DocumentAttributeFilename(file_name="sticker.webp"),
-                ]
-                sent_id = await self.sender.send_file_safe(
-                    client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
-                )
+                pack_doc = None
+                if self.sticker_pack is not None and not allow_nsfw:
+                    try:
+                        pres = await self.sticker_pack.add_sticker(
+                            client, st_webp, emoji=(sticker_emoji or "😎"), description=job.raw_request[:180], convert_die_cut=False
+                        )
+                        pack_doc = pres.get("input_doc")
+                    except Exception as pe:
+                        log.warning("Auto-add generated sticker to Slavik pack failed (sending standalone webp): %s", pe)
+                if pack_doc is not None:
+                    sent_id = await self.sender.send_file_safe(
+                        client, job.chat_id, pack_doc, reply_to=reply_to_msg_id, action="typing",
+                    )
+                else:
+                    bio = io.BytesIO(st_webp)
+                    bio.name = f"slavik_sticker_{job.job_id}.webp"
+                    attrs = [
+                        DocumentAttributeSticker(alt=(sticker_emoji or "😎")[:4], stickerset=InputStickerSetEmpty()),
+                        DocumentAttributeFilename(file_name="sticker.webp"),
+                    ]
+                    sent_id = await self.sender.send_file_safe(
+                        client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
+                    )
                 mtype_saved = "sticker"
                 mdesc_saved = f"Сгенерированный стикер: {job.raw_request[:180]}"
             else:
