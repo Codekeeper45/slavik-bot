@@ -1583,6 +1583,7 @@ class SlavikUserbot:
             quote_lookup[int(msg_id)] = trigger_text or quote_lookup.get(int(msg_id), "")
             if tgt_for_recall and tgt_for_recall.get("msg_id"):
                 quote_lookup[int(tgt_for_recall["msg_id"])] = tgt_for_recall.get("text") or ""
+            chat_un = str(chat.get("username") or "")
             sent_ids = await self.sender.send_burst(
                 self.client,
                 chat_id,
@@ -1592,6 +1593,8 @@ class SlavikUserbot:
                 max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
                 human_typos=bool(chat.get("human_typos", 0)),
                 quote_lookup=quote_lookup,
+                chat_username=chat_un,
+                auto_collapse=True,
             )
             if sent_ids:
                 clean_full = strip_quote_tags(final_text)
@@ -1602,7 +1605,7 @@ class SlavikUserbot:
                 )
                 for idx_s, sid in enumerate(sent_ids):
                     chunk_txt = parts_txt[idx_s] if idx_s < len(parts_txt) else clean_full
-                    rendered_s, pm_s = render_telegram_html(chunk_txt)
+                    rendered_s, pm_s = render_telegram_html(chunk_txt, chat_id=chat_id, chat_username=chat_un)
                     stored_s = strip_html_tags(rendered_s) if pm_s == "html" else rendered_s
                     await self._save_bot_message(
                         chat_id, sid, stored_s or chunk_txt, msg_id if idx_s == 0 else None, thread_id=thread_id

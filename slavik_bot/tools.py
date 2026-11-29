@@ -39,7 +39,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender, render_telegram_html
+from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html
 from .config import Settings
 from .db import Database
 from .diagnostics import parse_natural_when
@@ -2940,7 +2940,8 @@ class ToolExecutor:
             tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
             ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
             sent_ids = await c.sender.send_burst(
-                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2, quote_lookup=ql,
+                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
+                quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
             )
             if sent_ids:
                 await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"))
@@ -4043,7 +4044,9 @@ class ToolExecutor:
                 )
                 if not hits:
                     return "По этому запросу в истории чата ничего не найдено."
-                return wrap_untrusted("поиск по чату", "\n".join(
+                sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or ""))
+                link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
+                return wrap_untrusted("поиск по чату", link_hdr + "\n".join(
                     f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}] "
                     f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
                     f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {h['text']} {h['media_desc']}"
@@ -4058,7 +4061,9 @@ class ToolExecutor:
                 )
                 if not rows:
                     return "Не удалось загрузить контекст вокруг сообщения."
-                return wrap_untrusted("контекст чата", "\n".join(
+                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or ""))
+                link_hdr = f"(Ссылки на сообщения этого чата: [текст](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
+                return wrap_untrusted("контекст чата", link_hdr + "\n".join(
                     f"[#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
                     f"{(' ['+r['media_type']+']') if r['has_media'] else ''}"
                     for r in rows
@@ -4160,7 +4165,9 @@ class ToolExecutor:
                 if not hits:
                     return f"В гибридной памяти этого чата ничего не найдено по запросу «{q}»."
                 meta = res.get("meta") or {}
-                lines = [f"Найдено {len(hits)} (bm25={meta.get('bm25')}, vec={meta.get('vec')}, rerank={meta.get('reranked')}, {meta.get('ms')}мс):"]
+                sample_link = build_tg_msg_url(c.chat_id, c.msg_id, str(c.chat.get("username") or ""))
+                link_tip = f" (ссылайся на сообщения через [текст](#msg_id) — напр. {sample_link})" if sample_link else ""
+                lines = [f"Найдено {len(hits)} (bm25={meta.get('bm25')}, vec={meta.get('vec')}, rerank={meta.get('reranked')}, {meta.get('ms')}мс){link_tip}:"]
                 for h in hits:
                     dp = f" rel={h['decision_p']:.2f}" if h.get("decision_p") is not None else ""
                     lines.append(f"[{h['kind']} #{h['ref_id']} {h['date_local']}{dp}] {h['author']}: {h['text']}")
@@ -4348,6 +4355,8 @@ class ToolExecutor:
                     lines.append("\nНайденные изображения:")
                     for idx_im, im in enumerate(data["images"], 1):
                         lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
+                if lines:
+                    lines.append("\n(В ответе указывай источники кликабельными ссылками [Название](URL)!)")
                 return wrap_untrusted("результаты веб-поиска", "\n".join(lines)) if lines else "Ничего не найдено."
 
             if name == "web_image_search":

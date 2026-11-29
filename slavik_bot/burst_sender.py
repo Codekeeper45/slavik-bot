@@ -190,6 +190,8 @@ def parse_chunk_quote(
 
 
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
+_MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#|msg:|tg://msg/)(\d{1,12})\)")
+_BARE_MSG_ID_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9_/&])#(\d{3,10})(?![A-Za-z0-9_])")
 _BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")]+)')
 _MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
 _MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
@@ -197,6 +199,69 @@ _MD_ITALIC_STAR_RE = re.compile(r"(?<![\w\*])\*(?=\S)([^\*\n]+?)(?<=\S)\*(?![\w\
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
 _MD_HR_RE = re.compile(r"^\s*([-\*_])\1{2,}\s*$")
 _MD_BULLET_RE = re.compile(r"^(\s*)[\*\-]\s+(.+)$")
+
+
+def build_tg_msg_url(chat_id: Optional[int], msg_id: int, chat_username: str = "") -> str:
+    """Build a native clickable Telegram message deep-link for public (@username) or private supergroups (-100...)."""
+    try:
+        mid = int(msg_id)
+    except (TypeError, ValueError):
+        return ""
+    if mid <= 0:
+        return ""
+    uname = (chat_username or "").strip().lstrip("@")
+    if uname and re.match(r"^[A-Za-z0-9_]{4,64}$", uname):
+        return f"https://t.me/{uname}/{mid}"
+    if chat_id is not None:
+        s = str(int(chat_id))
+        if s.startswith("-100") and len(s) > 4:
+            return f"https://t.me/c/{s[4:]}/{mid}"
+    return ""
+
+
+def _wrap_expandable_html(rendered: str, *, min_chars: int = 520, min_lines: int = 8) -> str:
+    """Auto-collapse long rendered HTML replies into a native Telegram <blockquote expandable>
+    while preserving an optional short lead-in line outside the collapsed quote."""
+    if not rendered or "<blockquote" in rendered.lower() and "expandable" in rendered.lower():
+        return rendered
+    plain = strip_html_tags(rendered)
+    non_empty = [ln for ln in plain.splitlines() if ln.strip()]
+    if len(plain) < min_chars and len(non_empty) < min_lines:
+        return rendered
+
+    # Telegram forbids nested <blockquote> inside <blockquote expandable>
+    def _flatten_inner_bq(s: str) -> str:
+        return re.sub(
+            r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>",
+            lambda m: f"<i>«{m.group(1).strip()}»</i>",
+            s,
+            flags=re.S | re.I,
+        )
+
+    lines = rendered.splitlines()
+    lead = ""
+    body_lines = lines
+    # Keep a crisp 1-line intro outside the collapsed block so the chat immediately sees the topic
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if first_idx is not None and first_idx + 1 < len(lines):
+        first_line = lines[first_idx]
+        first_plain = strip_html_tags(first_line).strip()
+        if (
+            10 <= len(first_plain) <= 220
+            and "<pre" not in first_line.lower()
+            and "<blockquote" not in first_line.lower()
+        ):
+            rest = "\n".join(lines[first_idx + 1 :]).strip()
+            if len(strip_html_tags(rest)) >= 220:
+                lead = first_line.strip()
+                body_lines = lines[first_idx + 1 :]
+
+    body_html = _flatten_inner_bq("\n".join(body_lines).strip())
+    if not body_html:
+        return rendered
+    if lead:
+        return f"{lead}\n<blockquote expandable>{body_html}</blockquote>"
+    return f"<blockquote expandable>{body_html}</blockquote>"
 
 
 def _format_inline_md(escaped_line: str) -> str:
@@ -213,10 +278,19 @@ def _format_inline_md(escaped_line: str) -> str:
     return s
 
 
-def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
-    """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists, links)
+def render_telegram_html(
+    text: str,
+    *,
+    chat_id: Optional[int] = None,
+    chat_username: str = "",
+    auto_collapse: bool = False,
+    collapse_min_chars: int = 520,
+    collapse_min_lines: int = 8,
+) -> tuple[str, Optional[str]]:
+    """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists,
+    [label](url), [label](#msg_id), bare #msg_id chat links, [expand]...[/expand], and auto-collapsed long replies)
     into clean native Telegram HTML with ZERO raw ** / ### leaks, ZERO double-escaped &amp;amp; URLs,
-    ZERO broken __init__ identifiers, and ZERO nested <b> tags."""
+    ZERO broken __init__ identifiers, and ZERO nested <b> or nested <blockquote> tags."""
     raw = text or ""
     if not raw.strip():
         return raw, None
@@ -230,15 +304,7 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
 
     work = raw
 
-    # 1. Preserve explicit <blockquote>...</blockquote> tags
-    def _stash_bq(m: re.Match) -> str:
-        exp = " expandable" if "expandable" in m.group(0)[:30].lower() else ""
-        inner_esc = _format_inline_md(_html.escape(m.group(1).strip(), quote=False))
-        return _stash(f"<blockquote{exp}>{inner_esc}</blockquote>")
-
-    work = re.sub(r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>", _stash_bq, work, flags=re.S | re.I)
-
-    # 2. Protect fenced code blocks (triple backticks)
+    # 1. Protect fenced code blocks (triple backticks) FIRST so links/#ids inside code are untouched
     def _stash_fence(m: re.Match) -> str:
         lang = re.sub(r"[^a-zA-Z0-9_+#.-]", "", (m.group(1) or "").strip())[:24]
         code_esc = _html.escape(m.group(2).strip("\n"), quote=False)
@@ -249,10 +315,10 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
     work = re.sub(r"```([a-zA-Z0-9_+#.-]*)\n(.*?)```", _stash_fence, work, flags=re.S)
     work = re.sub(r"```([^`\n]+)```", lambda m: _stash(f"<code>{_html.escape(m.group(1).strip(), quote=False)}</code>"), work)
 
-    # 3. Protect inline `code`
+    # 2. Protect inline `code`
     work = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{_html.escape(m.group(1), quote=False)}</code>"), work)
 
-    # 4. Protect Markdown links [label](https://...) BEFORE general escape & inline regexes (ZERO &amp;amp; or URL corruption!)
+    # 3. Protect Markdown links [label](https://...) BEFORE general escape & inline regexes
     def _stash_md_link(m: re.Match) -> str:
         lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
         href = _html.escape(m.group(2), quote=True)
@@ -260,8 +326,44 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
 
     work = _MD_LINK_RE.sub(_stash_md_link, work)
 
-    # 5. Protect bare URLs so * / _ / ~ inside URLs are never mangled by inline Markdown!
+    # 3b. Convert message-reference links [label](#12345) / [label](msg:12345) into clickable Telegram URLs!
+    def _stash_msg_link(m: re.Match) -> str:
+        lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
+        mid = int(m.group(2))
+        url = build_tg_msg_url(chat_id, mid, chat_username)
+        if url:
+            return _stash(f'<a href="{_html.escape(url, quote=True)}">{lbl}</a>')
+        return _stash(f"{lbl} (#{mid})")
+
+    work = _MD_MSG_LINK_RE.sub(_stash_msg_link, work)
+
+    # 4. Protect bare URLs so * / _ / ~ / #anchors inside URLs are never mangled!
     work = _BARE_URL_RE.sub(lambda m: _stash(_html.escape(m.group(1), quote=False)), work)
+
+    # 4b. Auto-link bare #msg_id references (e.g. #691906, #733025) into clickable Telegram chat message URLs!
+    if chat_id is not None or chat_username:
+        def _stash_bare_mid(m: re.Match) -> str:
+            mid = int(m.group(1))
+            url = build_tg_msg_url(chat_id, mid, chat_username)
+            if url:
+                return _stash(f'<a href="{_html.escape(url, quote=True)}">#{mid}</a>')
+            return m.group(0)
+        work = _BARE_MSG_ID_RE.sub(_stash_bare_mid, work)
+
+    # 5. Preserve explicit <blockquote>...</blockquote> and [expand]...[/expand] AFTER links/code are stashed
+    # so links & code inside blockquotes remain 100% clickable!
+    def _stash_bq(m: re.Match) -> str:
+        exp = " expandable" if "expandable" in m.group(0)[:30].lower() else ""
+        inner_esc = _format_inline_md(_html.escape(m.group(1).strip(), quote=False))
+        return _stash(f"<blockquote{exp}>{inner_esc}</blockquote>")
+
+    work = re.sub(r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>", _stash_bq, work, flags=re.S | re.I)
+    work = re.sub(
+        r"\[expand\](.*?)\[/expand\]",
+        lambda m: _stash(f"<blockquote expandable>{_format_inline_md(_html.escape(m.group(1).strip(), quote=False))}</blockquote>"),
+        work,
+        flags=re.S | re.I,
+    )
 
     # 6. Line-by-line processing: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
     out_lines: list[str] = []
@@ -304,9 +406,13 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
     _flush_q()
     rendered = "\n".join(out_lines)
 
-    # 7. Restore stashed HTML blocks (in reverse order in case nested)
+    # 7. Restore stashed HTML blocks (in reverse order in case nested — e.g. <a> inside <blockquote>)
     for key, val in reversed(placeholders):
         rendered = rendered.replace(key, val)
+
+    # 8. Optional auto-collapse for long replies into Telegram expandable blockquote
+    if auto_collapse:
+        rendered = _wrap_expandable_html(rendered, min_chars=collapse_min_chars, min_lines=collapse_min_lines)
 
     has_tags = bool(re.search(r"</?(?:b|i|s|u|code|pre|a|blockquote)\b", rendered))
     if not has_tags:
@@ -430,6 +536,7 @@ class AntiBanSender:
         quote_text: Optional[str] = None,
         quote_offset: Optional[int] = None,
         parse_mode: Optional[str] = None,
+        link_preview: bool = True,
     ) -> Optional[int]:
         if reply_to and quote_text:
             peer = await client.get_input_entity(chat_id)
@@ -447,11 +554,14 @@ class AntiBanSender:
                 message=msg_plain,
                 reply_to=reply_hdr,
                 entities=entities or None,
+                no_webpage=(not link_preview),
             )
             res = await self._send_with_flood_guard(lambda r=req: client(r))
             return _extract_sent_msg_id(res)
         msg = await self._send_with_flood_guard(
-            lambda c=text, rt=reply_to, pm=parse_mode: client.send_message(chat_id, c, reply_to=rt, parse_mode=pm)
+            lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: client.send_message(
+                chat_id, c, reply_to=rt, parse_mode=pm, link_preview=lp
+            )
         )
         return msg.id if msg else None
 
@@ -466,6 +576,8 @@ class AntiBanSender:
         parse_mode: Optional[str] = None,
         human_typos: bool = False,
         quote_lookup: Optional[dict[int, str]] = None,
+        chat_username: str = "",
+        auto_collapse: bool = False,
     ) -> list[int]:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
@@ -482,13 +594,23 @@ class AntiBanSender:
                 if not chunk:
                     continue
                 eff_pm = parse_mode
-                if human_typos and burst_enabled and eff_pm is None and "```" not in chunk and "http" not in chunk:
+                if human_typos and burst_enabled and eff_pm is None and "```" not in chunk and "http" not in chunk and "#" not in chunk:
                     chunk = maybe_inject_human_typo(chunk)
                 if eff_pm is None:
-                    chunk, eff_pm = render_telegram_html(chunk)
+                    chunk, eff_pm = render_telegram_html(
+                        chunk,
+                        chat_id=chat_id,
+                        chat_username=chat_username,
+                        auto_collapse=auto_collapse,
+                    )
+                # Suppress huge Telegram web-preview cards on multi-link lists, t.me message deep-links, or collapsed quotes
+                disable_preview = bool(
+                    re.search(r"t\.me/|<blockquote\s+expandable", chunk, re.I)
+                    or len(re.findall(r'href="https?://|(?<!")https?://', chunk)) >= 2
+                )
                 await self._wait_rate_limit(chat_id)
                 # Natural typing delay scaled to chunk length
-                typing_sec = min(3.0, max(0.7, len(chunk) * 0.025 + random.uniform(0.25, 0.75)))
+                typing_sec = min(3.0, max(0.7, len(strip_html_tags(chunk)) * 0.025 + random.uniform(0.25, 0.75)))
                 try:
                     async with client.action(chat_id, "typing"):
                         await asyncio.sleep(typing_sec)
@@ -506,23 +628,24 @@ class AntiBanSender:
                         quote_text=q_text,
                         quote_offset=q_offset,
                         parse_mode=eff_pm,
+                        link_preview=(not disable_preview),
                     )
                 except RPCError as e:
                     if q_text and _is_reply_error(e):
                         # Quote rejected (e.g. edited/deleted target) -> fall back to plain reply or no reply
                         try:
                             mid = await self._send_one_text(
-                                client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm
+                                client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
                             )
                         except RPCError as e2:
                             if _is_reply_error(e2):
-                                mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm)
+                                mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm, link_preview=(not disable_preview))
                             else:
                                 raise
                     elif r_to and _is_reply_error(e):
-                        mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm)
+                        mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm, link_preview=(not disable_preview))
                     elif eff_pm and "ENTIT" in str(e).upper():
-                        mid = await self._send_one_text(client, chat_id, strip_html_tags(chunk), reply_to=r_to, parse_mode=None)
+                        mid = await self._send_one_text(client, chat_id, strip_html_tags(chunk), reply_to=r_to, parse_mode=None, link_preview=False)
                     else:
                         raise
                 if mid:
