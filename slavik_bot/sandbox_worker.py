@@ -216,8 +216,8 @@ class SlavikSandboxAPI:
         """React to a message in the current chat."""
         return _rpc_call("react", msg_id=int(msg_id), emoji=str(emoji))
 
-    def delete_my_message(self, msg_ids: Optional[list[int]] = None, last_n: int = 1) -> dict[str, Any]:
-        return _rpc_call("delete_my_message", msg_ids=msg_ids, last_n=int(last_n))
+    def delete_my_message(self, msg_ids: Optional[list[int]] = None, last_n: int = 1, query: str = "") -> dict[str, Any]:
+        return _rpc_call("delete_my_message", msg_ids=msg_ids, last_n=int(last_n), query=str(query or ""))
 
     def send_quote(self, text: str, reply_to: Optional[int] = None, quote_text: str = "") -> dict[str, Any]:
         return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)

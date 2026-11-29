@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import io
@@ -76,6 +77,64 @@ class CommandHandler:
         self.fish = fish
         self.settings = settings
         self.started_at = started_at
+        self._auto_del_tasks: set[asyncio.Task] = set()
+
+    def _schedule_auto_delete(self, client: TelegramClient, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
+        ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
+        if not ids or delay_sec <= 0:
+            return
+
+        async def _del() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                await client.delete_messages(chat_id, ids)
+                await self.db.delete_messages_by_ids(chat_id, ids)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        t = asyncio.create_task(_del())
+        self._auto_del_tasks.add(t)
+        t.add_done_callback(self._auto_del_tasks.discard)
+
+    async def _send_cmd_reply(
+        self,
+        client: TelegramClient,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to: int | None = None,
+        is_dm: bool = False,
+        parse_mode: str | None = "html",
+        auto_delete_sec: float = 30.0,
+    ) -> list[int]:
+        sent_ids = await self.sender.send_burst(
+            client, chat_id, text, reply_to=reply_to, burst_enabled=False, parse_mode=parse_mode
+        )
+        if sent_ids:
+            try:
+                me = await client.get_me()
+                me_id = me.id if me else 0
+                me_un = (getattr(me, "username", "") or "") if me else ""
+                plain = re.sub(r"<[^>]+>", "", text or "").strip()
+                for sid in sent_ids:
+                    await self.db.save_message(
+                        chat_id=chat_id,
+                        msg_id=int(sid),
+                        sender_id=me_id,
+                        sender_name=self.settings.bot_name,
+                        sender_username=me_un,
+                        reply_to_msg_id=reply_to,
+                        text=plain[:1500],
+                        is_bot=True,
+                        max_keep=self.settings.max_stored_msgs_per_chat,
+                    )
+            except Exception:
+                pass
+            if not is_dm and auto_delete_sec > 0:
+                self._schedule_auto_delete(client, chat_id, sent_ids, delay_sec=auto_delete_sec)
+        return sent_ids
 
     async def handle_save_sticker(self, client: TelegramClient, event, sender_id: int) -> bool:
         chat = await self.db.get_chat(event.chat_id) or {}
@@ -140,9 +199,9 @@ class CommandHandler:
             approved=1,
             added_by=sender_id,
         )
-        await self.sender.send_burst(
+        await self._send_cmd_reply(
             client, event.chat_id, f"Забрал стикер в базу ({desc or st_attr.alt})",
-            reply_to=event.id, burst_enabled=False,
+            reply_to=event.id, is_dm=bool(getattr(event, "is_private", False)), parse_mode=None, auto_delete_sec=30.0,
         )
         return True
 
@@ -238,9 +297,9 @@ class CommandHandler:
             mime_type=mime,
             added_by=sender_id,
         )
-        await self.sender.send_burst(
+        await self._send_cmd_reply(
             client, event.chat_id, f"Забрал {kind} в медиа-сейф как #{mid} ({desc[:90]})",
-            reply_to=event.id, burst_enabled=False,
+            reply_to=event.id, is_dm=bool(getattr(event, "is_private", False)), parse_mode=None, auto_delete_sec=30.0,
         )
         return True
 
@@ -339,9 +398,9 @@ class CommandHandler:
                 )
             return True
 
-        await self.sender.send_burst(
+        await self._send_cmd_reply(
             client, event.chat_id, "Ща прогоню через промпт-мастера и нарисую, секунду",
-            reply_to=event.id, burst_enabled=False,
+            reply_to=event.id, is_dm=is_dm, parse_mode=None, auto_delete_sec=25.0,
         )
         self.art.spawn_background_art(
             client=client,
@@ -407,9 +466,9 @@ class CommandHandler:
         args = parts[1:]
         chat_id = event.chat_id
 
-        async def reply_html(msg: str) -> None:
-            await self.sender.send_burst(
-                client, chat_id, msg, reply_to=event.id, burst_enabled=False, parse_mode="html"
+        async def reply_html(msg: str, auto_delete_sec: float = 30.0) -> None:
+            await self._send_cmd_reply(
+                client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=auto_delete_sec
             )
 
         # ---- Owner Blacklist (/слигнор, /слразигнор, /слчс) ----
