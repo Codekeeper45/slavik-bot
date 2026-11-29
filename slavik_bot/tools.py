@@ -3081,10 +3081,10 @@ class ToolExecutor:
                     "allow_proactive": bool(c.chat.get("allow_proactive", 0)),
                 },
                 "limits": {
-                    "user_daily_msg_limit": int(c.chat.get("user_daily_msg_limit") or 8),
+                    "user_daily_msg_limit": int(c.chat.get("user_daily_msg_limit") or 10),
                     "user_daily_art_limit": int(c.chat.get("user_daily_art_limit") or 2),
-                    "daily_msg_limit": int(c.chat.get("daily_msg_limit") or 150),
-                    "daily_art_limit": int(c.chat.get("daily_art_limit") or 20),
+                    "daily_msg_limit": int(c.chat.get("daily_msg_limit") or 50),
+                    "daily_art_limit": int(c.chat.get("daily_art_limit") or 10),
                 },
             }
 

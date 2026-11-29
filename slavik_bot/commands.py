@@ -532,12 +532,12 @@ class CommandHandler:
             eff_tier = tier if tier in TIER_SPECS else "free"
             spec = TIER_SPECS[eff_tier]
             if op == "set_msg":
-                base_m = int(chat.get("user_daily_msg_limit") or 20) * spec["msg_mult"]
+                base_m = int(chat.get("user_daily_msg_limit") or 10) * spec["msg_mult"]
                 await self.db.set_subscription(chat_id, target_id, eff_tier, exp, val - base_m, cur_ba)
                 st = await self.quotas.format_user_status(chat_id, target_id)
                 await _reply(f"Задал дневной лимит сообщений <b>{val}</b>:\n{st}")
             else:
-                base_a = int(chat.get("user_daily_art_limit") or 4) * spec["art_mult"]
+                base_a = int(chat.get("user_daily_art_limit") or 2) * spec["art_mult"]
                 await self.db.set_subscription(chat_id, target_id, eff_tier, exp, cur_bm, val - base_a)
                 st = await self.quotas.format_user_status(chat_id, target_id)
                 await _reply(f"Задал дневной лимит картинок <b>{val}</b>:\n{st}")
@@ -1155,7 +1155,7 @@ class CommandHandler:
         if cmd in ("слподписки", "slsubs"):
             subs = await self.db.list_subscriptions(chat_id)
             chat = await self.db.get_chat(chat_id) or {}
-            base_m = int(chat.get("user_daily_msg_limit") or 8)
+            base_m = int(chat.get("user_daily_msg_limit") or 10)
             base_a = int(chat.get("user_daily_art_limit") or 2)
             lines = [
                 f"<b>Тарифы этого чата (база FREE: {base_m} сообщ., {base_a} арт.):</b>",
@@ -1491,7 +1491,7 @@ class CommandHandler:
                     f"• Включён: <b>{'ДА' if c.get('enabled') else 'НЕТ'}</b>\n"
                     f"• Модель: <code>{esc_html(c.get('model_override') or g_mdl)}</code> (обвязка: <code>{esc_html(aux_mdl)}</code>)\n"
                     f"• Персона: <code>{esc_html(c.get('persona_id') or 'slavik')}</code> | Кэш (24ч): <b>{st['cache_hit_pct']}%</b>\n"
-                    f"• Лимиты: {c.get('user_daily_msg_limit', 8)}/чел, {c.get('user_daily_art_limit', 2)} арт/чел, динам.={'✅' if c.get('dynamic_limits_enabled', 1) else '❌'}\n"
+                    f"• Лимиты: {c.get('user_daily_msg_limit', 10)}/чел, {c.get('user_daily_art_limit', 2)} арт/чел, чат={c.get('daily_msg_limit', 50)}/{c.get('daily_art_limit', 10)}, динам.={'✅' if c.get('dynamic_limits_enabled', 1) else '❌'}\n"
                     f"• Права: арт={'✅' if c.get('allow_art',1) else '❌'}, голос={'✅' if c.get('allow_voice',1) else '❌'}, стикеры={'✅' if c.get('allow_stickers',1) else '❌'}, NSFW={'⚠️' if c.get('allow_nsfw',0) else '❌'}\n"
                     f"• Пульс дня: {sm.get('pulse_date') or 'не собирался'}"
                 )

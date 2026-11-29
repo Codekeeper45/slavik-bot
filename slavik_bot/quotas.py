@@ -13,11 +13,11 @@ TZ_LOCAL = timezone(timedelta(hours=5))
 
 # Multipliers relative to chat's base free limit (or absolute minimums)
 TIER_SPECS: dict[str, dict[str, Any]] = {
-    "free":  {"msg_mult": 1,  "min_5h_msg": 5,  "art_mult": 1,  "label": "FREE"},
-    "plus":  {"msg_mult": 3,  "min_5h_msg": 12, "art_mult": 2,  "label": "PLUS (x3)"},
-    "pro":   {"msg_mult": 6,  "min_5h_msg": 24, "art_mult": 4,  "label": "PRO (x6)"},
-    "pro10": {"msg_mult": 12, "min_5h_msg": 45, "art_mult": 8,  "label": "PRO10 (x12)"},
-    "max":   {"msg_mult": 20, "min_5h_msg": 80, "art_mult": 15, "label": "MAX (x20)"},
+    "free":  {"msg_mult": 1,  "min_5h_msg": 4,  "art_mult": 1,  "label": "FREE"},
+    "plus":  {"msg_mult": 3,  "min_5h_msg": 8,  "art_mult": 2,  "label": "PLUS (x3)"},
+    "pro":   {"msg_mult": 6,  "min_5h_msg": 16, "art_mult": 4,  "label": "PRO (x6)"},
+    "pro10": {"msg_mult": 12, "min_5h_msg": 28, "art_mult": 8,  "label": "PRO10 (x12)"},
+    "max":   {"msg_mult": 20, "min_5h_msg": 50, "art_mult": 15, "label": "MAX (x20)"},
 }
 TIER_LIMITS = TIER_SPECS  # backward-compatible alias
 
@@ -70,7 +70,7 @@ class QuotaManager:
         cb = await self.db.get_chat_budget_daily(day, chat_id)
         chat_cap = int(chat.get("daily_msg_limit") or 0) + int(cb.get("extra_msg") or 0)
         budget_pct = int((cb["msg_used"] / chat_cap) * 100) if chat_cap > 0 else 0
-        pct_threshold = int(chat.get("dynamic_chat_budget_pct") or 60)
+        pct_threshold = int(chat.get("dynamic_chat_budget_pct") or 55)
         active = (active_users >= threshold) or (chat_cap > 0 and budget_pct >= pct_threshold)
         return active, active_users, budget_pct
 
@@ -82,7 +82,7 @@ class QuotaManager:
         bonus_art: int,
         dynamic_active: bool,
     ) -> tuple[int, int, int]:
-        base_msg = int((chat or {}).get("user_daily_msg_limit") or 8)
+        base_msg = int((chat or {}).get("user_daily_msg_limit") or 10)
         base_art = int((chat or {}).get("user_daily_art_limit") or 2)
         eff_tier = "free" if (dynamic_active and tier != "free") else tier
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
@@ -263,8 +263,8 @@ class QuotaManager:
         top_users = await self.db.get_top_daily_users(day, chat_id, limit=10)
         lines = [
             f"<b>Бюджет чата за {day}:</b>",
-            f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (база/чел: {chat.get('user_daily_msg_limit', 8)})",
-            f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (база/чел: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 25)}с)",
+            f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (база/чел: {chat.get('user_daily_msg_limit', 10)})",
+            f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (база/чел: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 30)}с)",
             f"• Динамический лимит: <b>{'АКТИВЕН ⚠️' if dyn_active else 'спокойно ✅'}</b> ({act_users} чел. за 5ч, бюджет {pct}%)",
         ]
         if top_users:
