@@ -2385,7 +2385,7 @@ function renderChats() {
           </div>
           <div class="ax-grid-2" style="margin-top:var(--spacing-3)">
             <div class="ax-field"><label class="ax-label">Свой текст заглушки при исчерпании лимита</label><input class="ax-input sm" id="cstub_${c.chat_id}" value="${esc(c.limit_stub_text || '')}" placeholder="Пусто = стандартная фраза Славика"></div>
-            <div class="ax-field"><label class="ax-label">Шанс спонтанного сообщения (0.01–0.2)</label><input class="ax-input sm tabular" type="number" step="0.01" min="0" max="1" id="cspch_${c.chat_id}" value="${c.spontaneous_chance ?? 0.03}"></div>
+            <div class="ax-field"><label class="ax-label">Шанс спонтанного сообщения (0–0.2)</label><input class="ax-input sm tabular" type="number" step="0.01" min="0" max="1" id="cspch_${c.chat_id}" value="${c.spontaneous_chance ?? 0}"></div>
           </div>
         </div>
 
@@ -2415,7 +2415,7 @@ function renderChats() {
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbx_${c.chat_id}" ${c.allow_sandbox !== 0 ? 'checked' : ''}> Песочница Python REPL</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbxo_${c.chat_id}" ${c.sandbox_owner_only ? 'checked' : ''}> REPL только владельцу</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="ctypo_${c.chat_id}" ${c.human_typos ? 'checked' : ''}> Живые опечатки</label>
-            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cdel_${c.chat_id}" ${c.allow_deletion_react !== 0 ? 'checked' : ''}> Реакция на удаления</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cdel_${c.chat_id}" ${c.allow_deletion_react ? 'checked' : ''}> Реакция на удаления</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cpro_${c.chat_id}" ${c.allow_proactive ? 'checked' : ''}> Проактивные пинги</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cnsfw_${c.chat_id}" ${c.allow_nsfw ? 'checked' : ''}> NSFW</label>
           </div>

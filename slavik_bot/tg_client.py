@@ -455,12 +455,12 @@ class SlavikUserbot:
                     await self.db.update_chat(
                         int(event.chat_id),
                         enabled=1,
-                        allow_spontaneous=1,
-                        spontaneous_chance=0.05,
+                        allow_spontaneous=0,
+                        spontaneous_chance=0.0,
                         allow_user_save_stickers=1,
                         human_typos=1,
-                        allow_deletion_react=1,
-                        allow_proactive=1,
+                        allow_deletion_react=0,
+                        allow_proactive=0,
                         dynamic_limits_enabled=1,
                     )
                     log.info("Auto-enabled chat %s (%s) because owner added Slavik", event.chat_id, title)
@@ -858,16 +858,22 @@ class SlavikUserbot:
 
         alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
         aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
+        # Don't falsely trigger on common idioms with 'слава' ("слава богу", "дурная слава", etc.)
+        low_for_alias = re.sub(
+            r"(?<![а-яё])(?:слава\s+(?:богу|богам|тебе\s+господи|аллаху|небесам|кпсс|россии|украине|императору|труду|героям)|(?:дурная|добрая|вечная|мировая|былая|сомнительная)\s+слава)(?![а-яё])",
+            " ",
+            low,
+        )
         for al in aliases:
-            if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low):
+            if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
                 return True
 
         if chat.get("allow_spontaneous") and len(low) >= 18:
             try:
-                chance = max(0.0, min(0.5, float(chat.get("spontaneous_chance") or 0.03)))
+                chance = max(0.0, min(0.5, float(chat.get("spontaneous_chance") or 0.0)))
             except (TypeError, ValueError):
-                chance = 0.03
-            if random.random() < chance:
+                chance = 0.0
+            if chance > 0 and random.random() < chance:
                 return True
 
         return False
@@ -877,7 +883,7 @@ class SlavikUserbot:
         if not chat_id or not self.me or not self.client:
             return
         chat = await self.db.get_chat(chat_id)
-        if not chat or not chat.get("enabled") or not chat.get("allow_deletion_react", 1):
+        if not chat or not chat.get("enabled") or not chat.get("allow_deletion_react", 0):
             return
         if not _in_active_hours(chat.get("active_hours", "")):
             return
