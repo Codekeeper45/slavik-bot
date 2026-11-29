@@ -90,31 +90,21 @@ class HybridVectorMemory:
 
         saved = 0
         async with self._index_lock:
-            await self.db.conn.execute("SAVEPOINT vec_batch")
-            try:
-                for it, blob in zip(clean, blobs):
-                    await self.db.upsert_vec_item(
-                        chat_id=it["chat_id"],
-                        thread_id=it["thread_id"],
-                        kind=it["kind"],
-                        ref_id=it["ref_id"],
-                        ts=it["ts"],
-                        author=it["author"],
-                        text=it["text"],
-                        vec_blob=blob,
-                        dim=EMBED_DIM if blob else 0,
-                        commit=False,
-                    )
-                    saved += 1
-                await self.db.conn.execute("RELEASE SAVEPOINT vec_batch")
-                await self.db.conn.commit()
-            except Exception:
-                try:
-                    await self.db.conn.execute("ROLLBACK TO SAVEPOINT vec_batch")
-                    await self.db.conn.execute("RELEASE SAVEPOINT vec_batch")
-                except Exception:
-                    pass
-                raise
+            for it, blob in zip(clean, blobs):
+                await self.db.upsert_vec_item(
+                    chat_id=it["chat_id"],
+                    thread_id=it["thread_id"],
+                    kind=it["kind"],
+                    ref_id=it["ref_id"],
+                    ts=it["ts"],
+                    author=it["author"],
+                    text=it["text"],
+                    vec_blob=blob,
+                    dim=EMBED_DIM if blob else 0,
+                    commit=False,
+                )
+                saved += 1
+            await self.db.conn.commit()
         return saved
 
     async def index_single_message(
@@ -130,6 +120,10 @@ class HybridVectorMemory:
     ) -> None:
         body = f"{text or ''} {media_desc or ''}".strip()
         if len(body) < 4:
+            # Purge any prior indexed text when a message is edited down to a short token like "ok"
+            await self.db._delete_vec_by_query(
+                "chat_id = ? AND kind = 'msg' AND ref_id = ?", [int(chat_id), int(msg_id)], commit=True
+            )
             return
         await self.index_items([{
             "chat_id": chat_id,

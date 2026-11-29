@@ -44,7 +44,7 @@ def _redact_str(s: str, max_len: int = 1200) -> str:
 
 def _sanitize_obj(obj: Any, *, depth: int = 0, max_str: int = 800) -> Any:
     if depth > 4:
-        return _redact_str(repr(obj), max_len=200)
+        return "<max_depth>"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, str):
@@ -209,4 +209,7 @@ def emit_event(event_type: str, **kwargs: Any) -> Optional[dict[str, Any]]:
     t = _DEFAULT_TELEMETRY
     if t is None:
         return None
-    return t.emit(event_type, **kwargs)
+    try:
+        return t.emit(event_type, **kwargs)
+    except Exception:
+        return None

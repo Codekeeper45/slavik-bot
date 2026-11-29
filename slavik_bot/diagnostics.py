@@ -3,6 +3,7 @@ AND Natural Russian Date/Time & Recurring Reminder Parser in UTC+5 (Our #8).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -175,6 +176,7 @@ class DiagnosticsMonitor:
         self._sandbox_errors_ts: deque[float] = deque(maxlen=500)
         self._safety_blocks_ts: deque[float] = deque(maxlen=500)
         self._last_alert_ts: dict[str, float] = {}
+        self._alert_locks: dict[str, asyncio.Lock] = {}
         self._consecutive_llm_errs = 0
         self._last_ok_ts = time.time()
 
@@ -200,14 +202,16 @@ class DiagnosticsMonitor:
         self._safety_blocks_ts.append(time.time())
 
     async def _maybe_alert(self, key: str, msg: str, alert_fn) -> None:
-        now = time.time()
-        if now - self._last_alert_ts.get(key, 0.0) < 1800.0:
-            return
-        try:
-            await alert_fn(f"⚠️ Самодиагностика Славика:\n{msg}")
-            self._last_alert_ts[key] = now
-        except Exception as e:
-            log.debug("Owner DM health alert failed: %s", e)
+        lock = self._alert_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            now = time.time()
+            if now - self._last_alert_ts.get(key, 0.0) < 1800.0:
+                return
+            try:
+                await alert_fn(f"⚠️ Самодиагностика Славика:\n{msg}")
+                self._last_alert_ts[key] = time.time()
+            except Exception as e:
+                log.debug("Owner DM health alert failed: %s", e)
 
     async def record_turn_trace(
         self,

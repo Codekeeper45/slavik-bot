@@ -1179,7 +1179,9 @@ class SlavikUserbot:
                         await self.db.mark_agenda_status(iid, "skipped")
                         continue
                     if not is_explicit and 1 <= hour < 9:
-                        continue  # Respect quiet night hours for unprompted proactive pings
+                        # Defer night proactive items to 09:00 so they never starve explicit reminders in LIMIT 8!
+                        await self.db.reschedule_agenda(iid, now + max(30, (9 - hour) * 60) * 60)
+                        continue
                     if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
                         nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
                         if nxt:
@@ -1303,6 +1305,19 @@ class SlavikUserbot:
         else:
             reply_to_id = rt_hdr.reply_to_msg_id if rt_hdr else None
 
+        try:
+            if await self.commands.try_handle(
+                self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
+            ):
+                return
+        except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
+            await self._handle_chat_access_error(chat_id, chat_title, ae)
+            return
+
+        if not chat.get("enabled") and not (is_dm and is_owner):
+            return
+
+        # Telemetry strictly AFTER chat-enabled privacy gate so disabled/private chats are NEVER logged!
         emit_event(
             "incoming_msg",
             chat_id=chat_id,
@@ -1319,18 +1334,6 @@ class SlavikUserbot:
             },
             echo_info=False,
         )
-
-        try:
-            if await self.commands.try_handle(
-                self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
-            ):
-                return
-        except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-            await self._handle_chat_access_error(chat_id, chat_title, ae)
-            return
-
-        if not chat.get("enabled") and not (is_dm and is_owner):
-            return
 
         quote_text = (getattr(event.reply_to, "quote_text", None) or "").strip() if event.reply_to else ""
         stored_text = self._format_forwarded_text(event.message, text)

@@ -56,6 +56,8 @@ class LivingEngine:
         self.daily_dir.mkdir(parents=True, exist_ok=True)
         self._cached_day: str = ""
         self._cached_daily: Optional[dict[str, Any]] = None
+        self._fallback_daily: Optional[dict[str, Any]] = None
+        self._fallback_until: float = 0.0
         self._last_delete_react: dict[int, float] = {}
         self._daily_lock = asyncio.Lock()
 
@@ -105,11 +107,15 @@ class LivingEngine:
         day_str, _, weekday = self._today_local()
         if self._cached_day == day_str and self._cached_daily:
             return self._cached_daily
+        if self._fallback_daily and self._fallback_daily.get("date") == day_str and time.time() < self._fallback_until:
+            return self._fallback_daily
 
         async with self._daily_lock:
             day_str, _, weekday = self._today_local()
             if self._cached_day == day_str and self._cached_daily:
                 return self._cached_daily
+            if self._fallback_daily and self._fallback_daily.get("date") == day_str and time.time() < self._fallback_until:
+                return self._fallback_daily
 
             fp = self.daily_dir / f"{day_str}.json"
             if fp.is_file():
@@ -203,6 +209,12 @@ class LivingEngine:
                     pass
                 self._cached_day = day_str
                 self._cached_daily = dl
+                self._fallback_daily = None
+                self._fallback_until = 0.0
+            else:
+                # Short in-memory backoff so concurrent callers don't hammer a failing LLM back-to-back
+                self._fallback_daily = dl
+                self._fallback_until = time.time() + 600.0
             return dl
 
     def format_daily_life_hint(self, dl: dict[str, Any]) -> str:
@@ -230,11 +242,9 @@ class LivingEngine:
     # ---- Memory Palace Retrieval ----
     async def recall_palace(self, chat_id: int, incoming_text: str, limit: int = 5, thread_id: int = 0) -> list[dict[str, Any]]:
         kws = extract_keywords(incoming_text, limit=10)
-        rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=80)
+        rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=80, thread_id=thread_id)
         if not rows:
             return []
-        if thread_id:
-            rows = [r for r in rows if int(r.get("thread_id") or 0) in (0, int(thread_id))]
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
             hay = f"{r['hall']} {r['room']} {r['quote']} {r['keywords']}".lower()

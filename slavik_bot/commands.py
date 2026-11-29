@@ -193,9 +193,11 @@ class CommandHandler:
                 self._schedule_auto_delete(client, chat_id, sent_ids, delay_sec=auto_delete_sec)
         return sent_ids
 
-    async def handle_save_sticker(self, client: TelegramClient, event, sender_id: int) -> bool:
+    async def handle_save_sticker(
+        self, client: TelegramClient, event, sender_id: int, *, is_owner: Optional[bool] = None
+    ) -> bool:
         chat = await self.db.get_chat(event.chat_id) or {}
-        is_owner = sender_id == self.settings.owner_id
+        is_owner = (sender_id == self.settings.owner_id) if is_owner is None else bool(is_owner)
         if not is_owner and not chat.get("allow_user_save_stickers", 0):
             await self.sender.send_burst(
                 client, event.chat_id, "В этом чате сохранять стикеры в базу может только Owner",
@@ -262,9 +264,11 @@ class CommandHandler:
         )
         return True
 
-    async def handle_save_media_vault(self, client: TelegramClient, event, sender_id: int, raw: str) -> bool:
+    async def handle_save_media_vault(
+        self, client: TelegramClient, event, sender_id: int, raw: str, *, is_owner: Optional[bool] = None
+    ) -> bool:
         chat = await self.db.get_chat(event.chat_id) or {}
-        is_owner = sender_id == self.settings.owner_id
+        is_owner = (sender_id == self.settings.owner_id) if is_owner is None else bool(is_owner)
         if not is_owner and not chat.get("allow_user_save_stickers", 0):
             await self.sender.send_burst(
                 client, event.chat_id, "В этом чате сохранять медиа в сейф может только Owner",
@@ -510,9 +514,10 @@ class CommandHandler:
         sender_name: str,
         is_dm: bool,
         show_chat_on_empty: bool = False,
+        is_owner: Optional[bool] = None,
     ) -> bool:
         chat_id = event.chat_id
-        is_owner = sender_id == self.settings.owner_id
+        is_owner = (sender_id == self.settings.owner_id) if is_owner is None else bool(is_owner)
         op, val = self._parse_limit_op(args)
 
         async def _reply(msg: str) -> None:
@@ -807,14 +812,14 @@ class CommandHandler:
             r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+этот|\s+себе)?\s+стикер",
             low,
         ):
-            return await self.handle_save_sticker(client, event, sender_id)
+            return await self.handle_save_sticker(client, event, sender_id, is_owner=is_owner)
 
         # 1b. Natural universal media vault save command (strictly addressed to Slavik)
         if event.is_reply and re.search(
             r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф)",
             low,
         ):
-            return await self.handle_save_media_vault(client, event, sender_id, raw)
+            return await self.handle_save_media_vault(client, event, sender_id, raw, is_owner=is_owner)
 
         # 1c. Natural fast self-message delete on reply: "славик удали" / "славик удали это" / "славик сотри"
         if event.is_reply and re.fullmatch(
@@ -1403,10 +1408,10 @@ class CommandHandler:
             return True
 
         if cmd in ("сллимит", "sllimit"):
-            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=False)
+            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=False, is_owner=is_owner)
 
         if cmd in ("сллимиты", "sllimits"):
-            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=True)
+            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=True, is_owner=is_owner)
 
         if cmd in ("слчатлимит", "slchatlimit"):
             if not is_owner:
@@ -1972,6 +1977,19 @@ class CommandHandler:
                 cur = await self.db.get_chat(chat_id) or {}
                 g_mdl = await self.db.get_setting("chat_model", self.settings.default_chat_model)
                 cur_chat_mdl = (cur.get("model_override") or "").strip()
+
+                # Handle fast local reset BEFORE network catalog fetch so reset works even if proxy is down!
+                if len(args) == 2 and args[1].strip().lower() in ("default", "reset", "сброс"):
+                    await self.db.update_chat(chat_id, model_override="")
+                    emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"model_override": ""})
+                    await reply_html(f"Сбросил модель чата на глобальную: <code>{esc_html(g_mdl)}</code>")
+                    return True
+
+                is_global_set = len(args) >= 2 and args[1].strip().lower() in ("global", "глобал", "все", "all") and len(args) >= 3
+                if len(args) == 2 and args[1].strip().lower() in ("global", "глобал"):
+                    await reply_html("Укажи модель для глобальной смены, например: <code>/славик model global 1</code> или <code>/славик model global glm-5.3-flash</code>")
+                    return True
+
                 all_models = await self.llm.list_models()
                 og_models = [m for m in all_models if m.startswith("opencode-go/")]
                 cp_models = [m for m in all_models if not m.startswith("opencode-go/")]
@@ -2005,16 +2023,9 @@ class CommandHandler:
                     await reply_html("\n".join(lines) + f"\n<blockquote expandable>{chr(10).join(body_m)}</blockquote>", auto_delete_sec=0.0)
                     return True
 
-                is_global_set = args[1].lower() in ("global", "глобал", "все", "all")
-                raw_req = (args[2] if (is_global_set and len(args) >= 3) else args[1]).strip()[:140]
+                raw_req = (args[2] if is_global_set else args[1]).strip()[:140]
                 if not raw_req:
                     await reply_html("Укажи модель, например: <code>/славик model global glm-5.3-flash</code>")
-                    return True
-
-                if raw_req.lower() in ("default", "reset", "сброс") and not is_global_set:
-                    await self.db.update_chat(chat_id, model_override="")
-                    emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"model_override": ""})
-                    await reply_html(f"Сбросил модель чата на глобальную: <code>{esc_html(g_mdl)}</code>")
                     return True
 
                 chosen = ""

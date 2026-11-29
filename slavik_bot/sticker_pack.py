@@ -381,9 +381,10 @@ class SlavikStickerPackManager:
                             chosen_short = m_url.group(1)
                             break
                         low_sh = last_sh_resp.lower()
-                        if any(k in low_sh for k in ("kaboom", "published", "опубликован", "ready")):
-                            chosen_short = cand
-                            break
+                        if not any(bad in low_sh for bad in ("sorry", "already", "taken", "invalid", "unacceptable", "занят", "недопуст")):
+                            if any(k in low_sh for k in ("kaboom", "published", "опубликован")):
+                                chosen_short = cand
+                                break
                     if not chosen_short:
                         emit_event(
                             "sticker_pack", ok=False,

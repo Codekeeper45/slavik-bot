@@ -433,11 +433,18 @@ class Database:
                 if r and int(r["fts_cnt"]) != int(r["idx_cnt"]):
                     needs_rebuild = True
             if needs_rebuild:
-                await self.conn.execute("DELETE FROM vec_fts")
-                await self.conn.execute(
-                    "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) "
-                    "SELECT id, text, author, id, chat_id, kind FROM vec_index"
-                )
+                await self.conn.execute("SAVEPOINT fts_sync")
+                try:
+                    await self.conn.execute("DELETE FROM vec_fts")
+                    await self.conn.execute(
+                        "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) "
+                        "SELECT id, text, author, id, chat_id, kind FROM vec_index"
+                    )
+                    await self.conn.execute("RELEASE SAVEPOINT fts_sync")
+                except Exception:
+                    await self.conn.execute("ROLLBACK TO SAVEPOINT fts_sync")
+                    await self.conn.execute("RELEASE SAVEPOINT fts_sync")
+                    raise
         except Exception:
             pass
 
@@ -476,9 +483,11 @@ class Database:
 
     # ---- Chats ----
     async def upsert_chat(
-        self, chat_id: int, title: str = "", username: str = "", chat_type: str = "group"
+        self, chat_id: int, title: str = "", username: str = "", chat_type: str = ""
     ) -> dict[str, Any]:
         now = time.time()
+        ins_type = chat_type or "group"
+        upd_type = chat_type or ""
         await self.conn.execute(
             """
             INSERT INTO chats(chat_id, title, username, chat_type, updated_at)
@@ -486,10 +495,10 @@ class Database:
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chats.title END,
                 username = CASE WHEN excluded.username != '' THEN excluded.username ELSE chats.username END,
-                chat_type = CASE WHEN excluded.chat_type != '' THEN excluded.chat_type ELSE chats.chat_type END,
+                chat_type = CASE WHEN ? != '' THEN ? ELSE chats.chat_type END,
                 updated_at = excluded.updated_at
             """,
-            (chat_id, title or "", username or "", chat_type or "group", now),
+            (chat_id, title or "", username or "", ins_type, now, upd_type, upd_type),
         )
         await self.conn.commit()
         return await self.get_chat(chat_id)
@@ -574,14 +583,32 @@ class Database:
             ),
         )
         if msg_id % 100 == 0:
-            await self.conn.execute(
+            pcur = await self.conn.execute(
                 """
-                DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
+                SELECT msg_id FROM messages WHERE chat_id = ? AND id NOT IN (
                     SELECT id FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?
                 )
                 """,
                 (chat_id, chat_id, max_keep),
             )
+            pruned_mids = [int(r["msg_id"]) for r in await pcur.fetchall()]
+            if pruned_mids:
+                await self.conn.execute(
+                    """
+                    DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
+                        SELECT id FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?
+                    )
+                    """,
+                    (chat_id, chat_id, max_keep),
+                )
+                for i in range(0, len(pruned_mids), 400):
+                    chunk = pruned_mids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    await self._delete_vec_by_query(
+                        f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph})",
+                        [int(chat_id), *chunk],
+                        commit=False,
+                    )
         if commit:
             await self.conn.commit()
 
@@ -1712,12 +1739,20 @@ class Database:
             return False
         return (await cur.fetchone()) is not None
 
-    async def list_palace_drawers(self, chat_id: Optional[int] = None, limit: int = 80) -> list[dict[str, Any]]:
+    async def list_palace_drawers(
+        self, chat_id: Optional[int] = None, limit: int = 80, thread_id: int = 0
+    ) -> list[dict[str, Any]]:
         if chat_id is not None:
-            cur = await self.conn.execute(
-                "SELECT * FROM memory_palace WHERE chat_id IN (?, 0) ORDER BY salience DESC, id DESC LIMIT ?",
-                (chat_id, limit),
-            )
+            if int(thread_id or 0) > 0:
+                cur = await self.conn.execute(
+                    "SELECT * FROM memory_palace WHERE chat_id IN (?, 0) AND thread_id IN (0, ?) ORDER BY salience DESC, id DESC LIMIT ?",
+                    (chat_id, int(thread_id), limit),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "SELECT * FROM memory_palace WHERE chat_id IN (?, 0) ORDER BY salience DESC, id DESC LIMIT ?",
+                    (chat_id, limit),
+                )
         else:
             cur = await self.conn.execute("SELECT * FROM memory_palace ORDER BY salience DESC, id DESC LIMIT ?", (limit,))
         return [dict(r) for r in await cur.fetchall()]
