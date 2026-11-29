@@ -436,6 +436,53 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert SlavikUserbot._clean_final_text(leaked) == ""
         print(f"[PASS] LIVE Pinterest ({len(p_live['pins'])} pins) + Nested Quote Fix + Anti-Duplicate + NSFW 'член' Fix + DSML Strip")
 
+        # 17. Clickable Telegram multi-message links + web source citations + auto-collapsible long quotes!
+        from telethon.tl.types import MessageEntityTextUrl
+        from slavik_bot.burst_sender import build_tg_msg_url, render_telegram_html
+
+        assert build_tg_msg_url(-1001000001504, 733119, "TosterScriptChat") == "https://t.me/TosterScriptChat/733119"
+        assert build_tg_msg_url(-1001000001526, 1780, "") == "https://t.me/c/1000001526/1780"
+
+        # Real-world long Toster riddle roundup (#733119 style) with multiple msg links + web link + inner quote!
+        long_md = (
+            "Так, собрал все угадайки, что были в «Тостере»:\n\n"
+            "1. **[Шипы-угадайка от владельца](#691906)** (#691908) — «Угадайте кто и кто».\n"
+            "Ответ: Дипсик и Арель ([угадала Mila](msg:691911)).\n\n"
+            "2. **Колобки от Чесс Леди** — #689700, ответ: смена голоса (#689701).\n\n"
+            "3. **Угадайка про сервера** — #706118.\n"
+            "> Великие Американские Сервера легли\n\n"
+            "4. **От Арсения** — #733025, ответ: тёплая палитра (#733071).\n\n"
+            "5. **Источник и доки:** см. [Документация Telegram](https://core.telegram.org/api/entities) и [Habr](https://habr.com/ru/articles/1/).\n"
+            "И дополнительно #675521 с разбором всех моделей и стилей чата, чтобы было удобно кликать по истории."
+        )
+        html_long, pm_long = render_telegram_html(
+            long_md, chat_id=-1001000001504, chat_username="TosterScriptChat", auto_collapse=True
+        )
+        assert pm_long == "html" and "<blockquote expandable>" in html_long
+        plain_l, ents_l = tl_html.parse(html_long)
+        bqs = [e for e in ents_l if isinstance(e, MessageEntityBlockquote) and getattr(e, "collapsed", False)]
+        urls = [e.url for e in ents_l if isinstance(e, MessageEntityTextUrl)]
+        assert len(bqs) == 1, f"Expected 1 collapsed blockquote, got {len(bqs)}"
+        assert plain_l.startswith("Так, собрал все угадайки"), f"Lead line should stay outside quote: {plain_l[:60]!r}"
+        for expected_u in (
+            "https://t.me/TosterScriptChat/691906",
+            "https://t.me/TosterScriptChat/691908",
+            "https://t.me/TosterScriptChat/691911",
+            "https://t.me/TosterScriptChat/689700",
+            "https://t.me/TosterScriptChat/733071",
+            "https://core.telegram.org/api/entities",
+            "https://habr.com/ru/articles/1/",
+        ):
+            assert expected_u in urls, f"Missing clickable URL {expected_u} in {urls}"
+
+        # Short message MUST NOT auto-collapse!
+        short_html, _ = render_telegram_html(
+            "Глянь [это сообщение](#1780) и [источник](https://example.com/a)",
+            chat_id=-1001000001526, chat_username="", auto_collapse=True,
+        )
+        assert "<blockquote" not in short_html and "https://t.me/c/1000001526/1780" in short_html
+        print(f"[PASS] Multi-message & web clickable citations ({len(urls)} TextUrl entities) + auto-collapsed <blockquote expandable>!")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())
