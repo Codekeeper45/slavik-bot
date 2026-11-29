@@ -49,6 +49,9 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
         return []
     # Never split if it contains fenced code blocks or long structured reports
     if not burst_enabled or "```" in raw or len(raw) > 900:
+        # Clean stray burst separators (||) outside code blocks so they never leak into single long messages
+        segs = re.split(r"(```.*?```)", raw, flags=re.S)
+        raw = "".join(seg if seg.startswith("```") else re.sub(r"\s*\|\|\s*", "\n\n", seg) for seg in segs)
         return _split_long(raw)
 
     if "||" in raw:
@@ -138,47 +141,129 @@ def parse_chunk_quote(
     return body, int(target_id), (exact_q or None), offset
 
 
-def render_inline_blockquotes(text: str) -> tuple[str, Optional[str]]:
-    """Convert Markdown `> quote` lines or `<blockquote>...</blockquote>` to safe Telegram HTML."""
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<![\w])__(?=\S)(.+?)(?<=\S)__(?![\w])")
+_MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<![\w\*])\*(?=\S)([^\*\n]+?)(?<=\S)\*(?![\w\*])")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
+_MD_HR_RE = re.compile(r"^\s*([-\*_])\1{2,}\s*$")
+_MD_BULLET_RE = re.compile(r"^(\s*)[\*\-]\s+(.+)$")
+
+
+def _format_inline_md(escaped_line: str) -> str:
+    """Convert inline Markdown inside already HTML-escaped text (preserving placeholders & math like 3*x)."""
+    s = escaped_line
+    # Links first: [text](https://...)
+    s = _MD_LINK_RE.sub(lambda m: f'<a href="{_html.escape(m.group(2), quote=True)}">{m.group(1)}</a>', s)
+    # Bold **...** and __...__
+    s = _MD_BOLD_STAR_RE.sub(r"<b>\1</b>", s)
+    s = _MD_BOLD_UNDER_RE.sub(r"<b>\1</b>", s)
+    # Strike ~~...~~
+    s = _MD_STRIKE_RE.sub(r"<s>\1</s>", s)
+    # Italic *...* (safe against 3*x math!)
+    s = _MD_ITALIC_STAR_RE.sub(r"<i>\1</i>", s)
+    # Strip any leftover unclosed orphan ** so raw double-stars never leak to Telegram
+    s = s.replace("**", "")
+    return s
+
+
+def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
+    """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists, links)
+    into clean native Telegram HTML with ZERO raw ** or ### leaks."""
     raw = text or ""
-    if "```" in raw:
-        return raw, None
-    has_md_q = bool(re.search(r"(?m)^\s*>\s+\S", raw))
-    has_tag_q = bool(re.search(r"<blockquote[^>]*>.*?</blockquote>", raw, flags=re.S | re.I))
-    if not has_md_q and not has_tag_q:
+    if not raw.strip():
         return raw, None
 
-    if has_tag_q:
-        # Escape everything outside <blockquote> tags, keep clean <blockquote>...</blockquote>
-        parts: list[str] = []
-        pos = 0
-        for m in re.finditer(r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>", raw, flags=re.S | re.I):
-            parts.append(_html.escape(raw[pos : m.start()], quote=False))
-            inner = _html.escape(m.group(1).strip(), quote=False)
-            exp = " expandable" if "expandable" in m.group(0)[:30].lower() else ""
-            parts.append(f"<blockquote{exp}>{inner}</blockquote>")
-            pos = m.end()
-        parts.append(_html.escape(raw[pos:], quote=False))
-        return "".join(parts), "html"
+    placeholders: list[tuple[str, str]] = []
 
-    # Markdown `> ...` line blocks
+    def _stash(html_snippet: str) -> str:
+        key = f"\x00TGPH{len(placeholders)}\x00"
+        placeholders.append((key, html_snippet))
+        return key
+
+    work = raw
+
+    # 1. Preserve explicit <blockquote>...</blockquote> tags
+    def _stash_bq(m: re.Match) -> str:
+        exp = " expandable" if "expandable" in m.group(0)[:30].lower() else ""
+        inner_esc = _format_inline_md(_html.escape(m.group(1).strip(), quote=False))
+        return _stash(f"<blockquote{exp}>{inner_esc}</blockquote>")
+
+    work = re.sub(r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>", _stash_bq, work, flags=re.S | re.I)
+
+    # 2. Protect fenced code blocks (triple backticks)
+    def _stash_fence(m: re.Match) -> str:
+        lang = re.sub(r"[^a-zA-Z0-9_+#.-]", "", (m.group(1) or "").strip())[:24]
+        code_esc = _html.escape(m.group(2).strip("\n"), quote=False)
+        if lang:
+            return _stash(f'<pre><code class="language-{lang}">{code_esc}</code></pre>')
+        return _stash(f"<pre>{code_esc}</pre>")
+
+    work = re.sub(r"```([a-zA-Z0-9_+#.-]*)\n(.*?)```", _stash_fence, work, flags=re.S)
+    work = re.sub(r"```([^`\n]+)```", lambda m: _stash(f"<code>{_html.escape(m.group(1).strip(), quote=False)}</code>"), work)
+
+    # 3. Protect inline `code`
+    work = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{_html.escape(m.group(1), quote=False)}</code>"), work)
+
+    # 4. Line-by-line processing: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
     out_lines: list[str] = []
     q_buf: list[str] = []
 
     def _flush_q() -> None:
         if q_buf:
-            out_lines.append("<blockquote>" + "\n".join(_html.escape(x, quote=False) for x in q_buf) + "</blockquote>")
+            inner = "\n".join(_format_inline_md(_html.escape(x, quote=False)) for x in q_buf)
+            out_lines.append(f"<blockquote>{inner}</blockquote>")
             q_buf.clear()
 
-    for line in raw.splitlines():
+    for line in work.splitlines():
         mq = re.match(r"^\s*>\s?(.*)$", line)
         if mq and (mq.group(1).strip() or q_buf):
             q_buf.append(mq.group(1).strip())
-        else:
-            _flush_q()
-            out_lines.append(_html.escape(line, quote=False))
+            continue
+        _flush_q()
+
+        if _MD_HR_RE.match(line):
+            out_lines.append("———")
+            continue
+
+        mh = _MD_HEADING_RE.match(line)
+        if mh:
+            heading_txt = _format_inline_md(_html.escape(mh.group(1).strip(), quote=False))
+            # Avoid double <b><b>...</b></b> if heading was already bolded
+            heading_txt = re.sub(r"^<b>(.*)</b>$", r"\1", heading_txt)
+            out_lines.append(f"<b>{heading_txt}</b>")
+            continue
+
+        mb = _MD_BULLET_RE.match(line)
+        if mb:
+            indent = mb.group(1)
+            item_txt = _format_inline_md(_html.escape(mb.group(2).strip(), quote=False))
+            out_lines.append(f"{indent}• {item_txt}")
+            continue
+
+        out_lines.append(_format_inline_md(_html.escape(line, quote=False)))
+
     _flush_q()
-    return "\n".join(out_lines), "html"
+    rendered = "\n".join(out_lines)
+
+    # 5. Restore stashed HTML blocks (code / blockquotes)
+    for key, val in placeholders:
+        rendered = rendered.replace(key, val)
+
+    has_tags = bool(re.search(r"</?(?:b|i|s|u|code|pre|a|blockquote)\b", rendered))
+    if not has_tags:
+        # Unescape back to clean plain text if no HTML tags were needed
+        return _html.unescape(rendered), None
+    return rendered, "html"
+
+
+# Backwards-compatible alias
+render_inline_blockquotes = render_telegram_html
+
+
+def strip_html_tags(text: str) -> str:
+    return _html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
 def _extract_sent_msg_id(res) -> Optional[int]:
@@ -335,10 +420,10 @@ class AntiBanSender:
                 if not chunk:
                     continue
                 eff_pm = parse_mode
-                if eff_pm is None:
-                    chunk, eff_pm = render_inline_blockquotes(chunk)
-                if human_typos and burst_enabled and not eff_pm:
+                if human_typos and burst_enabled and eff_pm is None and "```" not in chunk and "http" not in chunk:
                     chunk = maybe_inject_human_typo(chunk)
+                if eff_pm is None:
+                    chunk, eff_pm = render_telegram_html(chunk)
                 await self._wait_rate_limit(chat_id)
                 # Natural typing delay scaled to chunk length
                 typing_sec = min(3.0, max(0.7, len(chunk) * 0.025 + random.uniform(0.25, 0.75)))
@@ -375,7 +460,7 @@ class AntiBanSender:
                     elif r_to and _is_reply_error(e):
                         mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm)
                     elif eff_pm and "ENTIT" in str(e).upper():
-                        mid = await self._send_one_text(client, chat_id, raw_chunk, reply_to=r_to, parse_mode=None)
+                        mid = await self._send_one_text(client, chat_id, strip_html_tags(chunk), reply_to=r_to, parse_mode=None)
                     else:
                         raise
                 if mid:
@@ -396,8 +481,11 @@ class AntiBanSender:
         voice_note: bool = False,
         action: str = "photo",
     ) -> Optional[int]:
-        if caption and len(caption) > 1024:
-            caption = caption[:1020] + "…"
+        cap_pm: Optional[str] = None
+        if caption:
+            if len(caption) > 1024:
+                caption = caption[:1020] + "…"
+            caption, cap_pm = render_telegram_html(caption)
 
         def _factory(rt: Optional[int]):
             async def _do():
@@ -408,7 +496,7 @@ class AntiBanSender:
                     except Exception:
                         pass
                 return await client.send_file(
-                    chat_id, file_obj, caption=caption, reply_to=rt, voice_note=voice_note,
+                    chat_id, file_obj, caption=caption, reply_to=rt, voice_note=voice_note, parse_mode=cap_pm,
                 )
             return _do
 

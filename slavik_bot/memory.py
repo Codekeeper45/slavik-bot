@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from difflib import SequenceMatcher
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
@@ -69,6 +70,110 @@ def merge_facts(existing: list[str], new: list[str], limit: int = 14) -> list[st
     return uniq[-limit:]
 
 
+
+_RU_TO_LAT_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+_RU_CASE_SUFFIXES = (
+    "ами", "ями", "ого", "его", "ому", "ему", "ов", "ев", "ей", "ом", "ем",
+    "ой", "ам", "ям", "ах", "ях", "ую", "юю", "а", "я", "у", "ю", "е", "и", "ы",
+)
+
+
+def ru_to_lat(text: str) -> str:
+    low = (text or "").strip().lower()
+    return "".join(_RU_TO_LAT_MAP.get(ch, ch) for ch in low)
+
+
+def _norm_ident(text: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]+", "", (text or "").strip().lower())
+
+
+def _ru_stems(word: str) -> set[str]:
+    w = _norm_ident(word)
+    out = {w}
+    if not w:
+        return out
+    lat = _norm_ident(ru_to_lat(w))
+    if lat:
+        out.add(lat)
+    if len(w) >= 4:
+        for suf in _RU_CASE_SUFFIXES:
+            if w.endswith(suf) and len(w) - len(suf) >= 3:
+                st = w[: -len(suf)]
+                out.add(st)
+                out.add(_norm_ident(ru_to_lat(st)))
+                break
+    return {x for x in out if len(x) >= 2}
+
+
+def name_match_score(query: str, display_name: str, username: str = "") -> float:
+    """Score how well a Russian/Latin/declined query matches a Telegram display name or @username (0.0..1.0)."""
+    q_raw = (query or "").strip().lstrip("@").lower()
+    if not q_raw:
+        return 0.0
+    dn_raw = (display_name or "").strip().lower()
+    un_raw = (username or "").strip().lstrip("@").lower()
+
+    if un_raw and q_raw == un_raw:
+        return 1.0
+    if dn_raw and q_raw == dn_raw:
+        return 0.99
+
+    q_norm = _norm_ident(q_raw)
+    dn_norm = _norm_ident(dn_raw)
+    un_norm = _norm_ident(un_raw)
+    if not q_norm:
+        return 0.0
+
+    # Direct exact/substring on original text
+    if un_norm and q_norm == un_norm:
+        return 0.98
+    if dn_norm and q_norm == dn_norm:
+        return 0.97
+    if len(q_norm) >= 3:
+        if un_norm and q_norm in un_norm:
+            return 0.92
+        if dn_norm and q_norm in dn_norm:
+            return 0.91
+
+    # Transliterated & Russian case-stemmed matching (e.g., "Ареле"/"Арелю" -> "Arele" / "member01")
+    q_variants = _ru_stems(q_raw)
+    cands: set[str] = set()
+    for src_s in (dn_raw, un_raw):
+        if not src_s:
+            continue
+        cands.add(_norm_ident(src_s))
+        cands.add(_norm_ident(ru_to_lat(src_s)))
+        for tok in re.split(r"[\s_\-.]+", src_s):
+            nt = _norm_ident(tok)
+            if len(nt) >= 2:
+                cands.add(nt)
+                cands.add(_norm_ident(ru_to_lat(nt)))
+    cands.discard("")
+
+    best = 0.0
+    for qv in q_variants:
+        for cv in cands:
+            if qv == cv:
+                return 0.94
+            if len(qv) >= 3 and (cv.startswith(qv) or qv.startswith(cv)):
+                # Prefix match like "avel" <-> "arele" or "arele" <-> "member01"
+                ratio = min(len(qv), len(cv)) / max(len(qv), len(cv))
+                best = max(best, 0.82 + 0.10 * ratio)
+            elif len(qv) >= 4 and (qv in cv or cv in qv):
+                best = max(best, 0.80)
+            elif len(qv) >= 3 and len(cv) >= 3:
+                sim = SequenceMatcher(None, qv, cv).ratio()
+                if sim >= 0.72:
+                    best = max(best, round(sim * 0.92, 4))
+    return round(best, 4)
+
+
 def format_history_lines(
     messages: list[dict[str, Any]], char_budget: int = 28000, owner_id: Optional[int] = None
 ) -> list[str]:
@@ -78,7 +183,7 @@ def format_history_lines(
     lines: list[str] = []
     total = 0
     for m in reversed(messages):
-        dt = datetime.fromtimestamp(m["ts"], TZ_LOCAL).strftime("%H:%M")
+        dt = datetime.fromtimestamp(m["ts"], TZ_LOCAL).strftime("%d.%m %H:%M")
         if m["is_bot"]:
             who = "Славик (ты)"
         else:

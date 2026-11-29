@@ -264,9 +264,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.patch("/api/chats/{chat_id}", dependencies=[Depends(require_auth)])
     async def patch_chat(chat_id: int, req: ChatUpdateReq):
+        prev = await db.get_chat(chat_id)
         fields = {k: v for k, v in req.model_dump().items() if v is not None}
         updated = await db.update_chat(chat_id, **fields)
+        if fields.get("enabled") == 1 and not (prev and prev.get("enabled")):
+            bot._spawn_bg(bot.backfill_chat_history(chat_id, limit=150))
         return {"ok": True, "chat": updated}
+
+    @app.post("/api/chats/{chat_id}/backfill", dependencies=[Depends(require_auth)])
+    async def backfill_chat(chat_id: int, limit: int = 200):
+        saved = await bot.backfill_chat_history(chat_id, limit=max(10, min(500, int(limit))))
+        return {"ok": True, "chat_id": chat_id, "saved": saved}
 
     @app.get("/api/chats/{chat_id}/activity", dependencies=[Depends(require_auth)])
     async def chat_activity(chat_id: int):

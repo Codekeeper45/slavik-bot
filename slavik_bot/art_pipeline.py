@@ -18,6 +18,7 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
 from .llm import LLMClient, is_nsfw_prompt
+from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 
 log = logging.getLogger("slavik.art")
@@ -103,6 +104,125 @@ class ArtPipeline:
             pass
         return None
 
+    async def _get_chat_roster(self, client: TelegramClient, chat_id: int, limit: int = 25) -> list[dict[str, Any]]:
+        """Collect active participants of THIS chat (recent messages + live Telegram members)."""
+        roster: dict[int, dict[str, Any]] = {}
+        try:
+            recent = await self.db.get_recent_messages(chat_id, limit=250)
+            for m in reversed(recent):
+                uid = int(m.get("sender_id") or 0)
+                if uid <= 0 or uid in roster:
+                    continue
+                roster[uid] = {
+                    "user_id": uid,
+                    "name": (m.get("sender_name") or str(uid))[:64],
+                    "username": (m.get("sender_username") or "")[:40],
+                    "is_bot": bool(m.get("is_bot")),
+                }
+                if len(roster) >= limit:
+                    break
+        except Exception:
+            pass
+        if len(roster) < limit:
+            try:
+                parts = await client.get_participants(chat_id, limit=min(60, limit * 2))
+                for u in (parts or []):
+                    uid = int(getattr(u, "id", 0) or 0)
+                    if uid <= 0 or uid in roster:
+                        continue
+                    fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip() or str(uid)
+                    roster[uid] = {
+                        "user_id": uid,
+                        "name": fn[:64],
+                        "username": (getattr(u, "username", "") or "")[:40],
+                        "is_bot": bool(getattr(u, "bot", False)),
+                    }
+                    if len(roster) >= limit:
+                        break
+            except Exception:
+                pass
+        return list(roster.values())
+
+    async def resolve_participant_in_chat(
+        self, client: TelegramClient, chat_id: int, query: str
+    ) -> Optional[tuple[int, str, str]]:
+        """Resolve a participant name / Cyrillic transliteration / Russian declension / @username in THIS chat."""
+        q = (query or "").strip()
+        if not q:
+            return None
+
+        # Self check ("Славик", "Slavik")
+        q_low = q.lstrip("@").lower()
+        if q_low in ("славик", "славика", "славику", "slavik", "slavik_userbot", "тебя", "твоя ава", "твою аву", "себя"):
+            try:
+                me = await client.get_me()
+                if me:
+                    fn = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip() or "Славик"
+                    return int(me.id), fn, (getattr(me, "username", "") or "")
+            except Exception:
+                pass
+
+        best_score = 0.0
+        best_hit: Optional[tuple[int, str, str]] = None
+
+        def _consider(uid: int, name: str, uname: str) -> None:
+            nonlocal best_score, best_hit
+            if uid <= 0:
+                return
+            sc = name_match_score(q, name, uname)
+            if sc > best_score:
+                best_score = sc
+                best_hit = (uid, name or str(uid), uname or "")
+
+        # 1. Recent messages in THIS chat (fast & exact!)
+        try:
+            recent = await self.db.get_recent_messages(chat_id, limit=300)
+            seen: set[int] = set()
+            for m in reversed(recent):
+                uid = int(m.get("sender_id") or 0)
+                if uid <= 0 or uid in seen:
+                    continue
+                seen.add(uid)
+                _consider(uid, m.get("sender_name") or "", m.get("sender_username") or "")
+            if best_score >= 0.86 and best_hit:
+                return best_hit
+        except Exception:
+            pass
+
+        # 2. Live Telegram participants in THIS chat (original + transliterated search + full top-120 scan)
+        try:
+            tried_queries = []
+            for sq in (q.lstrip("@"), ru_to_lat(q.lstrip("@"))):
+                sq = sq.strip()
+                if sq and sq not in tried_queries:
+                    tried_queries.append(sq)
+            for sq in tried_queries:
+                parts = await client.get_participants(chat_id, search=sq, limit=15)
+                for u in (parts or []):
+                    uid = int(getattr(u, "id", 0) or 0)
+                    fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+                    _consider(uid, fn, getattr(u, "username", "") or "")
+            if best_score < 0.80:
+                parts_all = await client.get_participants(chat_id, limit=120)
+                for u in (parts_all or []):
+                    uid = int(getattr(u, "id", 0) or 0)
+                    fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+                    _consider(uid, fn, getattr(u, "username", "") or "")
+        except Exception:
+            pass
+
+        if best_score >= 0.72 and best_hit:
+            return best_hit
+
+        # 3. Fallback: user_dossiers
+        try:
+            d = await self.db.find_dossier_by_name(q)
+            if d:
+                return int(d["user_id"]), d.get("display_name") or q, d.get("username") or ""
+        except Exception:
+            pass
+        return None
+
     async def _fetch_web_ref_images(self, public_subject: str, limit: int = 2) -> list[tuple[bytes, str]]:
         """Privacy-sanitized public web reference search via Tavily (never passes private chat lore)."""
         q = re.sub(r"@[A-Za-z0-9_]+", "", public_subject or "").strip()
@@ -145,6 +265,7 @@ class ArtPipeline:
         chat: dict[str, Any],
         sender_name: str,
         lore_titles: list[str],
+        roster_lines: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -165,8 +286,10 @@ class ArtPipeline:
             '"fandom_queries": ["..."], '
             '"web_ref_query": ""}\n'
             "ПРАВИЛА:\n"
-            "- Если просят «нарисуй меня / со мной» -> include_sender_avatar=true.\n"
-            "- Если упомянуты участники чата -> добавь их имена в participant_names.\n"
+            "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true.\n"
+            "- Если упомянуты участники чата (даже кириллицей или в падеже, напр. «про ареле», «с авой стрелка», «оунер») -> ОБЯЗАТЕЛЬНО сопоставь их со списком участников чата и добавь точные имена в participant_names!\n"
+            "- Если просят мем/комикс с конкретными надписями, репликами, вопросами или диалогом — ОБЯЗАТЕЛЬНО включи этот текст/надписи прямо в prompt (в кавычках, чётким читаемым шрифтом на русском языке).\n"
+            "- Если будут переданы аватарки участников — явно укажи в prompt сохранить узнаваемую внешность/персонажа с приложенной референс-аватарки.\n"
             "- Если упомянуты персонажи из фандома чата -> добавь в fandom_queries.\n"
             "- Если нужен внешний каноничный персонаж (из аниме/игр/фильмов, НЕ из приватного чата) -> укажи короткий публичный запрос на английском в web_ref_query, иначе пустая строка.\n"
             + ("" if allow_nsfw else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести.\n")
@@ -174,6 +297,7 @@ class ArtPipeline:
         )
         user_msg = (
             f"Автор запроса: {sender_name}\n"
+            f"Активные участники этого чата: {', '.join((roster_lines or [])[:25]) or 'неизвестно'}\n"
             f"Доступные карточки фандома: {', '.join(lore_titles[:20]) or 'нет'}\n"
             f"Запрос: {raw_request}"
         )
@@ -296,10 +420,15 @@ class ArtPipeline:
                 raise ValueError("Запрос заблокирован NSFW-фильтром этого чата")
 
             lore_rows = await self.db.list_lore()
+            roster = await self._get_chat_roster(client, job.chat_id, limit=25)
+            roster_lines = [
+                f"{r['name']}{(' (@' + r['username'] + ')') if r.get('username') else ''}"
+                for r in roster
+            ]
             plan: dict[str, Any]
             if use_prompt_master:
                 plan = await self.run_prompt_master(
-                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows]
+                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows], roster_lines=roster_lines
                 )
             else:
                 style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -314,6 +443,7 @@ class ArtPipeline:
 
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
             ref_images: list[tuple[bytes, str]] = []
+            ref_labels: list[str] = []
             seen_uids: set[int] = set()
 
             # 1. Sender avatar
@@ -321,17 +451,38 @@ class ArtPipeline:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
                     ref_images.append(av)
+                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
                     seen_uids.add(job.user_id)
 
-            # 2. Mentioned chat participants' avatars
-            all_pnames = list(dict.fromkeys((plan.get("participant_names") or []) + participant_names))
+            # 2. Mentioned chat participants' avatars (supports Cyrillic translit, Russian declensions & live Telegram roster!)
+            all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
+
+            # Auto-detect mentioned roster members in raw_request if prompt explicitly mentions avatars/memes about someone
+            if len(all_pnames) < 4:
+                req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{3,}", job.raw_request or "")
+                for r_item in roster:
+                    if int(r_item["user_id"]) in seen_uids:
+                        continue
+                    for tok in req_tokens:
+                        if tok.lower() in ("славик", "славика", "мем", "арт", "аву", "авой", "аватар", "аватарку", "про", "его", "него", "вопросы", "нужно", "сказать", "нарисуй", "сгенерируй"):
+                            continue
+                        if name_match_score(tok, r_item["name"], r_item.get("username") or "") >= 0.82:
+                            if r_item["name"] not in all_pnames:
+                                all_pnames.append(r_item["name"])
+                            break
+
             for pname in all_pnames[:4]:
-                d = await self.db.find_dossier_by_name(str(pname))
-                if d and int(d["user_id"]) not in seen_uids:
-                    av = await self._fetch_avatar(client, int(d["user_id"]))
+                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
+                if resolved and int(resolved[0]) not in seen_uids:
+                    uid_r, name_r, _ = resolved
+                    av = await self._fetch_avatar(client, uid_r)
                     if av:
                         ref_images.append(av)
-                        seen_uids.add(int(d["user_id"]))
+                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
+                        seen_uids.add(uid_r)
+
+            if ref_labels:
+                prompt = "\n".join(ref_labels) + "\n\n" + prompt
 
             # 2b. Explicit chat message image refs (ref_msg_ids)
             for mid in (ref_msg_ids or [])[:3]:

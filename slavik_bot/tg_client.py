@@ -109,7 +109,16 @@ class SlavikUserbot:
         self.living = LivingEngine(db, llm, settings.db_path.parent, settings.default_aux_model)
         self.started_at = time.time()
         self.commands = CommandHandler(
-            db, llm, self.memory, self.quotas, self.sender, self.art, self.fish, settings, self.started_at
+            db,
+            llm,
+            self.memory,
+            self.quotas,
+            self.sender,
+            self.art,
+            self.fish,
+            settings,
+            self.started_at,
+            on_chat_enabled=lambda cid: self._spawn_bg(self.backfill_chat_history(int(cid), limit=150)),
         )
 
         self.client: Optional[TelegramClient] = None
@@ -254,6 +263,28 @@ class SlavikUserbot:
             "user": {"id": self.me.id, "first_name": self.me.first_name, "username": self.me.username},
         }
 
+    async def backfill_chat_history(self, chat_id: int, limit: int = 150) -> int:
+        """Pull recent history directly from Telegram into local DB when joining/enabling a chat."""
+        if not self.client or not self.authorized:
+            return 0
+        saved = 0
+        try:
+            lim = max(10, min(500, int(limit or 150)))
+            msgs = list(await self.client.get_messages(chat_id, limit=lim) or [])
+            for m in reversed(msgs):
+                if not m:
+                    continue
+                if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
+                    continue
+                if await self.db.get_message_by_id(chat_id, int(m.id)):
+                    continue
+                await self._cache_single_message(m, chat_id, {"chat_id": chat_id}, describe_media=False)
+                saved += 1
+            log.info("Backfilled %d recent messages for chat=%s", saved, chat_id)
+        except Exception as e:
+            log.warning("backfill_chat_history failed chat=%s: %s", chat_id, e)
+        return saved
+
     async def sync_dialogs(self, limit: int = 80) -> list[dict[str, Any]]:
         if not self.client or not self.authorized:
             return await self.db.list_chats()
@@ -358,6 +389,7 @@ class SlavikUserbot:
                         dynamic_limits_enabled=1,
                     )
                     log.info("Auto-enabled chat %s (%s) because owner added Slavik", event.chat_id, title)
+                    self._spawn_bg(self.backfill_chat_history(int(event.chat_id), limit=150))
             except Exception:
                 log.exception("Unhandled error in on_chat_action")
 
