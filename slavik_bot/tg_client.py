@@ -29,7 +29,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender
+from .burst_sender import AntiBanSender, strip_quote_tags
 from .commands import CommandHandler
 from .config import Settings
 from .db import Database
@@ -939,7 +939,7 @@ class SlavikUserbot:
                     tool_choice="none" if last_step else "auto",
                     temperature=temp,
                     reasoning_effort=effort,
-                    max_tokens=1100,
+                    max_tokens=2600,
                     session_key=f"chat_{chat_id}",
                 )
                 used_model = res.get("model") or model
@@ -972,6 +972,10 @@ class SlavikUserbot:
 
         final_text = self._clean_final_text(final_text)
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
+            quote_lookup = {int(m["msg_id"]): (m.get("text") or "") for m in recent if m.get("msg_id")}
+            quote_lookup[int(msg_id)] = trigger_text or quote_lookup.get(int(msg_id), "")
+            if tgt_for_recall and tgt_for_recall.get("msg_id"):
+                quote_lookup[int(tgt_for_recall["msg_id"])] = tgt_for_recall.get("text") or ""
             sent_ids = await self.sender.send_burst(
                 self.client,
                 chat_id,
@@ -980,9 +984,10 @@ class SlavikUserbot:
                 burst_enabled=bool(persona.get("burst_enabled", 1)),
                 max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
                 human_typos=bool(chat.get("human_typos", 0)),
+                quote_lookup=quote_lookup,
             )
             if sent_ids:
-                await self._save_bot_message(chat_id, sent_ids[-1], final_text, msg_id)
+                await self._save_bot_message(chat_id, sent_ids[-1], strip_quote_tags(final_text), msg_id)
 
         await self.db.log_audit(
             "chat_reply",

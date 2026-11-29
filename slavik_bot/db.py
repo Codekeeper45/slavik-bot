@@ -491,6 +491,25 @@ class Database:
         await self.conn.commit()
         return (cur.rowcount or 0) > 0
 
+    async def delete_messages_by_ids(self, chat_id: int, msg_ids: list[int]) -> int:
+        ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
+        if not ids:
+            return 0
+        ph = ",".join("?" for _ in ids)
+        cur = await self.conn.execute(
+            f"DELETE FROM messages WHERE chat_id = ? AND msg_id IN ({ph})",
+            [chat_id, *ids],
+        )
+        await self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    async def get_recent_bot_messages(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT msg_id, reply_to_msg_id, text, ts FROM messages WHERE chat_id = ? AND is_bot = 1 ORDER BY msg_id DESC LIMIT ?",
+            (chat_id, max(1, min(20, int(limit)))),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def clear_chat_context(self, chat_id: int) -> None:
         await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
         await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
