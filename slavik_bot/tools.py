@@ -250,9 +250,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "Фоново сгенерировать серию из 4 (2x2) или 6 (3x2) стикеров в едином стиле, нарезать в 512x512 WebP и РЕАЛЬНО залить в официальный стикерпак Славика (с проверкой через Telegram API). "
-                "ОБЯЗАТЕЛЬНО ДО вызова собери реальный контекст и референсы: по чату/разделам — get_chat_digest + find_chat_references; по аниме/играм/фандомам — web_search + pinterest и передай ref_urls! "
-                "Оставляй custom_pack_title ПУСТЫМ, чтобы добавлять в основной пак Славика (задавай ТОЛЬКО если явно просят отдельный новый пак)."
+                "Фоново сгенерировать сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле, нарезать в 512x512 WebP и залить в официальный пак Славика. "
+                "ДО вызова собери рефы: по чату — get_chat_digest + find_chat_references; по аниме/играм — web_search + pinterest → ref_urls! "
+                "Оставляй custom_pack_title='' (общий пак Славика), если не просят отдельный пак."
             ),
             "parameters": {
                 "type": "object",
@@ -448,7 +448,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "reply_to_message",
             "description": (
                 "ТОЛЬКО для реплая ДРУГОМУ участнику или на СТАРОЕ #msg_id! НИКОГДА не вызывай для ответа текущему собеседнику "
-                "(обычный текст сам уйдёт ему реплаем). Укажи message_id (число/'replied') или target_user. После вызова верни пустой ответ."
+                "(обычный текст сам уйдёт ему реплаем). Укажи message_id (число/'replied') или target_user."
             ),
             "parameters": {
                 "type": "object",
@@ -458,6 +458,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "text": {"type": "string", "description": "Текст ответа (поддерживает || и [текст](#msg_id))."},
                     "quote_text": {"type": "string", "description": "Точная короткая цитата (3–12 слов) для выделения."},
                 },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_update",
+            "description": "Кинуть 1 короткую живую реплику по ходу ДОЛГОЙ задачи (пока ищешь рефы/копаешь историю/считаешь; макс 1 раз за ход, НЕ для простых ответов!). После неё обязательно доведи задачу до конца.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "Живая фраза ≤160 симв., напр. «Ща копну историю, секунду»."}},
                 "required": ["text"],
             },
         },
@@ -656,16 +668,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "memory_store",
             "description": (
-                "Долговременная память чата: "
-                "user_fact (записать нейтральный факт в досье target), "
-                "note (сохранить мем/правило/договорённость в Лор и Дворец Памяти), "
-                "search (поиск по Лору, досье и сейфу), "
-                "daily_pulse (пульс дня по сегодняшним событиям чата)."
+                "Память чата: user_fact (факт в досье), note (мем/правило в Лор и Дворец Памяти), "
+                "search (поиск по Лору/досье/сейфу), daily_pulse (пульс дня), "
+                "my_trace (твоя цепочка прошлых действий/рефов/промптов в этом чате, чтобы объяснить, почему так вышло)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["user_fact", "note", "search", "daily_pulse"]},
+                    "action": {"type": "string", "enum": ["user_fact", "note", "search", "daily_pulse", "my_trace"]},
                     "target": {"type": "string", "description": "Для user_fact: 'sender', имя, @username или user_id."},
                     "fact": {"type": "string", "description": "Для user_fact: короткий нейтральный факт (до 140 символов)."},
                     "title": {"type": "string", "description": "Для note: заголовок."},
@@ -905,6 +915,8 @@ class ToolContext:
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
+    progress_sent_in_turn: bool = False
+    progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
@@ -3059,7 +3071,8 @@ class ToolExecutor:
             "sent_msg_ids": sent_ids,
             "note": (
                 f"Ответ УЖЕ отправлен ПРЯМЫМ реплаем на сообщение #{target_id}! "
-                "НЕ дублируй текст и НЕ пиши отдельный ответ «Готово, ответил» автору просьбы — просто верни пустой финальный ответ."
+                "НЕ дублируй текст и НЕ пиши роботский отчёт вроде «Ответ отправлен реплаем» — "
+                "верни пустой ответ (или, если просил другой человек, можешь коротко черкнуть ему живое «(готово)»)."
             ),
         }
 
@@ -4644,7 +4657,7 @@ class ToolExecutor:
         if name == "sticker_pack":
             return act == "info"
         if name == "memory_store":
-            return act in ("search", "daily_pulse")
+            return act in ("search", "daily_pulse", "my_trace")
         if name == "reminders":
             return act == "list"
         if name == "chat_game":
@@ -4756,9 +4769,10 @@ class ToolExecutor:
                     "note": "save_memory_note",
                     "search": "search_lore",
                     "daily_pulse": "get_daily_pulse",
+                    "my_trace": "get_my_trace",
                 }
                 if act not in _ms_map:
-                    return "Неизвестное action для memory_store (user_fact|note|search|daily_pulse)."
+                    return "Неизвестное action для memory_store (user_fact|note|search|daily_pulse|my_trace)."
                 name = _ms_map[act]
             elif name == "reminders":
                 act = str(args.get("action") or "").strip().lower()
@@ -5075,6 +5089,43 @@ class ToolExecutor:
                     quote_text=str(args.get("quote_text") or ""),
                 )
                 return json.dumps(res, ensure_ascii=False)
+
+            if name == "chat_update":
+                if c.progress_sent_in_turn:
+                    return "Промежуточная реплика уже отправлена в этом ходе — продолжай задачу и дай итоговый ответ."
+                p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
+                if not p_txt:
+                    return "Ошибка: пустой текст промежуточной реплики."
+                receipts_p = await c.sender.send_burst(
+                    c.client,
+                    c.chat_id,
+                    p_txt,
+                    reply_to=c.msg_id,
+                    burst_enabled=False,
+                    max_burst=1,
+                    human_typos=bool(c.chat.get("human_typos", 0)),
+                    chat_username=str(c.chat.get("username") or ""),
+                    auto_collapse=False,
+                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                    thread_id=c.thread_id,
+                    return_receipts=True,
+                )
+                norm_p = [
+                    rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": p_txt, "reply_to": c.msg_id}
+                    for rc in (receipts_p or [])
+                ]
+                for rc in norm_p:
+                    if rc.get("msg_id"):
+                        await self._record_bot_media(
+                            int(rc["msg_id"]), "", "", caption=str(rc.get("text") or p_txt), reply_to=rc.get("reply_to")
+                        )
+                c.progress_sent_in_turn = True
+                c.progress_texts_in_turn.append(p_txt)
+                emit_event(
+                    "chat_update", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
+                    turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120]},
+                )
+                return "Промежуточная реплика отправлена в чат. Теперь ОБЯЗАТЕЛЬНО доведи задачу до конца и дай итоговый ответ!"
 
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
@@ -5585,6 +5636,27 @@ class ToolExecutor:
             if name == "get_daily_pulse":
                 sm = await c.db.get_summary(c.chat_id)
                 return sm.get("daily_pulse") or await c.memory.build_daily_pulse(c.chat_id)
+
+            if name == "get_my_trace":
+                traces = await c.db.list_turn_traces(limit=15, chat_id=c.chat_id)
+                lines_t: list[str] = []
+                for tr in traces:
+                    t_steps = [s for s in (tr.get("steps") or []) if s.get("tool") not in ("final_answer", "")]
+                    if not t_steps:
+                        continue
+                    dt_s = datetime.fromtimestamp(float(tr.get("ts") or 0), TZ_LOCAL).strftime("%H:%M")
+                    step_txts = []
+                    for s in t_steps[:6]:
+                        tn = str(s.get("tool") or "")
+                        sa = str(s.get("args") or "").replace("\n", " ")[:180]
+                        so = str(s.get("out") or "").replace("\n", " ")[:160]
+                        step_txts.append(f"{tn}({sa})" + (f" → {so}" if so else ""))
+                    lines_t.append(f"[{dt_s} на #{tr.get('trigger_msg_id', 0)}] " + " ; ".join(step_txts))
+                    if len(lines_t) >= 10:
+                        break
+                if not lines_t:
+                    return "В этом чате пока нет записанных цепочек действий."
+                return "Твои последние цепочки действий в этом чате (пересказывай людям простыми словами без тех-названий!):\n" + "\n".join(lines_t)
 
             if name == "get_chat_digest":
                 period = str(args.get("period") or "recent").strip()

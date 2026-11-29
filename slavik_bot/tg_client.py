@@ -1746,6 +1746,11 @@ class SlavikUserbot:
         palace_hits = await self.living.recall_palace(chat_id, recall_query, limit=5, thread_id=thread_id)
 
         active_art_jobs = self.art.get_active_jobs(chat_id)
+        raw_traces = await self.db.list_turn_traces(limit=12, chat_id=chat_id)
+        recent_actions = [
+            tr for tr in raw_traces
+            if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
+        ][:5]
         # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
         dyn_ctx = build_dynamic_context_block(
@@ -1764,6 +1769,7 @@ class SlavikUserbot:
             active_game=active_game,
             meme_hits=meme_hits,
             active_art_jobs=active_art_jobs,
+            recent_actions=recent_actions,
         )
 
         reply_block = ""
@@ -2117,10 +2123,12 @@ class SlavikUserbot:
                                 "ok": tc_ok,
                                 "out_preview": out_s[:400],
                             })
+                    clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:180]
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,
-                        "args": str(raw_args)[:140],
+                        "args": str(raw_args)[:260],
+                        "out": clean_out_tr,
                         "ms": dur_ms,
                         "ok": tc_ok,
                         "out_len": len(out_s),
@@ -2140,28 +2148,25 @@ class SlavikUserbot:
 
         final_text = self._clean_final_text(final_text)
         # Anti-duplicate guard: if reply_to_message or python_repl send_message already sent a message in this turn,
-        # suppress duplicate final_answer OR redundant "Готово, ответил реплаем" meta-ack!
+        # suppress exact duplicates and robotic meta-reports ("*Ответил реплаем*", "Ответ отправлен реплаем"),
+        # while ALLOWING cute human short sign-offs like "(готово)"!
         if final_text and tctx.sent_texts_in_turn:
-            if self._is_duplicate_of_sent(final_text, tctx.sent_texts_in_turn):
-                suppressed_reason = "duplicate_of_tool_sent"
-                log.info("Suppressed duplicate final_answer chat=%s (already sent via send_message/reply_to_message)", chat_id)
+            sup_reason = self._should_suppress_post_reply(
+                final_text,
+                tctx.sent_texts_in_turn,
+                replied_to_trigger=tctx.replied_to_trigger_in_turn,
+                replied_in_turn=tctx.replied_in_turn,
+                replied_to_other=tctx.replied_to_other_in_turn,
+            )
+            if sup_reason:
+                suppressed_reason = sup_reason
+                log.info("Suppressed post-reply final_answer (%s) chat=%s: %r", sup_reason, chat_id, final_text[:90])
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
                 final_text = ""
-            elif tctx.replied_to_trigger_in_turn and len(final_text) <= 360:
-                suppressed_reason = "post_reply_to_trigger_dup"
-                log.info("Suppressed redundant trailing reply after reply_to_message(trigger) chat=%s: %r", chat_id, final_text[:90])
-                emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
-                final_text = ""
-            elif (tctx.replied_in_turn or tctx.replied_to_other_in_turn) and len(final_text) <= 260:
-                ft_low = final_text.lower().strip()
-                if re.search(
-                    r"(?:готов\w*|сделал\w*|сделан\w*|ответил\w*|отправил\w*|отправлен\w*|передал\w*|репла\w*|уш[её]л\w*|ушло|наш[её]л\w*|скинул\w*|done|sent|replied)",
-                    ft_low,
-                ) or (ft_low.startswith(("(", "*")) and len(ft_low) <= 80):
-                    suppressed_reason = "post_reply_meta_ack"
-                    log.info("Suppressed redundant post-reply ack final_answer chat=%s: %r", chat_id, final_text[:80])
-                    emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
-                    final_text = ""
+        if final_text and tctx.progress_texts_in_turn and self._is_duplicate_of_sent(final_text, tctx.progress_texts_in_turn):
+            suppressed_reason = "duplicate_of_progress"
+            emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
+            final_text = ""
         # Suppress redundant short meta-ack after send_voice ("Голосовое улетело...", "Записал войс...")
         if final_text and tctx.sent_voice_in_turn and len(final_text) <= 240 and final_text.count("\n") <= 2:
             if re.search(
@@ -2318,6 +2323,49 @@ class SlavikUserbot:
                     final_answer=final_text,
                 )
             )
+
+    @classmethod
+    def _should_suppress_post_reply(
+        cls,
+        final_text: str,
+        sent_texts: list[str],
+        *,
+        replied_to_trigger: bool = False,
+        replied_in_turn: bool = False,
+        replied_to_other: bool = False,
+    ) -> str:
+        """Suppress exact duplicate text and robotic meta-reports after reply_to_message,
+        while preserving cute short human sign-offs like '(готово)'."""
+        ft = (final_text or "").strip()
+        if not ft:
+            return ""
+        if cls._is_duplicate_of_sent(ft, sent_texts):
+            return "duplicate_of_tool_sent"
+        ft_low = ft.lower()
+        is_robotic_meta = bool(
+            re.search(
+                r"(?:^\*.*(?:ответил|отправил|репла|сообщени)|ответ\s+отправлен|ответил\w*\s+реплаем"
+                r"|реплай\s+(?:на\s+#?\d+\s+)?(?:уш[её]л|отправлен)|прилетел\w*\s+куда\s+надо"
+                r"|пустой\s+ответ|\b(?:sent\s+reply|replied\s+to)\b)",
+                ft_low,
+            )
+        )
+        if is_robotic_meta and len(ft) <= 260:
+            return "post_reply_meta_ack"
+        # Allow cute ultra-short human sign-offs like "(готово)", "готово", "всё, держи" (<=32 chars)
+        is_cute_short = (
+            len(ft) <= 32
+            and not ft.startswith("*")
+            and bool(re.match(r"^\(?\s*(?:готово|вс[её],?\s*готово|держи|сделано|чек\w*|ок)\b", ft_low))
+        )
+        if is_cute_short:
+            return ""
+        if replied_to_trigger and len(ft) <= 360:
+            return "post_reply_to_trigger_dup"
+        if (replied_in_turn or replied_to_other) and len(ft) <= 180:
+            if re.search(r"(?:отправил\w*\s+репла|передал\w*\s+репла|уш[её]л\s+точечно|done|replied)", ft_low):
+                return "post_reply_meta_ack"
+        return ""
 
     @staticmethod
     def _is_duplicate_of_sent(candidate: str, sent_texts: list[str]) -> bool:

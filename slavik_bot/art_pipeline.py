@@ -899,8 +899,10 @@ class ArtPipeline:
                 }
 
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
+            scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
             ref_images: list[tuple[bytes, str]] = []
             ref_labels: list[str] = []
+            ref_sources: list[str] = []
             seen_uids: set[int] = set()
 
             # 1. Sender avatar
@@ -909,6 +911,7 @@ class ArtPipeline:
                 if av:
                     ref_images.append(av)
                     ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
+                    ref_sources.append(f"аватар {job.user_name}")
                     seen_uids.add(job.user_id)
 
             # 2. Mentioned chat participants' avatars (supports Cyrillic translit, Russian declensions & live Telegram roster!)
@@ -944,6 +947,7 @@ class ArtPipeline:
                     if av:
                         ref_images.append(av)
                         ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
+                        ref_sources.append(f"аватар {name_r}")
                         seen_uids.add(uid_r)
 
             if ref_labels:
@@ -966,6 +970,7 @@ class ArtPipeline:
                         sniffed = _sniff_image_mime(raw_m or b"")
                         if raw_m and sniffed and len(raw_m) < 6_000_000:
                             ref_images.append((raw_m, sniffed))
+                            ref_sources.append(f"сообщ.#{int(mid)}")
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
 
@@ -979,6 +984,7 @@ class ArtPipeline:
                     mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
                     if mime_m.startswith("image/"):
                         ref_images.append((p.read_bytes(), mime_m))
+                        ref_sources.append(f"сейф#{int(mv_id)} ({str(item.get('title') or '')[:35]})")
 
             for rurl in (ref_urls or [])[:2]:
                 if len(ref_images) >= 6:
@@ -986,6 +992,7 @@ class ArtPipeline:
                 got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="explicit_ref_url")
                 if got_r:
                     ref_images.append(got_r)
+                    ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
                     prompt = f"Reference image #{len(ref_images)} is a user/Pinterest visual style reference — match its aesthetic/composition!\n" + prompt
 
             for ep in (extra_ref_paths or [])[:3]:
@@ -995,6 +1002,7 @@ class ArtPipeline:
                     p = Path(ep)
                     mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
                     ref_images.append((p.read_bytes(), mime_e))
+                    ref_sources.append(f"файл {p.name}")
 
             # 3. Fandom DB local character reference images
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
@@ -1005,6 +1013,7 @@ class ArtPipeline:
                     raw = Path(ip).read_bytes()
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
+                    ref_sources.append(f"лор ({str(lr.get('title') or '')[:35]})")
 
             # 3b. Auto visual reference hunt across THIS chat's gallery & sticker/photo history via gemini-decision-1!
             if len(ref_images) < 5:
@@ -1015,6 +1024,7 @@ class ArtPipeline:
                     for ar in auto_refs:
                         if ar.get("bytes") and len(ref_images) < 6:
                             ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
+                            ref_sources.append(f"авто-реф чата ({str(ar.get('label') or '')[:45]})")
                             prompt = (
                                 f"Reference image #{len(ref_images)} is a style/subject visual reference found in THIS chat "
                                 f"({ar.get('label', '')[:120]}) — match its relevant style/details where requested.\n"
@@ -1028,7 +1038,9 @@ class ArtPipeline:
             web_refs_on = (await self.db.get_setting("web_refs_enabled", "1")) == "1"
             if web_refs_on and web_q and len(ref_images) < 4:
                 wrefs = await self._fetch_web_ref_images(web_q, limit=1)
-                ref_images.extend(wrefs)
+                if wrefs:
+                    ref_images.extend(wrefs)
+                    ref_sources.append(f"авто-веб ({web_q[:40]})")
 
             job.refs_count = len(ref_images)
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
@@ -1090,8 +1102,12 @@ class ArtPipeline:
                     sent_id = await self.sender.send_file_safe(
                         client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
                     )
+                refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "sticker"
-                mdesc_saved = f"Сгенерированный стикер: {job.raw_request[:180]}"
+                mdesc_saved = (
+                    f"Сгенерированный стикер [рефы: {refs_str}]: "
+                    f"запрос=«{job.raw_request[:170]}» | итоговый промпт=«{scene_prompt[:320]}»"
+                )
             else:
                 ext = "png" if "png" in mime else "jpg"
                 bio = io.BytesIO(img_bytes)
@@ -1099,8 +1115,12 @@ class ArtPipeline:
                 sent_id = await self.sender.send_file_safe(
                     client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
                 )
+                refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "photo"
-                mdesc_saved = f"Сгенерированный арт: {job.raw_request[:180]}"
+                mdesc_saved = (
+                    f"Сгенерированный арт [рефы: {refs_str}]: "
+                    f"запрос=«{job.raw_request[:170]}» | итоговый промпт=«{scene_prompt[:320]}»"
+                )
             if sent_id:
                 try:
                     me = await client.get_me()
@@ -1119,6 +1139,28 @@ class ArtPipeline:
                     )
                 except Exception:
                     pass
+                try:
+                    await self.db.save_turn_trace(
+                        chat_id=job.chat_id,
+                        user_id=job.user_id,
+                        trigger_msg_id=int(reply_to_msg_id or 0),
+                        model=img_model,
+                        steps=[{
+                            "step": 1,
+                            "tool": "art_delivered",
+                            "args": f"msg=#{sent_id} refs=[{refs_str[:160]}]",
+                            "out": f"запрос: {job.raw_request[:120]} | сцена: {scene_prompt[:220]}",
+                            "ms": int((time.monotonic() - t0) * 1000),
+                            "ok": True,
+                            "out_len": len(scene_prompt),
+                        }],
+                        prompt_tokens=0,
+                        cached_tokens=0,
+                        completion_tokens=0,
+                        total_ms=int((time.monotonic() - t0) * 1000),
+                    )
+                except Exception as tr_err:
+                    log.warning("save_turn_trace(art_delivered) failed: %s", tr_err)
                 # Auto-archive generated art/sticker into THIS chat's isolated visual gallery (SFW only)
                 if not allow_nsfw:
                     g_bytes = st_webp if (as_sticker and chat.get("allow_stickers", 1)) else img_bytes
@@ -1454,6 +1496,28 @@ class ArtPipeline:
                     )
             except Exception:
                 pass
+            try:
+                await self.db.save_turn_trace(
+                    chat_id=job.chat_id,
+                    user_id=job.user_id,
+                    trigger_msg_id=int(reply_to_msg_id or 0),
+                    model=img_model,
+                    steps=[{
+                        "step": 1,
+                        "tool": "sticker_set_delivered",
+                        "args": f"count={len(sliced_webps)} refs={job.refs_count} pack={pack_url or 'standalone'}",
+                        "out": f"запрос: {raw_request[:150]} | пак: {pack_title[:60]}",
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "ok": True,
+                        "out_len": len(raw_request),
+                    }],
+                    prompt_tokens=0,
+                    cached_tokens=0,
+                    completion_tokens=0,
+                    total_ms=int((time.monotonic() - t0) * 1000),
+                )
+            except Exception as tr_err:
+                log.warning("save_turn_trace(sticker_set_delivered) failed: %s", tr_err)
 
             # Archive first sticker of set to THIS chat's visual gallery
             if not allow_nsfw and sliced_webps:
