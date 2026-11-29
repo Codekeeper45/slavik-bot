@@ -328,6 +328,38 @@ class SlavikUserbot:
                 log.exception("Unhandled error in on_new_message")
 
         # These handlers existed as methods but were never subscribed -> deletion/reaction awareness was dead code
+        @self.client.on(events.ChatAction())
+        async def on_chat_action(event):
+            try:
+                if not self.me or not event.chat_id:
+                    return
+                if not (event.user_added or event.created):
+                    return
+                uids = [int(u.id) for u in (await event.get_users() or [])]
+                if self.me.id not in uids:
+                    return
+                added_by = getattr(event, "added_by", None)
+                adder_id = getattr(added_by, "id", None) if added_by else getattr(getattr(event, "action_message", None), "sender_id", None)
+                if adder_id == self.settings.owner_id:
+                    chat_ent = await event.get_chat()
+                    title = getattr(chat_ent, "title", None) or str(event.chat_id)
+                    uname = getattr(chat_ent, "username", "") or ""
+                    await self.db.upsert_chat(int(event.chat_id), title=title, username=uname, chat_type="group")
+                    await self.db.update_chat(
+                        int(event.chat_id),
+                        enabled=1,
+                        allow_spontaneous=1,
+                        spontaneous_chance=0.05,
+                        allow_user_save_stickers=1,
+                        human_typos=1,
+                        allow_deletion_react=1,
+                        allow_proactive=1,
+                        dynamic_limits_enabled=1,
+                    )
+                    log.info("Auto-enabled chat %s (%s) because owner added Slavik", event.chat_id, title)
+            except Exception:
+                log.exception("Unhandled error in on_chat_action")
+
         @self.client.on(events.MessageDeleted())
         async def on_deleted(event):
             try:
