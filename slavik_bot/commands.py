@@ -49,7 +49,8 @@ ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
 <code>/славик model &lt;id&gt;</code> · <code>/славик persona &lt;id|list&gt;</code> · <code>/славик pulse</code>
 <code>/славик динамика on|off</code> — динамический лимит в пик активности
 <code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
-<code>/сллимит +N|-N</code> (реплаем) · <code>/слчатлимит +N</code> · <code>/слартлимит +N</code>
+<code>/сллимит + 2</code> / <code>- 2</code> / <code>=30</code> / <code>арт + 2</code> / <code>сброс</code> (реплаем, или <code>славик лимит + 2</code>)
+<code>/сллимиты сброс</code> — сбросить всем в чате · <code>/слчатлимит +50</code> · <code>/слартлимит +10</code>
 <code>/слголос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
 <code>/слудали [1..10]</code> — удалить мои последние N сообщений (или реплаем конкретное)
 <code>/слигнор [@user|id|реплай]</code> · <code>/слразигнор</code> · <code>/слчс</code> — чёрный список
@@ -371,6 +372,124 @@ class CommandHandler:
             )
         return True
 
+    @staticmethod
+    def _parse_limit_op(args: list[str]) -> tuple[str, int]:
+        """Parse flexible owner limit edits: '+2', '+ 2', '- 3', '=30', 'арт + 2', 'сброс', 'reset'."""
+        toks = [t.strip() for t in (args or []) if t.strip()]
+        if not toks:
+            return ("view", 0)
+        low0 = toks[0].lower()
+        if low0 in ("сброс", "reset", "обнулить", "clear", "0"):
+            return ("reset", 0)
+        is_art = False
+        if low0 in ("арт", "арты", "art", "картинки", "картинка"):
+            is_art = True
+            toks = toks[1:]
+            if not toks:
+                return ("invalid", 0)
+        joined = "".join(toks).replace(" ", "")
+        if joined.lower() in ("сброс", "reset", "обнулить"):
+            return ("reset", 0)
+        if joined.startswith("="):
+            num_s = joined[1:]
+            if num_s.isdigit():
+                return ("set_art" if is_art else "set_msg", int(num_s))
+            return ("invalid", 0)
+        try:
+            val = int(joined)
+            return ("add_art" if is_art else "add_msg", val)
+        except ValueError:
+            return ("invalid", 0)
+
+    async def _apply_limit_command(
+        self,
+        client: TelegramClient,
+        event,
+        args: list[str],
+        sender_id: int,
+        sender_name: str,
+        is_dm: bool,
+        show_chat_on_empty: bool = False,
+    ) -> bool:
+        chat_id = event.chat_id
+        is_owner = sender_id == self.settings.owner_id
+        op, val = self._parse_limit_op(args)
+
+        async def _reply(msg: str) -> None:
+            await self._send_cmd_reply(client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=30.0)
+
+        # No reply: view own/chat limits, OR owner resets everyone in chat
+        if not event.is_reply:
+            if op == "reset":
+                if not is_owner:
+                    await _reply("Сбрасывать лимиты всем может только владелец")
+                    return True
+                await self.db.reset_all_usage(today_str(), chat_id=chat_id)
+                await _reply("Сбросил дневные и 5-часовые лимиты <b>всем участникам</b> этого чата")
+                return True
+            if show_chat_on_empty:
+                if is_owner:
+                    txt = await self.quotas.format_chat_limits(chat_id)
+                else:
+                    my_st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+                    ch_st = await self.quotas.format_chat_limits(chat_id)
+                    txt = f"{my_st}\n\n{ch_st}"
+                await _reply(txt)
+                return True
+            st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+            await _reply(st)
+            return True
+
+        # Reply to a user!
+        rep = await event.get_reply_message()
+        target_id = rep.sender_id if rep else None
+        if not target_id:
+            await _reply("Не вижу автора сообщения, на которое ты ответил")
+            return True
+        if op == "view":
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await _reply(st)
+            return True
+        if not is_owner:
+            await _reply("Менять чужие лимиты может только владелец")
+            return True
+        if op == "invalid":
+            await _reply("Примеры: <code>/сллимит + 2</code>, <code>/сллимит - 2</code>, <code>/сллимит =30</code>, <code>/сллимит арт + 2</code>, <code>/сллимит сброс</code>")
+            return True
+
+        if op == "reset":
+            await self.db.reset_user_usage(today_str(), chat_id, target_id)
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await _reply(f"Обнулил лимиты участника:\n{st}")
+            return True
+        if op == "add_msg":
+            await self.db.adjust_user_bonus(chat_id, target_id, delta_msg=val)
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await _reply(f"Изменил лимит сообщений на <b>{val:+d}</b>:\n{st}")
+            return True
+        if op == "add_art":
+            await self.db.adjust_user_bonus(chat_id, target_id, delta_art=val)
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await _reply(f"Изменил лимит картинок на <b>{val:+d}</b>:\n{st}")
+            return True
+        if op in ("set_msg", "set_art"):
+            chat = await self.db.get_chat(chat_id) or {}
+            tier, cur_bm, cur_ba, exp = await self.quotas.get_effective_tier(chat_id, target_id)
+            eff_tier = tier if tier in TIER_SPECS else "free"
+            spec = TIER_SPECS[eff_tier]
+            if op == "set_msg":
+                base_m = int(chat.get("user_daily_msg_limit") or 20) * spec["msg_mult"]
+                await self.db.set_subscription(chat_id, target_id, eff_tier, exp, val - base_m, cur_ba)
+                st = await self.quotas.format_user_status(chat_id, target_id)
+                await _reply(f"Задал дневной лимит сообщений <b>{val}</b>:\n{st}")
+            else:
+                base_a = int(chat.get("user_daily_art_limit") or 4) * spec["art_mult"]
+                await self.db.set_subscription(chat_id, target_id, eff_tier, exp, cur_bm, val - base_a)
+                st = await self.quotas.format_user_status(chat_id, target_id)
+                await _reply(f"Задал дневной лимит картинок <b>{val}</b>:\n{st}")
+            return True
+        return True
+
     async def _run_direct_art(
         self, client: TelegramClient, event, art_query: str, sender_id: int, sender_name: str, is_dm: bool
     ) -> bool:
@@ -449,6 +568,18 @@ class CommandHandler:
             low,
         ):
             return await self.handle_delete_own(client, event, sender_id)
+
+        # 1d. Natural owner limit shortcut: "славик лимит + 2" / "славик лимиты + 2" / "славик лимит сброс"
+        m_lim = re.match(
+            r"^(?:славик|слава|слав|slavik)[,\s]+(?:лимит|лимиты|квота|квоты)\s+(.+)$",
+            raw,
+            flags=re.I,
+        )
+        if m_lim and is_owner:
+            lim_args = m_lim.group(1).strip().split()
+            op_chk, _ = self._parse_limit_op(lim_args)
+            if op_chk != "invalid":
+                return await self._apply_limit_command(client, event, lim_args, sender_id, sender_name, is_dm, show_chat_on_empty=False)
 
         # 2. Direct natural art command: "славик арт <запрос>" / "слава арт <запрос>"
         m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)
@@ -705,39 +836,22 @@ class CommandHandler:
             return True
 
         if cmd in ("сллимит", "sllimit"):
-            if not event.is_reply:
-                st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
-                await reply_html(st)
-                return True
-            rep = await event.get_reply_message()
-            target_id = rep.sender_id if rep else None
-            if not target_id:
-                await reply_html("Не вижу автора сообщения, на которое ты ответил")
-                return True
-            if not args:
-                st = await self.quotas.format_user_status(chat_id, target_id)
-                await reply_html(st)
-                return True
-            if not is_owner:
-                await reply_html("Менять чужие лимиты может только владелец")
-                return True
-            try:
-                delta = int(args[0])
-            except ValueError:
-                await reply_html("Укажи число, например <code>/сллимит +10</code> или <code>/сллимит -5</code>")
-                return True
-            await self.db.adjust_user_bonus(chat_id, target_id, delta_msg=delta)
-            st = await self.quotas.format_user_status(chat_id, target_id)
-            await reply_html(f"Изменил лимит на <b>{delta:+d}</b>:\n{st}")
-            return True
+            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=False)
+
+        if cmd in ("сллимиты", "sllimits"):
+            return await self._apply_limit_command(client, event, args, sender_id, sender_name, is_dm, show_chat_on_empty=True)
 
         if cmd in ("слчатлимит", "slchatlimit"):
             if not is_owner:
                 await reply_html("Бюджет чата меняет только владелец")
                 return True
-            delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
+            joined = "".join(args).replace(" ", "")
+            try:
+                delta = int(joined)
+            except ValueError:
+                delta = 0
             if not delta:
-                await reply_html("Пример: <code>/слчатлимит +50</code>")
+                await reply_html("Пример: <code>/слчатлимит +50</code> или <code>/слчатлимит + 50</code>")
                 return True
             await self.db.add_chat_budget(today_str(), chat_id, extra_msg=delta)
             await reply_html(f"Добавил <b>{delta:+d}</b> сообщений к дневному бюджету чата")
@@ -747,22 +861,23 @@ class CommandHandler:
             if not is_owner:
                 await reply_html("Арт-бюджет меняет только владелец")
                 return True
-            delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
+            joined = "".join(args).replace(" ", "")
+            try:
+                delta = int(joined)
+            except ValueError:
+                delta = 0
             if not delta:
-                await reply_html("Пример: <code>/слартлимит +10</code>")
+                await reply_html("Пример: <code>/слартлимит +10</code> (или реплаем участнику <code>/сллимит арт + 2</code>)")
                 return True
+            if event.is_reply:
+                rep = await event.get_reply_message()
+                if rep and rep.sender_id:
+                    await self.db.adjust_user_bonus(chat_id, rep.sender_id, delta_art=delta)
+                    st = await self.quotas.format_user_status(chat_id, rep.sender_id)
+                    await reply_html(f"Изменил лимит картинок участника на <b>{delta:+d}</b>:\n{st}")
+                    return True
             await self.db.add_chat_budget(today_str(), chat_id, extra_art=delta)
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
-            return True
-
-        if cmd in ("сллимиты", "sllimits"):
-            if is_owner:
-                txt = await self.quotas.format_chat_limits(chat_id)
-            else:
-                my_st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
-                ch_st = await self.quotas.format_chat_limits(chat_id)
-                txt = f"{my_st}\n\n{ch_st}"
-            await reply_html(txt)
             return True
 
         # ---- Main owner control commands (/славик /slavik) ----

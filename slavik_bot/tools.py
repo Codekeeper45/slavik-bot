@@ -42,7 +42,7 @@ from .fish_voice import FishVoiceCatalog
 from .llm import LLMClient, is_nsfw_prompt
 from .memory import MemoryManager, format_history_lines, merge_facts
 from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocked, safe_get
-from .quotas import QuotaManager
+from .quotas import QuotaManager, today_str
 from .sandbox_repl import SandboxManager
 
 log = logging.getLogger("slavik.tools")
@@ -376,7 +376,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings"],
+                        "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings", "reset_limits", "adjust_user_limit"],
                         "description": "Действие: добавить/убрать/показать ЧС, изменить настройки текущего чата, глобальные настройки или посмотреть текущие.",
                     },
                     "target": {
@@ -2032,6 +2032,33 @@ class ToolExecutor:
                 await c.db.set_setting(k, v)
             await c.db.log_audit("self_settings_global", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Updated global: {patch}")
             return {"ok": True, "updated": patch}
+
+        if act == "reset_limits":
+            t_low = (target or "").strip().lower()
+            if not t_low or t_low in ("all", "всем", "чат", "chat"):
+                await c.db.reset_all_usage(today_str(), chat_id=c.chat_id)
+                await c.db.log_audit("reset_limits", chat_id=c.chat_id, user_id=c.sender_id, summary="Reset all limits in chat")
+                return {"ok": True, "scope": "chat_all"}
+            uid, un = await _resolve_any_target(target)
+            if not uid:
+                raise ValueError("Не удалось найти участника для сброса лимитов")
+            await c.db.reset_user_usage(today_str(), c.chat_id, uid)
+            await c.db.log_audit("reset_limits", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Reset limits uid={uid}")
+            return {"ok": True, "scope": "user", "user_id": uid}
+
+        if act == "adjust_user_limit":
+            uid, un = await _resolve_any_target(target or "replied")
+            if not uid:
+                raise ValueError("Укажи участника (@username, имя или 'replied')")
+            sp = settings_patch or {}
+            dm = int(sp.get("delta_msg") or 0)
+            da = int(sp.get("delta_art") or 0)
+            if not dm and not da:
+                raise ValueError("Укажи delta_msg и/или delta_art в settings")
+            await c.db.adjust_user_bonus(c.chat_id, uid, delta_msg=dm, delta_art=da)
+            st_txt = await c.quotas.format_user_status(c.chat_id, uid)
+            await c.db.log_audit("adjust_limit", chat_id=c.chat_id, user_id=c.sender_id, summary=f"uid={uid} dm={dm:+d} da={da:+d}")
+            return {"ok": True, "user_id": uid, "delta_msg": dm, "delta_art": da, "status": st_txt}
 
         raise ValueError(f"Неизвестное действие: {act}")
 

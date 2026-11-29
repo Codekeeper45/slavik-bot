@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS chats (
     username TEXT NOT NULL DEFAULT '',
     chat_type TEXT NOT NULL DEFAULT 'group',
     enabled INTEGER NOT NULL DEFAULT 0,
-    daily_msg_limit INTEGER NOT NULL DEFAULT 150,
-    daily_art_limit INTEGER NOT NULL DEFAULT 20,
+    daily_msg_limit INTEGER NOT NULL DEFAULT 400,
+    daily_art_limit INTEGER NOT NULL DEFAULT 50,
     user_daily_msg_limit INTEGER NOT NULL DEFAULT 8,
     user_daily_art_limit INTEGER NOT NULL DEFAULT 2,
     art_cooldown_sec INTEGER NOT NULL DEFAULT 25,
@@ -252,9 +252,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
-    ("chats", "user_daily_msg_limit", "INTEGER NOT NULL DEFAULT 8"),
-    ("chats", "user_daily_art_limit", "INTEGER NOT NULL DEFAULT 2"),
-    ("chats", "art_cooldown_sec", "INTEGER NOT NULL DEFAULT 25"),
+    ("chats", "user_daily_msg_limit", "INTEGER NOT NULL DEFAULT 20"),
+    ("chats", "user_daily_art_limit", "INTEGER NOT NULL DEFAULT 4"),
+    ("chats", "art_cooldown_sec", "INTEGER NOT NULL DEFAULT 15"),
     ("chats", "limit_stub_text", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "dynamic_limits_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("chats", "dynamic_active_users_threshold", "INTEGER NOT NULL DEFAULT 4"),
@@ -738,6 +738,23 @@ class Database:
             "DELETE FROM usage_window WHERE chat_id = ? AND user_id = ?",
             (chat_id, user_id),
         )
+        await self.conn.commit()
+
+    async def reset_all_usage(self, day: str, chat_id: Optional[int] = None) -> None:
+        if chat_id is not None:
+            await self.conn.execute("DELETE FROM usage_daily WHERE day = ? AND chat_id = ?", (day, int(chat_id)))
+            await self.conn.execute("DELETE FROM usage_window WHERE chat_id = ?", (int(chat_id),))
+            await self.conn.execute(
+                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0 WHERE day = ? AND chat_id = ?",
+                (day, int(chat_id)),
+            )
+        else:
+            await self.conn.execute("DELETE FROM usage_daily WHERE day = ?", (day,))
+            await self.conn.execute("DELETE FROM usage_window")
+            await self.conn.execute(
+                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0 WHERE day = ?",
+                (day,),
+            )
         await self.conn.commit()
 
     async def list_subscriptions(self, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
