@@ -92,6 +92,12 @@ class SubUpdateReq(BaseModel):
     bonus_art: int = 0
 
 
+class IgnoreAddReq(BaseModel):
+    user_id: int = 0
+    username: str = ""
+    reason: str = ""
+
+
 class DossierUpdateReq(BaseModel):
     display_name: str = ""
     username: str = ""
@@ -336,6 +342,34 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.delete("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
     async def del_dossier(user_id: int):
         await db.delete_dossier(user_id)
+        return {"ok": True}
+
+    # ---- Ignored Users (Blacklist) ----
+    @app.get("/api/ignore", dependencies=[Depends(require_auth)])
+    async def list_ignore():
+        return {"ignored": await db.list_ignored_users()}
+
+    @app.post("/api/ignore", dependencies=[Depends(require_auth)])
+    async def add_ignore(req: IgnoreAddReq):
+        uid = int(req.user_id or 0)
+        un = (req.username or "").strip().lstrip("@")
+        if not uid and un and bot.client and bot.authorized:
+            try:
+                u = await bot.client.get_entity(un)
+                uid = int(u.id)
+                un = getattr(u, "username", "") or un
+            except Exception:
+                pass
+        if uid <= 0 and not un:
+            raise HTTPException(status_code=400, detail="Укажи @username или user_id")
+        if uid == settings.owner_id or (bot.me and uid == bot.me.id):
+            raise HTTPException(status_code=400, detail="Нельзя добавить владельца или самого бота")
+        iid = await db.add_ignored_user(user_id=uid, username=un, reason=req.reason, added_by=settings.owner_id)
+        return {"ok": True, "id": iid, "user_id": uid, "username": un}
+
+    @app.delete("/api/ignore/{item_id}", dependencies=[Depends(require_auth)])
+    async def del_ignore(item_id: int):
+        await db.remove_ignored_user(item_id=item_id)
         return {"ok": True}
 
     # ---- Stickers ----

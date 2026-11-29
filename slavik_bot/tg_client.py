@@ -655,6 +655,9 @@ class SlavikUserbot:
         sender_id = sender.id
         if sender_id == self.me.id or getattr(sender, "bot", False):
             return
+        sender_username_early = getattr(sender, "username", "") or ""
+        if sender_id != self.settings.owner_id and await self.db.is_user_ignored(sender_id, sender_username_early):
+            return
 
         chat_id = event.chat_id
         is_dm = bool(event.is_private)
