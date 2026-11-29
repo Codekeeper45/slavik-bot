@@ -521,8 +521,10 @@ class SlavikSandboxAPI:
         caption: str = "",
         circle: bool = True,
         outline: bool = True,
+        remove_bg: bool = False,
     ) -> str:
-        """Build a 512x512 RGBA Telegram sticker WebP from any image/avatar with optional circle crop, white outline, and bold caption."""
+        """Build a 512x512 RGBA Telegram sticker WebP from any image/avatar.
+        Set remove_bg=True (with circle=False) to cleanly cut out solid white/chroma backgrounds via border floodfill."""
         from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
         src = Path(str(src_path))
@@ -536,6 +538,25 @@ class SlavikSandboxAPI:
 
         with Image.open(src) as raw_im:
             im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+
+        if remove_bg and im.getchannel("A").getextrema()[0] >= 200:
+            if max(im.size) > 768:
+                im.thumbnail((768, 768), Image.Resampling.LANCZOS)
+            w0, h0 = im.size
+            work = im.copy()
+            for sx, sy in ((0, 0), (w0 - 1, 0), (0, h0 - 1), (w0 - 1, h0 - 1), (w0 // 2, 0), (w0 // 2, h0 - 1)):
+                if work.getpixel((sx, sy))[3] > 0:
+                    try:
+                        ImageDraw.floodfill(work, (sx, sy), (0, 0, 0, 0), thresh=38)
+                    except Exception:
+                        pass
+            wa = work.getchannel("A")
+            opaque_ratio = sum(wa.histogram()[128:]) / float(max(1, w0 * h0))
+            if 0.08 <= opaque_ratio <= 0.94:
+                work.putalpha(wa.filter(ImageFilter.GaussianBlur(0.8)))
+                bbox = work.getchannel("A").point(lambda v: 255 if v > 24 else 0).getbbox()
+                im = work.crop(bbox) if bbox else work
+                circle = False
 
         canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
         pad = 24 if outline else 8

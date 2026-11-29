@@ -461,7 +461,10 @@ class AntiBanSender:
         human_typos: bool = False,
         quote_lookup: Optional[dict[int, str]] = None,
     ) -> list[int]:
-        parts = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst)
+        if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
+            parts = [text.strip()] if (text or "").strip() else []
+        else:
+            parts = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst)
         if not parts:
             return []
         sent_ids: list[int] = []
