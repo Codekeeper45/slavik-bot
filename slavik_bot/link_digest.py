@@ -1,0 +1,249 @@
+"""Smart Link / YouTube / GitHub / PDF Digest Engine (Our #6):
+Extracts transcripts from YouTube, repo metadata + README from GitHub, text from PDFs via pypdf,
+or full article text via SSRF-safe safe_get / Tavily, and produces 5 crisp bullet takeaways + verdict.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import re
+from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
+
+from pypdf import PdfReader
+
+from .llm import LLMClient
+from .netguard import SSRFError, html_to_text, safe_get
+
+log = logging.getLogger("slavik.link_digest")
+
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def extract_youtube_id(url: str) -> str:
+    try:
+        u = urlparse(url.strip())
+        host = (u.hostname or "").lower().lstrip("www.")
+        if host == "youtu.be":
+            vid = u.path.strip("/").split("/")[0]
+            return vid if _YT_ID_RE.match(vid) else ""
+        if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+            if u.path == "/watch":
+                vid = (parse_qs(u.query).get("v") or [""])[0]
+                return vid if _YT_ID_RE.match(vid) else ""
+            parts = [p for p in u.path.strip("/").split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live"):
+                return parts[1] if _YT_ID_RE.match(parts[1]) else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _fetch_yt_transcript_sync(video_id: str) -> tuple[str, str]:
+    """Fetch YouTube transcript synchronously (called via asyncio.to_thread)."""
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+        api = YouTubeTranscriptApi()
+        langs = ["ru", "en", "uk", "kk"]
+        try:
+            fetched = api.fetch(video_id, languages=langs)
+            txt = " ".join(getattr(sn, "text", "") or "" for sn in fetched)
+            lang = getattr(fetched, "language_code", "auto")
+            return txt.strip(), str(lang)
+        except Exception:
+            tlist = api.list(video_id)
+            for tr in tlist:
+                fetched = tr.fetch()
+                txt = " ".join(getattr(sn, "text", "") or "" for sn in fetched)
+                if txt.strip():
+                    return txt.strip(), str(getattr(tr, "language_code", "auto"))
+    except Exception as e:
+        log.debug("YouTube transcript fetch failed for %s: %s", video_id, e)
+    return "", ""
+
+
+def _extract_pdf_text_sync(raw: bytes, max_pages: int = 35, max_chars: int = 28000) -> tuple[str, int]:
+    reader = PdfReader(io.BytesIO(raw))
+    total_pages = len(reader.pages)
+    chunks: list[str] = []
+    cur = 0
+    for idx in range(min(total_pages, max_pages)):
+        try:
+            ptxt = (reader.pages[idx].extract_text() or "").strip()
+        except Exception:
+            ptxt = ""
+        if ptxt:
+            chunks.append(f"--- Стр. {idx + 1} ---\n{ptxt}")
+            cur += len(ptxt)
+            if cur >= max_chars:
+                break
+    return "\n\n".join(chunks)[:max_chars], total_pages
+
+
+async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str, Any]:
+    """Identify link type (youtube | github | pdf | article) and extract structured source text safely."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        raise ValueError("Нужен корректный http/https URL")
+
+    # 1. YouTube
+    yt_id = extract_youtube_id(u)
+    if yt_id:
+        title = ""
+        author = ""
+        try:
+            oe = await safe_get(
+                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={yt_id}&format=json",
+                max_bytes=200_000,
+                timeout=10.0,
+            )
+            if oe.is_success:
+                meta = oe.json()
+                title = str(meta.get("title") or "")
+                author = str(meta.get("author_name") or "")
+        except Exception:
+            pass
+        transcript, lang = await asyncio.to_thread(_fetch_yt_transcript_sync, yt_id)
+        body = transcript[:26000]
+        if not body and title:
+            body = f"Субтитры недоступны для этого видео. Название: {title} (канал: {author})."
+        return {
+            "kind": "youtube",
+            "url": u,
+            "title": title or f"YouTube {yt_id}",
+            "meta": f"Канал: {author or '?'} | Субтитры: {lang or 'нет'}",
+            "text": body,
+            "has_transcript": bool(transcript),
+        }
+
+    # 2. GitHub repo (github.com/owner/repo)
+    parsed = urlparse(u)
+    host = (parsed.hostname or "").lower().lstrip("www.")
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if host == "github.com" and len(parts) >= 2 and parts[0] not in ("topics", "search", "explore", "settings"):
+        owner, repo = parts[0], parts[1].removesuffix(".git")
+        meta_txt = ""
+        title = f"{owner}/{repo}"
+        try:
+            api_r = await safe_get(
+                f"https://api.github.com/repos/{owner}/{repo}",
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "SlavikBot/3.0"},
+                max_bytes=500_000,
+                timeout=12.0,
+            )
+            if api_r.is_success:
+                j = api_r.json()
+                meta_txt = (
+                    f"Описание: {j.get('description') or '—'} | Язык: {j.get('language') or '—'} | "
+                    f"Звёзды: {j.get('stargazers_count', 0)} | Форки: {j.get('forks_count', 0)} | "
+                    f"Темы: {', '.join((j.get('topics') or [])[:8]) or '—'}"
+                )
+        except Exception:
+            pass
+        readme = ""
+        for branch in ("main", "master"):
+            for fname in ("README.md", "readme.md", "README.rst"):
+                try:
+                    rr = await safe_get(
+                        f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{fname}",
+                        max_bytes=500_000,
+                        timeout=10.0,
+                    )
+                    if rr.is_success and len(rr.content) > 40:
+                        readme = rr.text()[:24000]
+                        break
+                except Exception:
+                    continue
+            if readme:
+                break
+        return {
+            "kind": "github",
+            "url": u,
+            "title": title,
+            "meta": meta_txt,
+            "text": f"{meta_txt}\n\n{readme}".strip()[:26000],
+        }
+
+    # 3. Direct SSRF-safe fetch (detects PDF vs HTML article!)
+    try:
+        r = await safe_get(u, max_bytes=15_000_000, timeout=22.0)
+    except SSRFError as e:
+        raise ValueError(f"URL заблокирован защитой SSRF: {e}") from None
+    r.raise_for_status()
+    ct = (r.content_type or "").lower()
+    if "pdf" in ct or u.lower().split("?")[0].endswith(".pdf") or r.content[:4] == b"%PDF":
+        pdf_txt, n_pages = await asyncio.to_thread(_extract_pdf_text_sync, r.content)
+        return {
+            "kind": "pdf",
+            "url": u,
+            "title": parts[-1] if parts else "PDF документ",
+            "meta": f"PDF, {n_pages} стр., {len(r.content) // 1024} КБ",
+            "text": pdf_txt or "PDF не содержит извлекаемого текстового слоя (возможно скан).",
+        }
+
+    # 4. Article HTML (with optional Tavily extract for JS-heavy pages if plain HTML is sparse)
+    raw_html = r.text()
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.S | re.I)
+    title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:160] if m_title else host
+    clean_txt = html_to_text(raw_html)[:26000]
+
+    if len(clean_txt) < 400 and tavily_api_key:
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=20.0) as hc:
+                tr = await hc.post(
+                    "https://api.tavily.com/extract",
+                    json={"api_key": tavily_api_key, "urls": [u]},
+                )
+                if tr.status_code == 200:
+                    res0 = (tr.json().get("results") or [{}])[0]
+                    t_body = str(res0.get("raw_content") or "").strip()
+                    if len(t_body) > len(clean_txt):
+                        clean_txt = t_body[:26000]
+        except Exception:
+            pass
+
+    return {
+        "kind": "article",
+        "url": u,
+        "title": title,
+        "meta": f"Сайт: {host} ({len(clean_txt)} симв.)",
+        "text": clean_txt,
+    }
+
+
+async def digest_link(
+    llm: LLMClient,
+    url: str,
+    *,
+    focus: str = "",
+    aux_model: str = "",
+    tavily_api_key: str = "",
+) -> str:
+    """Fetch YouTube/GitHub/PDF/Article and generate 5 crisp bullet points + verdict ('стоит читать или вода')."""
+    info = await fetch_link_content(url, tavily_api_key=tavily_api_key)
+    body = (info.get("text") or "").strip()
+    if not body:
+        return f"Не удалось вытащить текст со страницы ({info['title']})."
+
+    focus_line = f"\nОсобый фокус пользователя: {focus.strip()}" if focus.strip() else ""
+    prompt = (
+        f"Разбери материал типа [{info['kind'].upper()}]: {info['title']} ({info['meta']}).{focus_line}\n"
+        "Сделай сжатый, живой и предельно фактический разбор на русском:\n"
+        "1) 5 чётких тезисов (главная суть, цифры, выводы, без воды);\n"
+        "2) Короткий честный вердикт в 1 предложении: «Стоит читать/смотреть или вода» (и для кого).\n"
+        "Опирайся строго на текст ниже, ничего не выдумывай.\n\n"
+        + body[:22000]
+    )
+    res = await llm.chat_complete(
+        [{"role": "user", "content": prompt}],
+        model=aux_model or llm.settings.default_aux_model,
+        temperature=0.2,
+        reasoning_effort="low",
+        max_tokens=1400,
+        session_key="link_digest",
+    )
+    summary = (res.get("content") or "").strip()
+    return f"[{info['kind'].upper()}] {info['title']}\n{info['meta']}\n\n{summary}"

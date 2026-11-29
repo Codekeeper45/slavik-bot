@@ -77,6 +77,12 @@ class PersonaUpsertReq(BaseModel):
     max_burst: int = 3
     temperature: float = 0.85
     is_default: int = 0
+    voice_id: str = ""
+    tts_provider: str = ""
+
+
+class SkillApproveReq(BaseModel):
+    markdown: Optional[str] = None
 
 
 class SettingsUpdateReq(BaseModel):
@@ -258,7 +264,43 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "daily_life": bot.living._cached_daily or await bot.living.get_or_generate_daily_life(),
             "agenda": await db.list_agenda(limit=15),
             "settings": await db.get_all_settings(),
+            "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
+            "vector_stats": await db.get_vector_stats(),
         }
+
+    @app.get("/api/health", dependencies=[Depends(require_auth)])
+    async def health():
+        return {
+            "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
+            "vector_stats": await db.get_vector_stats(),
+        }
+
+    @app.get("/api/traces", dependencies=[Depends(require_auth)])
+    async def list_traces(limit: int = 40, chat_id: Optional[int] = None):
+        return {"traces": await db.list_turn_traces(limit=max(1, min(100, int(limit))), chat_id=chat_id)}
+
+    @app.delete("/api/agenda/{item_id}", dependencies=[Depends(require_auth)])
+    async def delete_agenda_item(item_id: int):
+        ok = await db.cancel_agenda_item(item_id)
+        return {"ok": ok}
+
+    @app.get("/api/skills/drafts", dependencies=[Depends(require_auth)])
+    async def list_skill_drafts():
+        return {
+            "drafts": await db.list_skill_drafts(limit=50),
+            "published": bot.skills_forge.list_published_skills(),
+        }
+
+    @app.post("/api/skills/drafts/{draft_id}/approve", dependencies=[Depends(require_auth)])
+    async def approve_skill_draft(draft_id: int, req: Optional[SkillApproveReq] = None):
+        try:
+            return await bot.skills_forge.approve_draft(draft_id, edited_markdown=(req.markdown if req else None))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/skills/drafts/{draft_id}/reject", dependencies=[Depends(require_auth)])
+    async def reject_skill_draft(draft_id: int):
+        return await bot.skills_forge.reject_draft(draft_id)
 
     @app.get("/api/audit", dependencies=[Depends(require_auth)])
     async def audit(limit: int = 60):
@@ -312,6 +354,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         saved = await bot.backfill_chat_history(chat_id, limit=max(10, min(500, int(limit))))
         return {"ok": True, "chat_id": chat_id, "saved": saved}
 
+    @app.post("/api/chats/{chat_id}/reindex", dependencies=[Depends(require_auth)])
+    async def reindex_chat(chat_id: int):
+        res = await bot.vec_mem.sync_chat_index(chat_id)
+        return {"ok": True, "chat_id": chat_id, "indexed": res}
+
     @app.get("/api/chats/{chat_id}/activity", dependencies=[Depends(require_auth)])
     async def chat_activity(chat_id: int):
         return await bot.quotas.get_chat_activity_rows(chat_id)
@@ -357,6 +404,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         await db.upsert_persona(
             req.id.strip(), req.name.strip(), req.description.strip(), req.system_prompt,
             req.burst_enabled, req.max_burst, req.temperature, req.is_default,
+            voice_id=req.voice_id.strip(), tts_provider=req.tts_provider.strip(),
         )
         return {"ok": True}
 

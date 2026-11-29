@@ -81,11 +81,12 @@ class ArtJob:
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None):
         self.settings = settings
         self.db = db
         self.llm = llm
         self.sender = sender
+        self.media_gate = media_gate
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self.fandom_dir = settings.db_path.parent / "fandom"
@@ -264,7 +265,10 @@ class ArtPipeline:
                     continue
                 ct = ir.content_type
                 if ir.is_success and not ir.truncated and ct in ("image/jpeg", "image/png", "image/webp") and len(ir.content) > 4000:
-                    v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
+                    if self.media_gate is not None:
+                        v_ref = await self.media_gate.check_bytes(ir.content, mime_hint=ct, label=f"web_ref:{url[:60]}")
+                    else:
+                        v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
                     if not v_ref.get("safe"):
                         log.warning("Blocked unsafe web reference image %s (%s)", url[:80], v_ref.get("category"))
                         continue
@@ -589,9 +593,14 @@ class ArtPipeline:
             ext = "png" if "png" in mime else "jpg"
             bio = io.BytesIO(img_bytes)
             bio.name = f"slavik_art_{job.job_id}.{ext}"
-            # Fail-closed safety gate on generated art before posting in SFW chats (H2)
+            # Fail-closed safety gate on generated art before posting in SFW chats (H2 + Claude #1)
             if not allow_nsfw:
-                v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
+                if self.media_gate is not None:
+                    v_gen = await self.media_gate.check_bytes(
+                        img_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label="gen_art"
+                    )
+                else:
+                    v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
                 if not v_gen.get("safe"):
                     raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
             sent_id = await self.sender.send_file_safe(
@@ -685,7 +694,12 @@ class ArtPipeline:
                 except Exception:
                     pass
         if not allow_nsfw:
-            v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
+            if self.media_gate is not None:
+                v_gen = await self.media_gate.check_bytes(
+                    img_bytes, mime_hint=mime, chat_id=int(chat.get("chat_id") or 0), user_id=user_id, label="gen_art_sync"
+                )
+            else:
+                v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
             if not v_gen.get("safe"):
                 raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
         return img_bytes, mime

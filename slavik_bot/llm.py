@@ -40,6 +40,7 @@ SAFE_ART_SUFFIX = (
 
 CHAT_FALLBACK_BUDGET_SEC = 150.0
 SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
+EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 
 
 UNSAFE_WEB_EXTRA_PATTERNS = [
@@ -235,6 +236,35 @@ class LLMClient:
             self._cliproxy_headers(),
             model_spec,
         )
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        model: str = "gemini-embedding-2",
+        dimensions: int = 768,
+        timeout: float = 25.0,
+    ) -> list[list[float]]:
+        """Batch embed texts via OpenCode Go gemini-embedding-2 (Matryoshka 768d vectors)."""
+        if not texts or not self.settings.opencode_go_api_key:
+            return []
+        clean_in = [str(t or "")[:3000] for t in texts]
+        base_model = (model or "gemini-embedding-2").split("/", 1)[-1].strip() or "gemini-embedding-2"
+        payload: dict[str, Any] = {
+            "model": base_model,
+            "input": clean_in,
+            "dimensions": int(dimensions),
+        }
+        r = await self._http.post(
+            f"{EMBEDDINGS_BASE_URL}/embeddings",
+            headers=self._opencode_headers("embeddings"),
+            json=payload,
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        data = r.json().get("data") or []
+        data.sort(key=lambda x: int(x.get("index", 0)))
+        return [list(item.get("embedding") or []) for item in data]
 
     async def decision_evaluate(
         self,
