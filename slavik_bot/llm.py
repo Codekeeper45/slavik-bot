@@ -16,6 +16,7 @@ from typing import Any, Optional
 import httpx
 
 from .config import Settings
+from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, resolve_gemini_voice
 
 log = logging.getLogger("slavik.llm")
 
@@ -202,6 +203,8 @@ class LLMClient:
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0))
         self._default_opencode_session = "ses_slavik_" + uuid.uuid4().hex[:12]
         self._img_safety_cache: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        tts_models = tuple(dict.fromkeys([settings.gemini_tts_model, *DEFAULT_TTS_MODELS]))
+        self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -900,21 +903,60 @@ class LLMClient:
         text: str,
         provider: Optional[str] = None,
         voice: Optional[str] = None,
+        *,
+        style: str = "",
+        scene: str = "",
+        pace: str = "",
+        accent: str = "",
+        speakers: Optional[list[dict[str, str]]] = None,
     ) -> bytes:
-        clean = re.sub(r"[*_`~|]+", " ", (text or "")).strip()
-        if not clean:
+        raw_txt = (text or "").strip()
+        if not raw_txt:
             raise ValueError("Пустой текст для озвучки")
-        clean = clean[:900]
-        prov = (provider or self.settings.default_tts_provider or "edge").lower()
-        vc = voice or self.settings.default_tts_voice
+        prov = (provider or self.settings.default_tts_provider or "gemini").lower()
+        vc_raw = (voice or self.settings.default_tts_voice or "Puck").strip()
+        # Allow stored "VoiceName | default style" syntax in voice_override
+        eff_style = (style or "").strip()
+        if "|" in vc_raw:
+            vc_part, st_part = vc_raw.split("|", 1)
+            vc = vc_part.strip()
+            if not eff_style and st_part.strip():
+                eff_style = st_part.strip()
+        else:
+            vc = vc_raw
 
+        # Auto-route Gemini voice names & multi-speaker scripts straight to Gemini TTS
+        if speakers and self.gemini_tts.available:
+            prov = "gemini"
+        elif is_gemini_voice(vc) and self.gemini_tts.available and prov not in ("edge", "grok"):
+            prov = "gemini"
+
+        # 1. Primary: Google Gemini 3.8 / 3.1 Flash TTS (multi-key rotation + 30 voices + Director's Notes + audio tags!)
+        if prov == "gemini" and self.gemini_tts.available:
+            try:
+                ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
+                    raw_txt,
+                    voice=vc,
+                    style=eff_style,
+                    scene=scene,
+                    pace=pace,
+                    accent=accent,
+                    speakers=speakers,
+                )
+                log.info("Gemini TTS OK: model=%s voice=%s bytes=%d", mdl, v_lbl, len(ogg))
+                return ogg
+            except Exception as e:
+                log.warning("Gemini TTS failed, falling back to backup TTS: %s", e)
+
+        clean = re.sub(r"\[[^\]]{1,40}\]", " ", raw_txt)
+        clean = re.sub(r"[*_`~|]+", " ", clean).strip()[:900] or raw_txt[:900]
         raw_audio: Optional[bytes] = None
         ext = "mp3"
 
         if prov == "fish" and self.settings.fish_audio_api_key:
             try:
                 body: dict[str, Any] = {"text": clean, "format": "mp3"}
-                if vc and not vc.startswith("ru-RU-"):
+                if vc and not vc.startswith(("ru-", "kk-", "en-")):
                     body["reference_id"] = vc
                 r = await self._http.post(
                     "https://api.fish.audio/v1/tts",
@@ -929,7 +971,17 @@ class LLMClient:
                 raw_audio = r.content
                 ext = "mp3"
             except Exception as e:
-                log.warning("Fish TTS failed, falling back to edge-tts: %s", e)
+                log.warning("Fish TTS failed, trying Gemini/Edge fallback: %s", e)
+                if self.gemini_tts.available:
+                    try:
+                        ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
+                            raw_txt, voice=resolve_gemini_voice(vc)["name"],
+                            style=eff_style, scene=scene, pace=pace, accent=accent,
+                        )
+                        log.info("Fish->Gemini TTS fallback OK: model=%s voice=%s", mdl, v_lbl)
+                        return ogg
+                    except Exception as ge:
+                        log.warning("Fish->Gemini fallback also failed: %s", ge)
 
         elif prov == "grok":
             try:
@@ -943,17 +995,21 @@ class LLMClient:
                 raw_audio = r.content
                 ext = "mp3"
             except Exception as e:
-                log.warning("Grok TTS failed, falling back to edge-tts: %s", e)
+                log.warning("Grok TTS failed, falling back: %s", e)
 
         if raw_audio is None:
             import edge_tts
-            primary_voice = vc if (vc and vc.startswith("ru-")) else "ru-RU-DmitryNeural"
-            attempts = [
-                (primary_voice, {}),
+            attempts = []
+            if vc and vc.startswith(("ru-", "kk-", "uk-", "en-")):
+                attempts.append((vc, {}))
+            # Put verified working multilingual/regional voices first so fallback is instant
+            attempts.extend([
+                ("kk-KZ-DauletNeural", {}),
+                ("en-US-AvaMultilingualNeural", {}),
+                ("kk-KZ-AigulNeural", {}),
                 ("ru-RU-DmitryNeural", {}),
                 ("ru-RU-SvetlanaNeural", {}),
-                ("kk-KZ-DauletNeural", {}),
-            ]
+            ])
             seen = set()
             last_err: Optional[Exception] = None
             for ev, kw in attempts:
