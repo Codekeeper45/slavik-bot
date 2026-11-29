@@ -132,7 +132,7 @@ class LivingEngine:
                 model=aux,
                 temperature=0.9,
                 reasoning_effort="none",
-                max_tokens=650,
+                max_tokens=1400,
                 session_key="daily_life_gen",
             )
             m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS chats (
     allow_reactions INTEGER NOT NULL DEFAULT 1,
     allow_spontaneous INTEGER NOT NULL DEFAULT 0,
     allow_nsfw INTEGER NOT NULL DEFAULT 0,
+    allow_tg_links INTEGER NOT NULL DEFAULT 1,
     spontaneous_chance REAL NOT NULL DEFAULT 0.0,
     cross_chat_visible INTEGER NOT NULL DEFAULT 0,
     active_hours TEXT NOT NULL DEFAULT '',
@@ -391,6 +392,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("media_vault", "dhash", "TEXT NOT NULL DEFAULT ''"),
     ("media_vault", "source_kind", "TEXT NOT NULL DEFAULT 'manual'"),
     ("media_vault", "sender_name", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "allow_tg_links", "INTEGER NOT NULL DEFAULT 1"),
 ]
 
 
@@ -485,7 +487,7 @@ class Database:
             "active_hours", "custom_note",
             # v2 columns (were silently dropped by the panel PATCH before)
             "allow_sandbox", "sandbox_owner_only", "human_typos",
-            "allow_deletion_react", "allow_proactive",
+            "allow_deletion_react", "allow_proactive", "allow_tg_links",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not await self.get_chat(chat_id):

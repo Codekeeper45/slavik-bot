@@ -205,6 +205,7 @@ class LLMClient:
         self._img_safety_cache: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         tts_models = tuple(dict.fromkeys([settings.gemini_tts_model, *DEFAULT_TTS_MODELS]))
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
+        self._stt_key_idx = 0
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -440,9 +441,10 @@ class LLMClient:
         max_tokens: int = 1200,
         session_key: str = "",
         tool_choice: str = "auto",
+        allow_fallback: bool = True,
     ) -> dict[str, Any]:
         primary = model or self.settings.default_chat_model
-        candidates = [primary] + [m for m in FALLBACK_CHAT_MODELS if m != primary]
+        candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
         last_err: Optional[Exception] = None
         started = time.monotonic()
 
@@ -461,8 +463,13 @@ class LLMClient:
             if tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = tool_choice
-            if reasoning_effort and reasoning_effort not in ("off", "none", ""):
-                payload["reasoning_effort"] = reasoning_effort
+            eff_norm = (reasoning_effort or "").strip().lower()
+            if eff_norm in ("off", "none"):
+                # OpenCode Go models (deepseek-v4.1-flash, glm-5.3-flash, mimo-v2.6-flash) default to thinking ON
+                # unless "reasoning_effort": "none" is explicitly passed; 400 retry below strips it if unsupported.
+                payload["reasoning_effort"] = "none"
+            elif eff_norm:
+                payload["reasoning_effort"] = eff_norm
 
             t0 = time.monotonic()
             try:
@@ -764,6 +771,51 @@ class LLMClient:
             "reason": "Фильтр безопасности временно недоступен — картинка заблокирована по умолчанию.",
         }
 
+    async def _transcribe_gemini_direct(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+        """Native Google GenAI audio transcription fallback over rotating keys (zero 400/422 text-only failures)."""
+        keys = list(self.settings.google_genai_api_keys or ())
+        if not keys or not audio_bytes:
+            return ""
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        m_low = (mime_type or "audio/ogg").split(";")[0].strip().lower()
+        if not m_low.startswith("audio/"):
+            m_low = "audio/ogg"
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."},
+                    {"inlineData": {"mimeType": m_low, "data": b64}},
+                ]
+            }],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+        }
+        stt_models = ("gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash")
+        for gm in stt_models:
+            for _ in range(min(len(keys), 3)):
+                k_idx = self._stt_key_idx % len(keys)
+                self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
+                key = keys[k_idx]
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent?key={key}"
+                try:
+                    r = await self._http.post(url, json=payload, timeout=25.0)
+                    if r.status_code == 200:
+                        data = r.json()
+                        parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                        if txt:
+                            log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
+                            return txt
+                    elif r.status_code in (429, 503):
+                        log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
+                        continue
+                    else:
+                        log.warning("Gemini STT %s HTTP %s: %s", gm, r.status_code, r.text[:160])
+                        break
+                except Exception as e:
+                    log.warning("Gemini STT %s key#%d error: %s", gm, k_idx + 1, type(e).__name__)
+                    continue
+        return ""
+
     async def transcribe_audio(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None
     ) -> str:
@@ -780,13 +832,22 @@ class LLMClient:
             }
         ]
         try:
+            # Never fall back to text-only chat models (grok-4.6 / gpt-6-luna reject input_audio with 400/422)
             res = await self.chat_complete(
-                messages, model=mdl, temperature=0.1, reasoning_effort="none", max_tokens=400, session_key="audio"
+                messages,
+                model=mdl,
+                temperature=0.1,
+                reasoning_effort="none",
+                max_tokens=1024,
+                session_key="audio",
+                allow_fallback=False,
             )
-            return (res.get("content") or "").strip()
+            txt = (res.get("content") or "").strip()
+            if txt:
+                return txt
         except Exception as e:
-            log.warning("Audio transcription via %s failed: %s", mdl, e)
-            return ""
+            log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
+        return await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
 
     async def generate_image(
         self,

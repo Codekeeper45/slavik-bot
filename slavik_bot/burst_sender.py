@@ -220,6 +220,18 @@ _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
 _MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#(?:msg[_:]?)?|msg[_:]|tg://msg/)(\d{1,12})\)")
 _BARE_MSG_ID_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9_/&])#(\d{3,10})(?![A-Za-z0-9_])")
 _BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")]+)')
+_TG_URL_RE = re.compile(
+    r"(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"')]+|tg://[^\s<>\"')]+)",
+    re.I,
+)
+_TG_MSG_URL_ID_RE = re.compile(
+    r"https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/\d+|[A-Za-z0-9_]{4,64})/(\d+)(?:\?[^\s<>\"')]*)?$",
+    re.I,
+)
+_HTML_TG_ANCHOR_RE = re.compile(
+    r'<a\s+href="(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^"]+|tg://[^"]+)"[^>]*>(.*?)</a>',
+    re.I | re.S,
+)
 _MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
 _MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
 _MD_ITALIC_STAR_RE = re.compile(r"(?<![\w\*])\*(?=\S)([^\*\n]+?)(?<=\S)\*(?![\w\*])")
@@ -305,6 +317,22 @@ def _format_inline_md(escaped_line: str) -> str:
     return s
 
 
+def _sanitize_tg_links_html(rendered: str) -> str:
+    """Strip any t.me / telegram.me / tg:// anchors or bare URLs for strict chats (e.g. Iris anti-link)."""
+    if not rendered:
+        return rendered
+    out = _HTML_TG_ANCHOR_RE.sub(r"\1", rendered)
+
+    def _repl_bare(m: re.Match) -> str:
+        u = m.group(0)
+        mm = _TG_MSG_URL_ID_RE.match(u)
+        if mm:
+            return f"#{mm.group(1)}"
+        return "[TG-ссылка скрыта]"
+
+    return _TG_URL_RE.sub(_repl_bare, out)
+
+
 def render_telegram_html(
     text: str,
     *,
@@ -313,6 +341,7 @@ def render_telegram_html(
     auto_collapse: bool = False,
     collapse_min_chars: int = 520,
     collapse_min_lines: int = 8,
+    allow_tg_links: bool = True,
 ) -> tuple[str, Optional[str]]:
     """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists,
     [label](url), [label](#msg_id), bare #msg_id chat links, [expand]...[/expand], and auto-collapsed long replies)
@@ -351,7 +380,13 @@ def render_telegram_html(
     # 3. Protect Markdown links [label](https://...) BEFORE general escape & inline regexes
     def _stash_md_link(m: re.Match) -> str:
         lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
-        href = _html.escape(m.group(2), quote=True)
+        raw_url = m.group(2)
+        if not allow_tg_links and _TG_URL_RE.match(raw_url):
+            mm = _TG_MSG_URL_ID_RE.match(raw_url)
+            if mm and f"#{mm.group(1)}" not in lbl:
+                return _stash(f"{lbl} (<code>#{mm.group(1)}</code>)")
+            return _stash(lbl)
+        href = _html.escape(raw_url, quote=True)
         return _stash(f'<a href="{href}">{lbl}</a>')
 
     work = _MD_LINK_RE.sub(_stash_md_link, work)
@@ -360,6 +395,10 @@ def render_telegram_html(
     def _stash_msg_link(m: re.Match) -> str:
         lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
         mid = int(m.group(2))
+        if not allow_tg_links:
+            if f"#{mid}" in lbl:
+                return _stash(lbl)
+            return _stash(f"{lbl} (<code>#{mid}</code>)")
         url = build_tg_msg_url(chat_id, mid, chat_username)
         if url:
             return _stash(f'<a href="{_html.escape(url, quote=True)}">{lbl}</a>')
@@ -368,10 +407,19 @@ def render_telegram_html(
     work = _MD_MSG_LINK_RE.sub(_stash_msg_link, work)
 
     # 4. Protect bare URLs so * / _ / ~ / #anchors inside URLs are never mangled!
-    work = _BARE_URL_RE.sub(lambda m: _stash(_html.escape(m.group(1), quote=False)), work)
+    def _stash_bare_url(m: re.Match) -> str:
+        u = m.group(1)
+        if not allow_tg_links and _TG_URL_RE.match(u):
+            mm = _TG_MSG_URL_ID_RE.match(u)
+            if mm:
+                return _stash(f"<code>#{mm.group(1)}</code>")
+            return _stash("[TG-ссылка скрыта]")
+        return _stash(_html.escape(u, quote=False))
+
+    work = _BARE_URL_RE.sub(_stash_bare_url, work)
 
     # 4b. Auto-link bare #msg_id references (e.g. #691906, #733025) into clickable Telegram chat message URLs!
-    if chat_id is not None or chat_username:
+    if allow_tg_links and (chat_id is not None or chat_username):
         def _stash_bare_mid(m: re.Match) -> str:
             mid = int(m.group(1))
             url = build_tg_msg_url(chat_id, mid, chat_username)
@@ -608,6 +656,7 @@ class AntiBanSender:
         quote_lookup: Optional[dict[int, str]] = None,
         chat_username: str = "",
         auto_collapse: bool = False,
+        allow_tg_links: bool = True,
     ) -> list[int]:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
@@ -632,7 +681,10 @@ class AntiBanSender:
                         chat_id=chat_id,
                         chat_username=chat_username,
                         auto_collapse=auto_collapse,
+                        allow_tg_links=allow_tg_links,
                     )
+                elif not allow_tg_links:
+                    chunk = _sanitize_tg_links_html(chunk)
                 # Suppress huge Telegram web-preview cards on multi-link lists, t.me message deep-links, or collapsed quotes
                 disable_preview = bool(
                     re.search(r"t\.me/|<blockquote\s+expandable", chunk, re.I)
@@ -696,12 +748,13 @@ class AntiBanSender:
         voice_note: bool = False,
         action: str = "photo",
         attributes: Optional[list] = None,
+        allow_tg_links: bool = True,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
             if len(caption) > 1024:
                 caption = caption[:1020] + "…"
-            caption, cap_pm = render_telegram_html(caption)
+            caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)
 
         def _factory(rt: Optional[int]):
             async def _do():
@@ -742,13 +795,14 @@ class AntiBanSender:
         *,
         caption: Optional[str] = None,
         reply_to: Optional[int] = None,
+        allow_tg_links: bool = True,
     ) -> list[int]:
         """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
         cap_pm: Optional[str] = None
         if caption:
             if len(caption) > 1024:
                 caption = caption[:1020] + "…"
-            caption, cap_pm = render_telegram_html(caption)
+            caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)
 
         def _factory(rt: Optional[int]):
             async def _do():

@@ -289,7 +289,7 @@ class MemoryManager:
                 model=mdl,
                 temperature=0.2,
                 reasoning_effort="none",
-                max_tokens=500,
+                max_tokens=1600,
                 session_key=f"compress_{chat_id}",
             )
             new_sum = (res.get("content") or "").strip()
@@ -325,7 +325,7 @@ class MemoryManager:
             model=mdl,
             temperature=0.2,
             reasoning_effort="none",
-            max_tokens=600,
+            max_tokens=1400,
             session_key=f"pulse_{chat_id}",
         )
         pulse = (res.get("content") or "").strip()
@@ -391,7 +391,7 @@ class MemoryManager:
             model=mdl,
             temperature=0.1,
             reasoning_effort="none",
-            max_tokens=450,
+            max_tokens=1400,
             session_key="dossier_update",
         )
         raw = (res.get("content") or "").strip()

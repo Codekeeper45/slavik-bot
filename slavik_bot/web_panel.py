@@ -51,6 +51,7 @@ class ChatUpdateReq(BaseModel):
     allow_reactions: Optional[int] = None
     allow_spontaneous: Optional[int] = None
     allow_nsfw: Optional[int] = None
+    allow_tg_links: Optional[int] = None
     allow_sandbox: Optional[int] = None
     sandbox_owner_only: Optional[int] = None
     human_typos: Optional[int] = None
@@ -266,6 +267,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "settings": await db.get_all_settings(),
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
+            "tts_status": {
+                "gemini_available": bool(llm.gemini_tts.available),
+                "gemini_keys": len(llm.gemini_tts.keys),
+                "gemini_models": list(llm.gemini_tts.models),
+            },
         }
 
     @app.get("/api/health", dependencies=[Depends(require_auth)])
@@ -273,6 +279,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         return {
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
+            "tts_status": {
+                "gemini_available": bool(llm.gemini_tts.available),
+                "gemini_keys": len(llm.gemini_tts.keys),
+                "gemini_models": list(llm.gemini_tts.models),
+            },
         }
 
     @app.get("/api/traces", dependencies=[Depends(require_auth)])
