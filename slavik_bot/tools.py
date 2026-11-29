@@ -355,6 +355,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": "Если конкретные msg_id не указаны — удалить последние N своих сообщений (1..10 для владельца, 1..3 для участника).",
                         "default": 1,
                     },
+                    "query": {
+                        "type": "string",
+                        "description": "Поиск по тексту/теме среди недавних СВОИХ сообщений прямо в Telegram (например 'лимит', 'тариф', 'опрос', 'график') — удаляет именно подходящие сообщения Славика!",
+                    },
                 },
             },
         },
@@ -1387,7 +1391,7 @@ class ToolExecutor:
 
         if method == "delete_my_message":
             mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
-            return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1))}
+            return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1), str(args.get("query") or ""))}
 
         if method == "send_quote":
             txt = str(args.get("text") or "").strip()[:3800]
@@ -1832,12 +1836,34 @@ class ToolExecutor:
         await c.client(SendReactionRequest(peer=c.chat_id, msg_id=int(msg_id or c.msg_id), reaction=[ReactionEmoji(emoticon=em)]))
         return f"Реакция {em} поставлена."
 
-    async def _do_delete_my_messages(self, msg_ids: Optional[list[int]] = None, last_n: int = 1) -> str:
+    async def _do_delete_my_messages(
+        self,
+        msg_ids: Optional[list[int]] = None,
+        last_n: int = 1,
+        query: str = "",
+    ) -> str:
         c = self.ctx
         me = await c.client.get_me()
         if not me:
             return "Не удалось определить свой аккаунт."
         max_allowed = 10 if c.is_owner else 3
+        now = time.time()
+        q_clean = (query or "").strip().lower()
+
+        async def _can_delete_msg(m) -> bool:
+            if not m or getattr(m, "sender_id", None) != me.id:
+                return False
+            if c.is_owner:
+                return True
+            age_sec = (now - m.date.timestamp()) if getattr(m, "date", None) else 0
+            if age_sec <= 900:
+                return True
+            if m.reply_to and m.reply_to.reply_to_msg_id:
+                parent = await c.db.get_message_by_id(c.chat_id, int(m.reply_to.reply_to_msg_id))
+                if parent and int(parent.get("sender_id") or 0) == int(c.sender_id):
+                    return True
+            return False
+
         raw_ids: list[int] = []
         for x in (msg_ids or []):
             try:
@@ -1847,43 +1873,52 @@ class ToolExecutor:
             except (TypeError, ValueError):
                 continue
 
-        if not raw_ids:
+        verified: list[int] = []
+        if raw_ids:
+            fetched = await c.client.get_messages(c.chat_id, ids=raw_ids[:max_allowed])
+            if not isinstance(fetched, list):
+                fetched = [fetched]
+            for m in fetched:
+                if await _can_delete_msg(m):
+                    verified.append(int(m.id))
+        elif q_clean:
+            # Search directly in live Telegram history (catches command outputs, albums, polls, everything!)
+            q_terms = [w for w in re.findall(r"[\wёЁ]{3,}", q_clean)] or [q_clean]
+            # Expand common Russian synonyms for limits/tariffs
+            if any(w.startswith(("лимит", "квот", "тариф", "подпис")) for w in q_terms):
+                q_terms = list(dict.fromkeys(q_terms + ["тариф", "лимит", "окно", "сообщения (день)", "безлимит", "картинки (день)"]))
+            tg_msgs = await c.client.get_messages(c.chat_id, limit=80)
+            for m in (tg_msgs or []):
+                if not await _can_delete_msg(m):
+                    continue
+                mtxt = (getattr(m, "raw_text", None) or "").lower()
+                if any(t in mtxt for t in q_terms):
+                    verified.append(int(m.id))
+                    if len(verified) >= max_allowed:
+                        break
+        else:
+            # Check direct reply to Slavik's message first
             try:
                 cur_msg = await c.client.get_messages(c.chat_id, ids=c.msg_id)
                 if cur_msg and cur_msg.reply_to and cur_msg.reply_to.reply_to_msg_id:
                     rep = await c.client.get_messages(c.chat_id, ids=int(cur_msg.reply_to.reply_to_msg_id))
-                    if rep and getattr(rep, "sender_id", None) == me.id and (not last_n or int(last_n) <= 1):
-                        raw_ids = [int(rep.id)]
+                    if await _can_delete_msg(rep) and (not last_n or int(last_n) <= 1):
+                        verified = [int(rep.id)]
             except Exception:
                 pass
-        if not raw_ids:
-            n = max(1, min(max_allowed, int(last_n or 1)))
-            recent_bot = await c.db.get_recent_bot_messages(c.chat_id, limit=n)
-            raw_ids = [int(r["msg_id"]) for r in recent_bot]
-        if not raw_ids:
-            return "Не нашёл своих сообщений для удаления в этом чате."
-
-        raw_ids = raw_ids[:max_allowed]
-        verified: list[int] = []
-        now = time.time()
-        fetched = await c.client.get_messages(c.chat_id, ids=raw_ids)
-        if not isinstance(fetched, list):
-            fetched = [fetched]
-        for m in fetched:
-            if not m or getattr(m, "sender_id", None) != me.id:
-                continue
-            if not c.is_owner:
-                age_sec = (now - m.date.timestamp()) if getattr(m, "date", None) else 0
-                is_reply_to_sender = False
-                if m.reply_to and m.reply_to.reply_to_msg_id:
-                    parent = await c.db.get_message_by_id(c.chat_id, int(m.reply_to.reply_to_msg_id))
-                    if parent and int(parent.get("sender_id") or 0) == int(c.sender_id):
-                        is_reply_to_sender = True
-                if age_sec > 900 and not is_reply_to_sender:
-                    continue
-            verified.append(int(m.id))
+            if not verified:
+                n = max(1, min(max_allowed, int(last_n or 1)))
+                # Prefer live Telegram scan so command outputs & multi-bubble bursts are never missed!
+                tg_msgs = await c.client.get_messages(c.chat_id, limit=50)
+                for m in (tg_msgs or []):
+                    if await _can_delete_msg(m):
+                        verified.append(int(m.id))
+                        if len(verified) >= n:
+                            break
 
         if not verified:
+            if q_clean:
+                return f"Не нашёл среди своих недавних сообщений в этом чате ничего по теме «{query}»."
             return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут (старые может удалять только владелец)."
 
         await c.client.delete_messages(c.chat_id, verified)
@@ -1892,7 +1927,7 @@ class ToolExecutor:
             "delete_own",
             chat_id=c.chat_id,
             user_id=c.sender_id,
-            summary=f"Deleted own msg_ids={verified}",
+            summary=f"Deleted own msg_ids={verified}" + (f" (query={query[:40]})" if q_clean else ""),
         )
         return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
@@ -2225,6 +2260,7 @@ class ToolExecutor:
                 return await self._do_delete_my_messages(
                     args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None,
                     int(args.get("last_n") or 1),
+                    str(args.get("query") or ""),
                 )
 
             if name == "manage_self_settings":

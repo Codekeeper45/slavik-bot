@@ -29,7 +29,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender, strip_quote_tags
+from .burst_sender import AntiBanSender, split_into_burst, strip_quote_tags
 from .commands import CommandHandler
 from .config import Settings
 from .db import Database
@@ -990,7 +990,15 @@ class SlavikUserbot:
                 quote_lookup=quote_lookup,
             )
             if sent_ids:
-                await self._save_bot_message(chat_id, sent_ids[-1], strip_quote_tags(final_text), msg_id)
+                clean_full = strip_quote_tags(final_text)
+                parts_txt = split_into_burst(
+                    clean_full,
+                    burst_enabled=bool(persona.get("burst_enabled", 1)),
+                    max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
+                )
+                for idx_s, sid in enumerate(sent_ids):
+                    chunk_txt = parts_txt[idx_s] if idx_s < len(parts_txt) else clean_full
+                    await self._save_bot_message(chat_id, sid, chunk_txt, msg_id if idx_s == 0 else None)
 
         await self.db.log_audit(
             "chat_reply",
