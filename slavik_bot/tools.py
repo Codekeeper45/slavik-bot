@@ -74,7 +74,19 @@ MAX_VAULT_BYTES_PER_CHAT = 150 * 1024 * 1024  # 150 MB per-chat media vault quot
 MAX_VAULT_ITEMS_PER_CHAT = 150
 _REDOS_NESTED_Q_RE = re.compile(r"\([^)]*(?:[+*?|]|\{\d*,?\d*\})[^)]*\)(?:[+*?]|\{\d*,?\d*\})|\\[1-9]")
 _REDOS_UNBOUNDED_Q_RE = re.compile(r"(?<!\\)(?:[+*]|\{\d+,\})")
-MAX_TOOL_OUTPUT_CHARS = 12000
+MAX_TOOL_OUTPUT_CHARS = 18000
+TAVILY_BASE_URL = "https://api.tavily.com"
+WEB_SEARCH_MAX_RESULTS = 8
+WEB_SEARCH_SNIPPET_CHARS = 800
+WEB_EXTRACT_MAX_URLS = 5
+WEB_EXTRACT_MAX_CHARS = 8000
+WEB_CRAWL_MAX_PAGES = 8
+WEB_CRAWL_PAGE_CHARS = 2000
+WEB_MAP_MAX_URLS = 40
+_ADULT_EXCLUDE_DOMAINS = [
+    "pornhub.com", "xvideos.com", "xnxx.com", "onlyfans.com", "rule34.xxx",
+    "nhentai.net", "e621.net", "danbooru.donmai.us", "gelbooru.com", "redgifs.com",
+]
 _SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9._-]")
 _SECRET_HINT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)[^\s'\"]*", re.I)
 
@@ -190,7 +202,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/find_chat_references, "
                 "download_chat_media/download_avatar/fetch_file, generate_image/vision/llm/transcribe_audio, "
                 "make_sticker_webp/video_to_gif/show/send_photo/send_album/send_file/send_sticker_file/send_poll/send_dice/reply_to_message/send_voice, "
-                "web_search/pinterest_search/pinterest_board/fetch_url, read_skill(name)/list_skills()/help_api(). "
+                "web_search/web_extract/web_crawl/web_map/tavily_api/tavily.*/pinterest_search/pinterest_board/fetch_url, read_skill(name)/list_skills()/help_api(). "
                 "Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace', FONT_BOLD. Лимит: до 4 отправок медиа за ход."
             ),
             "parameters": {
@@ -757,23 +769,87 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
-    # ---- 6. WEB, PINTEREST & SMART LINK RESEARCH ----
+    # ---- 6. WEB, PINTEREST & SMART LINK RESEARCH (Pocket-DeepSeek Tavily Suite) ----
     {
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Поиск в интернете через Tavily (до 8 результатов + ответ; для новостей topic='news' и time_range).",
+            "description": (
+                "Ищет информацию в интернете (поисковик Tavily). Возвращает до 8 результатов: заголовок, URL, дату и подробную выдержку текста, "
+                "плюс краткий готовый ответ. Используй, когда вопрос требует актуальных или внешних знаний: новости, события, цены, версии, релизы, "
+                "факты о людях/компаниях/софте, всё чего нет в переписке. Для свежих новостей ставь topic='news' и time_range; "
+                "для сложных вопросов — search_depth='advanced'; можно ограничивать сайты через include_domains/exclude_domains."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
-                    "topic": {"type": "string", "enum": ["general", "news"]},
-                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
-                    "max_results": {"type": "integer"},
-                    "search_depth": {"type": "string", "enum": ["basic", "advanced"]},
+                    "query": {"type": "string", "description": "Поисковый запрос. Формулируй конкретно, как для Google."},
+                    "topic": {"type": "string", "enum": ["general", "news", "finance"], "description": "news — новости с датами; finance — рынки/финансы; general — обычный веб-поиск (по умолчанию)."},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "Опционально: свежесть (day — сутки, week — неделя, month — месяц, year — год)."},
+                    "max_results": {"type": "integer", "description": "Сколько результатов вернуть, 1–8 (по умолчанию 5)."},
+                    "search_depth": {"type": "string", "enum": ["basic", "advanced"], "description": "advanced — глубже и точнее для сложных вопросов; по умолчанию basic."},
+                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "Опционально: искать только на этих доменах (напр. ['github.com', 'reddit.com'])."},
+                    "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "Опционально: исключить домены."},
                     "include_images": {"type": "boolean", "default": False},
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_extract",
+            "description": (
+                "Скачивает и извлекает полный текст веб-страниц по URL в markdown (до 5 за раз, до 8000 символов/стр, обходит JS/Cloudflare). "
+                "Используй, чтобы прочитать конкретную страницу целиком: статью из результатов web_search, ссылку из переписки, документацию, код, инструкции."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Список URL для извлечения (1–5)."},
+                    "extract_depth": {"type": "string", "enum": ["basic", "advanced"], "description": "advanced — для сложных JS-страниц/таблиц; basic по умолчанию."},
+                },
+                "required": ["urls"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_crawl",
+            "description": (
+                "Обходит сайт по ссылкам начиная с url и возвращает тексты найденных страниц (до 8 страниц). "
+                "Используй, когда нужно изучить РАЗДЕЛ сайта целиком (документацию, блог, каталог), а не одну страницу. Дорогая операция — не вызывай без необходимости."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Стартовый URL обхода."},
+                    "instructions": {"type": "string", "description": "Опционально: что именно искать при обходе на естественном языке (напр. «страницы с ценами»)."},
+                    "max_depth": {"type": "integer", "description": "Глубина обхода 1–3 (по умолчанию 2)."},
+                    "limit": {"type": "integer", "description": "Макс. страниц 1–8 (по умолчанию 8)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_map",
+            "description": (
+                "Возвращает карту сайта — список URL страниц, найденных по ссылкам с указанного адреса (до 40). "
+                "Используй, чтобы понять структуру сайта и выбрать нужные страницы для web_extract. Быстрее и дешевле, чем web_crawl."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL сайта для построения карты."},
+                    "instructions": {"type": "string", "description": "Опционально: какие разделы/ссылки искать в приоритете."},
+                    "max_depth": {"type": "integer", "description": "Глубина 1–3 (по умолчанию 2)."},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -861,28 +937,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Умное чтение веб-страницы по URL (авто-обход *.fandom.com через MediaWiki API + авто-фолбэк на Tavily Extract при 403/Cloudflare).",
+            "description": "Умное чтение одного URL напрямую (авто-обход *.fandom.com через MediaWiki API + авто-фолбэк на Tavily Extract при 403/Cloudflare). Для чтения 1–5 статей/документации целиком в markdown предпочитай web_extract.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_research",
-            "description": "Глубокое извлечение веб-страниц через Tavily: action='extract' (полный текст 1–5 urls), 'crawl' (обход раздела сайта по url), 'map' (карта до 40 ссылок сайта).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["extract", "crawl", "map"]},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Для extract: 1–5 URL."},
-                    "url": {"type": "string", "description": "Для crawl / map: стартовый URL."},
-                    "instructions": {"type": "string", "description": "Для crawl: что искать."},
-                },
-                "required": ["action"],
             },
         },
     },
@@ -1052,6 +1111,54 @@ class ToolExecutor:
             return "image/gif", "gif"
         return "", ""
 
+    async def _tavily_post(
+        self, endpoint: str, payload: dict[str, Any], *, timeout: float = 45.0
+    ) -> dict[str, Any]:
+        """POST to api.tavily.com/{endpoint} with Bearer auth (Pocket_bitik-style)."""
+        ep = str(endpoint or "").strip().lstrip("/").lower()
+        if ep not in ("search", "extract", "crawl", "map"):
+            raise ValueError(f"Неподдерживаемый эндпоинт Tavily: {ep!r} (допустимы: search, extract, crawl, map)")
+        key = (self.ctx.settings.tavily_api_key or "").strip()
+        if not key:
+            raise RuntimeError("TAVILY_API_KEY не настроен")
+        clean_payload = {k: v for k, v in (payload or {}).items() if k != "api_key" and v is not None}
+        async with httpx.AsyncClient(timeout=float(timeout)) as hc:
+            r = await hc.post(
+                f"{TAVILY_BASE_URL}/{ep}",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=clean_payload,
+            )
+        if r.status_code != 200:
+            detail = (r.text or "")[:240]
+            try:
+                j = r.json()
+                d = j.get("detail")
+                if isinstance(d, dict):
+                    detail = str(d.get("error") or d)[:240]
+                elif d:
+                    detail = str(d)[:240]
+            except Exception:
+                pass
+            raise RuntimeError(f"Tavily {ep} HTTP {r.status_code}: {detail}")
+        data = r.json()
+        return data if isinstance(data, dict) else {"results": data}
+
+    @staticmethod
+    def _clean_domains(domains: Any, *, limit: int = 12) -> list[str]:
+        if isinstance(domains, str):
+            domains = [x.strip() for x in domains.split(",")]
+        if not isinstance(domains, (list, tuple)):
+            return []
+        out: list[str] = []
+        for d in domains:
+            s = str(d or "").strip().lower()
+            s = re.sub(r"^https?://", "", s).split("/")[0].strip()
+            if s and "." in s and len(s) <= 120 and s not in out:
+                out.append(s)
+            if len(out) >= limit:
+                break
+        return out
+
     async def _do_web_search(
         self,
         query: str,
@@ -1060,6 +1167,9 @@ class ToolExecutor:
         max_results: int = 5,
         search_depth: str = "basic",
         include_images: bool = False,
+        include_domains: Optional[list[str]] = None,
+        exclude_domains: Optional[list[str]] = None,
+        include_raw_content: bool = False,
     ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
@@ -1070,27 +1180,31 @@ class ToolExecutor:
             bad, reason = is_unsafe_web_query_or_url(q)
             if bad:
                 return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
+        n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
         payload: dict[str, Any] = {
-            "api_key": self.ctx.settings.tavily_api_key,
             "query": q,
-            "topic": topic if topic in ("general", "news") else "general",
+            "topic": topic if topic in ("general", "news", "finance") else "general",
             "search_depth": search_depth if search_depth in ("basic", "advanced") else "basic",
-            "max_results": max(1, min(8, int(max_results or 5))),
+            "max_results": n_res,
             "include_answer": True,
         }
+        inc_d = self._clean_domains(include_domains)
+        exc_d = self._clean_domains(exclude_domains)
+        if inc_d:
+            payload["include_domains"] = inc_d
         if include_images:
             payload["include_images"] = True
             payload["include_image_descriptions"] = True
-            payload["exclude_domains"] = [
-                "pornhub.com", "xvideos.com", "xnxx.com", "onlyfans.com", "rule34.xxx",
-                "nhentai.net", "e621.net", "danbooru.donmai.us", "gelbooru.com", "redgifs.com",
-            ]
+            for ad in _ADULT_EXCLUDE_DOMAINS:
+                if ad not in exc_d:
+                    exc_d.append(ad)
+        if exc_d:
+            payload["exclude_domains"] = exc_d
+        if include_raw_content:
+            payload["include_raw_content"] = "markdown"
         if time_range in ("day", "week", "month", "year"):
             payload["time_range"] = time_range
-        async with httpx.AsyncClient(timeout=22.0) as hc:
-            r = await hc.post("https://api.tavily.com/search", json=payload)
-            r.raise_for_status()
-            data = r.json()
+        data = await self._tavily_post("search", payload, timeout=40.0)
         images_clean: list[dict[str, str]] = []
         if include_images:
             for item in (data.get("images") or []):
@@ -1108,18 +1222,24 @@ class ToolExecutor:
                 if bad_i:
                     continue
                 images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
+        results_clean: list[dict[str, Any]] = []
+        for item in (data.get("results") or [])[:WEB_SEARCH_MAX_RESULTS]:
+            row: dict[str, Any] = {
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "published_date": item.get("published_date", ""),
+                "score": round(float(item.get("score") or 0.0), 4),
+                "snippet": (item.get("content") or "")[:WEB_SEARCH_SNIPPET_CHARS],
+            }
+            if include_raw_content and item.get("raw_content"):
+                row["raw_content"] = str(item.get("raw_content") or "")[:5000]
+            results_clean.append(row)
         return {
+            "query": q,
             "answer": data.get("answer") or "",
-            "results": [
-                {
-                    "title": item.get("title", ""),
-                    "url": item.get("url", ""),
-                    "published_date": item.get("published_date", ""),
-                    "snippet": (item.get("content") or "")[:420],
-                }
-                for item in (data.get("results") or [])[:8]
-            ],
+            "results": results_clean,
             "images": images_clean[:8],
+            "response_time": data.get("response_time"),
         }
 
     async def _do_web_image_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
@@ -1450,11 +1570,18 @@ class ToolExecutor:
             r.raise_for_status()
         return txt
 
-    async def _do_web_extract(self, urls: list[str]) -> dict[str, Any]:
+    async def _do_web_extract(
+        self,
+        urls: list[str],
+        *,
+        extract_depth: str = "basic",
+        format: str = "markdown",
+        include_images: bool = False,
+    ) -> dict[str, Any]:
         if isinstance(urls, str):
             urls = [urls]
         clean_urls: list[str] = []
-        for u in [str(x).strip() for x in (urls or []) if x][:5]:
+        for u in [str(x).strip() for x in (urls or []) if x][:WEB_EXTRACT_MAX_URLS]:
             try:
                 await assert_public_url(u)
                 clean_urls.append(u)
@@ -1464,74 +1591,178 @@ class ToolExecutor:
             return {"error": "Нет допустимых публичных URL"}
         if self.ctx.settings.tavily_api_key:
             try:
-                async with httpx.AsyncClient(timeout=28.0) as hc:
-                    r = await hc.post(
-                        "https://api.tavily.com/extract",
-                        json={"api_key": self.ctx.settings.tavily_api_key, "urls": clean_urls},
-                    )
-                    r.raise_for_status()
-                    data = r.json()
-                pages = [
-                    {"url": x.get("url", ""), "content": (x.get("raw_content") or "")[:4500]}
-                    for x in (data.get("results") or [])
+                payload: dict[str, Any] = {
+                    "urls": clean_urls,
+                    "format": format if format in ("markdown", "text") else "markdown",
+                    "extract_depth": extract_depth if extract_depth in ("basic", "advanced") else "basic",
+                }
+                if include_images:
+                    payload["include_images"] = True
+                data = await self._tavily_post("extract", payload, timeout=90.0)
+                pages = []
+                for x in (data.get("results") or []):
+                    raw_c = (x.get("raw_content") or "").strip()
+                    pages.append({
+                        "url": x.get("url", ""),
+                        "title": x.get("title", ""),
+                        "content": raw_c[:WEB_EXTRACT_MAX_CHARS],
+                        "truncated": len(raw_c) > WEB_EXTRACT_MAX_CHARS,
+                    })
+                failed = [
+                    {"url": str(f.get("url") or ""), "error": str(f.get("error") or "failed")}
+                    for f in (data.get("failed_results") or [])
+                    if isinstance(f, dict)
                 ]
-                if pages:
-                    return {"pages": pages}
+                if pages or failed:
+                    return {"pages": pages, "failed": failed}
             except Exception as e:
                 log.debug("Tavily extract fallback to HTTP: %s", e)
         # Fallback direct HTTP (no recursive Tavily retry)
         pages = []
+        failed_fb = []
         for u in clean_urls[:3]:
             try:
                 pages.append({"url": u, "content": await self._do_fetch_url(u, _allow_tavily_fallback=False)})
             except Exception as e:
-                pages.append({"url": u, "error": str(e)})
-        return {"pages": pages}
+                failed_fb.append({"url": u, "error": str(e)})
+        return {"pages": pages, "failed": failed_fb}
 
-    async def _do_web_crawl(self, url: str, instructions: str = "") -> dict[str, Any]:
+    async def _do_web_crawl(
+        self, url: str, instructions: str = "", *, max_depth: int = 2, limit: int = WEB_CRAWL_MAX_PAGES
+    ) -> dict[str, Any]:
         try:
             await assert_public_url(url)
         except SSRFError:
             return {"error": "Недопустимый URL"}
         if not self.ctx.settings.tavily_api_key:
             return {"error": "TAVILY_API_KEY не настроен"}
+        lim = max(1, min(WEB_CRAWL_MAX_PAGES, int(limit or WEB_CRAWL_MAX_PAGES)))
+        depth = max(1, min(3, int(max_depth or 2)))
         payload: dict[str, Any] = {
-            "api_key": self.ctx.settings.tavily_api_key,
             "url": url,
-            "max_depth": 2,
-            "limit": 6,
+            "max_depth": depth,
+            "limit": lim,
         }
-        if instructions.strip():
-            payload["instructions"] = instructions.strip()
-        async with httpx.AsyncClient(timeout=40.0) as hc:
-            r = await hc.post("https://api.tavily.com/crawl", json=payload)
-            r.raise_for_status()
-            data = r.json()
+        if (instructions or "").strip():
+            payload["instructions"] = instructions.strip()[:500]
+        data = await self._tavily_post("crawl", payload, timeout=120.0)
         return {
+            "base_url": data.get("base_url") or url,
             "pages": [
-                {"url": x.get("url", ""), "content": (x.get("raw_content") or "")[:2000]}
-                for x in (data.get("results") or [])[:6]
-            ]
+                {
+                    "url": x.get("url", ""),
+                    "content": (x.get("raw_content") or "").strip()[:WEB_CRAWL_PAGE_CHARS],
+                    "truncated": len((x.get("raw_content") or "").strip()) > WEB_CRAWL_PAGE_CHARS,
+                }
+                for x in (data.get("results") or [])[:lim]
+            ],
         }
 
-    async def _do_web_map(self, url: str) -> dict[str, Any]:
+    async def _do_web_map(
+        self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = WEB_MAP_MAX_URLS
+    ) -> dict[str, Any]:
         try:
             await assert_public_url(url)
         except SSRFError:
             return {"error": "Недопустимый URL"}
         if not self.ctx.settings.tavily_api_key:
             return {"error": "TAVILY_API_KEY не настроен"}
-        async with httpx.AsyncClient(timeout=25.0) as hc:
-            r = await hc.post(
-                "https://api.tavily.com/map",
-                json={"api_key": self.ctx.settings.tavily_api_key, "url": url, "limit": 40},
-            )
-            r.raise_for_status()
-            data = r.json()
+        lim = max(1, min(WEB_MAP_MAX_URLS, int(limit or WEB_MAP_MAX_URLS)))
+        depth = max(1, min(3, int(max_depth or 2)))
+        payload: dict[str, Any] = {"url": url, "limit": lim, "max_depth": depth}
+        if (instructions or "").strip():
+            payload["instructions"] = instructions.strip()[:500]
+        data = await self._tavily_post("map", payload, timeout=75.0)
         urls = []
-        for x in (data.get("results") or [])[:40]:
+        for x in (data.get("results") or [])[:lim]:
             urls.append(str(x.get("url") or "") if isinstance(x, dict) else str(x))
-        return {"urls": [u for u in urls if u]}
+        return {"base_url": data.get("base_url") or url, "urls": [u for u in urls if u]}
+
+    async def _do_tavily_api(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Direct raw Tavily Web Search API proxy for the isolated Python sandbox.
+        Keeps TAVILY_API_KEY strictly on the host while giving full API access (search/extract/crawl/map)
+        with SSRF validation, NSFW image guards, and bounded response payloads."""
+        ep = str(endpoint or "").strip().lstrip("/").lower()
+        if ep not in ("search", "extract", "crawl", "map"):
+            return {"error": f"Недопустимый эндпоинт Tavily: {ep!r}. Разрешены: search, extract, crawl, map."}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        body = dict(payload) if isinstance(payload, dict) else {}
+        body.pop("api_key", None)
+
+        if ep == "search":
+            q = str(body.get("query") or "").strip()
+            if not q:
+                return {"error": "Поле query обязательно для tavily_api('search', ...)"}
+            body["query"] = q
+            body["max_results"] = max(1, min(10, int(body.get("max_results") or 5)))
+            if body.get("include_images"):
+                bad, reason = is_unsafe_web_query_or_url(q)
+                if bad:
+                    return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
+                exc_d = self._clean_domains(body.get("exclude_domains"))
+                for ad in _ADULT_EXCLUDE_DOMAINS:
+                    if ad not in exc_d:
+                        exc_d.append(ad)
+                body["exclude_domains"] = exc_d
+            timeout = 45.0
+        elif ep == "extract":
+            raw_urls = body.get("urls")
+            if isinstance(raw_urls, str):
+                raw_urls = [raw_urls]
+            clean_urls: list[str] = []
+            for u in [str(x).strip() for x in (raw_urls or []) if x][:WEB_EXTRACT_MAX_URLS]:
+                try:
+                    await assert_public_url(u)
+                    clean_urls.append(u)
+                except SSRFError:
+                    continue
+            if not clean_urls:
+                return {"error": "Нет допустимых публичных URL для extract"}
+            body["urls"] = clean_urls
+            body.setdefault("format", "markdown")
+            timeout = 90.0
+        elif ep == "crawl":
+            u = str(body.get("url") or "").strip()
+            try:
+                await assert_public_url(u)
+            except SSRFError:
+                return {"error": "Недопустимый URL для crawl"}
+            body["url"] = u
+            body["limit"] = max(1, min(WEB_CRAWL_MAX_PAGES, int(body.get("limit") or WEB_CRAWL_MAX_PAGES)))
+            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
+            timeout = 120.0
+        else:  # map
+            u = str(body.get("url") or "").strip()
+            try:
+                await assert_public_url(u)
+            except SSRFError:
+                return {"error": "Недопустимый URL для map"}
+            body["url"] = u
+            body["limit"] = max(1, min(50, int(body.get("limit") or WEB_MAP_MAX_URLS)))
+            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
+            timeout = 75.0
+
+        data = await self._tavily_post(ep, body, timeout=timeout)
+        # Filter unsafe image URLs if returned & cap huge raw_content fields for safe IPC transfer
+        if isinstance(data.get("images"), list):
+            safe_imgs = []
+            for im in data["images"]:
+                if isinstance(im, str):
+                    if im.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(im)[0]:
+                        safe_imgs.append(im)
+                elif isinstance(im, dict):
+                    u_i = str(im.get("url") or "")
+                    if u_i.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(
+                        f"{u_i} {im.get('title', '')} {im.get('description', '')}"
+                    )[0]:
+                        safe_imgs.append(im)
+            data["images"] = safe_imgs[:10]
+        if isinstance(data.get("results"), list):
+            for item in data["results"]:
+                if isinstance(item, dict) and isinstance(item.get("raw_content"), str) and len(item["raw_content"]) > 16000:
+                    item["raw_content"] = item["raw_content"][:16000] + "\n…[truncated_at_16k]"
+        return data
 
     @staticmethod
     def _parse_single_dt(val: str, *, is_end: bool = False) -> Optional[datetime]:
@@ -3318,7 +3549,8 @@ class ToolExecutor:
         c = self.ctx
         args = args if isinstance(args, dict) else {}
         if method == "web_search":
-            self._consume_rpc_budget("web", non_owner_max=6)
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
             return await self._do_web_search(
                 str(args.get("query") or ""),
                 topic=str(args.get("topic") or "general"),
@@ -3326,11 +3558,16 @@ class ToolExecutor:
                 max_results=int(args.get("max_results") or 5),
                 search_depth=str(args.get("search_depth") or "basic"),
                 include_images=bool(args.get("include_images", False)),
+                include_domains=args.get("include_domains"),
+                exclude_domains=args.get("exclude_domains"),
+                include_raw_content=bool(args.get("include_raw_content", False)),
             )
         if method == "web_image_search":
-            self._consume_rpc_budget("web", non_owner_max=6)
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
             return await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
         if method == "web_inspect_image":
+            c.used_research_in_turn = True
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
         if method == "send_web_image":
             return await self._do_send_web_image(
@@ -3348,12 +3585,42 @@ class ToolExecutor:
                 note=str(args.get("note") or ""),
             )
         if method == "web_extract":
-            return await self._do_web_extract(args.get("urls") or [])
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_extract(
+                args.get("urls") or [],
+                extract_depth=str(args.get("extract_depth") or "basic"),
+                format=str(args.get("format") or "markdown"),
+                include_images=bool(args.get("include_images", False)),
+            )
         if method == "web_crawl":
-            return await self._do_web_crawl(str(args.get("url") or ""), str(args.get("instructions") or ""))
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_crawl(
+                str(args.get("url") or ""),
+                str(args.get("instructions") or ""),
+                max_depth=int(args.get("max_depth") or 2),
+                limit=int(args.get("limit") or WEB_CRAWL_MAX_PAGES),
+            )
         if method == "web_map":
-            return await self._do_web_map(str(args.get("url") or ""))
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_map(
+                str(args.get("url") or ""),
+                instructions=str(args.get("instructions") or ""),
+                max_depth=int(args.get("max_depth") or 2),
+                limit=int(args.get("limit") or WEB_MAP_MAX_URLS),
+            )
+        if method == "tavily_api":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_tavily_api(
+                str(args.get("endpoint") or ""),
+                args.get("payload") if isinstance(args.get("payload"), dict) else {},
+            )
         if method == "fetch_url":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
             return await self._do_fetch_url(str(args.get("url") or ""))
 
         if method == "chat_search":
@@ -4696,7 +4963,8 @@ class ToolExecutor:
         )
         _research_tools = {
             "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
-            "web_image_search", "web_search", "web_inspect_image", "chat_inspect_image",
+            "web_image_search", "web_search", "web_extract", "web_crawl", "web_map",
+            "web_inspect_image", "chat_inspect_image",
             "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search",
             "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
             "web_research", "memory_store", "media_vault", "search_lore", "list_saved_media",
@@ -5670,32 +5938,40 @@ class ToolExecutor:
                 digest = await self._do_chat_digest(period=period, date_from=df, date_to=dt_, limit=lim, focus=focus)
                 return wrap_untrusted("реальная история чата из Telegram", digest)
 
-            # 7. WEB RESEARCH SUITE (web content = untrusted)
+            # 7. WEB RESEARCH SUITE (Pocket-DeepSeek Tavily Suite; web content = untrusted)
             if name == "web_search":
                 inc_img = bool(args.get("include_images", False))
+                q_str = str(args.get("query") or "").strip()
                 data = await self._do_web_search(
-                    str(args.get("query") or ""),
+                    q_str,
                     topic=str(args.get("topic") or "general"),
                     time_range=str(args.get("time_range") or ""),
                     max_results=int(args.get("max_results") or 5),
                     search_depth=str(args.get("search_depth") or "basic"),
                     include_images=inc_img,
+                    include_domains=args.get("include_domains"),
+                    exclude_domains=args.get("exclude_domains"),
                 )
                 if data.get("error"):
                     return data["error"]
+                results = data.get("results") or []
                 lines = []
+                if results:
+                    lines.append(f"Веб-поиск «{q_str}»: {len(results)} результатов.")
                 if data.get("answer"):
-                    lines.append(f"Краткий ответ: {data['answer']}")
-                for r in data.get("results") or []:
-                    dt = f" [{r['published_date']}]" if r.get("published_date") else ""
-                    lines.append(f"• {r['title']}{dt} ({r['url']}): {r['snippet']}")
+                    lines.append(f"💡 Краткий ответ поисковика: {data['answer']}")
+                for r in results:
+                    dt = f" | 📅 {r['published_date']}" if r.get("published_date") else ""
+                    lines.append(f"• {r['title']}{dt}\n  {r['url']}\n  {r['snippet']}")
                 if inc_img and data.get("images"):
                     lines.append("\nНайденные изображения:")
                     for idx_im, im in enumerate(data["images"], 1):
                         lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
                 if lines:
-                    lines.append("\n(В ответе указывай источники кликабельными ссылками [Название](URL)!)")
-                return wrap_untrusted("результаты веб-поиска", "\n".join(lines)) if lines else "Ничего не найдено."
+                    lines.append(
+                        "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/кода нужной страницы вызови web_extract!)"
+                    )
+                return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено."
 
             if name == "web_image_search":
                 data = await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
@@ -5774,25 +6050,55 @@ class ToolExecutor:
                 return json.dumps(res, ensure_ascii=False)
 
             if name == "web_extract":
-                data = await self._do_web_extract(args.get("urls") or [])
+                data = await self._do_web_extract(
+                    args.get("urls") or [],
+                    extract_depth=str(args.get("extract_depth") or "basic"),
+                )
                 if data.get("error"):
                     return data["error"]
-                return wrap_untrusted("содержимое веб-страниц", "\n\n---\n\n".join(
-                    f"URL: {p['url']}\n{p.get('content') or p.get('error', '')}" for p in (data.get("pages") or [])
-                ))
+                parts: list[str] = []
+                for p in (data.get("pages") or []):
+                    cut = " …(обрезано)" if p.get("truncated") else ""
+                    parts.append(f"═══ {p['url']} ═══\n{p.get('content') or p.get('error', '')}{cut}")
+                for f_ in (data.get("failed") or []):
+                    parts.append(f"⚠️ Не удалось извлечь: {f_.get('url')} ({f_.get('error', '')})")
+                return wrap_untrusted("содержимое веб-страниц", "\n\n".join(parts)) if parts else "Не удалось извлечь ни одной страницы."
 
             if name == "web_crawl":
-                data = await self._do_web_crawl(str(args.get("url") or ""), str(args.get("instructions") or ""))
+                u_c = str(args.get("url") or "").strip()
+                data = await self._do_web_crawl(
+                    u_c,
+                    str(args.get("instructions") or ""),
+                    max_depth=int(args.get("max_depth") or 2),
+                    limit=int(args.get("limit") or WEB_CRAWL_MAX_PAGES),
+                )
                 if data.get("error"):
                     return data["error"]
-                body = "\n\n---\n\n".join(f"URL: {p['url']}\n{p['content']}" for p in (data.get("pages") or []))
-                return wrap_untrusted("обход сайта", body) if body else "Ничего не собрано."
+                pages = data.get("pages") or []
+                if not pages:
+                    return f"Обход {u_c}: страниц не найдено."
+                parts = [f"Обход {u_c}: {len(pages)} страниц."]
+                for p in pages:
+                    cut = " …(обрезано)" if p.get("truncated") else ""
+                    parts.append(f"═══ {p['url']} ═══\n{p['content']}{cut}")
+                return wrap_untrusted("обход сайта", "\n\n".join(parts))
 
             if name == "web_map":
-                data = await self._do_web_map(str(args.get("url") or ""))
+                u_m = str(args.get("url") or "").strip()
+                data = await self._do_web_map(
+                    u_m,
+                    instructions=str(args.get("instructions") or ""),
+                    max_depth=int(args.get("max_depth") or 2),
+                )
                 if data.get("error"):
                     return data["error"]
-                return "Карта URL:\n" + "\n".join(data.get("urls") or [])
+                urls = data.get("urls") or []
+                if not urls:
+                    return f"Карта {u_m}: ссылок не найдено."
+                return wrap_untrusted(
+                    "карта сайта",
+                    f"Карта сайта {u_m} ({len(urls)} ссылок):\n" + "\n".join(f"• {u}" for u in urls),
+                )
 
             if name == "fetch_url":
                 return wrap_untrusted("веб-страница", await self._do_fetch_url(str(args.get("url") or "")))
