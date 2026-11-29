@@ -1931,27 +1931,27 @@ class CommandHandler:
                 await reply_html("Настройки Славика доступны только Owner")
                 return True
             sub = args[0].lower() if args else "status"
-            if sub in ("help", "команды", "помощь"):
+            if sub in ("help", "команды", "помощь", "хелп", "?"):
                 await reply_html(ADMIN_HELP_TEXT)
                 return True
-            if sub in ("on", "вкл", "старт", "1"):
+            if sub in ("on", "вкл", "включить", "старт", "1"):
                 await self.db.update_chat(chat_id, enabled=1)
                 if callable(self.on_chat_enabled):
                     self.on_chat_enabled(chat_id)
                 log.info("Owner enabled chat=%s via /%s %s", chat_id, cmd, sub)
                 await reply_html("Окей, я в этом чате <b>включён</b>")
                 return True
-            if sub in ("off", "выкл", "офф", "стоп", "0"):
+            if sub in ("off", "выкл", "выключить", "офф", "стоп", "0"):
                 await self.db.update_chat(chat_id, enabled=0)
                 log.info("Owner disabled chat=%s via /%s %s", chat_id, cmd, sub)
                 await reply_html("Выключил себя в этом чате")
                 return True
-            if sub == "reset":
+            if sub in ("reset", "сброс", "очистить"):
                 await self.db.clear_chat_context(chat_id)
                 await reply_html("Контекст и выжимка этого чата очищены")
                 return True
-            if sub == "динамика":
-                val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл")) else 0
+            if sub in ("динамика", "dynamic"):
+                val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл", "да")) else 0
                 await self.db.update_chat(chat_id, dynamic_limits_enabled=val)
                 await reply_html(f"Динамические лимиты в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ'}</b>")
                 return True
@@ -1962,7 +1962,12 @@ class CommandHandler:
                     f"Кликабельные <code>t.me/</code> ссылки в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ (защита от анти-спам ботов типа Iris)'}</b>"
                 )
                 return True
-            if sub == "list":
+            if sub in ("typos", "опечатки"):
+                val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл", "да")) else 0
+                await self.db.update_chat(chat_id, human_typos=val)
+                await reply_html(f"Имитация опечаток в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ'}</b>")
+                return True
+            if sub in ("list", "список", "чаты"):
                 chats = await self.db.list_chats()
                 en = [c for c in chats if c["enabled"]]
                 if not en:
@@ -2077,8 +2082,8 @@ class CommandHandler:
                     emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"model_override": chosen})
                     await reply_html(f"🧠 Поставил модель для этого чата: <code>{esc_html(chosen)}</code> ({prov_lbl})", auto_delete_sec=0.0)
                 return True
-            if sub == "persona":
-                if len(args) < 2 or args[1] == "list":
+            if sub in ("persona", "персона", "режим", "характер"):
+                if len(args) < 2 or args[1].lower() in ("list", "список"):
                     ps = await self.db.list_personas()
                     lines = ["<b>Доступные пресеты характера:</b>"]
                     for p in ps:
@@ -2093,12 +2098,12 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, persona_id=pid)
                 await reply_html(f"Переключил характер чата на <b>{esc_html(p['name'])}</b> (<code>{esc_html(pid)}</code>)")
                 return True
-            if sub == "pulse":
+            if sub in ("pulse", "пульс", "сводка"):
                 pulse = await self.memory.build_daily_pulse(chat_id)
                 # LLM output is untrusted markup: escape it for parse_mode=html
                 await reply_html(f"<b>Пульс дня обновлён:</b>\n{esc_html(pulse)}")
                 return True
-            if sub == "status":
+            if sub in ("status", "статус", "инфо"):
                 c = await self.db.get_chat(chat_id) or {}
                 g_mdl = await self.db.get_setting("chat_model", self.settings.default_chat_model)
                 aux_mdl = c.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
@@ -2114,5 +2119,13 @@ class CommandHandler:
                     f"• Пульс дня: {sm.get('pulse_date') or 'не собирался'}"
                 )
                 return True
+            await reply_html(
+                f"Неизвестная подкоманда <code>{esc_html(sub)}</code>.\n"
+                "Доступно: <code>status</code> (статус) · <code>model</code> (модель) · <code>on</code>/<code>off</code> (вкл/выкл) · "
+                "<code>list</code> (чаты) · <code>persona</code> (режим) · <code>pulse</code> (пульс) · "
+                "<code>links</code> (ссылки) · <code>динамика</code> · <code>typos</code> (опечатки) · "
+                "<code>reset</code> (сброс) · <code>help</code> (помощь)"
+            )
+            return True
 
         return False

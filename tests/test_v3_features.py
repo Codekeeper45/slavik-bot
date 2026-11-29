@@ -155,11 +155,11 @@ async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Pat
 
         # 3. Interactive Chat Games + Progressive Pillow Crop + Leaderboard (Our #4)
         gm = ChatGameManager(db, llm)
-        g_dan = await gm.start_game(-1001, "данетки", starter_id=101, starter_name="владелец")
+        g_dan = await gm.start_game(-1001, "данетки", starter_id=101, starter_name="Марат")
         assert g_dan["ok"] and g_dan["game_type"] == "danetki"
         h1 = await gm.advance_action(-1001, "hint")
         assert h1["ok"] and h1.get("hint")
-        aw = await gm.advance_action(-1001, "award", user_id=101, user_name="владелец", points=250)
+        aw = await gm.advance_action(-1001, "award", user_id=101, user_name="Марат", points=250)
         assert aw["ok"] and aw["finished"] and aw["total_score"] == 250
         lb = await gm.leaderboard(-1001)
         assert lb and lb[0]["user_id"] == 101 and lb[0]["points"] == 250
@@ -171,7 +171,7 @@ async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Pat
         c4 = make_progressive_crop(sample_img.read_bytes(), 4)
         with Image.open(io.BytesIO(c1)) as i1, Image.open(io.BytesIO(c3)) as i3, Image.open(io.BytesIO(c4)) as i4:
             assert i1.width < i3.width < i4.width
-        g_cr = await gm.start_game(-1001, "crop_guess", starter_id=101, starter_name="владелец", image_path=str(sample_img), secret_label="Жёлтый квадрат")
+        g_cr = await gm.start_game(-1001, "crop_guess", starter_id=101, starter_name="Марат", image_path=str(sample_img), secret_label="Жёлтый квадрат")
         assert g_cr["ok"] and g_cr.get("crop_bytes")
         nxt_cr = await gm.advance_action(-1001, "next_crop")
         assert nxt_cr["ok"] and nxt_cr["stage"] == 2 and nxt_cr.get("crop_bytes")
@@ -191,7 +191,7 @@ async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Pat
         assert lbl5 == "2026-11-27 19:00"
         nxt_wd = compute_next_recurrence(datetime(2026, 11, 27, 9, 30, tzinfo=TZ_LOCAL).timestamp(), "weekdays")
         assert nxt_wd and datetime.fromtimestamp(nxt_wd, TZ_LOCAL).weekday() < 5
-        aid = await db.create_agenda_item(-1001, "владелец", "проверить деплой", ts2, recurrence="daily", created_by=101, thread_id=55)
+        aid = await db.create_agenda_item(-1001, "Марат", "проверить деплой", ts2, recurrence="daily", created_by=101, thread_id=55)
         pend = await db.list_chat_agenda(-1001)
         assert any(a["id"] == aid and a["recurrence"] == "daily" and a["thread_id"] == 55 for a in pend)
         assert await db.cancel_agenda_item(aid, chat_id=-1001) is True
@@ -272,7 +272,7 @@ async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Pat
         tctx = ToolContext(
             client=None, db=db, llm=llm, memory=None, quotas=None, sender=AntiBanSender(), art=None, fish=None,  # type: ignore[arg-type]
             sandbox=sbx, settings=settings, chat={"chat_id": -1001, "allow_sandbox": 1},
-            chat_id=-1001, msg_id=1, sender_id=settings.owner_id, sender_name="владелец",
+            chat_id=-1001, msg_id=1, sender_id=settings.owner_id, sender_name="Марат",
             media_gate=gate, vec_mem=vec_mem, games=gm, skills_forge=forge, thread_id=55,
             tool_results={"res#1": "FULL_BIG_PAYLOAD_12345"},
         )
@@ -297,7 +297,7 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         sres = await sbx.execute(
             chat_id=-1001,
             code=code,
-            context={"chat_id": -1001, "sender_id": settings.owner_id, "sender_name": "владелец", "msg_id": 1},
+            context={"chat_id": -1001, "sender_id": settings.owner_id, "sender_name": "Марат", "msg_id": 1},
             rpc_handler=tex._sandbox_rpc,
             timeout_sec=45.0,
         )
@@ -446,7 +446,7 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         # Real-world long Toster riddle roundup (#733119 style) with multiple msg links + web link + inner quote!
         long_md = (
             "Так, собрал все угадайки, что были в «Тостере»:\n\n"
-            "1. **[Шипы-угадайка от владельца](#691906)** (#691908) — «Угадайте кто и кто».\n"
+            "1. **[Шипы-угадайка от Марата](#691906)** (#691908) — «Угадайте кто и кто».\n"
             "Ответ: Дипсик и Арель ([угадала Mila](msg:691911)).\n\n"
             "2. **Колобки от Чесс Леди** — #689700, ответ: смена голоса (#689701).\n\n"
             "3. **Угадайка про сервера** — #706118.\n"
@@ -1196,6 +1196,88 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
             f"[PASS] v3.7 SkillsForge Auto-Reflector + Auto Memory Palace & Rapport/Meme Recall + "
             f"Video/Circle Subtitled GIF ({gif_res['size_bytes']//1024}KB) & WEBM Sticker ({webm_res['size_bytes']//1024}KB, 512x512, {webm_res['duration']}s, no-audio)!"
         )
+
+        # 25. v3.8 Audit Hardening: P0 (reply tag armor, active art dedup, Pre-Art Agentic Gate, hate_extremism UX),
+        #     P1 #6 (active_art_jobs context), P2 (owner name normalization, clean STT models), P3 (RU subcommands & help)
+        from slavik_bot.art_pipeline import ArtJob as _AJ38, ArtPipeline as _AP38, _user_facing_error as _ufe38
+        from slavik_bot.memory import normalize_owner_name as _norm_own
+        from slavik_bot.tools import ToolContext as _TC38, ToolExecutor as _TE38
+        from slavik_bot.commands import CommandHandler as _CH38
+        from slavik_bot.burst_sender import AntiBanSender as _ABS38
+
+        # 25a. Owner name normalization (preserves unrelated words like 'эмираты')
+        assert _norm_own("Марат сказал Марату и Маратом про эмираты") == "Owner сказал Owner и Owner про эмираты"
+        assert _norm_own("Обычный текст") == "Обычный текст"
+
+        # 25b. Natural user-facing error for hate_extremism safety block (no raw English category dump)
+        ue_hate = _ufe38(ValueError("Сгенерированный арт заблокирован фильтром безопасности (hate_extremism)"))
+        assert "hate_extremism" not in ue_hate and "фильтр" in ue_hate.lower(), f"Raw error leaked: {ue_hate!r}"
+
+        # 25c. Active art job tracking + Pre-Generation Agentic Research Gate + duplicate art guard
+        ap38 = _AP38(settings, db, llm, _ABS38())
+        ap38.jobs.append(_AJ38(job_id="j1", chat_id=-100381, user_id=1, user_name="Owner", raw_request="Глава 2 манги чата", status="running"))
+        ap38.jobs.append(_AJ38(job_id="j2", chat_id=-100381, user_id=1, user_name="Owner", raw_request="Старый арт", status="done"))
+        ap38.jobs.append(_AJ38(job_id="j3", chat_id=-100382, user_id=2, user_name="X", raw_request="Чужой чат", status="running"))
+        act38 = ap38.get_active_jobs(-100381)
+        assert len(act38) == 1 and act38[0]["job_id"] == "j1", f"Bad active_jobs: {act38}"
+        dyn_art38 = _dyn37(
+            chat={"chat_id": -100381, "title": "ArtChat", "chat_type": "group", "allow_tg_links": 1},
+            owner_id=1000000001, owner_username="owner",
+            sender_id=2, sender_name="Wayne", sender_username="wayne",
+            summary_row={}, dossiers=[], matched_lore=[], active_art_jobs=act38,
+        )
+        assert "АКТИВНАЯ ГЕНЕРАЦИЯ В ЭТОМ ЧАТЕ" in dyn_art38 and "Глава 2 манги" in dyn_art38
+
+        # Pre-Art Research Gate blocks blind no-ref character generation WITHOUT consuming quota
+        class _DummyQuotas38:
+            def __init__(self):
+                self.consumed = 0
+            async def check_and_consume(self, *a, **kw):
+                self.consumed += 1
+                return type("Q", (), {"allowed": True, "warning_text": ""})()
+
+        dq38 = _DummyQuotas38()
+        tc38 = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100389, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
+            chat_id=-100389, msg_id=10, sender_id=1000000001, sender_name="Owner",
+        )
+        ex38 = _TE38(tc38)
+        gate_out = await ex38.execute("generate_art", {"prompt": "Нарисуй Миту Заводчанку из MiSide на заводе"})
+        assert gate_out.startswith("СТОП — АГЕНТНАЯ ПРОВЕРКА"), f"Pre-art research gate missed: {gate_out!r}"
+        assert dq38.consumed == 0, f"Quota should NOT be consumed on research gate nudge, got {dq38.consumed}"
+        # Duplicate art guard blocks non-owner re-trigger while active job is running in -100381
+        tc38_dup = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100381, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
+            chat_id=-100381, msg_id=11, sender_id=9999, sender_name="Wayne", is_owner_verified=False,
+        )
+        ex38_dup = _TE38(tc38_dup)
+        dup_out = await ex38_dup.execute("generate_art", {"prompt": "Глава 2 манги чата с капюшоном"})
+        assert "уже рисуется арт #j1" in dup_out and dq38.consumed == 0, f"Active art dedup failed: {dup_out!r}"
+
+        # 25d. Agentic Lazy-Analytics Pre-Flight Gate
+        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата и кто чаще всех пишет за месяц", set()) != ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата", {"get_chat_digest"}) == ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, собери все споры за неделю", set()) != ""
+        assert SlavikUserbot._detect_lazy_analytics("Славик, привет, как дела?", set()) == ""
+
+        # 25e. P3 Russian /славик subcommands & unknown subcommand hint (never leaks to LLM!)
+        sent_cmd38: list[str] = []
+        class _CmdSender38:
+            async def send_burst(self, client, cid, text, **kw):
+                sent_cmd38.append(text)
+                return [{"msg_id": 777, "text": text, "reply_to": kw.get("reply_to")}]
+        ch38 = _CH38(db, llm, mm37, dq38, _CmdSender38(), ap38, None, settings, time.time())
+        ev38 = type("Ev", (), {"chat_id": -100381, "id": 55, "is_reply": False, "media": None, "message": None})()
+        assert await ch38.try_handle(None, ev38, "/славик статус", settings.owner_id, "Owner", False, is_owner=True)
+        assert await ch38.try_handle(None, ev38, "/славик список", settings.owner_id, "Owner", False, is_owner=True)
+        assert await ch38.try_handle(None, ev38, "/славик абракадабра", settings.owner_id, "Owner", False, is_owner=True)
+        assert any("Неизвестная подкоманда" in s and "model" in s for s in sent_cmd38), f"Missing subcommand help: {sent_cmd38}"
+
+        print("[PASS] v3.8 P0/P1#6/P2/P3 + Agentic Pre-Art & Lazy-Analytics Gates + Active Art Dedup + RU Subcommands!")
 
 
 if __name__ == "__main__":

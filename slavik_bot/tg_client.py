@@ -168,6 +168,8 @@ class SlavikUserbot:
         self._bg_tasks: set[asyncio.Task] = set()
         # Anti-flood "скорострел" tracker: (chat_id, user_id) -> {"count": int, "warned": bool}
         self._user_inflight: dict[tuple[int, int], dict[str, Any]] = {}
+        # Telegram media album coalescing buffer: (chat_id, grouped_id) -> {"items": [...]}
+        self._album_buf: dict[tuple[int, int], dict[str, Any]] = {}
         # Incoming message de-dup against Telethon reconnect replays
         self._seen_msg_ids: "OrderedDict[tuple[int, int], float]" = OrderedDict()
         # Reaction de-dup: UpdateMessageReactions re-sends the whole recent list on every change
@@ -683,6 +685,36 @@ class SlavikUserbot:
                 low,
             ):
                 return "заявлен поиск по истории чата/интернету без вызова инструментов поиска"
+        return ""
+
+    @staticmethod
+    def _detect_lazy_analytics(trigger_text: str, ok_tools: set[str]) -> str:
+        """Agentic Pre-Flight Gate: catch lazy top-of-head answers on complex analytical/search queries
+        about the chat or chatters when ZERO search/history/digest/python tools were called!"""
+        read_tools = {
+            "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
+            "get_chat_digest", "hybrid_search", "find_chat_references", "memory_store",
+            "web_search", "web_image_search", "fetch_url", "web_research",
+            "web_digest_link", "pinterest", "python_repl",
+        }
+        if ok_tools & read_tools:
+            return ""
+        low = (trigger_text or "").strip().lower()
+        if len(low) < 16:
+            return ""
+        patterns = (
+            (r"\b(?:проанализируй|разбери|изучи|исследуй)\s+(?:весь\s+|этот\s+)?(?:чат|участник\w*|чатер\w*|активност\w*|переписк\w*|истори\w*)",
+             "аналитический запрос по чату/участникам без вызова инструментов чтения истории"),
+            (r"\b(?:кто\s+(?:чаще|больше|меньше|перв\w+|активн\w+)|топ[\s-]?\d*\s+(?:участник\w*|флудер\w*|чатер\w*|активн\w*)|статистик\w*\s+(?:по\s+)?чат\w*)",
+             "статистический/сравнительный запрос по чату без поиска по истории"),
+            (r"\b(?:собери|вытащи|найди)\s+(?:все|вс[её]|список)\s+(?:сообщени\w*|упоминани\w*|спор\w*|мем\w*|цитат\w*|угадайк\w*|арт\w*|рефер\w*)",
+             "поисковый запрос «собери все...» без инструментов поиска"),
+            (r"\b(?:что\s+(?:ты\s+)?думаешь\s+о\s+каждом|характеристик\w*\s+(?:всех|каждого)\s+(?:участник\w*|чатер\w*)|за\s+(?:вс[её]\s+время|месяц|недел\w+|год)\s+(?:в\s+чате|писал|было))",
+             "обзор участников/периода чата без сбора реального контекста"),
+        )
+        for pat, reason in patterns:
+            if re.search(pat, low):
+                return reason
         return ""
 
     @staticmethod
@@ -1295,7 +1327,15 @@ class SlavikUserbot:
         else:
             chat = await self.db.upsert_chat(chat_id, title=chat_title, username=chat_uname, chat_type=ctype)
 
-        sender_name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or getattr(sender, "title", "") or str(sender_id)
+        sender_name = (
+            "Owner"
+            if is_owner
+            else (
+                f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip()
+                or getattr(sender, "title", "")
+                or str(sender_id)
+            )
+        )
         sender_username = getattr(sender, "username", "") or ""
         text = event.raw_text or ""
 
@@ -1378,7 +1418,70 @@ class SlavikUserbot:
             data={"sender": sender_name[:50], "preview": text[:120]},
             echo_info=bool(triggered),
         )
-        if not triggered:
+
+        # Telegram Media Album (grouped_id) coalescing: collect all photos/videos in one album (~1.25s)
+        # so multi-photo albums NEVER lose their caption, double-trigger, or hit anti-flood!
+        album_events: list[Any] = [event]
+        gid = getattr(event.message, "grouped_id", None)
+        if gid:
+            akey = (int(chat_id), int(gid))
+            a_item = {
+                "event": event,
+                "msg_id": int(event.id),
+                "text": text,
+                "stored_text": stored_text,
+                "reply_to_id": reply_to_id,
+                "quote_text": quote_text,
+                "triggered": bool(triggered),
+                "m_label": m_label,
+            }
+            existing_a = self._album_buf.get(akey)
+            if existing_a is not None:
+                existing_a["items"].append(a_item)
+                return
+            self._album_buf[akey] = {"items": [a_item]}
+            await asyncio.sleep(1.25)
+            done_a = self._album_buf.pop(akey, None)
+            items_a = (done_a or {}).get("items") or [a_item]
+            triggered = any(it["triggered"] for it in items_a)
+            if not triggered:
+                for it in items_a:
+                    ev_i = it["event"]
+                    ml_i = it["m_label"]
+                    if ev_i.media and ml_i in ("голосовое", "кружок"):
+                        self._spawn_bg(
+                            self._auto_transcribe_incoming(
+                                ev_i.message,
+                                chat_id=chat_id, chat=chat, thread_id=thread_id,
+                                sender_id=sender_id, sender_name=sender_name, sender_username=sender_username,
+                                reply_to_id=it["reply_to_id"], stored_text=it["stored_text"], media_label=ml_i,
+                            )
+                        )
+                    elif ev_i.media and ml_i in ("фото", "картинка-файл", "стикер"):
+                        self._spawn_bg(
+                            self._auto_archive_chat_media(
+                                ev_i.message,
+                                chat_id=chat_id, chat=chat,
+                                sender_id=sender_id, sender_name=sender_name,
+                                media_label=ml_i, caption=it["stored_text"],
+                            )
+                        )
+                return
+            if len(items_a) >= 2:
+                primary_a = next((it for it in items_a if (it["stored_text"] or "").strip()), None) or next((it for it in items_a if it["triggered"]), items_a[0])
+                event = primary_a["event"]
+                reply_to_id = primary_a["reply_to_id"] or next((it["reply_to_id"] for it in items_a if it["reply_to_id"]), None)
+                quote_text = primary_a["quote_text"] or next((it["quote_text"] for it in items_a if it["quote_text"]), "")
+                caps = [it["stored_text"].strip() for it in items_a if (it["stored_text"] or "").strip()]
+                ids_lbl = ", ".join(f"#{it['msg_id']}" for it in items_a[:10])
+                base_cap = " | ".join(dict.fromkeys(caps))
+                stored_text = f"{base_cap} [Альбом из {len(items_a)} медиа: {ids_lbl}]".strip()
+                album_events = [it["event"] for it in items_a]
+                emit_event(
+                    "album_coalesced", chat_id=chat_id, user_id=sender_id, msg_id=int(event.id),
+                    data={"grouped_id": int(gid), "count": len(items_a), "msg_ids": [it["msg_id"] for it in items_a[:10]]},
+                )
+        elif not triggered:
             if event.media and m_label in ("голосовое", "кружок"):
                 self._spawn_bg(
                     self._auto_transcribe_incoming(
@@ -1473,35 +1576,45 @@ class SlavikUserbot:
                 if not chat.get("enabled") and not (is_dm and is_owner):
                     emit_event("state_change", chat_id=chat_id, msg_id=event.id, state={"aborted": "chat_disabled_during_wait"})
                     return
-                if event.media:
-                    m_type, m_desc = await self._describe_incoming_media(event.message, chat)
-                    if m_desc:
-                        await self.db.save_message(
-                            chat_id=chat_id, msg_id=event.id, sender_id=sender_id,
-                            sender_name=sender_name, sender_username=sender_username,
-                            reply_to_msg_id=reply_to_id, text=stored_text,
-                            media_type=m_type, media_desc=m_desc, is_bot=False,
-                            thread_id=thread_id,
-                        )
-                        self._spawn_bg(
-                            self.vec_mem.index_single_message(
-                                chat_id=chat_id, msg_id=event.id, author=sender_name,
-                                text=stored_text, media_desc=m_desc, thread_id=thread_id,
+                media_evs = [ev_a for ev_a in album_events if getattr(ev_a, "media", None)][:4]
+                if media_evs:
+                    descs_list = await asyncio.gather(
+                        *(self._describe_incoming_media(ev_a.message, chat) for ev_a in media_evs),
+                        return_exceptions=True,
+                    )
+                    for ev_a, d_res in zip(media_evs, descs_list):
+                        if isinstance(d_res, BaseException):
+                            continue
+                        m_type, m_desc = d_res
+                        ev_txt = self._format_forwarded_text(ev_a.message, ev_a.raw_text or "")
+                        ev_rt = (ev_a.reply_to.reply_to_msg_id if getattr(ev_a, "reply_to", None) else reply_to_id)
+                        if m_desc:
+                            await self.db.save_message(
+                                chat_id=chat_id, msg_id=ev_a.id, sender_id=sender_id,
+                                sender_name=sender_name, sender_username=sender_username,
+                                reply_to_msg_id=ev_rt, text=ev_txt,
+                                media_type=m_type, media_desc=m_desc, is_bot=False,
+                                thread_id=thread_id,
                             )
-                        )
-                    if m_type in ("фото", "картинка-файл", "стикер"):
-                        self._spawn_bg(
-                            self._auto_archive_chat_media(
-                                event.message,
-                                chat_id=chat_id,
-                                chat=chat,
-                                sender_id=sender_id,
-                                sender_name=sender_name,
-                                media_label=m_type,
-                                caption=stored_text,
-                                existing_desc=m_desc,
+                            self._spawn_bg(
+                                self.vec_mem.index_single_message(
+                                    chat_id=chat_id, msg_id=ev_a.id, author=sender_name,
+                                    text=ev_txt, media_desc=m_desc, thread_id=thread_id,
+                                )
                             )
-                        )
+                        if m_type in ("фото", "картинка-файл", "стикер"):
+                            self._spawn_bg(
+                                self._auto_archive_chat_media(
+                                    ev_a.message,
+                                    chat_id=chat_id,
+                                    chat=chat,
+                                    sender_id=sender_id,
+                                    sender_name=sender_name,
+                                    media_label=m_type,
+                                    caption=ev_txt or stored_text,
+                                    existing_desc=m_desc,
+                                )
+                            )
                 if event.is_reply and reply_to_id:
                     await self._ensure_reply_target_cached(event, chat_id, chat)
 
@@ -1632,6 +1745,7 @@ class SlavikUserbot:
         dl_hint = raw_dl_hint if (asks_life or not already_mentioned_life) else ""
         palace_hits = await self.living.recall_palace(chat_id, recall_query, limit=5, thread_id=thread_id)
 
+        active_art_jobs = self.art.get_active_jobs(chat_id)
         # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
         dyn_ctx = build_dynamic_context_block(
@@ -1649,6 +1763,7 @@ class SlavikUserbot:
             palace_drawers=palace_hits,
             active_game=active_game,
             meme_hits=meme_hits,
+            active_art_jobs=active_art_jobs,
         )
 
         reply_block = ""
@@ -1844,10 +1959,16 @@ class SlavikUserbot:
                         if (not tcalls and not last_step and grounding_retries < 1)
                         else ""
                     )
-                    if ungrounded:
+                    lazy_analytics = (
+                        self._detect_lazy_analytics(trigger_text, ok_tool_names)
+                        if (not ungrounded and not tcalls and not last_step and grounding_retries < 1 and not tctx.sent_media_in_turn)
+                        else ""
+                    )
+                    if ungrounded or lazy_analytics:
                         grounding_retries += 1
+                        gate_reason = ungrounded or lazy_analytics
                         emit_event(
-                            "grounding_retry",
+                            "grounding_retry" if ungrounded else "agentic_gate",
                             chat_id=chat_id,
                             user_id=sender_id,
                             msg_id=msg_id,
@@ -1855,21 +1976,28 @@ class SlavikUserbot:
                             ok=False,
                             data={
                                 "step": step + 1,
-                                "reason": ungrounded,
+                                "reason": gate_reason,
                                 "ok_tools": sorted(ok_tool_names),
                                 "draft_preview": draft_text[:180],
                             },
                         )
                         messages.append(res.get("raw_message") or {"role": "assistant", "content": draft_text})
-                        messages.append({
-                            "role": "user",
-                            "content": (
+                        if ungrounded:
+                            nudge_msg = (
                                 f"[СИСТЕМНАЯ ПРОВЕРКА]: В своём черновике ты написал о действии/проверке ({ungrounded}), "
                                 "но НЕ вызвал нужный инструмент (или он не выполнился успешно). "
                                 "НЕ выдумывай и НЕ обещай впустую — прямо сейчас вызови реальный инструмент для выполнения задачи "
                                 "ИЛИ перепиши ответ честно, без вымышленных действий!"
-                            ),
-                        })
+                            )
+                        else:
+                            nudge_msg = (
+                                f"[АГЕНТНАЯ ПРОВЕРКА]: Запрос требует реального сбора данных ({lazy_analytics}), "
+                                "а ты попытался ответить по памяти без единого инструмента! "
+                                "Прямо сейчас в одном параллельном шаге собери факты из чата: "
+                                "`chat_search(deep=True)` / `get_chat_digest(limit=1000)` / `chat_read_history` / `hybrid_search` "
+                                "(или `python_repl` для точной статистики), изучи реальные сообщения и дай обоснованный ответ со ссылками `#msg_id`!"
+                            )
+                        messages.append({"role": "user", "content": nudge_msg})
                         continue
                     final_text = draft_text
                     trace_steps.append({
@@ -2019,11 +2147,17 @@ class SlavikUserbot:
                 log.info("Suppressed duplicate final_answer chat=%s (already sent via send_message/reply_to_message)", chat_id)
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
                 final_text = ""
-            elif (tctx.replied_in_turn or tctx.replied_to_other_in_turn) and len(final_text) <= 240:
+            elif tctx.replied_to_trigger_in_turn and len(final_text) <= 360:
+                suppressed_reason = "post_reply_to_trigger_dup"
+                log.info("Suppressed redundant trailing reply after reply_to_message(trigger) chat=%s: %r", chat_id, final_text[:90])
+                emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
+                final_text = ""
+            elif (tctx.replied_in_turn or tctx.replied_to_other_in_turn) and len(final_text) <= 260:
+                ft_low = final_text.lower().strip()
                 if re.search(
-                    r"(?:готов\w*|сделал\w*|ответил\w*|отправил\w*|передал\w*|репла\w*|наш[её]л\w*|скинул\w*|done|sent|replied)",
-                    final_text.lower(),
-                ) or tctx.replied_to_trigger_in_turn:
+                    r"(?:готов\w*|сделал\w*|сделан\w*|ответил\w*|отправил\w*|отправлен\w*|передал\w*|репла\w*|уш[её]л\w*|ушло|наш[её]л\w*|скинул\w*|done|sent|replied)",
+                    ft_low,
+                ) or (ft_low.startswith(("(", "*")) and len(ft_low) <= 80):
                     suppressed_reason = "post_reply_meta_ack"
                     log.info("Suppressed redundant post-reply ack final_answer chat=%s: %r", chat_id, final_text[:80])
                     emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
@@ -2069,14 +2203,22 @@ class SlavikUserbot:
                 quote_lookup[int(tgt_for_recall["msg_id"])] = tgt_for_recall.get("text") or ""
             chat_un = str(cur_chat.get("username") or "")
             allow_links = bool(cur_chat.get("allow_tg_links", 1))
+            # P1 #6: Enforce single crisp bubble on tiny casual reactions ("Ого", "Понял", "Норм", "Красавчик")
+            is_tiny_reaction = (
+                len(clean_trig) <= 24
+                and not tool_names
+                and len(final_text) <= 220
+                and "\n" not in final_text
+            )
+            eff_max_burst = 1 if is_tiny_reaction else int(persona.get("max_burst") or self.settings.max_burst_messages)
             try:
                 sent_receipts = await self.sender.send_burst(
                     self.client,
                     chat_id,
                     final_text,
                     reply_to=msg_id,
-                    burst_enabled=bool(persona.get("burst_enabled", 1)),
-                    max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
+                    burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
+                    max_burst=eff_max_burst,
                     human_typos=bool(cur_chat.get("human_typos", 0)),
                     quote_lookup=quote_lookup,
                     chat_username=chat_un,

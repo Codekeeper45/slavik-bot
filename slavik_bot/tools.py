@@ -48,7 +48,7 @@ from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, se
 from .link_digest import digest_link
 from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_query_or_url
 from .media_gate import MediaEgressGate
-from .memory import MemoryManager, format_history_lines, merge_facts, name_match_score, ru_to_lat
+from .memory import MemoryManager, format_history_lines, merge_facts, name_match_score, normalize_owner_name, ru_to_lat
 from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocked, safe_get
 from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 from .quotas import QuotaManager, today_str
@@ -224,9 +224,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "Фоновая генерация арта/мема ИЛИ 1 Telegram-стикера (as_sticker=true → 512x512 WebP + автодобавление в официальный пак Славика). "
-                "ДО вызова: для локального стиля/персов чата найди референсы через find_chat_references / chat_search; для аниме/игр — web_search + pinterest и передай ref_urls. "
-                "Передавай participant_names для аватарок участников."
+                "Фоновая генерация арта/мема ИЛИ 1 стикера (as_sticker=true → 512x512 WebP + автозаливка в пак). "
+                "ДО вызова: бери ref_media_ids из МЕДИА-СЕЙФА чата, если персонаж уже сохранён; для локального стиля — find_chat_references; "
+                "для известных аниме/игр — 1 быстрый pinterest/web_image_search → ref_urls (не делай 4 долгих web_inspect_image). "
+                "Указывай participant_names для аватарок."
             ),
             "parameters": {
                 "type": "object",
@@ -446,8 +447,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "reply_to_message",
             "description": (
-                "Отправить ответ ПРЯМЫМ Telegram-реплаем на конкретное сообщение другого участника или старое #msg_id (НЕ на автора просьбы!). "
-                "Укажи message_id (число или 'replied') ИЛИ target_user (имя/@username). После вызова НЕ пиши «Готово, ответил»!"
+                "ТОЛЬКО для реплая ДРУГОМУ участнику или на СТАРОЕ #msg_id! НИКОГДА не вызывай для ответа текущему собеседнику "
+                "(обычный текст сам уйдёт ему реплаем). Укажи message_id (число/'replied') или target_user. После вызова верни пустой ответ."
             ),
             "parameters": {
                 "type": "object",
@@ -904,6 +905,8 @@ class ToolContext:
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
+    art_research_nudged: bool = False
+    used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
     rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)
@@ -2995,8 +2998,17 @@ class ToolExecutor:
             }
 
         self._consume_media_send()
+        # Strip any accidental [reply #id] tags inside text so raw tags NEVER leak into Telegram!
+        txt = re.sub(r"\[\s*reply\s*#?\s*\d+\s*\]\s*", "", txt, flags=re.I).strip()
         qt = str(quote_text or "").strip()[:240]
-        payload = f"[quote #{target_id}: {qt}] {txt}" if qt else txt
+        if qt:
+            # Strip inline [quote: ...] from txt so we never double-wrap quote tags
+            txt = strip_quote_tags(txt)
+            payload = f"[quote #{target_id}: {qt}] {txt}"
+        else:
+            payload = txt
+        if not strip_quote_tags(payload):
+            return {"ok": False, "error": "После очистки служебных тегов текст ответа оказался пустым."}
         tgt_txt = ""
         tgt_row = await c.db.get_message_by_id(c.chat_id, target_id)
         if tgt_row and tgt_row.get("text"):
@@ -4503,7 +4515,7 @@ class ToolExecutor:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
             return "Голосовые сообщения отключены в этом чате."
-        txt = (text or "").strip()
+        txt = normalize_owner_name((text or "").strip())
         if not txt:
             raise ValueError("Пустой текст для голосового")
         self._consume_media_send()
@@ -4662,12 +4674,22 @@ class ToolExecutor:
         is_failed = (
             out.startswith("Ошибка")
             or out.startswith("ОТКАЗ")
+            or out.startswith("СТОП —")
             or out.startswith("STDERR:")
             or "Traceback (most recent call last):" in out[:500]
             or out.startswith("Удалять можно только")
             or out.startswith("Не нашёл своих сообщений")
             or '"ok": false' in out[:120].lower()
         )
+        _research_tools = {
+            "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
+            "web_image_search", "web_search", "web_inspect_image", "chat_inspect_image",
+            "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search",
+            "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
+            "web_research", "memory_store", "media_vault", "search_lore", "list_saved_media",
+        }
+        if not is_failed and name in _research_tools:
+            self.ctx.used_research_in_turn = True
         if not side_effect_free:
             # Invalidate read-only cached entries after any mutating tool so follow-up reads see fresh state!
             for k_old in list(self.ctx.tool_cache.keys()):
@@ -4678,7 +4700,7 @@ class ToolExecutor:
             self.ctx.tool_cache[key] = out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
-        elif not side_effect_free:
+        elif not side_effect_free and not out.startswith("СТОП —"):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         return out
 
@@ -4832,17 +4854,57 @@ class ToolExecutor:
                     return "Не указано описание картинки."
                 if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
                     return "ОТКАЗ: запрос не проходит NSFW-фильтр чата. Откажи коротко в своём стиле."
-                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
-                if not q.allowed:
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
-                # Do NOT send a separate ack_text here — the model immediately returns one clean final_answer (~1.5s),
-                # which eliminates the double-reply bug where both ack_text and final_answer said "already drawing"!
+                # Anti-duplicate active background art guard (prevents spawning 3 duplicate jobs on "ну и где?")
+                active_jobs = c.art.get_active_jobs(c.chat_id)
+                if active_jobs:
+                    aj = active_jobs[-1]
+                    age_s = int(aj.get("age_sec") or 0)
+                    p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
+                    aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
+                    overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
+                    is_explicit_redo = bool(re.search(r"\b(ещ[её]\s+раз|перегенер\w*|передел\w*|разукрас\w*|измен\w*|заново|друг\w+)\b", prompt.lower()))
+                    if (not c.is_owner and age_s < 90) or (age_s < 65 and overlap >= 0.45 and not is_explicit_redo):
+                        return (
+                            f"В этом чате прямо сейчас уже рисуется арт #{aj['job_id']} («{str(aj.get('raw_request') or '')[:80]}», идёт {age_s}с). "
+                            "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
+                        )
                 media_ids: list[int] = []
                 for x in (args.get("ref_media_ids") or [])[:3]:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
                         media_ids.append(int(x))
                 ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:4]
+                ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3]
+                has_any_ref = bool(media_ids or ref_urls or ref_msg_ids_clean or p_raw or args.get("include_sender_avatar"))
+                # Agentic Pre-Generation Research Gate:
+                # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn,
+                # nudge the model ONCE to gather & inspect real refs first (Research -> Inspect -> Select -> Generate)!
+                if not has_any_ref and not c.used_research_in_turn and not c.art_research_nudged:
+                    needs_refs = bool(
+                        args.get("as_sticker")
+                        or re.search(
+                            r"(?:стикер|мита|мит[аыуе]|miside|умамусуме|umamusume|геншин|genshin|хонкай|honkai|аниме|перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле|в\s+стиле|по\s+чату|рефер|фэндом|фандом|геро[йя]|из\s+игр|из\s+сериал|из\s+фильм|[A-Z][a-z]{2,})",
+                            prompt,
+                            re.I,
+                        )
+                    )
+                    if needs_refs:
+                        c.art_research_nudged = True
+                        emit_event(
+                            "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
+                            turn_id=c.turn_id, ok=False,
+                            data={"gate": "pre_art_research", "tool": "generate_art", "prompt": prompt[:140]},
+                        )
+                        return (
+                            "СТОП — АГЕНТНАЯ ПРОВЕРКА ПЕРЕД ГЕНЕРАЦИЕЙ (квота НЕ списана): ты вызвал generate_art БЕЗ референсов и БЕЗ предварительного поиска!\n"
+                            "Сначала в ОДНОМ параллельном шаге собери и отбери материал:\n"
+                            "1) Если это персонаж/стиль/мем ЭТОГО чата — вызови `find_chat_references` (+ `chat_search`/`get_chat_digest`), либо возьми готовый `media_id` из МЕДИА-СЕЙФА в `ref_media_ids`!\n"
+                            "2) Если это аниме/игра/фандом/известный персонаж — вызови параллельно `pinterest(action='search')` + `web_image_search` (+ `web_search` для деталей внешности), "
+                            "осмотри 1–2 лучших кандидата через `web_inspect_image`, выбери самый точный URL в `ref_urls` — и только потом вызывай `generate_art`!"
+                        )
+                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                if not q.allowed:
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 resolved_names: list[str] = []
                 for pn in p_raw:
                     try:
@@ -4866,7 +4928,7 @@ class ToolExecutor:
                     raw_request=prompt,
                     participant_names=resolved_names or p_raw,
                     include_sender_avatar=bool(args.get("include_sender_avatar", False)),
-                    ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3],
+                    ref_msg_ids=ref_msg_ids_clean,
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
                     use_prompt_master=True,
@@ -4877,7 +4939,7 @@ class ToolExecutor:
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 return (
                     f"Фоновое задание #{job.job_id} запущено{fmt_note}{av_note}. "
-                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1–2 фразы), что заказ в работе "
+                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
                     "(если в сообщении были ещё текстовые вопросы — ответь на них здесь же)."
                 )
 
@@ -4889,16 +4951,37 @@ class ToolExecutor:
                     return "Не указано описание стикер-сета."
                 if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
                     return "ОТКАЗ: запрос не проходит NSFW-фильтр чата."
-                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
-                if not q.allowed:
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
-                cnt = 6 if int(args.get("count") or 4) >= 5 else 4
+                active_jobs_s = c.art.get_active_jobs(c.chat_id)
+                if active_jobs_s and ((not c.is_owner and int(active_jobs_s[-1].get("age_sec") or 0) < 90) or int(active_jobs_s[-1].get("age_sec") or 0) < 40):
+                    aj = active_jobs_s[-1]
+                    return (
+                        f"В этом чате прямо сейчас уже выполняется генерация #{aj['job_id']} («{str(aj.get('raw_request') or '')[:70]}», идёт {aj.get('age_sec', 0)}с). "
+                        "Не запускаю дубль — скажи коротко, что прошлый заказ ещё рисуется."
+                    )
                 media_ids: list[int] = []
                 for x in (args.get("ref_media_ids") or [])[:2]:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
                         media_ids.append(int(x))
                 ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
+                ref_msg_ids_s = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2]
+                has_any_ref_s = bool(media_ids or ref_urls or ref_msg_ids_s or p_raw or args.get("include_sender_avatar"))
+                if not has_any_ref_s and not c.used_research_in_turn and not c.art_research_nudged:
+                    c.art_research_nudged = True
+                    emit_event(
+                        "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
+                        turn_id=c.turn_id, ok=False,
+                        data={"gate": "pre_art_research", "tool": "generate_sticker_set", "prompt": prompt[:140]},
+                    )
+                    return (
+                        "СТОП — АГЕНТНАЯ ПРОВЕРКА ПЕРЕД СЕТОМ СТИКЕРОВ (квота НЕ списана): ты запустил generate_sticker_set вслепую без референсов и сбора контекста!\n"
+                        "Сначала в ОДНОМ параллельном шаге собери рефы и детали: для чата — `get_chat_digest` + `find_chat_references`; "
+                        "для аниме/игр/персонажей — `pinterest(action='search')` + `web_search` (+ 1–2 `web_inspect_image`), выбери лучшие `ref_urls`/`ref_msg_ids`/`ref_media_ids`, и только потом запускай `generate_sticker_set`!"
+                    )
+                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                if not q.allowed:
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
+                cnt = 6 if int(args.get("count") or 4) >= 5 else 4
                 job = c.art.spawn_sticker_pack_sheet(
                     client=c.client,
                     chat=c.chat,
@@ -4911,7 +4994,7 @@ class ToolExecutor:
                     emotions=[str(e)[:60] for e in (args.get("emotions") or [])[:6]],
                     participant_names=p_raw,
                     include_sender_avatar=bool(args.get("include_sender_avatar", False)),
-                    ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2],
+                    ref_msg_ids=ref_msg_ids_s,
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],

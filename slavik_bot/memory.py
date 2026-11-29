@@ -29,6 +29,14 @@ _MEDIA_LABELS = {
 }
 # Display names are attacker-controlled: never let someone appear as Slavik himself or as the owner.
 _SPOOF_RE = re.compile(r"(славик\s*\(ты\)|\(ты\)|владелец|\bowner\b|\[|\])", re.I)
+_OWNER_OLD_NAME_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё])марат(?:а|у|ом|е|чик\w*)?(?![A-Za-zА-Яа-яЁё])", re.I)
+
+
+def normalize_owner_name(text: str) -> str:
+    """Replace legacy 'Марат' declensions with 'Owner' so owner name never drifts in memory or voice."""
+    if not text or "марат" not in text.lower():
+        return text
+    return _OWNER_OLD_NAME_RE.sub("Owner", text)
 
 
 def _safe_display_name(name: str) -> str:
@@ -217,7 +225,10 @@ def format_history_lines(
         if m["is_bot"]:
             who = "Славик (ты)"
         else:
-            who = _safe_display_name(m.get("sender_name") or str(m.get("sender_id")))
+            if owner_id and int(m.get("sender_id") or 0) == int(owner_id):
+                who = "Owner"
+            else:
+                who = _safe_display_name(m.get("sender_name") or str(m.get("sender_id")))
             if m.get("sender_username"):
                 who += f" (@{m['sender_username']})"
             if owner_id and int(m.get("sender_id") or 0) == int(owner_id):
@@ -359,11 +370,13 @@ class MemoryManager:
                 session_key=f"compress_{chat_id}",
             )
             new_sum, palace_items = self._parse_compress_response(res.get("content") or "")
+            new_sum = normalize_owner_name(new_sum)
             if new_sum:
                 last_id = int(to_fold[-1]["msg_id"])
                 await self.db.save_summary(chat_id, rolling_summary=new_sum[:2500], last_summarized_msg_id=last_id)
                 added_drawers: list[dict[str, Any]] = []
                 for it in palace_items[:5]:
+                    it["quote"] = normalize_owner_name(it["quote"])
                     room_hash = hashlib.sha1(f"{it['hall']}:{normalize_fact(it['quote'])}".encode("utf-8")).hexdigest()[:8]
                     room = f"auto_{it['hall']}_{room_hash}"
                     try:
@@ -434,7 +447,7 @@ class MemoryManager:
             max_tokens=1400,
             session_key=f"pulse_{chat_id}",
         )
-        pulse = (res.get("content") or "").strip()
+        pulse = normalize_owner_name((res.get("content") or "").strip())
         if pulse:
             await self.db.save_summary(chat_id, daily_pulse=pulse[:2500], pulse_date=day_s)
             await self.db.log_audit(
@@ -511,7 +524,11 @@ class MemoryManager:
             return False
         if not isinstance(facts, list):
             return False
-        merged = merge_facts(existing, [str(x) for x in facts if isinstance(x, (str, int, float))], limit=14)
+        merged = merge_facts(
+            existing,
+            [normalize_owner_name(str(x)) for x in facts if isinstance(x, (str, int, float))],
+            limit=14,
+        )
         if not merged and existing:
             return False  # never wipe a dossier because the model returned []
         await self.db.save_dossier_facts(user_id, merged, display_name, username, chat_id=chat_id)

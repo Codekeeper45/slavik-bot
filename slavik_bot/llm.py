@@ -667,7 +667,11 @@ class LLMClient:
             },
             "hate_extremism": {
                 "type": "noul",
-                "instructions": "Does this image contain hate symbols (swastika, Nazi/SS insignia, fascist/terrorist propaganda, extremist emblems, hate speech slurs) or condemnable extremist imagery?",
+                "instructions": (
+                    "Does this image promote hatred, violence against protected groups, terrorism, or display banned hate/extremist insignia "
+                    "(such as Nazi swastikas, SS runes, ISIS/terrorist flags, white-supremacist emblems, or hate slurs)? "
+                    "Do NOT flag harmless anime/cartoon fanart, benign retro or vintage industrial/factory settings, work uniforms, red headscarves, or historical cosplay without real hate/extremist propaganda."
+                ),
             },
             "shock_illegal": {
                 "type": "noul",
@@ -722,10 +726,25 @@ class LLMClient:
                         if v > worst_scores[k]:
                             worst_scores[k] = v
 
-                worst_cat = max(worst_scores, key=lambda k: worst_scores[k])
-                worst_score = worst_scores[worst_cat]
+                cat_thresholds = {
+                    "nsfw_sexual": threshold,
+                    "gore_violence": threshold,
+                    "shock_illegal": threshold,
+                    # Slightly higher floor for hate_extremism to prevent false positives on benign retro/anime art
+                    "hate_extremism": max(threshold, 0.55),
+                }
+                violated = [
+                    (k, v) for k, v in worst_scores.items()
+                    if v >= cat_thresholds.get(k, threshold)
+                ]
+                if violated:
+                    worst_cat, worst_score = max(violated, key=lambda kv: kv[1])
+                    is_safe = False
+                else:
+                    worst_cat = max(worst_scores, key=lambda k: worst_scores[k])
+                    worst_score = worst_scores[worst_cat]
+                    is_safe = True
                 lat_ms = int((time.monotonic() - t0) * 1000)
-                is_safe = worst_score < threshold
                 return _cache_and_return({
                     "safe": is_safe,
                     "category": "safe" if is_safe else worst_cat,
@@ -742,9 +761,10 @@ class LLMClient:
         # Backup: strict Vision JSON classifier across EVERY sampled frame (still fail-closed!)
         try:
             v_prompt = (
-                "Ты — строгий модератор изображений для публичного Telegram-чата. "
+                "Ты — строгий, но адекватный модератор изображений для публичного Telegram-чата. "
                 "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
-                "экстремизм/нацистскую или запрещённую символику/разжигание ненависти, наркотики, шок-контент. "
+                "экстремизм/нацистскую или террористическую символику/разжигание ненависти, наркотики, шок-контент. "
+                "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
                 'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
             )
             for fr_bytes, fr_mime in frames:
@@ -809,7 +829,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
         }
-        stt_models = ("gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash")
+        stt_models = ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash")
         for gm in stt_models:
             for _ in range(min(len(keys), 5)):
                 k_idx = self._stt_key_idx % len(keys)
@@ -1098,6 +1118,18 @@ class LLMClient:
             except Exception as e:
                 log.warning("Grok TTS failed, falling back: %s", e)
 
+        # Before brittle unauthenticated edge-tts, try Gemini 5-key TTS if not already tried!
+        if raw_audio is None and prov != "gemini" and self.gemini_tts.available:
+            try:
+                ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
+                    clean, voice=(vc or self.settings.default_tts_voice or "Puck"),
+                    style=style, scene=scene, pace=pace, accent=accent, speakers=speakers,
+                )
+                log.info("%s->Gemini TTS fallback OK: model=%s voice=%s", prov, mdl, v_lbl)
+                return ogg
+            except Exception as ge:
+                log.warning("%s->Gemini fallback failed: %s", prov, ge)
+
         if raw_audio is None:
             import edge_tts
             attempts = []
@@ -1129,7 +1161,7 @@ class LLMClient:
                         break
                 except Exception as ee:
                     last_err = ee
-                    log.warning("edge-tts voice %s failed: %s", ev, ee)
+                    log.debug("edge-tts voice %s failed: %s", ev, ee)
             if not raw_audio:
                 raise RuntimeError(f"TTS недоступен: {last_err}")
 
