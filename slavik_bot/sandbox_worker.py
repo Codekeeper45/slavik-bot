@@ -221,6 +221,111 @@ class SlavikSandboxAPI:
     def send_quote(self, text: str, reply_to: Optional[int] = None, quote_text: str = "") -> dict[str, Any]:
         return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)
 
+    def send_message(self, text: str, reply_to: Optional[int] = None, quote_text: str = "") -> dict[str, Any]:
+        """Send a text message (optionally with native Telegram partial quote) to the current chat."""
+        return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)
+
+    def edit_my_message(self, msg_id: int, text: str) -> dict[str, Any]:
+        """Edit one of Slavik's OWN messages in the current chat."""
+        return _rpc_call("edit_my_message", msg_id=int(msg_id), text=str(text))
+
+    def send_poll(
+        self,
+        question: str,
+        options: list[str],
+        anonymous: bool = False,
+        multiple_choice: bool = False,
+        quiz_correct_index: Optional[int] = None,
+        explanation: str = "",
+    ) -> dict[str, Any]:
+        """Create a native Telegram poll or quiz in the current chat (2..10 options)."""
+        return _rpc_call(
+            "send_poll",
+            question=str(question),
+            options=[str(o) for o in (options or [])],
+            anonymous=bool(anonymous),
+            multiple_choice=bool(multiple_choice),
+            quiz_correct_index=quiz_correct_index,
+            explanation=str(explanation or ""),
+        )
+
+    def send_album(self, paths: list[str], caption: str = "") -> dict[str, Any]:
+        """Send 2..4 images from /workspace as a single Telegram photo album."""
+        return _rpc_call("send_album", paths=[str(x) for x in (paths or [])], caption=str(caption or ""))
+
+    def send_dice(self, emoji: str = "🎲") -> dict[str, Any]:
+        """Roll a native Telegram animated dice/darts/basketball/football/bowling/slots (🎲🎯🏀⚽🎳🎰) and get its real value."""
+        return _rpc_call("send_dice", emoji=str(emoji or "🎲"))
+
+    # --- Full Read-Only Chat Inspection (strictly scoped to THIS chat_id!) ---
+    def chat_recent(self, limit: int = 50, offset_id: int = 0) -> list[dict[str, Any]]:
+        """Fetch up to 200 recent messages directly from Telegram for THIS chat (for stats, wordclouds, analysis)."""
+        return _rpc_call("chat_recent", limit=int(limit), offset_id=int(offset_id))
+
+    def chat_get_message(self, msg_id: int) -> dict[str, Any]:
+        """Fetch full details of a specific message #msg_id in THIS chat."""
+        return _rpc_call("chat_get_message", msg_id=int(msg_id))
+
+    def chat_pinned(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Read pinned messages of THIS chat."""
+        return _rpc_call("chat_pinned", limit=int(limit))
+
+    def chat_info(self) -> dict[str, Any]:
+        """Get metadata, description, member count, rights, and quotas of THIS chat."""
+        return _rpc_call("chat_info")
+
+    def chat_members(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        """List/search members of THIS chat (up to 100) for giveaways, stats, avatar collages."""
+        return _rpc_call("chat_members", query=str(query or ""), limit=int(limit))
+
+    def get_user_info(self, target: str | int = "sender") -> dict[str, Any]:
+        """Get profile, bio, dossier, and quota info of a member in THIS chat."""
+        return _rpc_call("get_user_info", target=target)
+
+    # --- Files, Audio, Stickers, Memory Palace & Agenda ---
+    def fetch_file(self, url: str, filename: str = "") -> str:
+        """SSRF-safe download of a public image/PDF/CSV/JSON file (up to 15 MB) straight into /workspace."""
+        return _rpc_call("fetch_file", url=str(url), filename=str(filename or ""))
+
+    def transcribe_audio(self, path_or_msg_id: str | int) -> str:
+        """Transcribe a voice/audio message #msg_id in THIS chat or an audio file in /workspace."""
+        return _rpc_call("transcribe_audio", target=path_or_msg_id)
+
+    def list_stickers(self, query: str = "", limit: int = 25) -> list[dict[str, Any]]:
+        """Search Slavik's approved sticker library to get doc_id for send_sticker(doc_id)."""
+        return _rpc_call("list_stickers", query=str(query or ""), limit=int(limit))
+
+    def search_palace(self, query: str = "", limit: int = 10) -> list[dict[str, Any]]:
+        """Search Slavik's Memory Palace drawers for THIS chat."""
+        return _rpc_call("search_palace", query=str(query or ""), limit=int(limit))
+
+    def save_palace(
+        self,
+        hall: str,
+        quote: str,
+        room: str = "general",
+        keywords: str = "",
+        salience: int = 6,
+    ) -> dict[str, Any]:
+        """Store a notable fact/event/meme/promise/open_loop into THIS chat's Memory Palace."""
+        return _rpc_call(
+            "save_palace",
+            hall=str(hall),
+            quote=str(quote),
+            room=str(room or "general"),
+            keywords=str(keywords or ""),
+            salience=int(salience),
+        )
+
+    def schedule_followup(self, about: str, delay_minutes: int = 60, target_user: str = "") -> dict[str, Any]:
+        """Schedule a proactive follow-up reminder in THIS chat."""
+        return _rpc_call(
+            "schedule_followup",
+            about=str(about),
+            delay_minutes=int(delay_minutes),
+            target_user=str(target_user or ""),
+        )
+
     # --- Universal Media Vault & Living Memory ---
     def save_media(self, source: int | str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         """Save ANY chat message media (#msg_id) or /workspace file path to Slavik's permanent Media Vault."""
@@ -298,23 +403,32 @@ class SlavikSandboxAPI:
 
     def help_api(self) -> str:
         methods = [
-            "generate_image(prompt, refs=None, use_prompt_master=True)",
-            "vision(path_or_msg_id, question=...)",
-            "llm(prompt, model='')",
-            "web_search(query, topic='general', time_range='', max_results=5)",
-            "web_extract(urls) / web_crawl(url, instructions='') / web_map(url) / fetch_url(url)",
-            "chat_search(query, sender='', media_filter='all', limit=20)",
-            "chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
+            "=== AI & Web (SSRF-safe) ===",
+            "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
+            "transcribe_audio(path_or_msg_id)",
+            "web_search(query, topic='general', time_range='', max_results=5) / web_extract(urls) / web_crawl(url) / web_map(url)",
+            "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
+            "=== Полное чтение текущего чата (только CHAT_ID) ===",
+            "chat_recent(limit=50, offset_id=0) — до 200 свежих сообщений из Telegram с реакциями",
+            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target)",
+            "chat_search(query, sender='', media_filter='all', limit=20) / chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
-            "send_photo(path, caption='') / send_file(path, caption='') / send_voice(text) / send_quote(text, reply_to=None, quote_text='') / delete_my_message(msg_ids=None, last_n=1)",
-            "show(fig_or_path=None, caption='') — отправить текущий график/PIL-картинку/файл одной строкой",
-            "ls(path='/workspace') — файлы с размерами",
+            "=== Действия и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
+            "send_message(text, reply_to=None, quote_text='') / send_quote(text, reply_to=None, quote_text='')",
+            "edit_my_message(msg_id, text) / delete_my_message(msg_ids=None, last_n=1) / react(msg_id, emoji)",
+            "send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text)",
+            "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None, explanation='')",
+            "send_dice(emoji='🎲') — 🎲🎯🏀⚽🎳🎰 (возвращает реальное value!)",
+            "list_stickers(query='', limit=25) / send_sticker(doc_id)",
+            "show(fig_or_path=None, caption='') — отправить matplotlib/PIL/файл одной строкой · ls('/workspace')",
+            "=== Память, Дворец Памяти, Медиа-сейф и Agenda ===",
             "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",
             "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
-            "Лимиты: ~55с CPU на запуск, 512 МБ RAM, 200 МБ файлов в /workspace, до 4 медиа в чат за ход, без сети.",
+            "search_palace(query='', limit=10) / save_palace(hall, quote, room='general', keywords='', salience=6)",
+            "schedule_followup(about, delay_minutes=60, target_user='')",
+            "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 35 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
-
 
 def _workspace_listing() -> list[str]:
     try:
