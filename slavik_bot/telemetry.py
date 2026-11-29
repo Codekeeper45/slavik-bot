@@ -59,7 +59,12 @@ def _sanitize_obj(obj: Any, *, depth: int = 0, max_str: int = 800) -> Any:
                 out["_truncated"] = f"+{len(obj) - 40} keys"
                 break
             ks = str(k)
-            if any(sec in ks.lower() for sec in ("api_key", "token", "secret", "password", "authorization")):
+            kl = ks.lower()
+            is_secret_key = (
+                any(sec in kl for sec in ("api_key", "secret", "password", "authorization", "access_token", "auth_token", "bearer_token", "panel_token"))
+                or kl == "token"
+            )
+            if is_secret_key:
                 out[ks] = "<REDACTED>"
             else:
                 out[ks] = _sanitize_obj(v, depth=depth + 1, max_str=max_str)

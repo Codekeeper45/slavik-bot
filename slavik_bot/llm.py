@@ -442,6 +442,7 @@ class LLMClient:
         session_key: str = "",
         tool_choice: str = "auto",
         allow_fallback: bool = True,
+        allow_empty: bool = False,
     ) -> dict[str, Any]:
         primary = model or self.settings.default_chat_model
         candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
@@ -516,10 +517,12 @@ class LLMClient:
                         log.info("Salvaged %d inline DSML/XML tool_calls from %s", len(salvaged_calls), mdl_spec)
                         content = salvaged_txt
                         tool_calls = salvaged_calls
+                finish_reason = str(choice.get("finish_reason") or "")
                 if not content.strip() and not tool_calls:
-                    log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, choice.get("finish_reason"))
-                    last_err = RuntimeError(f"empty answer from {mdl_spec}")
-                    continue
+                    if not (allow_empty and finish_reason in ("stop", "end_turn", "")):
+                        log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, finish_reason)
+                        last_err = RuntimeError(f"empty answer from {mdl_spec}")
+                        continue
                 usage = data.get("usage") or {}
                 return {
                     "content": content,
