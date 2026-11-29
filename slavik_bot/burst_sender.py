@@ -15,12 +15,30 @@ from telethon.errors import FloodWaitError, RPCError
 from telethon.extensions import html as tl_html
 from telethon.tl.functions.messages import SendMessageRequest
 from telethon.tl.types import InputReplyToMessage
+from .telemetry import emit_event
 from .typos import maybe_inject_human_typo
 
 log = logging.getLogger("slavik.sender")
 
 TG_MAX_TEXT = 4000  # Telegram hard limit is 4096; keep headroom for entities
 MAX_FLOOD_SLEEP_SEC = 120
+
+
+class FloodCooldownActive(RuntimeError):
+    """Raised immediately when global FloodWait cooldown exceeds MAX_FLOOD_SLEEP_SEC."""
+
+    def __init__(self, remaining_sec: float):
+        self.remaining_sec = float(remaining_sec)
+        super().__init__(f"Telegram FloodWait cooldown active ({int(remaining_sec)}s remaining)")
+
+
+class PartialSendError(RuntimeError):
+    """Raised when a multi-chunk burst fails mid-way, carrying already-sent chunk receipts."""
+
+    def __init__(self, receipts: list[dict], cause: BaseException):
+        self.receipts = list(receipts)
+        self.cause = cause
+        super().__init__(f"Partial send failure after {len(self.receipts)} chunk(s): {cause}")
 
 
 def _split_long(text: str, limit: int = TG_MAX_TEXT) -> list[str]:
@@ -224,8 +242,12 @@ _TG_URL_RE = re.compile(
     r"(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"')]+|tg://[^\s<>\"')]+)",
     re.I,
 )
+_TG_SCHEMELESS_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_@./-])(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"')]+",
+    re.I,
+)
 _TG_MSG_URL_ID_RE = re.compile(
-    r"https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/\d+|[A-Za-z0-9_]{4,64})/(\d+)(?:\?[^\s<>\"')]*)?$",
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/\d+|[A-Za-z0-9_]{4,64})/(\d+)(?:\?[^\s<>\"')]*)?$",
     re.I,
 )
 _HTML_TG_ANCHOR_RE = re.compile(
@@ -318,7 +340,8 @@ def _format_inline_md(escaped_line: str) -> str:
 
 
 def _sanitize_tg_links_html(rendered: str) -> str:
-    """Strip any t.me / telegram.me / tg:// anchors or bare URLs for strict chats (e.g. Iris anti-link)."""
+    """Strip any t.me / telegram.me / telegram.dog / tg:// anchors, bare URLs, or scheme-less t.me/...
+    for strict chats (e.g. Iris anti-link)."""
     if not rendered:
         return rendered
     out = _HTML_TG_ANCHOR_RE.sub(r"\1", rendered)
@@ -330,7 +353,9 @@ def _sanitize_tg_links_html(rendered: str) -> str:
             return f"#{mm.group(1)}"
         return "[TG-ссылка скрыта]"
 
-    return _TG_URL_RE.sub(_repl_bare, out)
+    out = _TG_URL_RE.sub(_repl_bare, out)
+    out = _TG_SCHEMELESS_URL_RE.sub(_repl_bare, out)
+    return out
 
 
 def render_telegram_html(
@@ -488,6 +513,10 @@ def render_telegram_html(
     for key, val in reversed(placeholders):
         rendered = rendered.replace(key, val)
 
+    # 7b. Defense-in-depth anti-Iris sanitization over final rendered text (catches scheme-less t.me/... & link labels!)
+    if not allow_tg_links:
+        rendered = _sanitize_tg_links_html(rendered)
+
     # 8. Optional auto-collapse for long replies into Telegram expandable blockquote
     if auto_collapse:
         rendered = _wrap_expandable_html(rendered, min_chars=collapse_min_chars, min_lines=collapse_min_lines)
@@ -557,10 +586,18 @@ class AntiBanSender:
     def is_own_message(self, chat_id: int, msg_id: int) -> bool:
         return (int(chat_id), int(msg_id)) in self._own_msgs
 
-    async def _wait_rate_limit(self, chat_id: int) -> None:
+    async def _wait_rate_limit(self, chat_id: int, weight: int = 1) -> None:
         now = time.monotonic()
         if self._flood_until > now:
             wait = self._flood_until - now
+            if wait > MAX_FLOOD_SLEEP_SEC:
+                emit_event(
+                    "flood_wait",
+                    chat_id=chat_id,
+                    ok=False,
+                    data={"action": "rejected_cooldown", "remaining_sec": round(wait, 1)},
+                )
+                raise FloodCooldownActive(wait)
             log.warning("FloodWait cooldown active, sleeping %.1fs", wait)
             await asyncio.sleep(wait)
 
@@ -571,38 +608,54 @@ class AntiBanSender:
             if elapsed < self.min_cross_chat_gap_sec:
                 await asyncio.sleep(self.min_cross_chat_gap_sec - elapsed + random.uniform(0.1, 0.5))
 
-        # Global sliding 60s cap
+        # Global sliding 60s cap (accounting for multi-item albums via `weight`)
+        need = max(1, min(int(weight or 1), self.max_msgs_per_min))
         now = time.monotonic()
         while self._recent_ts and (now - self._recent_ts[0]) > 60.0:
             self._recent_ts.popleft()
-        if len(self._recent_ts) >= self.max_msgs_per_min:
-            wait = 60.0 - (now - self._recent_ts[0]) + 0.5
+        if len(self._recent_ts) + need > self.max_msgs_per_min:
+            overflow = len(self._recent_ts) + need - self.max_msgs_per_min
+            ref_idx = min(len(self._recent_ts) - 1, max(0, overflow - 1))
+            wait = 60.0 - (now - self._recent_ts[ref_idx]) + 0.5
             if wait > 0:
-                log.info("Global rate limit hit (%d/min), pacing %.1fs", self.max_msgs_per_min, wait)
+                log.info("Global rate limit hit (%d/min, need=%d), pacing %.1fs", self.max_msgs_per_min, need, wait)
                 await asyncio.sleep(wait)
 
-    async def _send_with_flood_guard(self, coro_factory):
-        try:
-            return await coro_factory()
-        except FloodWaitError as e:
-            if int(e.seconds) > MAX_FLOOD_SLEEP_SEC:
-                # A long FloodWait means Telegram is seriously unhappy: do NOT retry (retrying early is
-                # exactly what gets userbots banned). Remember the cooldown and drop this message.
-                self._flood_until = time.monotonic() + int(e.seconds)
-                log.error("Telegram FloodWaitError %ss -> dropping message, global cooldown set", e.seconds)
-                raise
-            wait = int(e.seconds) + 2
-            self._flood_until = time.monotonic() + wait
-            log.warning("Telegram FloodWaitError %ss -> backing off %ss", e.seconds, wait)
-            await asyncio.sleep(wait)
-            return await coro_factory()
+    async def _send_with_flood_guard(self, coro_factory, *, chat_id: int = 0):
+        for attempt in range(2):
+            try:
+                return await coro_factory()
+            except FloodWaitError as e:
+                secs = int(e.seconds)
+                if secs > MAX_FLOOD_SLEEP_SEC or attempt == 1:
+                    # Long FloodWait or consecutive FloodWait -> record cooldown and bail out cleanly
+                    self._flood_until = max(self._flood_until, time.monotonic() + secs)
+                    log.error("Telegram FloodWaitError %ss (attempt=%d) -> dropping message, global cooldown set", secs, attempt + 1)
+                    emit_event(
+                        "flood_wait",
+                        chat_id=chat_id,
+                        ok=False,
+                        data={"seconds": secs, "attempt": attempt + 1, "action": "dropped"},
+                    )
+                    raise
+                wait = secs + 2
+                self._flood_until = max(self._flood_until, time.monotonic() + wait)
+                log.warning("Telegram FloodWaitError %ss -> backing off %ss", secs, wait)
+                emit_event(
+                    "flood_wait",
+                    chat_id=chat_id,
+                    ok=False,
+                    data={"seconds": secs, "wait_sec": wait, "attempt": attempt + 1, "action": "retry"},
+                )
+                await asyncio.sleep(wait)
 
-    def _mark_sent(self, chat_id: int, msg_id: Optional[int]) -> None:
+    def _mark_sent(self, chat_id: int, msg_id: Optional[int], *, remember_own: bool = True) -> None:
         now = time.monotonic()
         self._recent_ts.append(now)
         self._last_chat_id = chat_id
         self._last_send_ts = now
-        self._remember_own(chat_id, msg_id)
+        if remember_own:
+            self._remember_own(chat_id, msg_id)
 
     async def _send_one_text(
         self,
@@ -634,12 +687,13 @@ class AntiBanSender:
                 entities=entities or None,
                 no_webpage=(not link_preview),
             )
-            res = await self._send_with_flood_guard(lambda r=req: client(r))
+            res = await self._send_with_flood_guard(lambda r=req: client(r), chat_id=chat_id)
             return _extract_sent_msg_id(res)
         msg = await self._send_with_flood_guard(
             lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: client.send_message(
                 chat_id, c, reply_to=rt, parse_mode=pm, link_preview=lp
-            )
+            ),
+            chat_id=chat_id,
         )
         return msg.id if msg else None
 
@@ -657,7 +711,9 @@ class AntiBanSender:
         chat_username: str = "",
         auto_collapse: bool = False,
         allow_tg_links: bool = True,
-    ) -> list[int]:
+        thread_id: int = 0,
+        return_receipts: bool = False,
+    ) -> list:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
         else:
@@ -665,6 +721,7 @@ class AntiBanSender:
         if not parts:
             return []
         sent_ids: list[int] = []
+        receipts: list[dict] = []
         async with self._lock:
             for idx, raw_chunk in enumerate(parts):
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
@@ -690,16 +747,25 @@ class AntiBanSender:
                     re.search(r"t\.me/|<blockquote\s+expandable", chunk, re.I)
                     or len(re.findall(r'href="https?://|(?<!")https?://', chunk)) >= 2
                 )
-                await self._wait_rate_limit(chat_id)
+                try:
+                    await self._wait_rate_limit(chat_id)
+                except Exception as e:
+                    if return_receipts and receipts:
+                        raise PartialSendError(receipts, e) from e
+                    raise
                 # Natural typing delay scaled to chunk length
-                typing_sec = min(3.0, max(0.7, len(strip_html_tags(chunk)) * 0.025 + random.uniform(0.25, 0.75)))
+                plain_chunk = strip_html_tags(chunk) if eff_pm == "html" else chunk
+                typing_sec = min(3.0, max(0.7, len(plain_chunk) * 0.025 + random.uniform(0.25, 0.75)))
                 try:
                     async with client.action(chat_id, "typing"):
                         await asyncio.sleep(typing_sec)
                 except Exception:
                     await asyncio.sleep(min(1.2, typing_sec))
 
-                r_to = q_target if q_target else (reply_to if idx == 0 else None)
+                # Keep burst chunks 2..N inside the same Telegram Forum Topic!
+                fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
+                r_to = q_target if q_target else (reply_to if idx == 0 else fallback_rt)
+                actual_rt = r_to
                 mid: Optional[int] = None
                 try:
                     mid = await self._send_one_text(
@@ -713,29 +779,65 @@ class AntiBanSender:
                         link_preview=(not disable_preview),
                     )
                 except RPCError as e:
-                    if q_text and _is_reply_error(e):
-                        # Quote rejected (e.g. edited/deleted target) -> fall back to plain reply or no reply
-                        try:
+                    try:
+                        if q_text and _is_reply_error(e):
+                            # Quote rejected (e.g. edited/deleted target) -> fall back to plain reply or thread/no reply
+                            try:
+                                mid = await self._send_one_text(
+                                    client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                )
+                            except RPCError as e2:
+                                if _is_reply_error(e2):
+                                    actual_rt = fallback_rt if fallback_rt != r_to else None
+                                    mid = await self._send_one_text(
+                                        client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                    )
+                                else:
+                                    raise
+                        elif r_to and _is_reply_error(e):
+                            actual_rt = fallback_rt if fallback_rt != r_to else None
                             mid = await self._send_one_text(
-                                client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                             )
-                        except RPCError as e2:
-                            if _is_reply_error(e2):
-                                mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm, link_preview=(not disable_preview))
-                            else:
-                                raise
-                    elif r_to and _is_reply_error(e):
-                        mid = await self._send_one_text(client, chat_id, chunk, parse_mode=eff_pm, link_preview=(not disable_preview))
-                    elif eff_pm and "ENTIT" in str(e).upper():
-                        mid = await self._send_one_text(client, chat_id, strip_html_tags(chunk), reply_to=r_to, parse_mode=None, link_preview=False)
-                    else:
+                        elif eff_pm and "ENTIT" in str(e).upper():
+                            mid = await self._send_one_text(
+                                client, chat_id, plain_chunk, reply_to=r_to, parse_mode=None, link_preview=False
+                            )
+                        else:
+                            raise
+                    except Exception as e_inner:
+                        if return_receipts and receipts:
+                            raise PartialSendError(receipts, e_inner) from e_inner
                         raise
+                except Exception as e_any:
+                    if return_receipts and receipts:
+                        raise PartialSendError(receipts, e_any) from e_any
+                    raise
                 if mid:
                     sent_ids.append(mid)
+                    receipts.append({
+                        "msg_id": int(mid),
+                        "text": plain_chunk,
+                        "reply_to": actual_rt,
+                        "chunk_idx": idx,
+                    })
                 self._mark_sent(chat_id, mid)
+                emit_event(
+                    "outbound_send",
+                    chat_id=chat_id,
+                    msg_id=int(mid or 0),
+                    data={
+                        "kind": "text",
+                        "chunk": f"{idx + 1}/{len(parts)}",
+                        "reply_to": actual_rt,
+                        "thread_id": int(thread_id or 0),
+                        "allow_tg_links": bool(allow_tg_links),
+                        "preview": plain_chunk[:180],
+                    },
+                )
                 if idx + 1 < len(parts):
                     await asyncio.sleep(random.uniform(0.35, 0.9))
-        return sent_ids
+        return receipts if return_receipts else sent_ids
 
     async def send_file_safe(
         self,
@@ -749,6 +851,7 @@ class AntiBanSender:
         action: str = "photo",
         attributes: Optional[list] = None,
         allow_tg_links: bool = True,
+        thread_id: int = 0,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
@@ -770,6 +873,8 @@ class AntiBanSender:
                 return await client.send_file(chat_id, file_obj, **kw)
             return _do
 
+        fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
+        eff_rt = reply_to if reply_to is not None else fallback_rt
         async with self._lock:
             await self._wait_rate_limit(chat_id)
             try:
@@ -778,14 +883,27 @@ class AntiBanSender:
             except Exception:
                 pass
             try:
-                msg = await self._send_with_flood_guard(_factory(reply_to))
+                msg = await self._send_with_flood_guard(_factory(eff_rt), chat_id=chat_id)
             except RPCError as e:
-                if reply_to and _is_reply_error(e):
-                    msg = await self._send_with_flood_guard(_factory(None))
+                if eff_rt and _is_reply_error(e):
+                    next_rt = fallback_rt if fallback_rt != eff_rt else None
+                    msg = await self._send_with_flood_guard(_factory(next_rt), chat_id=chat_id)
                 else:
                     raise
-            self._mark_sent(chat_id, msg.id if msg else None)
-            return msg.id if msg else None
+            mid = msg.id if msg else None
+            self._mark_sent(chat_id, mid)
+            emit_event(
+                "outbound_send",
+                chat_id=chat_id,
+                msg_id=int(mid or 0),
+                data={
+                    "kind": "voice" if voice_note else action,
+                    "reply_to": eff_rt,
+                    "thread_id": int(thread_id or 0),
+                    "caption": strip_html_tags(caption or "")[:120],
+                },
+            )
+            return mid
 
     async def send_album_safe(
         self,
@@ -796,6 +914,7 @@ class AntiBanSender:
         caption: Optional[str] = None,
         reply_to: Optional[int] = None,
         allow_tg_links: bool = True,
+        thread_id: int = 0,
     ) -> list[int]:
         """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
         cap_pm: Optional[str] = None
@@ -817,31 +936,40 @@ class AntiBanSender:
                 )
             return _do
 
+        fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
+        eff_rt = reply_to if reply_to is not None else fallback_rt
         async with self._lock:
-            await self._wait_rate_limit(chat_id)
+            await self._wait_rate_limit(chat_id, weight=max(1, len(file_objs)))
             try:
                 async with client.action(chat_id, "photo"):
                     await asyncio.sleep(random.uniform(0.5, 1.0))
             except Exception:
                 pass
             try:
-                sent = await self._send_with_flood_guard(_factory(reply_to))
+                sent = await self._send_with_flood_guard(_factory(eff_rt), chat_id=chat_id)
             except RPCError as e:
-                if reply_to and _is_reply_error(e):
-                    sent = await self._send_with_flood_guard(_factory(None))
+                if eff_rt and _is_reply_error(e):
+                    next_rt = fallback_rt if fallback_rt != eff_rt else None
+                    sent = await self._send_with_flood_guard(_factory(next_rt), chat_id=chat_id)
                 else:
                     raise
             items = sent if isinstance(sent, list) else ([sent] if sent else [])
             ids = [int(m.id) for m in items if m and getattr(m, "id", None)]
             for mid in ids:
                 self._mark_sent(chat_id, mid)
+            emit_event(
+                "outbound_send",
+                chat_id=chat_id,
+                msg_id=ids[-1] if ids else 0,
+                data={"kind": "album", "count": len(ids), "msg_ids": ids, "reply_to": eff_rt},
+            )
             return ids
 
-    async def run_action_safe(self, chat_id: int, coro_factory):
+    async def run_action_safe(self, chat_id: int, coro_factory, *, remember_own: bool = True):
         """Run any Telegram send/react/poll/dice RPC through the shared AntiBanSender lock & FloodWait guard."""
         async with self._lock:
             await self._wait_rate_limit(chat_id)
-            res = await self._send_with_flood_guard(coro_factory)
-            mid = _extract_sent_msg_id(res)
-            self._mark_sent(chat_id, mid)
+            res = await self._send_with_flood_guard(coro_factory, chat_id=chat_id)
+            mid = _extract_sent_msg_id(res) if remember_own else None
+            self._mark_sent(chat_id, mid, remember_own=remember_own)
             return res

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+from html.parser import HTMLParser
 import ipaddress
 import re
 import socket
@@ -63,10 +64,17 @@ def _parse_ip_literal(host: str) -> Optional[ipaddress._BaseAddress]:
     return None
 
 
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+
 def ip_is_public(ip: ipaddress._BaseAddress) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         for embedded in (ip.ipv4_mapped, ip.sixtofour, (ip.teredo or (None, None))[1]):
             if embedded is not None and not ip_is_public(embedded):
+                return False
+        if ip in _NAT64_NET:
+            emb_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if not ip_is_public(emb_v4):
                 return False
     if any(ip.version == n.version and ip in n for n in EXTRA_BLOCKED_NETS):
         return False
@@ -185,61 +193,109 @@ async def safe_get(
     max_redirects: int = 4,
     headers: Optional[dict[str, str]] = None,
 ) -> SafeResponse:
-    """SSRF-safe GET with DNS validation, IP pinning, manual redirect validation and a body size cap."""
+    """SSRF-safe GET with DNS validation, IP pinning, manual redirect validation, overall deadline and strict body cap."""
     cur = (url or "").strip()
     hops: list[str] = []
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)),
-        follow_redirects=False,
-        trust_env=False,
-    ) as hc:
-        for _ in range(max_redirects + 1):
-            ok, reason = check_url_static(cur)
-            if not ok:
-                raise SSRFError(f"URL заблокирован: {reason}")
-            parts = urlsplit(cur)
-            host = (parts.hostname or "").rstrip(".")
-            lit = _parse_ip_literal(host)
-            ip = str(lit) if lit is not None else (await resolve_public_ips(host))[0]
-            netloc = f"[{ip}]" if ":" in ip else ip
-            if parts.port:
-                netloc += f":{parts.port}"
-            pinned = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
-            req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*", **(headers or {}), "Host": parts.netloc}
-            ext = {"sni_hostname": host} if parts.scheme.lower() == "https" and lit is None else {}
-            async with hc.stream("GET", pinned, headers=req_headers, extensions=ext) as r:
-                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                    hops.append(cur)
-                    cur = urljoin(cur, r.headers["location"])
-                    continue
-                buf = bytearray()
-                truncated = False
-                async for chunk in r.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        truncated = True
-                        del buf[max_bytes:]
-                        break
-                return SafeResponse(
-                    url=cur,
-                    status_code=r.status_code,
-                    headers={k.lower(): v for k, v in r.headers.items()},
-                    content=bytes(buf),
-                    truncated=truncated,
-                    redirects=hops,
-                )
+    cap = max(1, int(max_bytes))
+    async with asyncio.timeout(max(1.0, float(timeout))):
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)),
+            follow_redirects=False,
+            trust_env=False,
+        ) as hc:
+            for _ in range(max_redirects + 1):
+                ok, reason = check_url_static(cur)
+                if not ok:
+                    raise SSRFError(f"URL заблокирован: {reason}")
+                parts = urlsplit(cur)
+                host = (parts.hostname or "").rstrip(".")
+                lit = _parse_ip_literal(host)
+                ip = str(lit) if lit is not None else (await resolve_public_ips(host))[0]
+                netloc = f"[{ip}]" if ":" in ip else ip
+                if parts.port:
+                    netloc += f":{parts.port}"
+                pinned = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
+                # Default to identity encoding to prevent gzip decompression bombs blowing past max_bytes
+                req_headers = {
+                    "User-Agent": DEFAULT_UA,
+                    "Accept": "*/*",
+                    "Accept-Encoding": "identity",
+                    **(headers or {}),
+                    "Host": parts.netloc,
+                }
+                ext = {"sni_hostname": host} if parts.scheme.lower() == "https" and lit is None else {}
+                async with hc.stream("GET", pinned, headers=req_headers, extensions=ext) as r:
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        hops.append(cur)
+                        cur = urljoin(cur, r.headers["location"])
+                        continue
+                    buf = bytearray()
+                    truncated = False
+                    async for chunk in r.aiter_bytes(chunk_size=16384):
+                        if not chunk:
+                            continue
+                        room = cap - len(buf)
+                        if room <= 0:
+                            truncated = True
+                            break
+                        if len(chunk) > room:
+                            buf.extend(chunk[:room])
+                            truncated = True
+                            break
+                        buf.extend(chunk)
+                    return SafeResponse(
+                        url=cur,
+                        status_code=r.status_code,
+                        headers={k.lower(): v for k, v in r.headers.items()},
+                        content=bytes(buf),
+                        truncated=truncated,
+                        redirects=hops,
+                    )
     raise SSRFError("Слишком много редиректов")
 
 
-_TAG_BLOCK_RE = re.compile(r"<(script|style|noscript|svg|template)[^>]*>.*?</\1\s*>", flags=re.S | re.I)
-_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
-_TAG_RE = re.compile(r"<[^>]+>")
+class _LinearHTMLTextExtractor(HTMLParser):
+    """O(N) non-backtracking HTML text extractor that skips script/style/svg/noscript/template blocks."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+
+    def __init__(self, limit: int):
+        super().__init__(convert_charrefs=True)
+        self._limit = max(1, int(limit))
+        self._skip_depth = 0
+        self._parts: list[str] = []
+        self._len = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag.lower() in self._SKIP_TAGS:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or self._len >= self._limit + 256:
+            return
+        if data:
+            self._parts.append(data)
+            self._len += len(data)
+
+    def get_text(self) -> str:
+        txt = " ".join(self._parts)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        return txt[: self._limit]
 
 
 def html_to_text(raw: str, limit: int = 6000) -> str:
-    txt = _COMMENT_RE.sub(" ", raw or "")
-    txt = _TAG_BLOCK_RE.sub(" ", txt)
-    txt = _TAG_RE.sub(" ", txt)
-    txt = html.unescape(txt)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return txt[:limit]
+    if not raw:
+        return ""
+    # Cap raw input fed to parser so pathological 2 MB documents stay sub-millisecond
+    src = raw[: max(limit * 40, 400_000)]
+    parser = _LinearHTMLTextExtractor(limit=limit)
+    try:
+        parser.feed(src)
+        parser.close()
+        return parser.get_text()
+    except Exception:
+        return re.sub(r"\s+", " ", html.unescape(src))[:limit].strip()

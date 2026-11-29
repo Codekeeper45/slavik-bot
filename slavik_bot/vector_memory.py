@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .db import Database
+from .db import Database, lore_vec_ref_id
 from .llm import LLMClient
 
 log = logging.getLogger("slavik.vector")
@@ -90,21 +90,31 @@ class HybridVectorMemory:
 
         saved = 0
         async with self._index_lock:
-            for it, blob in zip(clean, blobs):
-                await self.db.upsert_vec_item(
-                    chat_id=it["chat_id"],
-                    thread_id=it["thread_id"],
-                    kind=it["kind"],
-                    ref_id=it["ref_id"],
-                    ts=it["ts"],
-                    author=it["author"],
-                    text=it["text"],
-                    vec_blob=blob,
-                    dim=EMBED_DIM if blob else 0,
-                    commit=False,
-                )
-                saved += 1
-            await self.db.conn.commit()
+            await self.db.conn.execute("SAVEPOINT vec_batch")
+            try:
+                for it, blob in zip(clean, blobs):
+                    await self.db.upsert_vec_item(
+                        chat_id=it["chat_id"],
+                        thread_id=it["thread_id"],
+                        kind=it["kind"],
+                        ref_id=it["ref_id"],
+                        ts=it["ts"],
+                        author=it["author"],
+                        text=it["text"],
+                        vec_blob=blob,
+                        dim=EMBED_DIM if blob else 0,
+                        commit=False,
+                    )
+                    saved += 1
+                await self.db.conn.execute("RELEASE SAVEPOINT vec_batch")
+                await self.db.conn.commit()
+            except Exception:
+                try:
+                    await self.db.conn.execute("ROLLBACK TO SAVEPOINT vec_batch")
+                    await self.db.conn.execute("RELEASE SAVEPOINT vec_batch")
+                except Exception:
+                    pass
+                raise
         return saved
 
     async def index_single_message(
@@ -182,7 +192,7 @@ class HybridVectorMemory:
                 "chat_id": chat_id,
                 "thread_id": 0,
                 "kind": "lore",
-                "ref_id": int(hashlib.sha256(str(l["slug"]).encode("utf-8")).hexdigest()[:8], 16) % 2_000_000_000,
+                "ref_id": lore_vec_ref_id(l["slug"]),
                 "ts": float(l.get("updated_at") or 0),
                 "author": f"лор: {l.get('title','')}",
                 "text": f"{l.get('title','')} {l.get('aliases','')} {l.get('content','')}".strip(),

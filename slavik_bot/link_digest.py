@@ -26,7 +26,7 @@ _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 def extract_youtube_id(url: str) -> str:
     try:
         u = urlparse(url.strip())
-        host = (u.hostname or "").lower().lstrip("www.")
+        host = (u.hostname or "").lower().removeprefix("www.")
         if host == "youtu.be":
             vid = u.path.strip("/").split("/")[0]
             return vid if _YT_ID_RE.match(vid) else ""
@@ -106,10 +106,11 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
                 author = str(meta.get("author_name") or "")
         except Exception:
             pass
-        transcript, lang = await asyncio.to_thread(_fetch_yt_transcript_sync, yt_id)
+        try:
+            transcript, lang = await asyncio.wait_for(asyncio.to_thread(_fetch_yt_transcript_sync, yt_id), timeout=20.0)
+        except asyncio.TimeoutError:
+            transcript, lang = "", ""
         body = transcript[:26000]
-        if not body and title:
-            body = f"Субтитры недоступны для этого видео. Название: {title} (канал: {author})."
         return {
             "kind": "youtube",
             "url": u,
@@ -117,6 +118,7 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
             "meta": f"Канал: {author or '?'} | Субтитры: {lang or 'нет'}",
             "text": body,
             "has_transcript": bool(transcript),
+            "has_source_text": bool(body.strip()),
         }
 
     # 1b. Pinterest (public pins, pin.it short links, public boards)
@@ -154,14 +156,15 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
             "text": body,
         }
 
-    # 2. GitHub repo (github.com/owner/repo)
+    # 2. GitHub repo root (github.com/owner/repo — don't hijack issues/PR/blob URLs!)
     parsed = urlparse(u)
-    host = (parsed.hostname or "").lower().lstrip("www.")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
     parts = [p for p in parsed.path.strip("/").split("/") if p]
-    if host == "github.com" and len(parts) >= 2 and parts[0] not in ("topics", "search", "explore", "settings"):
+    if host == "github.com" and len(parts) == 2 and parts[0] not in ("topics", "search", "explore", "settings"):
         owner, repo = parts[0], parts[1].removesuffix(".git")
         meta_txt = ""
         title = f"{owner}/{repo}"
+        default_branch = ""
         try:
             api_r = await safe_get(
                 f"https://api.github.com/repos/{owner}/{repo}",
@@ -171,6 +174,7 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
             )
             if api_r.is_success:
                 j = api_r.json()
+                default_branch = str(j.get("default_branch") or "")
                 meta_txt = (
                     f"Описание: {j.get('description') or '—'} | Язык: {j.get('language') or '—'} | "
                     f"Звёзды: {j.get('stargazers_count', 0)} | Форки: {j.get('forks_count', 0)} | "
@@ -179,27 +183,42 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
         except Exception:
             pass
         readme = ""
-        for branch in ("main", "master"):
-            for fname in ("README.md", "readme.md", "README.rst"):
-                try:
-                    rr = await safe_get(
-                        f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{fname}",
-                        max_bytes=500_000,
-                        timeout=10.0,
-                    )
-                    if rr.is_success and len(rr.content) > 40:
-                        readme = rr.text()[:24000]
-                        break
-                except Exception:
-                    continue
-            if readme:
-                break
+        # Try GitHub API /readme first (works on ANY default branch name and any README filename!)
+        try:
+            rm_api = await safe_get(
+                f"https://api.github.com/repos/{owner}/{repo}/readme",
+                headers={"Accept": "application/vnd.github.raw+json", "User-Agent": "SlavikBot/3.0"},
+                max_bytes=500_000,
+                timeout=10.0,
+            )
+            if rm_api.is_success and len(rm_api.content) > 40:
+                readme = rm_api.text()[:24000]
+        except Exception:
+            pass
+        if not readme:
+            branches = tuple(dict.fromkeys([b for b in (default_branch, "main", "master") if b]))
+            for branch in branches:
+                for fname in ("README.md", "readme.md", "README.rst"):
+                    try:
+                        rr = await safe_get(
+                            f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{fname}",
+                            max_bytes=500_000,
+                            timeout=10.0,
+                        )
+                        if rr.is_success and len(rr.content) > 40:
+                            readme = rr.text()[:24000]
+                            break
+                    except Exception:
+                        continue
+                if readme:
+                    break
         return {
             "kind": "github",
             "url": u,
             "title": title,
             "meta": meta_txt,
             "text": f"{meta_txt}\n\n{readme}".strip()[:26000],
+            "has_source_text": bool((meta_txt + readme).strip()),
         }
 
     # 3. Direct SSRF-safe fetch (detects PDF vs HTML article!)
@@ -210,13 +229,17 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
     r.raise_for_status()
     ct = (r.content_type or "").lower()
     if "pdf" in ct or u.lower().split("?")[0].endswith(".pdf") or r.content[:4] == b"%PDF":
-        pdf_txt, n_pages = await asyncio.to_thread(_extract_pdf_text_sync, r.content)
+        try:
+            pdf_txt, n_pages = await asyncio.wait_for(asyncio.to_thread(_extract_pdf_text_sync, r.content), timeout=20.0)
+        except asyncio.TimeoutError:
+            pdf_txt, n_pages = "", 0
         return {
             "kind": "pdf",
             "url": u,
             "title": parts[-1] if parts else "PDF документ",
             "meta": f"PDF, {n_pages} стр., {len(r.content) // 1024} КБ",
-            "text": pdf_txt or "PDF не содержит извлекаемого текстового слоя (возможно скан).",
+            "text": pdf_txt,
+            "has_source_text": bool(pdf_txt.strip()),
         }
 
     # 4. Article HTML (with optional Tavily extract for JS-heavy pages if plain HTML is sparse)
@@ -261,7 +284,11 @@ async def digest_link(
     """Fetch YouTube/GitHub/PDF/Article and generate 5 crisp bullet points + verdict ('стоит читать или вода')."""
     info = await fetch_link_content(url, tavily_api_key=tavily_api_key)
     body = (info.get("text") or "").strip()
-    if not body:
+    if not body or info.get("has_source_text") is False:
+        if info.get("kind") == "youtube":
+            return f"[YOUTUBE] {info['title']}\n{info['meta']}\n\nСубтитры для этого видео недоступны, поэтому пересказать содержание без выдумок не смогу."
+        if info.get("kind") == "pdf":
+            return f"[PDF] {info['title']}\n{info['meta']}\n\nВ этом PDF нет текстового слоя (похоже на скан)."
         return f"Не удалось вытащить текст со страницы ({info['title']})."
 
     focus_line = f"\nОсобый фокус пользователя: {focus.strip()}" if focus.strip() else ""

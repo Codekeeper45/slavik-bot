@@ -48,20 +48,28 @@ def parse_natural_when(when: str, now_loc: Optional[datetime] = None) -> tuple[f
         if any(wd in low for wd in _WEEKDAY_MAP) or "недел" in low or "weekly" in low:
             recurrence = "weekly"
 
-    # Extract explicit HH:MM if present
+    # Extract explicit HH:MM if present (strictly validate BEFORE assigning!)
     hh, mm = 10, 0
     has_time = False
     m_hm = re.search(r"\b(\d{1,2}):(\d{2})\b", low)
     if m_hm:
-        hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
-        if 0 <= hh <= 23 and 0 <= mm <= 59:
-            has_time = True
+        cand_h, cand_m = int(m_hm.group(1)), int(m_hm.group(2))
+        if not (0 <= cand_h <= 23 and 0 <= cand_m <= 59):
+            raise ValueError(f"Некорректное время '{m_hm.group(0)}' (часы 0..23, минуты 0..59).")
+        hh, mm, has_time = cand_h, cand_m, True
     else:
-        m_h_only = re.search(r"(?:в|на)\s+(\d{1,2})\s*(?:час|ч\b|$)", low)
+        m_h_only = re.search(r"(?:в|на)\s+(\d{1,2})(?:\s*(?:час\w*|ч\b|утр\w*|дн\w*|вечер\w*|ноч\w*)|$)", low)
         if m_h_only:
             cand_h = int(m_h_only.group(1))
-            if 0 <= cand_h <= 23:
-                hh, mm, has_time = cand_h, 0, True
+            if not (0 <= cand_h <= 23):
+                raise ValueError(f"Некорректный час '{cand_h}' (0..23).")
+            if re.search(r"вечер\w*", low) and 1 <= cand_h <= 11:
+                cand_h += 12
+            elif re.search(r"дн\w*", low) and 1 <= cand_h <= 6:
+                cand_h += 12
+            elif re.search(r"ноч\w*", low) and cand_h == 12:
+                cand_h = 0
+            hh, mm, has_time = cand_h, 0, True
 
     # 1. Relative: "через N минут/часов/дней"
     m_rel = re.search(r"через\s+(\d{1,4})\s*(мин|час|ч\b|дн|ден|сут|недел)", low)
@@ -78,7 +86,7 @@ def parse_natural_when(when: str, now_loc: Optional[datetime] = None) -> tuple[f
             dt = now + timedelta(days=max(1, min(90, val)))
         return dt.timestamp(), recurrence, dt.strftime("%Y-%m-%d %H:%M")
 
-    # 2. Explicit ISO or DD.MM.YYYY date
+    # 2. Explicit ISO or DD.MM.YYYY date (reject past dates explicitly!)
     for pat, fmt in (
         (r"(\d{4}-\d{2}-\d{2})", "%Y-%m-%d"),
         (r"(\d{2}\.\d{2}\.\d{4})", "%d.%m.%Y"),
@@ -88,17 +96,17 @@ def parse_natural_when(when: str, now_loc: Optional[datetime] = None) -> tuple[f
             d0 = datetime.strptime(md.group(1), fmt).replace(tzinfo=TZ_LOCAL)
             dt = d0.replace(hour=hh, minute=mm, second=0, microsecond=0)
             if dt <= now:
-                dt = now + timedelta(minutes=5)
+                raise ValueError(f"Дата/время '{dt.strftime('%Y-%m-%d %H:%M')} UTC+5' уже в прошлом.")
             return dt.timestamp(), recurrence, dt.strftime("%Y-%m-%d %H:%M")
 
-    # 3. Today / Tomorrow / Day after tomorrow
-    if "послезавтра" in low:
+    # 3. Today / Tomorrow / Day after tomorrow (word-boundary safe)
+    if re.search(r"(?<![а-яё])послезавтра(?![а-яё])", low):
         dt = (now + timedelta(days=2)).replace(hour=hh, minute=mm, second=0, microsecond=0)
         return dt.timestamp(), recurrence, dt.strftime("%Y-%m-%d %H:%M")
-    if "завтра" in low:
+    if re.search(r"(?<![а-яё])завтра(?![а-яё])", low):
         dt = (now + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
         return dt.timestamp(), recurrence, dt.strftime("%Y-%m-%d %H:%M")
-    if "сегодня" in low and has_time:
+    if re.search(r"(?<![а-яё])сегодня(?![а-яё])", low) and has_time:
         dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if dt <= now:
             dt += timedelta(days=1)
@@ -163,9 +171,9 @@ class DiagnosticsMonitor:
     def __init__(self, db: Database, owner_id: int):
         self.db = db
         self.owner_id = int(owner_id)
-        self._llm_errors_ts: deque[float] = deque(maxlen=50)
-        self._sandbox_errors_ts: deque[float] = deque(maxlen=50)
-        self._safety_blocks_ts: deque[float] = deque(maxlen=50)
+        self._llm_errors_ts: deque[float] = deque(maxlen=500)
+        self._sandbox_errors_ts: deque[float] = deque(maxlen=500)
+        self._safety_blocks_ts: deque[float] = deque(maxlen=500)
         self._last_alert_ts: dict[str, float] = {}
         self._consecutive_llm_errs = 0
         self._last_ok_ts = time.time()
@@ -195,9 +203,9 @@ class DiagnosticsMonitor:
         now = time.time()
         if now - self._last_alert_ts.get(key, 0.0) < 1800.0:
             return
-        self._last_alert_ts[key] = now
         try:
             await alert_fn(f"⚠️ Самодиагностика Славика:\n{msg}")
+            self._last_alert_ts[key] = now
         except Exception as e:
             log.debug("Owner DM health alert failed: %s", e)
 

@@ -148,9 +148,9 @@ def resolve_gemini_voice(query: str, default: str = "Puck") -> dict[str, str]:
         if v["name"].lower() in low:
             return v
 
-    # Smart Russian/English semantic matching by gender + vibe
-    wants_female = bool(re.search(r"(женск|девуш|девоч|тян|дама|подруг|female|woman|girl)", low))
-    wants_male = bool(re.search(r"(мужск|парен|мужик|чувак|мальч|male|man|guy|boy)", low))
+    # Smart Russian/English semantic matching by gender + vibe (word boundaries prevent 'female' matching 'male'!)
+    wants_female = bool(re.search(r"(?:женск|девуш|девоч|тян|дама|подруг|\bfemale\b|\bwoman\b|\bgirl\b)", low))
+    wants_male = bool(re.search(r"(?:мужск|парен|мужик|чувак|мальч|\bmale\b|\bman\b|\bguy\b|\bboy\b)", low))
     pool = GEMINI_VOICES
     if wants_female and not wants_male:
         pool = [v for v in GEMINI_VOICES if v["gender"] == "female"]
@@ -186,8 +186,8 @@ def search_gemini_voices(query: str = "", limit: int = 12) -> list[dict[str, str
     q = (query or "").strip().lower()
     if not q or q in ("all", "все", "список", "list"):
         return GEMINI_VOICES[:limit]
-    wants_female = bool(re.search(r"(женск|девуш|девоч|female|woman|girl)", q))
-    wants_male = bool(re.search(r"(мужск|парен|мужик|male|man|guy)", q))
+    wants_female = bool(re.search(r"(?:женск|девуш|девоч|\bfemale\b|\bwoman\b|\bgirl\b)", q))
+    wants_male = bool(re.search(r"(?:мужск|парен|мужик|\bmale\b|\bman\b|\bguy\b|\bboy\b)", q))
     toks = [t for t in re.findall(r"[а-яёa-z0-9]{2,}", q)]
     scored: list[tuple[int, dict[str, str]]] = []
     for v in GEMINI_VOICES:
@@ -373,6 +373,10 @@ def build_gemini_tts_parts(
     return cur_voice, final_parts, " ".join(plain_transcripts).strip()
 
 
+class SafetyBlockedError(RuntimeError):
+    """Raised when Gemini TTS refuses content for safety/prohibited reasons (never retry across keys)."""
+
+
 class GeminiTTSClient:
     """Multi-key round-robin Gemini Flash TTS client with model fallback & OGG/Opus transcoding."""
 
@@ -386,13 +390,15 @@ class GeminiTTSClient:
         self._http = http_client
         self.models: tuple[str, ...] = tuple(m for m in models if m) or DEFAULT_TTS_MODELS
         self._idx = 0
-        self._cooldown_until: dict[int, float] = {}
+        # Keyed by (key_idx, model) so quota on one TTS model never blocks fallback models
+        self._cooldown_until: dict[tuple[int, str], float] = {}
+        self._bad_key_until: dict[int, float] = {}
 
     @property
     def available(self) -> bool:
         return bool(self.keys)
 
-    def _pick_key_index(self) -> Optional[int]:
+    def _pick_key_index(self, model: str = "") -> Optional[int]:
         if not self.keys:
             return None
         now = time.monotonic()
@@ -400,10 +406,14 @@ class GeminiTTSClient:
         for _ in range(n):
             idx = self._idx % n
             self._idx = (self._idx + 1) % n
-            if now >= self._cooldown_until.get(idx, 0.0):
+            cd = max(self._bad_key_until.get(idx, 0.0), self._cooldown_until.get((idx, model), 0.0))
+            if now >= cd:
                 return idx
         # All on cooldown -> pick the one whose cooldown expires soonest
-        best_idx = min(range(n), key=lambda i: self._cooldown_until.get(i, 0.0))
+        best_idx = min(
+            range(n),
+            key=lambda i: max(self._bad_key_until.get(i, 0.0), self._cooldown_until.get((i, model), 0.0)),
+        )
         self._idx = (best_idx + 1) % n
         return best_idx
 
@@ -513,11 +523,13 @@ class GeminiTTSClient:
 
         last_err: Optional[Exception] = None
         max_attempts_per_model = min(len(self.keys), 5)
+        raw_audio: Optional[bytes] = None
+        used_mdl = ""
 
         for mdl in self.models:
             url = GEMINI_TTS_URL.format(model=mdl)
             for _ in range(max_attempts_per_model):
-                k_idx = self._pick_key_index()
+                k_idx = self._pick_key_index(mdl)
                 if k_idx is None:
                     break
                 key = self.keys[k_idx]
@@ -532,15 +544,15 @@ class GeminiTTSClient:
                         kind = self._classify_err(r.status_code, r.text)
                         last_err = RuntimeError(f"Gemini TTS {mdl} HTTP {r.status_code}: {r.text[:160]}")
                         if kind == "bad_key":
-                            self._cooldown_until[k_idx] = time.monotonic() + 3600.0
+                            self._bad_key_until[k_idx] = time.monotonic() + 3600.0
                             log.warning("Gemini TTS key#%d invalid (%d), cooling down 1h", k_idx + 1, r.status_code)
                             continue
                         if kind == "quota":
-                            self._cooldown_until[k_idx] = time.monotonic() + 60.0
+                            self._cooldown_until[(k_idx, mdl)] = time.monotonic() + 60.0
                             log.warning("Gemini TTS key#%d quota/429 on %s, rotating key", k_idx + 1, mdl)
                             continue
                         if kind == "prohibited":
-                            raise last_err
+                            raise SafetyBlockedError(f"Gemini TTS blocked content: {r.text[:140]}")
                         if kind == "transient":
                             await asyncio.sleep(0.8)
                             continue
@@ -557,17 +569,24 @@ class GeminiTTSClient:
                     if not b64:
                         last_err = RuntimeError(f"Gemini TTS {mdl}: пустой аудио-ответ")
                         continue
-                    raw_audio = base64.b64decode(b64)
-                    if len(raw_audio) < 400:
-                        last_err = RuntimeError(f"Gemini TTS {mdl}: слишком короткое аудио ({len(raw_audio)}b)")
+                    cand_audio = base64.b64decode(b64)
+                    if len(cand_audio) < 400:
+                        last_err = RuntimeError(f"Gemini TTS {mdl}: слишком короткое аудио ({len(cand_audio)}b)")
                         continue
-                    ogg = await self._raw_to_ogg_opus(raw_audio)
-                    return ogg, voice_label, mdl
+                    raw_audio = cand_audio
+                    used_mdl = mdl
+                    break
+                except SafetyBlockedError:
+                    raise
                 except Exception as e:
                     last_err = e
-                    if "prohibited" in str(e).lower():
-                        raise
                     log.debug("Gemini TTS %s key#%d error: %s", mdl, k_idx + 1, e)
                     continue
+            if raw_audio is not None:
+                break
 
-        raise last_err or RuntimeError("Gemini TTS временно недоступен на всех ключах")
+        if raw_audio is None:
+            raise last_err or RuntimeError("Gemini TTS временно недоступен на всех ключах")
+        # Transcode outside network retry loop so local ffmpeg failures never re-hit Gemini API
+        ogg = await self._raw_to_ogg_opus(raw_audio)
+        return ogg, voice_label, used_mdl
