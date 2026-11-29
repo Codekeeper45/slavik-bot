@@ -44,6 +44,7 @@ from .config import Settings
 from .db import Database
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
+from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, search_gemini_voices
 from .link_digest import digest_link
 from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_query_or_url
 from .media_gate import MediaEgressGate
@@ -291,12 +292,56 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_voice",
-            "description": "Отправить голосовое сообщение (TTS). Используй когда просят сказать голосом или реально уместно.",
+            "description": (
+                "Отправить голосовое сообщение на базе Gemini 3.8 Flash TTS с ПОЛНЫМ режиссёрским управлением голосом! "
+                "У тебя 30 встроенных голосов (мужские: Puck живой дефолт, Fenrir дерзкий, Charon глубокий бас-диктор, Algenib хриплый нуар, "
+                "Orus твёрдый техлид, Enceladus интимный с придыханием, Umbriel мягкий, Iapetus чёткий критик, Algieba бархатный, Alnilam боевой, "
+                "Gacrux мудрый, Rasalgethi ведущий, Sadachbia энергичный, Sadaltager эксперт, Zephyr яркий молодой, Zubenelgenubi свойский; "
+                "женские: Kore уверенная, Leda игривая молодая, Aoede воздушная, Vindemiatrix нежная, Achernar шелковистая/АСМР, Sulafat тёплая, "
+                "Autonoe яркая, Laomedeia весёлая, Callirrhoe расслабленная, Despina гладкая, Erinome диктор, Pulcherrima дерзкая, Schedar глубокая, Achird дружелюбная). "
+                "ПОДДЕРЖИВАЕТ инлайн-теги прямо в text: звуки [смеётся], [вздыхает], [кашляет], [ахает], [зевает], [вдох], [пауза]; "
+                "смена эмоции посреди фразы: [шёпотом], [асмр], [громко], [кричит], [радостно], [грустно], [саркастично], [нежно], [серьёзно], [драматично], [устало]! "
+                "А также параметры режиссёра: style (подача/эмоция), scene (акустика/обстановка), pace (темп), accent (акцент), и speakers (для 2-голосых сценок!)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Естественный разговорный текст без markdown и без ||."},
-                    "voice_id": {"type": "string", "description": "Опциональный voice_id (Fish Audio или Edge) только на этот ответ."},
+                    "text": {
+                        "type": "string",
+                        "description": "Естественный разговорный текст без markdown и без ||. Можно вставлять нативные теги: [смеётся], [вздыхает], [пауза], [шёпотом], [саркастично], [радостно] и т.д.",
+                    },
+                    "voice_id": {
+                        "type": "string",
+                        "description": "Имя любого из 30 голосов Gemini TTS (напр. 'Puck', 'Charon', 'Fenrir', 'Algenib', 'Kore', 'Leda', 'Vindemiatrix') ИЛИ русское описание ('женский нежный', 'хриплый бас', 'бодрый парень'). Пусто = текущий голос чата/режима.",
+                    },
+                    "style": {
+                        "type": "string",
+                        "description": "Режиссёрская подача / эмоция (Director's Notes Style): напр. 'саркастично и ехидно', 'тихий нуарный шёпот', 'АСМР близко к микрофону', 'эпический кинотрейлер', 'бодрый радиоведущий'.",
+                    },
+                    "scene": {
+                        "type": "string",
+                        "description": "Опционально: обстановка/акустика (The Scene): напр. 'поздняя ночь, дождь за окном', 'студия ночного радио', 'уютная кухня'.",
+                    },
+                    "pace": {
+                        "type": "string",
+                        "description": "Опционально: темп речи (Pace): напр. 'медленный размеренный', 'быстрый энергичный', 'ленивый тягучий'.",
+                    },
+                    "accent": {
+                        "type": "string",
+                        "description": "Опционально: акцент/манера (Accent): напр. 'чистый русский', 'лёгкий британский акцент', 'французский акцент'.",
+                    },
+                    "speakers": {
+                        "type": "array",
+                        "description": "Опционально: для 2-голосых аудио-сценок/диалогов — ровно 2 спикера [{name, voice}], а text в формате 'Имя1: реплика\\nИмя2: реплика'.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "voice": {"type": "string"},
+                            },
+                            "required": ["name", "voice"],
+                        },
+                    },
                 },
                 "required": ["text"],
             },
@@ -306,11 +351,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fish_voice_search",
-            "description": "Найти доступные голоса в каталоге Fish Audio по названию или стилю.",
+            "description": "Посмотреть и подобрать голоса из 30 встроенных голосов Gemini 3.8 Flash TTS (по полу, тембру, настроению: 'женский', 'бас', 'хриплый', 'нежный', 'все').",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Поисковый запрос (например: 'парень', 'спокойный', 'русский')."},
+                    "query": {"type": "string", "description": "Поисковый запрос (напр. 'все', 'женский', 'мужской бас', 'хриплый', 'нежный', 'весёлый')."},
                 },
                 "required": ["query"],
             },
@@ -320,10 +365,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fish_voice_select",
-            "description": "Переключить голос (voice_id Fish Audio или 'edge') для этого чата (только по просьбе владельца Owner).",
+            "description": (
+                "Навсегда переключить основной голос (и опционально постоянный стиль речи) Славика для этого чата на любой из 30 голосов Gemini TTS "
+                "(по имени 'Charon'/'Kore'/'Fenrir' или описанию 'женский нежный'/'хриплый бас', либо 'default' для сброса на Puck). "
+                "Доступно по просьбе владельца Owner (или в ЛС)."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"voice_id": {"type": "string"}},
+                "properties": {
+                    "voice_id": {"type": "string", "description": "Имя голоса Gemini TTS (напр. 'Charon', 'Kore', 'Algenib', 'Leda'), русское описание ('хриплый бас', 'женский мягкий') или 'default'/'reset'."},
+                    "style": {"type": "string", "description": "Опционально: постоянный стиль/манера подачи для этого чата (напр. 'тихий нуарный тон', 'бодрый радиоведущий'). Пусто = без фиксированного стиля."},
+                },
                 "required": ["voice_id"],
             },
         },
@@ -516,7 +568,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "Для update_chat: поля текущего чата (allow_spontaneous, spontaneous_chance, human_typos, "
                             "allow_deletion_react, allow_proactive, allow_sandbox, sandbox_owner_only, allow_art, allow_voice, "
                             "allow_stickers, allow_reactions, allow_user_save_stickers, user_daily_msg_limit, user_daily_art_limit, "
-                            "daily_msg_limit, daily_art_limit, art_cooldown_sec, dynamic_limits_enabled, persona_id, model_override, "
+                            "daily_msg_limit, daily_art_limit, art_cooldown_sec, dynamic_limits_enabled, persona_id, model_override, voice_override, "
                             "active_hours, custom_note). Для update_global: reasoning_effort, chat_model, aux_model, visual_qa_enabled, web_refs_enabled, trigger_aliases."
                         ),
                     },
@@ -3472,7 +3524,17 @@ class ToolExecutor:
             return {"ok": True, "sent_msg_id": sent_id}
 
         if method == "send_voice":
-            return {"ok": True, "result": await self._do_send_voice(str(args.get("text") or ""), str(args.get("voice_id") or ""))}
+            return {
+                "ok": True,
+                "result": await self._do_send_voice(
+                    str(args.get("text") or ""),
+                    str(args.get("voice_id") or ""),
+                    style=str(args.get("style") or ""),
+                    scene=str(args.get("scene") or ""),
+                    pace=str(args.get("pace") or ""),
+                    accent=str(args.get("accent") or ""),
+                ),
+            }
 
         if method == "send_sticker":
             return {"result": await self._send_sticker_by_id(int(args.get("doc_id") or 0))}
@@ -4208,7 +4270,7 @@ class ToolExecutor:
                 "allow_proactive", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
-                "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override",
+                "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override", "voice_override",
                 "active_hours", "custom_note", "limit_stub_text",
             }
             patch = {k: v for k, v in (settings_patch or {}).items() if k in allowed_chat}
@@ -4301,7 +4363,17 @@ class ToolExecutor:
             "about": clean_about,
         }
 
-    async def _do_send_voice(self, text: str, voice_id: str = "") -> str:
+    async def _do_send_voice(
+        self,
+        text: str,
+        voice_id: str = "",
+        *,
+        style: str = "",
+        scene: str = "",
+        pace: str = "",
+        accent: str = "",
+        speakers: Optional[list[dict[str, str]]] = None,
+    ) -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
             return "Голосовые сообщения отключены в этом чате."
@@ -4313,22 +4385,52 @@ class ToolExecutor:
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
         explicit_v = (voice_id or "").strip()
         chat_v = (c.chat.get("voice_override") or "").strip()
-        voice = explicit_v or chat_v or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
-        if voice and voice.startswith(("ru-", "kk-", "uk-", "en-")):
-            prov = "edge"
-        elif not explicit_v and not chat_v and p_voice and p_prov:
-            prov = p_prov
-        elif voice:
+        # Preserve chat's saved style if user didn't pass explicit style
+        saved_style = ""
+        if "|" in chat_v:
+            chat_v_name, saved_style = [x.strip() for x in chat_v.split("|", 1)]
+        else:
+            chat_v_name = chat_v
+
+        eff_style = (style or "").strip() or (saved_style if not explicit_v else "")
+        raw_voice = explicit_v or chat_v_name or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+
+        if speakers and isinstance(speakers, list) and len(speakers) == 2 and c.llm.gemini_tts.available:
+            prov = "gemini"
+            voice = raw_voice or "Puck"
+        elif raw_voice and re.fullmatch(r"[a-f0-9]{24,40}", raw_voice):
             prov = "fish"
+            voice = raw_voice
+        elif raw_voice and raw_voice.startswith(("ru-", "kk-", "uk-", "en-")):
+            prov = "edge"
+            voice = raw_voice
+        elif c.llm.gemini_tts.available:
+            prov = "gemini"
+            voice = resolve_gemini_voice(raw_voice, default="Puck")["name"]
+        elif not explicit_v and not chat_v_name and p_voice and p_prov:
+            prov = p_prov
+            voice = p_voice
         else:
             prov = await c.db.get_setting("tts_provider", c.settings.default_tts_provider)
-        ogg = await c.llm.synthesize_voice_ogg(txt, provider=prov, voice=voice)
+            voice = raw_voice or "Puck"
+
+        ogg = await c.llm.synthesize_voice_ogg(
+            txt,
+            provider=prov,
+            voice=voice,
+            style=eff_style,
+            scene=scene,
+            pace=pace,
+            accent=accent,
+            speakers=speakers,
+        )
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
         sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
-        await self._record_bot_media(sent_id, "voice", f"Голосовое: {txt[:180]}")
+        style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
+        await self._record_bot_media(sent_id, "voice", f"Голосовое ({voice}{style_tag}): {txt[:180]}")
         c.sent_media_in_turn = True
-        return "Голосовое отправлено. Не дублируй тот же текст текстом."
+        return f"Голосовое отправлено (голос: {voice}{style_tag}). Не дублируй тот же текст текстом."
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:
         """Telegram file_reference expires: re-fetch the sticker set and store fresh refs for the whole pack."""
@@ -4639,22 +4741,47 @@ class ToolExecutor:
                 )
                 return json.dumps(res, ensure_ascii=False, default=str)
 
-            # 4. VOICE & FISH AUDIO
+            # 4. VOICE (GEMINI 3.8 FLASH TTS + DIRECTOR'S NOTES + 30 VOICES)
             if name == "send_voice":
-                return await self._do_send_voice(str(args.get("text") or ""), str(args.get("voice_id") or ""))
+                sp_raw = args.get("speakers") if isinstance(args.get("speakers"), list) else None
+                return await self._do_send_voice(
+                    str(args.get("text") or ""),
+                    str(args.get("voice_id") or ""),
+                    style=str(args.get("style") or ""),
+                    scene=str(args.get("scene") or ""),
+                    pace=str(args.get("pace") or ""),
+                    accent=str(args.get("accent") or ""),
+                    speakers=sp_raw,
+                )
 
             if name == "fish_voice_search":
-                items = await c.fish.search(str(args.get("query") or ""), limit=8)
-                if not items:
-                    return "Голосов Fish Audio по этому запросу не найдено."
-                return "\n".join(f"• {it['title']} | id={it['voice_id']} | исп={it['uses']}" for it in items)
+                q_v = str(args.get("query") or "").strip()
+                g_hits = search_gemini_voices(q_v, limit=15)
+                lines = [f"Доступные голоса Gemini 3.8 Flash TTS (всего 30, пул ключей: {len(c.llm.gemini_tts.keys)}):"]
+                for v in g_hits:
+                    g_lbl = "муж" if v["gender"] == "male" else "жен"
+                    lines.append(f"• {v['emoji']} {v['name']} ({g_lbl}, {v['pitch']}) — {v['personality']}")
+                return "\n".join(lines)
 
             if name == "fish_voice_select":
-                if not c.is_owner:
-                    return "Менять голос чата может только Owner."
-                vid = str(args.get("voice_id") or "").strip()[:64]
-                await c.db.update_chat(c.chat_id, voice_override=("" if vid.lower() in ("edge", "default") else vid))
-                return f"Голос чата обновлён на: {vid}"
+                if not c.is_owner and not c.is_dm:
+                    return "Навсегда менять голос чата может только Owner (но для одного голосового можно попросить любой голос/стиль через send_voice)."
+                vid = str(args.get("voice_id") or "").strip()[:120]
+                v_style = str(args.get("style") or "").strip()[:120]
+                if vid.lower() in ("default", "reset", "сброс", "обычный", ""):
+                    await c.db.update_chat(c.chat_id, voice_override="")
+                    return "Голос чата сброшен на стандартный (Puck / голос активного режима)."
+                if vid.lower() == "edge":
+                    await c.db.update_chat(c.chat_id, voice_override="kk-KZ-DauletNeural")
+                    return "Голос чата переключён на Edge TTS (kk-KZ-DauletNeural)."
+                if re.fullmatch(r"[a-f0-9]{24,40}", vid):
+                    await c.db.update_chat(c.chat_id, voice_override=vid)
+                    return f"Голос чата обновлён на Fish Audio: {vid}"
+                prof = resolve_gemini_voice(vid, default="Puck")
+                stored = f"{prof['name']} | {v_style}" if v_style else prof["name"]
+                await c.db.update_chat(c.chat_id, voice_override=stored)
+                st_info = f" со стилем «{v_style}»" if v_style else ""
+                return f"Голос чата переключён на {prof['emoji']} {prof['name']} ({prof['personality']}){st_info}."
 
             # 5. DEEP CHAT SEARCH & INSPECTION (chat content = untrusted third-party text)
             if name == "chat_read_history":

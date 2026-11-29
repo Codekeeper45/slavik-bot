@@ -32,6 +32,7 @@ from .config import Settings
 from .db import Database
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
+from .gemini_tts import GEMINI_VOICES, resolve_gemini_voice, search_gemini_voices
 from .llm import LLMClient
 from .memory import MemoryManager
 from .netguard import safe_get
@@ -75,41 +76,29 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 <b>🔗 4. Разбор ссылок (YouTube / GitHub / PDF / статьи)</b>
 • Кинь ссылку и напиши «Славик, разбери вкратце» → вытянет субтитры YouTube / README GitHub / текст PDF и даст 5 тезисов + вердикт «стоит смотреть или вода».
 
-<b>🧠 5. Вечная память, поиск по ВСЕЙ истории (от #1) и медиа-сейф</b>
-• <code>/слсбор [N] &lt;вопрос&gt;</code> (или <code>/сласк</code>) — быстро параллельно собрать последние N сообщений (до 3000) и разобрать по вопросу со ссылками
-• <code>/слначало [N]</code> — мгновенно показать самые первые сообщения этого чата с #1
-• <i>В речи:</i> «найди первое сообщение чата», «что было вчера?», «найди все угадайки за всё время», «сообщения от X за май»
-• Реплаем на фото/GIF/видео: <code>славик сохрани это [теги]</code> · на стикер: <code>славик сохрани стикер</code>
-• <code>/слсейф [поиск]</code> — посмотреть медиа-сейф этого чата
+<b>🧠 5. Вечная память, история от #1 и медиа-сейф</b>
+• <code>/слсбор [N] &lt;вопрос&gt;</code> — собрать последние N сообщ. (до 3000) и разобрать со ссылками · <code>/слначало [N]</code> — первые сообщ. чата
+• <i>В речи:</i> «найди первое сообщение», «что было вчера?», «найди все угадайки за всё время», «сообщения от X за май»
+• Реплаем: <code>славик сохрани это [теги]</code> · <code>славик сохрани стикер</code> · <code>/слсейф [поиск]</code>
 
 <b>⏰ 6. Напоминания и повторы (UTC+5)</b>
-• <code>/слнапомни завтра в 10:00 | созвон</code>
-• <code>/слнапомни каждый день в 09:00 | утренняя сводка</code>
-• <code>/слнапомни по будням в 09:30 | стендап</code> · <code>через 45 минут | ...</code>
-• <code>/слнапоминания</code> — список · <code>/слнапоминания отмена ID</code> — удалить
+• <code>/слнапомни завтра в 10:00 | созвон</code> · <code>каждый день 09:00 | ...</code> · <code>по будням 09:30 | ...</code> · <code>через 45 минут | ...</code>
+• <code>/слнапоминания</code> — список · <code>/слнапоминания отмена ID</code>
 
-<b>🎙 7. Голосовые и кружочки</b>
-• <code>/слскажи &lt;текст&gt;</code> — озвучить голосом активного режима
-• Входящие голосовые и кружочки в чате Славик расшифровывает сам и помнит в поиске
+<b>🎙 7. Голосовые (Gemini 3.8 TTS — 30 голосов + режиссёрский стиль)</b>
+• <code>/слскажи &lt;текст&gt;</code> или <code>/слскажи [Голос | стиль] &lt;текст&gt;</code> (теги: <code>[смеётся]</code> <code>[вздыхает]</code> <code>[шёпотом]</code> <code>[саркастично]</code> <code>[пауза]</code>)
+• <i>В речи:</i> «скажи голосом Charon как нуар-детектив», «женским голосом шёпотом», «разыграй сценку двумя голосами»
+• Входящие голосовые и кружочки Славик расшифровывает сам и помнит в поиске
 
 <b>🔒 8. Приватность, квоты и уборка</b>
-• <code>/слпамять</code> — что Славик помнит о тебе в этом чате
-• <code>/слзабудь</code> — стереть все факты о тебе (или скажи «Славик, забудь меня»)
-• <code>/слтариф</code> · <code>/слподписки</code> · <code>/сллимит</code> — твоя подписка и остаток квот
-• <code>/слудали</code> (реплаем) или <code>славик удали</code> — удалить сообщение Славика
-• <code>/слгайд</code> · <code>/слсправочник</code> · <code>/слпомощь</code> — этот справочник</blockquote>"""
+• <code>/слпамять</code> · <code>/слзабудь</code> · <code>/слтариф</code> · <code>/слподписки</code> · <code>/сллимит</code> · <code>/слудали</code> · <code>/слгайд</code></blockquote>"""
 
 ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник владельца (Owner):</b>
-• <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse</code> — управление чатом и пульсом
-• <code>/славик model &lt;id&gt;</code> · <code>/слрежим &lt;id&gt;</code> · <code>/славик динамика on|off</code>
-• <code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
-• <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем) · <code>/сллимиты сброс</code>
-• <code>/слчатлимит +50</code> · <code>/слартлимит +10</code>
-• <code>/слголос &lt;поиск|voice_id|edge&gt;</code> — смена голоса Fish Audio / Edge
-• <code>/слудали [1..10]</code> — удалить последние N сообщений Славика
-• <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> — чёрный список
-• <code>/слалив</code> · <code>/слпинг</code> — аптайм, кэш и пинг
-• Веб-панель <b>Meta Astryx</b>: трассы ходов, векторный индекс, одобрение черновиков скиллов</blockquote>"""
+• <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse|model|динамика</code>
+• <code>/слтариф plus|pro|pro10|max|free [дней]</code> · <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем)
+• <code>/слчатлимит +50</code> · <code>/слартлимит +10</code> · <code>/сллимиты сброс</code> · <code>/слудали [1..10]</code>
+• <code>/слголос [список | имя | имя | стиль | сброс]</code> — 30 голосов Gemini 3.8 TTS
+• <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Meta Astryx</b></blockquote>"""
 
 class CommandHandler:
     def __init__(
@@ -1164,7 +1153,7 @@ class CommandHandler:
         if cmd in ("слскажи", "слсай", "slsay"):
             say_text = body[len(parts[0]):].strip()
             if not say_text:
-                await reply_html("Напиши текст после <code>/слскажи</code>")
+                await reply_html("Напиши текст после <code>/слскажи</code> (можно с <code>[Голос | стиль]</code> и тегами <code>[смеётся]</code>, <code>[шёпотом]</code>, <code>[пауза]</code>)")
                 return True
             q = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
             if not q.allowed:
@@ -1172,10 +1161,28 @@ class CommandHandler:
                     await reply_html(q.warning_text)
                 return True
             chat = await self.db.get_chat(chat_id) or {}
-            voice = (chat.get("voice_override") or "").strip() or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
-            prov = "fish" if (voice and not voice.startswith("ru-")) else await self.db.get_setting("tts_provider", self.settings.default_tts_provider)
+            req_voice = ""
+            req_style = ""
+            m_vs = re.match(r"^\s*\[([^\]]{2,80})\]\s+(.+)$", say_text, re.S)
+            if m_vs and not re.match(r"^(?:сме[ёе]тся|вздыхает|ш[ёе]потом|асмр|громко|кричит|радостно|грустно|саркастично|нежно|серь[ёе]зно|пауза|laughs?|sighs?|whispers?)", m_vs.group(1).strip(), re.I):
+                hdr_v = m_vs.group(1).strip()
+                say_text = m_vs.group(2).strip()
+                if "|" in hdr_v:
+                    req_voice, req_style = [x.strip() for x in hdr_v.split("|", 1)]
+                else:
+                    req_voice = hdr_v
+            voice = req_voice or (chat.get("voice_override") or "").strip() or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
+            v_base = voice.split("|", 1)[0].strip() if "|" in voice else voice
+            if re.fullmatch(r"[a-f0-9]{24,40}", v_base):
+                prov = "fish"
+            elif v_base.startswith(("ru-", "kk-", "uk-", "en-")):
+                prov = "edge"
+            elif self.llm.gemini_tts.available:
+                prov = "gemini"
+            else:
+                prov = await self.db.get_setting("tts_provider", self.settings.default_tts_provider)
             try:
-                ogg = await self.llm.synthesize_voice_ogg(say_text, provider=prov, voice=voice)
+                ogg = await self.llm.synthesize_voice_ogg(say_text, provider=prov, voice=voice, style=req_style)
                 bio = io.BytesIO(ogg)
                 bio.name = "say.ogg"
                 await self.sender.send_file_safe(
@@ -1199,31 +1206,52 @@ class CommandHandler:
             return True
 
         if cmd in ("слголос", "slvoice"):
-            if not is_owner:
-                await reply_html("Настраивать голос может только Owner")
+            if not is_owner and not is_dm:
+                await reply_html("Настраивать постоянный голос чата может только Owner (разово можно просить любой голос прямо в речи или <code>/слскажи [Голос] текст</code>)")
                 return True
             q_voice = body[len(parts[0]):].strip()
-            if not q_voice:
+            if not q_voice or q_voice.lower() in ("список", "list", "all", "все"):
                 c = await self.db.get_chat(chat_id) or {}
-                await reply_html(f"Текущий голос чата: <code>{esc_html(c.get('voice_override') or 'по умолчанию')}</code>\nПример: <code>/слголос спокойный</code>, <code>/слголос &lt;fish_id&gt;</code> или <code>/слголос edge</code>")
+                cur_v = c.get("voice_override") or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
+                males = [v for v in GEMINI_VOICES if v["gender"] == "male"]
+                females = [v for v in GEMINI_VOICES if v["gender"] == "female"]
+                body_lines = ["<b>👨 Мужские голоса (16):</b>"]
+                for v in males:
+                    body_lines.append(f"• {v['emoji']} <code>{v['name']}</code> ({v['pitch']}) — {esc_html(v['personality'])}")
+                body_lines.append("\n<b>👩 Женские голоса (14):</b>")
+                for v in females:
+                    body_lines.append(f"• {v['emoji']} <code>{v['name']}</code> ({v['pitch']}) — {esc_html(v['personality'])}")
+                body_lines.append(
+                    "\n<b>🎬 Управление стилем:</b> <code>/слголос Algenib | хриплый нуар</code> · <code>/слголос сброс</code>\n"
+                    "В речи работают теги: <code>[смеётся]</code> <code>[вздыхает]</code> <code>[шёпотом]</code> <code>[саркастично]</code> <code>[радостно]</code> <code>[пауза]</code>"
+                )
+                hdr_v = (
+                    f"<b>🎙 Голоса Gemini 3.8 Flash TTS</b> (пул: <b>{len(self.llm.gemini_tts.keys)}</b> живых ключей)\n"
+                    f"Текущий голос чата: <code>{esc_html(cur_v)}</code>"
+                )
+                await reply_html(f"{hdr_v}\n<blockquote expandable>{chr(10).join(body_lines)}</blockquote>", auto_delete_sec=0.0)
+                return True
+            if q_voice.lower() in ("сброс", "default", "reset", "обычный"):
+                await self.db.update_chat(chat_id, voice_override="")
+                await reply_html("Сбросил голос чата на дефолтный <code>Puck</code> (или голос активного режима).")
                 return True
             if q_voice.lower() == "edge":
-                await self.db.update_chat(chat_id, voice_override="ru-RU-DmitryNeural")
-                await reply_html("Переключил голос чата на <code>ru-RU-DmitryNeural</code> (Edge TTS)")
+                await self.db.update_chat(chat_id, voice_override="kk-KZ-DauletNeural")
+                await reply_html("Переключил голос чата на <code>kk-KZ-DauletNeural</code> (Edge TTS)")
                 return True
             if re.fullmatch(r"[a-f0-9]{24,40}", q_voice):
                 await self.db.update_chat(chat_id, voice_override=q_voice)
                 await reply_html(f"Поставил Fish Audio голос <code>{q_voice}</code> для этого чата")
                 return True
-            items = await self.fish.search(q_voice, language="ru", limit=6)
-            if not items:
-                await reply_html("В Fish Audio по этому запросу ничего не нашлось")
-                return True
-            lines = ["<b>Найдены голоса Fish Audio:</b>"]
-            for it in items:
-                lines.append(f"• <b>{esc_html(it['title'])}</b> — <code>{esc_html(it['voice_id'])}</code> (исп: {esc_html(it['uses'])})")
-            lines.append("\nЧтобы выбрать: <code>/слголос &lt;voice_id&gt;</code>")
-            await reply_html("\n".join(lines))
+            v_part, st_part = (q_voice.split("|", 1) if "|" in q_voice else (q_voice, ""))
+            prof = resolve_gemini_voice(v_part.strip(), default="Puck")
+            stored = f"{prof['name']} | {st_part.strip()}" if st_part.strip() else prof["name"]
+            await self.db.update_chat(chat_id, voice_override=stored)
+            st_lbl = f"\nПостоянный стиль: <i>{esc_html(st_part.strip())}</i>" if st_part.strip() else ""
+            await reply_html(
+                f"🎙 Переключил голос чата на {prof['emoji']} <b>{prof['name']}</b> ({prof['pitch']}) — {esc_html(prof['personality'])}{st_lbl}",
+                auto_delete_sec=0.0,
+            )
             return True
 
         # ---- Quotas & Subscriptions (/подписка, /тариф, /подписки, /лимит, /лимиты) ----

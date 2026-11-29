@@ -9,6 +9,17 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
+def _load_google_genai_keys() -> tuple[str, ...]:
+    raw: list[str] = []
+    for var in ("GOOGLE_GENAI_API_KEYS", "GOOGLE_GENAI_API_KEY"):
+        val = os.getenv(var, "")
+        for part in val.split(","):
+            k = part.strip()
+            if k and k not in raw:
+                raw.append(k)
+    return tuple(raw)
+
+
 @dataclass
 class Settings:
     telegram_api_id: int = int(os.getenv("TELEGRAM_API_ID", "0"))
@@ -27,6 +38,8 @@ class Settings:
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
+    google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
+    gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
 
     web_host: str = os.getenv("WEB_HOST", "127.0.0.1")
@@ -41,8 +54,8 @@ class Settings:
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
     default_audio_model: str = "opencode-go/mimo-v2.6-flash"
     default_image_model: str = "gpt-image-2.6"
-    default_tts_provider: str = "edge"  # edge | grok | fish
-    default_tts_voice: str = "ru-RU-DmitryNeural"
+    default_tts_provider: str = "gemini"  # gemini | edge | grok | fish
+    default_tts_voice: str = "Puck"
     default_reasoning_effort: str = "low"
     default_aliases: tuple[str, ...] = ("славик", "слава", "слав", "рейнхард", "slavik")
 

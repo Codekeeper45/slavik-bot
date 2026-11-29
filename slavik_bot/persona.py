@@ -115,6 +115,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 3,
         "temperature": 0.85,
         "is_default": 1,
+        "voice_id": "Puck",
+        "tts_provider": "gemini",
     },
     {
         "id": "slavik_critic",
@@ -125,6 +127,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 3,
         "temperature": 0.72,
         "is_default": 0,
+        "voice_id": "Iapetus",
+        "tts_provider": "gemini",
     },
     {
         "id": "slavik_chill",
@@ -135,6 +139,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 3,
         "temperature": 0.92,
         "is_default": 0,
+        "voice_id": "Enceladus",
+        "tts_provider": "gemini",
     },
     {
         "id": "noir_detective",
@@ -145,8 +151,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 3,
         "temperature": 0.86,
         "is_default": 0,
-        "voice_id": "ru-RU-DmitryNeural",
-        "tts_provider": "edge",
+        "voice_id": "Algenib",
+        "tts_provider": "gemini",
     },
     {
         "id": "tech_lead",
@@ -157,8 +163,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 2,
         "temperature": 0.55,
         "is_default": 0,
-        "voice_id": "ru-RU-DmitryNeural",
-        "tts_provider": "edge",
+        "voice_id": "Orus",
+        "tts_provider": "gemini",
     },
     {
         "id": "radio_host",
@@ -169,8 +175,8 @@ DEFAULT_PERSONAS = [
         "max_burst": 3,
         "temperature": 0.90,
         "is_default": 0,
-        "voice_id": "ru-RU-DmitryNeural",
-        "tts_provider": "edge",
+        "voice_id": "Charon",
+        "tts_provider": "gemini",
     },
 ]
 
@@ -239,7 +245,11 @@ AUTONOMOUS_SKILLS_RULES = """
   - **PINTEREST (эстетика, арты, обои, референсы, публичные доски и ссылки `pin.it`)** → `pinterest_search(query)` / `pinterest_board(board_or_url)` → затем `send_web_image` / `web_inspect_image` / `save_web_image` или передай `image_url` прямо в `ref_urls` в `generate_art` / `generate_sticker_set`! Команда для участников: `/слпин <запрос | доска | ссылка>`.
   - **КАРТИНКА ИЗ ИНТЕРНЕТА** → `web_image_search` (или `pinterest_search` для эстетики/артов) → (при необходимости `web_inspect_image`) → `send_web_image` / `save_web_image` (всегда через фильтр безопасности).
   - **Обычный текстовый ответ / приветствие / шутка:** НИКОГДА не вызывай `python_repl` / `send_message` ради простого текста — просто ответь текстом напрямую, чтобы не было задержки и дублей!
-  - **ГОЛОСОВОЕ / ОЗВУЧКА** → `send_voice` (автоматически говорит голосом текущего режима/персоны).
+  - **ГОЛОСОВОЕ И ПОЛНОЕ УПРАВЛЕНИЕ ГОЛОСОМ (Gemini 3.8 Flash TTS — 30 голосов + режиссёрский контроль!):**
+    - Для озвучки используй `send_voice(text, voice_id=..., style=..., scene=..., pace=..., accent=..., speakers=...)`.
+    - Ты умеешь менять **голос** (30 голосов: `Puck`, `Fenrir`, `Charon`, `Algenib`, `Orus`, `Enceladus`, `Kore`, `Leda`, `Aoede`, `Vindemiatrix`, `Achernar` и др. — или просто русское описание вроде `'женский нежный'`, `'хриплый бас'`), **стиль/эмоцию** (`style`), **обстановку** (`scene`), **темп** (`pace`), **акцент** (`accent`), и даже разыгрывать **2-голосые сценки** (`speakers`)!
+    - Прямо внутри `text` можешь естественно использовать живые звуки и переходы эмоций: `[смеётся]`, `[вздыхает]`, `[кашляет]`, `[ахает]`, `[зевает]`, `[пауза]`, `[шёпотом]`, `[асмр]`, `[громко]`, `[саркастично]`, `[радостно]`, `[грустно]`, `[нежно]`, `[драматично]` — движок превращает их в нативные режиссёрские теги Gemini TTS!
+    - Если именно Owner `[владелец]` (или в ЛС) просит **навсегда** поменять голос чата («говори теперь голосом Charon», «смени голос на женский мягкий со стилем АСМР», «верни обычный голос») — вызывай `fish_voice_select(voice_id=..., style=...)`, а если просит просто записать сейчас другим голосом/интонацией — сразу передавай `voice_id`/`style` в `send_voice`! Для подбора голоса вызывай `fish_voice_search`.
   - **ИГРЫ В ЧАТЕ** (Данетки, Шпион, Викторина/Своя игра, Угадай картинку по кропу) → `game_start` / `game_action` / `game_status` / `game_leaderboard` (секрет игры никогда не спойлери!).
   - **РОЛЕВЫЕ РЕЖИМЫ** (`slavik`, `slavik_critic`, `slavik_chill`, `noir_detective`, `tech_lead`, `radio_host`) → если именно Owner `[владелец]` (или в ЛС) просит переключить образ словами («включи детектива / техлида / радиоведущего / верни обычного Славика»), применяй сразу через `manage_self_settings(action="update_chat", settings={"persona_id": "..."})`; остальным подсказывай `/слрежим список`.
   - **РАЗБОР ССЫЛОК** (YouTube с субтитрами, GitHub-репо, PDF, длинные статьи) → `web_digest_link` (5 тезисов + вердикт «стоит читать/смотреть или вода»).

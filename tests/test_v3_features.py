@@ -245,7 +245,7 @@ async def _run_inner(settings: Settings, llm: LLMClient, db: Database, tdir: Pat
                 voice_id=str(p.get("voice_id") or ""), tts_provider=str(p.get("tts_provider") or ""),
             )
         p_noir = await db.get_persona("noir_detective")
-        assert p_noir and p_noir.get("voice_id") == "ru-RU-DmitryNeural"
+        assert p_noir and p_noir.get("voice_id") == "Algenib" and p_noir.get("tts_provider") == "gemini"
         diag = DiagnosticsMonitor(db, owner_id=settings.owner_id)
         alerts: list[str] = []
         async def _fake_alert(m: str):
@@ -616,6 +616,30 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         r_res2 = await tex_r._do_reply_to_message(target_user="Alex", text="Привет Алекс!")
         assert r_res2["ok"] and r_res2["replied_to_msg_id"] == 900 and sent_capture[-1][0] == 900, f"reply_to_message(target_user) failed: {r_res2} {sent_capture}"
         print("[PASS] Targeted reply_to_message (numeric, 'replied', target_user) & [reply #id] tag override (never replies to requester!)")
+
+        # 21. Gemini 3.8 Flash TTS: 30-voice catalog, Russian resolver, Director's Notes + inline tags + LIVE synthesis -> OGG!
+        from slavik_bot.gemini_tts import GEMINI_VOICES, build_gemini_tts_parts, resolve_gemini_voice, search_gemini_voices
+        assert len(GEMINI_VOICES) == 30, f"Expected 30 voices, got {len(GEMINI_VOICES)}"
+        assert resolve_gemini_voice("хриплый нуар бас")["name"] == "Algenib"
+        assert resolve_gemini_voice("женский нежный")["gender"] == "female"
+        assert resolve_gemini_voice("kore")["name"] == "Kore"
+        assert len(search_gemini_voices("женский", limit=20)) == 14
+        v_res, parts_res, tr_res = build_gemini_tts_parts(
+            "[вздыхает] Привет, Owner. [шёпотом] Это секретный тест [смеётся] [пауза] готово!",
+            voice="Charon", style="нуарный детектив", scene="ночной дождь", pace="медленно",
+        )
+        assert v_res == "Charon" and len(parts_res) == 2
+        assert "# AUDIO PROFILE: Charon" in parts_res[0]["text"] and "<sigh>" in parts_res[0]["text"]
+        assert "whispering" in parts_res[1]["text"].lower() and "<laugh>" in parts_res[1]["text"] and "<short pause>" in parts_res[1]["text"]
+        if llm.gemini_tts.available:
+            ogg_live = await llm.synthesize_voice_ogg(
+                "[вздыхает] Привет, Owner! [шёпотом] Новый голос работает идеально [смеётся]",
+                provider="gemini", voice="Algenib", style="ироничный нуар", pace="размеренно",
+            )
+            assert ogg_live.startswith(b"OggS") and len(ogg_live) > 2000, f"Bad OGG output: {len(ogg_live)}b"
+            print(f"[PASS] Gemini 3.8 Flash TTS (30 voices, Director's Notes, inline tags, {len(llm.gemini_tts.keys)} live keys, LIVE OGG={len(ogg_live)}b!)")
+        else:
+            print("[PASS] Gemini 3.8 Flash TTS unit checks (no keys in test env)")
 
 
 if __name__ == "__main__":

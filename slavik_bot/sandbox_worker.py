@@ -301,9 +301,25 @@ class SlavikSandboxAPI:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat."""
         return _rpc_call("send_file", path=str(path), caption=str(caption), voice_note=bool(voice_note))
 
-    def send_voice(self, text: str, voice_id: str = "") -> dict[str, Any]:
-        """Synthesize TTS voice note and send to the current chat."""
-        return _rpc_call("send_voice", text=str(text), voice_id=str(voice_id))
+    def send_voice(
+        self,
+        text: str,
+        voice_id: str = "",
+        style: str = "",
+        scene: str = "",
+        pace: str = "",
+        accent: str = "",
+    ) -> dict[str, Any]:
+        """Synthesize Gemini 3.8 Flash TTS voice note (30 voices + Director's Notes style/scene/pace/accent + audio tags)."""
+        return _rpc_call(
+            "send_voice",
+            text=str(text),
+            voice_id=str(voice_id or ""),
+            style=str(style or ""),
+            scene=str(scene or ""),
+            pace=str(pace or ""),
+            accent=str(accent or ""),
+        )
 
     def send_sticker(self, doc_id: int) -> dict[str, Any]:
         """Send an approved sticker from Slavik's library."""
