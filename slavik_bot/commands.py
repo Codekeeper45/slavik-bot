@@ -460,7 +460,7 @@ class CommandHandler:
             return True
 
         if op == "reset":
-            await self.db.reset_user_usage(today_str(), chat_id, target_id)
+            await self.db.reset_user_daily_usage(today_str(), chat_id, target_id)
             st = await self.quotas.format_user_status(chat_id, target_id)
             await _reply(f"Обнулил лимиты участника:\n{st}")
             return True

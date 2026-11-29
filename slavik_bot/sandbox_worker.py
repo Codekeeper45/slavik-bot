@@ -17,7 +17,7 @@ import sys
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 WORKSPACE = Path("/workspace")
 SKILLS_DIR = Path("/skills")
@@ -542,7 +542,7 @@ class SlavikSandboxAPI:
             "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
             "search_palace(query='', limit=10) / save_palace(hall, quote, room='general', keywords='', salience=6)",
             "schedule_followup(about, delay_minutes=60, target_user='')",
-            "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 35 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
+            "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 50 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 

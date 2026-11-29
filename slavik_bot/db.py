@@ -15,10 +15,15 @@ def _norm_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _escape_like(s: str) -> str:
+    return (s or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 PALACE_MAX_PER_CHAT = 400
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
 PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-8000;
@@ -60,7 +65,7 @@ CREATE TABLE IF NOT EXISTS chats (
     allow_spontaneous INTEGER NOT NULL DEFAULT 0,
     allow_nsfw INTEGER NOT NULL DEFAULT 0,
     spontaneous_chance REAL NOT NULL DEFAULT 0.03,
-    cross_chat_visible INTEGER NOT NULL DEFAULT 1,
+    cross_chat_visible INTEGER NOT NULL DEFAULT 0,
     active_hours TEXT NOT NULL DEFAULT '',
     custom_note TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL DEFAULT 0
@@ -101,6 +106,17 @@ CREATE TABLE IF NOT EXISTS user_dossiers (
     msg_count_since_update INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0
 );
+
+
+CREATE TABLE IF NOT EXISTS dossier_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    fact TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(user_id, chat_id, fact)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_facts_chat_user ON dossier_facts(chat_id, user_id);
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     chat_id INTEGER NOT NULL,
@@ -398,6 +414,7 @@ class Database:
         is_bot: bool = False,
         ts: Optional[float] = None,
         max_keep: int = 4000,
+        commit: bool = True,
     ) -> None:
         now = ts or time.time()
         # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
@@ -431,7 +448,8 @@ class Database:
                 """,
                 (chat_id, chat_id, max_keep),
             )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
 
     async def get_recent_messages(self, chat_id: int, limit: int = 80) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -445,14 +463,14 @@ class Database:
     async def search_messages(
         self, chat_id: int, query: str, sender_filter: str = "", limit: int = 20
     ) -> list[dict[str, Any]]:
-        q = f"%{(query or '').strip().lower()}%"
+        q = f"%{_escape_like((query or '').strip().lower())}%"
         if sender_filter.strip():
-            sf = f"%{sender_filter.strip().lstrip('@').lower()}%"
+            sf = f"%{_escape_like(sender_filter.strip().lstrip('@').lower())}%"
             cur = await self.conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ?
-                  AND (lower(sender_name) LIKE ? OR lower(sender_username) LIKE ?)
+                WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
+                  AND (lower(sender_name) LIKE ? ESCAPE '\\' OR lower(sender_username) LIKE ? ESCAPE '\\')
                 ORDER BY ts DESC LIMIT ?
                 """,
                 (chat_id, q, sf, sf, limit),
@@ -461,7 +479,7 @@ class Database:
             cur = await self.conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ?
+                WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
                 ORDER BY ts DESC LIMIT ?
                 """,
                 (chat_id, q, limit),
@@ -606,23 +624,56 @@ class Database:
         row = await cur.fetchone()
         return int(row["msg_count_since_update"]) if row else 0
 
-    async def get_dossier(self, user_id: int) -> Optional[dict[str, Any]]:
+    async def _get_chat_facts(self, user_id: int, chat_id: Optional[int]) -> list[str]:
+        if chat_id is None:
+            cur = await self.conn.execute(
+                "SELECT fact FROM dossier_facts WHERE user_id = ? ORDER BY id ASC", (user_id,)
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT fact FROM dossier_facts WHERE user_id = ? AND chat_id IN (?, 0) ORDER BY id ASC",
+                (user_id, int(chat_id)),
+            )
+        return [str(r["fact"]) for r in await cur.fetchall()]
+
+    async def get_dossier(self, user_id: int, chat_id: Optional[int] = None) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM user_dossiers WHERE user_id = ?", (user_id,))
         row = await cur.fetchone()
         if not row:
             return None
         d = dict(row)
         try:
-            d["facts"] = json.loads(d["facts_json"] or "[]")
+            global_facts = json.loads(d["facts_json"] or "[]")
         except Exception:
-            d["facts"] = []
+            global_facts = []
+        scoped_facts = await self._get_chat_facts(user_id, chat_id)
+        if chat_id is not None:
+            # Strict chat isolation: ONLY facts from this chat_id + admin-global (chat_id=0 / user_dossiers legacy global)
+            merged: list[str] = []
+            seen: set[str] = set()
+            for f in (scoped_facts + global_facts):
+                k = _norm_text(f)
+                if k and k not in seen:
+                    seen.add(k)
+                    merged.append(f)
+            d["facts"] = merged[-16:]
+        else:
+            merged_all: list[str] = []
+            seen_all: set[str] = set()
+            for f in (global_facts + scoped_facts):
+                k = _norm_text(f)
+                if k and k not in seen_all:
+                    seen_all.add(k)
+                    merged_all.append(f)
+            d["facts"] = merged_all[-24:]
         return d
 
     async def find_dossier_by_name(self, query: str) -> Optional[dict[str, Any]]:
         q = query.strip().lstrip("@").lower()
+        ql = f"%{_escape_like(q)}%"
         cur = await self.conn.execute(
-            "SELECT * FROM user_dossiers WHERE lower(username) = ? OR lower(display_name) LIKE ? LIMIT 1",
-            (q, f"%{q}%"),
+            "SELECT * FROM user_dossiers WHERE lower(username) = ? OR lower(display_name) LIKE ? ESCAPE '\\' LIMIT 1",
+            (q, ql),
         )
         row = await cur.fetchone()
         if not row:
@@ -631,39 +682,40 @@ class Database:
         d["facts"] = json.loads(d["facts_json"] or "[]")
         return d
 
-    async def get_dossiers_for_users(self, user_ids: list[int]) -> list[dict[str, Any]]:
+    async def get_dossiers_for_users(self, user_ids: list[int], chat_id: Optional[int] = None) -> list[dict[str, Any]]:
         if not user_ids:
             return []
-        uniq = list({int(u) for u in user_ids})
-        placeholders = ",".join("?" for _ in uniq)
-        cur = await self.conn.execute(
-            f"SELECT * FROM user_dossiers WHERE user_id IN ({placeholders})", uniq
-        )
         out = []
-        for r in await cur.fetchall():
-            d = dict(r)
-            d["facts"] = json.loads(d["facts_json"] or "[]")
-            out.append(d)
+        for uid in dict.fromkeys(int(u) for u in user_ids):
+            d = await self.get_dossier(uid, chat_id=chat_id)
+            if d:
+                out.append(d)
         return out
 
     async def list_dossiers(self, limit: int = 200) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
-            "SELECT * FROM user_dossiers ORDER BY updated_at DESC LIMIT ?", (limit,)
+            "SELECT user_id FROM user_dossiers ORDER BY updated_at DESC LIMIT ?", (limit,)
         )
         out = []
         for r in await cur.fetchall():
-            d = dict(r)
-            d["facts"] = json.loads(d["facts_json"] or "[]")
-            out.append(d)
+            d = await self.get_dossier(int(r["user_id"]), chat_id=None)
+            if d:
+                out.append(d)
         return out
 
-    async def delete_dossier(self, user_id: int) -> None:
-        await self.conn.execute("DELETE FROM user_dossiers WHERE user_id = ?", (user_id,))
+    async def delete_dossier(self, user_id: int, chat_id: Optional[int] = None) -> None:
+        if chat_id is not None:
+            await self.conn.execute(
+                "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (user_id, int(chat_id))
+            )
+        else:
+            await self.conn.execute("DELETE FROM dossier_facts WHERE user_id = ?", (user_id,))
+            await self.conn.execute("DELETE FROM user_dossiers WHERE user_id = ?", (user_id,))
         await self.conn.commit()
 
     async def save_dossier_facts(
         self, user_id: int, facts: list[str], display_name: str = "", username: str = "",
-        reset_counter: bool = True,
+        reset_counter: bool = True, chat_id: int = 0,
     ) -> None:
         clean_facts: list[str] = []
         seen: set[str] = set()
@@ -677,19 +729,42 @@ class Database:
         clean_facts = clean_facts[-16:]
         now = time.time()
         counter_sql = "0" if reset_counter else "user_dossiers.msg_count_since_update"
-        await self.conn.execute(
-            f"""
-            INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
-            VALUES(?, ?, ?, ?, 0, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
-                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
-                facts_json = excluded.facts_json,
-                msg_count_since_update = {counter_sql},
-                updated_at = excluded.updated_at
-            """,
-            (user_id, display_name or "", username or "", json.dumps(clean_facts, ensure_ascii=False), now),
-        )
+        # Global admin edit (chat_id==0) writes to user_dossiers.facts_json; chat-scoped writes ONLY to dossier_facts!
+        if int(chat_id) == 0:
+            await self.conn.execute(
+                f"""
+                INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
+                VALUES(?, ?, ?, ?, 0, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
+                    facts_json = excluded.facts_json,
+                    msg_count_since_update = {counter_sql},
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, display_name or "", username or "", json.dumps(clean_facts, ensure_ascii=False), now),
+            )
+        else:
+            await self.conn.execute(
+                f"""
+                INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
+                VALUES(?, ?, ?, '[]', 0, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
+                    msg_count_since_update = {counter_sql},
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, display_name or "", username or "", now),
+            )
+            await self.conn.execute(
+                "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (user_id, int(chat_id))
+            )
+            for txt in clean_facts:
+                await self.conn.execute(
+                    "INSERT OR IGNORE INTO dossier_facts(user_id, chat_id, fact, updated_at) VALUES(?, ?, ?, ?)",
+                    (user_id, int(chat_id), txt, now),
+                )
         await self.conn.commit()
 
     async def reset_dossier_counter(self, user_id: int) -> None:
@@ -1002,6 +1077,11 @@ class Database:
         cur = await self.conn.execute("SELECT * FROM lore ORDER BY title ASC")
         return [dict(r) for r in await cur.fetchall()]
 
+    async def list_lore_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
+        """Strictly chat-scoped lore list (global + this chat only; never leaks DM or other groups)."""
+        rows = await self.list_lore()
+        return [r for r in rows if self._lore_visible(r, int(chat_id))]
+
     async def delete_lore(self, slug: str) -> None:
         await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
         await self.conn.commit()
@@ -1079,7 +1159,7 @@ class Database:
     # Visibility rule: an item is visible in chat X if it was saved in X, is global (chat_id=0), or was saved
     # in a GROUP that allows cross-chat sharing. Items saved in DMs never leak into other chats.
     _MV_VISIBLE_SQL = (
-        "(mv.chat_id IN (?, 0) OR (COALESCE(c.chat_type, 'group') != 'dm' AND COALESCE(c.cross_chat_visible, 1) = 1))"
+        "(mv.chat_id IN (?, 0) OR (COALESCE(c.chat_type, 'group') != 'dm' AND COALESCE(c.cross_chat_visible, 0) = 1))"
     )
 
     async def get_media_item_for_chat(self, media_id: int, chat_id: int) -> Optional[dict[str, Any]]:
@@ -1106,12 +1186,12 @@ class Database:
         q = (query or "").strip().lower()
         if not q:
             return await self.list_media_vault(limit=limit, chat_id=chat_id)
-        like = f"%{q}%"
+        like = f"%{_escape_like(q)}%"
         if chat_id is None:
             cur = await self.conn.execute(
                 """
                 SELECT * FROM media_vault
-                WHERE lower(title || ' ' || tags || ' ' || note || ' ' || vision_desc || ' ' || media_kind) LIKE ?
+                WHERE lower(title || ' ' || tags || ' ' || note || ' ' || vision_desc || ' ' || media_kind) LIKE ? ESCAPE '\\'
                 ORDER BY use_count DESC, id DESC LIMIT ?
                 """,
                 (like, limit),
@@ -1120,7 +1200,7 @@ class Database:
             cur = await self.conn.execute(
                 f"""
                 SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id
-                WHERE lower(mv.title || ' ' || mv.tags || ' ' || mv.note || ' ' || mv.vision_desc || ' ' || mv.media_kind) LIKE ?
+                WHERE lower(mv.title || ' ' || mv.tags || ' ' || mv.note || ' ' || mv.vision_desc || ' ' || mv.media_kind) LIKE ? ESCAPE '\\'
                   AND {self._MV_VISIBLE_SQL}
                 ORDER BY mv.use_count DESC, mv.id DESC LIMIT ?
                 """,
@@ -1145,29 +1225,75 @@ class Database:
         await self.conn.commit()
         return row["file_path"] if row else None
 
-    async def search_dossiers(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    async def get_chat_vault_stats(self, chat_id: int) -> tuple[int, int]:
+        """Return (item_count, total_bytes_on_disk) for this chat's media_vault."""
+        cur = await self.conn.execute("SELECT file_path FROM media_vault WHERE chat_id = ?", (int(chat_id),))
+        rows = await cur.fetchall()
+        total_bytes = 0
+        for r in rows:
+            fp = Path(str(r["file_path"] or ""))
+            if fp.is_file():
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+        return len(rows), total_bytes
+
+    async def search_dossiers(
+        self, query: str, limit: int = 5, chat_id: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        """Chat-scoped dossier search: in a group chat_id, NEVER returns users or facts from DMs or other groups!"""
         q = (query or "").strip().lower()
         if not q:
             return []
-        like = f"%{q}%"
+        like = f"%{_escape_like(q)}%"
+        if chat_id is None:
+            cur = await self.conn.execute(
+                """
+                SELECT DISTINCT ud.user_id FROM user_dossiers ud
+                LEFT JOIN dossier_facts df ON df.user_id = ud.user_id
+                WHERE lower(ud.display_name || ' ' || ud.username || ' ' || ud.facts_json || ' ' || COALESCE(df.fact, '')) LIKE ? ESCAPE '\\'
+                ORDER BY ud.updated_at DESC LIMIT ?
+                """,
+                (like, limit),
+            )
+            uids = [int(r["user_id"]) for r in await cur.fetchall()]
+            return await self.get_dossiers_for_users(uids, chat_id=None)
+
+        # Strictly chat-scoped: user MUST have appeared in this chat (messages or dossier_facts for chat_id)
+        # AND match ONLY against their profile + facts belonging to this chat_id (or global chat_id=0)!
         cur = await self.conn.execute(
             """
-            SELECT * FROM user_dossiers
-            WHERE lower(display_name || ' ' || username || ' ' || facts_json) LIKE ?
-            ORDER BY updated_at DESC LIMIT ?
+            SELECT DISTINCT ud.user_id FROM user_dossiers ud
+            LEFT JOIN dossier_facts df ON df.user_id = ud.user_id AND df.chat_id IN (?, 0)
+            WHERE (
+                EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = ? AND m.sender_id = ud.user_id)
+                OR EXISTS (SELECT 1 FROM dossier_facts df2 WHERE df2.chat_id = ? AND df2.user_id = ud.user_id)
+            )
+            AND lower(ud.display_name || ' ' || ud.username || ' ' || ud.facts_json || ' ' || COALESCE(df.fact, '')) LIKE ? ESCAPE '\\'
+            ORDER BY ud.updated_at DESC LIMIT ?
             """,
-            (like, limit),
+            (int(chat_id), int(chat_id), int(chat_id), like, limit),
         )
-        out = []
-        for r in await cur.fetchall():
-            d = dict(r)
-            try:
-                d["facts"] = json.loads(d.get("facts_json") or "[]")
-            except Exception:
-                d["facts"] = []
-            out.append(d)
-        return out
+        uids = [int(r["user_id"]) for r in await cur.fetchall()]
+        return await self.get_dossiers_for_users(uids, chat_id=int(chat_id))
 
+    async def prune_old_records(self) -> dict[str, int]:
+        """Keep audit_log, usage_window, and done agenda_items bounded so SQLite never bloats."""
+        now = time.time()
+        c1 = await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now - 48 * 3600,))
+        c2 = await self.conn.execute(
+            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 5000)"
+        )
+        c3 = await self.conn.execute(
+            "DELETE FROM agenda_items WHERE status != 'pending' AND ping_at < ?", (now - 30 * 86400,)
+        )
+        await self.conn.commit()
+        return {
+            "usage_window": int(c1.rowcount or 0),
+            "audit_log": int(c2.rowcount or 0),
+            "agenda_items": int(c3.rowcount or 0),
+        }
 
     # ---- Memory Palace, Attitude & Proactive Agenda (girl-agent inspired) ----
     async def add_palace_drawer(

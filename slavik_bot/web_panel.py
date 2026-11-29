@@ -165,37 +165,73 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             resp.headers.setdefault("Cache-Control", "no-store")
         return resp
 
+    # Revocable server-side sessions (cookie never stores the raw master WEB_PANEL_TOKEN!) + login rate limit
+    _active_sessions: dict[str, float] = {}
+    _login_failures: dict[str, list[float]] = {}
+    SESSION_TTL_SEC = 86400 * 30
+
+    def _is_valid_session(tok: str) -> bool:
+        if not tok:
+            return False
+        exp = _active_sessions.get(tok)
+        if not exp:
+            return False
+        if exp < time.time():
+            _active_sessions.pop(tok, None)
+            return False
+        return True
+
     def require_auth(request: Request) -> None:
         expected = settings.web_panel_token
         if not expected:
-            # Fail closed: an empty WEB_PANEL_TOKEN used to leave the whole admin API (Telegram auth,
-            # personas, quotas) open to anyone who can reach the port.
+            # Fail closed: an empty WEB_PANEL_TOKEN used to leave the whole admin API open
             raise HTTPException(status_code=401, detail="WEB_PANEL_TOKEN не настроен — панель заблокирована")
         auth_h = request.headers.get("authorization", "")
         bearer = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
         cookie = request.cookies.get("slavik_token", "")
-        if not (secrets.compare_digest(bearer, expected) or secrets.compare_digest(cookie, expected)):
-            raise HTTPException(status_code=401, detail="Unauthorized")
+        if bearer and secrets.compare_digest(bearer, expected):
+            return
+        if cookie and _is_valid_session(cookie):
+            return
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
         return HTMLResponse(UI_PATH.read_text(encoding="utf-8"))
 
     @app.post("/api/login")
-    async def login(req: LoginReq, response: Response):
+    async def login(req: LoginReq, request: Request, response: Response):
+        ip = (request.client.host if request.client else "unknown") or "unknown"
+        now = time.time()
+        fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
+        if len(fails) >= 10:
+            raise HTTPException(status_code=429, detail="Слишком много неудачных попыток входа — подожди 5 минут")
         if not settings.web_panel_token or not secrets.compare_digest(req.token.strip(), settings.web_panel_token):
+            fails.append(now)
+            _login_failures[ip] = fails
             raise HTTPException(status_code=401, detail="Неверный токен панели")
+        _login_failures.pop(ip, None)
+        # Prune expired sessions and issue a fresh random revocable session token
+        for k in [sk for sk, exp in _active_sessions.items() if exp < now]:
+            _active_sessions.pop(k, None)
+        sid = secrets.token_urlsafe(32)
+        _active_sessions[sid] = now + SESSION_TTL_SEC
+        is_https = (request.url.scheme == "https") or (request.headers.get("x-forwarded-proto", "").lower() == "https")
         response.set_cookie(
             "slavik_token",
-            settings.web_panel_token,
+            sid,
             httponly=True,
-            samesite="lax",
-            max_age=86400 * 30,
+            secure=is_https,
+            samesite="strict",
+            max_age=SESSION_TTL_SEC,
         )
         return {"ok": True}
 
     @app.post("/api/logout")
-    async def logout(response: Response):
+    async def logout(request: Request, response: Response):
+        cookie = request.cookies.get("slavik_token", "")
+        if cookie:
+            _active_sessions.pop(cookie, None)
         response.delete_cookie("slavik_token")
         return {"ok": True}
 

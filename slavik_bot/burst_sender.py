@@ -24,7 +24,7 @@ MAX_FLOOD_SLEEP_SEC = 120
 
 
 def _split_long(text: str, limit: int = TG_MAX_TEXT) -> list[str]:
-    """Split text that exceeds Telegram's message limit on paragraph / line / word boundaries."""
+    """Split text exceeding Telegram's message limit on clean boundaries, keeping fenced ``` blocks balanced."""
     out: list[str] = []
     rest = text
     while len(rest) > limit:
@@ -35,11 +35,51 @@ def _split_long(text: str, limit: int = TG_MAX_TEXT) -> list[str]:
             cut = rest.rfind(" ", 0, limit)
         if cut < limit // 3:
             cut = limit
-        out.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
+        head = rest[:cut].rstrip()
+        tail = rest[cut:].lstrip()
+        # If cut landed inside an unclosed ``` fenced block, close it on head and reopen on tail!
+        if head.count("```") % 2 == 1:
+            last_open = head.rfind("```")
+            lang_line = head[last_open + 3 : head.find("\n", last_open)] if head.find("\n", last_open) != -1 else ""
+            lang = re.sub(r"[^a-zA-Z0-9_+#.-]", "", lang_line.strip())[:24]
+            head = head + "\n```"
+            tail = f"```{lang}\n" + tail
+        out.append(head)
+        rest = tail
     if rest:
         out.append(rest)
     return out
+
+
+def _split_burst_outside_code(raw: str) -> list[str]:
+    """Split on `||` ONLY outside inline `code` spans (so `` `a || b` `` is never torn in half)."""
+    if "||" not in raw:
+        return [raw]
+    parts: list[str] = []
+    cur: list[str] = []
+    in_tick = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "`":
+            in_tick = not in_tick
+            cur.append(ch)
+            i += 1
+            continue
+        if not in_tick and ch == "|" and i + 1 < n and raw[i + 1] == "|":
+            seg = "".join(cur).strip()
+            if seg:
+                parts.append(seg)
+            cur = []
+            i += 2
+            continue
+        cur.append(ch)
+        i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        parts.append(seg)
+    return parts or [raw]
 
 
 def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) -> list[str]:
@@ -49,15 +89,17 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
         return []
     # Never split if it contains fenced code blocks or long structured reports
     if not burst_enabled or "```" in raw or len(raw) > 900:
-        # Clean stray burst separators (||) outside code blocks so they never leak into single long messages
-        segs = re.split(r"(```.*?```)", raw, flags=re.S)
-        raw = "".join(seg if seg.startswith("```") else re.sub(r"\s*\|\|\s*", "\n\n", seg) for seg in segs)
+        # Clean stray burst separators (||) outside fenced and inline code spans
+        segs = re.split(r"(```.*?```|`[^`\n]+`)", raw, flags=re.S)
+        raw = "".join(
+            seg if seg.startswith("`") else re.sub(r"\s*\|\|\s*", "\n\n", seg)
+            for seg in segs
+        )
         return _split_long(raw)
 
     if "||" in raw:
-        parts = [p.strip() for p in raw.split("||") if p.strip()]
+        parts = _split_burst_outside_code(raw)
     else:
-        # Keep short/medium replies as single msg unless naturally 2-3 short paragraphs
         paras = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
         if 2 <= len(paras) <= max_burst and all(len(p) <= 180 for p in paras):
             parts = paras
@@ -142,8 +184,8 @@ def parse_chunk_quote(
 
 
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
+_BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")]+)')
 _MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
-_MD_BOLD_UNDER_RE = re.compile(r"(?<![\w])__(?=\S)(.+?)(?<=\S)__(?![\w])")
 _MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
 _MD_ITALIC_STAR_RE = re.compile(r"(?<![\w\*])\*(?=\S)([^\*\n]+?)(?<=\S)\*(?![\w\*])")
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
@@ -152,13 +194,10 @@ _MD_BULLET_RE = re.compile(r"^(\s*)[\*\-]\s+(.+)$")
 
 
 def _format_inline_md(escaped_line: str) -> str:
-    """Convert inline Markdown inside already HTML-escaped text (preserving placeholders & math like 3*x)."""
+    """Convert inline Markdown inside already HTML-escaped text (links/URLs/code already stashed; preserves __init__ and 3*x)."""
     s = escaped_line
-    # Links first: [text](https://...)
-    s = _MD_LINK_RE.sub(lambda m: f'<a href="{_html.escape(m.group(2), quote=True)}">{m.group(1)}</a>', s)
-    # Bold **...** and __...__
+    # Bold **...** (intentionally do NOT touch __dunder__ so Python __init__/__main__ stay intact!)
     s = _MD_BOLD_STAR_RE.sub(r"<b>\1</b>", s)
-    s = _MD_BOLD_UNDER_RE.sub(r"<b>\1</b>", s)
     # Strike ~~...~~
     s = _MD_STRIKE_RE.sub(r"<s>\1</s>", s)
     # Italic *...* (safe against 3*x math!)
@@ -170,7 +209,8 @@ def _format_inline_md(escaped_line: str) -> str:
 
 def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
     """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists, links)
-    into clean native Telegram HTML with ZERO raw ** or ### leaks."""
+    into clean native Telegram HTML with ZERO raw ** / ### leaks, ZERO double-escaped &amp;amp; URLs,
+    ZERO broken __init__ identifiers, and ZERO nested <b> tags."""
     raw = text or ""
     if not raw.strip():
         return raw, None
@@ -206,7 +246,18 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
     # 3. Protect inline `code`
     work = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{_html.escape(m.group(1), quote=False)}</code>"), work)
 
-    # 4. Line-by-line processing: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
+    # 4. Protect Markdown links [label](https://...) BEFORE general escape & inline regexes (ZERO &amp;amp; or URL corruption!)
+    def _stash_md_link(m: re.Match) -> str:
+        lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
+        href = _html.escape(m.group(2), quote=True)
+        return _stash(f'<a href="{href}">{lbl}</a>')
+
+    work = _MD_LINK_RE.sub(_stash_md_link, work)
+
+    # 5. Protect bare URLs so * / _ / ~ inside URLs are never mangled by inline Markdown!
+    work = _BARE_URL_RE.sub(lambda m: _stash(_html.escape(m.group(1), quote=False)), work)
+
+    # 6. Line-by-line processing: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
     out_lines: list[str] = []
     q_buf: list[str] = []
 
@@ -230,8 +281,8 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
         mh = _MD_HEADING_RE.match(line)
         if mh:
             heading_txt = _format_inline_md(_html.escape(mh.group(1).strip(), quote=False))
-            # Avoid double <b><b>...</b></b> if heading was already bolded
-            heading_txt = re.sub(r"^<b>(.*)</b>$", r"\1", heading_txt)
+            # Strip any inner <b>/</b> so we NEVER emit nested <b><b>...</b></b>!
+            heading_txt = heading_txt.replace("<b>", "").replace("</b>", "")
             out_lines.append(f"<b>{heading_txt}</b>")
             continue
 
@@ -247,13 +298,12 @@ def render_telegram_html(text: str) -> tuple[str, Optional[str]]:
     _flush_q()
     rendered = "\n".join(out_lines)
 
-    # 5. Restore stashed HTML blocks (code / blockquotes)
-    for key, val in placeholders:
+    # 7. Restore stashed HTML blocks (in reverse order in case nested)
+    for key, val in reversed(placeholders):
         rendered = rendered.replace(key, val)
 
     has_tags = bool(re.search(r"</?(?:b|i|s|u|code|pre|a|blockquote)\b", rendered))
     if not has_tags:
-        # Unescape back to clean plain text if no HTML tags were needed
         return _html.unescape(rendered), None
     return rendered, "html"
 
@@ -310,6 +360,9 @@ class AntiBanSender:
         self._own_msgs[(int(chat_id), int(msg_id))] = time.time()
         while len(self._own_msgs) > 5000:
             self._own_msgs.popitem(last=False)
+
+    def remember_own_message(self, chat_id: int, msg_id: Optional[int]) -> None:
+        self._remember_own(chat_id, msg_id)
 
     def is_own_message(self, chat_id: int, msg_id: int) -> bool:
         return (int(chat_id), int(msg_id)) in self._own_msgs
@@ -516,3 +569,61 @@ class AntiBanSender:
                     raise
             self._mark_sent(chat_id, msg.id if msg else None)
             return msg.id if msg else None
+
+    async def send_album_safe(
+        self,
+        client: TelegramClient,
+        chat_id: int,
+        file_objs: list,
+        *,
+        caption: Optional[str] = None,
+        reply_to: Optional[int] = None,
+    ) -> list[int]:
+        """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
+        cap_pm: Optional[str] = None
+        if caption:
+            if len(caption) > 1024:
+                caption = caption[:1020] + "…"
+            caption, cap_pm = render_telegram_html(caption)
+
+        def _factory(rt: Optional[int]):
+            async def _do():
+                for fo in file_objs:
+                    if isinstance(fo, io.IOBase):
+                        try:
+                            fo.seek(0)
+                        except Exception:
+                            pass
+                return await client.send_file(
+                    chat_id, file_objs, caption=caption, reply_to=rt, parse_mode=cap_pm,
+                )
+            return _do
+
+        async with self._lock:
+            await self._wait_rate_limit(chat_id)
+            try:
+                async with client.action(chat_id, "photo"):
+                    await asyncio.sleep(random.uniform(0.5, 1.0))
+            except Exception:
+                pass
+            try:
+                sent = await self._send_with_flood_guard(_factory(reply_to))
+            except RPCError as e:
+                if reply_to and _is_reply_error(e):
+                    sent = await self._send_with_flood_guard(_factory(None))
+                else:
+                    raise
+            items = sent if isinstance(sent, list) else ([sent] if sent else [])
+            ids = [int(m.id) for m in items if m and getattr(m, "id", None)]
+            for mid in ids:
+                self._mark_sent(chat_id, mid)
+            return ids
+
+    async def run_action_safe(self, chat_id: int, coro_factory):
+        """Run any Telegram send/react/poll/dice RPC through the shared AntiBanSender lock & FloodWait guard."""
+        async with self._lock:
+            await self._wait_rate_limit(chat_id)
+            res = await self._send_with_flood_guard(coro_factory)
+            mid = _extract_sent_msg_id(res)
+            self._mark_sent(chat_id, mid)
+            return res

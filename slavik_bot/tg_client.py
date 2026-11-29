@@ -29,7 +29,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender, split_into_burst, strip_quote_tags
+from .burst_sender import AntiBanSender, render_telegram_html, split_into_burst, strip_html_tags, strip_quote_tags
 from .commands import CommandHandler
 from .config import Settings
 from .db import Database
@@ -175,6 +175,12 @@ class SlavikUserbot:
 
     async def start(self) -> None:
         await self.bootstrap_defaults()
+        try:
+            pruned = await self.db.prune_old_records()
+            if any(pruned.values()):
+                log.info("Startup DB prune: %s", pruned)
+        except Exception:
+            pass
         if not self.settings.telegram_api_id or not self.settings.telegram_api_hash:
             log.warning("Telegram API credentials missing — running in panel-only mode.")
             return
@@ -278,8 +284,10 @@ class SlavikUserbot:
                     continue
                 if await self.db.get_message_by_id(chat_id, int(m.id)):
                     continue
-                await self._cache_single_message(m, chat_id, {"chat_id": chat_id}, describe_media=False)
+                await self._cache_single_message(m, chat_id, {"chat_id": chat_id}, describe_media=False, commit=False)
                 saved += 1
+            if saved:
+                await self.db.conn.commit()
             log.info("Backfilled %d recent messages for chat=%s", saved, chat_id)
         except Exception as e:
             log.warning("backfill_chat_history failed chat=%s: %s", chat_id, e)
@@ -731,8 +739,17 @@ class SlavikUserbot:
             f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip()
         )
         chat_uname = getattr(chat_entity, "username", "") or ""
-        ctype = "dm" if is_dm else "group"
-        chat = await self.db.upsert_chat(chat_id, title=chat_title, username=chat_uname, chat_type=ctype)
+        ctype = "dm" if is_dm else ("channel" if (getattr(event, "is_channel", False) and not getattr(event, "is_group", False)) else "group")
+        existing_chat = await self.db.get_chat(chat_id)
+        if (
+            existing_chat
+            and existing_chat.get("title") == chat_title
+            and existing_chat.get("username") == chat_uname
+            and existing_chat.get("chat_type") == ctype
+        ):
+            chat = existing_chat
+        else:
+            chat = await self.db.upsert_chat(chat_id, title=chat_title, username=chat_uname, chat_type=ctype)
 
         sender_name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or getattr(sender, "title", "") or str(sender_id)
         sender_username = getattr(sender, "username", "") or ""
@@ -834,7 +851,7 @@ class SlavikUserbot:
                 if cur_inf["active"] <= 0:
                     self._user_inflight.pop(ukey, None)
 
-    async def _cache_single_message(self, msg, chat_id: int, chat: dict[str, Any], describe_media: bool = True) -> None:
+    async def _cache_single_message(self, msg, chat_id: int, chat: dict[str, Any], describe_media: bool = True, commit: bool = True) -> None:
         cached = await self.db.get_message_by_id(chat_id, msg.id)
         need_desc = describe_media and bool(msg.media) and not (cached and cached.get("media_desc"))
         if cached and not need_desc:
@@ -856,6 +873,7 @@ class SlavikUserbot:
             text=txt, media_type=rt, media_desc=rd,
             is_bot=bool(self.me and msg.sender_id == self.me.id),
             ts=msg.date.timestamp() if msg.date else None,
+            commit=commit,
         )
 
     async def _ensure_reply_target_cached(self, event, chat_id: int, chat: dict[str, Any]) -> None:
@@ -894,7 +912,7 @@ class SlavikUserbot:
         recent = await self.db.get_recent_messages(chat_id, limit=75)
         summary_row = await self.db.get_summary(chat_id)
         active_uids = list({int(m["sender_id"]) for m in recent if not m["is_bot"]})
-        dossiers = await self.db.get_dossiers_for_users(active_uids)
+        dossiers = await self.db.get_dossiers_for_users(active_uids, chat_id=chat_id)
         hist_lines = format_history_lines(
             recent, char_budget=self.settings.live_context_char_budget, owner_id=self.settings.owner_id
         )
@@ -1010,12 +1028,19 @@ class SlavikUserbot:
                         "role": "user",
                         "content": "Инструменты на этом шаге отключены. НЕ пиши никаких тегов вызова функций/XML/DSML — сразу дай короткий живой ответ по уже собранным данным.",
                     })
+                # Compact older tool results after 6+ tool outputs so context doesn't grow quadratically across 50 steps (M4)
+                tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+                if len(tool_idxs) > 6:
+                    for ti in tool_idxs[:-6]:
+                        raw_c = str(messages[ti].get("content") or "")
+                        if len(raw_c) > 700:
+                            messages[ti]["content"] = raw_c[:320] + "\n...[сжато для экономии контекста]...\n" + raw_c[-220:]
+
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
-                    tools=TOOL_SCHEMAS,
-                    # After MAX_TOOL_STEPS rounds force a plain answer instead of silently giving up
-                    tool_choice="none" if last_step else "auto",
+                    tools=None if last_step else TOOL_SCHEMAS,
+                    tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=effort,
                     max_tokens=4096,
@@ -1055,18 +1080,21 @@ class SlavikUserbot:
 
         raw_before_clean = final_text
         final_text = self._clean_final_text(final_text)
-        if not final_text and raw_before_clean and not tctx.sent_media_in_turn:
-            try:
-                messages.append({
-                    "role": "user",
-                    "content": "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл.",
-                })
-                res_fix = await self.llm.chat_complete(
-                    messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=1200, session_key=f"chat_{chat_id}",
-                )
-                final_text = self._clean_final_text(res_fix.get("content") or "")
-            except Exception as e_fix:
-                log.warning("Post-DSML clean retry failed: %s", e_fix)
+        if not final_text and not tctx.sent_media_in_turn and not tctx.sent_ack_in_turn:
+            if not err_txt:
+                try:
+                    messages.append({
+                        "role": "user",
+                        "content": "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл.",
+                    })
+                    res_fix = await self.llm.chat_complete(
+                        messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=1200, session_key=f"chat_{chat_id}",
+                    )
+                    final_text = self._clean_final_text(res_fix.get("content") or "")
+                except Exception as e_fix:
+                    log.warning("Post-empty clean retry failed: %s", e_fix)
+            if not final_text:
+                final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             quote_lookup = {int(m["msg_id"]): (m.get("text") or "") for m in recent if m.get("msg_id")}
             quote_lookup[int(msg_id)] = trigger_text or quote_lookup.get(int(msg_id), "")
@@ -1091,7 +1119,9 @@ class SlavikUserbot:
                 )
                 for idx_s, sid in enumerate(sent_ids):
                     chunk_txt = parts_txt[idx_s] if idx_s < len(parts_txt) else clean_full
-                    await self._save_bot_message(chat_id, sid, chunk_txt, msg_id if idx_s == 0 else None)
+                    rendered_s, pm_s = render_telegram_html(chunk_txt)
+                    stored_s = strip_html_tags(rendered_s) if pm_s == "html" else rendered_s
+                    await self._save_bot_message(chat_id, sid, stored_s or chunk_txt, msg_id if idx_s == 0 else None)
 
         await self.db.log_audit(
             "chat_reply",
