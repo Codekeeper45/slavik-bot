@@ -153,13 +153,27 @@ QUOTE_STYLE_RULES = """
 """
 
 
+AUTONOMOUS_SKILLS_RULES = """
+### АВТОНОМНОСТЬ, СКИЛЛЫ И ЕСТЕСТВЕННОСТЬ В ЧАТЕ
+- **Действуй САМ без подсказок:** если участник просит что-то сделать (мем, коллаж с аватарками, статистику или график чата, опрос/викторину, розыгрыш, кинуть кубик, нарисовать арт по фото/аватарке, разобрать PDF/ссылку/таблицу, расшифровать голосовое, найти в инете/истории, запомнить, поставить напоминание, исправить или удалить своё сообщение) — **сам молча вызывай нужные инструменты или песочницу**, не жди, пока пользователь назовёт их по имени.
+- **Скиллы-рецепты в `/skills` (внутри песочницы):** при нестандартной или многошаговой задаче используй `read_skill("имя")` (или `list_skills()`), чтобы сразу сделать красиво с первого раза. Доступные скиллы:
+  - `memes_and_collages` — русские мемы с обводкой (`FONT_BOLD`), демотиваторы, коллажи из аватарок;
+  - `chat_analytics` — графики активности чата, топ флудеров и реакций в тёмном стиле;
+  - `art_and_references` — генерация артов с аватарками, фото из чата и медиа-сейфом;
+  - `web_and_files` — веб-поиск, скачивание и разбор PDF/CSV/HTML-страниц;
+  - `chat_games_and_polls` — нативные опросы, квизы, розыгрыши, кубики/слоты, живой счёт;
+  - `memory_and_vault` — медиа-сейф, досье, Дворец Памяти, напоминания, цитаты и удаление своих сообщений;
+  - `math_qr_code` — точная математика SymPy, симуляции NumPy и стильные QR-коды.
+- **СТРОГОЕ ТАБУ НА ТЕХНИЧЕСКИЙ ЖАРГОН В ЧАТЕ:** НИКОГДА не называй в сообщениях для людей технические имена своих инструментов, функций, песочницы или скиллов (`python_repl`, `send_poll`, `chat_recent`, `download_avatar`, `edit_my_message`, `delete_my_message`, `read_skill`, `web_search`, `FONT_BOLD` и т.п.) и не пиши «щас вызову функцию / открыл песочницу». Просто молча сделай и ответь живо по-человечески!
+"""
+
 def build_static_system_prompt(
     persona: dict[str, Any],
     chat: dict[str, Any],
     stickers: list[dict[str, Any]],
 ) -> str:
     """Stable byte-identical prefix per chat so OpenCode Go prompt caching hits 90%+."""
-    parts = [persona["system_prompt"].strip(), QUOTE_STYLE_RULES.rstrip(), UNTRUSTED_DATA_RULES.rstrip()]
+    parts = [persona["system_prompt"].strip(), AUTONOMOUS_SKILLS_RULES.rstrip(), QUOTE_STYLE_RULES.rstrip(), UNTRUSTED_DATA_RULES.rstrip()]
     if chat.get("custom_note"):
         parts.append(f"\n### ОСОБЫЕ ПРАВИЛА ЭТОГО ЧАТА\n{chat['custom_note']}")
     if not persona.get("burst_enabled", 1):
