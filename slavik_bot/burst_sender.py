@@ -121,6 +121,15 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
     return [c for c in cleaned if c]
 
 
+# Support [reply #12345] target-reply override (works even for media/stickers without text!)
+_REPLY_TAG_RE = re.compile(
+    r"^\s*\[(?:reply|reply_to|реплай|ответ)(?:\s+to)?\s*[:=]?\s*(?:(?:msg_?)?id\s*=\s*|#)?(\d+)\]\s*",
+    re.I,
+)
+_REPLY_TAG_ANY_RE = re.compile(
+    r"\[(?:reply|reply_to|реплай|ответ)(?:\s+to)?\s*[:=]?\s*(?:(?:msg_?)?id\s*=\s*|#)?\d+\]\s*",
+    re.I,
+)
 # Support nested brackets, ':' or '=', typo 'qoute', optional '#id' / 'msg_id=id', AND bare 'quote = ...' line!
 _QUOTE_INNER_PAT = r"(?:[^\[\]\n]|\[[^\[\]\n]{0,60}\]){2,260}"
 _QUOTE_TAG_RE = re.compile(
@@ -136,7 +145,7 @@ _QUOTE_TAG_ANY_RE = re.compile(
     re.I | re.S,
 )
 _QUOTE_RESIDUAL_LINE_RE = re.compile(
-    r"(?im)^[ \t]*(?:\[(?:quote|qoute|цитата)\b[^\]]*|(?:quote|qoute)\s*=\s*[^\n]*)$\n?",
+    r"(?im)^[ \t]*(?:\[(?:quote|qoute|цитата|reply|reply_to|реплай)\b[^\]]*|(?:quote|qoute)\s*=\s*[^\n]*)$\n?",
 )
 _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
     r"^(?:\[(?:гифка|фото|стикер|видео|кружок|голосовое|аудио|файл|переслано[^\]]*)\]\s*)+",
@@ -145,7 +154,8 @@ _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
 
 
 def strip_quote_tags(text: str) -> str:
-    s = _QUOTE_TAG_ANY_RE.sub("", text or "")
+    s = _REPLY_TAG_ANY_RE.sub("", text or "")
+    s = _QUOTE_TAG_ANY_RE.sub("", s)
     s = _QUOTE_RESIDUAL_LINE_RE.sub("", s)
     return s.strip()
 
@@ -183,17 +193,22 @@ def parse_chunk_quote(
     default_reply_to: Optional[int],
     quote_lookup: Optional[dict[int, str]] = None,
 ) -> tuple[str, Optional[int], Optional[str], Optional[int]]:
-    """Extract optional leading [quote: ...], [quote = ...], [qoute: ...] or bare 'quote = ...' line,
-    and strip ANY malformed/residual quote syntax so raw 'quote =' NEVER leaks into chat."""
+    """Extract optional leading [reply #id] and/or [quote: ...], [quote = ...], [qoute: ...] or bare 'quote = ...' line,
+    and strip ANY malformed/residual tag syntax so raw tags NEVER leak into chat."""
     s = chunk or ""
+    reply_override: Optional[int] = None
+    mr = _REPLY_TAG_RE.match(s)
+    if mr:
+        reply_override = int(mr.group(1))
+        s = s[mr.end() :]
     m = _QUOTE_TAG_RE.match(s) or _QUOTE_BARE_LINE_RE.match(s)
     if not m:
         cleaned_only = strip_quote_tags(s)
-        return cleaned_only, None, None, None
+        return cleaned_only, reply_override, None, None
     explicit_id = int(m.group(1)) if m.group(1) else None
     raw_q = _MEDIA_PREFIX_IN_QUOTE_RE.sub("", (m.group(2) or "").strip()).strip().strip('"\'«»')
     body = strip_quote_tags((s[m.end() :] or "").lstrip("]").strip())
-    target_id = explicit_id or default_reply_to
+    target_id = explicit_id or reply_override or default_reply_to
     if not target_id or not raw_q:
         return body, target_id, None, None
     src_txt = (quote_lookup or {}).get(int(target_id), "")
@@ -202,7 +217,7 @@ def parse_chunk_quote(
 
 
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
-_MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#|msg:|tg://msg/)(\d{1,12})\)")
+_MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#(?:msg[_:]?)?|msg[_:]|tg://msg/)(\d{1,12})\)")
 _BARE_MSG_ID_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9_/&])#(\d{3,10})(?![A-Za-z0-9_])")
 _BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")]+)')
 _MD_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
