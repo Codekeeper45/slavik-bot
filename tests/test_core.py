@@ -77,8 +77,8 @@ async def test_db_quotas_dynamic_cooldown_llm_tts_and_panel():
             dynamic_chat_budget_pct=75,
         )
 
-        # Free user has daily cap = 8 (configured user_daily_msg_limit=8)
-        for i in range(8):
+        # Free user has 5h window cap = 5 out of daily cap = 8
+        for i in range(5):
             dec = await qm.check_and_consume(-1001, 4242, kind="msg")
             assert dec.allowed, f"msg {i} should be allowed"
         dec_blocked_1 = await qm.check_and_consume(-1001, 4242, kind="msg")
