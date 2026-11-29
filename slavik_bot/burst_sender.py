@@ -121,15 +121,22 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
     return [c for c in cleaned if c]
 
 
-# Support nested brackets inside quote text (e.g. "[quote: [гифка] ворам отдышка]") so tail never leaks!
+# Support nested brackets, ':' or '=', typo 'qoute', optional '#id' / 'msg_id=id', AND bare 'quote = ...' line!
 _QUOTE_INNER_PAT = r"(?:[^\[\]\n]|\[[^\[\]\n]{0,60}\]){2,260}"
 _QUOTE_TAG_RE = re.compile(
-    rf"^\s*\[(?:quote|цитата)(?:\s+#?(\d+))?\s*:\s*({_QUOTE_INNER_PAT})\]\s*",
+    rf"^\s*\[(?:quote|qoute|цитата)(?:\s+(?:(?:msg_?)?id\s*=\s*|#)?(\d+))?\s*[:=]\s*({_QUOTE_INNER_PAT})\]\s*",
+    re.I,
+)
+_QUOTE_BARE_LINE_RE = re.compile(
+    r'^\s*(?:quote|qoute)\s*=\s*(?:(?:#?(\d+)\s*[:,-]\s*)?["«]?([^"\n»]{2,260})["»]?)\s*(?:\n+|$)',
     re.I,
 )
 _QUOTE_TAG_ANY_RE = re.compile(
-    rf"\[(?:quote|цитата)(?:\s+#?\d+)?\s*:\s*{_QUOTE_INNER_PAT}\]\s*",
-    re.I,
+    rf"\[(?:quote|qoute|цитата)(?:\s+(?:(?:msg_?)?id\s*=\s*|#)?\d+)?\s*[:=]\s*(?:[^\[\]]|\[[^\[\]]{{0,60}}\]){{0,320}}\]\s*",
+    re.I | re.S,
+)
+_QUOTE_RESIDUAL_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:\[(?:quote|qoute|цитата)\b[^\]]*|(?:quote|qoute)\s*=\s*[^\n]*)$\n?",
 )
 _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
     r"^(?:\[(?:гифка|фото|стикер|видео|кружок|голосовое|аудио|файл|переслано[^\]]*)\]\s*)+",
@@ -138,7 +145,9 @@ _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
 
 
 def strip_quote_tags(text: str) -> str:
-    return _QUOTE_TAG_ANY_RE.sub("", text or "").strip()
+    s = _QUOTE_TAG_ANY_RE.sub("", text or "")
+    s = _QUOTE_RESIDUAL_LINE_RE.sub("", s)
+    return s.strip()
 
 
 def _utf16_len(s: str) -> int:
@@ -174,13 +183,16 @@ def parse_chunk_quote(
     default_reply_to: Optional[int],
     quote_lookup: Optional[dict[int, str]] = None,
 ) -> tuple[str, Optional[int], Optional[str], Optional[int]]:
-    """Extract optional leading [quote: ...] or [quote #id: ...] from a burst chunk."""
-    m = _QUOTE_TAG_RE.match(chunk or "")
+    """Extract optional leading [quote: ...], [quote = ...], [qoute: ...] or bare 'quote = ...' line,
+    and strip ANY malformed/residual quote syntax so raw 'quote =' NEVER leaks into chat."""
+    s = chunk or ""
+    m = _QUOTE_TAG_RE.match(s) or _QUOTE_BARE_LINE_RE.match(s)
     if not m:
-        return chunk, None, None, None
+        cleaned_only = strip_quote_tags(s)
+        return cleaned_only, None, None, None
     explicit_id = int(m.group(1)) if m.group(1) else None
-    raw_q = _MEDIA_PREFIX_IN_QUOTE_RE.sub("", m.group(2).strip()).strip()
-    body = (chunk[m.end() :] or "").lstrip("]").strip()
+    raw_q = _MEDIA_PREFIX_IN_QUOTE_RE.sub("", (m.group(2) or "").strip()).strip().strip('"\'«»')
+    body = strip_quote_tags((s[m.end() :] or "").lstrip("]").strip())
     target_id = explicit_id or default_reply_to
     if not target_id or not raw_q:
         return body, target_id, None, None
@@ -303,6 +315,9 @@ def render_telegram_html(
         return key
 
     work = raw
+
+    # 0. Defense-in-depth: strip any residual malformed quote tags ('quote = ...', '[quote: ...]') before HTML rendering
+    work = strip_quote_tags(work)
 
     # 1. Protect fenced code blocks (triple backticks) FIRST so links/#ids inside code are untouched
     def _stash_fence(m: re.Match) -> str:

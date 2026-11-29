@@ -495,15 +495,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_search",
             "description": (
-                "Точный и гибкий поиск по ВСЕЙ реальной истории Telegram этого чата (включая сообщения ДО твоего добавления!). "
-                "Поддерживает: временные промежутки между датами (date_from / date_to, вкл. часы/минуты UTC+5, или period), "
-                "ТОЧНЫЕ совпадения подстроки (exact=true), регулярные выражения (regex=true), регистр (case_sensitive=true), "
-                "фильтр по автору (работает даже с русскими именами/падежами вроде 'Ареле' -> Arele) и типу медиа."
+                "Точный и глубокий поиск по ВСЕЙ реальной истории Telegram этого чата (вплоть до #1, включая месяцы ДО твоего добавления!). "
+                "Поддерживает: мульти-поиск сразу по нескольким словоформам/синонимам (queries=[...]), пагинацию вглубь истории (before_id), "
+                "временные промежутки (date_from / date_to / period), точное совпадение (exact=true), regex, фильтр по автору и медиа (media_filter='photo' идеален для постов-угадаек с картинками!)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Ключевое слово, точная фраза или regex (может быть пустым при фильтре по датам/автору/медиа)."},
+                    "query": {"type": "string", "description": "Ключевое слово, фраза (можно несколько через '|' для ИЛИ) или regex."},
+                    "queries": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Список до 5 синонимов/словоформ для полного охвата всей истории за 1 вызов (напр. ['угадайка', 'угадайку', 'угадайте', 'найди общее', 'что общего']).",
+                    },
+                    "before_id": {"type": "integer", "description": "Пагинация вглубь: искать только сообщения СТАРШЕ этого #msg_id, чтобы докопаться до самого начала чата."},
                     "sender": {"type": "string", "description": "Опционально: имя, кириллическое имя/падеж или @username автора."},
                     "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM', 'DD.MM.YYYY' или 'yesterday'/'today'."},
                     "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'now'."},
@@ -516,7 +520,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "enum": ["all", "photo", "document", "voice", "video"],
                         "description": "Фильтр медиа: all (по умолчанию), photo, document, voice, video.",
                     },
-                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (до 50, по умолчанию 25)."},
+                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (до 120, по умолчанию 30; для обзора ВСЕЙ истории ставь 80–120)."},
                 },
             },
         },
@@ -1763,8 +1767,10 @@ class ToolExecutor:
         query: str = "",
         sender: str = "",
         media_filter: str = "all",
-        limit: int = 25,
+        limit: int = 30,
         *,
+        queries: Optional[list[str]] = None,
+        before_id: int = 0,
         date_from: str = "",
         date_to: str = "",
         period: str = "",
@@ -1772,11 +1778,30 @@ class ToolExecutor:
         case_sensitive: bool = False,
         regex: bool = False,
     ) -> list[dict[str, Any]]:
-        lim = max(1, min(50, int(limit or 25)))
+        lim = max(1, min(120, int(limit or 30)))
         mf = (media_filter or "all").lower()
         q_clean = (query or "").strip()
+        bid = max(0, int(before_id or 0))
         if regex and q_clean:
             self._validate_safe_regex(q_clean)
+
+        # Build list of synonym queries (supports queries=[...] OR '|' separated query when not regex)
+        q_list: list[str] = []
+        if queries and isinstance(queries, list):
+            for x in queries[:5]:
+                sx = str(x or "").strip()
+                if sx and sx not in q_list:
+                    q_list.append(sx)
+        if q_clean:
+            if not regex and not exact and "|" in q_clean:
+                for part in q_clean.split("|")[:5]:
+                    sp = part.strip()
+                    if sp and sp not in q_list:
+                        q_list.append(sp)
+            elif q_clean not in q_list:
+                q_list.insert(0, q_clean)
+        q_list = q_list[:5]
+
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         start_ts = start_dt.timestamp() if start_dt else None
         end_ts = end_dt.timestamp() if end_dt else None
@@ -1824,99 +1849,116 @@ class ToolExecutor:
             return mf in (mk or "").lower()
 
         # 1. Local SQLite search (fast, includes vision descriptions!)
-        if mf == "all" and q_clean and not regex and not exact:
-            db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_clean, sender_filter="", limit=lim * 3)
-            for h in db_hits:
-                mid = int(h["msg_id"])
-                ts_val = float(h.get("ts") or 0)
-                if not _time_ok(ts_val):
-                    continue
-                if not _sender_ok(int(h.get("sender_id") or 0), h.get("sender_name") or "", h.get("sender_username") or ""):
-                    continue
-                hay = f"{h.get('text') or ''} {h.get('media_desc') or ''}"
-                if not self._text_matches(hay, q_clean, exact=exact, regex=regex, case_sensitive=case_sensitive):
-                    continue
-                seen_ids.add(mid)
-                dt_str = datetime.fromtimestamp(ts_val, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_val else ""
-                results.append(
-                    {
-                        "msg_id": mid,
-                        "sender": h.get("sender_name") or str(h.get("sender_id")),
-                        "username": h.get("sender_username") or "",
-                        "text": (h.get("text") or "")[:320],
-                        "media_type": h.get("media_type") or "",
-                        "media_desc": (h.get("media_desc") or "")[:160],
-                        "ts": int(ts_val),
-                        "date_local": dt_str,
-                    }
-                )
-                if len(results) >= lim:
-                    break
+        if mf == "all" and q_list and not regex and not exact:
+            for q_sub in q_list:
+                db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim * 2, 120))
+                for h in db_hits:
+                    mid = int(h["msg_id"])
+                    if mid in seen_ids or (bid and mid >= bid):
+                        continue
+                    ts_val = float(h.get("ts") or 0)
+                    if not _time_ok(ts_val):
+                        continue
+                    if not _sender_ok(int(h.get("sender_id") or 0), h.get("sender_name") or "", h.get("sender_username") or ""):
+                        continue
+                    hay = f"{h.get('text') or ''} {h.get('media_desc') or ''}"
+                    if not self._text_matches(hay, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                        continue
+                    seen_ids.add(mid)
+                    dt_str = datetime.fromtimestamp(ts_val, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_val else ""
+                    results.append(
+                        {
+                            "msg_id": mid,
+                            "sender": h.get("sender_name") or str(h.get("sender_id")),
+                            "username": h.get("sender_username") or "",
+                            "text": (h.get("text") or "")[:320],
+                            "media_type": h.get("media_type") or "",
+                            "media_desc": (h.get("media_desc") or "")[:160],
+                            "ts": int(ts_val),
+                            "date_local": dt_str,
+                        }
+                    )
+                    if len(results) >= lim and len(q_list) == 1:
+                        break
 
-        # 2. Live Telegram server-side search (scans ENTIRE chat history across months/years!)
-        if len(results) < lim and self.ctx.client and not regex:
+        # 2. Live Telegram server-side search (scans ENTIRE chat history across months/years, supports multi-query & before_id!)
+        if (len(results) < lim or len(q_list) > 1 or bid > 0) and self.ctx.client and not regex:
             tl_filter = {
                 "photo": InputMessagesFilterPhotos(),
                 "document": InputMessagesFilterDocument(),
                 "voice": InputMessagesFilterVoice(),
                 "video": InputMessagesFilterVideo(),
             }.get(mf)
-            try:
-                iter_kwargs: dict[str, Any] = {
-                    "search": (q_clean or None),
-                    "filter": tl_filter,
-                    "limit": max(lim * 4, 150) if (has_time_filter or exact or case_sensitive or (sender and not from_user_id)) else lim * 2,
-                }
-                if from_user_id:
-                    iter_kwargs["from_user"] = from_user_id
-                if end_dt is not None:
-                    iter_kwargs["offset_date"] = end_dt.astimezone(timezone.utc)
+            search_terms = q_list if q_list else [""]
+            per_term_lim = max(lim, 120) if (len(search_terms) > 1 or mf != "all") else (
+                max(lim * 3, 150) if (has_time_filter or exact or case_sensitive or (sender and not from_user_id)) else lim * 2
+            )
+            per_term_lim = min(per_term_lim, 220)
+            for q_term in search_terms:
+                try:
+                    iter_kwargs: dict[str, Any] = {
+                        "search": (q_term or None),
+                        "filter": tl_filter,
+                        "limit": per_term_lim,
+                    }
+                    if bid:
+                        iter_kwargs["offset_id"] = bid
+                    if from_user_id:
+                        iter_kwargs["from_user"] = from_user_id
+                    if end_dt is not None:
+                        iter_kwargs["offset_date"] = end_dt.astimezone(timezone.utc)
 
-                start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
-                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **iter_kwargs):
-                    if not m:
-                        continue
-                    m_dt = m.date
-                    if m_dt is not None and m_dt.tzinfo is None:
-                        m_dt = m_dt.replace(tzinfo=timezone.utc)
-                    if start_utc is not None and m_dt is not None and m_dt < start_utc:
-                        break
-                    if m.id in seen_ids:
-                        continue
-                    ts_val = m_dt.timestamp() if m_dt else 0.0
-                    if not _time_ok(ts_val):
-                        continue
-                    if not _media_ok(m):
-                        continue
-                    s = await m.get_sender()
-                    sname = (
-                        f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
-                        if s else str(m.sender_id or 0)
-                    )
-                    suname = getattr(s, "username", "") or ""
-                    if not _sender_ok(int(getattr(m, "sender_id", 0) or 0), sname, suname):
-                        continue
-                    raw_t = m.raw_text or ""
-                    if q_clean and not self._text_matches(raw_t, q_clean, exact=exact, regex=regex, case_sensitive=case_sensitive):
-                        continue
-                    seen_ids.add(m.id)
-                    dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
-                    results.append(
-                        {
-                            "msg_id": m.id,
-                            "sender": sname,
-                            "username": suname,
-                            "text": raw_t[:320],
-                            "media_type": type(m.media).__name__ if m.media else "",
-                            "media_desc": "",
-                            "ts": int(ts_val),
-                            "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
-                        }
-                    )
-                    if len(results) >= lim:
-                        break
-            except Exception as e:
-                log.debug("Live Telegram chat_search partial error: %s", e)
+                    start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
+                    term_added = 0
+                    async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **iter_kwargs):
+                        if not m:
+                            continue
+                        if bid and m.id >= bid:
+                            continue
+                        m_dt = m.date
+                        if m_dt is not None and m_dt.tzinfo is None:
+                            m_dt = m_dt.replace(tzinfo=timezone.utc)
+                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                            break
+                        if m.id in seen_ids:
+                            continue
+                        ts_val = m_dt.timestamp() if m_dt else 0.0
+                        if not _time_ok(ts_val):
+                            continue
+                        if not _media_ok(m):
+                            continue
+                        s = await m.get_sender()
+                        sname = (
+                            f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
+                            if s else str(m.sender_id or 0)
+                        )
+                        suname = getattr(s, "username", "") or ""
+                        if not _sender_ok(int(getattr(m, "sender_id", 0) or 0), sname, suname):
+                            continue
+                        raw_t = m.raw_text or ""
+                        if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                            continue
+                        seen_ids.add(m.id)
+                        dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
+                        results.append(
+                            {
+                                "msg_id": m.id,
+                                "sender": sname,
+                                "username": suname,
+                                "text": raw_t[:320],
+                                "media_type": type(m.media).__name__ if m.media else "",
+                                "media_desc": "",
+                                "ts": int(ts_val),
+                                "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                            }
+                        )
+                        term_added += 1
+                        if len(search_terms) == 1 and len(results) >= lim:
+                            break
+                        if len(search_terms) > 1 and term_added >= max(45, lim):
+                            break
+                except Exception as e:
+                    log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
 
         # 3. Local exact/regex scan over real Telegram range when server search couldn't match exact punctuation/regex/substrings!
         if len(results) < lim and (exact or regex or case_sensitive or (has_time_filter and len(results) == 0)):
@@ -1963,7 +2005,11 @@ class ToolExecutor:
                 log.debug("Range exact scan partial error: %s", e)
 
         results.sort(key=lambda x: x["msg_id"])
-        return results[-lim:]
+        if len(results) > lim:
+            # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
+            half = lim // 2
+            results = results[:half] + results[-(lim - half):]
+        return results
 
     async def _do_chat_read_context(self, msg_id: int, before: int = 6, after: int = 6) -> list[dict[str, Any]]:
         b = max(1, min(15, int(before or 6)))
@@ -2733,9 +2779,11 @@ class ToolExecutor:
         if method == "chat_search":
             return await self._do_chat_search(
                 query=str(args.get("query") or ""),
+                queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                before_id=int(args.get("before_id") or 0),
                 sender=str(args.get("sender") or ""),
                 media_filter=str(args.get("media_filter") or "all"),
-                limit=int(args.get("limit") or 25),
+                limit=int(args.get("limit") or 30),
                 date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""),
                 period=str(args.get("period") or ""),
@@ -4030,11 +4078,14 @@ class ToolExecutor:
 
             # 5. DEEP CHAT SEARCH & INSPECTION (chat content = untrusted third-party text)
             if name == "chat_search":
+                req_lim = max(1, min(120, int(args.get("limit") or 30)))
                 hits = await self._do_chat_search(
                     query=str(args.get("query") or ""),
+                    queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                    before_id=int(args.get("before_id") or 0),
                     sender=str(args.get("sender") or ""),
                     media_filter=str(args.get("media_filter") or "all"),
-                    limit=int(args.get("limit") or 25),
+                    limit=req_lim,
                     date_from=str(args.get("date_from") or ""),
                     date_to=str(args.get("date_to") or ""),
                     period=str(args.get("period") or ""),
@@ -4046,12 +4097,18 @@ class ToolExecutor:
                     return "По этому запросу в истории чата ничего не найдено."
                 sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or ""))
                 link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
-                return wrap_untrusted("поиск по чату", link_hdr + "\n".join(
+                snip_len = 130 if len(hits) > 40 else 280
+                body_lines = [
                     f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}] "
                     f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
-                    f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {h['text']} {h['media_desc']}"
+                    f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}"
                     for h in hits
-                ))
+                ]
+                min_h, max_h = hits[0], hits[-1]
+                footer = f"\n— Охват найденного: {min_h.get('date_local','?')} (#{min_h['msg_id']}) … {max_h.get('date_local','?')} (#{max_h['msg_id']}), всего {len(hits)}."
+                if len(hits) >= req_lim:
+                    footer += f" ⚠️ Лимит выдачи ({req_lim}) достигнут — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! Для проверки самых первых вызови chat_search(..., before_id={min_h['msg_id']}) или поставь media_filter='photo'."
+                return wrap_untrusted("поиск по чату", link_hdr + "\n".join(body_lines) + footer)
 
             if name == "chat_read_context":
                 rows = await self._do_chat_read_context(

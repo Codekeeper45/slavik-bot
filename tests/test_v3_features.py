@@ -483,6 +483,25 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert "<blockquote" not in short_html and "https://t.me/c/1000001526/1780" in short_html
         print(f"[PASS] Multi-message & web clickable citations ({len(urls)} TextUrl entities) + auto-collapsed <blockquote expandable>!")
 
+        # 18. Malformed quote tag armor ('quote = ...', '[quote = ...]', '[qoute: ...]', mid-text quote, unclosed '[quote:')
+        for bad_sample, expect_body, expect_q in [
+            ('[quote = "привет бро"]\nЗдарова, погнали', "Здарова, погнали", "привет бро"),
+            ('[qoute: #777 = тест опечатки] Ответ норм', "Ответ норм", None),
+            ('quote = "просто фраза"\nА вот и сам ответ', "А вот и сам ответ", "просто фраза"),
+            ('Обычный текст\nquote = какая-то хрень\nКонец', "Обычный текст\nКонец", None),
+            ('Середина [quote = мусор внутри] и дальше', "Середина и дальше", None),
+            ('Начало\n[quote: незакрытый обрубок', "Начало", None),
+        ]:
+            b_out, _, q_out, _ = parse_chunk_quote(bad_sample, 100, {100: "привет бро просто фраза"})
+            assert "quote" not in b_out.lower() and "qoute" not in b_out.lower(), f"Quote tag leaked in body: {b_out!r}"
+            assert b_out == expect_body, f"Expected body {expect_body!r}, got {b_out!r} for {bad_sample!r}"
+            if expect_q:
+                assert q_out == expect_q, f"Expected extracted quote {expect_q!r}, got {q_out!r}"
+        # Defense-in-depth inside render_telegram_html too
+        r_clean, _ = render_telegram_html("quote = тест\nНормальный ответ")
+        assert "quote" not in r_clean.lower() and "Нормальный ответ" in r_clean
+        print("[PASS] Malformed quote= / [qoute:] / mid-text / unclosed quote tag armor (0 leaks!)")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())
