@@ -4,6 +4,7 @@ import asyncio
 import base64
 import html
 import io
+import logging
 import mimetypes
 import re
 import time
@@ -11,6 +12,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("slavik.commands")
 
 from telethon import TelegramClient
 from telethon.tl.functions.messages import GetStickerSetRequest
@@ -91,7 +94,7 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 • <code>/слгайд</code> · <code>/слсправочник</code> · <code>/слпомощь</code> — этот справочник</blockquote>"""
 
 ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник владельца (владелец):</b>
-• <code>/славик on|off|status|reset|list|pulse</code> — управление чатом и пульсом
+• <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse</code> — управление чатом и пульсом
 • <code>/славик model &lt;id&gt;</code> · <code>/слрежим &lt;id&gt;</code> · <code>/славик динамика on|off</code>
 • <code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
 • <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем) · <code>/сллимиты сброс</code>
@@ -1409,6 +1412,27 @@ class CommandHandler:
             await reply_html(f"🧹 Готово: удалил твои сохранённые факты ({scope_lbl}): <b>{res['facts_deleted']}</b>.", auto_delete_sec=45.0)
             return True
 
+        # ---- Fast owner enable/disable shortcuts (/слвыкл, /слстоп, /слвкл, /sloff, /slon) ----
+        if cmd in ("слвыкл", "слстоп", "sloff"):
+            if not is_owner:
+                await reply_html("Настройки Славика доступны только владельцу")
+                return True
+            await self.db.update_chat(chat_id, enabled=0)
+            log.info("Owner disabled chat=%s via /%s", chat_id, cmd)
+            await reply_html("Выключил себя в этом чате")
+            return True
+
+        if cmd in ("слвкл", "slon"):
+            if not is_owner:
+                await reply_html("Настройки Славика доступны только владельцу")
+                return True
+            await self.db.update_chat(chat_id, enabled=1)
+            if callable(self.on_chat_enabled):
+                self.on_chat_enabled(chat_id)
+            log.info("Owner enabled chat=%s via /%s", chat_id, cmd)
+            await reply_html("Окей, я в этом чате <b>включён</b>")
+            return True
+
         # ---- Main owner control commands (/славик /slavik) ----
         if cmd in ("славик", "slavik"):
             if not is_owner:
@@ -1418,14 +1442,16 @@ class CommandHandler:
             if sub in ("help", "команды", "помощь"):
                 await reply_html(ADMIN_HELP_TEXT)
                 return True
-            if sub == "on":
+            if sub in ("on", "вкл", "старт", "1"):
                 await self.db.update_chat(chat_id, enabled=1)
                 if callable(self.on_chat_enabled):
                     self.on_chat_enabled(chat_id)
+                log.info("Owner enabled chat=%s via /%s %s", chat_id, cmd, sub)
                 await reply_html("Окей, я в этом чате <b>включён</b>")
                 return True
-            if sub == "off":
+            if sub in ("off", "выкл", "офф", "стоп", "0"):
                 await self.db.update_chat(chat_id, enabled=0)
+                log.info("Owner disabled chat=%s via /%s %s", chat_id, cmd, sub)
                 await reply_html("Выключил себя в этом чате")
                 return True
             if sub == "reset":
