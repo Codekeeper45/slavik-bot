@@ -20,6 +20,7 @@ from PIL import Image, ImageOps
 from telethon import TelegramClient, events, utils as tl_utils
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl.functions.messages import GetStickerSetRequest
+from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import (
     UpdateMessageReactions,
     DocumentAttributeAnimated,
@@ -247,6 +248,44 @@ class SlavikUserbot:
             await self.sync_dialogs()
         except Exception as e:
             log.warning("Initial sync_dialogs failed: %s", e)
+        await self._warm_active_channels()
+        if not getattr(self, "_pts_keepalive_started", False):
+            self._pts_keepalive_started = True
+            self._spawn_bg(self._channel_pts_keepalive())
+
+    async def _warm_active_channels(self) -> None:
+        """Immediately prime Telethon global state & channel pts for enabled supergroups
+        so commands/messages arrive with zero delay right after startup/reconnect."""
+        if not self.client or not self.authorized:
+            return
+        try:
+            await self.client(GetStateRequest())
+        except Exception as e:
+            log.debug("GetStateRequest prime skipped: %s", e)
+        try:
+            chats = await self.db.list_chats()
+            for c in chats:
+                cid = int(c["chat_id"])
+                if c.get("enabled") and cid < 0:
+                    try:
+                        await self.client.get_messages(cid, limit=1)
+                    except Exception:
+                        pass
+        except Exception as e:
+            log.debug("Channel pts prime skipped: %s", e)
+
+    async def _channel_pts_keepalive(self) -> None:
+        """Keep active supergroup update streams warm so Telegram never stalls updates into 60-90s Got difference gaps."""
+        while True:
+            try:
+                await asyncio.sleep(55.0)
+                if not self.client or not self.authorized or not self.client.is_connected():
+                    continue
+                await self._warm_active_channels()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.debug("pts keepalive error: %s", e)
 
     async def stop(self) -> None:
         for t in list(self._bg_tasks):
