@@ -65,6 +65,78 @@ def extract_cached_tokens(usage: dict[str, Any]) -> int:
     return 0
 
 
+_DSML_BLOCK_RE = re.compile(
+    r"<[|｜]DSML[|｜]\s*calls>.*?(?:</[|｜]DSML[|｜]\s*calls>|$)",
+    flags=re.S | re.I,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"""<[|｜]DSML[|｜]\s*invoke\s+name=["']([^"']+)["']\s*>(.*?)(?:</[|｜]DSML[|｜]\s*invoke>|$)""",
+    flags=re.S | re.I,
+)
+_DSML_PARAM_RE = re.compile(
+    r"""<[|｜]DSML[|｜]\s*parameter\s+name=["']([^"']+)["'][^>]*>(.*?)</[|｜]DSML[|｜]\s*parameter>""",
+    flags=re.S | re.I,
+)
+_XML_TOOL_CALL_RE = re.compile(
+    r"<(?:tool_call|function_call|minimax:tool_call)>\s*(\{.*?\})\s*</(?:tool_call|function_call|minimax:tool_call)>",
+    flags=re.S | re.I,
+)
+
+
+def salvage_inline_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]]:
+    """Recover raw DSML / <tool_call> blocks emitted into text content when upstream parser misses them."""
+    if not content:
+        return "", []
+    found: list[dict[str, Any]] = []
+    cleaned = content
+
+    if "DSML" in content:
+        for m_inv in _DSML_INVOKE_RE.finditer(content):
+            fn_name = m_inv.group(1).strip()
+            body = m_inv.group(2)
+            args_dict: dict[str, Any] = {}
+            for m_p in _DSML_PARAM_RE.finditer(body):
+                pname = m_p.group(1).strip()
+                pval_raw = m_p.group(2)
+                # Try JSON decode for lists/ints/bools unless string="true"
+                if 'string="true"' in m_p.group(0) or "string='true'" in m_p.group(0):
+                    args_dict[pname] = pval_raw
+                else:
+                    try:
+                        args_dict[pname] = json.loads(pval_raw.strip())
+                    except Exception:
+                        args_dict[pname] = pval_raw
+            if fn_name:
+                found.append({
+                    "id": f"dsml_{uuid.uuid4().hex[:10]}",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": json.dumps(args_dict, ensure_ascii=False)},
+                })
+        cleaned = _DSML_BLOCK_RE.sub("", cleaned)
+        cleaned = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", cleaned, flags=re.I)
+
+    if not found and ("<tool_call>" in content or "<function_call>" in content):
+        for m_tc in _XML_TOOL_CALL_RE.finditer(content):
+            try:
+                obj = json.loads(m_tc.group(1))
+                fn = obj.get("name") or (obj.get("function") or {}).get("name")
+                ar = obj.get("arguments") or (obj.get("function") or {}).get("arguments") or {}
+                if fn:
+                    found.append({
+                        "id": f"xml_{uuid.uuid4().hex[:10]}",
+                        "type": "function",
+                        "function": {
+                            "name": str(fn),
+                            "arguments": ar if isinstance(ar, str) else json.dumps(ar, ensure_ascii=False),
+                        },
+                    })
+            except Exception:
+                continue
+        cleaned = _XML_TOOL_CALL_RE.sub("", cleaned)
+
+    return cleaned.strip(), found
+
+
 def normalize_tool_calls(raw: Any) -> list[dict[str, Any]]:
     """Make tool_calls safe to echo back to any OpenAI-compatible provider: unique ids, type=function,
     string arguments. Missing/duplicate ids made the next request fail with 400 before."""
@@ -236,6 +308,12 @@ class LLMClient:
                     )
                 content = content if isinstance(content, str) else ""
                 tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                if tools and tool_choice != "none" and not tool_calls and ("DSML" in content or "<tool_call>" in content or "<function_call>" in content):
+                    salvaged_txt, salvaged_calls = salvage_inline_tool_calls(content)
+                    if salvaged_calls:
+                        log.info("Salvaged %d inline DSML/XML tool_calls from %s", len(salvaged_calls), mdl_spec)
+                        content = salvaged_txt
+                        tool_calls = salvaged_calls
                 if not content.strip() and not tool_calls:
                     log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, choice.get("finish_reason"))
                     last_err = RuntimeError(f"empty answer from {mdl_spec}")

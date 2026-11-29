@@ -50,7 +50,7 @@ from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
-MAX_TOOL_STEPS = 6
+MAX_TOOL_STEPS = 8
 MAX_AUDIO_BYTES = 4_000_000
 MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
@@ -966,6 +966,11 @@ class SlavikUserbot:
         try:
             for step in range(MAX_TOOL_STEPS + 1):
                 last_step = step == MAX_TOOL_STEPS
+                if last_step and tool_names:
+                    messages.append({
+                        "role": "user",
+                        "content": "Инструменты на этом шаге отключены. НЕ пиши никаких тегов вызова функций/XML/DSML — сразу дай короткий живой ответ по уже собранным данным.",
+                    })
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
@@ -1005,7 +1010,20 @@ class SlavikUserbot:
             err_txt = str(e)[:300]
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
 
+        raw_before_clean = final_text
         final_text = self._clean_final_text(final_text)
+        if not final_text and raw_before_clean and not tctx.sent_media_in_turn:
+            try:
+                messages.append({
+                    "role": "user",
+                    "content": "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл.",
+                })
+                res_fix = await self.llm.chat_complete(
+                    messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=1200, session_key=f"chat_{chat_id}",
+                )
+                final_text = self._clean_final_text(res_fix.get("content") or "")
+            except Exception as e_fix:
+                log.warning("Post-DSML clean retry failed: %s", e_fix)
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             quote_lookup = {int(m["msg_id"]): (m.get("text") or "") for m in recent if m.get("msg_id")}
             quote_lookup[int(msg_id)] = trigger_text or quote_lookup.get(int(msg_id), "")
@@ -1050,11 +1068,19 @@ class SlavikUserbot:
         t = (text or "").strip()
         if not t:
             return ""
-        # Strip leaked reasoning blocks (including orphan </think> when provider omits opening <think>)
+        # 1. Strip leaked reasoning blocks (including orphan </think> when provider omits opening <think>)
         t = re.sub(r"<think>.*?</think>", "", t, flags=re.S | re.I).strip()
         if "</think>" in t.lower():
             t = re.split(r"</think>", t, flags=re.I)[-1].strip()
         t = re.sub(r"</?think>", "", t, flags=re.I).strip()
+        # 2. Strip leaked raw DSML / XML tool-calling markup (DeepSeek / proxy glitches)
+        t = re.sub(r"<[|｜]DSML[|｜]\s*calls>.*?(?:</[|｜]DSML[|｜]\s*calls>|$)", "", t, flags=re.S | re.I)
+        t = re.sub(r"<[|｜]DSML[|｜]\s*invoke[^>]*>.*?(?:</[|｜]DSML[|｜]\s*invoke>|$)", "", t, flags=re.S | re.I)
+        t = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", t, flags=re.I)
+        t = re.sub(r"<(?:tool_call|function_call|function_calls|minimax:tool_call)>.*?(?:</(?:tool_call|function_call|function_calls|minimax:tool_call)>|$)", "", t, flags=re.S | re.I)
+        t = re.sub(r"<invoke\s+name=[^>]+>.*?(?:</invoke>|$)", "", t, flags=re.S | re.I)
+        t = t.strip()
+        # 3. Strip echoed chat-log prefix ("Славик (ты) [ответ на #123]: ")
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
         return t
 
