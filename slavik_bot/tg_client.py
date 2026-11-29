@@ -122,16 +122,16 @@ class SlavikUserbot:
         self.settings = settings
         self.db = db
         self.llm = llm
-        self.memory = MemoryManager(db, llm)
+        self.vec_mem = HybridVectorMemory(db, llm)
+        self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem)
         self.quotas = QuotaManager(db, settings.owner_id)
         self.sender = AntiBanSender(
             max_msgs_per_min=settings.global_max_msgs_per_min,
             min_cross_chat_gap_sec=settings.min_cross_chat_gap_sec,
         )
         self.media_gate = MediaEgressGate(db, llm)
-        self.vec_mem = HybridVectorMemory(db, llm)
         self.games = ChatGameManager(db, llm)
-        self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills")
+        self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
@@ -626,8 +626,10 @@ class SlavikUserbot:
              "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('chat_analytics')` (графики/статистика чата: matplotlib + chat_recent)."),
             (r"\b(демотиватор\w*|коллаж\w*|подпись\s+на\s+(?:фот\w*|картинк\w*)|наложи\s+текст|мем\s+из\s+(?:фот\w*|ав\w*)|склей\s+ав\w*)\b",
              "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('memes_and_collages')` (мемы, демотиваторы и коллажи из аватарок: Pillow + FONT_BOLD)."),
+            (r"\b(кружок|кружоч\w*|видео-?стикер\w*|субтитр\w*|с\s+тем\s*,?\s*что\s+он\s+(?:там\s+)?сказал|гифк\w*\s+из\s+(?:кружк|видео)|стикер\w*\s+из\s+(?:кружк|видео))\b",
+             "ВИДЕО/КРУЖОК → ГИФКА ИЛИ ВИДЕО-СТИКЕР: вызови напрямую `video_to_meme(output_format='gif'|'video_sticker', subtitle_text='auto', add_to_pack=True)` — он САМ расшифрует кружок, обрежет, наложит жирные субтитры и зальёт видео-стикер в пак (подробности в `read_skill('video_and_stickers')`)!"),
             (r"\b(гифк\w*|gif|видео-?мем\w*|обреж\w*\s+видео|ускор\w*\s+видео|выреж\w*\s+стикер\w*|преврати\s+в\s+гиф\w*)\b",
-             "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('video_and_stickers')` (GIF-мемы, нарезка видео и WebP-стикеры: ffmpeg + video_to_gif + make_sticker_webp)."),
+             "Подсказка скилла: для видео/кружка с субтитрами сразу используй `video_to_meme`; если нужна ручная сборка в python_repl — глянь `read_skill('video_and_stickers')`."),
             (r"\b(qr[-\s]?код\w*|уравнени\w*|интеграл\w*|производн\w*|матриц\w*|симуляц\w*|вероятност\w*|sympy|реши\s+задач\w*)\b",
              "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('math_qr_code')` (точная математика и QR-коды: sympy + numpy + qrcode)."),
             (r"\b(опрос\w*|голосован\w*|викторин\w*|розыгрыш\w*|рандомайзер\w*|кинь\s+кубик|слоты|дартс)\b",
@@ -654,7 +656,7 @@ class SlavikUserbot:
         # Ignore honest negative statements ("не смог добавить", "не вышло удалить", "не нашёл в истории")
         if re.search(r"\bне\s+(?:смог|вышл\w*|получил\w*|удал\w*|добав\w*|залил\w*|сохран\w*|наш[её]л\w*|поставил\w*|сработал\w*)", low):
             return ""
-        art_tools = {"generate_art", "generate_sticker_set", "sticker_pack", "add_to_sticker_pack", "python_repl"}
+        art_tools = {"generate_art", "generate_sticker_set", "sticker_pack", "add_to_sticker_pack", "video_to_meme", "python_repl"}
         if not (ok_tools & art_tools):
             if re.search(
                 r"(?:залил\w*|добавил\w*|докинул\w*)\s+(?:(?:все|их|нов\w+|эт\w+|стикер\w*)\s+){0,3}в\s+(?:сво[йеё]\s+|общ\w+\s+|официальн\w+\s+)?(?:стикер)?пак\b"
@@ -1591,19 +1593,27 @@ class SlavikUserbot:
         if thread_id and len(recent) < 10:
             recent = await self.db.get_recent_messages(chat_id, limit=75)
         summary_row = await self.db.get_summary(chat_id)
-        active_uids = list({int(m["sender_id"]) for m in recent if not m["is_bot"]})
+        active_uids = list({int(sender_id)} | {int(m["sender_id"]) for m in recent if not m["is_bot"]})
         dossiers = await self.db.get_dossiers_for_users(active_uids, chat_id=chat_id)
         hist_lines = format_history_lines(
             recent, char_budget=self.settings.live_context_char_budget, owner_id=self.settings.owner_id
         )
         lore_hits = await self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id)
         stickers = await self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else []
-        # Per-chat visual gallery: combine items matching current topic + newest items strictly from THIS chat!
-        v_matched = await self.db.search_media_vault(trigger_text[:120], limit=6, chat_id=chat_id) if trigger_text.strip() else []
+        tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
+        recall_query = " ".join(filter(None, [
+            trigger_text,
+            quote_text,
+            (tgt_for_recall.get("text") or "")[:300] if tgt_for_recall else "",
+            " ".join(hist_lines[-3:]),
+        ]))
+        # Per-chat visual gallery & topic-matched local memes (strictly THIS chat + admin-global!)
+        meme_hits_raw = await self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id) if recall_query.strip() else []
+        meme_hits = [vi for vi in meme_hits_raw if int(vi.get("chat_id") or 0) in (int(chat_id), 0)][:3]
         v_recent = await self.db.list_chat_media_only(chat_id, limit=10)
         seen_v: set[int] = set()
         vault_items: list[dict[str, Any]] = []
-        for vi in v_matched + v_recent:
+        for vi in meme_hits_raw + v_recent:
             vid = int(vi["id"])
             if vid not in seen_v and int(vi.get("chat_id") or 0) in (int(chat_id), 0):
                 seen_v.add(vid)
@@ -1620,13 +1630,6 @@ class SlavikUserbot:
         dl_words = [w for w in re.findall(r"[а-яё]{5,}", raw_dl_hint.lower()) if w not in ("сейчас", "настроение", "фоновые", "мелочи", "общий", "хочется")]
         already_mentioned_life = bool(dl_words) and any(w[:5] in recent_bot_txt for w in dl_words[:10])
         dl_hint = raw_dl_hint if (asks_life or not already_mentioned_life) else ""
-        tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
-        recall_query = " ".join(filter(None, [
-            trigger_text,
-            quote_text,
-            (tgt_for_recall.get("text") or "")[:300] if tgt_for_recall else "",
-            " ".join(hist_lines[-3:]),
-        ]))
         palace_hits = await self.living.recall_palace(chat_id, recall_query, limit=5, thread_id=thread_id)
 
         # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
@@ -1645,6 +1648,7 @@ class SlavikUserbot:
             daily_life_hint=dl_hint,
             palace_drawers=palace_hits,
             active_game=active_game,
+            meme_hits=meme_hits,
         )
 
         reply_block = ""
@@ -1671,7 +1675,7 @@ class SlavikUserbot:
                     f"{(tgt.get('text') or '').replace(chr(10), ' ')[:600]}{q_line}{parent_line}"
                 )
 
-        skill_hint = self._match_skill_hint(trigger_text)
+        skill_hint = self._match_skill_hint(trigger_text) or self.skills_forge.match_approved_custom_skill(trigger_text)
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
         trig_tail = f": «{clean_trig}»" if clean_trig else ""
@@ -1738,6 +1742,7 @@ class SlavikUserbot:
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
             thread_id=thread_id,
+            reply_to_id=reply_to_id,
             persona=persona,
             turn_id=turn_id,
             is_owner_verified=eff_is_owner,
@@ -1750,6 +1755,7 @@ class SlavikUserbot:
         tool_names: list[str] = []
         ok_tool_names: set[str] = set()
         trace_steps: list[dict[str, Any]] = []
+        python_runs: list[dict[str, Any]] = []
         tool_msg_handles: dict[int, str] = {}
         res_counter = 0
         err_txt = ""
@@ -1975,6 +1981,14 @@ class SlavikUserbot:
                     tool_names.append(fn)
                     if tc_ok:
                         ok_tool_names.add(fn)
+                    if fn == "python_repl":
+                        py_code = str((item.get("parsed_args") or {}).get("code") or "")
+                        if py_code.strip():
+                            python_runs.append({
+                                "code": py_code[:4000],
+                                "ok": tc_ok,
+                                "out_preview": out_s[:400],
+                            })
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,
@@ -2147,6 +2161,21 @@ class SlavikUserbot:
             )
         except Exception as e:
             log.debug("record_turn_trace skipped: %s", e)
+
+        if not err_txt and python_runs and self.skills_forge.should_reflect_turn(trace_steps, python_runs, tool_names):
+            self._spawn_bg(
+                self.skills_forge.maybe_reflect_turn(
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id,
+                    user_request=trigger_text,
+                    trace_steps=trace_steps,
+                    python_runs=python_runs,
+                    tool_names=tool_names,
+                    final_answer=final_text,
+                )
+            )
 
     @staticmethod
     def _is_duplicate_of_sent(candidate: str, sent_texts: list[str]) -> bool:
