@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 WORKSPACE = Path("/workspace")
+SKILLS_DIR = Path("/skills")
 STDOUT_CAP = 12000
 STDERR_CAP = 4000
 
@@ -401,6 +402,36 @@ class SlavikSandboxAPI:
                 dest = WORKSPACE / dest
         return self.send_photo(str(dest), caption=caption)
 
+    def list_skills(self) -> list[dict[str, str]]:
+        """List available skill playbooks in /skills with one-line summaries."""
+        if not SKILLS_DIR.is_dir():
+            return []
+        out: list[dict[str, str]] = []
+        for fp in sorted(SKILLS_DIR.glob("*.md")):
+            try:
+                first = fp.read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()
+            except Exception:
+                first = fp.stem
+            out.append({"name": fp.stem, "title": first})
+        return out
+
+    def read_skill(self, name: str) -> str:
+        """Read a skill playbook from /skills (by stem, filename, or keyword match)."""
+        if not SKILLS_DIR.is_dir():
+            return "Папка /skills не смонтирована."
+        q = (name or "").strip().lower().removesuffix(".md")
+        if not q:
+            return "\n".join(f"- {s['name']}: {s['title']}" for s in self.list_skills())
+        exact = SKILLS_DIR / f"{q}.md"
+        if exact.is_file():
+            return exact.read_text(encoding="utf-8")
+        for fp in sorted(SKILLS_DIR.glob("*.md")):
+            txt = fp.read_text(encoding="utf-8")
+            if q in fp.stem.lower() or q in txt[:220].lower():
+                return txt
+        avail = ", ".join(s["name"] for s in self.list_skills())
+        return f"Скилл '{name}' не найден. Доступны: {avail}"
+
     def help_api(self) -> str:
         methods = [
             "=== AI & Web (SSRF-safe) ===",
@@ -466,6 +497,9 @@ def main() -> None:
         "api": api,
         "bot": api,
         "WORKSPACE": str(WORKSPACE),
+        "SKILLS_DIR": str(SKILLS_DIR),
+        "FONT_BOLD": "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
+        "FONT_REGULAR": "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
         "Path": Path,
         "json": json,
         "os": os,

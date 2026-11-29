@@ -223,6 +223,7 @@ class SandboxManager:
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
                 "-v", f"{ws}:/workspace:rw",
                 "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
+                *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
                 "-w", "/workspace",
                 SANDBOX_IMAGE,
                 "python3", "-u", "/app/sandbox_worker.py",
