@@ -642,6 +642,8 @@ class SlavikUserbot:
              "ПЕРЕД генерацией стикеров/арта собери реальный контекст и референсы: по чату/персам/разделам — `get_chat_digest` + `find_chat_references`; по аниме/играм/фандомам — `web_search` + `pinterest(action='search')` и передай `ref_urls`! В `generate_sticker_set` оставляй `custom_pack_title=''` (общий пак Славика), если не просят отдельный пак."),
             (r"\b(истори\w*\s+чат\w*|перв\w+\s+сообщени\w*|все\s+раздел\w*|разных\s+раздел\w*|сколько\s+(?:всего|раз|человек)|за\s+вс[её]\s+время|найди\s+(?:все|вс[её]|когда|кто)|собери\s+(?:инф|факт|все))\b",
              "ГЛУБОКИЙ СБОР КОНТЕКСТА: не гадай из последних 10 строк — вызови параллельно `chat_search(deep=True)` / `chat_read_history` / `get_chat_digest` / `chat_ant_search` / `hybrid_search` (+ `chat_read_context`); для сложных срезов см. `read_skill('deep_research_and_context')`."),
+            (r"\b(погугли\w*|загугли\w*|найди\s+в\s+(?:инете|интернете|сети)|проверь\s+в\s+(?:инете|интернете|сети)|свеж\w+\s+новост\w*|последн\w+\s+(?:новост\w*|верси\w*|релиз\w*)|документаци\w*\s+сайт\w*|обойди\s+сайт|карта\s+сайта|сравни\s+альтернатив\w*|бенчмарк\w*)\b",
+             "ГЛУБОКИЙ ВЕБ-ПОИСК (TAVILY): используй `web_search` (topic='news'+time_range для новостей, search_depth='advanced' для сложных вопросов), читай полные страницы через `web_extract`, строй карту сайта через `web_map` / обходи через `web_crawl`; для пакетного ресёрча в `python_repl` доступны `tavily.search/extract/map/crawl` и `tavily_api` (см. `read_skill('web_and_files')`)."),
         )
         for pat, hint in rules:
             if re.search(pat, low):

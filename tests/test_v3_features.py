@@ -650,10 +650,10 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
 
         schema_names = [t["function"]["name"] for t in TOOL_SCHEMAS]
         schema_chars = len(_json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
-        assert len(schema_names) <= 36, f"Expected consolidated <=36 tools, got {len(schema_names)}"
-        assert schema_chars < 26000, f"Expected compact TOOL_SCHEMAS <26k chars, got {schema_chars}"
-        for req_tool in ("get_tool_result", "voice_settings", "media_vault", "sticker_pack", "memory_store", "reminders", "chat_game", "pinterest", "web_research"):
-            assert req_tool in schema_names, f"Missing consolidated tool {req_tool}"
+        assert len(schema_names) <= 40, f"Expected compact <=40 tools, got {len(schema_names)}"
+        assert schema_chars < 29500, f"Expected compact TOOL_SCHEMAS <29.5k chars, got {schema_chars}"
+        for req_tool in ("get_tool_result", "voice_settings", "media_vault", "sticker_pack", "memory_store", "reminders", "chat_game", "pinterest", "web_search", "web_extract", "web_crawl", "web_map"):
+            assert req_tool in schema_names, f"Missing core tool {req_tool}"
 
         # Direct get_tool_result slicing + consolidated router + legacy compat + read-only classifier
         tctx_r.tool_results["res#1"] = "A" * 100 + "MIDDLE_TOKEN" + "B" * 100
@@ -1336,6 +1336,73 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert "СЕКРЕТНЫЙ_ЧУЖОЙ_ЧАТ" not in dyn_tr39, "Cross-chat trace leak in dynamic context!"
 
         print("[PASS] v3.8 + v3.9 P0/P1#6/P2/P3 + Agentic Gates + chat_update + cute '(готово)' + Anti-Slop + Self-Trace Memory!")
+
+        # 26. v4.0 Pocket-DeepSeek Full Web Search Suite (web_search/web_extract/web_crawl/web_map) + Direct Sandbox Tavily API!
+        assert _TE38.is_read_only_call("web_search", {"query": "test"}) is True
+        assert _TE38.is_read_only_call("web_extract", {"urls": ["https://example.com"]}) is True
+        assert _TE38.is_read_only_call("web_crawl", {"url": "https://example.com"}) is True
+        assert _TE38.is_read_only_call("web_map", {"url": "https://example.com"}) is True
+        assert _TE38.is_read_only_call("web_research", {"action": "extract"}) is True
+        assert "КАРМАННОГО ДИПСИКА" in _ASR39 and "web_extract" in _ASR39 and "tavily_api" in _ASR39
+        assert "web_and_files" in SlavikUserbot._match_skill_hint("Славик, погугли свежие новости про новые модели ИИ")
+
+        # 26a. Direct tavily_api security guards (endpoint allowlist, SSRF block, NSFW image query block)
+        bad_ep = await ex39._do_tavily_api("admin/keys", {})
+        assert "error" in bad_ep and "Недопустимый эндпоинт" in bad_ep["error"]
+        ssrf_ext = await ex39._do_tavily_api("extract", {"urls": ["http://127.0.0.1:8790/api/health"]})
+        assert "error" in ssrf_ext, f"SSRF URL allowed in tavily_api extract: {ssrf_ext}"
+        ssrf_map = await ex39._do_tavily_api("map", {"url": "http://169.254.169.254/latest/meta-data/"})
+        assert "error" in ssrf_map, f"SSRF URL allowed in tavily_api map: {ssrf_map}"
+        bad_img_q = await ex39._do_tavily_api("search", {"query": "pornhub xxx nude", "include_images": True})
+        assert "ОТКАЗ_ФИЛЬТРА" in str(bad_img_q.get("error") or ""), f"NSFW query allowed in tavily_api search: {bad_img_q}"
+
+        # 26b. LIVE Docker Sandbox test of `tavily.search`, `tavily.extract`, `tavily.map`, `tavily_api` & zero key leakage!
+        sbx40 = SandboxManager(tdir, Path(__file__).resolve().parent.parent / "slavik_bot" / "sandbox_worker.py")
+        tc40 = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
+            art=ap38, fish=None, sandbox=sbx40, settings=settings,
+            chat={"chat_id": -100401, "allow_sandbox": 1, "allow_tg_links": 1},
+            chat_id=-100401, msg_id=101, sender_id=settings.owner_id, sender_name="Owner",
+        )
+        ex40 = _TE38(tc40)
+        try:
+            code40 = """
+import os
+assert "TAVILY_API_KEY" not in os.environ, "API key leaked into sandbox env!"
+h = tavily.help()
+assert "tavily.search" in h and "tavily.extract" in h and "tavily.map" in h and "tavily.crawl" in h
+assert "tavily_api" in help_api() and "web_crawl" in help_api() and "web_map" in help_api()
+sk = read_skill("web_and_files")
+assert "tavily.search" in sk and "tavily.extract" in sk
+r_s = tavily.search("Python 3.13 release", max_results=2, include_domains=["python.org"])
+assert isinstance(r_s, dict) and (r_s.get("results") or r_s.get("error")), f"bad search: {r_s}"
+r_e = web_extract(["https://example.com"])
+assert isinstance(r_e, dict) and (r_e.get("pages") or r_e.get("error")), f"bad extract: {r_e}"
+r_m = tavily_api("map", {"url": "https://example.com", "limit": 5, "max_depth": 1})
+assert isinstance(r_m, dict) and (r_m.get("results") or r_m.get("error")), f"bad map: {r_m}"
+print(f"TAVILY_SBX_OK search_n={len(r_s.get('results') or [])} extract_n={len(r_e.get('pages') or [])} map_n={len(r_m.get('results') or [])}")
+"""
+            res40 = await sbx40.execute(
+                chat_id=-100401,
+                code=code40,
+                context={"chat_id": -100401, "sender_id": settings.owner_id, "sender_name": "Owner", "msg_id": 101},
+                rpc_handler=ex40._sandbox_rpc,
+                timeout_sec=60.0,
+                is_owner=True,
+            )
+            assert res40.get("ok"), f"v4.0 Sandbox Tavily API test failed: {res40}"
+            assert "TAVILY_SBX_OK" in res40["stdout"], f"Missing TAVILY_SBX_OK: {res40}"
+            if settings.tavily_api_key:
+                assert "search_n=0" not in res40["stdout"] and "extract_n=0" not in res40["stdout"] and "map_n=0" not in res40["stdout"], (
+                    f"Live Tavily sandbox returned 0 results: {res40['stdout']}"
+                )
+            assert tc40.used_research_in_turn is True, "Sandbox Tavily call did not mark used_research_in_turn!"
+            # Also verify legacy web_research alias still works
+            leg_ext = await ex40.execute("web_research", {"action": "extract", "urls": ["https://example.com"]})
+            assert "Example Domain" in leg_ext or "example.com" in leg_ext, f"Legacy web_research alias broke: {leg_ext[:200]}"
+            print(f"[PASS] v4.0 Pocket-DeepSeek Web Suite + Sandbox Tavily API ({res40['stdout'].strip()})!")
+        finally:
+            await sbx40.stop_all()
 
 
 if __name__ == "__main__":

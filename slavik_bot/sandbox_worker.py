@@ -137,7 +137,7 @@ class SlavikSandboxAPI:
         """Ask Slavik's auxiliary LLM for summarization, translation, JSON extraction, or sub-reasoning."""
         return str(_rpc_call("llm", prompt=prompt, model=model, temperature=float(temperature)))
 
-    # --- Web Search & Extraction ---
+    # --- Web Search & Extraction (Pocket-DeepSeek Tavily Suite + Raw API) ---
     def web_search(
         self,
         query: str,
@@ -145,8 +145,12 @@ class SlavikSandboxAPI:
         time_range: str = "",
         max_results: int = 5,
         search_depth: str = "basic",
+        include_domains: Optional[list[str]] = None,
+        exclude_domains: Optional[list[str]] = None,
+        include_images: bool = False,
+        include_raw_content: bool = False,
     ) -> dict[str, Any]:
-        """Search the web via Tavily (general or news)."""
+        """Search the web via Tavily (topic='general'|'news'|'finance', time_range='day'|'week'|'month'|'year', domain filters)."""
         return _rpc_call(
             "web_search",
             query=query,
@@ -154,7 +158,24 @@ class SlavikSandboxAPI:
             time_range=time_range,
             max_results=int(max_results),
             search_depth=search_depth,
+            include_domains=list(include_domains) if include_domains else None,
+            exclude_domains=list(exclude_domains) if exclude_domains else None,
+            include_images=bool(include_images),
+            include_raw_content=bool(include_raw_content),
         )
+
+    def tavily_api(
+        self,
+        endpoint: str,
+        payload: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Direct raw access to Tavily Web Search API ('search'|'extract'|'crawl'|'map') via secure host RPC.
+        Returns raw Tavily JSON dict (answer, results, raw_content, images, failed_results, response_time)."""
+        body: dict[str, Any] = dict(payload) if isinstance(payload, dict) else {}
+        if kwargs:
+            body.update(kwargs)
+        return _rpc_call("tavily_api", endpoint=str(endpoint), payload=body)
 
     def web_image_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
         """Search safe images on the web (returns direct URLs, titles, descriptions; NSFW filtered)."""
@@ -189,10 +210,22 @@ class SlavikSandboxAPI:
         """Safety-check (fail-closed NSFW/extremism filter) and save a web image to this chat's media vault."""
         return _rpc_call("save_web_image", url=url, title=title, tags=tags, note=note)
 
-    def web_extract(self, urls: list[str] | str) -> dict[str, Any]:
-        """Extract full markdown text from 1..5 URLs via Tavily / HTTP."""
+    def web_extract(
+        self,
+        urls: list[str] | str,
+        extract_depth: str = "basic",
+        format: str = "markdown",
+        include_images: bool = False,
+    ) -> dict[str, Any]:
+        """Extract full markdown text from 1..5 URLs via Tavily Extract (up to 8000 chars/page, bypasses JS/CF)."""
         u_list = [urls] if isinstance(urls, str) else list(urls)
-        return _rpc_call("web_extract", urls=u_list[:5])
+        return _rpc_call(
+            "web_extract",
+            urls=u_list[:5],
+            extract_depth=str(extract_depth or "basic"),
+            format=str(format or "markdown"),
+            include_images=bool(include_images),
+        )
 
     def web_digest_link(self, url: str, focus: str = "") -> str:
         """Digest a YouTube video (transcript), GitHub repo (README+meta), PDF, or article into 5 points + verdict."""
@@ -216,13 +249,29 @@ class SlavikSandboxAPI:
             code_recipe=str(code_recipe),
         )
 
-    def web_crawl(self, url: str, instructions: str = "") -> dict[str, Any]:
-        """Crawl a website section via Tavily."""
-        return _rpc_call("web_crawl", url=url, instructions=instructions)
+    def web_crawl(
+        self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 8
+    ) -> dict[str, Any]:
+        """Crawl a website section via Tavily (up to 8 pages, natural-language instructions)."""
+        return _rpc_call(
+            "web_crawl",
+            url=url,
+            instructions=instructions,
+            max_depth=int(max_depth),
+            limit=int(limit),
+        )
 
-    def web_map(self, url: str) -> dict[str, Any]:
-        """Return URL sitemap of a website via Tavily."""
-        return _rpc_call("web_map", url=url)
+    def web_map(
+        self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 40
+    ) -> dict[str, Any]:
+        """Return URL sitemap (up to 40 URLs) of a website via Tavily Map."""
+        return _rpc_call(
+            "web_map",
+            url=url,
+            instructions=instructions,
+            max_depth=int(max_depth),
+            limit=int(limit),
+        )
 
     def fetch_url(self, url: str) -> str:
         """Fetch raw cleaned text/JSON of a public URL (SSRF-guarded)."""
@@ -913,7 +962,10 @@ class SlavikSandboxAPI:
             "=== AI & Web (SSRF-safe) ===",
             "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
             "transcribe_audio(path_or_msg_id)",
-            "web_search(...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls) / web_digest_link(url, focus='')",
+            "web_search(query, topic='general'|'news'|'finance', time_range='', max_results=5, search_depth='basic'|'advanced', include_domains=None, exclude_domains=None, include_raw_content=False)",
+            "web_extract(urls, extract_depth='basic'|'advanced', format='markdown') / web_crawl(url, instructions='', max_depth=2, limit=8) / web_map(url, instructions='', max_depth=2, limit=40)",
+            "tavily_api(endpoint, payload) / tavily.search(...) / tavily.extract(...) / tavily.crawl(...) / tavily.map(...) — прямой доступ к Tavily Web Search API (сырой JSON!)",
+            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_digest_link(url, focus='')",
             "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
             "=== Полное чтение текущего чата (только CHAT_ID, вся история от #1 до сейчас!) ===",
             "chat_oldest(limit=30, after_id=0, sender='') / chat_read_history(mode='oldest'|'latest'|'range', ...) — чтение от #1 или диапазона",
@@ -942,6 +994,117 @@ class SlavikSandboxAPI:
             "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 50 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
+
+class TavilySandboxClient:
+    """First-class Tavily Web Search API client inside the isolated Python sandbox.
+    Proxies all calls securely through host-side RPC (key never enters container; SSRF & safety enforced)."""
+
+    def __init__(self, api: SlavikSandboxAPI) -> None:
+        self._api = api
+
+    def raw(self, endpoint: str, payload: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
+        """Direct POST to api.tavily.com/{endpoint} ('search'|'extract'|'crawl'|'map')."""
+        return self._api.tavily_api(endpoint, payload, **kwargs)
+
+    def search(
+        self,
+        query: str,
+        *,
+        topic: str = "general",
+        time_range: str = "",
+        max_results: int = 5,
+        search_depth: str = "basic",
+        include_answer: bool = True,
+        include_raw_content: bool = False,
+        include_images: bool = False,
+        include_domains: Optional[list[str]] = None,
+        exclude_domains: Optional[list[str]] = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Raw Tavily /search returning full JSON (answer, results[{title,url,content,raw_content,score,published_date}], images)."""
+        payload: dict[str, Any] = {
+            "query": str(query),
+            "topic": topic,
+            "max_results": int(max_results),
+            "search_depth": search_depth,
+            "include_answer": bool(include_answer),
+        }
+        if time_range:
+            payload["time_range"] = time_range
+        if include_raw_content:
+            payload["include_raw_content"] = "markdown" if include_raw_content is True else include_raw_content
+        if include_images:
+            payload["include_images"] = True
+            payload["include_image_descriptions"] = True
+        if include_domains:
+            payload["include_domains"] = list(include_domains)
+        if exclude_domains:
+            payload["exclude_domains"] = list(exclude_domains)
+        payload.update(extra)
+        return self._api.tavily_api("search", payload)
+
+    def extract(
+        self,
+        urls: list[str] | str,
+        *,
+        extract_depth: str = "basic",
+        format: str = "markdown",
+        include_images: bool = False,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Raw Tavily /extract returning full markdown pages + failed_results (1..5 URLs)."""
+        u_list = [urls] if isinstance(urls, str) else list(urls)
+        payload: dict[str, Any] = {
+            "urls": u_list[:5],
+            "extract_depth": extract_depth,
+            "format": format,
+            "include_images": bool(include_images),
+        }
+        payload.update(extra)
+        return self._api.tavily_api("extract", payload)
+
+    def crawl(
+        self,
+        url: str,
+        *,
+        instructions: str = "",
+        max_depth: int = 2,
+        limit: int = 8,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Raw Tavily /crawl across a site section (up to 8 pages)."""
+        payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
+        if instructions:
+            payload["instructions"] = str(instructions)
+        payload.update(extra)
+        return self._api.tavily_api("crawl", payload)
+
+    def map(
+        self,
+        url: str,
+        *,
+        instructions: str = "",
+        max_depth: int = 2,
+        limit: int = 40,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Raw Tavily /map returning site URLs (up to 40)."""
+        payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
+        if instructions:
+            payload["instructions"] = str(instructions)
+        payload.update(extra)
+        return self._api.tavily_api("map", payload)
+
+    def help(self) -> str:
+        return (
+            "Tavily Web Search API (встроен в песочницу поверх безопасного RPC):\n"
+            "- tavily.search(query, topic='general'|'news'|'finance', time_range='day'|'week'|'month'|'year', max_results=5, search_depth='basic'|'advanced', include_domains=[...], exclude_domains=[...], include_raw_content=False)\n"
+            "- tavily.extract(urls, extract_depth='basic'|'advanced', format='markdown')\n"
+            "- tavily.crawl(url, instructions='', max_depth=2, limit=8)\n"
+            "- tavily.map(url, instructions='', max_depth=2, limit=40)\n"
+            "- tavily.raw('search'|'extract'|'crawl'|'map', payload_dict) — сырой POST в Tavily REST API"
+        )
+
 
 def _workspace_listing() -> list[str]:
     try:
@@ -975,9 +1138,11 @@ def main() -> None:
     shell._showtraceback = _capture_tb  # type: ignore[assignment]
 
     api = SlavikSandboxAPI()
+    tavily_client = TavilySandboxClient(api)
     ns: dict[str, Any] = {
         "api": api,
         "bot": api,
+        "tavily": tavily_client,
         "WORKSPACE": str(WORKSPACE),
         "SKILLS_DIR": str(SKILLS_DIR),
         "FONT_BOLD": "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
