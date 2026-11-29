@@ -986,7 +986,7 @@ class SlavikUserbot:
                     tool_choice="none" if last_step else "auto",
                     temperature=temp,
                     reasoning_effort=effort,
-                    max_tokens=2600,
+                    max_tokens=4096,
                     session_key=f"chat_{chat_id}",
                 )
                 used_model = res.get("model") or model
