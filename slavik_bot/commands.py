@@ -14,9 +14,15 @@ from typing import Any
 
 from telethon import TelegramClient
 from telethon.tl.functions.messages import GetStickerSetRequest
-from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID, MessageMediaDocument
+from telethon.tl.types import (
+    DocumentAttributeFilename,
+    DocumentAttributeSticker,
+    InputStickerSetEmpty,
+    InputStickerSetID,
+    MessageMediaDocument,
+)
 
-from .art_pipeline import ArtPipeline
+from .art_pipeline import ArtPipeline, convert_image_to_sticker_webp
 from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
@@ -51,10 +57,12 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 • <code>/слигра подсказка</code> · <code>/слигра дальше</code> · <code>/слигра стоп</code> · <code>/слигра топ</code>
   <i>Или просто напиши: «Славик, запусти викторину про кино»</i>
 
-<b>🎨 3. Стикеры 512×512, арты, мемы и GIF</b>
-• <code>/слстикер &lt;описание&gt;</code> или <code>славик стикер &lt;описание&gt;</code> — нарисовать и вырезать <b>настоящий Telegram-стикер</b> (можно реплаем на фото/стикер как референс стиля!)
-• <code>/сларт &lt;описание&gt;</code> или <code>славик арт &lt;описание&gt;</code> — арт/мем с аватарками участников и Visual QA
-• <i>В обычной речи:</i> «сделай стикер из Николая в стиле…», «нарежь гифку из этого видео с подписью», «найди и скинь фото…» (с NSFW-фильтром)
+<b>🎨 3. Стикеры 512×512, стикерпак Славика, арты и GIF</b>
+• <code>/слстикер</code> (реплаем на фото или подписью к фото) — мгновенно сделать <b>Telegram-стикер</b> и добавить в пак Славика
+• <code>/слстикер &lt;описание&gt;</code> (можно реплаем/с фото как референс) — нарисовать и вырезать стикер 512×512 в пак Славика
+• <code>/слпак</code> — ссылка на общий стикерпак Славика · <code>/слпак добавить [эмодзи]</code> (реплаем/с фото)
+• <code>/сларт &lt;описание&gt;</code> или <code>славик арт &lt;описание&gt;</code> — арт/мем с аватарками и Visual QA
+• <i>В речи:</i> «сделай стикер из…», «нарежь гифку из видео», «найди и скинь фото…» (с NSFW-фильтром)
 
 <b>🔗 4. Разбор ссылок (YouTube / GitHub / PDF / статьи)</b>
 • Кинь ссылку и напиши «Славик, разбери вкратце» → вытянет субтитры YouTube / README GitHub / текст PDF и даст 5 тезисов + вердикт «стоит смотреть или вода».
@@ -107,6 +115,8 @@ class CommandHandler:
         started_at: float,
         on_chat_enabled=None,
         games=None,
+        media_gate=None,
+        sticker_pack=None,
     ):
         self.db = db
         self.llm = llm
@@ -119,6 +129,8 @@ class CommandHandler:
         self.started_at = started_at
         self.on_chat_enabled = on_chat_enabled
         self.games = games
+        self.media_gate = media_gate
+        self.sticker_pack = sticker_pack
         self._auto_del_tasks: set[asyncio.Task] = set()
 
     def _schedule_auto_delete(self, client: TelegramClient, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
@@ -531,6 +543,22 @@ class CommandHandler:
             return True
         return True
 
+    async def _download_visual_for_sticker(self, client: TelegramClient, msg) -> bytes:
+        """Download image bytes (or video/GIF thumbnail) from a Telegram message for instant sticker conversion."""
+        if not msg or not getattr(msg, "media", None):
+            return b""
+        size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+        mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
+        try:
+            if getattr(msg, "photo", None) or (mime.startswith("image/") and size <= 10_000_000):
+                raw = await client.download_media(msg, file=bytes)
+                return raw or b""
+            # Video / GIF / animated sticker -> preview thumbnail frame
+            raw = await client.download_media(msg, file=bytes, thumb=-1)
+            return raw or b""
+        except Exception:
+            return b""
+
     async def _run_direct_art(
         self,
         client: TelegramClient,
@@ -541,9 +569,108 @@ class CommandHandler:
         is_dm: bool,
         as_sticker: bool = False,
     ) -> bool:
-        chat = await self.db.get_chat(event.chat_id) or {"chat_id": event.chat_id, "allow_art": 1}
+        chat = await self.db.get_chat(event.chat_id) or {"chat_id": event.chat_id, "allow_art": 1, "allow_stickers": 1}
         if not chat.get("enabled") and not (is_dm and sender_id == self.settings.owner_id):
             return False
+
+        # Collect attached media on the command message itself AND/OR replied message
+        media_source_msg = None
+        ref_mids: list[int] = []
+        if getattr(event, "media", None):
+            media_source_msg = event.message
+            ref_mids.append(int(event.id))
+        if event.is_reply:
+            try:
+                rep = await event.get_reply_message()
+                if rep and getattr(rep, "media", None):
+                    if media_source_msg is None:
+                        media_source_msg = rep
+                    ref_mids.append(int(rep.id))
+            except Exception:
+                pass
+
+        # FAST PATH for /слстикер with photo attached or reply to photo/image/sticker & NO extra prompt:
+        # instantly cut out & convert the image into a real 512x512 RGBA WebP Telegram sticker!
+        if as_sticker and not art_query.strip() and media_source_msg is not None:
+            if not chat.get("allow_stickers", 1):
+                await self._send_cmd_reply(
+                    client, event.chat_id, "Стикеры в этом чате сейчас выключены",
+                    reply_to=event.id, is_dm=is_dm, parse_mode=None, auto_delete_sec=20.0,
+                )
+                return True
+            raw = await self._download_visual_for_sticker(client, media_source_msg)
+            if not raw:
+                await self._send_cmd_reply(
+                    client, event.chat_id,
+                    "Не смог достать картинку из этого сообщения — ответь <code>/слстикер</code> на фото/картинку или напиши описание: <code>/слстикер кот в шляпе</code>",
+                    reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
+                )
+                return True
+            if not chat.get("allow_nsfw", 0):
+                try:
+                    if self.media_gate is not None:
+                        await self.media_gate.assert_safe(raw, chat_id=event.chat_id, user_id=sender_id, label="cmd_sticker")
+                    else:
+                        v = await self.llm.check_image_safety(raw)
+                        if not v.get("safe"):
+                            raise PermissionError(v.get("reason") or v.get("category") or "unsafe")
+                except Exception as e:
+                    await self._send_cmd_reply(
+                        client, event.chat_id, f"Стикер заблокирован фильтром безопасности ({esc_html(public_error(e))})",
+                        reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
+                    )
+                    return True
+            try:
+                st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, raw, outline=True)
+            except Exception as e:
+                await self._send_cmd_reply(
+                    client, event.chat_id, f"Не вышло сделать стикер из этой картинки: {esc_html(public_error(e))}",
+                    reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
+                )
+                return True
+            pack_doc = None
+            if self.sticker_pack is not None and not chat.get("allow_nsfw", 0):
+                try:
+                    pres = await self.sticker_pack.add_sticker(
+                        client, st_webp, emoji="😎", description=f"Стикер от {sender_name}", convert_die_cut=False
+                    )
+                    pack_doc = pres.get("input_doc")
+                except Exception:
+                    pack_doc = None
+            if pack_doc is not None:
+                sent_id = await self.sender.send_file_safe(
+                    client, event.chat_id, pack_doc, reply_to=event.id, action="typing",
+                )
+            else:
+                bio = io.BytesIO(st_webp)
+                bio.name = "sticker.webp"
+                attrs = [
+                    DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
+                    DocumentAttributeFilename(file_name="sticker.webp"),
+                ]
+                sent_id = await self.sender.send_file_safe(
+                    client, event.chat_id, bio, reply_to=event.id, action="typing", attributes=attrs,
+                )
+            if sent_id:
+                try:
+                    me = await client.get_me()
+                    await self.db.save_message(
+                        chat_id=event.chat_id,
+                        msg_id=int(sent_id),
+                        sender_id=me.id if me else 0,
+                        sender_name=self.settings.bot_name,
+                        sender_username=(getattr(me, "username", "") or "") if me else "",
+                        reply_to_msg_id=event.id,
+                        text="",
+                        media_type="sticker",
+                        media_desc="Стикер из фото (/слстикер)",
+                        is_bot=True,
+                        max_keep=self.settings.max_stored_msgs_per_chat,
+                    )
+                except Exception:
+                    pass
+            return True
+
         if not chat.get("allow_art", 1):
             await self.sender.send_burst(
                 client, event.chat_id, "Рисование в этом чате сейчас выключено",
@@ -551,10 +678,15 @@ class CommandHandler:
             )
             return True
         if not art_query.strip():
-            cmd_lbl = "/слстикер" if as_sticker else "/сларт"
-            await self.sender.send_burst(
-                client, event.chat_id, f"Напиши, что именно сделать после {cmd_lbl}",
-                reply_to=event.id, burst_enabled=False,
+            hint = (
+                "Ответь <code>/слстикер</code> на фото (сразу вырежу стикер), прикрепи фото с подписью <code>/слстикер</code> "
+                "или укажи описание прямо в команде: <code>/слстикер кот в мафиозной шляпе</code>"
+                if as_sticker else
+                "Укажи описание прямо в команде: <code>/сларт кот-детектив в нуарном городе</code> (можно реплаем на фото)"
+            )
+            await self._send_cmd_reply(
+                client, event.chat_id, hint,
+                reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
             )
             return True
 
@@ -565,15 +697,6 @@ class CommandHandler:
                     client, event.chat_id, q.warning_text, reply_to=event.id, burst_enabled=False
                 )
             return True
-
-        ref_mids: list[int] = []
-        if event.is_reply:
-            try:
-                rep = await event.get_reply_message()
-                if rep and rep.media:
-                    ref_mids.append(int(rep.id))
-            except Exception:
-                pass
 
         ack_txt = "Ща нарисую и вырежу нормальный стикер 512×512, секунду" if as_sticker else "Ща прогоню через промпт-мастера и нарисую, секунду"
         await self._send_cmd_reply(
@@ -588,7 +711,7 @@ class CommandHandler:
             user_id=sender_id,
             user_name=sender_name,
             raw_request=art_query.strip(),
-            ref_msg_ids=ref_mids,
+            ref_msg_ids=ref_mids[:3],
             use_prompt_master=True,
             as_sticker=as_sticker,
         )
@@ -646,17 +769,32 @@ class CommandHandler:
         m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)
         if m_art:
             return await self._run_direct_art(client, event, m_art.group(1), sender_id, sender_name, is_dm, as_sticker=False)
-        m_st = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+стикер\s+(.+)$", raw, flags=re.I | re.S)
-        if m_st:
-            return await self._run_direct_art(client, event, m_st.group(1), sender_id, sender_name, is_dm, as_sticker=True)
+        m_st = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+стикер(?:\s+(.+))?$", raw, flags=re.I | re.S)
+        if m_st and ((m_st.group(1) or "").strip() or event.is_reply or getattr(event, "media", None)):
+            return await self._run_direct_art(client, event, (m_st.group(1) or "").strip(), sender_id, sender_name, is_dm, as_sticker=True)
 
-        # 2b. Natural handbook command: "славик гайд" / "славик справочник" / "славик команды"
+        # 2b. Natural handbook & sticker pack commands
         if re.fullmatch(r"(?:славик|слава|слав|slavik)[,\s]+(?:гайд|справочник|инструкция|меню|помощь|команды)[!?]*", low):
             full_guide = USER_HELP_TEXT + ("\n\n" + ADMIN_HELP_TEXT if is_owner else "")
             await self._send_cmd_reply(
                 client, event.chat_id, full_guide, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=0.0
             )
             return True
+        if re.fullmatch(r"(?:славик|слава|слав|slavik)[,\s]+(?:пак|стикерпак|стикер-?пак)[!?]*", low):
+            if self.sticker_pack is not None:
+                info = await self.sticker_pack.get_pack_info(client)
+                if info.get("pack_url"):
+                    msg_pk = (
+                        f"🎨 <b>{esc_html(info['pack_title'])}</b> ({info['count']} стик.)\n"
+                        f"👉 <a href=\"{esc_html(info['pack_url'])}\">{esc_html(info['pack_url'])}</a>\n"
+                        f"<i>Любой стикер, который я делаю через <code>/слстикер</code> или по просьбе, попадает сюда — нажимай и добавляй набор себе!</i>"
+                    )
+                else:
+                    msg_pk = "Стикерпак создастся автоматически при первом стикере через <code>/слстикер</code> или <code>/слпак добавить</code> (реплаем на фото/стикер)!"
+                await self._send_cmd_reply(
+                    client, event.chat_id, msg_pk, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=0.0
+                )
+                return True
 
         if not raw.startswith(("/", ".")):
             return False
@@ -771,6 +909,83 @@ class CommandHandler:
         if cmd in ("слстикер", "slsticker"):
             st_q = body[len(parts[0]):].strip()
             return await self._run_direct_art(client, event, st_q, sender_id, sender_name, is_dm, as_sticker=True)
+
+        # ---- Official Public Slavik Sticker Pack (/слпак) ----
+        if cmd in ("слпак", "слстикерпак", "slpack"):
+            if self.sticker_pack is None:
+                await reply_html("Менеджер стикерпака ещё не инициализирован")
+                return True
+            sub_p = args[0].lower() if args else ""
+            if sub_p in ("добавить", "add", "+", "доб"):
+                src_m = event.message if getattr(event, "media", None) else (await event.get_reply_message() if event.is_reply else None)
+                if not src_m or not getattr(src_m, "media", None):
+                    await reply_html("Ответь реплаем на фото/стикер или прикрепи картинку с подписью <code>/слпак добавить 😎</code>")
+                    return True
+                chat_r = await self.db.get_chat(chat_id) or {}
+                raw_img = await self._download_visual_for_sticker(client, src_m)
+                if not raw_img:
+                    await reply_html("Не удалось скачать картинку из этого сообщения")
+                    return True
+                if not chat_r.get("allow_nsfw", 0):
+                    try:
+                        if self.media_gate is not None:
+                            await self.media_gate.assert_safe(raw_img, chat_id=chat_id, user_id=sender_id, label="pack_add")
+                        else:
+                            v = await self.llm.check_image_safety(raw_img)
+                            if not v.get("safe"):
+                                raise PermissionError(v.get("reason") or v.get("category") or "unsafe")
+                    except Exception as e:
+                        await reply_html(f"Отклонено фильтром безопасности: {esc_html(public_error(e))}")
+                        return True
+                em = args[1] if len(args) > 1 else "😎"
+                is_already_sticker = (getattr(getattr(src_m, "file", None), "mime_type", "") or "").lower() == "image/webp"
+                try:
+                    pres = await self.sticker_pack.add_sticker(
+                        client, raw_img, emoji=em, description=f"Добавлено {sender_name}", convert_die_cut=(not is_already_sticker)
+                    )
+                except Exception as e:
+                    await reply_html(f"Не вышло добавить в стикерпак: {esc_html(public_error(e))}")
+                    return True
+                if pres.get("input_doc") is not None:
+                    await self.sender.send_file_safe(client, chat_id, pres["input_doc"], reply_to=event.id, action="typing")
+                await reply_html(
+                    f"✅ Добавил стикер в <b>{esc_html(pres['pack_title'])}</b> ({pres['count']} шт.)!\n"
+                    f"👉 <a href=\"{esc_html(pres['pack_url'])}\">{esc_html(pres['pack_url'])}</a>",
+                    auto_delete_sec=0.0,
+                )
+                return True
+
+            if sub_p in ("удалить", "удали", "del", "remove", "-"):
+                if not is_owner:
+                    await reply_html("Удалять стикеры из пака может только владелец")
+                    return True
+                rep_s = await event.get_reply_message() if event.is_reply else None
+                if not rep_s or not getattr(rep_s, "media", None):
+                    await reply_html("Ответь реплаем на стикер из пака Славика командой <code>/слпак удалить</code>")
+                    return True
+                try:
+                    dres = await self.sticker_pack.delete_sticker(client, rep_s)
+                    await reply_html("🗑 Удалил стикер из пака Славика" if dres.get("ok") else f"Ответ @Stickers: {esc_html(dres.get('reply',''))}")
+                except Exception as e:
+                    await reply_html(f"Ошибка удаления: {esc_html(public_error(e))}")
+                return True
+
+            info = await self.sticker_pack.get_pack_info(client)
+            if info.get("pack_url"):
+                await reply_html(
+                    f"🎨 <b>{esc_html(info['pack_title'])}</b> — сейчас в паке <b>{info['count']}</b> стик.\n"
+                    f"👉 <a href=\"{esc_html(info['pack_url'])}\">{esc_html(info['pack_url'])}</a>\n\n"
+                    "• Нажми на ссылку или на любой мой стикер, чтобы добавить набор себе\n"
+                    "• Все стикеры, созданные через <code>/слстикер</code> или по просьбе, попадают сюда автоматически\n"
+                    "• Добавить свою картинку/стикер в пак: реплаем <code>/слпак добавить 😎</code>",
+                    auto_delete_sec=0.0,
+                )
+            else:
+                await reply_html(
+                    "Стикерпак Славика ещё не создан — отправь любой стикер через <code>/слстикер</code> или <code>/слпак добавить</code> (реплаем на фото), и я сразу создам публичный набор!",
+                    auto_delete_sec=30.0,
+                )
+            return True
 
         # ---- Public expandable handbook (/слгайд, /слсправочник, /слпомощь) ----
         if cmd in ("слгайд", "слсправочник", "слменю", "слпомощь", "слхелп", "слкоманды", "slhelp", "slguide") or (

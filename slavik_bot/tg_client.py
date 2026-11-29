@@ -49,6 +49,7 @@ from .persona import (
 from .quotas import QuotaManager
 from .sandbox_repl import SandboxManager
 from .skills_forge import SkillsForge
+from .sticker_pack import SlavikStickerPackManager
 from .living_engine import LivingEngine
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 from .vector_memory import HybridVectorMemory
@@ -113,8 +114,9 @@ class SlavikUserbot:
         self.vec_mem = HybridVectorMemory(db, llm)
         self.games = ChatGameManager(db, llm)
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills")
+        self.sticker_pack = SlavikStickerPackManager(db)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
-        self.art = ArtPipeline(settings, db, llm, self.sender, media_gate=self.media_gate)
+        self.art = ArtPipeline(settings, db, llm, self.sender, media_gate=self.media_gate, sticker_pack=self.sticker_pack)
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
         self.living = LivingEngine(db, llm, settings.db_path.parent, settings.default_aux_model)
@@ -131,6 +133,8 @@ class SlavikUserbot:
             self.started_at,
             on_chat_enabled=lambda cid: self._spawn_bg(self.backfill_chat_history(int(cid), limit=150)),
             games=self.games,
+            media_gate=self.media_gate,
+            sticker_pack=self.sticker_pack,
         )
 
         self.client: Optional[TelegramClient] = None
@@ -1203,6 +1207,7 @@ class SlavikUserbot:
             vec_mem=self.vec_mem,
             games=self.games,
             skills_forge=self.skills_forge,
+            sticker_pack=self.sticker_pack,
             thread_id=thread_id,
             persona=persona,
         )
