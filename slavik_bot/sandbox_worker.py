@@ -215,6 +215,12 @@ class SlavikSandboxAPI:
         """React to a message in the current chat."""
         return _rpc_call("react", msg_id=int(msg_id), emoji=str(emoji))
 
+    def delete_my_message(self, msg_ids: Optional[list[int]] = None, last_n: int = 1) -> dict[str, Any]:
+        return _rpc_call("delete_my_message", msg_ids=msg_ids, last_n=int(last_n))
+
+    def send_quote(self, text: str, reply_to: Optional[int] = None, quote_text: str = "") -> dict[str, Any]:
+        return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)
+
     # --- Universal Media Vault & Living Memory ---
     def save_media(self, source: int | str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         """Save ANY chat message media (#msg_id) or /workspace file path to Slavik's permanent Media Vault."""
@@ -300,7 +306,7 @@ class SlavikSandboxAPI:
             "chat_search(query, sender='', media_filter='all', limit=20)",
             "chat_context(msg_id, before=6, after=6) / chat_semantic_search(query)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
-            "send_photo(path, caption='') / send_file(path, caption='') / send_voice(text)",
+            "send_photo(path, caption='') / send_file(path, caption='') / send_voice(text) / send_quote(text, reply_to=None, quote_text='') / delete_my_message(msg_ids=None, last_n=1)",
             "show(fig_or_path=None, caption='') — отправить текущий график/PIL-картинку/файл одной строкой",
             "ls(path='/workspace') — файлы с размерами",
             "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",

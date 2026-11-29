@@ -1303,6 +1303,24 @@ class ToolExecutor:
             mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
             return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1))}
 
+        if method == "send_quote":
+            txt = str(args.get("text") or "").strip()[:3800]
+            if not txt:
+                raise ValueError("Пустой текст сообщения")
+            self._consume_media_send()
+            rt = int(args.get("reply_to") or c.msg_id)
+            qt = str(args.get("quote_text") or "").strip()[:240]
+            payload = f"[quote #{rt}: {qt}] {txt}" if qt else txt
+            tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
+            ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
+            sent_ids = await c.sender.send_burst(
+                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=False, quote_lookup=ql,
+            )
+            if sent_ids:
+                await self._record_bot_media(sent_ids[-1], "", "", caption=txt)
+                c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_ids": sent_ids}
+
         if method == "save_media":
             return await self._do_save_media(
                 args.get("source"),
