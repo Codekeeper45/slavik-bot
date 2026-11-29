@@ -1800,6 +1800,12 @@ class SlavikUserbot:
                     reasoning_effort=effort,
                     max_tokens=4096,
                     session_key=f"chat_{chat_id}",
+                    allow_empty=bool(
+                        tctx.sent_voice_in_turn
+                        or tctx.sent_media_in_turn
+                        or tctx.replied_in_turn
+                        or tctx.sent_texts_in_turn
+                    ),
                 )
                 used_model = res.get("model") or model
                 total_pt += res["prompt_tokens"]
@@ -2018,7 +2024,14 @@ class SlavikUserbot:
                 log.info("Suppressed redundant post-voice ack chat=%s: %r", chat_id, final_text[:90])
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
                 final_text = ""
-        if not final_text and not tctx.sent_media_in_turn and not tctx.sent_ack_in_turn and not tctx.sent_texts_in_turn:
+        if (
+            not final_text
+            and not tctx.sent_media_in_turn
+            and not tctx.sent_voice_in_turn
+            and not tctx.sent_ack_in_turn
+            and not tctx.sent_texts_in_turn
+            and not tctx.replied_in_turn
+        ):
             if not err_txt:
                 try:
                     messages.append({
