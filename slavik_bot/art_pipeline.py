@@ -392,6 +392,7 @@ class ArtPipeline:
 
         # Score ALL visual candidates via opencode-go/gemini-decision-1!
         ranked: list[tuple[dict[str, Any], float]] = []
+        decision_succeeded = False
         if self.llm.settings.opencode_go_api_key:
             try:
                 labels = [c["label"] for c in candidates[:96]]
@@ -400,14 +401,15 @@ class ArtPipeline:
                     f"для запроса: «{q}»" + (f" (от участника {sender_hint})" if sender_hint else "")
                 )
                 scored, _ = await self.llm.score_chat_chunks(labels, score_q, model="gemini-decision-1", batch_size=12)
+                decision_succeeded = True
                 for idx_c, prob in scored:
                     if prob >= min_prob:
                         ranked.append((candidates[idx_c], float(prob)))
             except Exception as e:
                 log.debug("Gemini Decision ref scoring fallback: %s", e)
 
-        # Lexical fallback if Decision returned empty
-        if not ranked:
+        # Lexical fallback ONLY if Decision scoring failed or is not configured (never override a real low score!)
+        if not ranked and not decision_succeeded:
             toks = [t for t in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q.lower()) if t not in ("стикер", "арт", "сделай", "нарисуй", "стиле", "для")]
             for c in candidates:
                 low_l = c["label"].lower()
@@ -755,11 +757,19 @@ class ArtPipeline:
             + ". Otherwise set ok=true."
         )
         try:
-            txt = await self.llm.vision_describe(img_bytes, mime_type=mime, prompt=qa_prompt, model=vision_model)
+            txt = await self.llm.vision_describe(
+                img_bytes, mime_type=mime, prompt=qa_prompt, model=vision_model, allow_fallback=False
+            )
             m = re.search(r"\{.*\}", txt or "", flags=re.S)
             if m:
                 j = json.loads(m.group(0))
-                ok = bool(j.get("ok", True))
+                raw_ok = j.get("ok", True)
+                if isinstance(raw_ok, bool):
+                    ok = raw_ok
+                elif isinstance(raw_ok, str):
+                    ok = raw_ok.strip().lower() not in ("false", "0", "no", "нет")
+                else:
+                    ok = bool(raw_ok)
                 hint = str(j.get("repair_hint") or j.get("reason") or "").strip()
                 return ok, hint
         except Exception as e:
@@ -1323,19 +1333,39 @@ class ArtPipeline:
 
             pack_url = ""
             pack_title = custom_pack_title or "Стикеры Славика"
+            pack_added = 0
+            pack_err = ""
             input_docs = []
             if self.sticker_pack is not None and not allow_nsfw:
                 try:
                     bres = await self.sticker_pack.add_stickers_batch(
                         client, pack_items, custom_pack_title=custom_pack_title, convert_die_cut=False
                     )
-                    pack_url = bres.get("pack_url") or ""
-                    pack_title = bres.get("pack_title") or pack_title
-                    input_docs = bres.get("input_docs") or []
+                    if bres.get("ok") and int(bres.get("added_count") or 0) > 0 and bres.get("input_docs"):
+                        pack_url = bres.get("pack_url") or ""
+                        pack_title = bres.get("pack_title") or pack_title
+                        pack_added = int(bres.get("added_count") or 0)
+                        input_docs = bres.get("input_docs") or []
                 except Exception as pe:
-                    log.warning("Batch upload to @Stickers failed (sending standalone webps): %s", pe)
+                    pack_err = str(pe)
+                    log.warning("Batch upload to @Stickers (custom_title=%r) failed: %s", custom_pack_title, pe)
+                    if custom_pack_title:
+                        # Automatic fallback: append the set to Slavik's verified main official pack instead of failing!
+                        try:
+                            bres2 = await self.sticker_pack.add_stickers_batch(
+                                client, pack_items, custom_pack_title="", convert_die_cut=False
+                            )
+                            if bres2.get("ok") and int(bres2.get("added_count") or 0) > 0 and bres2.get("input_docs"):
+                                pack_url = bres2.get("pack_url") or ""
+                                pack_title = bres2.get("pack_title") or "Стикеры Славика"
+                                pack_added = int(bres2.get("added_count") or 0)
+                                input_docs = bres2.get("input_docs") or []
+                                pack_err = ""
+                        except Exception as pe2:
+                            pack_err = str(pe2)
+                            log.warning("Fallback upload to main Slavik pack also failed (sending standalone webps): %s", pe2)
 
-            # Send up to 3 preview stickers from the pack so the chat isn't flooded + link to the full set!
+            # Send up to 3 preview stickers from the pack so the chat isn't flooded + truthful status!
             sent_ids: list[int] = []
             preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
             for i in range(preview_n):
@@ -1356,15 +1386,27 @@ class ArtPipeline:
                 if sid:
                     sent_ids.append(int(sid))
 
-            summary_msg = (
-                f"🎨 Готово! Нарисовал и нарезал сет из <b>{len(sliced_webps)} стикеров</b> в едином стиле"
-                + (
-                    f" и залил все в <b>{_html.escape(pack_title)}</b>:\n"
-                    f"👉 <a href=\"{_html.escape(pack_url)}\">{_html.escape(pack_url)}</a>"
-                    if pack_url else "!"
+            allow_links = bool(chat.get("allow_tg_links", 1))
+            if pack_url and pack_added > 0 and input_docs:
+                link_part = (
+                    f":\n👉 <a href=\"{_html.escape(pack_url)}\">{_html.escape(pack_url)}</a>"
+                    if allow_links else
+                    f" (нажми прямо на любой стикер выше, чтобы открыть пак <b>{_html.escape(pack_title)}</b>!)"
                 )
+                summary_msg = (
+                    f"🎨 Готово! Нарисовал и нарезал сет из <b>{len(sliced_webps)} стикеров</b> в едином стиле "
+                    f"и реально залил <b>{pack_added} шт.</b> в <b>{_html.escape(pack_title)}</b>{link_part}"
+                )
+            else:
+                reason_tail = f" ({_html.escape(pack_err[:120])})" if pack_err else ""
+                summary_msg = (
+                    f"🎨 Нарисовал и нарезал <b>{len(sliced_webps)} стикеров</b> (кинул файлами выше), "
+                    f"но залить их в официальный пак Telegram сейчас не вышло{reason_tail}"
+                )
+            sum_ids = await self.sender.send_burst(
+                client, job.chat_id, summary_msg, reply_to=reply_to_msg_id,
+                burst_enabled=False, parse_mode="html", allow_tg_links=allow_links,
             )
-            sum_ids = await self.sender.send_burst(client, job.chat_id, summary_msg, reply_to=reply_to_msg_id, burst_enabled=False, parse_mode="html")
             try:
                 me = await client.get_me()
                 me_id = me.id if me else 0

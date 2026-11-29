@@ -68,7 +68,8 @@ class QuotaManager:
         active_users = await self.db.count_active_users_in_window(chat_id, now - 5 * 3600)
         threshold = int(chat.get("dynamic_active_users_threshold") or 4)
         cb = await self.db.get_chat_budget_daily(day, chat_id)
-        chat_cap = int(chat.get("daily_msg_limit") or 0) + int(cb.get("extra_msg") or 0)
+        raw_chat_msg = int(chat.get("daily_msg_limit") or 0)
+        chat_cap = (raw_chat_msg + int(cb.get("extra_msg") or 0)) if raw_chat_msg > 0 else 0
         budget_pct = int((cb["msg_used"] / chat_cap) * 100) if chat_cap > 0 else 0
         pct_threshold = int(chat.get("dynamic_chat_budget_pct") or 55)
         active = (active_users >= threshold) or (chat_cap > 0 and budget_pct >= pct_threshold)
@@ -82,8 +83,10 @@ class QuotaManager:
         bonus_art: int,
         dynamic_active: bool,
     ) -> tuple[int, int, int]:
-        base_msg = int((chat or {}).get("user_daily_msg_limit") or 10)
-        base_art = int((chat or {}).get("user_daily_art_limit") or 2)
+        raw_m = (chat or {}).get("user_daily_msg_limit")
+        raw_a = (chat or {}).get("user_daily_art_limit")
+        base_msg = 10 if raw_m is None else max(0, int(raw_m))
+        base_art = 2 if raw_a is None else max(0, int(raw_a))
         eff_tier = "free" if (dynamic_active and tier != "free") else tier
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
 
@@ -285,19 +288,20 @@ class QuotaManager:
         rows = await self.db.get_top_daily_users(day, chat_id, limit=50)
         out = []
         for r in rows:
+            eff_tier, eff_bm, eff_ba, _ = await self.get_effective_tier(chat_id, int(r["user_id"]))
             d_cap, _, a_cap = self.compute_user_caps(
-                chat, r["tier"], int(r["bonus_msg"]), int(r["bonus_art"]), dyn_active
+                chat, eff_tier, eff_bm, eff_ba, dyn_active
             )
             rem = max(0, d_cap - int(r["msg_used"]))
             out.append({
                 "user_id": r["user_id"],
                 "name": r["name"],
                 "username": r["username"],
-                "tier": r["tier"],
+                "tier": eff_tier,
                 "msg_used": r["msg_used"],
                 "art_used": r["art_used"],
-                "bonus_msg": r["bonus_msg"],
-                "bonus_art": r["bonus_art"],
+                "bonus_msg": eff_bm,
+                "bonus_art": eff_ba,
                 "total_available": d_cap,
                 "remaining": rem,
                 "art_available": a_cap,

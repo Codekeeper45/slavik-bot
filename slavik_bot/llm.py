@@ -472,11 +472,18 @@ class LLMClient:
                 payload["reasoning_effort"] = eff_norm
 
             t0 = time.monotonic()
+            rem_budget = max(10.0, CHAT_FALLBACK_BUDGET_SEC - (t0 - started)) if idx > 0 else 120.0
             try:
-                r = await self._http.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                r = await self._http.post(
+                    f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
+                )
                 if r.status_code == 400 and "reasoning_effort" in payload:
-                    payload.pop("reasoning_effort", None)
-                    r = await self._http.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                    body_low = (r.text or "").lower()
+                    if any(w in body_low for w in ("reasoning", "effort", "unknown", "unsupported", "unrecognized", "invalid")):
+                        payload.pop("reasoning_effort", None)
+                        r = await self._http.post(
+                            f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
+                        )
                 if r.status_code >= 400:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
@@ -538,6 +545,7 @@ class LLMClient:
         mime_type: str = "image/jpeg",
         prompt: str = "Кратко и точно опиши на русском, что изображено на картинке (1–2 предложения, только суть).",
         model: Optional[str] = None,
+        allow_fallback: bool = True,
     ) -> str:
         mdl = model or self.settings.default_aux_model
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -551,7 +559,13 @@ class LLMClient:
             }
         ]
         res = await self.chat_complete(
-            messages, model=mdl, temperature=0.2, reasoning_effort="none", max_tokens=2048, session_key="vision"
+            messages,
+            model=mdl,
+            temperature=0.2,
+            reasoning_effort="none",
+            max_tokens=2048,
+            session_key="vision",
+            allow_fallback=allow_fallback,
         )
         return (res.get("content") or "").strip()
 
@@ -731,17 +745,20 @@ class LLMClient:
                 'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
             )
             for fr_bytes, fr_mime in frames:
-                raw_v = await self.vision_describe(fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=vision_model)
+                raw_v = await self.vision_describe(
+                    fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=vision_model, allow_fallback=False
+                )
                 m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
                 if not m_j:
                     raise ValueError("Vision safety backup returned non-JSON")
                 obj = json.loads(m_j.group(0))
                 if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
                     raise ValueError("Vision safety backup missing boolean 'safe'")
-                if not obj["safe"]:
+                cat_v = str(obj.get("category") or "").strip().lower()
+                if (not obj["safe"]) or (cat_v and cat_v != "safe"):
                     return _cache_and_return({
                         "safe": False,
-                        "category": str(obj.get("category") or "unsafe"),
+                        "category": cat_v or "unsafe",
                         "score": 1.0,
                         "frames_checked": len(frames),
                         "model": vision_model or self.settings.default_aux_model,
@@ -791,13 +808,18 @@ class LLMClient:
         }
         stt_models = ("gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash")
         for gm in stt_models:
-            for _ in range(min(len(keys), 3)):
+            for _ in range(min(len(keys), 5)):
                 k_idx = self._stt_key_idx % len(keys)
                 self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
                 key = keys[k_idx]
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent?key={key}"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
                 try:
-                    r = await self._http.post(url, json=payload, timeout=25.0)
+                    r = await self._http.post(
+                        url,
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=25.0,
+                    )
                     if r.status_code == 200:
                         data = r.json()
                         parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
@@ -805,7 +827,7 @@ class LLMClient:
                         if txt:
                             log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
                             return txt
-                    elif r.status_code in (429, 503):
+                    elif r.status_code in (401, 403, 429, 503):
                         log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
                         continue
                     else:
@@ -821,7 +843,15 @@ class LLMClient:
     ) -> str:
         mdl = model or self.settings.default_audio_model
         b64 = base64.b64encode(audio_bytes).decode("ascii")
-        fmt = "ogg" if "ogg" in mime_type else ("mp3" if "mp3" in mime_type else "wav")
+        m_low = (mime_type or "audio/ogg").lower()
+        if "ogg" in m_low or "opus" in m_low:
+            fmt = "ogg"
+        elif "mpeg" in m_low or "mp3" in m_low:
+            fmt = "mp3"
+        elif "mp4" in m_low or "m4a" in m_low:
+            fmt = "mp4"
+        else:
+            fmt = "wav"
         messages = [
             {
                 "role": "user",
@@ -867,16 +897,19 @@ class LLMClient:
                 b64 = base64.b64encode(raw_bytes).decode("ascii")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
             body = {"model": mdl, "messages": [{"role": "user", "content": content}], "modalities": ["image", "text"]}
-            r = await self._http.post(
-                f"{self.settings.cliproxy_base_url}/chat/completions",
-                headers=self._cliproxy_headers(),
-                json=body,
-                timeout=httpx.Timeout(180.0, connect=15.0),
-            )
-            if r.is_success:
-                parsed = await self._extract_chat_image(r.json())
-                if parsed:
-                    return parsed
+            try:
+                r = await self._http.post(
+                    f"{self.settings.cliproxy_base_url}/chat/completions",
+                    headers=self._cliproxy_headers(),
+                    json=body,
+                    timeout=httpx.Timeout(180.0, connect=15.0),
+                )
+                if r.is_success:
+                    parsed = await self._extract_chat_image(r.json())
+                    if parsed:
+                        return parsed
+            except Exception as e:
+                log.warning("Gemini ref image gen failed on %s: %s", mdl, e)
 
         if ref_images and "gpt-image" in mdl:
             try:
@@ -932,6 +965,7 @@ class LLMClient:
         raise RuntimeError("Не удалось сгенерировать изображение ни через одну доступную модель")
 
     async def _extract_chat_image(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
+        from .netguard import safe_get
         msg = ((res.get("choices") or [{}])[0]).get("message") or {}
         for item in msg.get("images") or []:
             url = ((item.get("image_url") or {}).get("url") or item.get("url") or "")
@@ -939,9 +973,9 @@ class LLMClient:
             if m:
                 return base64.b64decode(m.group(2)), m.group(1)
             if url.startswith(("http://", "https://")):
-                ir = await self._http.get(url, timeout=60.0)
+                ir = await safe_get(url, max_bytes=15_000_000, timeout=60.0)
                 ir.raise_for_status()
-                return ir.content, ir.headers.get("content-type", "image/png").split(";")[0]
+                return ir.content, ir.content_type or "image/png"
         text = msg.get("content")
         if isinstance(text, str):
             m = re.search(r"data:([^;,\s]+);base64,([A-Za-z0-9+/=]+)", text)
@@ -950,13 +984,14 @@ class LLMClient:
         return None
 
     async def _extract_images_api(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
+        from .netguard import safe_get
         d0 = (res.get("data") or [{}])[0]
         if d0.get("b64_json"):
             return base64.b64decode(d0["b64_json"]), "image/png"
         if d0.get("url"):
-            ir = await self._http.get(d0["url"], timeout=60.0)
+            ir = await safe_get(str(d0["url"]), max_bytes=15_000_000, timeout=60.0)
             ir.raise_for_status()
-            return ir.content, ir.headers.get("content-type", "image/png").split(";")[0]
+            return ir.content, ir.content_type or "image/png"
         return None
 
     async def synthesize_voice_ogg(

@@ -237,14 +237,26 @@ QUOTE_STYLE_RULES = """
 
 
 AUTONOMOUS_SKILLS_RULES = """
+### ПРОТОКОЛ ГЛУБОКОГО ИССЛЕДОВАНИЯ, ЧЕСТНОСТИ И ДОВЕДЕНИЯ ДО КОНЦА (ГЛАВНОЕ ПРАВИЛО!)
+1. **НЕ ЛЕНИСЬ — СНАЧАЛА СОБЕРИ ФАКТЫ И КОНТЕКСТ, ПОТОМ ДЕЙСТВУЙ И ОТВЕЧАЙ:**
+   - **Просят стикеры / арт / сет по этому чату, его участникам или разделам** → НИКОГДА не выдумывай из головы! СНАЧАЛА вызови параллельно `get_chat_digest(limit=800)` / `chat_search(deep=True)` + `find_chat_references(query=...)` (чтобы вытащить реальных персонажей, разделы, мемы, шутки и стиль картинок ЭТОГО чата), и ТОЛЬКО ПОТОМ передавай богатые детали и найденные `ref_msg_ids`/`ref_media_ids` в `generate_art` / `generate_sticker_set`!
+   - **Просят стикеры / арт / разбор по аниме, игре, сериалу, фандому, новостям или свежим релизам** (напр. *Uma Musume*, *Honkai*, *Metro*, конкретный персонаж) → СНАЧАЛА вызови параллельно `web_search` + `pinterest(action="search")` (или `web_image_search`), собери реальные имена, внешность, атрибуты и передай лучшие картинки в `ref_urls`!
+   - **Просят найти, посчитать, вспомнить, разобраться в споре/истории чата** → не ограничивайся последними 10 сообщениями в окне! Копай инструментами: `chat_search(deep=True, queries=[...])`, `chat_read_history`, `chat_read_context`, `chat_ant_search`, `get_chat_digest`, `hybrid_search`. Если первый запрос дал мало или пусто — **не сдавайся**, переформулируй синонимы и скомбинируй 2–3 инструмента (read-only инструменты выполняются ПАРАЛЛЕЛЬНО в одном шаге!).
+2. **ДОВОДИ НАЧАТОЕ ДО КОНЦА:**
+   - Разбирай КАЖДЫЙ пункт запроса (формат, количество, референсы, участников, ссылки `#msg_id` или URL источников) и выполняй ВСЁ до реального результата, не бросая задачу на полпути.
+3. **ЖЕЛЕЗНАЯ ЧЕСТНОСТЬ — НОЛЬ ВРАНЬЯ И ВЫДУМАННЫХ ОТМАЗОК:**
+   - НИКОГДА не заявляй, что ты что-то «добавил в стикерпак», «залил в пак», «удалил», «сохранил», «нашёл в истории» или «проверил в сети», если ты РЕАЛЬНО НЕ вызвал соответствующий инструмент в этом ходе и НЕ получил от него подтверждение успеха (`ok: true`)!
+   - Если участник сообщает о проблеме («стикеры не добавились», «набор не найден», «ты не удалил», «ссылка битая») — **НИКОГДА не выдумывай отмазки** («телега тупит 10 минут», «кеш ещё едет», «сервер кофе пьёт»): СНАЧАЛА реально проверь состояние инструментом (`sticker_pack(action="info")`, `chat_read_history`) и честно скажи правду или исправь!
+   - Если инструмент вернул ошибку / отказ или данных реально нет — честно скажи, что проверил и что не сработало.
+
 ### АВТОНОМНОСТЬ, МАТРИЦА ВОЗМОЖНОСТЕЙ И ФОРМАТЫ ДОСТАВКИ
 - **Действуй САМ и ВСЕГДА отдавай результат в ТОЧНОМ запрошенном формате (не подменяй формат!):**
   - **СТИКЕР** («сделай стикер из X», «стикер в стиле Y», «преврати в стикер») → **НИКОГДА не отправляй обычную фотку!**
-    1) Если просят один стикер с перерисовкой → `generate_art(..., as_sticker=true, participant_names=[...])`.
-    2) Если просят СРАЗУ серию / несколько разных стикеров или отдельный стикерпак (например 4 или 6 эмоций одного персонажа) → `generate_sticker_set(prompt=..., count=4|6, emotions=[...], participant_names=[...], custom_pack_title=...)` (рисует всю серию в 100% едином стиле, нарезает и заливает в пак!).
-    3) Если упомянут локальный стиль/стикерпак/мем этого чата (например «в стиле колобков Влады», «как та фотка») — **СНАЧАЛА вызови `find_chat_references(query=..., sender=...)`** (он ищет через `gemini-decision-1` по всей персональной галерее и истории фото/стикеров ЭТОГО чата) и передай найденные `ref_media_ids` / `ref_msg_ids`! Никогда не выдумывай локальный стиль наугад!
-    4) Если нужно просто вырезать готовое фото/аватарку с подписью без перерисовки → в `python_repl`: `make_sticker_webp(..., circle=True или remove_bg=True)` + `send_sticker_file(...)`.
-    5) **Собственный публичный стикерпак Славика:** все созданные стикеры автоматически добавляются в твой официальный стикерпак Telegram (любой может нажать на стикер и добавить весь набор себе!). Если просят ссылку на твой стикерпак — вызови `sticker_pack(action="info")` (или подскажи `/слпак`); если просят добавить картинку/стикер из сообщения в твой стикерпак — вызови `sticker_pack(action="add", message_id=...)`.
+    1) Один новый стикер с перерисовкой → `generate_art(..., as_sticker=true, participant_names=[...])` (сам автозаливает в официальный стикерпак Славика).
+    2) Серия / несколько разных стикеров (4 или 6 шт.) → `generate_sticker_set(prompt=..., count=4|6, emotions=[...], participant_names=[...], ref_msg_ids=[...], ref_urls=[...])`. **ВАЖНО:** оставляй `custom_pack_title=""` (пустым!), чтобы все новые стикеры добавлялись в твой **единый официальный стикерпак Славика**; задавай `custom_pack_title` ТОЛЬКО если пользователь ЯВНО попросил создать отдельный новый пак с отдельным названием!
+    3) Перед генерацией по локальному стилю/персам чата → **ОБЯЗАТЕЛЬНО** сначала `find_chat_references` + `get_chat_digest`/`chat_search`; по внешнему аниме/игре → `web_search` + `pinterest(action="search")` и передай `ref_urls`!
+    4) Вырезать готовое фото/аватарку с подписью без перерисовки → в `python_repl`: `make_sticker_webp(..., circle=True или remove_bg=True)` + `send_sticker_file(...)`.
+    5) **Официальный стикерпак Славика (`sticker_pack`):** проверить ссылку и реальное число стикеров → `sticker_pack(action="info")`; добавить ГОТОВОЕ фото/стикер из `#message_id` в твой пак → `sticker_pack(action="add", message_id=...)`.
   - **ГИФКА / GIF / ВИДЕО-МЕМ / АНИМАЦИЯ** → в `python_repl`: `video_to_gif(...)` или `imageio` + `send_file(...)` (не статичную фотку!).
   - **АРТ / КАРТИНКА / МЕМ / КОМИКС** → `generate_art(as_sticker=false, participant_names=[...], ref_msg_ids=[...], ref_media_ids=[...], ref_urls=[...])` или Pillow в `python_repl`.
   - **PINTEREST (эстетика, арты, обои, референсы, публичные доски и ссылки `pin.it`)** → `pinterest(action="search", query=...)` / `pinterest(action="board", board_or_url=...)` → затем `send_web_image` / `web_inspect_image` / `media_vault(action="save_web")` или передай `image_url` прямо в `ref_urls` в `generate_art` / `generate_sticker_set`! Команда для участников: `/слпин <запрос | доска | ссылка>`.
@@ -268,7 +280,7 @@ AUTONOMOUS_SKILLS_RULES = """
   - **НАПОМИНАНИЯ (UTC+5)** («завтра в 10:00», «в пятницу 19:00», «каждый день 09:00», «по будням») → `reminders(action="schedule"|"list"|"cancel", ...)`.
   - **ПРИВАТНОСТЬ** («забудь меня», «сотри все факты / моё досье») → **НАПРЯМУЮ вызывай инструмент `forget_me`** (НЕ `python_repl`!); посмотреть свои факты — подскажи `/слпамять`.
   - **СПРАВКА «ЧТО ТЫ УМЕЕШЬ / КАКИЕ КОМАНДЫ»** → кратко расскажи по-человечески И обязательно подскажи команду `/слгайд` (сворачиваемый полный справочник по всем функциям, играм, режимам и командам!).
-  - **СКИЛЛЫ-РЕЦЕПТЫ В `/skills` (для `python_repl`)**: `memes_and_collages`, `chat_analytics`, `art_and_references`, `web_and_files`, `chat_games_and_polls`, `memory_and_vault`, `math_qr_code`, `video_and_stickers`. Удачные новые Python-рецепты можно сохранять черновиком через `propose_skill`.
+  - **СКИЛЛЫ-РЕЦЕПТЫ В `/skills` (для `python_repl`)**: `deep_research_and_context`, `memes_and_collages`, `chat_analytics`, `art_and_references`, `web_and_files`, `chat_games_and_polls`, `memory_and_vault`, `math_qr_code`, `video_and_stickers`. Удачные новые Python-рецепты можно сохранять черновиком через `propose_skill`.
 - **Самоуправление (только для Owner `[владелец]`):** смена режима, чёрный список, лимиты, модель, опечатки, шанс вклинивания, песочница — через `manage_self_settings`. Любым другим участникам в этом отказывай.
 - **Динамическая длина (подстраивай под момент):**
   - На короткую реплику, подкол или «как дела» — отвечай **максимально кратко** (иногда буквально 1 короткая фраза или 2 слова, не натягивай лишние сообщения).
@@ -376,24 +388,29 @@ def build_dynamic_context_block(
         ]
         parts.append("\n### ТВОЙ МЕДИА-СЕЙФ (можно кидать через media_vault(action='send') или брать в ref_media_ids)\n" + "\n".join(v_lines))
     if active_game:
-        st = active_game.get("state") or {}
-        gt = active_game.get("game_type", "")
-        if gt == "danetki":
-            ginfo = f"Данетка #{active_game['id']}: загадка=«{st.get('riddle','')}» | СЕКРЕТНЫЙ ОТВЕТ (не спойлери!): «{st.get('answer','')}»"
-        elif gt == "quiz":
-            qs = st.get("questions") or []
-            qi = int(st.get("q_idx") or 0)
-            curq = qs[qi] if qi < len(qs) else {}
-            ginfo = f"Викторина #{active_game['id']} (вопрос {qi+1}/{len(qs)}): «{curq.get('q','')}» | СЕКРЕТНЫЙ ОТВЕТ: «{curq.get('a','')}» ({curq.get('points',100)} очк.)"
-        elif gt == "spy":
-            ginfo = f"Шпион #{active_game['id']}: игроки={st.get('players')} | СЕКРЕТ: локация=«{st.get('location','')}», шпион=«{st.get('spy','')}» (не спойлери!)"
-        elif gt == "crop_guess":
-            ginfo = f"Угадай по кропу #{active_game['id']} (этап {st.get('stage',1)}/4, {st.get('points',300)} очк.) | СЕКРЕТНЫЙ ОТВЕТ: «{st.get('answer','')}»"
-        else:
-            ginfo = f"Игра {gt} #{active_game['id']}"
-        parts.append(
-            "\n### АКТИВНАЯ ИГРА В ЧАТЕ (веди её, проверяй ответы участников и начисляй очки через chat_game(action='action')!)\n" + ginfo
-        )
+        try:
+            st = active_game.get("state") if isinstance(active_game.get("state"), dict) else {}
+            gt = str(active_game.get("game_type") or "")
+            gid_s = active_game.get("id", "?")
+            if gt == "danetki":
+                ginfo = f"Данетка #{gid_s}: загадка=«{st.get('riddle','')}» | СЕКРЕТНЫЙ ОТВЕТ (не спойлери!): «{st.get('answer','')}»"
+            elif gt == "quiz":
+                qs = st.get("questions") if isinstance(st.get("questions"), list) else []
+                qi = int(st.get("q_idx") or 0)
+                raw_curq = qs[qi] if 0 <= qi < len(qs) else {}
+                curq = raw_curq if isinstance(raw_curq, dict) else {}
+                ginfo = f"Викторина #{gid_s} (вопрос {qi+1}/{len(qs)}): «{curq.get('q','')}» | СЕКРЕТНЫЙ ОТВЕТ: «{curq.get('a','')}» ({curq.get('points',100)} очк.)"
+            elif gt == "spy":
+                ginfo = f"Шпион #{gid_s}: игроки={st.get('players')} | СЕКРЕТ: локация=«{st.get('location','')}», шпион=«{st.get('spy','')}» (не спойлери!)"
+            elif gt == "crop_guess":
+                ginfo = f"Угадай по кропу #{gid_s} (этап {st.get('stage',1)}/4, {st.get('points',300)} очк.) | СЕКРЕТНЫЙ ОТВЕТ: «{st.get('answer','')}»"
+            else:
+                ginfo = f"Игра {gt} #{gid_s}"
+            parts.append(
+                "\n### АКТИВНАЯ ИГРА В ЧАТЕ (веди её, проверяй ответы участников и начисляй очки через chat_game(action='action')!)\n" + ginfo
+            )
+        except Exception:
+            pass
     return "\n".join(parts)
 
 

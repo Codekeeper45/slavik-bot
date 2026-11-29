@@ -39,7 +39,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html
+from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from .config import Settings
 from .db import Database
 from .diagnostics import parse_natural_when
@@ -53,6 +53,7 @@ from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocke
 from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 from .quotas import QuotaManager, today_str
 from .sandbox_repl import SandboxManager
+from .telemetry import emit_event
 from .vector_memory import HybridVectorMemory
 
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -65,7 +66,8 @@ MAX_FILE_BYTES = 25_000_000
 MAX_MEDIA_SENDS_PER_TURN = 4  # direct tools + sandbox RPC combined (anti-flood in public chats)
 MAX_VAULT_BYTES_PER_CHAT = 150 * 1024 * 1024  # 150 MB per-chat media vault quota
 MAX_VAULT_ITEMS_PER_CHAT = 150
-_REDOS_NESTED_Q_RE = re.compile(r"\([^)]*[+*?|][^)]*\)[+*?{]|\\[1-9]")
+_REDOS_NESTED_Q_RE = re.compile(r"\([^)]*(?:[+*?|]|\{\d*,?\d*\})[^)]*\)(?:[+*?]|\{\d*,?\d*\})|\\[1-9]")
+_REDOS_UNBOUNDED_Q_RE = re.compile(r"(?<!\\)(?:[+*]|\{\d+,\})")
 MAX_TOOL_OUTPUT_CHARS = 12000
 _SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9._-]")
 _SECRET_HINT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)[^\s'\"]*", re.I)
@@ -121,21 +123,45 @@ def safe_read_workspace(path: Path, max_bytes: int = MAX_FILE_BYTES, root: Optio
         os.close(fd)
 
 
-def safe_write_workspace(path: Path, data: bytes) -> None:
-    """Write into the sandbox workspace refusing to follow a planted symlink."""
+def safe_write_workspace(path: Path, data: bytes, *, root: Optional[Path] = None) -> None:
+    """Atomically write into the sandbox workspace via a fresh O_CREAT|O_EXCL|O_NOFOLLOW temp file + os.replace().
+    Eliminates FIFO blocking hangs AND symlink/parent-swap overwrites."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if root is not None:
+        root_r = Path(root).resolve()
+        parent_r = parent.resolve()
+        if parent_r != root_r and root_r not in parent_r.parents:
+            raise ValueError("Путь записи выходит за пределы /workspace")
+    tmp_path = parent / f".tmp_{uuid.uuid4().hex[:12]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o644)
     try:
-        if path.is_symlink():
-            path.unlink()
-    except OSError:
-        pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    try:
+        if root is not None:
+            real = Path(os.path.realpath(f"/proc/self/fd/{fd}"))
+            root_r = Path(root).resolve()
+            if real != root_r and root_r not in real.parents:
+                raise ValueError("Путь записи выходит за пределы /workspace")
         view = memoryview(data)
         while view:
             n = os.write(fd, view)
             view = view[n:]
-    finally:
+    except BaseException:
         os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _msg_file_size(msg) -> int:
@@ -192,14 +218,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "Фоновая генерация арта/мема ИЛИ настоящего Telegram-стикера (512x512 прозрачный WebP) с аватарками участников, фандом-БД, референсами чата/сейфа/веба и Visual QA. "
-                "Если просят СТИКЕР — ОБЯЗАТЕЛЬНО as_sticker=true! Передавай participant_names (можно по-русски) когда упоминают участников. "
-                "Если упомянут локальный стиль/стикерпак чата — сначала найди образец через find_chat_references и передай ref_media_ids / ref_msg_ids."
+                "Фоновая генерация арта/мема ИЛИ 1 Telegram-стикера (as_sticker=true → 512x512 WebP + автодобавление в официальный пак Славика). "
+                "ДО вызова: для локального стиля/персов чата найди референсы через find_chat_references / chat_search; для аниме/игр — web_search + pinterest и передай ref_urls. "
+                "Передавай participant_names для аватарок участников."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Описание сцены/арта/стикера."},
+                    "prompt": {"type": "string", "description": "Детальное описание сцены/персонажа/стиля."},
                     "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, когда просят СТИКЕР.", "default": False},
                     "sticker_emoji": {"type": "string", "description": "Эмодзи стикера (по умолчанию '😎')."},
                     "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для аватарок."},
@@ -217,21 +243,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "Сгенерировать серию из 4 (2x2) или 6 (3x2) разных стикеров ОДНОГО персонажа в едином стиле за 1 проход, "
-                "нарезать в 512x512 WebP и залить в стикерпак Славика (или новый пак при custom_pack_title)."
+                "Фоново сгенерировать серию из 4 (2x2) или 6 (3x2) стикеров в едином стиле, нарезать в 512x512 WebP и РЕАЛЬНО залить в официальный стикерпак Славика (с проверкой через Telegram API). "
+                "ОБЯЗАТЕЛЬНО ДО вызова собери реальный контекст и референсы: по чату/разделам — get_chat_digest + find_chat_references; по аниме/играм/фандомам — web_search + pinterest и передай ref_urls! "
+                "Оставляй custom_pack_title ПУСТЫМ, чтобы добавлять в основной пак Славика (задавай ТОЛЬКО если явно просят отдельный новый пак)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Персонаж, стиль и тема сета."},
+                    "prompt": {"type": "string", "description": "Персонажи, детали внешности, мемы, стиль и тема сета (на основе собранных фактов!)."},
                     "count": {"type": "integer", "enum": [4, 6], "default": 4},
-                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Список эмоций/поз."},
+                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Список эмоций/сцен для каждого стикера."},
                     "participant_names": {"type": "array", "items": {"type": "string"}},
                     "include_sender_avatar": {"type": "boolean", "default": False},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "custom_pack_title": {"type": "string", "description": "Название нового отдельного стикерпака (пусто = общий пак Славика)."},
+                    "custom_pack_title": {"type": "string", "description": "Пусто = добавить в основной официальный пак Славика (рекомендуется!). Задавать ТОЛЬКО если явно просят создать отдельный новый пак."},
                 },
                 "required": ["prompt"],
             },
@@ -349,7 +376,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sticker_pack",
-            "description": "Собственный публичный стикерпак Славика: action='info' (ссылка t.me/addstickers/... и кол-во) или action='add' (добавить фото/стикер из #message_id в пак и отправить в чат).",
+            "description": (
+                "Официальный публичный стикерпак Славика: "
+                "action='info' (проверить реальную ссылку t.me/addstickers/... и точное число стикеров в Telegram!), "
+                "action='add' (взять ГОТОВОЕ фото/стикер из #message_id, сконвертировать и добавить в пак). "
+                "Для рисования новых стикеров используй generate_art(as_sticker=true) или generate_sticker_set."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -401,12 +433,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "Удалить СВОИ собственные сообщения Славика в текущем чате (по msg_ids, last_n или текстовому query). Чужие не трогает.",
+            "description": (
+                "Удалить СВОИ собственные сообщения Славика в текущем чате (чужие не трогает). "
+                "ВАЖНО: если просят «удали последние N сообщений» (напр. 2 последних) — передавай ТОЛЬКО last_n=N (НЕ передавай msg_ids вручную, чтобы захватить все реальные пузыри в Telegram, включая реплаи!). "
+                "msg_ids передавай только если пользователь указал конкретные номера #id."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "msg_ids": {"type": "array", "items": {"type": "integer"}},
-                    "last_n": {"type": "integer", "default": 1},
+                    "msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "Только конкретные #id, если названы явно."},
+                    "last_n": {"type": "integer", "default": 1, "description": "Сколько последних своих реальных сообщений удалить (1..10)."},
                     "query": {"type": "string", "description": "Поиск среди недавних своих сообщений по теме/тексту."},
                 },
             },
@@ -831,6 +867,8 @@ class ToolContext:
     is_dm: bool = False
     sent_media_in_turn: bool = False
     sent_voice_in_turn: bool = False
+    replied_in_turn: bool = False
+    replied_to_trigger_in_turn: bool = False
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
@@ -845,9 +883,13 @@ class ToolContext:
     sticker_pack: Any = None
     thread_id: int = 0
     persona: Optional[dict[str, Any]] = None
+    turn_id: str = ""
+    is_owner_verified: Optional[bool] = None
 
     @property
     def is_owner(self) -> bool:
+        if self.is_owner_verified is not None:
+            return bool(self.is_owner_verified)
         return self.sender_id == self.settings.owner_id
 
 
@@ -870,7 +912,7 @@ class ToolExecutor:
         return await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
 
     def _ws_root(self) -> Path:
-        return self.ctx.sandbox.workspace_for(self.ctx.chat_id)
+        return self.ctx.sandbox.workspace_for(self.ctx.chat_id, is_owner=self.ctx.is_owner)
 
     def _consume_rpc_budget(self, kind: str, *, non_owner_max: int, owner_max: int = 40) -> None:
         """Per-turn cap on expensive or flood-sensitive RPCs (H4 cost control + M5 anti-ban)."""
@@ -927,7 +969,7 @@ class ToolExecutor:
         return verdict
 
     def _read_ws_file(self, sandbox_path: str, max_bytes: int = MAX_FILE_BYTES) -> tuple[Path, bytes]:
-        fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(sandbox_path or ""))
+        fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(sandbox_path or ""), is_owner=self.ctx.is_owner)
         if not fp.exists() and not fp.is_symlink():
             raise ValueError(f"Файл не найден в песочнице: {sandbox_path}")
         return fp, safe_read_workspace(fp, root=self._ws_root(), max_bytes=max_bytes)
@@ -1550,10 +1592,12 @@ class ToolExecutor:
     @staticmethod
     def _validate_safe_regex(pattern: str) -> str:
         pat = str(pattern or "")
-        if len(pat) > 100:
-            raise ValueError("Регулярное выражение слишком длинное (макс. 100 символов)")
+        if len(pat) > 80:
+            raise ValueError("Регулярное выражение слишком длинное (макс. 80 символов)")
         if _REDOS_NESTED_Q_RE.search(pat):
             raise ValueError("Небезопасное регулярное выражение (вложенные квантификаторы или backreferences запрещены)")
+        if len(_REDOS_UNBOUNDED_Q_RE.findall(pat)) > 2:
+            raise ValueError("Слишком много неограниченных квантификаторов (+, *, {n,}) в регулярном выражении (макс. 2)")
         return pat
 
     @classmethod
@@ -1602,7 +1646,8 @@ class ToolExecutor:
         exact: bool = False,
         case_sensitive: bool = False,
         regex: bool = False,
-    ) -> list[dict[str, Any]]:
+        _return_stats: bool = False,
+    ) -> Any:
         hard_cap = 2000 if (deep or max_return > 150) else 200
         lim = max(1, min(hard_cap, int(limit or 40)))
         scan_cap = max(lim, 1500) if deep else lim
@@ -1886,7 +1931,11 @@ class ToolExecutor:
                         if not _sender_ok(int(r.get("sender_id") or 0), r.get("sender_name") or "", r.get("sender_username") or ""):
                             continue
                         hay_r = f"{r.get('text') or ''} {r.get('media_desc') or ''}"
-                        if q_clean and not self._text_matches(hay_r, q_clean, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                        active_terms = [t for t in (q_list or ([q_clean] if q_clean else [])) if t]
+                        if active_terms and not any(
+                            self._text_matches(hay_r, t_q, exact=exact, regex=regex, case_sensitive=case_sensitive)
+                            for t_q in active_terms
+                        ):
                             continue
                         seen_ids.add(mid)
                         found_local.append(
@@ -1919,7 +1968,7 @@ class ToolExecutor:
             lbl = f"{r['sender']}" + (f" (@{r['username']})" if r.get("username") else "")
             sender_counts[lbl] = sender_counts.get(lbl, 0) + 1
         top_senders = sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
-        self._last_search_stats = {
+        search_stats = {
             "total_matched": len(results),
             "unique_senders": len(sender_counts),
             "top_senders": top_senders,
@@ -1931,6 +1980,7 @@ class ToolExecutor:
             "deep": deep,
             "reverse": reverse,
         }
+        self._last_search_stats = search_stats
 
         ret_cap = max_return if max_return > 0 else lim
         if len(results) > ret_cap:
@@ -1940,6 +1990,8 @@ class ToolExecutor:
                 # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
                 half = ret_cap // 2
                 results = results[:half] + results[-(ret_cap - half):]
+        if _return_stats:
+            return results, search_stats
         return results
 
     async def _do_chat_read_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
@@ -2082,8 +2134,9 @@ class ToolExecutor:
         - Supports native server-side from_user, arbitrary date_from..date_to, offset_id & min_id."""
         c = self.ctx
         start_dt, end_dt, label = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
-        max_total = max(1, min(5000, int(limit or 120)))
-        if (start_dt is not None or end_dt is not None) and not reverse and max_total < 400 and limit >= 120:
+        limit_int = int(limit) if limit is not None else 120
+        max_total = max(1, min(5000, limit_int or 120))
+        if (start_dt is not None or end_dt is not None) and not reverse and max_total < 400 and limit_int >= 120:
             max_total = 1000
 
         me_id = 0
@@ -2164,55 +2217,11 @@ class ToolExecutor:
                 label = f"{label} (с самого начала; {first_service_note})"
             else:
                 label = f"{label} (хронологически с ранних)"
-        elif parallel and max_total >= 400 and not c.thread_id:
-            # Pocket_bitik-style parallel window collector via add_offset (4 workers -> 2000 msgs in ~2s!)
-            workers = max(1, min(4, -(-max_total // 400)))
-            overfetch = int(max_total * 1.12) + 20
-            per = -(-overfetch // workers)
-            base_off_date = end_utc if (end_utc is not None and not cur_offset_id) else None
-
-            async def _worker(k: int) -> list[Any]:
-                out_w: list[Any] = []
-                kw: dict[str, Any] = {"add_offset": k * per, "limit": per}
-                if cur_offset_id:
-                    kw["offset_id"] = cur_offset_id
-                elif base_off_date is not None:
-                    kw["offset_date"] = base_off_date
-                if from_user_id:
-                    kw["from_user"] = from_user_id
-                try:
-                    async for m in c.client.iter_messages(c.chat_id, **kw):
-                        if not m:
-                            continue
-                        if mid_floor and m.id <= mid_floor:
-                            break
-                        m_dt = m.date
-                        if m_dt is not None and m_dt.tzinfo is None:
-                            m_dt = m_dt.replace(tzinfo=timezone.utc)
-                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
-                            break
-                        if end_utc is not None and m_dt is not None and m_dt >= end_utc:
-                            continue
-                        if _is_skipped_service(m):
-                            continue
-                        out_w.append(m)
-                except FloodWaitError as fw:
-                    log.warning("Parallel history window %d FloodWait %ss (%d msgs)", k, fw.seconds, len(out_w))
-                    if fw.seconds <= 6:
-                        await asyncio.sleep(fw.seconds + 1)
-                except Exception as e:
-                    log.debug("Parallel history window %d error: %s", k, e)
-                return out_w
-
-            chunks = await asyncio.gather(*(_worker(k) for k in range(workers)))
-            for ch in chunks:
-                for m in ch:
-                    collected_map[int(m.id)] = m
         else:
-            # Sequential paginated pull (up to 25 batches x 200 = 5000 msgs)
+            # Stable cursor-based sequential paginated pull (no moving add_offset gaps!)
             cur_off_id_seq = cur_offset_id
             cur_off_date_seq = end_utc if (end_utc is not None and not cur_off_id_seq) else None
-            for _ in range(25):
+            for _ in range(30):
                 want = min(200, max_total - len(collected_map))
                 if want <= 0:
                     break
@@ -2808,8 +2817,10 @@ class ToolExecutor:
             if not msg or not msg.media:
                 raise ValueError(f"В сообщении #{src_msg_id} нет медиа")
             kind, ext, mime = await self._detect_media_meta(msg)
-            if _msg_file_size(msg) > MAX_FILE_BYTES:
+            f_sz = _msg_file_size(msg)
+            if f_sz > MAX_FILE_BYTES:
                 raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")
+            await self._check_vault_quota(f_sz)
             ext = _safe_fname(ext, "bin")[:8]
             dest = self.vault_dir / f"mv_{self.ctx.chat_id}_{src_msg_id}_{uid_hex}.{ext}"
             saved_p = await self.ctx.client.download_media(msg, file=str(dest))
@@ -2819,6 +2830,11 @@ class ToolExecutor:
             if dest.stat().st_size > MAX_FILE_BYTES:
                 dest.unlink(missing_ok=True)
                 raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")
+            try:
+                await self._check_vault_quota(dest.stat().st_size)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
 
             # Vision auto-description for images/stickers/video thumbnails
             try:
@@ -2843,24 +2859,29 @@ class ToolExecutor:
                 log.debug("save_media vision description skipped: %s", e)
         else:
             src_fp, data = self._read_ws_file(str(source))
+            await self._check_vault_quota(len(data))
             ext = _safe_fname(src_fp.suffix.lstrip(".").lower(), "bin")[:8]
             kind = "photo" if ext in ("jpg", "jpeg", "png", "webp") else ("gif" if ext == "gif" else ("video" if ext in ("mp4", "webm") else ("voice" if ext in ("ogg", "mp3") else "document")))
             mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif", "mp4": "video/mp4", "ogg": "audio/ogg"}.get(ext, "application/octet-stream")
             dest = self.vault_dir / f"mv_{self.ctx.chat_id}_ws_{uid_hex}.{ext}"
             dest.write_bytes(data)
 
-        mid = await self.ctx.db.save_media_item(
-            chat_id=self.ctx.chat_id,
-            source_msg_id=src_msg_id,
-            media_kind=kind,
-            title=title.strip()[:120] or f"Медиа #{src_msg_id}",
-            tags=tags.strip()[:200],
-            note=note.strip()[:300],
-            vision_desc=(vision_desc or "")[:300],
-            file_path=str(dest),
-            mime_type=mime,
-            added_by=self.ctx.sender_id,
-        )
+        try:
+            mid = await self.ctx.db.save_media_item(
+                chat_id=self.ctx.chat_id,
+                source_msg_id=src_msg_id,
+                media_kind=kind,
+                title=title.strip()[:120] or f"Медиа #{src_msg_id}",
+                tags=tags.strip()[:200],
+                note=note.strip()[:300],
+                vision_desc=(vision_desc or "")[:300],
+                file_path=str(dest),
+                mime_type=mime,
+                added_by=self.ctx.sender_id,
+            )
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
         return {"ok": True, "media_id": mid, "kind": kind, "title": title, "vision_desc": vision_desc}
 
     async def _record_bot_media(
@@ -2952,7 +2973,7 @@ class ToolExecutor:
             except Exception:
                 pass
         ql = {target_id: tgt_txt} if tgt_txt else {}
-        sent_ids = await c.sender.send_burst(
+        receipts = await c.sender.send_burst(
             c.client,
             c.chat_id,
             payload,
@@ -2963,13 +2984,27 @@ class ToolExecutor:
             chat_username=str(c.chat.get("username") or ""),
             auto_collapse=True,
             allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+            thread_id=c.thread_id,
+            return_receipts=True,
         )
+        norm_rc = [
+            rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": target_id}
+            for rc in (receipts or [])
+        ]
+        sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+        for rc in norm_rc:
+            rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+            await self._record_bot_media(
+                int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
+            )
         if sent_ids:
-            await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=target_id)
             c.sent_media_in_turn = True
-            if target_id != c.msg_id:
+            c.replied_in_turn = True
+            if target_id == c.msg_id:
+                c.replied_to_trigger_in_turn = True
+            else:
                 c.replied_to_other_in_turn = True
-            c.sent_texts_in_turn.append(txt)
+            c.sent_texts_in_turn.append(strip_quote_tags(txt))
         return {
             "ok": bool(sent_ids),
             "replied_to_msg_id": target_id,
@@ -2988,8 +3023,9 @@ class ToolExecutor:
         if not fp.is_file():
             return {"ok": False, "error": "Файл на диске отсутствует"}
         kind = item.get("media_kind") or "document"
-        if kind in ("photo", "sticker", "gif") and not self.ctx.chat.get("allow_nsfw", 0):
-            await self._assert_media_safe(fp.read_bytes(), mime=item.get("mime_type") or "", label=f"saved #{media_id}")
+        mime = (item.get("mime_type") or "").lower()
+        if (kind in ("photo", "sticker", "gif", "video") or mime.startswith(("image/", "video/"))) and not self.ctx.chat.get("allow_nsfw", 0):
+            await self._assert_media_safe(fp.read_bytes(), mime=mime, label=f"saved #{media_id}")
         self._consume_media_send()
         action = "record-audio" if kind == "voice" else ("video" if kind in ("video", "gif") else "photo")
         sent_id = await self.ctx.sender.send_file_safe(
@@ -3001,6 +3037,7 @@ class ToolExecutor:
             voice_note=(kind == "voice"),
             action=action,
             allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+            thread_id=self.ctx.thread_id,
         )
         await self.ctx.db.bump_media_use(int(media_id))
         await self._record_bot_media(sent_id, kind, f"Из медиа-сейфа #{media_id}: {item.get('title', '')}", caption=caption)
@@ -3095,9 +3132,8 @@ class ToolExecutor:
 
         if method == "llm":
             self._consume_rpc_budget("llm", non_owner_max=5)
-            # Model choice from untrusted sandbox code is honoured only for the owner (cost control)
-            req_mdl = str(args.get("model") or "").strip() if c.is_owner else ""
-            mdl = req_mdl or c.chat.get("aux_model_override") or await c.db.get_setting(
+            # Never honor arbitrary model selection from sandbox code (defense-in-depth cost/privilege control)
+            mdl = c.chat.get("aux_model_override") or await c.db.get_setting(
                 "aux_model", c.settings.default_aux_model
             )
             try:
@@ -3159,8 +3195,8 @@ class ToolExecutor:
                     p.unlink(missing_ok=True)
             ext = "png" if "png" in mime else "jpg"
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
-            safe_write_workspace(dest, img_bytes)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            safe_write_workspace(dest, img_bytes, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
         if method == "download_chat_media":
@@ -3171,8 +3207,8 @@ class ToolExecutor:
             _, ext, _ = await self._detect_media_meta(msg)
             raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
             fname = _safe_fname(args.get("filename"), f"msg_{mid}.{_safe_fname(ext, 'bin')[:8]}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
-            safe_write_workspace(dest, raw)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            safe_write_workspace(dest, raw, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
         if method == "download_avatar":
@@ -3183,8 +3219,8 @@ class ToolExecutor:
             if not res or not buf.getvalue():
                 raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
             fname = _safe_fname(args.get("filename"), f"avatar_{uid}.jpg")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
-            safe_write_workspace(dest, buf.getvalue())
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
             return f"/workspace/{dest.name}"
 
         if method in ("send_photo", "send_file"):
@@ -3193,6 +3229,10 @@ class ToolExecutor:
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Голосовые выключены в этом чате")
+            # Validate voice_note bytes so an attacker can't smuggle an image/video past MediaEgressGate!
+            is_real_audio = is_voice and data[:4] in (b"OggS", b"ID3\x03", b"ID3\x04", b"RIFF") and not (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+            if is_voice and not is_real_audio:
+                is_voice = False
             if not is_voice and not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")
             self._consume_media_send()
@@ -3202,6 +3242,7 @@ class ToolExecutor:
             sent_id = await c.sender.send_file_safe(
                 c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
             )
             mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
             await self._record_bot_media(sent_id, mtype, f"Создано в python_repl ({bio.name})", caption=cap or "")
@@ -3279,19 +3320,31 @@ class ToolExecutor:
             payload = f"[quote #{rt}: {qt}] {txt}" if qt else txt
             tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
             ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
-            sent_ids = await c.sender.send_burst(
+            receipts = await c.sender.send_burst(
                 c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
                 quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
+                return_receipts=True,
             )
+            norm_rc = [
+                rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": rt}
+                for rc in (receipts or [])
+            ]
+            sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+            for rc in norm_rc:
+                rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+                await self._record_bot_media(int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"))
             if sent_ids:
-                await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=rt)
                 c.sent_media_in_turn = True
-                if rt != c.msg_id:
+                c.replied_in_turn = True
+                if rt == c.msg_id:
+                    c.replied_to_trigger_in_turn = True
+                else:
                     c.replied_to_other_in_turn = True
-                c.sent_texts_in_turn.append(txt)
+                c.sent_texts_in_turn.append(strip_quote_tags(txt))
             return {
-                "ok": True,
+                "ok": bool(sent_ids),
                 "sent_msg_ids": sent_ids,
                 "note": "Сообщение УЖЕ отправлено в чат — НЕ дублируй этот текст в финальном ответе!",
             }
@@ -3428,9 +3481,13 @@ class ToolExecutor:
             ids = await c.sender.send_album_safe(
                 c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
             )
-            if ids:
-                await self._record_bot_media(ids[-1], "photo", f"Альбом ({len(ids)} фото: {', '.join(names)})", caption=cap or "")
+            for idx_a, aid in enumerate(ids):
+                await self._record_bot_media(
+                    aid, "photo", f"Альбом ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'img'})",
+                    caption=(cap or "") if idx_a == 0 else "",
+                )
             c.sent_media_in_turn = True
             return {"ok": True, "sent_msg_ids": ids}
 
@@ -3608,7 +3665,7 @@ class ToolExecutor:
                         uname = u_obj.username
             except Exception:
                 pass
-            dos = await c.db.get_dossier(uid) or {}
+            dos = await c.db.get_dossier(uid, chat_id=c.chat_id) or {}
             sub = await c.db.get_subscription(c.chat_id, uid) or {}
             return {
                 "user_id": uid,
@@ -3641,8 +3698,8 @@ class ToolExecutor:
             if ir.content_type == "image/jpeg":
                 ext = ".jpg"
             fname = _safe_fname(args.get("filename"), f"web_{uuid.uuid4().hex[:8]}{ext}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname)
-            safe_write_workspace(dest, ir.content)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            safe_write_workspace(dest, ir.content, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
         if method == "transcribe_audio":
@@ -3745,12 +3802,8 @@ class ToolExecutor:
             )
 
         if method == "manage_self_settings":
-            return await self._do_manage_self_settings(
-                action=str(args.get("action") or ""),
-                target=str(args.get("target") or ""),
-                reason=str(args.get("reason") or ""),
-                settings_patch=args.get("settings") if isinstance(args.get("settings"), dict) else None,
-            )
+            # Security boundary: privileged owner settings/blacklist changes are NEVER callable from sandbox code!
+            raise PermissionError("ОТКАЗ: manage_self_settings запрещён из python_repl — используй прямой инструмент manage_self_settings.")
 
         if method == "save_media":
             return await self._do_save_media(
@@ -3838,7 +3891,9 @@ class ToolExecutor:
         await c.sender.run_action_safe(
             c.chat_id,
             lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)])),
+            remember_own=False,
         )
+        emit_event("reaction_sent", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={"emoji": em})
         return f"Реакция {em} поставлена."
 
     async def _do_delete_my_messages(
@@ -3855,18 +3910,55 @@ class ToolExecutor:
         now = time.time()
         q_clean = (query or "").strip().lower()
 
-        async def _can_delete_msg(m) -> bool:
+        async def _parent_belongs_to_sender(m) -> bool:
+            if not (m and getattr(m, "reply_to", None) and getattr(m.reply_to, "reply_to_msg_id", None)):
+                return False
+            pid = int(m.reply_to.reply_to_msg_id)
+            parent = await c.db.get_message_by_id(c.chat_id, pid)
+            if parent:
+                return int(parent.get("sender_id") or 0) == int(c.sender_id)
+            try:
+                p_live = await c.client.get_messages(c.chat_id, ids=pid)
+                if p_live:
+                    return int(getattr(p_live, "sender_id", 0) or 0) == int(c.sender_id)
+            except Exception:
+                pass
+            return False
+
+        async def _can_delete_msg(m, *, recent_own_context: Optional[list[Any]] = None) -> bool:
             if not m or getattr(m, "sender_id", None) != me.id:
+                return False
+            if int(getattr(m, "id", 0) or 0) == int(c.msg_id):
                 return False
             if c.is_owner:
                 return True
-            if m.reply_to and m.reply_to.reply_to_msg_id:
-                parent = await c.db.get_message_by_id(c.chat_id, int(m.reply_to.reply_to_msg_id))
-                if parent and int(parent.get("sender_id") or 0) == int(c.sender_id):
-                    return True
+            # Non-owners can ONLY delete fresh (<15 min) Slavik messages replying to them (or burst continuations right after!)
+            m_dt = getattr(m, "date", None)
+            if m_dt is not None:
+                m_ts = m_dt.timestamp()
+                if (now - m_ts) > 900:
+                    return False
+            else:
+                m_ts = now
+            if await _parent_belongs_to_sender(m):
+                return True
+            # Allow deleting burst continuation bubbles (reply_to=None) sent within 15s right after a reply to this user!
+            if not (getattr(m, "reply_to", None) and getattr(m.reply_to, "reply_to_msg_id", None)) and recent_own_context:
+                m_id = int(m.id)
+                for prev in recent_own_context:
+                    if not prev or getattr(prev, "sender_id", None) != me.id:
+                        continue
+                    prev_id = int(getattr(prev, "id", 0) or 0)
+                    if prev_id >= m_id or (m_id - prev_id) > 8:
+                        continue
+                    p_dt = getattr(prev, "date", None)
+                    p_ts = p_dt.timestamp() if p_dt is not None else m_ts
+                    if 0 <= (m_ts - p_ts) <= 15.0 and await _parent_belongs_to_sender(prev):
+                        return True
             return False
 
         raw_ids: list[int] = []
+        explicit_ids_requested = msg_ids is not None and len(msg_ids) > 0
         for x in (msg_ids or []):
             try:
                 ix = int(x)
@@ -3876,22 +3968,30 @@ class ToolExecutor:
                 continue
 
         verified: list[int] = []
-        if raw_ids:
+        if explicit_ids_requested:
+            # FAIL-CLOSED: if caller passed explicit msg_ids, NEVER silently fall through to deleting other messages!
+            if not raw_ids:
+                return "Некорректные msg_ids — удаление отменено."
             fetched = await c.client.get_messages(c.chat_id, ids=raw_ids[:max_allowed])
             if not isinstance(fetched, list):
                 fetched = [fetched]
+            ctx_msgs: list[Any] = []
+            if not c.is_owner:
+                try:
+                    ctx_msgs = list(await c.client.get_messages(c.chat_id, limit=30) or [])
+                except Exception:
+                    ctx_msgs = []
             for m in fetched:
-                if await _can_delete_msg(m):
+                if await _can_delete_msg(m, recent_own_context=ctx_msgs):
                     verified.append(int(m.id))
         elif q_clean:
             # Search directly in live Telegram history (catches command outputs, albums, polls, everything!)
             q_terms = [w for w in re.findall(r"[\wёЁ]{3,}", q_clean)] or [q_clean]
-            # Expand common Russian synonyms for limits/tariffs
             if any(w.startswith(("лимит", "квот", "тариф", "подпис")) for w in q_terms):
                 q_terms = list(dict.fromkeys(q_terms + ["тариф", "лимит", "окно", "сообщения (день)", "безлимит", "картинки (день)"]))
-            tg_msgs = await c.client.get_messages(c.chat_id, limit=80)
-            for m in (tg_msgs or []):
-                if not await _can_delete_msg(m):
+            tg_msgs = list(await c.client.get_messages(c.chat_id, limit=80) or [])
+            for m in tg_msgs:
+                if not await _can_delete_msg(m, recent_own_context=tg_msgs):
                     continue
                 mtxt = (getattr(m, "raw_text", None) or "").lower()
                 if any(t in mtxt for t in q_terms):
@@ -3899,21 +3999,34 @@ class ToolExecutor:
                     if len(verified) >= max_allowed:
                         break
         else:
-            # Check direct reply to Slavik's message first
-            try:
-                cur_msg = await c.client.get_messages(c.chat_id, ids=c.msg_id)
-                if cur_msg and cur_msg.reply_to and cur_msg.reply_to.reply_to_msg_id:
-                    rep = await c.client.get_messages(c.chat_id, ids=int(cur_msg.reply_to.reply_to_msg_id))
-                    if await _can_delete_msg(rep) and (not last_n or int(last_n) <= 1):
-                        verified = [int(rep.id)]
-            except Exception:
-                pass
-            if not verified:
-                n = max(1, min(max_allowed, int(last_n or 1)))
-                # Prefer live Telegram scan so command outputs & multi-bubble bursts are never missed!
-                tg_msgs = await c.client.get_messages(c.chat_id, limit=50)
-                for m in (tg_msgs or []):
-                    if await _can_delete_msg(m):
+            n = max(1, min(max_allowed, int(last_n or 1)))
+            # If requester directly replied to a message AND asked to delete 1 message: target THAT message (fail-closed!)
+            replied_target_rejected = False
+            if n <= 1:
+                try:
+                    cur_msg = await c.client.get_messages(c.chat_id, ids=c.msg_id)
+                    rt_cur = getattr(cur_msg, "reply_to", None) if cur_msg else None
+                    # Ignore forum topic root header (not an actual reply to a message!)
+                    is_real_reply = bool(
+                        rt_cur
+                        and getattr(rt_cur, "reply_to_msg_id", None)
+                        and not (getattr(rt_cur, "forum_topic", False) and getattr(rt_cur, "reply_to_top_id", None) is None)
+                    )
+                    if is_real_reply:
+                        rep = await c.client.get_messages(c.chat_id, ids=int(rt_cur.reply_to_msg_id))
+                        ctx_msgs = list(await c.client.get_messages(c.chat_id, limit=25) or []) if not c.is_owner else []
+                        if await _can_delete_msg(rep, recent_own_context=ctx_msgs):
+                            verified = [int(rep.id)]
+                        else:
+                            replied_target_rejected = True
+                except Exception:
+                    pass
+            if not verified and not replied_target_rejected:
+                # Scan live Telegram history (newest -> oldest) so multi-bubble bursts & replies are ALL captured!
+                scan_lim = min(150, max(60, n * 15))
+                tg_msgs = list(await c.client.get_messages(c.chat_id, limit=scan_lim) or [])
+                for m in tg_msgs:
+                    if await _can_delete_msg(m, recent_own_context=tg_msgs):
                         verified.append(int(m.id))
                         if len(verified) >= n:
                             break
@@ -3921,7 +4034,7 @@ class ToolExecutor:
         if not verified:
             if q_clean:
                 return f"Не нашёл среди своих недавних сообщений в этом чате ничего по теме «{query}»."
-            return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут (старые может удалять только Owner)."
+            return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут / относятся к чужой ветке (такие может удалять только Owner)."
 
         await c.client.delete_messages(c.chat_id, verified)
         await c.db.delete_messages_by_ids(c.chat_id, verified)
@@ -3930,6 +4043,20 @@ class ToolExecutor:
             chat_id=c.chat_id,
             user_id=c.sender_id,
             summary=f"Deleted own msg_ids={verified}" + (f" (query={query[:40]})" if q_clean else ""),
+        )
+        emit_event(
+            "message_delete",
+            chat_id=c.chat_id,
+            user_id=c.sender_id,
+            msg_id=c.msg_id,
+            turn_id=c.turn_id,
+            data={
+                "source": "tool_delete_my_message",
+                "requested_ids": raw_ids,
+                "last_n": last_n,
+                "query": q_clean[:60],
+                "deleted_ids": verified,
+            },
         )
         return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
@@ -4255,7 +4382,8 @@ class ToolExecutor:
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         """Run one tool call. Identical repeated calls within a turn are answered from cache (anti-loop),
-        outputs are size-capped and third-party content is wrapped as untrusted data."""
+        outputs are size-capped and third-party content is wrapped as untrusted data.
+        Failed/refused outputs are NEVER cached; mutating calls invalidate cached read results."""
         args = args if isinstance(args, dict) else {}
         try:
             key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
@@ -4270,7 +4398,19 @@ class ToolExecutor:
         out = await self._execute_inner(name, args)
         if len(out) > MAX_TOOL_OUTPUT_CHARS:
             out = out[:MAX_TOOL_OUTPUT_CHARS] + "\n…[вывод обрезан]"
-        self.ctx.tool_cache[key] = out
+        is_failed = out.startswith("Ошибка") or out.startswith("ОТКАЗ") or '"ok": false' in out[:120].lower()
+        if not side_effect_free:
+            # Invalidate read-only cached entries after any mutating tool so follow-up reads see fresh state!
+            for k_old in list(self.ctx.tool_cache.keys()):
+                if k_old.startswith("__ro__:"):
+                    self.ctx.tool_cache.pop(k_old, None)
+                    self.ctx.tool_cache.pop(k_old[len("__ro__:"):], None)
+        if not is_failed:
+            self.ctx.tool_cache[key] = out
+            if side_effect_free:
+                self.ctx.tool_cache[f"__ro__:{key}"] = "1"
+        elif not side_effect_free:
+            out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         return out
 
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
@@ -4281,7 +4421,7 @@ class ToolExecutor:
                 rk = str(args.get("handle") or args.get("ref_key") or "").strip()
                 if not rk or rk not in c.tool_results:
                     avail = ", ".join(sorted(c.tool_results.keys())) or "пусто"
-                    return f"Хэндл '{rk}' не найден в этом ходе (доступны: {avail})."
+                    return f"Ошибка: хэндл '{rk}' не найден в этом ходе (доступны: {avail})."
                 full_val = c.tool_results[rk]
                 off = max(0, int(args.get("offset") or 0))
                 lim = max(200, min(10000, int(args.get("limit") or 4500)))
@@ -4388,6 +4528,7 @@ class ToolExecutor:
                         "msg_id": c.msg_id,
                     },
                     rpc_handler=self._sandbox_rpc,
+                    is_owner=c.is_owner,
                 )
                 await c.db.log_audit(
                     "python_repl",
@@ -4597,6 +4738,16 @@ class ToolExecutor:
                     reason=str(args.get("reason") or ""),
                     settings_patch=args.get("settings") if isinstance(args.get("settings"), dict) else None,
                 )
+                fresh_c = await c.db.get_chat(c.chat_id)
+                if fresh_c:
+                    c.chat = fresh_c
+                emit_event(
+                    "state_change",
+                    chat_id=c.chat_id,
+                    user_id=c.sender_id,
+                    turn_id=c.turn_id,
+                    state={"action": str(args.get("action") or ""), "patch": args.get("settings")},
+                )
                 return json.dumps(res, ensure_ascii=False, default=str)
 
             # 4. VOICE (GEMINI 3.8 FLASH TTS + DIRECTOR'S NOTES + 30 VOICES)
@@ -4628,16 +4779,20 @@ class ToolExecutor:
                 v_style = str(args.get("style") or "").strip()[:120]
                 if vid.lower() in ("default", "reset", "сброс", "обычный", ""):
                     await c.db.update_chat(c.chat_id, voice_override="")
+                    c.chat["voice_override"] = ""
                     return "Голос чата сброшен на стандартный (Puck / голос активного режима)."
                 if vid.lower() == "edge":
                     await c.db.update_chat(c.chat_id, voice_override="kk-KZ-DauletNeural")
+                    c.chat["voice_override"] = "kk-KZ-DauletNeural"
                     return "Голос чата переключён на Edge TTS (kk-KZ-DauletNeural)."
                 if re.fullmatch(r"[a-f0-9]{24,40}", vid):
                     await c.db.update_chat(c.chat_id, voice_override=vid)
+                    c.chat["voice_override"] = vid
                     return f"Голос чата обновлён на Fish Audio: {vid}"
                 prof = resolve_gemini_voice(vid, default="Puck")
                 stored = f"{prof['name']} | {v_style}" if v_style else prof["name"]
                 await c.db.update_chat(c.chat_id, voice_override=stored)
+                c.chat["voice_override"] = stored
                 st_info = f" со стилем «{v_style}»" if v_style else ""
                 return f"Голос чата переключён на {prof['emoji']} {prof['name']} ({prof['personality']}){st_info}."
 
@@ -4726,7 +4881,7 @@ class ToolExecutor:
                 is_deep = bool(args.get("deep", False))
                 is_rev = bool(args.get("reverse", False))
                 req_lim = max(1, min(150, int(args.get("limit") or (60 if is_deep else 40))))
-                hits = await self._do_chat_search(
+                hits, stats = await self._do_chat_search(
                     query=str(args.get("query") or ""),
                     queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
                     before_id=int(args.get("before_id") or 0),
@@ -4743,10 +4898,10 @@ class ToolExecutor:
                     exact=bool(args.get("exact", False)),
                     case_sensitive=bool(args.get("case_sensitive", False)),
                     regex=bool(args.get("regex", False)),
+                    _return_stats=True,
                 )
                 if not hits:
                     return "По этому запросу в истории чата ничего не найдено."
-                stats = getattr(self, "_last_search_stats", None) or {}
                 allow_links = bool(c.chat.get("allow_tg_links", 1))
                 sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
@@ -5003,8 +5158,8 @@ class ToolExecutor:
                 if not m or not m.media:
                     return f"В сообщении #{mid} нет медиа."
                 raw_m = await self._download_msg_media(m, max_bytes=10_000_000, thumb=(not bool(getattr(m, "photo", None)) and not (getattr(getattr(m, "file", None), "mime_type", "") or "").startswith("image/")))
-                if not c.chat.get("allow_nsfw", 0):
-                    await self._assert_media_safe(raw_m, label=f"pack_msg_{mid}")
+                # Global public sticker pack -> ALWAYS enforce safety gate regardless of chat allow_nsfw!
+                await self._assert_media_safe(raw_m, label=f"pack_msg_{mid}")
                 is_webp = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower() == "image/webp"
                 em = str(args.get("emoji") or "😎").strip()[:4] or "😎"
                 desc = str(args.get("description") or f"Стикер из #{mid}")[:180]

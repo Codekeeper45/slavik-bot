@@ -38,6 +38,7 @@ from .memory import MemoryManager
 from .netguard import safe_get
 from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 from .quotas import QuotaManager, TIER_SPECS, today_str
+from .telemetry import emit_event
 from .tools import public_error
 
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -164,25 +165,25 @@ class CommandHandler:
     ) -> list[int]:
         chat_cfg = await self.db.get_chat(chat_id) or {}
         allow_links = bool(chat_cfg.get("allow_tg_links", 1))
-        sent_ids = await self.sender.send_burst(
+        receipts = await self.sender.send_burst(
             client, chat_id, text, reply_to=reply_to, burst_enabled=False, parse_mode=parse_mode,
-            allow_tg_links=allow_links,
+            allow_tg_links=allow_links, return_receipts=True,
         )
-        if sent_ids:
+        sent_ids = [int(rc["msg_id"]) for rc in receipts if rc.get("msg_id")]
+        if receipts:
             try:
                 me = await client.get_me()
                 me_id = me.id if me else 0
                 me_un = (getattr(me, "username", "") or "") if me else ""
-                plain = html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
-                for sid in sent_ids:
+                for rc in receipts:
                     await self.db.save_message(
                         chat_id=chat_id,
-                        msg_id=int(sid),
+                        msg_id=int(rc["msg_id"]),
                         sender_id=me_id,
                         sender_name=self.settings.bot_name,
                         sender_username=me_un,
-                        reply_to_msg_id=reply_to,
-                        text=plain[:4000],
+                        reply_to_msg_id=rc.get("reply_to"),
+                        text=str(rc.get("text") or "")[:4000],
                         is_bot=True,
                         max_keep=self.settings.max_stored_msgs_per_chat,
                     )
@@ -360,10 +361,12 @@ class CommandHandler:
         return True
 
     async def handle_delete_own(
-        self, client: TelegramClient, event, sender_id: int, count: int = 0
+        self, client: TelegramClient, event, sender_id: int, count: int = 0, *, is_owner: bool | None = None
     ) -> bool:
-        is_owner = sender_id == self.settings.owner_id
+        eff_owner = (sender_id == self.settings.owner_id) if is_owner is None else bool(is_owner)
         chat_id = event.chat_id
+        chat_cfg = await self.db.get_chat(chat_id) or {}
+        allow_links = bool(chat_cfg.get("allow_tg_links", 1))
         me = await client.get_me()
         if not me:
             return True
@@ -374,36 +377,71 @@ class CommandHandler:
             if not rep or getattr(rep, "sender_id", None) != me.id:
                 await self.sender.send_burst(
                     client, chat_id, "Удалять я могу только свои собственные сообщения",
-                    reply_to=event.id, burst_enabled=False,
+                    reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links,
                 )
                 return True
-            if not is_owner:
+            if not eff_owner:
                 age_sec = (time.time() - rep.date.timestamp()) if getattr(rep, "date", None) else 0
                 is_reply_to_sender = False
                 if rep.reply_to and rep.reply_to.reply_to_msg_id:
-                    parent = await self.db.get_message_by_id(chat_id, int(rep.reply_to.reply_to_msg_id))
+                    pid = int(rep.reply_to.reply_to_msg_id)
+                    parent = await self.db.get_message_by_id(chat_id, pid)
                     if parent and int(parent.get("sender_id") or 0) == int(sender_id):
                         is_reply_to_sender = True
-                if age_sec > 900 and not is_reply_to_sender:
+                    elif not parent:
+                        try:
+                            p_live = await client.get_messages(chat_id, ids=pid)
+                            if p_live and int(getattr(p_live, "sender_id", 0) or 0) == int(sender_id):
+                                is_reply_to_sender = True
+                        except Exception:
+                            pass
+                if age_sec > 900:
                     await self.sender.send_burst(
                         client, chat_id, "Старые сообщения старше 15 минут может удалять только Owner",
-                        reply_to=event.id, burst_enabled=False,
+                        reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links,
+                    )
+                    return True
+                if not is_reply_to_sender:
+                    await self.sender.send_burst(
+                        client, chat_id, "Удалять чужие ветки может только Owner — ты можешь удалять мои свежие ответы именно тебе",
+                        reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links,
                     )
                     return True
             targets = [int(rep.id)]
         else:
-            max_n = 10 if is_owner else 2
+            max_n = 10 if eff_owner else 2
             n = max(1, min(max_n, int(count or 1)))
-            rows = await self.db.get_recent_bot_messages(chat_id, limit=n)
             now = time.time()
-            for r in rows:
-                if is_owner or (now - float(r.get("ts") or 0)) <= 900:
-                    targets.append(int(r["msg_id"]))
+            # Scan live Telegram history FIRST so burst siblings / tool replies are NEVER missed!
+            live_own: list[Any] = []
+            try:
+                async for m in client.iter_messages(chat_id, limit=min(120, n * 15 + 30)):
+                    if not m or int(m.id) == int(event.id):
+                        continue
+                    if getattr(m, "sender_id", None) == me.id:
+                        live_own.append(m)
+                        if len(live_own) >= n + 4:
+                            break
+            except Exception as e:
+                log.debug("handle_delete_own live scan failed, falling back to DB: %s", e)
+
+            if live_own:
+                for m in live_own:
+                    m_ts = m.date.timestamp() if getattr(m, "date", None) else now
+                    if eff_owner or (now - m_ts) <= 900:
+                        targets.append(int(m.id))
+                        if len(targets) >= n:
+                            break
+            else:
+                rows = await self.db.get_recent_bot_messages(chat_id, limit=n)
+                for r in rows:
+                    if eff_owner or (now - float(r.get("ts") or 0)) <= 900:
+                        targets.append(int(r["msg_id"]))
 
         if not targets:
             await self.sender.send_burst(
                 client, chat_id, "Нет свежих моих сообщений для удаления",
-                reply_to=event.id, burst_enabled=False,
+                reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links,
             )
             return True
 
@@ -414,6 +452,13 @@ class CommandHandler:
                 "delete_own", chat_id=chat_id, user_id=sender_id,
                 summary=f"Fast-deleted own msg_ids={targets}",
             )
+            emit_event(
+                "message_delete",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=event.id,
+                data={"source": "cmd_delete_own", "msg_ids": targets, "is_owner": eff_owner},
+            )
             try:
                 from telethon.tl.functions.messages import SendReactionRequest
                 from telethon.tl.types import ReactionEmoji
@@ -423,7 +468,7 @@ class CommandHandler:
         except Exception as e:
             await self.sender.send_burst(
                 client, chat_id, f"Не вышло удалить: {esc_html(public_error(e))}",
-                reply_to=event.id, burst_enabled=False,
+                reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links,
             )
         return True
 
@@ -600,6 +645,14 @@ class CommandHandler:
                     reply_to=event.id, is_dm=is_dm, parse_mode=None, auto_delete_sec=20.0,
                 )
                 return True
+            q_st = await self.quotas.check_and_consume(event.chat_id, sender_id, kind="msg", is_dm=is_dm)
+            if not q_st.allowed:
+                if q_st.should_warn and q_st.warning_text:
+                    await self._send_cmd_reply(
+                        client, event.chat_id, esc_html(q_st.warning_text),
+                        reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
+                    )
+                return True
             raw = await self._download_visual_for_sticker(client, media_source_msg)
             if not raw:
                 await self._send_cmd_reply(
@@ -673,10 +726,17 @@ class CommandHandler:
                     pass
             return True
 
+        allow_links_a = bool(chat.get("allow_tg_links", 1))
+        if as_sticker and not chat.get("allow_stickers", 1):
+            await self.sender.send_burst(
+                client, event.chat_id, "Стикеры в этом чате сейчас выключены",
+                reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links_a,
+            )
+            return True
         if not chat.get("allow_art", 1):
             await self.sender.send_burst(
                 client, event.chat_id, "Рисование в этом чате сейчас выключено",
-                reply_to=event.id, burst_enabled=False,
+                reply_to=event.id, burst_enabled=False, allow_tg_links=allow_links_a,
             )
             return True
         if not art_query.strip():
@@ -720,12 +780,20 @@ class CommandHandler:
         return True
 
     async def try_handle(
-        self, client: TelegramClient, event, text: str, sender_id: int, sender_name: str, is_dm: bool
+        self,
+        client: TelegramClient,
+        event,
+        text: str,
+        sender_id: int,
+        sender_name: str,
+        is_dm: bool,
+        *,
+        is_owner: bool | None = None,
     ) -> bool:
         raw = (text or "").strip()
         if not raw:
             return False
-        is_owner = sender_id == self.settings.owner_id
+        is_owner = (sender_id == self.settings.owner_id) if is_owner is None else bool(is_owner)
         # Commands must never make the userbot speak in chats where Slavik is disabled (anti-ban, privacy):
         # only the owner can use them there (e.g. "/славик on").
         if not is_owner:
@@ -753,7 +821,7 @@ class CommandHandler:
             r"(?:славик|слава|слав|slavik)[,\s]+(?:удали|удали\s+это|убери|убери\s+это|сотри|сотри\s+это)[!.?]*",
             low,
         ):
-            return await self.handle_delete_own(client, event, sender_id)
+            return await self.handle_delete_own(client, event, sender_id, is_owner=is_owner)
 
         # 1d. Natural owner limit shortcut: "славик лимит + 2" / "славик лимиты + 2" / "славик лимит сброс"
         m_lim = re.match(
@@ -901,7 +969,8 @@ class CommandHandler:
         # ---- Fast self-delete (/слудали [N]) ----
         if cmd in ("слудали", "sldel"):
             n = int(args[0]) if (args and args[0].isdigit()) else 0
-            return await self.handle_delete_own(client, event, sender_id, count=n)
+            emit_event("command_exec", chat_id=chat_id, user_id=sender_id, msg_id=event.id, data={"cmd": cmd, "count": n, "is_reply": bool(event.is_reply)})
+            return await self.handle_delete_own(client, event, sender_id, count=n, is_owner=is_owner)
 
         # ---- Direct /слпин /slpin (Public Pinterest search, pins & boards) ----
         if cmd in ("слпин", "slpin", "слпинтерест"):
@@ -974,6 +1043,7 @@ class CommandHandler:
                     cap = f"{header_lbl}" + (f"\n{cap_title}" if cap_title and cap_title.lower() not in header_lbl.lower() else "")
                     sid = await self.sender.send_file_safe(
                         client, chat_id, bio, caption=cap[:900], reply_to=event.id, action="photo",
+                        allow_tg_links=bool(chat_p.get("allow_tg_links", 1)),
                     )
                     if sid:
                         sent_ok += 1
@@ -1056,26 +1126,34 @@ class CommandHandler:
                 return True
             sub_p = args[0].lower() if args else ""
             if sub_p in ("добавить", "add", "+", "доб"):
+                chat_r = await self.db.get_chat(chat_id) or {}
+                if not chat_r.get("allow_stickers", 1):
+                    await reply_html("Стикеры в этом чате сейчас выключены")
+                    return True
+                q_pk = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
+                if not q_pk.allowed:
+                    if q_pk.should_warn and q_pk.warning_text:
+                        await reply_html(esc_html(q_pk.warning_text))
+                    return True
                 src_m = event.message if getattr(event, "media", None) else (await event.get_reply_message() if event.is_reply else None)
                 if not src_m or not getattr(src_m, "media", None):
                     await reply_html("Ответь реплаем на фото/стикер или прикрепи картинку с подписью <code>/слпак добавить 😎</code>")
                     return True
-                chat_r = await self.db.get_chat(chat_id) or {}
                 raw_img = await self._download_visual_for_sticker(client, src_m)
                 if not raw_img:
                     await reply_html("Не удалось скачать картинку из этого сообщения")
                     return True
-                if not chat_r.get("allow_nsfw", 0):
-                    try:
-                        if self.media_gate is not None:
-                            await self.media_gate.assert_safe(raw_img, chat_id=chat_id, user_id=sender_id, label="pack_add")
-                        else:
-                            v = await self.llm.check_image_safety(raw_img)
-                            if not v.get("safe"):
-                                raise PermissionError(v.get("reason") or v.get("category") or "unsafe")
-                    except Exception as e:
-                        await reply_html(f"Отклонено фильтром безопасности: {esc_html(public_error(e))}")
-                        return True
+                # Public global sticker pack is shared across ALL chats -> ALWAYS enforce NSFW safety gate!
+                try:
+                    if self.media_gate is not None:
+                        await self.media_gate.assert_safe(raw_img, chat_id=chat_id, user_id=sender_id, label="pack_add")
+                    else:
+                        v = await self.llm.check_image_safety(raw_img)
+                        if not v.get("safe"):
+                            raise PermissionError(v.get("reason") or v.get("category") or "unsafe")
+                except Exception as e:
+                    await reply_html(f"Отклонено фильтром безопасности: {esc_html(public_error(e))}")
+                    return True
                 em = args[1] if len(args) > 1 else "😎"
                 is_already_sticker = (getattr(getattr(src_m, "file", None), "mime_type", "") or "").lower() == "image/webp"
                 try:
@@ -1154,6 +1232,10 @@ class CommandHandler:
             return True
 
         if cmd in ("слскажи", "слсай", "slsay"):
+            chat = await self.db.get_chat(chat_id) or {}
+            if not chat.get("allow_voice", 1):
+                await reply_html("Голосовые в этом чате сейчас выключены")
+                return True
             say_text = body[len(parts[0]):].strip()
             if not say_text:
                 await reply_html("Напиши текст после <code>/слскажи</code> (можно с <code>[Голос | стиль]</code> и тегами <code>[смеётся]</code>, <code>[шёпотом]</code>, <code>[пауза]</code>)")
@@ -1161,9 +1243,8 @@ class CommandHandler:
             q = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
             if not q.allowed:
                 if q.should_warn:
-                    await reply_html(q.warning_text)
+                    await reply_html(esc_html(q.warning_text))
                 return True
-            chat = await self.db.get_chat(chat_id) or {}
             req_voice = ""
             req_style = ""
             m_vs = re.match(r"^\s*\[([^\]]{2,80})\]\s+(.+)$", say_text, re.S)
@@ -1188,9 +1269,23 @@ class CommandHandler:
                 ogg = await self.llm.synthesize_voice_ogg(say_text, provider=prov, voice=voice, style=req_style)
                 bio = io.BytesIO(ogg)
                 bio.name = "say.ogg"
-                await self.sender.send_file_safe(
-                    client, chat_id, bio, reply_to=event.id, voice_note=True, action="record-audio"
+                v_mid = await self.sender.send_file_safe(
+                    client, chat_id, bio, reply_to=event.id, voice_note=True, action="record-audio",
+                    allow_tg_links=bool(chat.get("allow_tg_links", 1)),
                 )
+                if v_mid:
+                    try:
+                        me = await client.get_me()
+                        await self.db.save_message(
+                            chat_id=chat_id, msg_id=int(v_mid),
+                            sender_id=(me.id if me else 0), sender_name=self.settings.bot_name,
+                            sender_username=(getattr(me, "username", "") or "") if me else "",
+                            reply_to_msg_id=event.id, text="", media_type="голосовое",
+                            media_desc=f"Голосовое ({voice}): {say_text[:280]}", is_bot=True,
+                            max_keep=self.settings.max_stored_msgs_per_chat,
+                        )
+                    except Exception:
+                        pass
             except Exception as e:
                 await reply_html(f"Не вышло озвучить: {esc_html(public_error(e))}")
             return True
@@ -1422,7 +1517,11 @@ class CommandHandler:
                     bio = io.BytesIO(crop_b)
                     bio.name = f"crop_stage{res.get('stage', 2)}.jpg"
                     cap = f"Этап {res.get('stage')}/4 ({res.get('points')} очк.)" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}"
-                    await self.sender.send_file_safe(client, chat_id, bio, caption=cap, reply_to=event.id, action="photo")
+                    ch_g = await self.db.get_chat(chat_id) or {}
+                    await self.sender.send_file_safe(
+                        client, chat_id, bio, caption=cap, reply_to=event.id, action="photo",
+                        allow_tg_links=bool(ch_g.get("allow_tg_links", 1)),
+                    )
                     return True
                 txt_out = res.get("next_question") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
                 await reply_html(esc_html(txt_out), auto_delete_sec=0.0)
@@ -1455,7 +1554,10 @@ class CommandHandler:
             if crop_b:
                 bio = io.BytesIO(crop_b)
                 bio.name = "crop_stage1.jpg"
-                await self.sender.send_file_safe(client, chat_id, bio, caption=res.get("public_prompt") or "", reply_to=event.id, action="photo")
+                await self.sender.send_file_safe(
+                    client, chat_id, bio, caption=res.get("public_prompt") or "", reply_to=event.id, action="photo",
+                    allow_tg_links=bool(chat_row.get("allow_tg_links", 1)),
+                )
                 return True
             await reply_html(esc_html(res.get("public_prompt") or "Игра запущена!"), auto_delete_sec=0.0)
             return True
@@ -1535,10 +1637,11 @@ class CommandHandler:
             return True
 
         if cmd in ("слзабудь", "slforget"):
-            rem_args = " ".join(args).lower()
-            all_c = is_dm and any(w in rem_args for w in ("все", "всё", "all"))
+            toks_f = {a.strip().lower() for a in args if a.strip()}
+            all_c = is_dm and bool(toks_f & {"все", "всё", "all"})
             res = await self.db.forget_user_in_chat(chat_id, sender_id, all_chats=all_c)
             scope_lbl = "во всех чатах" if all_c else "в этом чате"
+            emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"forget_user": True, "all_chats": all_c, "facts_deleted": res["facts_deleted"]})
             await reply_html(f"🧹 Готово: удалил твои сохранённые факты ({scope_lbl}): <b>{res['facts_deleted']}</b>.", auto_delete_sec=45.0)
             return True
 
@@ -1629,33 +1732,32 @@ class CommandHandler:
                 n_collect = max(20, min(max_n, int(q_args.pop(0))))
             question = " ".join(q_args).strip() or "Сделай подробную хронологическую сводку: главные темы, споры, договорённости, кто участвовал и кликабельные ссылки на ключевые сообщения."
 
-            # Parallel 4-worker window collector (Pocket_bitik-style!)
-            workers = max(1, min(4, -(-n_collect // 400)))
-            overfetch = int(n_collect * 1.12) + 15
-            per = -(-overfetch // workers)
+            # Sequential cursor-based collection (Telethon batches 100/RPC automatically without add_offset gaps!)
+            overfetch = int(n_collect * 1.10) + 15
+            ignored_rows = await self.db.list_ignored_users()
+            ignored_ids = {int(r["user_id"]) for r in ignored_rows if r.get("user_id")}
+            ignored_uns = {str(r.get("username") or "").lstrip("@").lower() for r in ignored_rows if r.get("username")}
             collected_map: dict[int, Any] = {}
-
-            async def _collect_win(k: int) -> list[Any]:
-                out_w: list[Any] = []
-                try:
-                    async for m in client.iter_messages(chat_id, offset_id=event.id, add_offset=k * per, limit=per):
-                        if not m:
-                            continue
-                        if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
-                            continue
-                        out_w.append(m)
-                except FloodWaitError as fw:
-                    log.warning("/слсбор window %d FloodWait %ss (%d msgs)", k, fw.seconds, len(out_w))
-                    if fw.seconds <= 6:
-                        await asyncio.sleep(fw.seconds + 1)
-                except Exception as e:
-                    log.debug("/слсбор window %d error: %s", k, e)
-                return out_w
-
-            chunks_w = await asyncio.gather(*(_collect_win(k) for k in range(workers)))
-            for ch in chunks_w:
-                for m in ch:
+            try:
+                async for m in client.iter_messages(chat_id, offset_id=event.id, limit=overfetch):
+                    if not m:
+                        continue
+                    if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
+                        continue
+                    sid_m = int(getattr(m, "sender_id", None) or 0)
+                    if sid_m and sid_m != self.settings.owner_id and sid_m in ignored_ids:
+                        continue
+                    snd_m = getattr(m, "sender", None)
+                    sun_m = (getattr(snd_m, "username", "") or "").lstrip("@").lower() if snd_m else ""
+                    if sun_m and sid_m != self.settings.owner_id and sun_m in ignored_uns:
+                        continue
                     collected_map[int(m.id)] = m
+                    if len(collected_map) >= n_collect:
+                        break
+            except FloodWaitError as fw:
+                log.warning("/слсбор FloodWait %ss (%d msgs collected)", fw.seconds, len(collected_map))
+            except Exception as e:
+                log.debug("/слсбор iter error: %s", e)
             msgs_sorted = sorted(collected_map.values(), key=lambda x: int(x.id))[-n_collect:]
             if not msgs_sorted:
                 await reply_html("Не удалось собрать сообщения этого чата.")
@@ -1758,7 +1860,7 @@ class CommandHandler:
             header_line = f"🔎 Собрал {len(msgs_sorted)} сообщ. ({first_dt} … {last_dt})\n\n"
             full_ans = header_line + ans
             allow_links = bool(chat_row.get("allow_tg_links", 1))
-            sent_ids = await self.sender.send_burst(
+            receipts = await self.sender.send_burst(
                 client,
                 chat_id,
                 full_ans,
@@ -1767,25 +1869,23 @@ class CommandHandler:
                 chat_username=chat_un,
                 auto_collapse=True,
                 allow_tg_links=allow_links,
+                return_receipts=True,
             )
-            if sent_ids:
-                rendered_s, pm_s = render_telegram_html(
-                    full_ans, chat_id=chat_id, chat_username=chat_un, allow_tg_links=allow_links
-                )
-                stored_s = strip_html_tags(rendered_s) if pm_s == "html" else rendered_s
+            if receipts:
                 try:
                     me = await client.get_me()
-                    await self.db.save_message(
-                        chat_id=chat_id,
-                        msg_id=int(sent_ids[-1]),
-                        sender_id=(me.id if me else 0),
-                        sender_name=self.settings.bot_name,
-                        sender_username=(getattr(me, "username", "") or "") if me else "",
-                        reply_to_msg_id=event.id,
-                        text=(stored_s or full_ans)[:4000],
-                        is_bot=True,
-                        max_keep=self.settings.max_stored_msgs_per_chat,
-                    )
+                    for rc in receipts:
+                        await self.db.save_message(
+                            chat_id=chat_id,
+                            msg_id=int(rc["msg_id"]),
+                            sender_id=(me.id if me else 0),
+                            sender_name=self.settings.bot_name,
+                            sender_username=(getattr(me, "username", "") or "") if me else "",
+                            reply_to_msg_id=rc.get("reply_to"),
+                            text=str(rc.get("text") or full_ans)[:4000],
+                            is_bot=True,
+                            max_keep=self.settings.max_stored_msgs_per_chat,
+                        )
                 except Exception:
                     pass
             return True
@@ -1796,6 +1896,7 @@ class CommandHandler:
                 await reply_html("Настройки Славика доступны только Owner")
                 return True
             await self.db.update_chat(chat_id, enabled=0)
+            emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"enabled": False, "cmd": cmd})
             log.info("Owner disabled chat=%s via /%s", chat_id, cmd)
             await reply_html("Выключил себя в этом чате")
             return True
@@ -1810,6 +1911,14 @@ class CommandHandler:
             log.info("Owner enabled chat=%s via /%s", chat_id, cmd)
             await reply_html("Окей, я в этом чате <b>включён</b>")
             return True
+
+        # ---- Fast owner model switcher shortcut (/слмодель /slmodel) ----
+        if cmd in ("слмодель", "slmodel"):
+            if not is_owner:
+                await reply_html("Менять модель Славика может только Owner")
+                return True
+            cmd = "славик"
+            args = ["model", *args]
 
         # ---- Main owner control commands (/славик /slavik) ----
         if cmd in ("славик", "slavik"):
@@ -1859,16 +1968,103 @@ class CommandHandler:
                     lines.append(f"• {esc_html(c['title'] or c['chat_id'])} (<code>{c['chat_id']}</code>) — модель: <code>{esc_html(c['model_override'] or 'default')}</code>")
                 await reply_html("\n".join(lines))
                 return True
-            if sub == "model":
-                if len(args) < 2:
-                    cur = await self.db.get_chat(chat_id)
-                    g = await self.db.get_setting("chat_model", self.settings.default_chat_model)
-                    await reply_html(f"Модель чата: <code>{esc_html((cur or {}).get('model_override') or g)}</code>")
+            if sub in ("model", "модель", "models", "модели"):
+                cur = await self.db.get_chat(chat_id) or {}
+                g_mdl = await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                cur_chat_mdl = (cur.get("model_override") or "").strip()
+                all_models = await self.llm.list_models()
+                og_models = [m for m in all_models if m.startswith("opencode-go/")]
+                cp_models = [m for m in all_models if not m.startswith("opencode-go/")]
+
+                if len(args) < 2 or (len(args) == 2 and args[1].lower() in ("list", "список", "all", "все", "go", "opencode")):
+                    lines = [
+                        f"<b>🧠 Модель Славика:</b>",
+                        f"• Этот чат: <code>{esc_html(cur_chat_mdl or (g_mdl + ' (глобальная)'))}</code>",
+                        f"• Глобальный дефолт: <code>{esc_html(g_mdl)}</code>",
+                    ]
+                    body_m: list[str] = []
+                    if og_models:
+                        body_m.append(f"<b>🚀 OpenCode Go ({len(og_models)} моделей):</b>")
+                        for idx_m, m_id in enumerate(og_models, 1):
+                            short_m = m_id.split("/", 1)[1]
+                            mark = " ✅" if (cur_chat_mdl or g_mdl) == m_id else ""
+                            body_m.append(f"{idx_m}. <code>{esc_html(short_m)}</code>{mark}")
+                    if cp_models:
+                        body_m.append(f"\n<b>🔌 cli-proxy-api ({len(cp_models)} моделей):</b>")
+                        for m_id in cp_models[:25]:
+                            mark = " ✅" if (cur_chat_mdl or g_mdl) == m_id else ""
+                            body_m.append(f"• <code>{esc_html(m_id)}</code>{mark}")
+                    body_m.append(
+                        "\n<b>Переключение:</b>\n"
+                        "• <code>/славик model 2</code> — по номеру из OpenCode Go\n"
+                        "• <code>/славик model glm-5.3-flash</code> или <code>/славик model kimi</code> — по имени/подстроке\n"
+                        "• <code>/славик model opencode-go/&lt;id&gt;</code> — любая модель OpenCode Go\n"
+                        "• <code>/славик model global &lt;модель&gt;</code> — поменять глобально для всех чатов\n"
+                        "• <code>/славик model default</code> — сбросить чат на глобальную"
+                    )
+                    await reply_html("\n".join(lines) + f"\n<blockquote expandable>{chr(10).join(body_m)}</blockquote>", auto_delete_sec=0.0)
                     return True
-                mdl = args[1][:120]
-                val = "" if mdl == "default" else mdl
-                await self.db.update_chat(chat_id, model_override=val)
-                await reply_html(f"Поставил модель для этого чата: <code>{esc_html(mdl)}</code>")
+
+                is_global_set = args[1].lower() in ("global", "глобал", "все", "all")
+                raw_req = (args[2] if (is_global_set and len(args) >= 3) else args[1]).strip()[:140]
+                if not raw_req:
+                    await reply_html("Укажи модель, например: <code>/славик model global glm-5.3-flash</code>")
+                    return True
+
+                if raw_req.lower() in ("default", "reset", "сброс") and not is_global_set:
+                    await self.db.update_chat(chat_id, model_override="")
+                    emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"model_override": ""})
+                    await reply_html(f"Сбросил модель чата на глобальную: <code>{esc_html(g_mdl)}</code>")
+                    return True
+
+                chosen = ""
+                # 1. Numeric index into OpenCode Go list
+                if raw_req.isdigit():
+                    idx_pick = int(raw_req) - 1
+                    if 0 <= idx_pick < len(og_models):
+                        chosen = og_models[idx_pick]
+                    else:
+                        await reply_html(f"Номер <code>{raw_req}</code> вне диапазона OpenCode Go (1..{len(og_models)}). Глянь <code>/славик model list</code>")
+                        return True
+                else:
+                    req_low = raw_req.lower()
+                    if req_low.startswith("go/"):
+                        raw_req = "opencode-go/" + raw_req[3:]
+                        req_low = raw_req.lower()
+                    # 2. Exact match in live OpenCode Go or cli-proxy lists
+                    for m_id in og_models:
+                        if m_id.lower() == req_low or m_id.split("/", 1)[1].lower() == req_low:
+                            chosen = m_id
+                            break
+                    if not chosen:
+                        for m_id in cp_models:
+                            if m_id.lower() == req_low:
+                                chosen = m_id
+                                break
+                    # 3. Substring match prioritizing OpenCode Go models
+                    if not chosen:
+                        og_hits = [m for m in og_models if req_low in m.lower()]
+                        if og_hits:
+                            og_hits.sort(key=lambda x: (not x.split("/", 1)[1].lower().startswith(req_low), len(x)))
+                            chosen = og_hits[0]
+                    if not chosen:
+                        cp_hits = [m for m in cp_models if req_low in m.lower()]
+                        if cp_hits:
+                            cp_hits.sort(key=lambda x: (not x.lower().startswith(req_low), len(x)))
+                            chosen = cp_hits[0]
+                    # 4. Allow ANY explicit custom OpenCode Go / proxy model ID directly
+                    if not chosen:
+                        chosen = raw_req
+
+                prov_lbl = "OpenCode Go" if chosen.startswith("opencode-go/") else "cli-proxy-api"
+                if is_global_set:
+                    await self.db.set_setting("chat_model", chosen)
+                    emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"global_chat_model": chosen})
+                    await reply_html(f"🌐 Поставил глобальную модель по умолчанию: <code>{esc_html(chosen)}</code> ({prov_lbl})", auto_delete_sec=0.0)
+                else:
+                    await self.db.update_chat(chat_id, model_override=chosen)
+                    emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"model_override": chosen})
+                    await reply_html(f"🧠 Поставил модель для этого чата: <code>{esc_html(chosen)}</code> ({prov_lbl})", auto_delete_sec=0.0)
                 return True
             if sub == "persona":
                 if len(args) < 2 or args[1] == "list":

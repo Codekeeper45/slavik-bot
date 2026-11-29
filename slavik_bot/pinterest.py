@@ -22,6 +22,7 @@ from typing import Any, Optional
 import httpx
 
 from .llm import is_unsafe_web_query_or_url
+from .netguard import SSRFError, safe_get
 
 log = logging.getLogger("slavik.pinterest")
 
@@ -29,7 +30,14 @@ _PINTEREST_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-_PINTEREST_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?pinterest\.[a-z.]{2,6}$|^pin\.it$", re.I)
+_PINTEREST_VALID_TLDS = (
+    "com", "co.uk", "de", "fr", "es", "it", "jp", "ru", "ca", "com.au", "com.mx",
+    "pt", "nl", "pl", "se", "ch", "at", "kr", "nz", "ie", "cl", "co", "dk", "ph", "be",
+)
+_PINTEREST_HOST_RE = re.compile(
+    rf"^(?:[a-z0-9-]+\.)?pinterest\.(?:{'|'.join(re.escape(t) for t in _PINTEREST_VALID_TLDS)})$|^pin\.it$",
+    re.I,
+)
 _BOARD_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _RESERVED_PATHS = frozenset({
     "pin", "search", "ideas", "today", "explore", "resource", "settings",
@@ -307,27 +315,29 @@ class PinterestClient:
         if not is_pinterest_url(u):
             return {"error": "Это не ссылка Pinterest (нужен pinterest.com/pin/... или pin.it/...)."}
 
-        # Manual host-pinned redirect follow (SSRF-safe: every hop must stay on pinterest.* or pin.it)
+        # Manual host-pinned redirect follow via safe_get (SSRF + DNS-pinning + Pinterest domain allowlist)
         cur = u
         page_html = ""
-        async with httpx.AsyncClient(
-            headers={"User-Agent": _PINTEREST_UA, "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8"},
-            follow_redirects=False,
-            timeout=12.0,
-        ) as hc:
-            for _ in range(5):
-                if not is_pinterest_url(cur):
-                    return {"error": "Редирект ведёт за пределы Pinterest — заблокировано."}
-                r = await hc.get(cur)
-                if r.status_code in (301, 302, 303, 307, 308):
-                    loc = r.headers.get("location", "")
-                    if not loc:
-                        break
-                    cur = urllib.parse.urljoin(cur, loc)
-                    continue
-                r.raise_for_status()
-                page_html = r.text[:1_500_000]
-                break
+        hdrs_pin = {"User-Agent": _PINTEREST_UA, "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8"}
+        for _ in range(5):
+            if not is_pinterest_url(cur):
+                return {"error": "Редирект ведёт за пределы Pinterest — заблокировано."}
+            try:
+                r = await safe_get(cur, max_bytes=1_500_000, timeout=12.0, max_redirects=0, headers=hdrs_pin)
+            except SSRFError as e:
+                return {"error": f"URL заблокирован защитой SSRF: {e}"}
+            except Exception as e:
+                return {"error": f"Не удалось загрузить пин Pinterest: {e}"}
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("location", "")
+                if not loc:
+                    break
+                cur = urllib.parse.urljoin(cur, loc)
+                continue
+            if not r.is_success:
+                return {"error": f"Pinterest вернул HTTP {r.status_code} для этого пина."}
+            page_html = r.text()[:1_500_000]
+            break
 
         if not page_html:
             return {"error": "Не удалось загрузить страницу пина Pinterest."}

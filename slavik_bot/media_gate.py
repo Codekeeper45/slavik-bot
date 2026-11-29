@@ -51,22 +51,39 @@ def hamming_hex64(h1: str, h2: str) -> int:
         return 64
 
 
+def is_animated_image(raw: bytes) -> bool:
+    """Return True if raw image bytes contain multiple frames (animated GIF / animated WebP / APNG)."""
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            return int(getattr(im, "n_frames", 1) or 1) > 1
+    except Exception:
+        return False
+
+
 def sniff_media_kind(raw: bytes, mime_hint: str = "") -> tuple[str, str]:
     """Return (category: 'image'|'video'|'other', mime) from magic bytes + hint."""
-    if not raw or len(raw) < 12:
+    if not raw or len(raw) < 4:
         return "other", ""
     if raw[:3] == b"\xff\xd8\xff":
         return "image", "image/jpeg"
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
         return "image", "image/png"
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image", "image/webp"
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
+    if len(raw) >= 6 and raw[:6] in (b"GIF87a", b"GIF89a"):
         return "image", "image/gif"
-    # MP4 / MOV (ftyp box) or WebM / Matroska (EBML header)
-    if raw[4:8] == b"ftyp" or raw[:4] == b"\x1a\x45\xdf\xa3":
+    if raw[:2] == b"BM":
+        return "image", "image/bmp"
+    if raw[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image", "image/tiff"
+    # MP4 / MOV (ftyp box), WebM / Matroska (EBML header), AVI, FLV
+    if (len(raw) >= 8 and raw[4:8] == b"ftyp") or raw[:4] == b"\x1a\x45\xdf\xa3":
         m = "video/webm" if raw[:4] == b"\x1a\x45\xdf\xa3" else "video/mp4"
         return "video", m
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"AVI ":
+        return "video", "video/x-msvideo"
+    if raw[:3] == b"FLV":
+        return "video", "video/x-flv"
     mh = (mime_hint or "").lower()
     if mh.startswith("image/"):
         return "image", mh
@@ -111,6 +128,9 @@ async def extract_video_frames(video_bytes: bytes, max_frames: int = 4) -> list[
                     continue
                 if out_jpg.is_file() and out_jpg.stat().st_size > 200:
                     frames.append((out_jpg.read_bytes(), "image/jpeg"))
+            # Fail closed if ffmpeg dropped most requested timestamps on a real multi-second video
+            if len(frames) < min(2, max_frames):
+                return []
         else:
             out_pat = str(Path(td) / "fr_%02d.jpg")
             proc = await asyncio.create_subprocess_exec(
@@ -153,10 +173,22 @@ class MediaEgressGate:
             return {"safe": True, "category": "non_visual", "score": 0.0, "model": "skip", "latency_ms": 0}
 
         sha = hashlib.sha256(raw).hexdigest()
-        dhash = compute_dhash(raw) if kind == "image" else ""
+        animated = (await asyncio.to_thread(is_animated_image, raw)) if kind == "image" else True
+        dhash = (await asyncio.to_thread(compute_dhash, raw)) if (kind == "image" and not animated) else ""
 
-        # 1. Exact SHA-256 SQLite cache lookup
-        hit = await self.db.get_media_safety_cache(sha, dhash=dhash, max_hamming=DHASH_MAX_HAMMING)
+        # 1. Exact SHA-256 cache lookup first (always valid for exact identical bytes if threshold compatible)
+        hit = await self.db.get_media_safety_cache(sha, dhash="", max_hamming=0)
+        if hit is None and kind == "image" and not animated and dhash:
+            # Perceptual dHash lookup ONLY for static single-frame images (NEVER approve animated GIF/WebP/video by frame #0!)
+            cand = await self.db.get_media_safety_cache("", dhash=dhash, max_hamming=DHASH_MAX_HAMMING)
+            if cand is not None:
+                # Only reuse dHash match if it's a block OR its stored score is strictly below current threshold
+                if (not cand.get("safe")) or float(cand.get("score") or 0.0) < threshold:
+                    hit = cand
+        if hit is not None:
+            # Re-verify cached SAFE verdicts against current threshold
+            if hit.get("safe") and float(hit.get("score") or 0.0) >= threshold:
+                hit = None
         if hit is not None:
             hit["cached"] = True
             hit["latency_ms"] = int((time.monotonic() - t0) * 1000)

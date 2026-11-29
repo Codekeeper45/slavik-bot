@@ -2059,13 +2059,18 @@ function setChatFilter(f, btn) {
 // ---- Load All Data ----
 async function loadAll(notify = false) {
   const st = await api('/api/status');
-  const [md, ch, ps, au, sb, ds, sk, lr, mv, ig, trc, skd] = await Promise.all([
+  const settled = await Promise.allSettled([
     api('/api/models'), api('/api/chats'), api('/api/personas'),
     api('/api/audit'), api('/api/subscriptions'), api('/api/dossiers'), api('/api/stickers'), api('/api/lore'),
     api('/api/media_vault'), api('/api/ignore'),
-    api('/api/traces?limit=30').catch(() => ({ traces: [] })),
-    api('/api/skills/drafts').catch(() => ({ drafts: [], published: [] })),
+    api('/api/traces?limit=30'),
+    api('/api/skills/drafts'),
   ]);
+  const val = (i, def) => (settled[i] && settled[i].status === 'fulfilled' && settled[i].value) ? settled[i].value : def;
+  const md = val(0, { models: [] }), ch = val(1, { chats: [] }), ps = val(2, { personas: [] });
+  const au = val(3, { items: [] }), sb = val(4, { subscriptions: [] }), ds = val(5, { dossiers: [] });
+  const sk = val(6, { stickers: [] }), lr = val(7, { lore: [] }), mv = val(8, { items: [] });
+  const ig = val(9, { ignored: [] }), trc = val(10, { traces: [] }), skd = val(11, { drafts: [], published: [] });
   MODELS = md.models || [];
   PERSONAS = ps.personas || [];
   CHATS = ch.chats || [];
@@ -2139,15 +2144,15 @@ async function loadAll(notify = false) {
     hb.className = 'ax-badge ' + (hl.status === 'ok' ? 'green' : 'red');
     hb.textContent = `Здоровье: ${(hl.status || 'ok').toUpperCase()} · LLM-ош/1ч: ${hl.llm_errors_1h || 0} · Векторы: ${vs.with_vec || 0}`;
   }
-  const blocksHtml = (dl.blocks || []).slice(0, 6).map(b => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><code class="tabular">${String(b.from_hour).padStart(2,'0')}:00–${String(b.to_hour).padStart(2,'0')}:00</code> ${esc(b.activity)} <small style="color:var(--color-text-secondary)">(${esc(b.mood || '')})</small></div>`).join('');
-  const agendaHtml = (st.agenda || []).slice(0, 8).map(a => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;gap:8px"><div><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'neutral')}">${esc(a.status)}</span> ${a.recurrence ? `<span class="ax-badge purple">${esc(a.recurrence)}</span> ` : ''}<strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>${a.status==='pending' ? `<button type="button" class="ax-btn destructive sm" onclick="cancelAgenda(${a.id})">×</button>` : ''}</div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Запланированных напоминаний пока нет.</div>';
+  const blocksHtml = (dl.blocks || []).slice(0, 6).map(b => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border)"><code class="tabular">${esc(String(b.from_hour ?? '').padStart(2,'0'))}:00–${esc(String(b.to_hour ?? '').padStart(2,'0'))}:00</code> ${esc(b.activity)} <small style="color:var(--color-text-secondary)">(${esc(b.mood || '')})</small></div>`).join('');
+  const agendaHtml = (st.agenda || []).slice(0, 8).map(a => `<div style="font-size:0.8125rem;padding:4px 0;border-bottom:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;gap:8px"><div><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'neutral')}">${esc(a.status)}</span> ${a.recurrence ? `<span class="ax-badge purple">${esc(a.recurrence)}</span> ` : ''}<strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>${a.status==='pending' ? `<button type="button" class="ax-btn destructive sm" onclick="cancelAgenda(${Number(a.id)})">×</button>` : ''}</div>`).join('') || '<div style="font-size:0.8125rem;color:var(--color-text-secondary)">Запланированных напоминаний пока нет.</div>';
   document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:6px">Расписание дня Славика</div>${blocksHtml}</div><div><div class="ax-label" style="margin-bottom:6px">Мелочи дня и Напоминания (Agenda)</div><div style="font-size:0.8125rem;margin-bottom:8px;color:var(--color-text-secondary)">${(dl.events || []).map(esc).join(' · ') || '—'}</div>${agendaHtml}</div>`;
 
   // Turn Traces table
   const tb = document.getElementById('tracesBody');
   if (tb) {
     tb.innerHTML = (trc.traces || []).map(t => {
-      const stepsHtml = (t.steps || []).map(s => `<span class="ax-badge ${s.ok ? 'neutral' : 'red'}" style="margin:1px 2px">${esc(s.tool)} (${s.ms || 0}мс)</span>`).join('') || '—';
+      const stepsHtml = (t.steps || []).map(s => `<span class="ax-badge ${s.ok ? 'neutral' : 'red'}" style="margin:1px 2px">${esc(s.tool)} (${esc(s.ms || 0)}мс)</span>`).join('') || '—';
       return `<tr>
         <td data-label="Время" class="tabular">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
         <td data-label="Чат" class="tabular"><code>${t.chat_id}</code></td>
@@ -2486,21 +2491,29 @@ async function delIgnore(id) {
 function renderDossiers() {
   const q = (document.getElementById('dossierFilterInput')?.value || '').trim().toLowerCase();
   const list = DOSSIERS.filter(d => !q || `${d.display_name} ${d.username} ${(d.facts || []).join(' ')}`.toLowerCase().includes(q));
-  document.getElementById('dossiersList').innerHTML = list.map(d => `
+  document.getElementById('dossiersList').innerHTML = list.map(d => {
+    const gFacts = Array.isArray(d.global_facts) ? d.global_facts : (d.facts || []);
+    const cFacts = Array.isArray(d.chat_facts) ? d.chat_facts : [];
+    const cBlock = cFacts.length
+      ? `<div style="margin-top:var(--spacing-2);font-size:0.75rem;color:var(--color-text-secondary)"><strong>Факты из конкретных чатов (только чтение, не промоутятся в глобальные):</strong><br>${cFacts.map(f => `• ${esc(f)}`).join('<br>')}</div>`
+      : '';
+    return `
     <div class="ax-surface">
       <div class="ax-row" style="justify-content:space-between;margin-bottom:var(--spacing-3)">
         <div>
           <strong>${esc(d.display_name || d.user_id)}</strong>
           <span style="color:var(--color-text-secondary);margin-left:6px">@${esc(d.username || 'без_юзернейма')}</span>
-          <code class="tabular" style="margin-left:6px">${d.user_id}</code>
+          <code class="tabular" style="margin-left:6px">${Number(d.user_id)}</code>
         </div>
         <div class="ax-row">
-          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${Number(d.user_id)})">Сохранить</button>
-          <button type="button" class="ax-btn destructive sm" onclick="delDossier(${d.user_id})">Удалить</button>
+          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${Number(d.user_id)})">Сохранить глобальные</button>
+          <button type="button" class="ax-btn destructive sm" onclick="delDossier(${Number(d.user_id)})">Удалить</button>
         </div>
       </div>
-      <textarea id="df_${d.user_id}" class="ax-textarea" style="min-height:76px">${esc((d.facts || []).join('\n'))}</textarea>
-    </div>`).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Досье наполняются автоматически по мере общения в чатах.</span></div></div>';
+      <textarea id="df_${Number(d.user_id)}" class="ax-textarea" style="min-height:76px" placeholder="Глобальные факты (по одному на строку)">${esc(gFacts.join('\n'))}</textarea>
+      ${cBlock}
+    </div>`;
+  }).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Досье наполняются автоматически по мере общения в чатах.</span></div></div>';
 }
 
 function renderStickers() {
@@ -2872,10 +2885,11 @@ async function sendSandbox() {
         history: SB_HIST,
       }),
     });
-    SB_HIST.push({ role: 'user', content: msg }, { role: 'assistant', content: r.raw });
-    (r.chunks || [r.raw]).forEach((ch, i) => {
-      const meta = i === (r.chunks.length - 1)
-        ? `<div class="ax-msg-meta">${esc(r.model)} · ${r.latency_ms} мс · ${r.tokens} ток. (кэш: ${r.cached_tokens || 0})</div>`
+    SB_HIST.push({ role: 'user', content: msg }, { role: 'assistant', content: r.raw || '' });
+    const chunks = (Array.isArray(r.chunks) && r.chunks.length) ? r.chunks : [r.raw || ''];
+    chunks.forEach((ch, i) => {
+      const meta = i === (chunks.length - 1)
+        ? `<div class="ax-msg-meta">${esc(r.model)} · ${esc(r.latency_ms)} мс · ${esc(r.tokens)} ток. (кэш: ${esc(r.cached_tokens || 0)})</div>`
         : '';
       box.innerHTML += `<div class="ax-msg bot">${esc(ch)}${meta}</div>`;
     });

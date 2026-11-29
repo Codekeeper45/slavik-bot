@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from difflib import SequenceMatcher
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -28,7 +29,9 @@ _SPOOF_RE = re.compile(r"(славик\s*\(ты\)|\(ты\)|владелец|\bow
 
 
 def _safe_display_name(name: str) -> str:
-    clean = _SPOOF_RE.sub("", str(name or "")).replace("\n", " ").strip()
+    norm = unicodedata.normalize("NFKC", str(name or ""))
+    norm = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", norm)
+    clean = _SPOOF_RE.sub("", norm).strip()
     return clean[:64] or "Без имени"
 
 
@@ -228,7 +231,8 @@ def format_history_lines(
         media_part = ""
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
         if m.get("media_desc"):
-            media_part = f" [{mtype or 'медиа'}: {m['media_desc']}]"
+            clean_md = re.sub(r"[\r\n]+", " ", str(m["media_desc"])).strip()[:280]
+            media_part = f" [{mtype or 'медиа'}: {clean_md}]"
         elif mtype:
             media_part = f" [{mtype}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
@@ -248,7 +252,7 @@ class MemoryManager:
         # In-flight guards: background jobs are spawned per incoming message, so without them the same
         # summary / dossier would be rebuilt N times concurrently (token burn + racing writes).
         self._compress_inflight: set[int] = set()
-        self._dossier_inflight: set[int] = set()
+        self._dossier_inflight: set[tuple[int, int]] = set()
 
     async def get_aux_model(self) -> str:
         return await self.db.get_setting("aux_model", "opencode-go/deepseek-v4.1-flash")
@@ -269,10 +273,11 @@ class MemoryManager:
         # Keep the last 35 messages raw in live context; summarize older chunks once >= 55 pending
         if len(pending) < 55:
             return False
-        to_fold = pending[:-35]
+        # Fold a bounded oldest-first contiguous prefix so ALL folded messages fit in budget (never skip messages!)
+        to_fold = pending[:-35][:75]
         if not to_fold:
             return False
-        chunk_text = "\n".join(format_history_lines(to_fold, char_budget=16000))
+        chunk_text = "\n".join(format_history_lines(to_fold, char_budget=26000))
         prev = summary.get("rolling_summary") or ""
         prompt = (
             "Сожми историю Telegram-чата в компактную фактическую выжимку на русском (до 1200 символов).\n"
@@ -341,9 +346,10 @@ class MemoryManager:
     async def maybe_update_user_dossier(
         self, chat_id: int, user_id: int, display_name: str, username: str, force: bool = False
     ) -> bool:
-        if user_id in self._dossier_inflight:
+        dkey = (int(chat_id), int(user_id))
+        if dkey in self._dossier_inflight:
             return False
-        self._dossier_inflight.add(user_id)
+        self._dossier_inflight.add(dkey)
         try:
             ok = await self._update_user_dossier(chat_id, user_id, display_name, username, force)
             if not ok:
@@ -355,7 +361,7 @@ class MemoryManager:
             log.warning("dossier job user=%s failed: %s", user_id, e)
             return False
         finally:
-            self._dossier_inflight.discard(user_id)
+            self._dossier_inflight.discard(dkey)
 
     async def _update_user_dossier(
         self, chat_id: int, user_id: int, display_name: str, username: str, force: bool = False
@@ -404,7 +410,7 @@ class MemoryManager:
             return False
         if not isinstance(facts, list):
             return False
-        merged = merge_facts([], [str(x) for x in facts if isinstance(x, (str, int, float))], limit=14)
+        merged = merge_facts(existing, [str(x) for x in facts if isinstance(x, (str, int, float))], limit=14)
         if not merged and existing:
             return False  # never wipe a dossier because the model returned []
         await self.db.save_dossier_facts(user_id, merged, display_name, username, chat_id=chat_id)

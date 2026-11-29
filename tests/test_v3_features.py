@@ -703,6 +703,294 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         else:
             print(f"[PASS] v3.5 Foundation & Agentic ({len(schema_names)} tools/{schema_chars}ch, get_tool_result, anti-Iris, Fandom API, skill hints!)")
 
+        # 23. v3.6 Full Telemetry, /славик model OpenCode Go picker, Delete-2-Bubbles Repro & 3-Model Review Hardening!
+        import io as _io
+        from PIL import Image as _PILImage
+        from slavik_bot.telemetry import init_telemetry, emit_event
+        from slavik_bot.burst_sender import FloodCooldownActive
+        from slavik_bot.commands import CommandHandler
+        from slavik_bot.media_gate import is_animated_image
+        from slavik_bot.netguard import is_ssrf_blocked, html_to_text
+        from slavik_bot.persona import build_dynamic_context_block
+        from slavik_bot.quotas import QuotaManager
+
+        # 23a. Telemetry JSONL + redaction + ring buffer filter
+        tel = init_telemetry(Path(tdir) / "tel_data")
+        emit_event(
+            "llm_call",
+            chat_id=-100999,
+            user_id=1000000001,
+            turn_id="t_abc123",
+            data={
+                "action": "test_secret",
+                "detail": "key=AIzaSyDummySecretKey12345678901234567890 and Bearer sk-proj-supersecret123456789012345",
+                "api_key": "should_hide",
+                "url": "https://example.com/?key=SECRET999",
+                "safe": 42,
+            },
+        )
+        ev_list = tel.recent(limit=10, chat_id=-100999, event_type="llm_call", turn_id="t_abc123")
+        assert len(ev_list) == 1, f"Expected 1 telemetry event, got {ev_list}"
+        log_blob = tel.log_path.read_text(encoding="utf-8")
+        assert "AIzaSyDummySecret" not in log_blob and "sk-proj-supersecret" not in log_blob, f"Secret leaked to JSONL: {log_blob}"
+        assert "should_hide" not in log_blob and "SECRET999" not in log_blob, f"Meta secret leaked to JSONL: {log_blob}"
+        assert "<REDACTED" in log_blob
+
+        # 23b. AntiBanSender: scheme-less t.me/ stripping, FloodCooldownActive instant raise, return_receipts + thread_id
+        bare_html, _ = render_telegram_html("Зайди на t.me/boardgames_chat/55 и telegram.me/testbot!", allow_tg_links=False)
+        assert "t.me/" not in bare_html and "telegram.me/" not in bare_html, f"Scheme-less TG link leaked: {bare_html}"
+        bs_test = AntiBanSender()
+        bs_test._flood_until = time.time() + 1800.0  # 30-min flood wait
+        flood_raised = False
+        try:
+            await bs_test._wait_rate_limit(-100999)
+        except FloodCooldownActive:
+            flood_raised = True
+        assert flood_raised, "Long FloodWait did not fail fast with FloodCooldownActive!"
+        bs_test._flood_until = 0.0
+
+        sent_tg_calls: list[dict] = []
+        class _BurstClient:
+            def __init__(self):
+                self._nid = 5000
+            async def send_message(self, chat_id, text, reply_to=None, **kw):
+                self._nid += 1
+                sent_tg_calls.append({"id": self._nid, "text": text, "reply_to": reply_to})
+                return SimpleNamespace(id=self._nid)
+            def action(self, *a, **kw):
+                class _NoopCtx:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *x): return False
+                return _NoopCtx()
+
+        receipts_b = await bs_test.send_burst(
+            _BurstClient(), -100999, "Пузырь 1 || Пузырь 2",
+            reply_to=700, burst_enabled=True, max_burst=2, thread_id=42, return_receipts=True,
+        )
+        assert len(receipts_b) == 2, f"Expected 2 burst receipts, got {receipts_b}"
+        assert receipts_b[0]["reply_to"] == 700 and receipts_b[1]["reply_to"] == 42, f"Forum thread_id lost on bubble #2: {receipts_b}"
+
+        # 23c. EXACT REPRO of Owner's live bug: 2-bubble reply saved completely -> delete last_n=2 deletes BOTH bubbles (incl. reply #1!)
+        del_chat = -10099901
+        await db.upsert_chat(del_chat, title="DeleteRepro", username="delrepro")
+        await db.update_chat(del_chat, enabled=1)
+        now_ts = time.time()
+        # Earlier unrelated bot msg #100, user trigger #200, then 2-bubble bot reply #201 (reply_to=200) and #202 (bubble #2, reply_to=None)
+        await db.save_message(del_chat, 100, 99999, "Славик", "slavik", None, "Старое сообщение", is_bot=True, ts=now_ts - 60)
+        await db.save_message(del_chat, 200, 1000000001, "Owner", "owner", None, "Привет Славик", is_bot=False, ts=now_ts - 10)
+
+        live_tg_msgs: dict[int, Any] = {
+            100: SimpleNamespace(id=100, sender_id=99999, raw_text="Старое сообщение", reply_to=None, reply_to_msg_id=None, date=datetime.fromtimestamp(now_ts - 60, timezone.utc)),
+            200: SimpleNamespace(id=200, sender_id=1000000001, raw_text="Привет Славик", reply_to=None, reply_to_msg_id=None, date=datetime.fromtimestamp(now_ts - 10, timezone.utc)),
+        }
+        deleted_tg_ids: list[int] = []
+        class _DeleteReproClient:
+            def __init__(self):
+                self._nid = 200
+            async def get_me(self):
+                return SimpleNamespace(id=99999, username="slavik")
+            async def send_message(self, chat_id, text, reply_to=None, **kw):
+                self._nid += 1
+                m = SimpleNamespace(
+                    id=self._nid, sender_id=99999, raw_text=text,
+                    reply_to=(SimpleNamespace(reply_to_msg_id=reply_to) if reply_to else None),
+                    reply_to_msg_id=reply_to,
+                    date=datetime.fromtimestamp(time.time(), timezone.utc),
+                )
+                live_tg_msgs[self._nid] = m
+                return m
+            def action(self, *a, **kw):
+                class _NoopCtx:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *x): return False
+                return _NoopCtx()
+            async def get_messages(self, cid, ids=None, limit=50, **kw):
+                if ids is None:
+                    return [live_tg_msgs[mid] for mid in sorted(live_tg_msgs.keys(), reverse=True)[: int(limit or 50)]]
+                if isinstance(ids, list):
+                    return [live_tg_msgs.get(int(i)) for i in ids]
+                return live_tg_msgs.get(int(ids))
+            async def iter_messages(self, cid, limit=50, **kw):
+                for mid in sorted(live_tg_msgs.keys(), reverse=True)[: int(limit or 50)]:
+                    yield live_tg_msgs[mid]
+            async def delete_messages(self, cid, ids):
+                for mid in (ids if isinstance(ids, list) else [ids]):
+                    deleted_tg_ids.append(int(mid))
+                    live_tg_msgs.pop(int(mid), None)
+
+        rep_cli = _DeleteReproClient()
+        rep_sender = AntiBanSender()
+        tctx_del = ToolContext(
+            client=rep_cli, db=db, llm=llm, memory=None, quotas=None, sender=rep_sender,
+            art=None, fish=None, sandbox=None, settings=settings,
+            chat=await db.get_chat(del_chat),
+            chat_id=del_chat, msg_id=200, sender_id=1000000001, sender_name="Owner", sender_username="owner", is_dm=False,
+        )
+        tex_del = ToolExecutor(tctx_del)
+        # Send 2-bubble reply via reply_to_message (triggers both bubble #201 reply_to=200 AND bubble #202!)
+        r_two = await tex_del._do_reply_to_message(message_id=200, text="Первый пузырь реплая || Второй пузырь продолжение")
+        assert r_two["ok"] and r_two["sent_msg_ids"] == [201, 202], f"2-bubble reply failed: {r_two}"
+        assert tctx_del.replied_in_turn is True and tctx_del.replied_to_trigger_in_turn is True
+        # BOTH bubbles MUST be saved in DB!
+        assert await db.get_message_by_id(del_chat, 201) is not None, "Bubble #1 (reply!) was dropped from DB!"
+        assert await db.get_message_by_id(del_chat, 202) is not None, "Bubble #2 was dropped from DB!"
+        # Also index both in vec_index to verify purge
+        await db.upsert_vec_item(chat_id=del_chat, thread_id=0, kind="msg", ref_id=201, ts=now_ts, author="Славик", text="Первый пузырь реплая", vec_blob=None, dim=0)
+        await db.upsert_vec_item(chat_id=del_chat, thread_id=0, kind="msg", ref_id=202, ts=now_ts, author="Славик", text="Второй пузырь продолжение", vec_blob=None, dim=0)
+        # Now Owner asks to delete 2 last messages -> MUST delete BOTH 202 and 201 (NOT 100)!
+        del_res = await tex_del._do_delete_my_messages(last_n=2)
+        assert "#201" in del_res and "#202" in del_res, f"Delete last_n=2 failed: {del_res}"
+        assert set(deleted_tg_ids) == {201, 202}, f"Deleted TG IDs mismatch: {deleted_tg_ids}"
+        assert 100 not in deleted_tg_ids and await db.get_message_by_id(del_chat, 100) is not None, "Unrelated older msg #100 was deleted!"
+        assert await db.get_message_by_id(del_chat, 201) is None and await db.get_message_by_id(del_chat, 202) is None
+        fts_after = await db.fts_search_vec(del_chat, '"пузырь"*')
+        assert not fts_after, f"Deleted messages still lingered in vec_fts: {fts_after}"
+
+        # Non-owner burst-sibling delete test + fail-closed on explicit foreign msg_id
+        live_tg_msgs[300] = SimpleNamespace(id=300, sender_id=777, raw_text="вопрос юзера", reply_to=None, reply_to_msg_id=None, date=datetime.fromtimestamp(time.time(), timezone.utc))
+        await db.save_message(del_chat, 300, 777, "User777", "u777", None, "вопрос юзера", is_bot=False)
+        tctx_u = ToolContext(
+            client=rep_cli, db=db, llm=llm, memory=None, quotas=None, sender=rep_sender,
+            art=None, fish=None, sandbox=None, settings=settings,
+            chat=await db.get_chat(del_chat),
+            chat_id=del_chat, msg_id=300, sender_id=777, sender_name="User777", sender_username="u777", is_dm=False,
+        )
+        tex_u = ToolExecutor(tctx_u)
+        r_u2 = await tex_u._do_reply_to_message(message_id=300, text="Ответ юзеру ч.1 || Ответ юзеру ч.2")
+        assert len(r_u2["sent_msg_ids"]) == 2
+        # Non-owner tries to delete explicit older msg #100 -> MUST fail closed (NOT silently delete something else)!
+        bad_del = await tex_u._do_delete_my_messages(msg_ids=[100])
+        assert "удалил" not in bad_del.lower(), f"Non-owner explicit delete #100 should have failed closed: {bad_del}"
+        assert 100 in live_tg_msgs, "Fail-closed violated: #100 got deleted!"
+        # Non-owner deletes own 2-bubble reply (last_n=2) -> BOTH bubbles deleted cleanly!
+        deleted_tg_ids.clear()
+        ok_u_del = await tex_u._do_delete_my_messages(last_n=2)
+        assert set(deleted_tg_ids) == set(r_u2["sent_msg_ids"]), f"Non-owner burst-sibling delete failed: {ok_u_del} / {deleted_tg_ids}"
+
+        # 23d. Sandbox RPC block, ReDoS guard, read-cache invalidation & no error caching
+        rpc_blocked = False
+        try:
+            await tex_del._sandbox_rpc("manage_self_settings", {"allow_nsfw": True})
+        except PermissionError:
+            rpc_blocked = True
+        assert rpc_blocked, "manage_self_settings allowed in sandbox RPC!"
+        for bad_rx in (r"(a{1,})+$", r".*.*.*.*Z"):
+            got_ve = False
+            try:
+                ToolExecutor._validate_safe_regex(bad_rx)
+            except ValueError:
+                got_ve = True
+            assert got_ve, f"ReDoS pattern not rejected: {bad_rx}"
+        # Cache check: failed call must NOT be cached, mutating call invalidates read cache
+        tctx_del.tool_cache["__ro__:k1"] = "1"
+        tctx_del.tool_cache["k1"] = "cached_val"
+        err_out = await tex_del.execute("get_tool_result", {"handle": "nonexistent_999"})
+        assert "не найден" in err_out.lower()
+        assert not any("nonexistent_999" in k for k in tctx_del.tool_cache), "Failed tool output got cached!"
+
+        # 23e. /славик model OpenCode Go picker (list, number, substring, arbitrary opencode-go/..., global, default)
+        cmd_replies: list[str] = []
+        class _FakeModelLLM:
+            async def list_models(self):
+                return [
+                    "opencode-go/glm-5.3-flash",
+                    "opencode-go/kimi-k2.5",
+                    "opencode-go/minimax-m2.5",
+                    "gpt-5.3-codex",
+                ]
+        class _FakeCmdSender:
+            async def send_burst(self, client, chat_id, text, **kw):
+                cmd_replies.append(text)
+                return [{"msg_id": 9001, "text": text, "reply_to": kw.get("reply_to")}] if kw.get("return_receipts") else [9001]
+        router = CommandHandler(
+            db=db, llm=_FakeModelLLM(), memory=None, quotas=QuotaManager(db, settings),
+            sender=_FakeCmdSender(), art=None, fish=None, settings=settings, started_at=time.time(),
+        )
+        fake_ev = SimpleNamespace(chat_id=del_chat, id=400, is_reply=False, message=SimpleNamespace(reply_to=None))
+        # List
+        assert await router.try_handle(rep_cli, fake_ev, "/славик model", 1000000001, "Owner", False, is_owner=True)
+        assert "OpenCode Go" in cmd_replies[-1] and "kimi-k2.5" in cmd_replies[-1]
+        # Select by number (2 -> opencode-go/kimi-k2.5)
+        assert await router.try_handle(rep_cli, fake_ev, "/славик model 2", 1000000001, "Owner", False, is_owner=True)
+        assert (await db.get_chat(del_chat))["model_override"] == "opencode-go/kimi-k2.5"
+        # Select by substring via /слмодель shortcut
+        assert await router.try_handle(rep_cli, fake_ev, "/слмодель minimax", 1000000001, "Owner", False, is_owner=True)
+        assert (await db.get_chat(del_chat))["model_override"] == "opencode-go/minimax-m2.5"
+        # Arbitrary opencode-go/<custom>
+        assert await router.try_handle(rep_cli, fake_ev, "/славик model opencode-go/qwen-3-coder", 1000000001, "Owner", False, is_owner=True)
+        assert (await db.get_chat(del_chat))["model_override"] == "opencode-go/qwen-3-coder"
+        # Global change
+        assert await router.try_handle(rep_cli, fake_ev, "/славик model global kimi", 1000000001, "Owner", False, is_owner=True)
+        assert await db.get_setting("chat_model") == "opencode-go/kimi-k2.5"
+        # Reset to default
+        assert await router.try_handle(rep_cli, fake_ev, "/славик model default", 1000000001, "Owner", False, is_owner=True)
+        assert (await db.get_chat(del_chat))["model_override"] == ""
+
+        # 23f. Gemini TTS female regex, animated GIF safety dHash bypass block, NAT64 + linear html_to_text, diagnostics, games, DB Unicode lower + attitude + quota 0
+        assert resolve_gemini_voice("female")["gender"] == "female", "female matched male substring!"
+        # 2-frame animated GIF detection
+        f1 = _PILImage.new("RGB", (32, 32), (255, 0, 0))
+        f2 = _PILImage.new("RGB", (32, 32), (0, 255, 0))
+        gbuf = _io.BytesIO()
+        f1.save(gbuf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+        assert is_animated_image(gbuf.getvalue()) is True, "2-frame GIF not detected as animated!"
+        # NAT64 SSRF + linear html_to_text performance
+        assert is_ssrf_blocked("http://[64:ff9b::7f00:1]/secret") is True, "NAT64 loopback not blocked!"
+        t_html = time.monotonic()
+        _ = html_to_text("<script>" + ("x" * 50000) + "<p>ok</p>")
+        assert (time.monotonic() - t_html) < 0.25, "html_to_text took too long on unclosed script!"
+        # Diagnostics time validation
+        try:
+            parse_natural_when("в 25:00")
+            assert False, "25:00 should raise ValueError!"
+        except ValueError:
+            pass
+        ts_ev, _, _ = parse_natural_when("завтра в 7 вечера")
+        assert datetime.fromtimestamp(ts_ev, timezone(timedelta(hours=5))).hour == 19, "7 вечера should be 19:00!"
+        # Malformed active_game resilience in persona
+        ctx_blk = build_dynamic_context_block(
+            chat={"chat_id": del_chat, "title": "T"},
+            owner_id=settings.owner_id,
+            owner_username=settings.owner_username,
+            sender_id=1000000001,
+            sender_name="Owner",
+            sender_username="owner",
+            summary_row={},
+            dossiers=[],
+            matched_lore=[],
+            active_game={"game_type": "quiz", "state": "CORRUPTED_STRING"},
+        )
+        assert isinstance(ctx_blk, str)
+        # DB Cyrillic lower(), negative annoyance_delta, quota user_daily_msg_limit=0
+        await db.save_message(del_chat, 888, 777, "Кирилл", "kir", None, "ПРИВЕТ КОСМОС УРА", is_bot=False)
+        cyr_hits = await db.search_messages(del_chat, "привет космос")
+        assert any(r["msg_id"] == 888 for r in cyr_hits), f"Cyrillic lower() search failed: {cyr_hits}"
+        await db.adjust_user_attitude(777, annoyance_delta=10)
+        await db.adjust_user_attitude(777, annoyance_delta=-4)
+        d777 = await db.get_dossier(777)
+        assert int(d777["annoyance"]) == 6, f"Negative annoyance_delta broken: expected 6, got {d777['annoyance']}"
+        qm_zero = QuotaManager(db, settings)
+        cap_zero, _, _ = qm_zero.compute_user_caps({"user_daily_msg_limit": 0}, "free", 0, 0, False)
+        assert cap_zero == 0, f"user_daily_msg_limit=0 fell back to {cap_zero}!"
+
+        # 23g. Action-Grounding anti-hallucination gate + sticker_pack short_name validation
+        import re as _re
+        from slavik_bot.sticker_pack import SlavikStickerPackManager
+        cands_sp = SlavikStickerPackManager._make_short_candidates("Сборище (чат sharysteam18) — Персы!!")
+        assert len(cands_sp) >= 2 and all(_re.fullmatch(r"[a-z][a-z0-9_]{4,31}", c) and "__" not in c for c in cands_sp), f"Bad short candidates: {cands_sp}"
+        assert SlavikUserbot._detect_ungrounded_claim("Залил все стикеры в свой пак!", set()) != "", "Missed ungrounded sticker pack lie!"
+        assert SlavikUserbot._detect_ungrounded_claim("Залил все стикеры в свой пак!", {"generate_sticker_set"}) == "", "False positive when tool succeeded!"
+        assert SlavikUserbot._detect_ungrounded_claim("Не смог добавить стикеры в пак, телега отклонила", set()) == "", "False positive on honest failure!"
+        assert SlavikUserbot._detect_ungrounded_claim("Удалил последние 2 сообщения", set()) != "", "Missed ungrounded delete lie!"
+        assert SlavikUserbot._detect_ungrounded_claim("Удалил последние 2 сообщения", {"delete_my_message"}) == "", "False positive on real delete!"
+        assert SlavikUserbot._detect_ungrounded_claim("Поискал по истории чата — там тишина", set()) != "", "Missed ungrounded chat search lie!"
+        assert SlavikUserbot._detect_ungrounded_claim("Поискал по истории чата — там тишина", {"chat_search"}) == ""
+        assert SlavikUserbot._detect_ungrounded_claim("Та ладно, нормальная тема", set()) == ""
+        assert "стикер" in SlavikUserbot._match_skill_hint("Сделай стикеры с персами умамусуме").lower()
+        assert "отмазк" in SlavikUserbot._match_skill_hint("Славик, стикеры не добавились, набор не найден!").lower()
+
+        print("[PASS] v3.6 Telemetry + /славик model (OpenCode Go) + 2-bubble delete repro + Anti-Hallucination Grounding + 3-model review hardening!")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())

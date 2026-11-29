@@ -8,6 +8,7 @@ Living Agent Engine inspired by AnnenkovLabs/girl-agent, adapted 100% cleanly fo
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -56,6 +57,30 @@ class LivingEngine:
         self._cached_day: str = ""
         self._cached_daily: Optional[dict[str, Any]] = None
         self._last_delete_react: dict[int, float] = {}
+        self._daily_lock = asyncio.Lock()
+
+    def get_cached_daily_life(self) -> dict[str, Any]:
+        """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status)."""
+        day_str, _, weekday = self._today_local()
+        if self._cached_day == day_str and self._cached_daily:
+            return self._cached_daily
+        fp = self.daily_dir / f"{day_str}.json"
+        if fp.is_file():
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                self._cached_day = day_str
+                self._cached_daily = data
+                return data
+            except Exception:
+                pass
+        return {
+            "date": day_str,
+            "weekday": weekday,
+            "vibe": "ещё не сгенерирован (сгенерируется при первом сообщении)",
+            "blocks": [],
+            "events": [],
+            "wants": [],
+        }
 
     def _today_local(self) -> tuple[str, int, str]:
         now = datetime.now(TZ_LOCAL)
@@ -81,96 +106,104 @@ class LivingEngine:
         if self._cached_day == day_str and self._cached_daily:
             return self._cached_daily
 
-        fp = self.daily_dir / f"{day_str}.json"
-        if fp.is_file():
-            try:
-                data = json.loads(fp.read_text(encoding="utf-8"))
-                self._cached_day = day_str
-                self._cached_daily = data
-                return data
-            except Exception:
-                pass
+        async with self._daily_lock:
+            day_str, _, weekday = self._today_local()
+            if self._cached_day == day_str and self._cached_daily:
+                return self._cached_daily
 
-        recent_events = self._load_recent_events(day_str, days=5)
-        recent_block = (
-            "\nНЕ ПОВТОРЯЙ события прошлых дней:\n- " + "\n- ".join(recent_events)
-            if recent_events
-            else ""
-        )
-        prompt = (
-            f"Сгенерируй ОДИН приземлённый, реалистичный день из жизни Славика (парень ~20 лет, ироничный, любит игры, "
-            f"технику, кино/сериалы, мангу, мемы, ковыряется в компе, ценит тишину и честные разговоры). "
-            f"Сегодня: {weekday}, {day_str}. Никакого пафоса и НЕ придумывай конкретные реальные города, родственников или адреса.{recent_block}\n\n"
-            "Верни СТРОГО JSON:\n"
-            "{\n"
-            '  "vibe": "1 короткая фраза общего настроя (напр. сонный но бодрый / ленивый чилл / залип в комп)",\n'
-            '  "blocks": [\n'
-            '    {"from_hour": 9, "to_hour": 12, "activity": "пью кофе, раскачиваюсь, листаю ленту", "mood": "сонный"},\n'
-            '    ... (6-7 блоков, покрывая 09..01)\n'
-            "  ],\n"
-            '  "events": ["2-3 мелких жизненных события дня (сломался наушник / попался годный видос / перегрелся чайник)"],\n'
-            '  "wants": ["2 коротких желания на сегодня (выспаться / досмотреть сериал / потестить новую модель)"]\n'
-            "}"
-        )
-        dl: dict[str, Any] = {
-            "date": day_str,
-            "weekday": weekday,
-            "vibe": "спокойный рабочий чилл",
-            "blocks": [
-                {"from_hour": 9, "to_hour": 13, "activity": "пью кофе, раскачиваюсь и читаю чаты", "mood": "спокойный"},
-                {"from_hour": 13, "to_hour": 18, "activity": "ковыряюсь за компом, смотрю видосы и разбираю дела", "mood": "бодрый"},
-                {"from_hour": 18, "to_hour": 23, "activity": "вечерний чилл, игры/сериал и общение в телеге", "mood": "расслабленный"},
-                {"from_hour": 23, "to_hour": 24, "activity": "залипаю поздно вечером, скоро спать", "mood": "сонный"},
-            ],
-            "events": ["выпил лишнюю кружку кофе"],
-            "wants": ["нормально выспаться", "посмотреть что-нибудь годное вечером"],
-        }
-        try:
-            aux = await self.db.get_setting("aux_model", self.aux_model_default)
-            res = await self.llm.chat_complete(
-                [{"role": "user", "content": prompt}],
-                model=aux,
-                temperature=0.9,
-                reasoning_effort="none",
-                max_tokens=1400,
-                session_key="daily_life_gen",
+            fp = self.daily_dir / f"{day_str}.json"
+            if fp.is_file():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    self._cached_day = day_str
+                    self._cached_daily = data
+                    return data
+                except Exception:
+                    pass
+
+            recent_events = self._load_recent_events(day_str, days=5)
+            recent_block = (
+                "\nНЕ ПОВТОРЯЙ события прошлых дней:\n- " + "\n- ".join(recent_events)
+                if recent_events
+                else ""
             )
-            m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
-            if m:
-                parsed = json.loads(m.group(0))
-                blocks = parsed.get("blocks") if isinstance(parsed, dict) else None
-                clean_blocks = []
-                for b in (blocks if isinstance(blocks, list) else [])[:9]:
-                    if not isinstance(b, dict):
-                        continue
-                    try:
-                        clean_blocks.append({
-                            "from_hour": max(0, min(24, int(b.get("from_hour", 0)))),
-                            "to_hour": max(0, min(24, int(b.get("to_hour", 24)))),
-                            "activity": str(b.get("activity") or "")[:140],
-                            "mood": str(b.get("mood") or "")[:40],
-                        })
-                    except (TypeError, ValueError):
-                        continue
-                if clean_blocks:
-                    dl = {
-                        "date": day_str,
-                        "weekday": weekday,
-                        "vibe": str(parsed.get("vibe") or dl["vibe"])[:140],
-                        "blocks": clean_blocks,
-                        "events": [str(x)[:140] for x in (parsed.get("events") or [])[:3]],
-                        "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
-                    }
-        except Exception as e:
-            log.debug("Daily life generation fallback: %s", e)
+            prompt = (
+                f"Сгенерируй ОДИН приземлённый, реалистичный день из жизни Славика (парень ~20 лет, ироничный, любит игры, "
+                f"технику, кино/сериалы, мангу, мемы, ковыряется в компе, ценит тишину и честные разговоры). "
+                f"Сегодня: {weekday}, {day_str}. Никакого пафоса и НЕ придумывай конкретные реальные города, родственников или адреса.{recent_block}\n\n"
+                "Верни СТРОГО JSON:\n"
+                "{\n"
+                '  "vibe": "1 короткая фраза общего настроя (напр. сонный но бодрый / ленивый чилл / залип в комп)",\n'
+                '  "blocks": [\n'
+                '    {"from_hour": 9, "to_hour": 12, "activity": "пью кофе, раскачиваюсь, листаю ленту", "mood": "сонный"},\n'
+                '    ... (6-7 блоков, покрывая 09..01)\n'
+                "  ],\n"
+                '  "events": ["2-3 мелких жизненных события дня (сломался наушник / попался годный видос / перегрелся чайник)"],\n'
+                '  "wants": ["2 коротких желания на сегодня (выспаться / досмотреть сериал / потестить новую модель)"]\n'
+                "}"
+            )
+            dl: dict[str, Any] = {
+                "date": day_str,
+                "weekday": weekday,
+                "vibe": "спокойный рабочий чилл",
+                "blocks": [
+                    {"from_hour": 9, "to_hour": 13, "activity": "пью кофе, раскачиваюсь и читаю чаты", "mood": "спокойный"},
+                    {"from_hour": 13, "to_hour": 18, "activity": "ковыряюсь за компом, смотрю видосы и разбираю дела", "mood": "бодрый"},
+                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний чилл, игры/сериал и общение в телеге", "mood": "расслабленный"},
+                    {"from_hour": 23, "to_hour": 24, "activity": "залипаю поздно вечером, скоро спать", "mood": "сонный"},
+                ],
+                "events": ["выпил лишнюю кружку кофе"],
+                "wants": ["нормально выспаться", "посмотреть что-нибудь годное вечером"],
+            }
+            generated_ok = False
+            try:
+                aux = await self.db.get_setting("aux_model", self.aux_model_default)
+                res = await self.llm.chat_complete(
+                    [{"role": "user", "content": prompt}],
+                    model=aux,
+                    temperature=0.9,
+                    reasoning_effort="none",
+                    max_tokens=1400,
+                    session_key="daily_life_gen",
+                )
+                m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    blocks = parsed.get("blocks") if isinstance(parsed, dict) else None
+                    clean_blocks = []
+                    for b in (blocks if isinstance(blocks, list) else [])[:9]:
+                        if not isinstance(b, dict):
+                            continue
+                        try:
+                            clean_blocks.append({
+                                "from_hour": max(0, min(24, int(b.get("from_hour", 0)))),
+                                "to_hour": max(0, min(24, int(b.get("to_hour", 24)))),
+                                "activity": str(b.get("activity") or "")[:140],
+                                "mood": str(b.get("mood") or "")[:40],
+                            })
+                        except (TypeError, ValueError):
+                            continue
+                    if clean_blocks:
+                        dl = {
+                            "date": day_str,
+                            "weekday": weekday,
+                            "vibe": str(parsed.get("vibe") or dl["vibe"])[:140],
+                            "blocks": clean_blocks,
+                            "events": [str(x)[:140] for x in (parsed.get("events") or [])[:3]],
+                            "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
+                        }
+                        generated_ok = True
+            except Exception as e:
+                log.debug("Daily life generation fallback: %s", e)
 
-        try:
-            fp.write_text(json.dumps(dl, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        self._cached_day = day_str
-        self._cached_daily = dl
-        return dl
+            if generated_ok:
+                try:
+                    fp.write_text(json.dumps(dl, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                self._cached_day = day_str
+                self._cached_daily = dl
+            return dl
 
     def format_daily_life_hint(self, dl: dict[str, Any]) -> str:
         _, hour, _ = self._today_local()
@@ -195,11 +228,13 @@ class LivingEngine:
         return "\n".join(lines)
 
     # ---- Memory Palace Retrieval ----
-    async def recall_palace(self, chat_id: int, incoming_text: str, limit: int = 5) -> list[dict[str, Any]]:
+    async def recall_palace(self, chat_id: int, incoming_text: str, limit: int = 5, thread_id: int = 0) -> list[dict[str, Any]]:
         kws = extract_keywords(incoming_text, limit=10)
         rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=80)
         if not rows:
             return []
+        if thread_id:
+            rows = [r for r in rows if int(r.get("thread_id") or 0) in (0, int(thread_id))]
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
             hay = f"{r['hall']} {r['room']} {r['quote']} {r['keywords']}".lower()

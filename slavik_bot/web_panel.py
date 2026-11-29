@@ -16,6 +16,7 @@ from .db import Database
 from .llm import LLMClient
 from .netguard import SSRFError, safe_get
 from .quotas import TIER_SPECS, today_str
+from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
 UI_PATH = Path(__file__).resolve().parent / "web_ui.html"
@@ -109,6 +110,7 @@ class DossierUpdateReq(BaseModel):
     display_name: str = ""
     username: str = ""
     facts: list[str]
+    chat_id: int = 0
 
 
 class LoreUpsertReq(BaseModel):
@@ -117,7 +119,7 @@ class LoreUpsertReq(BaseModel):
     aliases: str = ""
     content: str
     image_url: str = ""
-    scope: str = "global"
+    scope: Optional[str] = None
 
 
 class MediaVaultUpdateReq(BaseModel):
@@ -177,6 +179,27 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     _login_failures: dict[str, list[float]] = {}
     SESSION_TTL_SEC = 86400 * 30
 
+    def _const_eq(a: str, b: str) -> bool:
+        return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+    def _client_ip(request: Request) -> str:
+        return (request.client.host if request.client else "unknown") or "unknown"
+
+    def _check_auth_rate(ip: str) -> list[float]:
+        now = time.time()
+        fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
+        if fails:
+            _login_failures[ip] = fails
+        else:
+            _login_failures.pop(ip, None)
+        if len(fails) >= 10:
+            raise HTTPException(status_code=429, detail="Слишком много неудачных попыток входа — подожди 5 минут")
+        return fails
+
+    def _record_auth_fail(ip: str, fails: list[float]) -> None:
+        fails.append(time.time())
+        _login_failures[ip] = fails
+
     def _is_valid_session(tok: str) -> bool:
         if not tok:
             return False
@@ -196,8 +219,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         auth_h = request.headers.get("authorization", "")
         bearer = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
         cookie = request.cookies.get("slavik_token", "")
-        if bearer and secrets.compare_digest(bearer, expected):
-            return
+        if bearer:
+            ip = _client_ip(request)
+            fails = _check_auth_rate(ip)
+            if _const_eq(bearer, expected):
+                _login_failures.pop(ip, None)
+                return
+            _record_auth_fail(ip, fails)
+            raise HTTPException(status_code=401, detail="Unauthorized")
         if cookie and _is_valid_session(cookie):
             return
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -208,14 +237,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/login")
     async def login(req: LoginReq, request: Request, response: Response):
-        ip = (request.client.host if request.client else "unknown") or "unknown"
+        ip = _client_ip(request)
         now = time.time()
-        fails = [t for t in _login_failures.get(ip, []) if now - t < 300.0]
-        if len(fails) >= 10:
-            raise HTTPException(status_code=429, detail="Слишком много неудачных попыток входа — подожди 5 минут")
-        if not settings.web_panel_token or not secrets.compare_digest(req.token.strip(), settings.web_panel_token):
-            fails.append(now)
-            _login_failures[ip] = fails
+        fails = _check_auth_rate(ip)
+        if not settings.web_panel_token or not _const_eq(req.token.strip(), settings.web_panel_token):
+            _record_auth_fail(ip, fails)
             raise HTTPException(status_code=401, detail="Неверный токен панели")
         _login_failures.pop(ip, None)
         # Prune expired sessions and issue a fresh random revocable session token
@@ -262,7 +288,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "stats": st,
             "art_jobs": bot.art.list_jobs(limit=20),
             "sandbox_sessions": bot.sandbox.list_sessions(),
-            "daily_life": bot.living._cached_daily or await bot.living.get_or_generate_daily_life(),
+            "daily_life": (
+                bot.living.get_cached_daily_life()
+                if hasattr(bot.living, "get_cached_daily_life")
+                else (getattr(bot.living, "_cached_daily", None) or {})
+            ),
             "agenda": await db.list_agenda(limit=15),
             "settings": await db.get_all_settings(),
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
@@ -289,6 +319,22 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.get("/api/traces", dependencies=[Depends(require_auth)])
     async def list_traces(limit: int = 40, chat_id: Optional[int] = None):
         return {"traces": await db.list_turn_traces(limit=max(1, min(100, int(limit))), chat_id=chat_id)}
+
+    @app.get("/api/events", dependencies=[Depends(require_auth)])
+    async def list_events(
+        limit: int = 100,
+        chat_id: Optional[int] = None,
+        event_type: Optional[str] = None,
+        turn_id: Optional[str] = None,
+    ):
+        tel = get_telemetry()
+        if not tel:
+            return {"events": [], "log_path": ""}
+        lim = max(1, min(500, int(limit)))
+        return {
+            "events": tel.recent(limit=lim, chat_id=chat_id, event_type=event_type, turn_id=turn_id),
+            "log_path": str(tel.log_path),
+        }
 
     @app.delete("/api/agenda/{item_id}", dependencies=[Depends(require_auth)])
     async def delete_agenda_item(item_id: int):
@@ -384,10 +430,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         elif req.action == "set":
             chat = await db.get_chat(chat_id) or {}
             sub = await db.get_subscription(chat_id, req.user_id)
-            tier = sub["tier"] if sub else "free"
-            exp = sub["expires_at"] if sub else None
+            tier = await bot.quotas.get_effective_tier(chat_id, req.user_id)
+            exp = sub["expires_at"] if (sub and sub.get("tier") == tier) else None
             cur_bonus_art = int(sub["bonus_art"]) if sub else 0
-            tier_base_daily, _, _ = bot.quotas.compute_user_caps(chat, tier, 0, 0, False)
+            act_info = await bot.quotas.get_chat_activity_rows(chat_id)
+            dyn_active = bool(act_info.get("dynamic_active"))
+            tier_base_daily, _, _ = bot.quotas.compute_user_caps(chat, tier, 0, 0, dyn_active)
             await db.set_subscription(
                 chat_id, req.user_id, tier, exp, bonus_msg=req.value - tier_base_daily, bonus_art=cur_bonus_art
             )
@@ -439,7 +487,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
     async def save_dossier(user_id: int, req: DossierUpdateReq):
-        await db.save_dossier_facts(user_id, req.facts, req.display_name, req.username)
+        await db.save_dossier_facts(user_id, req.facts, req.display_name, req.username, chat_id=int(req.chat_id or 0))
         return {"ok": True}
 
     @app.delete("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
@@ -504,6 +552,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.get("/api/lore/{slug}/image", dependencies=[Depends(require_auth)])
     async def lore_image(slug: str):
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
+        if not safe or not await db.get_lore(safe):
+            raise HTTPException(status_code=404, detail="No image")
         for ext in ("jpg", "png", "webp"):
             fp = fandom_dir / f"{safe}.{ext}"
             if fp.is_file():
@@ -515,7 +565,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         slug = re.sub(r"[^a-zA-Z0-9_-]", "_", req.slug.strip())[:64]
         if not slug or not req.title.strip():
             raise HTTPException(status_code=400, detail="Нужны slug и title")
-        scope = req.scope.strip() if re.fullmatch(r"global|chat_-?\d+", req.scope.strip() or "") else "global"
+        if req.scope is None:
+            existing = await db.get_lore(slug)
+            scope = (existing.get("scope") or "global") if existing else "global"
+        else:
+            raw_scope = req.scope.strip()
+            if not re.fullmatch(r"global|chat_-?\d+", raw_scope):
+                raise HTTPException(status_code=400, detail="Некорректный scope (ожидается 'global' или 'chat_<id>')")
+            scope = raw_scope
         img_path = ""
         if req.image_url.strip():
             url = req.image_url.strip()
@@ -540,7 +597,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.delete("/api/lore/{slug}", dependencies=[Depends(require_auth)])
     async def del_lore(slug: str):
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
         await db.delete_lore(slug)
+        if safe:
+            for ext in ("jpg", "png", "webp"):
+                (fandom_dir / f"{safe}.{ext}").unlink(missing_ok=True)
         return {"ok": True}
 
 

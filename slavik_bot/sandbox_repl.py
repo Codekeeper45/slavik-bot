@@ -40,6 +40,7 @@ class ReplSession:
     container_name: str
     workspace_dir: Path
     proc: asyncio.subprocess.Process
+    is_owner: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
@@ -61,13 +62,18 @@ class SandboxManager:
         self.root_dir = Path(base_data_dir) / "sandbox"
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.worker_script = Path(worker_script).resolve()
-        self._sessions: dict[int, ReplSession] = {}
-        self._spawn_locks: dict[int, asyncio.Lock] = {}
+        self._sessions: dict[tuple[int, bool], ReplSession] = {}
+        self._spawn_locks: dict[tuple[int, bool], asyncio.Lock] = {}
         self._reaper_task: Optional[asyncio.Task] = None
 
-    def workspace_for(self, chat_id: int) -> Path:
+    @staticmethod
+    def _skey(chat_id: int, is_owner: bool = False) -> tuple[int, bool]:
+        return (int(chat_id), bool(is_owner))
+
+    def workspace_for(self, chat_id: int, is_owner: bool = False) -> Path:
         safe = re.sub(r"[^0-9-]", "", str(chat_id)) or "0"
-        d = self.root_dir / f"chat_{safe}"
+        suffix = "_owner" if is_owner else ""
+        d = self.root_dir / f"chat_{safe}{suffix}"
         d.mkdir(parents=True, exist_ok=True)
         # Ensure container uid 10001 can read/write its isolated workspace
         try:
@@ -76,9 +82,9 @@ class SandboxManager:
             pass
         return d
 
-    def resolve_workspace_path(self, chat_id: int, sandbox_path: str) -> Path:
+    def resolve_workspace_path(self, chat_id: int, sandbox_path: str, is_owner: bool = False) -> Path:
         """Safely map '/workspace/foo.png' or 'foo.png' strictly inside chat's workspace dir."""
-        ws = self.workspace_for(chat_id).resolve()
+        ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
         raw = (sandbox_path or "").strip()
         if "\x00" in raw:
             raise ValueError("Недопустимый путь")
@@ -96,10 +102,11 @@ class SandboxManager:
     def list_sessions(self) -> list[dict[str, Any]]:
         now = time.time()
         out = []
-        for cid, s in self._sessions.items():
+        for (cid, owner_flag), s in self._sessions.items():
             out.append(
                 {
                     "chat_id": cid,
+                    "is_owner": owner_flag,
                     "container": s.container_name,
                     "alive": s.alive,
                     "busy": s.lock.locked(),
@@ -191,17 +198,19 @@ class SandboxManager:
         txt = "\n".join(lines)
         return txt[-limit_chars:]
 
-    async def _get_or_spawn(self, chat_id: int) -> ReplSession:
-        lock = self._spawn_locks.setdefault(chat_id, asyncio.Lock())  # per chat: spawns don't block others
+    async def _get_or_spawn(self, chat_id: int, *, is_owner: bool = False) -> ReplSession:
+        skey = self._skey(chat_id, is_owner)
+        lock = self._spawn_locks.setdefault(skey, asyncio.Lock())  # per principal: spawns don't block others
         async with lock:
-            existing = self._sessions.get(chat_id)
+            existing = self._sessions.get(skey)
             if existing and existing.alive:
                 return existing
             if existing:
-                await self.reset_session(chat_id, wipe_files=False)
+                await self.reset_session(chat_id, wipe_files=False, is_owner=is_owner)
 
-            ws = self.workspace_for(chat_id)
-            cname = f"{CONTAINER_PREFIX}{abs(int(chat_id))}-{uuid.uuid4().hex[:6]}"
+            ws = self.workspace_for(chat_id, is_owner=is_owner)
+            role_tag = "own" if is_owner else "usr"
+            cname = f"{CONTAINER_PREFIX}{abs(int(chat_id))}-{role_tag}-{uuid.uuid4().hex[:6]}"
             cmd = [
                 "docker", "run",
                 "--rm", "-i",
@@ -235,7 +244,7 @@ class SandboxManager:
                 stderr=asyncio.subprocess.PIPE,
                 limit=PROTOCOL_LINE_LIMIT,
             )
-            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc)
+            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc, is_owner=bool(is_owner))
             sess.stderr_task = asyncio.create_task(self._drain_stderr(sess))
             # Wait for {"type": "ready"}
             try:
@@ -262,15 +271,15 @@ class SandboxManager:
                 await self._kill_session_proc(sess)
                 raise
 
-            self._sessions[chat_id] = sess
+            self._sessions[skey] = sess
             self.start_reaper()
-            log.info("Spawned persistent IPython sandbox %s for chat=%s", cname, chat_id)
+            log.info("Spawned persistent IPython sandbox %s for chat=%s (owner=%s)", cname, chat_id, is_owner)
             return sess
 
-    async def _write_line(self, sess: ReplSession, obj: dict[str, Any]) -> None:
+    async def _write_line(self, sess: ReplSession, obj: dict[str, Any], *, timeout: float = 15.0) -> None:
         assert sess.proc.stdin is not None
         sess.proc.stdin.write((json.dumps(obj, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
-        await sess.proc.stdin.drain()
+        await asyncio.wait_for(sess.proc.stdin.drain(), timeout=max(1.0, float(timeout)))
 
     async def execute(
         self,
@@ -280,12 +289,14 @@ class SandboxManager:
         context: dict[str, Any],
         rpc_handler: Callable[[str, dict[str, Any]], Awaitable[Any]],
         timeout_sec: float = DEFAULT_EXEC_TIMEOUT_SEC,
+        is_owner: bool = False,
     ) -> dict[str, Any]:
+        skey = self._skey(chat_id, is_owner)
         # Acquire the CURRENT session's lock; if it was replaced/killed meanwhile, retry on the new one
         for _ in range(3):
-            sess = await self._get_or_spawn(chat_id)
+            sess = await self._get_or_spawn(chat_id, is_owner=is_owner)
             await sess.lock.acquire()
-            if sess.alive and self._sessions.get(chat_id) is sess:
+            if sess.alive and self._sessions.get(skey) is sess:
                 break
             sess.lock.release()
         else:
@@ -315,7 +326,11 @@ class SandboxManager:
         stderr_seq0 = sess.stderr_seq
 
         try:
-            await self._write_line(sess, {"type": "exec", "id": exec_id, "code": code, "context": context})
+            await self._write_line(
+                sess,
+                {"type": "exec", "id": exec_id, "code": code, "context": context},
+                timeout=max(2.0, min(15.0, hard_deadline - time.monotonic())),
+            )
             while True:
                 now = time.monotonic()
                 rem = min(deadline, hard_deadline) - now
@@ -337,7 +352,17 @@ class SandboxManager:
                 mtype = msg.get("type")
 
                 if mtype == "rpc":
+                    # Bind every RPC strictly to the active exec_id (reject stale / background-thread frames!)
+                    rpc_eid = str(msg.get("exec_id") or "")
                     req_id = msg.get("req_id", "")
+                    if rpc_eid != exec_id:
+                        log.warning("Rejected stale/unbound sandbox RPC exec_id=%r (expected %r) chat=%s", rpc_eid, exec_id, chat_id)
+                        await self._write_line(
+                            sess,
+                            {"type": "rpc_res", "req_id": req_id, "ok": False, "error": "RPC отклонён: неверный exec_id"},
+                            timeout=max(1.0, min(10.0, hard_deadline - time.monotonic())),
+                        )
+                        continue
                     method = str(msg.get("method", ""))
                     args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
                     rpc_calls_used += 1
@@ -364,7 +389,10 @@ class SandboxManager:
                         json.dumps(rpc_reply, ensure_ascii=False, default=str)
                     except Exception:
                         rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": "Результат RPC не сериализуется"}
-                    await self._write_line(sess, rpc_reply)
+                    write_rem = hard_deadline - time.monotonic()
+                    if write_rem <= 0:
+                        raise asyncio.TimeoutError("Sandbox execution timed out before RPC reply")
+                    await self._write_line(sess, rpc_reply, timeout=min(15.0, write_rem))
                     continue
 
                 if mtype == "result" and msg.get("id") == exec_id:
@@ -384,6 +412,10 @@ class SandboxManager:
                     if extra:
                         msg["stderr"] = ((msg.get("stderr") or "") + "\n" + "\n".join(extra)).strip()
                     return msg
+        except asyncio.CancelledError:
+            log.warning("Sandbox execution cancelled chat=%s (owner=%s) -> resetting container", chat_id, sess.is_owner)
+            await self.reset_session(chat_id, wipe_files=False, only=sess, is_owner=sess.is_owner)
+            raise
         except (asyncio.TimeoutError, RuntimeError, OSError, ValueError, asyncio.LimitOverrunError) as e:
             if isinstance(e, asyncio.TimeoutError):
                 spent = time.monotonic() - t_start
@@ -398,7 +430,7 @@ class SandboxManager:
             if tail:
                 err_msg += f"\n{tail}"
             log.warning("Resetting sandbox chat=%s after error: %s", chat_id, err_msg[:200])
-            await self.reset_session(chat_id, wipe_files=False, only=sess)
+            await self.reset_session(chat_id, wipe_files=False, only=sess, is_owner=sess.is_owner)
             return {
                 "ok": False,
                 "stdout": "",
@@ -407,6 +439,11 @@ class SandboxManager:
                 "files": [],
                 "vars": [],
             }
+        finally:
+            try:
+                await asyncio.to_thread(self._enforce_workspace_quota, sess.workspace_dir)
+            except Exception:
+                pass
 
     @staticmethod
     def _enforce_workspace_quota(ws: Path) -> str:
@@ -461,41 +498,51 @@ class SandboxManager:
         if sess.stderr_task and not sess.stderr_task.done():
             sess.stderr_task.cancel()
 
-    async def reset_session(self, chat_id: int, wipe_files: bool = False, only: Optional[ReplSession] = None) -> None:
-        sess = self._sessions.get(chat_id)
-        if only is not None and sess is not only:
-            # A newer session already replaced the broken one: just make sure the old one is dead
-            await self._kill_session_proc(only)
-            sess = None
-        else:
-            self._sessions.pop(chat_id, None)
-        if sess:
-            await self._kill_session_proc(sess)
-        if wipe_files:
-            ws = self.workspace_for(chat_id)
-            for item in ws.iterdir():
-                try:
-                    if item.is_dir() and not item.is_symlink():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-                except Exception:
-                    pass
+    async def reset_session(
+        self,
+        chat_id: int,
+        wipe_files: bool = False,
+        only: Optional[ReplSession] = None,
+        is_owner: Optional[bool] = None,
+    ) -> None:
+        roles = [bool(is_owner)] if is_owner is not None else [False, True]
+        for role in roles:
+            skey = self._skey(chat_id, role)
+            sess = self._sessions.get(skey)
+            if only is not None and sess is not only:
+                if role == only.is_owner:
+                    await self._kill_session_proc(only)
+                sess = None
+            else:
+                self._sessions.pop(skey, None)
+            if sess:
+                await self._kill_session_proc(sess)
+            if wipe_files:
+                ws = self.workspace_for(chat_id, is_owner=role)
+                for item in ws.iterdir():
+                    try:
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.rmtree(item)
+                        else:
+                            item.unlink()
+                    except Exception:
+                        pass
 
     async def reap_idle(self) -> int:
         now = time.time()
         reaped = 0
-        for cid in list(self._sessions.keys()):
-            s = self._sessions.get(cid)
+        for skey in list(self._sessions.keys()):
+            s = self._sessions.get(skey)
             if not s or s.lock.locked():
                 continue  # never kill a session that is executing right now
             if not s.alive or (now - s.last_used_at) > IDLE_TTL_SEC:
-                await self.reset_session(cid, wipe_files=False, only=s)
+                cid, role = skey
+                await self.reset_session(cid, wipe_files=False, only=s, is_owner=role)
                 reaped += 1
         return reaped
 
     async def stop_all(self) -> None:
         if self._reaper_task and not self._reaper_task.done():
             self._reaper_task.cancel()
-        for cid in list(self._sessions.keys()):
-            await self.reset_session(cid, wipe_files=False)
+        for cid, role in list(self._sessions.keys()):
+            await self.reset_session(cid, wipe_files=False, is_owner=role)

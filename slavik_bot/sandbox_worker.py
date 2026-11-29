@@ -83,10 +83,13 @@ class CappedIO(io.TextIOBase):
         return val
 
 
+_CURRENT_EXEC_ID: str = ""
+
+
 def _rpc_call(method: str, **kwargs: Any) -> Any:
-    """Invoke a host-side capability over the stdio JSON-RPC bridge."""
+    """Invoke a host-side capability over the stdio JSON-RPC bridge, bound to the active exec_id."""
     req_id = uuid.uuid4().hex[:10]
-    _send({"type": "rpc", "req_id": req_id, "method": method, "args": kwargs})
+    _send({"type": "rpc", "exec_id": _CURRENT_EXEC_ID, "req_id": req_id, "method": method, "args": kwargs})
     while True:
         line = PROTO_IN.readline()
         if not line:
@@ -953,7 +956,9 @@ def main() -> None:
         if req.get("type") != "exec":
             continue
 
-        exec_id = req.get("id", "0")
+        global _CURRENT_EXEC_ID
+        exec_id = str(req.get("id", "0"))
+        _CURRENT_EXEC_ID = exec_id
         code = str(req.get("code", ""))
         ctx = req.get("context") or {}
         shell.push(
@@ -990,6 +995,7 @@ def main() -> None:
             ok = False
             err_buf.write(traceback.format_exc()[-STDERR_CAP:])
         finally:
+            _CURRENT_EXEC_ID = ""
             sys.stdout, sys.stderr = saved
             err_holder["buf"] = None
 

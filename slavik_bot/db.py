@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import re
 import time
 from pathlib import Path
 from typing import Any, Optional
 import aiosqlite
+
+
+def lore_vec_ref_id(slug: str) -> int:
+    """Stable integer ref_id in vec_index for a lore slug."""
+    return int(hashlib.sha256(str(slug).encode("utf-8")).hexdigest()[:8], 16) % 2_000_000_000
 
 
 def _norm_text(s: str) -> str:
@@ -400,14 +407,39 @@ class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.conn: Optional[aiosqlite.Connection] = None
+        self._vec_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
+        # SQLite's built-in lower() is ASCII-only; override with full Unicode lower() for Cyrillic queries.
+        await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
         await self.conn.executescript(SCHEMA_SQL)
         await self._apply_migrations()
+        await self._sync_vec_fts_rowids()
         await self.conn.commit()
+
+    async def _sync_vec_fts_rowids(self) -> None:
+        """One-time migration ensuring vec_fts.rowid == vec_index.id (O(log N) updates, zero duplicates)."""
+        try:
+            cur = await self.conn.execute("SELECT 1 FROM vec_fts WHERE rowid != vec_id LIMIT 1")
+            needs_rebuild = (await cur.fetchone()) is not None
+            if not needs_rebuild:
+                cur_dup = await self.conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM vec_fts) AS fts_cnt, (SELECT COUNT(*) FROM vec_index) AS idx_cnt"
+                )
+                r = await cur_dup.fetchone()
+                if r and int(r["fts_cnt"]) != int(r["idx_cnt"]):
+                    needs_rebuild = True
+            if needs_rebuild:
+                await self.conn.execute("DELETE FROM vec_fts")
+                await self.conn.execute(
+                    "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) "
+                    "SELECT id, text, author, id, chat_id, kind FROM vec_index"
+                )
+        except Exception:
+            pass
 
     async def _apply_migrations(self) -> None:
         cols_cache: dict[str, set[str]] = {}
@@ -454,7 +486,7 @@ class Database:
             ON CONFLICT(chat_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chats.title END,
                 username = CASE WHEN excluded.username != '' THEN excluded.username ELSE chats.username END,
-                chat_type = excluded.chat_type,
+                chat_type = CASE WHEN excluded.chat_type != '' THEN excluded.chat_type ELSE chats.chat_type END,
                 updated_at = excluded.updated_at
             """,
             (chat_id, title or "", username or "", chat_type or "group", now),
@@ -640,24 +672,75 @@ class Database:
         return out
 
     async def update_message_text(self, chat_id: int, msg_id: int, text: str) -> bool:
-        """Apply a Telegram edit to the stored copy (keeps history truthful)."""
+        """Apply a Telegram edit to the stored copy and invalidate/sync its hybrid search index."""
+        new_text = text or ""
         cur = await self.conn.execute(
-            "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (text or "", chat_id, msg_id)
+            "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (new_text, chat_id, msg_id)
         )
+        updated = (cur.rowcount or 0) > 0
+        if updated:
+            async with self._vec_lock:
+                vcur = await self.conn.execute(
+                    "SELECT id, author FROM vec_index WHERE chat_id = ? AND kind = 'msg' AND ref_id = ?",
+                    (int(chat_id), int(msg_id)),
+                )
+                vrow = await vcur.fetchone()
+                if vrow:
+                    vid = int(vrow["id"])
+                    mcur = await self.conn.execute(
+                        "SELECT media_desc FROM messages WHERE chat_id = ? AND msg_id = ?",
+                        (int(chat_id), int(msg_id)),
+                    )
+                    mrow = await mcur.fetchone()
+                    body = f"{new_text} {(mrow['media_desc'] if mrow else '') or ''}".strip()[:900]
+                    await self.conn.execute(
+                        "UPDATE vec_index SET text = ?, vec = NULL, dim = 0 WHERE id = ?",
+                        (body, vid),
+                    )
+                    await self.conn.execute("DELETE FROM vec_fts WHERE rowid = ?", (vid,))
+                    if len(body) >= 4:
+                        await self.conn.execute(
+                            "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?, 'msg')",
+                            (vid, body, str(vrow["author"] or "")[:64], vid, int(chat_id)),
+                        )
         await self.conn.commit()
-        return (cur.rowcount or 0) > 0
+        return updated
+
+    async def _delete_vec_by_query(self, where_sql: str, params: list[Any], *, commit: bool = False) -> int:
+        async with self._vec_lock:
+            cur = await self.conn.execute(f"SELECT id FROM vec_index WHERE {where_sql}", params)
+            vids = [int(r["id"]) for r in await cur.fetchall()]
+            if not vids:
+                return 0
+            for i in range(0, len(vids), 400):
+                chunk = vids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                await self.conn.execute(f"DELETE FROM vec_fts WHERE rowid IN ({ph})", chunk)
+                await self.conn.execute(f"DELETE FROM vec_index WHERE id IN ({ph})", chunk)
+            if commit:
+                await self.conn.commit()
+            return len(vids)
 
     async def delete_messages_by_ids(self, chat_id: int, msg_ids: list[int]) -> int:
         ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
         if not ids:
             return 0
-        ph = ",".join("?" for _ in ids)
-        cur = await self.conn.execute(
-            f"DELETE FROM messages WHERE chat_id = ? AND msg_id IN ({ph})",
-            [chat_id, *ids],
-        )
+        deleted = 0
+        for i in range(0, len(ids), 400):
+            chunk = ids[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = await self.conn.execute(
+                f"DELETE FROM messages WHERE chat_id = ? AND msg_id IN ({ph})",
+                [chat_id, *chunk],
+            )
+            deleted += int(cur.rowcount or 0)
+            await self._delete_vec_by_query(
+                f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph})",
+                [int(chat_id), *chunk],
+                commit=False,
+            )
         await self.conn.commit()
-        return int(cur.rowcount or 0)
+        return deleted
 
     async def get_recent_bot_messages(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -669,6 +752,7 @@ class Database:
     async def clear_chat_context(self, chat_id: int) -> None:
         await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
         await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+        await self._delete_vec_by_query("chat_id = ? AND kind = 'msg'", [int(chat_id)], commit=False)
         await self.conn.commit()
 
     # ---- Summaries & Pulse ----
@@ -690,25 +774,23 @@ class Database:
         daily_pulse: Optional[str] = None,
         pulse_date: Optional[str] = None,
     ) -> None:
-        cur = await self.get_summary(chat_id)
+        # Atomic partial upsert: preserves concurrent updates to unspecified columns
+        now = time.time()
         await self.conn.execute(
             """
             INSERT INTO chat_summaries(chat_id, rolling_summary, last_summarized_msg_id, daily_pulse, pulse_date, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?)
+            VALUES(?, COALESCE(?, ''), COALESCE(?, 0), COALESCE(?, ''), COALESCE(?, ''), ?)
             ON CONFLICT(chat_id) DO UPDATE SET
-                rolling_summary=excluded.rolling_summary,
-                last_summarized_msg_id=excluded.last_summarized_msg_id,
-                daily_pulse=excluded.daily_pulse,
-                pulse_date=excluded.pulse_date,
-                updated_at=excluded.updated_at
+                rolling_summary=COALESCE(?, chat_summaries.rolling_summary),
+                last_summarized_msg_id=COALESCE(?, chat_summaries.last_summarized_msg_id),
+                daily_pulse=COALESCE(?, chat_summaries.daily_pulse),
+                pulse_date=COALESCE(?, chat_summaries.pulse_date),
+                updated_at=?
             """,
             (
                 chat_id,
-                cur["rolling_summary"] if rolling_summary is None else rolling_summary,
-                cur["last_summarized_msg_id"] if last_summarized_msg_id is None else last_summarized_msg_id,
-                cur["daily_pulse"] if daily_pulse is None else daily_pulse,
-                cur["pulse_date"] if pulse_date is None else pulse_date,
-                time.time(),
+                rolling_summary, last_summarized_msg_id, daily_pulse, pulse_date, now,
+                rolling_summary, last_summarized_msg_id, daily_pulse, pulse_date, now,
             ),
         )
         await self.conn.commit()
@@ -735,14 +817,16 @@ class Database:
         return int(row["msg_count_since_update"]) if row else 0
 
     async def _get_chat_facts(self, user_id: int, chat_id: Optional[int]) -> list[str]:
+        now = time.time()
         if chat_id is None:
             cur = await self.conn.execute(
-                "SELECT fact FROM dossier_facts WHERE user_id = ? ORDER BY id ASC", (user_id,)
+                "SELECT fact FROM dossier_facts WHERE user_id = ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?) ORDER BY id ASC",
+                (user_id, now),
             )
         else:
             cur = await self.conn.execute(
-                "SELECT fact FROM dossier_facts WHERE user_id = ? AND chat_id IN (?, 0) ORDER BY id ASC",
-                (user_id, int(chat_id)),
+                "SELECT fact FROM dossier_facts WHERE user_id = ? AND chat_id IN (?, 0) AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?) ORDER BY id ASC",
+                (user_id, int(chat_id), now),
             )
         return [str(r["fact"]) for r in await cur.fetchall()]
 
@@ -757,6 +841,8 @@ class Database:
         except Exception:
             global_facts = []
         scoped_facts = await self._get_chat_facts(user_id, chat_id)
+        d["global_facts"] = list(global_facts)
+        d["chat_facts"] = list(scoped_facts)
         if chat_id is not None:
             # Strict chat isolation: ONLY facts from this chat_id + admin-global (chat_id=0 / user_dossiers legacy global)
             merged: list[str] = []
@@ -1194,6 +1280,7 @@ class Database:
 
     async def delete_lore(self, slug: str) -> None:
         await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
+        await self._delete_vec_by_query("kind = 'lore' AND ref_id = ?", [lore_vec_ref_id(slug)], commit=False)
         await self.conn.commit()
 
     async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
@@ -1326,6 +1413,7 @@ class Database:
                     pass
         ph = ",".join("?" for _ in ids)
         await self.conn.execute(f"DELETE FROM media_vault WHERE id IN ({ph})", ids)
+        await self._delete_vec_by_query(f"kind = 'vault' AND ref_id IN ({ph})", ids, commit=False)
         await self.conn.commit()
         return len(ids)
 
@@ -1421,6 +1509,7 @@ class Database:
     async def delete_media_item(self, media_id: int) -> Optional[str]:
         row = await self.get_media_item(media_id)
         await self.conn.execute("DELETE FROM media_vault WHERE id = ?", (media_id,))
+        await self._delete_vec_by_query("kind = 'vault' AND ref_id = ?", [int(media_id)], commit=False)
         await self.conn.commit()
         return row["file_path"] if row else None
 
@@ -1446,33 +1535,34 @@ class Database:
         if not q:
             return []
         like = f"%{_escape_like(q)}%"
+        now = time.time()
         if chat_id is None:
             cur = await self.conn.execute(
                 """
                 SELECT DISTINCT ud.user_id FROM user_dossiers ud
-                LEFT JOIN dossier_facts df ON df.user_id = ud.user_id
+                LEFT JOIN dossier_facts df ON df.user_id = ud.user_id AND (df.expires_at = 0 OR df.expires_at IS NULL OR df.expires_at > ?)
                 WHERE lower(ud.display_name || ' ' || ud.username || ' ' || ud.facts_json || ' ' || COALESCE(df.fact, '')) LIKE ? ESCAPE '\\'
                 ORDER BY ud.updated_at DESC LIMIT ?
                 """,
-                (like, limit),
+                (now, like, limit),
             )
             uids = [int(r["user_id"]) for r in await cur.fetchall()]
             return await self.get_dossiers_for_users(uids, chat_id=None)
 
         # Strictly chat-scoped: user MUST have appeared in this chat (messages or dossier_facts for chat_id)
-        # AND match ONLY against their profile + facts belonging to this chat_id (or global chat_id=0)!
+        # AND match ONLY against their profile + non-expired facts belonging to this chat_id (or global chat_id=0)!
         cur = await self.conn.execute(
             """
             SELECT DISTINCT ud.user_id FROM user_dossiers ud
-            LEFT JOIN dossier_facts df ON df.user_id = ud.user_id AND df.chat_id IN (?, 0)
+            LEFT JOIN dossier_facts df ON df.user_id = ud.user_id AND df.chat_id IN (?, 0) AND (df.expires_at = 0 OR df.expires_at IS NULL OR df.expires_at > ?)
             WHERE (
                 EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = ? AND m.sender_id = ud.user_id)
-                OR EXISTS (SELECT 1 FROM dossier_facts df2 WHERE df2.chat_id = ? AND df2.user_id = ud.user_id)
+                OR EXISTS (SELECT 1 FROM dossier_facts df2 WHERE df2.chat_id = ? AND df2.user_id = ud.user_id AND (df2.expires_at = 0 OR df2.expires_at IS NULL OR df2.expires_at > ?))
             )
             AND lower(ud.display_name || ' ' || ud.username || ' ' || ud.facts_json || ' ' || COALESCE(df.fact, '')) LIKE ? ESCAPE '\\'
             ORDER BY ud.updated_at DESC LIMIT ?
             """,
-            (int(chat_id), int(chat_id), int(chat_id), like, limit),
+            (int(chat_id), now, int(chat_id), int(chat_id), now, like, limit),
         )
         uids = [int(r["user_id"]) for r in await cur.fetchall()]
         return await self.get_dossiers_for_users(uids, chat_id=int(chat_id))
@@ -1634,16 +1724,18 @@ class Database:
 
     async def adjust_user_attitude(self, user_id: int, rapport_delta: int = 0, annoyance_delta: int = 0) -> None:
         now = time.time()
+        rd = int(rapport_delta or 0)
+        ad = int(annoyance_delta or 0)
         await self.conn.execute(
             """
             INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, rapport, annoyance, updated_at)
-            VALUES(?, '', '', '[]', 0, ?, ?, ?)
+            VALUES(?, '', '', '[]', 0, MAX(-50, MIN(100, ?)), MAX(0, MIN(100, ?)), ?)
             ON CONFLICT(user_id) DO UPDATE SET
-                rapport = MAX(-50, MIN(100, rapport + excluded.rapport)),
-                annoyance = MAX(0, MIN(100, annoyance + excluded.annoyance)),
+                rapport = MAX(-50, MIN(100, rapport + ?)),
+                annoyance = MAX(0, MIN(100, annoyance + ?)),
                 updated_at = excluded.updated_at
             """,
-            (user_id, rapport_delta, max(0, annoyance_delta), now),
+            (user_id, rd, ad, now, rd, ad),
         )
         await self.conn.commit()
 
@@ -1910,32 +2002,43 @@ class Database:
         dim: int,
         commit: bool = True,
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO vec_index(chat_id, thread_id, kind, ref_id, ts, author, text, vec, dim)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, kind, ref_id) DO UPDATE SET
-                thread_id=excluded.thread_id, ts=excluded.ts, author=excluded.author,
-                text=excluded.text,
-                vec=COALESCE(excluded.vec, vec_index.vec),
-                dim=CASE WHEN excluded.dim > 0 THEN excluded.dim ELSE vec_index.dim END
-            """,
-            (int(chat_id), int(thread_id), kind, int(ref_id), float(ts), author[:64], text[:900], vec_blob, int(dim)),
-        )
-        row_cur = await self.conn.execute(
-            "SELECT id FROM vec_index WHERE chat_id = ? AND kind = ? AND ref_id = ?",
-            (int(chat_id), kind, int(ref_id)),
-        )
-        row = await row_cur.fetchone()
-        vid = int(row["id"]) if row else int(cur.lastrowid or 0)
-        await self.conn.execute("DELETE FROM vec_fts WHERE vec_id = ?", (vid,))
-        await self.conn.execute(
-            "INSERT INTO vec_fts(text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?)",
-            (text[:900], author[:64], vid, int(chat_id), kind),
-        )
-        if commit:
-            await self.conn.commit()
-        return vid
+        clean_author = author[:64]
+        clean_text = text[:900]
+        async with self._vec_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO vec_index(chat_id, thread_id, kind, ref_id, ts, author, text, vec, dim)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, kind, ref_id) DO UPDATE SET
+                    thread_id=excluded.thread_id, ts=excluded.ts, author=excluded.author,
+                    text=excluded.text,
+                    vec=CASE
+                        WHEN excluded.vec IS NOT NULL THEN excluded.vec
+                        WHEN excluded.text != vec_index.text THEN NULL
+                        ELSE vec_index.vec
+                    END,
+                    dim=CASE
+                        WHEN excluded.dim > 0 THEN excluded.dim
+                        WHEN excluded.text != vec_index.text THEN 0
+                        ELSE vec_index.dim
+                    END
+                """,
+                (int(chat_id), int(thread_id), kind, int(ref_id), float(ts), clean_author, clean_text, vec_blob, int(dim)),
+            )
+            row_cur = await self.conn.execute(
+                "SELECT id FROM vec_index WHERE chat_id = ? AND kind = ? AND ref_id = ?",
+                (int(chat_id), kind, int(ref_id)),
+            )
+            row = await row_cur.fetchone()
+            vid = int(row["id"]) if row else int(cur.lastrowid or 0)
+            await self.conn.execute("DELETE FROM vec_fts WHERE rowid = ?", (vid,))
+            await self.conn.execute(
+                "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?, ?)",
+                (vid, clean_text, clean_author, vid, int(chat_id), kind),
+            )
+            if commit:
+                await self.conn.commit()
+            return vid
 
     async def list_unindexed_messages(self, chat_id: int, limit: int = 1500) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
