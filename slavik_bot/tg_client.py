@@ -852,6 +852,10 @@ class SlavikUserbot:
         if self.me and self.me.username and f"@{self.me.username.lower()}" in low:
             return True
 
+        # Do NOT butt in when someone explicitly addresses another bot (e.g. "Мурка, как тебе Славик?")
+        if re.match(r"^\s*(?:мурк[аеиу]?|ня|@murka_hd)(?:[\s,:!?]|$)", low):
+            return False
+
         alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
         aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
         for al in aliases:
@@ -1337,7 +1341,14 @@ class SlavikUserbot:
                     break
         active_game = await self.games.get_active(chat_id)
         dl = await self.living.get_or_generate_daily_life()
-        dl_hint = self.living.format_daily_life_hint(dl)
+        raw_dl_hint = self.living.format_daily_life_hint(dl)
+        # Only inject daily_life_hint when user asks about life/mood OR Slavik hasn't already repeated it recently!
+        trig_low = (trigger_text or "").lower()
+        asks_life = bool(re.search(r"(как\s+(?:дела|сам|жизнь|день)|ч[её]\s+дела|чем\s+занят|живой|не\s+спишь|как\s+ты\b)", trig_low))
+        recent_bot_txt = " ".join((m.get("text") or "").lower() for m in recent[-18:] if m.get("is_bot"))
+        dl_words = [w for w in re.findall(r"[а-яё]{5,}", raw_dl_hint.lower()) if w not in ("сейчас", "настроение", "фоновые", "мелочи", "общий", "хочется")]
+        already_mentioned_life = bool(dl_words) and any(w[:5] in recent_bot_txt for w in dl_words[:10])
+        dl_hint = raw_dl_hint if (asks_life or not already_mentioned_life) else ""
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         recall_query = " ".join(filter(None, [
             trigger_text,
@@ -1546,7 +1557,13 @@ class SlavikUserbot:
 
         raw_before_clean = final_text
         final_text = self._clean_final_text(final_text)
-        if not final_text and not tctx.sent_media_in_turn and not tctx.sent_ack_in_turn:
+        # Anti-duplicate guard: if python_repl already called send_message/send_quote in this turn,
+        # suppress duplicate final_answer repeating the same text!
+        if final_text and tctx.sent_texts_in_turn:
+            if self._is_duplicate_of_sent(final_text, tctx.sent_texts_in_turn):
+                log.info("Suppressed duplicate final_answer chat=%s (already sent via send_message)", chat_id)
+                final_text = ""
+        if not final_text and not tctx.sent_media_in_turn and not tctx.sent_ack_in_turn and not tctx.sent_texts_in_turn:
             if not err_txt:
                 try:
                     messages.append({
@@ -1620,6 +1637,25 @@ class SlavikUserbot:
             log.debug("record_turn_trace skipped: %s", e)
 
     @staticmethod
+    def _is_duplicate_of_sent(candidate: str, sent_texts: list[str]) -> bool:
+        """Detect when final_answer repeats a message already sent via python_repl send_message()."""
+        clean_c = strip_quote_tags(candidate or "").replace("||", " ").strip().lower()
+        c_words = set(re.findall(r"[a-zа-яё0-9]{3,}", clean_c))
+        if not c_words:
+            return True
+        for prev in sent_texts:
+            clean_p = strip_quote_tags(prev or "").replace("||", " ").strip().lower()
+            if clean_c == clean_p or clean_c in clean_p or clean_p in clean_c:
+                return True
+            p_words = set(re.findall(r"[a-zа-яё0-9]{3,}", clean_p))
+            if not p_words:
+                continue
+            overlap = len(c_words & p_words) / max(1, min(len(c_words), len(p_words)))
+            if overlap >= 0.40:
+                return True
+        return False
+
+    @staticmethod
     def _clean_final_text(text: str) -> str:
         t = (text or "").strip()
         if not t:
@@ -1629,10 +1665,10 @@ class SlavikUserbot:
         if "</think>" in t.lower():
             t = re.split(r"</think>", t, flags=re.I)[-1].strip()
         t = re.sub(r"</?think>", "", t, flags=re.I).strip()
-        # 2. Strip leaked raw DSML / XML tool-calling markup (DeepSeek / proxy glitches)
-        t = re.sub(r"<[|｜]DSML[|｜]\s*calls>.*?(?:</[|｜]DSML[|｜]\s*calls>|$)", "", t, flags=re.S | re.I)
-        t = re.sub(r"<[|｜]DSML[|｜]\s*invoke[^>]*>.*?(?:</[|｜]DSML[|｜]\s*invoke>|$)", "", t, flags=re.S | re.I)
-        t = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", t, flags=re.I)
+        # 2. Strip leaked raw DSML / XML tool-calling markup (DeepSeek / GLM / proxy glitches)
+        t = re.sub(r"<[|｜]\s*DSML\s*[|｜][^>]*>.*?(?:</[|｜]\s*DSML\s*[|｜][^>]*>|$)", "", t, flags=re.S | re.I)
+        t = re.sub(r"</?[|｜]\s*DSML\s*[|｜][^>]*>", "", t, flags=re.I)
+        t = re.sub(r"<\|(?:tool_calls_section_begin|tool_call_begin|tool_call|im_end)[^>]*>.*", "", t, flags=re.S | re.I)
         t = re.sub(r"<(?:tool_call|function_call|function_calls|minimax:tool_call)>.*?(?:</(?:tool_call|function_call|function_calls|minimax:tool_call)>|$)", "", t, flags=re.S | re.I)
         t = re.sub(r"<invoke\s+name=[^>]+>.*?(?:</invoke>|$)", "", t, flags=re.S | re.I)
         t = t.strip()

@@ -391,6 +391,51 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert all("ЧУЖОГО" not in r["label"].upper() and "СЕКРЕТ ЧАТА Б" not in r["label"].upper() for r in found_refs), "CROSS-CHAT GALLERY LEAK!"
         print(f"[PASS] Sticker Sheet 2x2 Slicer + Per-Chat Visual Gallery dHash dedup + LIVE Gemini Decision Ref Hunter (p={found_refs[0]['prob']})")
 
+        # 16. Public Pinterest search + SSRF/NSFW guards + Audit regression fixes (nested quote, anti-dup, NSFW 'член', DSML strip)
+        from slavik_bot.pinterest import PinterestClient, is_pinterest_url, parse_board_ref
+        from slavik_bot.burst_sender import parse_chunk_quote, strip_quote_tags
+        from slavik_bot.llm import is_nsfw_prompt
+
+        assert parse_board_ref("https://www.pinterest.com/testuser/noir-board/") == ("testuser", "noir-board")
+        assert parse_board_ref("https://evil.example.com/user/board/") is None
+        assert is_pinterest_url("https://pin.it/abc123") and not is_pinterest_url("http://127.0.0.1/pinterest.com")
+        pcli = PinterestClient()
+        try:
+            p_nsfw = await pcli.search_pins("hentai porn 18+")
+            assert p_nsfw.get("error") and not p_nsfw.get("pins"), f"NSFW Pinterest query leaked: {p_nsfw}"
+            p_live = await pcli.search_pins("noir detective cat aesthetic", max_results=4)
+            assert len(p_live.get("pins") or []) >= 2, f"Live Pinterest search failed: {p_live}"
+            assert all("i.pinimg.com" in x["image_url"] for x in p_live["pins"])
+        finally:
+            await pcli.close()
+
+        # Nested brackets in [quote: [гифка] ...] MUST NOT leak raw ']' tail!
+        q_raw = "[quote: [гифка] ворам отдышка легавым крышка]\n\nТа ну, я просил мангу"
+        q_body, q_tid, q_txt, _ = parse_chunk_quote(q_raw, 100, {100: "ворам отдышка легавым крышка"})
+        assert q_body == "Та ну, я просил мангу", f"Nested quote leaked: {q_body!r}"
+        assert q_txt == "ворам отдышка легавым крышка", f"Unexpected quote extract: {q_txt!r}"
+        assert strip_quote_tags(q_raw) == "Та ну, я просил мангу"
+
+        # Anti-duplicate final_answer vs python_repl send_message
+        assert SlavikUserbot._is_duplicate_of_sent(
+            "Всем добровое-бобровое из подвала || Числюсь живым, день можно начинать",
+            ["Всем добровое-бобровое из подвала-кабаре || Числюсь живым, банда в сборе — день можно начинать"],
+        )
+        assert not SlavikUserbot._is_duplicate_of_sent(
+            "А ещё вот таблица лидеров за неделю",
+            ["Всем привет, банда в сборе!"],
+        )
+
+        # False-positive NSFW fix for Russian 'член' (member of chat/mafia) while blocking explicit phrases
+        assert not is_nsfw_prompt("два члена чата мафии сидят за столом в нуарном стиле")
+        assert is_nsfw_prompt("голая порно картинка")
+        assert is_nsfw_prompt("половой член крупным планом")
+
+        # DSML / tool markup sanitization
+        leaked = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="python_repl">\ncode\n</｜DSML｜ calls>'
+        assert SlavikUserbot._clean_final_text(leaked) == ""
+        print(f"[PASS] LIVE Pinterest ({len(p_live['pins'])} pins) + Nested Quote Fix + Anti-Duplicate + NSFW 'член' Fix + DSML Strip")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())

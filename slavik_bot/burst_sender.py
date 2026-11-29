@@ -121,12 +121,18 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
     return [c for c in cleaned if c]
 
 
+# Support nested brackets inside quote text (e.g. "[quote: [гифка] ворам отдышка]") so tail never leaks!
+_QUOTE_INNER_PAT = r"(?:[^\[\]\n]|\[[^\[\]\n]{0,60}\]){2,260}"
 _QUOTE_TAG_RE = re.compile(
-    r"^\s*\[(?:quote|цитата)(?:\s+#?(\d+))?\s*:\s*([^\n\]]{2,260})\]\s*",
+    rf"^\s*\[(?:quote|цитата)(?:\s+#?(\d+))?\s*:\s*({_QUOTE_INNER_PAT})\]\s*",
     re.I,
 )
 _QUOTE_TAG_ANY_RE = re.compile(
-    r"\[(?:quote|цитата)(?:\s+#?\d+)?\s*:\s*[^\n\]]{2,260}\]\s*",
+    rf"\[(?:quote|цитата)(?:\s+#?\d+)?\s*:\s*{_QUOTE_INNER_PAT}\]\s*",
+    re.I,
+)
+_MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
+    r"^(?:\[(?:гифка|фото|стикер|видео|кружок|голосовое|аудио|файл|переслано[^\]]*)\]\s*)+",
     re.I,
 )
 
@@ -173,8 +179,8 @@ def parse_chunk_quote(
     if not m:
         return chunk, None, None, None
     explicit_id = int(m.group(1)) if m.group(1) else None
-    raw_q = m.group(2).strip()
-    body = (chunk[m.end() :] or "").strip()
+    raw_q = _MEDIA_PREFIX_IN_QUOTE_RE.sub("", m.group(2).strip()).strip()
+    body = (chunk[m.end() :] or "").lstrip("]").strip()
     target_id = explicit_id or default_reply_to
     if not target_id or not raw_q:
         return body, target_id, None, None

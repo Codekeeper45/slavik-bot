@@ -157,6 +157,14 @@ class SlavikSandboxAPI:
         """Search safe images on the web (returns direct URLs, titles, descriptions; NSFW filtered)."""
         return _rpc_call("web_image_search", query=query, max_results=int(max_results))
 
+    def pinterest_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
+        """Public Pinterest search (returns direct i.pinimg.com URLs & titles; NSFW filtered)."""
+        return _rpc_call("pinterest_search", query=query, max_results=int(max_results))
+
+    def pinterest_board(self, board_or_url: str, max_results: int = 10) -> dict[str, Any]:
+        """Read a public Pinterest board (user/board or URL) or extract a single pin (pin.it / pinterest.com/pin/...)."""
+        return _rpc_call("pinterest_board", board_or_url=str(board_or_url), max_results=int(max_results))
+
     def web_inspect_image(self, url: str, question: str = "") -> str:
         """Download, safety-check (NSFW/extremism blocked), and visually inspect a web image URL."""
         return str(_rpc_call("web_inspect_image", url=url, question=question))

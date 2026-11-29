@@ -49,6 +49,7 @@ from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_
 from .media_gate import MediaEgressGate
 from .memory import MemoryManager, format_history_lines, merge_facts, name_match_score, ru_to_lat
 from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocked, safe_get
+from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 from .quotas import QuotaManager, today_str
 from .sandbox_repl import SandboxManager
 from .vector_memory import HybridVectorMemory
@@ -151,8 +152,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "python_repl",
             "description": (
                 "Постоянная изолированная IPython-песочница (в стиле Unharnessed) с ПОЛНЫМ безопасным управлением "
-                "ТЕКУЩИМ чатом на время запроса — используй её для ЛЮБОЙ нестандартной, аналитической, медиа-, игровой "
-                "или многошаговой задачи! Переменные и файлы в /workspace сохраняются между запусками. "
+                "ТЕКУЩИМ чатом на время запроса — используй её для нестандартной, аналитической, медиа-, игровой "
+                "или многошаговой задачи! ВАЖНО: для обычного текстового ответа, приветствия или шутки НИКОГДА не вызывай python_repl/send_message — отвечай текстом напрямую! "
+                "Переменные и файлы в /workspace сохраняются между запусками. "
                 "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, imageio, ffmpeg, csv, json, sqlite3, math, statistics. "
                 "Глобальные функции SDK (строго внутри текущего чата CHAT_ID): "
                 "ЧАТ (чтение): chat_recent(limit=50, offset_id=0), chat_history_by_date(period='yesterday', date_from='', date_to='', max_messages=800), chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
@@ -221,6 +223,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "array", "items": {"type": "integer"},
                         "description": "Список ID картинок из твоего Медиа-сейфа (media_vault), которые нужно взять как референсы.",
                     },
+                    "ref_urls": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "До 2 публичных URL картинок (напр. i.pinimg.com из pinterest_search или pinterest_board), которые нужно взять как визуальный референс стиля/композиции.",
+                    },
                 },
                 "required": ["prompt"],
             },
@@ -252,6 +258,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "include_sender_avatar": {"type": "boolean", "default": False},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id сообщений со стикерами/фото-референсами стиля."},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "ID картинок из галереи этого чата (media_vault)."},
+                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 публичных URL картинок (напр. i.pinimg.com из pinterest_search) как референс стиля."},
                     "custom_pack_title": {"type": "string", "description": "Если просят ОТДЕЛЬНЫЙ новый стикерпак — его название (напр. 'Колобки Мафии'). Пусто = залить в общий пак Славика."},
                     "ack_text": {"type": "string", "description": "Короткая фраза сразу до генерации."},
                 },
@@ -913,6 +920,43 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "pinterest_search",
+            "description": (
+                "Публичный поиск пинов, эстетики, артов, референсов, обоев и мемов прямо в Pinterest (без ключей, возвращает прямые оригиналы i.pinimg.com и описания). "
+                "Идеально, когда пользователь просит найти что-то на Pinterest, подобрать эстетику/референсы или сгенерировать арт/стикеры по референсу из Pinterest! "
+                "Найденные URL можно отправить через send_web_image, рассмотреть через web_inspect_image, сохранить через save_web_image или передать в ref_urls в generate_art / generate_sticker_set."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Запрос в Pinterest (на русском или английском, напр. 'cyberpunk cat aesthetic' или 'нуар детектив комикс')."},
+                    "max_results": {"type": "integer", "description": "Сколько пинов вернуть (1–10, по умолчанию 6).", "default": 6},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pinterest_board",
+            "description": (
+                "Прочитать публичную доску Pinterest (https://www.pinterest.com/user/board/ или user/board) "
+                "ИЛИ извлечь картинку и описание из ссылки на конкретный пин (pin.it/... или pinterest.com/pin/...)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "board_or_url": {"type": "string", "description": "Ссылка на доску/пин Pinterest или путь вида username/board-name."},
+                    "max_results": {"type": "integer", "description": "Сколько пинов вернуть для доски (1–15, по умолчанию 8).", "default": 8},
+                },
+                "required": ["board_or_url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_inspect_image",
             "description": (
                 "Скачать и внимательно рассмотреть картинку из интернета по прямому URL через Vision (проверить качество, текст, детали перед отправкой или сохранением). "
@@ -1045,6 +1089,7 @@ class ToolContext:
     sender_username: str = ""
     is_dm: bool = False
     sent_media_in_turn: bool = False
+    sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
     media_sends_in_turn: int = 0
     rpc_counts: dict[str, int] = field(default_factory=dict)
@@ -2895,12 +2940,28 @@ class ToolExecutor:
             tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
             ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
             sent_ids = await c.sender.send_burst(
-                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=False, quote_lookup=ql,
+                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2, quote_lookup=ql,
             )
             if sent_ids:
-                await self._record_bot_media(sent_ids[-1], "", "", caption=txt)
+                await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"))
                 c.sent_media_in_turn = True
-            return {"ok": True, "sent_msg_ids": sent_ids}
+                c.sent_texts_in_turn.append(txt)
+            return {
+                "ok": True,
+                "sent_msg_ids": sent_ids,
+                "note": "Сообщение УЖЕ отправлено в чат — НЕ дублируй этот текст в финальном ответе!",
+            }
+
+        if method == "pinterest_search":
+            return await get_pinterest_client().search_pins(
+                str(args.get("query") or ""), max_results=int(args.get("max_results") or 6)
+            )
+
+        if method == "pinterest_board":
+            raw_b = str(args.get("board_or_url") or args.get("board") or args.get("url") or "").strip()
+            if parse_board_ref(raw_b):
+                return await get_pinterest_client().fetch_board(raw_b, max_results=int(args.get("max_results") or 10))
+            return await get_pinterest_client().fetch_pin(raw_b)
 
         if method == "edit_my_message":
             mid = int(args.get("msg_id") or 0)
@@ -3787,13 +3848,13 @@ class ToolExecutor:
                 q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
-                ack = str(args.get("ack_text") or "").strip()[:300] or "Ща прогоню через промпт-мастера и нарисую, секунду"
-                await c.sender.send_burst(c.client, c.chat_id, ack, reply_to=c.msg_id, burst_enabled=False)
-                c.sent_ack_in_turn = True
+                # Do NOT send a separate ack_text here — the model immediately returns one clean final_answer (~1.5s),
+                # which eliminates the double-reply bug where both ack_text and final_answer said "already drawing"!
                 media_ids: list[int] = []
                 for x in (args.get("ref_media_ids") or [])[:3]:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
                         media_ids.append(int(x))
+                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:4]
                 resolved_names: list[str] = []
                 for pn in p_raw:
@@ -3820,6 +3881,7 @@ class ToolExecutor:
                     include_sender_avatar=bool(args.get("include_sender_avatar", False)),
                     ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3],
                     ref_media_ids=media_ids,
+                    ref_urls=ref_urls,
                     use_prompt_master=True,
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
@@ -3827,9 +3889,9 @@ class ToolExecutor:
                 av_note = f" (участники для аватарок: {', '.join(resolved_names)})" if resolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{av_note}. Ты уже отправил короткое '{ack}'. "
-                    "Если пользователь просил ТОЛЬКО картинку/стикер — не повторяй ack. "
-                    "Если в запросе были ДОПОЛНИТЕЛЬНЫЕ текстовые пункты (вопросы, что сказать, список, разбор и т.д.) — ОБЯЗАТЕЛЬНО полноценно ответь на них сейчас!"
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{av_note}. "
+                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1–2 фразы), что заказ в работе "
+                    "(если в сообщении были ещё текстовые вопросы — ответь на них здесь же)."
                 )
 
             if name == "generate_sticker_set":
@@ -3844,13 +3906,11 @@ class ToolExecutor:
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 cnt = 6 if int(args.get("count") or 4) >= 5 else 4
-                ack = str(args.get("ack_text") or "").strip()[:300] or f"Ща нарисую сет из {cnt} стикеров в едином стиле и залью в стикерпак, секунду"
-                await c.sender.send_burst(c.client, c.chat_id, ack, reply_to=c.msg_id, burst_enabled=False)
-                c.sent_ack_in_turn = True
                 media_ids: list[int] = []
                 for x in (args.get("ref_media_ids") or [])[:2]:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
                         media_ids.append(int(x))
+                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
                 job = c.art.spawn_sticker_pack_sheet(
                     client=c.client,
@@ -3866,9 +3926,13 @@ class ToolExecutor:
                     include_sender_avatar=bool(args.get("include_sender_avatar", False)),
                     ref_msg_ids=[int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2],
                     ref_media_ids=media_ids,
+                    ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                 )
-                return f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. Ты уже отправил '{ack}', не дублируй."
+                return (
+                    f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
+                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ, что сет уже варится."
+                )
 
             if name == "find_chat_references":
                 q_ref = str(args.get("query") or "").strip()
@@ -4298,6 +4362,46 @@ class ToolExecutor:
                     for i, im in enumerate(imgs, 1)
                 ]
                 return wrap_untrusted("найденные картинки в интернете", "\n".join(lines))
+
+            if name == "pinterest_search":
+                data = await get_pinterest_client().search_pins(
+                    str(args.get("query") or ""), max_results=int(args.get("max_results") or 6)
+                )
+                if data.get("error"):
+                    return data["error"]
+                pins = data.get("pins") or []
+                if not pins:
+                    return "По этому запросу в Pinterest ничего безопасного не нашлось."
+                lines = []
+                for i, p in enumerate(pins, 1):
+                    sz = f" ({p['width']}x{p['height']})" if p.get("width") and p.get("height") else ""
+                    lines.append(
+                        f"{i}. image_url: {p['image_url']}{sz}\n"
+                        f"   Заголовок: {p.get('title') or '—'}\n"
+                        f"   Описание: {p.get('description') or '—'}"
+                    )
+                return wrap_untrusted("результаты поиска в Pinterest", "\n".join(lines))
+
+            if name == "pinterest_board":
+                raw_b = str(args.get("board_or_url") or "").strip()
+                if parse_board_ref(raw_b):
+                    data = await get_pinterest_client().fetch_board(raw_b, max_results=int(args.get("max_results") or 8))
+                    if data.get("error"):
+                        return data["error"]
+                    pins = data.get("pins") or []
+                    if not pins:
+                        return f"На публичной доске {data.get('board')} не нашлось доступных пинов."
+                    lines = [f"Доска Pinterest: {data.get('board_title')} ({data.get('board_url')})"]
+                    for i, p in enumerate(pins, 1):
+                        lines.append(f"{i}. image_url: {p['image_url']} | {p.get('title') or p.get('description') or '—'}")
+                    return wrap_untrusted("публичная доска Pinterest", "\n".join(lines))
+                data = await get_pinterest_client().fetch_pin(raw_b)
+                if data.get("error"):
+                    return data["error"]
+                return wrap_untrusted(
+                    "пин Pinterest",
+                    f"Заголовок: {data.get('title') or '—'}\nОписание: {data.get('description') or '—'}\nimage_url: {data.get('image_url')}\nURL: {data.get('url')}",
+                )
 
             if name == "web_inspect_image":
                 desc = await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))

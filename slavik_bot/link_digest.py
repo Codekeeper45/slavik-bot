@@ -16,6 +16,7 @@ from pypdf import PdfReader
 
 from .llm import LLMClient
 from .netguard import SSRFError, html_to_text, safe_get
+from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 
 log = logging.getLogger("slavik.link_digest")
 
@@ -116,6 +117,41 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
             "meta": f"Канал: {author or '?'} | Субтитры: {lang or 'нет'}",
             "text": body,
             "has_transcript": bool(transcript),
+        }
+
+    # 1b. Pinterest (public pins, pin.it short links, public boards)
+    if is_pinterest_url(u):
+        pcli = get_pinterest_client()
+        if parse_board_ref(u):
+            bdata = await pcli.fetch_board(u, max_results=10)
+            if bdata.get("error"):
+                raise ValueError(bdata["error"])
+            pins = bdata.get("pins") or []
+            lines = [f"Доска Pinterest: {bdata.get('board_title') or bdata.get('board')} ({len(pins)} пинов)"]
+            for idx, p in enumerate(pins, 1):
+                lines.append(f"{idx}. {p.get('title') or 'Пин'} | image_url={p.get('image_url')}")
+            return {
+                "kind": "pinterest_board",
+                "url": bdata.get("board_url") or u,
+                "title": str(bdata.get("board_title") or "Pinterest Board"),
+                "meta": f"Pinterest доска · {len(pins)} пинов",
+                "text": "\n".join(lines),
+            }
+        pdata = await pcli.fetch_pin(u)
+        if pdata.get("error"):
+            raise ValueError(pdata["error"])
+        body = (
+            f"Пин Pinterest: {pdata.get('title') or 'Без названия'}\n"
+            f"Описание: {pdata.get('description') or '—'}\n"
+            f"Прямая картинка (image_url): {pdata.get('image_url') or ''}\n"
+            f"URL: {pdata.get('url') or u}"
+        )
+        return {
+            "kind": "pinterest_pin",
+            "url": pdata.get("url") or u,
+            "title": str(pdata.get("title") or "Pinterest Pin"),
+            "meta": f"Pinterest пин | image_url={pdata.get('image_url') or ''}",
+            "text": body,
         }
 
     # 2. GitHub repo (github.com/owner/repo)
