@@ -331,6 +331,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_my_message",
+            "description": (
+                "Удалить СВОИ собственные сообщения Славика в текущем чате по просьбе владельца или участника "
+                "(например «славик удали это», «убери своё прошлое сообщение», «сотри кринж»). "
+                "Удаляет ТОЛЬКО сообщения самого Славика, чужие никогда не трогает."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "msg_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Конкретные msg_id сообщений Славика для удаления (например из реплая или истории).",
+                    },
+                    "last_n": {
+                        "type": "integer",
+                        "description": "Если конкретные msg_id не указаны — удалить последние N своих сообщений (1..10 для владельца, 1..3 для участника).",
+                        "default": 1,
+                    },
+                },
+            },
+        },
+    },
     # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE) ----
     {
         "type": "function",
@@ -1273,6 +1299,10 @@ class ToolExecutor:
         if method == "react":
             return {"ok": True, "result": await self._do_react(int(args.get("msg_id") or c.msg_id), str(args.get("emoji") or "👍"))}
 
+        if method == "delete_my_message":
+            mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
+            return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1))}
+
         if method == "save_media":
             return await self._do_save_media(
                 args.get("source"),
@@ -1356,6 +1386,70 @@ class ToolExecutor:
         await c.client(SendReactionRequest(peer=c.chat_id, msg_id=int(msg_id or c.msg_id), reaction=[ReactionEmoji(emoticon=em)]))
         return f"Реакция {em} поставлена."
 
+    async def _do_delete_my_messages(self, msg_ids: Optional[list[int]] = None, last_n: int = 1) -> str:
+        c = self.ctx
+        me = await c.client.get_me()
+        if not me:
+            return "Не удалось определить свой аккаунт."
+        max_allowed = 10 if c.is_owner else 3
+        raw_ids: list[int] = []
+        for x in (msg_ids or []):
+            try:
+                ix = int(x)
+                if ix > 0 and ix not in raw_ids:
+                    raw_ids.append(ix)
+            except (TypeError, ValueError):
+                continue
+
+        if not raw_ids:
+            try:
+                cur_msg = await c.client.get_messages(c.chat_id, ids=c.msg_id)
+                if cur_msg and cur_msg.reply_to and cur_msg.reply_to.reply_to_msg_id:
+                    rep = await c.client.get_messages(c.chat_id, ids=int(cur_msg.reply_to.reply_to_msg_id))
+                    if rep and getattr(rep, "sender_id", None) == me.id and (not last_n or int(last_n) <= 1):
+                        raw_ids = [int(rep.id)]
+            except Exception:
+                pass
+        if not raw_ids:
+            n = max(1, min(max_allowed, int(last_n or 1)))
+            recent_bot = await c.db.get_recent_bot_messages(c.chat_id, limit=n)
+            raw_ids = [int(r["msg_id"]) for r in recent_bot]
+        if not raw_ids:
+            return "Не нашёл своих сообщений для удаления в этом чате."
+
+        raw_ids = raw_ids[:max_allowed]
+        verified: list[int] = []
+        now = time.time()
+        fetched = await c.client.get_messages(c.chat_id, ids=raw_ids)
+        if not isinstance(fetched, list):
+            fetched = [fetched]
+        for m in fetched:
+            if not m or getattr(m, "sender_id", None) != me.id:
+                continue
+            if not c.is_owner:
+                age_sec = (now - m.date.timestamp()) if getattr(m, "date", None) else 0
+                is_reply_to_sender = False
+                if m.reply_to and m.reply_to.reply_to_msg_id:
+                    parent = await c.db.get_message_by_id(c.chat_id, int(m.reply_to.reply_to_msg_id))
+                    if parent and int(parent.get("sender_id") or 0) == int(c.sender_id):
+                        is_reply_to_sender = True
+                if age_sec > 900 and not is_reply_to_sender:
+                    continue
+            verified.append(int(m.id))
+
+        if not verified:
+            return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут (старые может удалять только владелец)."
+
+        await c.client.delete_messages(c.chat_id, verified)
+        await c.db.delete_messages_by_ids(c.chat_id, verified)
+        await c.db.log_audit(
+            "delete_own",
+            chat_id=c.chat_id,
+            user_id=c.sender_id,
+            summary=f"Deleted own msg_ids={verified}",
+        )
+        return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
+
     async def _do_send_voice(self, text: str, voice_id: str = "") -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
@@ -1432,7 +1526,7 @@ class ToolExecutor:
             key = f"{name}:{args!r}"
         side_effect_free = name not in (
             "python_repl", "generate_art", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
-            "react_to_message", "fish_voice_select", "save_chat_media", "update_user_fact", "save_memory_note",
+            "react_to_message", "delete_my_message", "fish_voice_select", "save_chat_media", "update_user_fact", "save_memory_note",
             "schedule_followup",
         )
         cached = self.ctx.tool_cache.get(key)
@@ -1576,6 +1670,12 @@ class ToolExecutor:
 
             if name == "react_to_message":
                 return await self._do_react(int(args.get("message_id") or c.msg_id), str(args.get("emoji") or "👍"))
+
+            if name == "delete_my_message":
+                return await self._do_delete_my_messages(
+                    args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None,
+                    int(args.get("last_n") or 1),
+                )
 
             # 4. VOICE & FISH AUDIO
             if name == "send_voice":

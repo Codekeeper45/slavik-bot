@@ -29,15 +29,16 @@ def esc_html(s: Any) -> str:
     """HTML-escape anything interpolated into parse_mode='html' replies (names, titles, LLM output...)."""
     return html.escape(str(s if s is not None else ""), quote=False)
 
-USER_HELP_TEXT = """<b>Славик — команды для участников (префикс . или /):</b>
+USER_HELP_TEXT = """<b>Славик — команды для участников (префикс . или /, без конфликта с Муркой):</b>
 
-<code>/подписка</code> или <code>/тариф</code> — узнать свою подписку и остаток квот (текст + картинки)
-<code>/подписки</code> — посмотреть тарифы и подписчиков чата
-<code>/лимит</code> или <code>/лимиты</code> — проверить свой остаток сообщений и бюджет чата на сегодня
-<code>славик арт &lt;запрос&gt;</code> или <code>/арт &lt;запрос&gt;</code> — быстрая генерация картинки напрямую через промпт-мастера
-<code>/say &lt;текст&gt;</code> — озвучить текст голосовым
-<code>/сейф [поиск]</code> — посмотреть медиа-сейф чата
-<code>/команды</code> или <code>/help</code> — список команд
+<code>/слтариф</code> или <code>/слподписка</code> — узнать свою подписку и остаток квот (текст + картинки)
+<code>/слподписки</code> — посмотреть тарифы и подписчиков чата
+<code>/сллимит</code> или <code>/сллимиты</code> — проверить свой остаток сообщений и бюджет чата на сегодня
+<code>славик арт &lt;запрос&gt;</code> или <code>/сларт &lt;запрос&gt;</code> — быстрая генерация картинки через промпт-мастера
+<code>/слскажи &lt;текст&gt;</code> — озвучить текст голосовым
+<code>/слсейф [поиск]</code> — посмотреть медиа-сейф чата
+<code>/слудали</code> (реплаем) или <code>славик удали</code> — удалить моё сообщение
+<code>/слпомощь</code> или <code>/слкоманды</code> — список команд
 
 <b>Стикеры и медиа-сейф:</b>
 Ответь на стикер словами <code>славик сохрани стикер</code> или на любое фото/GIF/видео/голосовое словами <code>славик сохрани это [тег]</code>, чтобы я запомнил это в медиа-сейф."""
@@ -46,11 +47,11 @@ ADMIN_HELP_TEXT = """<b>Славик — команды владельца:</b>
 <code>/славик on|off|status|reset|list</code>
 <code>/славик model &lt;id&gt;</code> · <code>/славик persona &lt;id|list&gt;</code> · <code>/славик pulse</code>
 <code>/славик динамика on|off</code> — динамический лимит в пик активности
-<code>/подписка plus|pro|pro10|max|free [дней]</code> (в ответ)
-<code>/лимит +N|-N</code> (в ответ) · <code>/чатлимит +N</code> · <code>/артлимит +N</code>
-<code>/голос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
-<code>/alive</code> · <code>/ping</code>"""
-
+<code>/слтариф plus|pro|pro10|max|free [дней]</code> (реплаем)
+<code>/сллимит +N|-N</code> (реплаем) · <code>/слчатлимит +N</code> · <code>/слартлимит +N</code>
+<code>/слголос &lt;поиск|voice_id|edge&gt;</code> — поиск или смена голоса Fish Audio / Edge
+<code>/слудали [1..10]</code> — удалить мои последние N сообщений (или реплаем конкретное)
+<code>/слалив</code> · <code>/слпинг</code>"""
 
 class CommandHandler:
     def __init__(
@@ -242,6 +243,74 @@ class CommandHandler:
         )
         return True
 
+    async def handle_delete_own(
+        self, client: TelegramClient, event, sender_id: int, count: int = 0
+    ) -> bool:
+        is_owner = sender_id == self.settings.owner_id
+        chat_id = event.chat_id
+        me = await client.get_me()
+        if not me:
+            return True
+
+        targets: list[int] = []
+        if event.is_reply:
+            rep = await event.get_reply_message()
+            if not rep or getattr(rep, "sender_id", None) != me.id:
+                await self.sender.send_burst(
+                    client, chat_id, "Удалять я могу только свои собственные сообщения",
+                    reply_to=event.id, burst_enabled=False,
+                )
+                return True
+            if not is_owner:
+                age_sec = (time.time() - rep.date.timestamp()) if getattr(rep, "date", None) else 0
+                is_reply_to_sender = False
+                if rep.reply_to and rep.reply_to.reply_to_msg_id:
+                    parent = await self.db.get_message_by_id(chat_id, int(rep.reply_to.reply_to_msg_id))
+                    if parent and int(parent.get("sender_id") or 0) == int(sender_id):
+                        is_reply_to_sender = True
+                if age_sec > 900 and not is_reply_to_sender:
+                    await self.sender.send_burst(
+                        client, chat_id, "Старые сообщения старше 15 минут может удалять только владелец",
+                        reply_to=event.id, burst_enabled=False,
+                    )
+                    return True
+            targets = [int(rep.id)]
+        else:
+            max_n = 10 if is_owner else 2
+            n = max(1, min(max_n, int(count or 1)))
+            rows = await self.db.get_recent_bot_messages(chat_id, limit=n)
+            now = time.time()
+            for r in rows:
+                if is_owner or (now - float(r.get("ts") or 0)) <= 900:
+                    targets.append(int(r["msg_id"]))
+
+        if not targets:
+            await self.sender.send_burst(
+                client, chat_id, "Нет свежих моих сообщений для удаления",
+                reply_to=event.id, burst_enabled=False,
+            )
+            return True
+
+        try:
+            await client.delete_messages(chat_id, targets)
+            await self.db.delete_messages_by_ids(chat_id, targets)
+            await self.db.log_audit(
+                "delete_own", chat_id=chat_id, user_id=sender_id,
+                summary=f"Fast-deleted own msg_ids={targets}",
+            )
+            try:
+                from telethon.tl.functions.messages import SendReactionRequest
+                from telethon.tl.types import ReactionEmoji
+                await client(SendReactionRequest(peer=chat_id, msg_id=event.id, reaction=[ReactionEmoji(emoticon="👌")]))
+            except Exception:
+                pass
+        except Exception as e:
+            await self.sender.send_burst(
+                client, chat_id, f"Не вышло удалить: {esc_html(public_error(e))}",
+                reply_to=event.id, burst_enabled=False,
+            )
+        return True
+
     async def _run_direct_art(
         self, client: TelegramClient, event, art_query: str, sender_id: int, sender_name: str, is_dm: bool
     ) -> bool:
@@ -300,18 +369,26 @@ class CommandHandler:
                 return False
 
         low = raw.lower()
-        # 1. Natural sticker save command
-        if event.is_reply and any(
-            k in low for k in ("славик сохрани стикер", "слава сохрани стикер", "сохрани стикер", "сохрани этот стикер")
+        # 1. Natural sticker save command (strictly addressed to Slavik -> zero conflict with Murka!)
+        if event.is_reply and re.search(
+            r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+этот|\s+себе)?\s+стикер",
+            low,
         ):
             return await self.handle_save_sticker(client, event, sender_id)
 
-        # 1b. Natural universal media vault save command
+        # 1b. Natural universal media vault save command (strictly addressed to Slavik)
         if event.is_reply and re.search(
-            r"(?:славик|слава|слав|slavik)?[,\s]*сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф)",
+            r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф)",
             low,
         ):
             return await self.handle_save_media_vault(client, event, sender_id, raw)
+
+        # 1c. Natural fast self-message delete on reply: "славик удали" / "славик удали это" / "славик сотри"
+        if event.is_reply and re.fullmatch(
+            r"(?:славик|слава|слав|slavik)[,\s]+(?:удали|удали\s+это|убери|убери\s+это|сотри|сотри\s+это)[!.?]*",
+            low,
+        ):
+            return await self.handle_delete_own(client, event, sender_id)
 
         # 2. Direct natural art command: "славик арт <запрос>" / "слава арт <запрос>"
         m_art = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+арт\s+(.+)$", raw, flags=re.I | re.S)
@@ -334,17 +411,22 @@ class CommandHandler:
                 client, chat_id, msg, reply_to=event.id, burst_enabled=False, parse_mode="html"
             )
 
-        # ---- Direct /арт /art ----
-        if cmd in ("арт", "art"):
+        # ---- Fast self-delete (/слудали [N]) ----
+        if cmd in ("слудали", "sldel"):
+            n = int(args[0]) if (args and args[0].isdigit()) else 0
+            return await self.handle_delete_own(client, event, sender_id, count=n)
+
+        # ---- Direct /сларт /slart ----
+        if cmd in ("сларт", "slart"):
             art_q = body[len(parts[0]):].strip()
             return await self._run_direct_art(client, event, art_q, sender_id, sender_name, is_dm)
 
         # ---- Public utility commands ----
-        if cmd in ("help", "команды"):
+        if cmd in ("слпомощь", "слхелп", "слкоманды", "slhelp") or (is_dm and cmd in ("help", "команды")):
             await reply_html(USER_HELP_TEXT)
             return True
 
-        if cmd == "alive":
+        if cmd in ("слалив", "slalive") or (is_dm and cmd == "alive"):
             up = int(time.time() - self.started_at)
             h, rem = divmod(up, 3600)
             m, s = divmod(rem, 60)
@@ -356,17 +438,17 @@ class CommandHandler:
             )
             return True
 
-        if cmd == "ping":
+        if cmd in ("слпинг", "slping") or (is_dm and cmd == "ping"):
             t0 = time.monotonic()
             await client.get_me()
             ms = int((time.monotonic() - t0) * 1000)
             await reply_html(f"Понг: <b>{ms} мс</b> до Telegram")
             return True
 
-        if cmd == "say":
+        if cmd in ("слскажи", "слсай", "slsay"):
             say_text = body[len(parts[0]):].strip()
             if not say_text:
-                await reply_html("Напиши текст после <code>/say</code>")
+                await reply_html("Напиши текст после <code>/слскажи</code>")
                 return True
             q = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
             if not q.allowed:
@@ -387,7 +469,7 @@ class CommandHandler:
                 await reply_html(f"Не вышло озвучить: {esc_html(public_error(e))}")
             return True
 
-        if cmd in ("сейф", "медиа", "vault"):
+        if cmd in ("слсейф", "слмедиа", "slvault"):
             q_mv = body[len(parts[0]):].strip()
             items = await self.db.search_media_vault(q_mv, limit=15, chat_id=chat_id)
             if not items:
@@ -400,14 +482,14 @@ class CommandHandler:
             await reply_html("\n".join(lines))
             return True
 
-        if cmd == "голос":
+        if cmd in ("слголос", "slvoice"):
             if not is_owner:
                 await reply_html("Настраивать голос может только владелец")
                 return True
             q_voice = body[len(parts[0]):].strip()
             if not q_voice:
                 c = await self.db.get_chat(chat_id) or {}
-                await reply_html(f"Текущий голос чата: <code>{esc_html(c.get('voice_override') or 'по умолчанию')}</code>\nПример: <code>/голос спокойный</code>, <code>/голос &lt;fish_id&gt;</code> или <code>/голос edge</code>")
+                await reply_html(f"Текущий голос чата: <code>{esc_html(c.get('voice_override') or 'по умолчанию')}</code>\nПример: <code>/слголос спокойный</code>, <code>/слголос &lt;fish_id&gt;</code> или <code>/слголос edge</code>")
                 return True
             if q_voice.lower() == "edge":
                 await self.db.update_chat(chat_id, voice_override="ru-RU-DmitryNeural")
@@ -424,12 +506,12 @@ class CommandHandler:
             lines = ["<b>Найдены голоса Fish Audio:</b>"]
             for it in items:
                 lines.append(f"• <b>{esc_html(it['title'])}</b> — <code>{esc_html(it['voice_id'])}</code> (исп: {esc_html(it['uses'])})")
-            lines.append("\nЧтобы выбрать: <code>/голос &lt;voice_id&gt;</code>")
+            lines.append("\nЧтобы выбрать: <code>/слголос &lt;voice_id&gt;</code>")
             await reply_html("\n".join(lines))
             return True
 
         # ---- Quotas & Subscriptions (/подписка, /тариф, /подписки, /лимит, /лимиты) ----
-        if cmd in ("подписка", "тариф"):
+        if cmd in ("слподписка", "слтариф", "slsub"):
             if not args:
                 st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
                 await reply_html(st)
@@ -456,7 +538,7 @@ class CommandHandler:
             await reply_html(f"Выдал тариф <b>{tier.upper()}</b>{d_txt} пользователю <code>{target_id}</code>")
             return True
 
-        if cmd == "подписки":
+        if cmd in ("слподписки", "slsubs"):
             subs = await self.db.list_subscriptions(chat_id)
             chat = await self.db.get_chat(chat_id) or {}
             base_m = int(chat.get("user_daily_msg_limit") or 8)
@@ -478,7 +560,7 @@ class CommandHandler:
             await reply_html("\n".join(lines))
             return True
 
-        if cmd == "лимит":
+        if cmd in ("сллимит", "sllimit"):
             if not event.is_reply:
                 st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
                 await reply_html(st)
@@ -498,38 +580,38 @@ class CommandHandler:
             try:
                 delta = int(args[0])
             except ValueError:
-                await reply_html("Укажи число, например <code>/лимит +10</code> или <code>/лимит -5</code>")
+                await reply_html("Укажи число, например <code>/сллимит +10</code> или <code>/сллимит -5</code>")
                 return True
             await self.db.adjust_user_bonus(chat_id, target_id, delta_msg=delta)
             st = await self.quotas.format_user_status(chat_id, target_id)
             await reply_html(f"Изменил лимит на <b>{delta:+d}</b>:\n{st}")
             return True
 
-        if cmd == "чатлимит":
+        if cmd in ("слчатлимит", "slchatlimit"):
             if not is_owner:
                 await reply_html("Бюджет чата меняет только владелец")
                 return True
             delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
             if not delta:
-                await reply_html("Пример: <code>/чатлимит +50</code>")
+                await reply_html("Пример: <code>/слчатлимит +50</code>")
                 return True
             await self.db.add_chat_budget(today_str(), chat_id, extra_msg=delta)
             await reply_html(f"Добавил <b>{delta:+d}</b> сообщений к дневному бюджету чата")
             return True
 
-        if cmd == "артлимит":
+        if cmd in ("слартлимит", "slartlimit"):
             if not is_owner:
                 await reply_html("Арт-бюджет меняет только владелец")
                 return True
             delta = int(args[0]) if args and args[0].lstrip("+-").isdigit() else 0
             if not delta:
-                await reply_html("Пример: <code>/артлимит +10</code>")
+                await reply_html("Пример: <code>/слартлимит +10</code>")
                 return True
             await self.db.add_chat_budget(today_str(), chat_id, extra_art=delta)
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
             return True
 
-        if cmd == "лимиты":
+        if cmd in ("сллимиты", "sllimits"):
             if is_owner:
                 txt = await self.quotas.format_chat_limits(chat_id)
             else:
@@ -545,7 +627,7 @@ class CommandHandler:
                 await reply_html("Настройки Славика доступны только владельцу")
                 return True
             sub = args[0].lower() if args else "status"
-            if sub in ("help", "команды"):
+            if sub in ("help", "команды", "помощь"):
                 await reply_html(ADMIN_HELP_TEXT)
                 return True
             if sub == "on":
