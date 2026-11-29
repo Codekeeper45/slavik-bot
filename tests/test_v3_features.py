@@ -1277,7 +1277,65 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert await ch38.try_handle(None, ev38, "/славик абракадабра", settings.owner_id, "Owner", False, is_owner=True)
         assert any("Неизвестная подкоманда" in s and "model" in s for s in sent_cmd38), f"Missing subcommand help: {sent_cmd38}"
 
-        print("[PASS] v3.8 P0/P1#6/P2/P3 + Agentic Pre-Art & Lazy-Analytics Gates + Active Art Dedup + RU Subcommands!")
+        # 25f. v3.9: chat_update (max 1 per turn, doesn't silence final answer), cute "(готово)" allowed while robotic meta-reports blocked, anti-slop rules
+        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Вот текст пасты"], replied_to_trigger=True, replied_in_turn=True) == ""
+        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Вот текст пасты"], replied_to_other=True, replied_in_turn=True) == ""
+        assert SlavikUserbot._should_suppress_post_reply("*Ответил Wayne реплаем на сообщение*", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"
+        assert SlavikUserbot._should_suppress_post_reply("Ответ отправлен реплаем Николаю 🐋", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"
+        assert SlavikUserbot._should_suppress_post_reply("Вот текст пасты", ["Вот текст пасты"], replied_to_trigger=True, replied_in_turn=True) == "duplicate_of_tool_sent"
+        assert SlavikUserbot._should_suppress_post_reply("А вот ещё длинный дублирующий ответ сверху на тот же вопрос", ["Привет"], replied_to_trigger=True, replied_in_turn=True) == "post_reply_to_trigger_dup"
+
+        prog_sent: list[str] = []
+        class _ProgSender39:
+            async def send_burst(self, client, cid, text, **kw):
+                prog_sent.append(text)
+                return [{"msg_id": 888, "text": text, "reply_to": kw.get("reply_to")}]
+        tc39 = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ProgSender39(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": -100381, "allow_tg_links": 1, "human_typos": 0},
+            chat_id=-100381, msg_id=99, sender_id=1000000001, sender_name="Owner",
+        )
+        ex39 = _TE38(tc39)
+        p1 = await ex39.execute("chat_update", {"text": "Ща пошарюсь по рефам, секунду"})
+        assert "Промежуточная реплика отправлена" in p1 and len(prog_sent) == 1
+        assert tc39.progress_sent_in_turn is True and not tc39.sent_texts_in_turn and not tc39.sent_ack_in_turn
+        p2 = await ex39.execute("chat_update", {"text": "Второе сообщение не должно уйти"})
+        assert "уже отправлена" in p2 and len(prog_sent) == 1
+        from slavik_bot.persona import AUTONOMOUS_SKILLS_RULES as _ASR39
+        assert "АНТИСЛОП" in _ASR39 and "chat_update" in _ASR39
+
+        # 25g. v3.9 Self-Trace Memory: art_delivered provenance + per-chat recent_actions + memory_store(action="my_trace")
+        assert _TE38.is_read_only_call("memory_store", {"action": "my_trace"}) is True
+        await db.save_turn_trace(
+            chat_id=-100381, user_id=1000000001, trigger_msg_id=11848, model="gemini-3.1-flash-image-preview",
+            steps=[{
+                "step": 1, "tool": "art_delivered",
+                "args": "msg=#11848 refs=[аватар Wayne, авто-реф чата (ворон на плече)]",
+                "out": "запрос: Глава 2 манги | сцена: Manga page with gothic character holding a raven",
+                "ms": 14200, "ok": True, "out_len": 80,
+            }],
+            prompt_tokens=0, cached_tokens=0, completion_tokens=0, total_ms=14200,
+        )
+        await db.save_turn_trace(
+            chat_id=-100382, user_id=2, trigger_msg_id=5555, model="mock",
+            steps=[{"step": 1, "tool": "web_search", "args": "СЕКРЕТНЫЙ_ЧУЖОЙ_ЧАТ", "out": "приватная инфа", "ms": 50, "ok": True}],
+            prompt_tokens=0, cached_tokens=0, completion_tokens=0, total_ms=50,
+        )
+        mt_out = await ex39.execute("memory_store", {"action": "my_trace"})
+        assert "art_delivered" in mt_out and "ворон на плече" in mt_out and "#11848" in mt_out, f"my_trace missed art provenance: {mt_out!r}"
+        assert "СЕКРЕТНЫЙ_ЧУЖОЙ_ЧАТ" not in mt_out, f"Cross-chat trace leak in my_trace: {mt_out!r}"
+        tr39_list = await db.list_turn_traces(limit=5, chat_id=-100381)
+        dyn_tr39 = _dyn37(
+            chat={"chat_id": -100381, "title": "ArtChat", "chat_type": "group", "allow_tg_links": 1},
+            owner_id=1000000001, owner_username="owner",
+            sender_id=2, sender_name="Wayne", sender_username="wayne",
+            summary_row={}, dossiers=[], matched_lore=[], recent_actions=tr39_list,
+        )
+        assert "ТВОЯ ЦЕПОЧКА НЕДАВНИХ ДЕЙСТВИЙ В ЭТОМ ЧАТЕ" in dyn_tr39 and "ворон на плече" in dyn_tr39, f"recent_actions missing in dyn ctx: {dyn_tr39!r}"
+        assert "СЕКРЕТНЫЙ_ЧУЖОЙ_ЧАТ" not in dyn_tr39, "Cross-chat trace leak in dynamic context!"
+
+        print("[PASS] v3.8 + v3.9 P0/P1#6/P2/P3 + Agentic Gates + chat_update + cute '(готово)' + Anti-Slop + Self-Trace Memory!")
 
 
 if __name__ == "__main__":
