@@ -31,6 +31,7 @@ from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
+from .pinterest import get_pinterest_client
 
 log = logging.getLogger("slavik.art")
 _INTERNAL_URL_RE = re.compile(r"https?://\S+", re.I)
@@ -591,51 +592,80 @@ class ArtPipeline:
             pass
         return None
 
-    async def _fetch_web_ref_images(self, public_subject: str, limit: int = 2) -> list[tuple[bytes, str]]:
-        """Privacy-sanitized public web reference search via Tavily (never passes private chat lore)."""
-        q = re.sub(r"@[A-Za-z0-9_]+", "", public_subject or "").strip()
-        if not q or len(q) < 3 or not self.settings.tavily_api_key:
-            return []
+    async def _download_safe_ref_url(
+        self, url: str, *, allow_nsfw: bool = False, label: str = "ref_url"
+    ) -> Optional[tuple[bytes, str]]:
+        """Download a public image URL (e.g. Pinterest pin) via SSRF-safe safe_get + fail-closed MediaEgressGate."""
+        u = str(url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            return None
+        bad_u, _ = is_unsafe_web_query_or_url(u)
+        if bad_u and not allow_nsfw:
+            return None
         try:
-            async with httpx.AsyncClient(timeout=15.0) as hc:
-                r = await hc.post(
-                    "https://api.tavily.com/search",
-                    json={
-                        "api_key": self.settings.tavily_api_key,
-                        "query": f"{q} character official art reference",
-                        "include_images": True,
-                        "max_results": 3,
-                    },
-                )
-                r.raise_for_status()
-                imgs = r.json().get("images") or []
-            out: list[tuple[bytes, str]] = []
-            for u in imgs[:6]:
-                url = str(u.get("url") if isinstance(u, dict) else u or "").strip()
-                bad_u, _ = is_unsafe_web_query_or_url(url)
-                if bad_u:
-                    continue
-                try:
-                    # Image URLs come from arbitrary web pages: fetch through the SSRF guard
-                    ir = await safe_get(url, max_bytes=4_500_000, timeout=10.0)
-                except Exception:
-                    continue
-                ct = ir.content_type
-                if ir.is_success and not ir.truncated and ct in ("image/jpeg", "image/png", "image/webp") and len(ir.content) > 4000:
-                    if self.media_gate is not None:
-                        v_ref = await self.media_gate.check_bytes(ir.content, mime_hint=ct, label=f"web_ref:{url[:60]}")
-                    else:
-                        v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
-                    if not v_ref.get("safe"):
-                        log.warning("Blocked unsafe web reference image %s (%s)", url[:80], v_ref.get("category"))
-                        continue
-                    out.append((ir.content, ct))
-                    if len(out) >= limit:
-                        break
-            return out
-        except Exception as e:
-            log.debug("Web ref image search skipped: %s", e)
+            ir = await safe_get(u, max_bytes=5_000_000, timeout=11.0)
+        except Exception:
+            return None
+        if not ir.is_success or ir.truncated or len(ir.content) < 4000:
+            return None
+        ct = _sniff_image_mime(ir.content) or (ir.content_type if ir.content_type in ("image/jpeg", "image/png", "image/webp") else "")
+        if ct not in ("image/jpeg", "image/png", "image/webp"):
+            return None
+        if not allow_nsfw:
+            if self.media_gate is not None:
+                v_ref = await self.media_gate.check_bytes(ir.content, mime_hint=ct, label=f"{label}:{u[:60]}")
+            else:
+                v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
+            if not v_ref.get("safe"):
+                log.warning("Blocked unsafe reference URL %s (%s)", u[:80], v_ref.get("category"))
+                return None
+        return ir.content, ct
+
+    async def _fetch_web_ref_images(self, public_subject: str, limit: int = 2) -> list[tuple[bytes, str]]:
+        """Privacy-sanitized public visual reference search: tries Pinterest first, falls back to Tavily."""
+        q = re.sub(r"@[A-Za-z0-9_]+", "", public_subject or "").strip()
+        if not q or len(q) < 3:
             return []
+        cand_urls: list[str] = []
+        # 1. Public Pinterest visual references (best for art styles, aesthetics, character design)
+        try:
+            p_res = await get_pinterest_client().search_pins(f"{q} art reference", max_results=5)
+            for pin in (p_res.get("pins") or []):
+                u = str(pin.get("image_url") or "").strip()
+                if u:
+                    cand_urls.append(u)
+        except Exception as e:
+            log.debug("Pinterest web ref skipped: %s", e)
+
+        # 2. Fallback: Tavily web image search
+        if len(cand_urls) < limit and self.settings.tavily_api_key:
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as hc:
+                    r = await hc.post(
+                        "https://api.tavily.com/search",
+                        json={
+                            "api_key": self.settings.tavily_api_key,
+                            "query": f"{q} character official art reference",
+                            "include_images": True,
+                            "max_results": 3,
+                        },
+                    )
+                    r.raise_for_status()
+                    for u in (r.json().get("images") or [])[:5]:
+                        url = str(u.get("url") if isinstance(u, dict) else u or "").strip()
+                        if url and url not in cand_urls:
+                            cand_urls.append(url)
+            except Exception as e:
+                log.debug("Tavily web ref search skipped: %s", e)
+
+        out: list[tuple[bytes, str]] = []
+        for url in cand_urls[:7]:
+            got = await self._download_safe_ref_url(url, allow_nsfw=False, label="web_ref")
+            if got:
+                out.append(got)
+                if len(out) >= limit:
+                    break
+        return out
 
     async def run_prompt_master(
         self,
@@ -751,6 +781,7 @@ class ArtPipeline:
         include_sender_avatar: bool = False,
         ref_msg_ids: Optional[list[int]] = None,
         ref_media_ids: Optional[list[int]] = None,
+        ref_urls: Optional[list[str]] = None,
         extra_ref_paths: Optional[list[Path]] = None,
         use_prompt_master: bool = True,
         as_sticker: bool = False,
@@ -778,6 +809,7 @@ class ArtPipeline:
                 include_sender_avatar=include_sender_avatar,
                 ref_msg_ids=ref_msg_ids or [],
                 ref_media_ids=ref_media_ids or [],
+                ref_urls=ref_urls or [],
                 extra_ref_paths=extra_ref_paths or [],
                 use_prompt_master=use_prompt_master,
                 as_sticker=bool(as_sticker),
@@ -800,6 +832,7 @@ class ArtPipeline:
         include_sender_avatar: bool,
         ref_msg_ids: list[int],
         ref_media_ids: list[int],
+        ref_urls: Optional[list[str]] = None,
         extra_ref_paths: list[Path],
         use_prompt_master: bool,
         as_sticker: bool = False,
@@ -906,7 +939,7 @@ class ArtPipeline:
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
 
-            # 2c. Explicit Media Vault refs (ref_media_ids) & extra local paths
+            # 2c. Explicit Media Vault refs (ref_media_ids), explicit ref_urls (e.g. Pinterest pins) & extra local paths
             for mv_id in (ref_media_ids or [])[:3]:
                 if len(ref_images) >= 6:
                     break
@@ -916,6 +949,14 @@ class ArtPipeline:
                     mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
                     if mime_m.startswith("image/"):
                         ref_images.append((p.read_bytes(), mime_m))
+
+            for rurl in (ref_urls or [])[:2]:
+                if len(ref_images) >= 6:
+                    break
+                got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="explicit_ref_url")
+                if got_r:
+                    ref_images.append(got_r)
+                    prompt = f"Reference image #{len(ref_images)} is a user/Pinterest visual style reference — match its aesthetic/composition!\n" + prompt
 
             for ep in (extra_ref_paths or [])[:3]:
                 if len(ref_images) >= 6:
@@ -1096,6 +1137,7 @@ class ArtPipeline:
         include_sender_avatar: bool = False,
         ref_msg_ids: Optional[list[int]] = None,
         ref_media_ids: Optional[list[int]] = None,
+        ref_urls: Optional[list[str]] = None,
         custom_pack_title: str = "",
     ) -> ArtJob:
         """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
@@ -1124,6 +1166,7 @@ class ArtPipeline:
                 include_sender_avatar=bool(include_sender_avatar),
                 ref_msg_ids=list(ref_msg_ids or []),
                 ref_media_ids=list(ref_media_ids or []),
+                ref_urls=list(ref_urls or []),
                 custom_pack_title=(custom_pack_title or "").strip()[:60],
             )
         )
@@ -1145,6 +1188,7 @@ class ArtPipeline:
         include_sender_avatar: bool,
         ref_msg_ids: list[int],
         ref_media_ids: list[int],
+        ref_urls: Optional[list[str]] = None,
         custom_pack_title: str,
     ) -> None:
         job.status = "running"
@@ -1219,6 +1263,14 @@ class ArtPipeline:
                     if sn:
                         ref_images.append((rb, sn))
                         ref_labels.append(f"Reference image #{len(ref_images)} is from this chat's visual gallery ({it.get('title','')}).")
+
+            for rurl in (ref_urls or [])[:2]:
+                if len(ref_images) >= 5:
+                    break
+                got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="sticker_set_ref_url")
+                if got_r:
+                    ref_images.append(got_r)
+                    ref_labels.append(f"Reference image #{len(ref_images)} is a Pinterest/web visual style reference — match its art style!")
 
             # Auto-hunt style/character references across THIS chat using gemini-decision-1!
             if len(ref_images) < 4:

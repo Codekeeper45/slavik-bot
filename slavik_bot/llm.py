@@ -30,7 +30,7 @@ FALLBACK_CHAT_MODELS = (
 
 NSFW_BLOCKLIST_PATTERNS = [
     r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
-    r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|член|пизд|расчлен)",
+    r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|(?:половой|мужской|голый)\s+член|пизд|расчлен)",
 ]
 SAFE_ART_SUFFIX = (
     " Style guidelines: clean, expressive, safe-for-work illustration suitable for a public group chat. "

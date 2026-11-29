@@ -33,6 +33,8 @@ from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
 from .llm import LLMClient
 from .memory import MemoryManager
+from .netguard import safe_get
+from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
 from .quotas import QuotaManager, TIER_SPECS, today_str
 from .tools import public_error
 
@@ -65,8 +67,9 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 • <code>/слстикер &lt;описание&gt;</code> (можно реплаем/с фото как референс) — нарисовать и вырезать стикер 512×512 в пак Славика
 • <code>/слсет [4|6] &lt;описание&gt;</code> — сгенерировать сразу серию из 4 или 6 стикеров в едином стиле и залить в стикерпак
 • <code>/слпак</code> — ссылка на общий стикерпак Славика · <code>/слпак добавить [эмодзи]</code> (реплаем/с фото)
+• <code>/слпин &lt;запрос | доска | pin.it&gt;</code> — поиск эстетики, артов и референсов в <b>Pinterest</b> (NSFW-фильтр)
 • <code>/сларт &lt;описание&gt;</code> или <code>славик арт &lt;описание&gt;</code> — арт/мем с аватарками и Visual QA
-• <i>В речи:</i> «сделай стикер из…», «нарежь гифку из видео», «найди и скинь фото…» (с NSFW-фильтром)
+• <i>В речи:</i> «сделай стикер из…», «найди на пинтересте…», «нарежь гифку из видео» (с NSFW-фильтром)
 
 <b>🔗 4. Разбор ссылок (YouTube / GitHub / PDF / статьи)</b>
 • Кинь ссылку и напиши «Славик, разбери вкратце» → вытянет субтитры YouTube / README GitHub / текст PDF и даст 5 тезисов + вердикт «стоит смотреть или вода».
@@ -904,6 +907,99 @@ class CommandHandler:
         if cmd in ("слудали", "sldel"):
             n = int(args[0]) if (args and args[0].isdigit()) else 0
             return await self.handle_delete_own(client, event, sender_id, count=n)
+
+        # ---- Direct /слпин /slpin (Public Pinterest search, pins & boards) ----
+        if cmd in ("слпин", "slpin", "слпинтерест"):
+            chat_p = await self.db.get_chat(chat_id) or {"chat_id": chat_id}
+            if not chat_p.get("enabled") and not (is_dm and sender_id == self.settings.owner_id):
+                return False
+            pq = body[len(parts[0]):].strip()
+            if not pq:
+                await reply_html(
+                    "📌 <b>Поиск по Pinterest:</b>\n"
+                    "• <code>/слпин киберпанк кот эстетика</code> — найти и прислать пин\n"
+                    "• <code>/слпин https://pin.it/...</code> — достать картинку из пина\n"
+                    "• <code>/слпин user/board</code> — посмотреть публичную доску"
+                )
+                return True
+            q_p = await self.quotas.check_and_consume(chat_id, sender_id, kind="msg", is_dm=is_dm)
+            if not q_p.allowed:
+                if q_p.should_warn and q_p.warning_text:
+                    await reply_html(esc_html(q_p.warning_text))
+                return True
+            pcli = get_pinterest_client()
+            allow_nsfw_p = bool(chat_p.get("allow_nsfw", 0))
+            cand_pins: list[dict[str, Any]] = []
+            header_lbl = ""
+            if is_pinterest_url(pq) or parse_board_ref(pq):
+                if parse_board_ref(pq):
+                    bres = await pcli.fetch_board(pq, max_results=6)
+                    if bres.get("error"):
+                        await reply_html(esc_html(bres["error"]))
+                        return True
+                    cand_pins = bres.get("pins") or []
+                    header_lbl = f"📌 Доска Pinterest: {bres.get('board_title') or bres.get('board')}"
+                else:
+                    pres = await pcli.fetch_pin(pq)
+                    if pres.get("error"):
+                        await reply_html(esc_html(pres["error"]))
+                        return True
+                    cand_pins = [pres]
+                    header_lbl = f"📌 Pinterest: {pres.get('title') or 'Пин'}"
+            else:
+                sres = await pcli.search_pins(pq, max_results=6)
+                if sres.get("error"):
+                    await reply_html(esc_html(sres["error"]))
+                    return True
+                cand_pins = sres.get("pins") or []
+                header_lbl = f"📌 Pinterest: {pq[:80]}"
+
+            sent_ok = 0
+            for pin in cand_pins[:5]:
+                iurl = str(pin.get("image_url") or "").strip()
+                if not iurl:
+                    continue
+                try:
+                    ir = await safe_get(iurl, max_bytes=6_000_000, timeout=12.0)
+                    if not ir.is_success or ir.truncated or len(ir.content) < 3000:
+                        continue
+                    if not allow_nsfw_p:
+                        if self.media_gate is not None:
+                            v = await self.media_gate.check_bytes(
+                                ir.content, mime_hint=ir.content_type or "image/jpeg",
+                                chat_id=chat_id, user_id=sender_id, label="cmd_pinterest",
+                            )
+                        else:
+                            v = await self.llm.check_image_safety(ir.content, mime_type=ir.content_type or "image/jpeg")
+                        if not v.get("safe"):
+                            continue
+                    bio = io.BytesIO(ir.content)
+                    bio.name = "pinterest_pin.jpg"
+                    cap_title = str(pin.get("title") or "").strip()[:140]
+                    cap = f"{header_lbl}" + (f"\n{cap_title}" if cap_title and cap_title.lower() not in header_lbl.lower() else "")
+                    sid = await self.sender.send_file_safe(
+                        client, chat_id, bio, caption=cap[:900], reply_to=event.id, action="photo",
+                    )
+                    if sid:
+                        sent_ok += 1
+                        try:
+                            me = await client.get_me()
+                            await self.db.save_message(
+                                chat_id=chat_id, msg_id=int(sid),
+                                sender_id=me.id if me else 0, sender_name=self.settings.bot_name,
+                                sender_username=(getattr(me, "username", "") or "") if me else "",
+                                reply_to_msg_id=event.id, text=cap[:300], media_type="photo",
+                                media_desc=f"Pinterest: {cap_title or pq[:120]}", is_bot=True,
+                                max_keep=self.settings.max_stored_msgs_per_chat,
+                            )
+                        except Exception:
+                            pass
+                        break
+                except Exception:
+                    continue
+            if not sent_ok:
+                await reply_html("Не нашёл безопасную картинку в Pinterest по этому запросу.")
+            return True
 
         # ---- Direct /сларт /slart & /слстикер /slsticker ----
         if cmd in ("сларт", "slart"):
