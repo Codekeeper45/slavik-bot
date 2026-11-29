@@ -641,6 +641,68 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         else:
             print("[PASS] Gemini 3.8 Flash TTS unit checks (no keys in test env)")
 
+        # 22. v3.5 Foundation & Agentic Upgrade:
+        #     consolidated TOOL_SCHEMAS (~34 tools, <26k chars), direct get_tool_result, is_read_only_call,
+        #     anti-Iris allow_tg_links=False, smart Fandom API URL rewrite, contextual skill hints, Gemini STT fallback!
+        import json as _json
+        from slavik_bot.tools import TOOL_SCHEMAS
+        from slavik_bot.burst_sender import _sanitize_tg_links_html
+
+        schema_names = [t["function"]["name"] for t in TOOL_SCHEMAS]
+        schema_chars = len(_json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
+        assert len(schema_names) <= 36, f"Expected consolidated <=36 tools, got {len(schema_names)}"
+        assert schema_chars < 26000, f"Expected compact TOOL_SCHEMAS <26k chars, got {schema_chars}"
+        for req_tool in ("get_tool_result", "voice_settings", "media_vault", "sticker_pack", "memory_store", "reminders", "chat_game", "pinterest", "web_research"):
+            assert req_tool in schema_names, f"Missing consolidated tool {req_tool}"
+
+        # Direct get_tool_result slicing + consolidated router + legacy compat + read-only classifier
+        tctx_r.tool_results["res#1"] = "A" * 100 + "MIDDLE_TOKEN" + "B" * 100
+        out_gtr = await tex_r.execute("get_tool_result", {"handle": "res#1", "offset": 90, "limit": 200})
+        assert "MIDDLE_TOKEN" in out_gtr, f"get_tool_result failed: {out_gtr}"
+        out_vs = await tex_r.execute("voice_settings", {"action": "search", "query": "женский"})
+        assert "Kore" in out_vs and "Vindemiatrix" in out_vs, f"voice_settings search failed: {out_vs}"
+        out_vs_leg = await tex_r.execute("fish_voice_search", {"query": "женский"})
+        assert "Kore" in out_vs_leg, "Legacy fish_voice_search broke!"
+        assert ToolExecutor.is_read_only_call("web_search", {"query": "x"}) is True
+        assert ToolExecutor.is_read_only_call("voice_settings", {"action": "search"}) is True
+        assert ToolExecutor.is_read_only_call("voice_settings", {"action": "select"}) is False
+        assert ToolExecutor.is_read_only_call("media_vault", {"action": "list"}) is True
+        assert ToolExecutor.is_read_only_call("media_vault", {"action": "send"}) is False
+        assert ToolExecutor.is_read_only_call("send_voice", {"text": "hi"}) is False
+
+        # Anti-Iris allow_tg_links=False: strips ALL t.me/ links while preserving external GitHub links!
+        iris_md = "Смотри [пост](#64990), ещё #65004, и [канал](https://t.me/boardgames_chat/123), и https://t.me/c/1000001500/99, но [GitHub](https://github.com/psf/requests) оставь!"
+        iris_html, _ = render_telegram_html(iris_md, chat_id=-1001000001500, chat_username="boardgames_chat", allow_tg_links=False)
+        assert "t.me/" not in iris_html and "telegram.me" not in iris_html, f"TG link leaked with allow_tg_links=False: {iris_html}"
+        assert "#64990" in iris_html and "#65004" in iris_html and "https://github.com/psf/requests" in iris_html, f"Lost safe content: {iris_html}"
+        assert "t.me/" not in _sanitize_tg_links_html('Смотри <a href="https://t.me/boardgames_chat/5">пост</a> и https://t.me/foo/12')
+        ok_html, _ = render_telegram_html("Смотри [пост](#64990)", chat_id=-1001000001500, chat_username="boardgames_chat", allow_tg_links=True)
+        assert "https://t.me/boardgames_chat/64990" in ok_html
+
+        # DB persistence of allow_tg_links
+        await db.upsert_chat(-100888, title="IrisStrict", username="iris_strict")
+        await db.update_chat(-100888, allow_tg_links=0)
+        ch_iris = await db.get_chat(-100888)
+        assert int(ch_iris["allow_tg_links"]) == 0
+
+        # Smart fetch_url Fandom MediaWiki API rewrite
+        mw = ToolExecutor._build_fandom_api_url("https://toster.fandom.com/ru/wiki/Гемма")
+        assert mw and mw.startswith("https://toster.fandom.com/ru/api.php?action=parse&page=") and "prop=text|images" in mw, f"Bad Fandom API URL: {mw}"
+        assert ToolExecutor._build_fandom_api_url("https://github.com/psf/requests") is None
+
+        # Contextual skill hints
+        assert "chat_analytics" in SlavikUserbot._match_skill_hint("Славик, построй график активности чата за неделю")
+        assert "video_and_stickers" in SlavikUserbot._match_skill_hint("сделай гифку из этого видео")
+        assert SlavikUserbot._match_skill_hint("Славик, ку, как дела?") == ""
+
+        # Live Gemini direct STT fallback verification (when keys exist)
+        if llm.gemini_tts.available and "ogg_live" in locals():
+            stt_txt = await llm._transcribe_gemini_direct(ogg_live, mime_type="audio/ogg")
+            assert stt_txt and len(stt_txt) >= 8, f"Gemini direct STT failed: {stt_txt!r}"
+            print(f"[PASS] v3.5 Foundation & Agentic ({len(schema_names)} tools/{schema_chars}ch, get_tool_result, anti-Iris, Fandom API, skill hints, Gemini STT={stt_txt[:40]!r}!)")
+        else:
+            print(f"[PASS] v3.5 Foundation & Agentic ({len(schema_names)} tools/{schema_chars}ch, get_tool_result, anti-Iris, Fandom API, skill hints!)")
+
 
 if __name__ == "__main__":
     asyncio.run(run_all())

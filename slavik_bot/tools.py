@@ -146,88 +146,67 @@ def _msg_file_size(msg) -> int:
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
-    # ---- 1. UNHARNESSED PERSISTENT IPYTHON SANDBOX ----
+    # ---- 1. UNHARNESSED PERSISTENT IPYTHON SANDBOX & COMPACTED HANDLE READER ----
     {
         "type": "function",
         "function": {
             "name": "python_repl",
             "description": (
-                "Постоянная изолированная IPython-песочница (в стиле Unharnessed) с ПОЛНЫМ безопасным управлением "
-                "ТЕКУЩИМ чатом на время запроса — используй её для нестандартной, аналитической, медиа-, игровой "
-                "или многошаговой задачи! ВАЖНО: для обычного текстового ответа, приветствия или шутки НИКОГДА не вызывай python_repl/send_message — отвечай текстом напрямую! "
-                "Переменные и файлы в /workspace сохраняются между запусками. "
-                "Библиотеки: Pillow (PIL), matplotlib, numpy, sympy, qrcode, BeautifulSoup4, pypdf, imageio, ffmpeg, csv, json, sqlite3, math, statistics. "
-                "Глобальные функции SDK (строго внутри текущего чата CHAT_ID): "
-                "ЧАТ (чтение — ВСЯ история Telegram от #1 до сейчас): chat_oldest(limit=30, after_id=0, sender=''), chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='') [до 5000 параллельно!], chat_history_by_date(period='yesterday', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='') [до 5000!], chat_get_message(msg_id), chat_pinned(), chat_info(), chat_members(query='', limit=50), get_user_info(target), "
-                "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False, date_from='', date_to='', period='', exact=False, regex=False) [до 2000 совпадений!], chat_context(msg_id, before=10, after=10), chat_semantic_search(query, limit=600), hybrid_search(query, kinds=None, limit=10), download_chat_media(msg_id), download_avatar(user_ref). "
-                "ЧАТ (действия и стикеры/GIF): make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True), send_sticker_file(path), video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4, top_text='', bottom_text=''), "
-                "send_message(text, reply_to=None, quote_text=''), send_quote(...), edit_my_message(msg_id, text), delete_my_message(msg_ids=None, last_n=1), "
-                "send_photo(path, caption=''), send_album(paths, caption=''), send_file(path, caption=''), send_voice(text), "
-                "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None), send_dice(emoji='🎲'), "
-                "list_stickers(query=''), send_sticker(doc_id), react(msg_id, emoji), show(fig_or_path=None, caption=''), ls(). "
-                "AI/ВЕБ/ФАЙЛЫ: generate_image(prompt, refs=None), vision(path_or_msg_id, question), llm(prompt), transcribe_audio(path_or_msg_id), "
-                "web_search(...), web_image_search(query), web_inspect_image(url), send_web_image(url, caption='', save_to_vault=False), save_web_image(url, title), web_extract(urls), web_digest_link(url, focus=''), web_crawl(url), web_map(url), fetch_url(url), fetch_file(url, filename=''). "
-                "ПАМЯТЬ/СЕЙФ/СКИЛЛЫ: save_media(...), list_media(...), send_saved_media(...), remember_user(...), get_dossier(...), "
-                "save_memory(...), search_memory(...), search_palace(...), save_palace(...), schedule_followup(..., when=''), get_tool_result('res#N'), propose_skill(...), help_api(). "
-                "Также заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace'. До 4 отправок в чат за ход."
+                "Постоянная изолированная IPython-песочница (/workspace, переменные и файлы сохраняются между вызовами). "
+                "Используй для нестандартных, аналитических, графических (Pillow/matplotlib/qrcode/ffmpeg), математических (sympy/numpy) или многошаговых задач. "
+                "НЕ вызывай для обычного текстового ответа/приветствия! "
+                "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/find_chat_references, "
+                "download_chat_media/download_avatar/fetch_file, generate_image/vision/llm/transcribe_audio, "
+                "make_sticker_webp/video_to_gif/show/send_photo/send_album/send_file/send_sticker_file/send_poll/send_dice/reply_to_message/send_voice, "
+                "web_search/pinterest_search/pinterest_board/fetch_url, read_skill(name)/list_skills()/help_api(). "
+                "Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace', FONT_BOLD. Лимит: до 4 отправок медиа за ход."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {
-                        "type": "string",
-                        "description": "Python-код для выполнения в постоянной IPython-среде этого чата.",
-                    },
+                    "code": {"type": "string", "description": "Python-код для выполнения в постоянной IPython-среде этого чата."},
                 },
                 "required": ["code"],
             },
         },
     },
-    # ---- 2. MULTIMODAL ART & VOICE ----
+    {
+        "type": "function",
+        "function": {
+            "name": "get_tool_result",
+            "description": "Прочитать полный (или срез offset/limit) ранее сжатый вывод инструмента по его хэндлу (например 'res#1').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string", "description": "Хэндл результата, напр. 'res#1'."},
+                    "offset": {"type": "integer", "description": "Смещение в символах (по умолчанию 0).", "default": 0},
+                    "limit": {"type": "integer", "description": "Сколько символов вернуть (по умолчанию 4500, макс 10000).", "default": 4500},
+                },
+                "required": ["handle"],
+            },
+        },
+    },
+    # ---- 2. MULTIMODAL ART, STICKERS & VOICE ----
     {
         "type": "function",
         "function": {
             "name": "generate_art",
             "description": (
-                "Запустить фоновую генерацию картинки/арта/мема ИЛИ настоящего Telegram-стикера (512x512 прозрачный WebP) "
-                "через промпт-мастера с аватарками участников чата, фандом-БД, медиа/стикерами из чата (ref_msg_ids), "
-                "медиа-сейфом (ref_media_ids), веб-референсами и Visual QA. "
-                "КРИТИЧНО: если пользователь просит сделать СТИКЕР — ОБЯЗАТЕЛЬНО передай as_sticker=true! "
-                "ОБЯЗАТЕЛЬНО передавай participant_names (даже по-русски, напр. ['Николай'], ['Ареле']) когда просят про участника или с его авой! "
-                "Если упомянут локальный стиль/стикерпак чата (напр. «в стиле колобков Влады») — сначала найди пример такого стикера/картинки "
-                "в истории чата (chat_search с media_filter='sticker' или query) и передай его #msg_id в ref_msg_ids!"
+                "Фоновая генерация арта/мема ИЛИ настоящего Telegram-стикера (512x512 прозрачный WebP) с аватарками участников, фандом-БД, референсами чата/сейфа/веба и Visual QA. "
+                "Если просят СТИКЕР — ОБЯЗАТЕЛЬНО as_sticker=true! Передавай participant_names (можно по-русски) когда упоминают участников. "
+                "Если упомянут локальный стиль/стикерпак чата — сначала найди образец через find_chat_references и передай ref_media_ids / ref_msg_ids."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Описание сцены/арта/стикера (на русском или английском)."},
-                    "ack_text": {"type": "string", "description": "Короткая фраза Славика сразу до генерации."},
-                    "as_sticker": {
-                        "type": "boolean",
-                        "description": "Ставь true ВСЕГДА, когда пользователь просит сделать СТИКЕР (сгенерирует на чистом фоне, вырежет в прозрачный 512x512 WebP с белой обводкой и отправит настоящим Telegram-стикером!).",
-                        "default": False,
-                    },
-                    "sticker_emoji": {
-                        "type": "string",
-                        "description": "Подходящий эмодзи для стикера (если as_sticker=true, по умолчанию '😎').",
-                    },
-                    "participant_names": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Имена или @username участников чата для подтягивания аватарок.",
-                    },
-                    "include_sender_avatar": {"type": "boolean", "description": "Подтянуть аватарку автора просьбы."},
-                    "ref_msg_ids": {
-                        "type": "array", "items": {"type": "integer"},
-                        "description": "Список #msg_id сообщений из чата с картинками/стикерами, которые нужно взять как визуальные референсы стиля или персонажа.",
-                    },
-                    "ref_media_ids": {
-                        "type": "array", "items": {"type": "integer"},
-                        "description": "Список ID картинок из твоего Медиа-сейфа (media_vault), которые нужно взять как референсы.",
-                    },
-                    "ref_urls": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "До 2 публичных URL картинок (напр. i.pinimg.com из pinterest_search или pinterest_board), которые нужно взять как визуальный референс стиля/композиции.",
-                    },
+                    "prompt": {"type": "string", "description": "Описание сцены/арта/стикера."},
+                    "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, когда просят СТИКЕР.", "default": False},
+                    "sticker_emoji": {"type": "string", "description": "Эмодзи стикера (по умолчанию '😎')."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для аватарок."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Взять аватарку автора просьбы."},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id сообщений с фото/стикерами-референсами."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "ID картинок из Медиа-сейфа."},
+                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 публичных URL картинок (напр. i.pinimg.com) как визуальный референс."},
                 },
                 "required": ["prompt"],
             },
@@ -238,30 +217,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "Сгенерировать СРАЗУ серию из 4 (сетка 2x2) или 6 (сетка 3x2) разных стикеров ОДНОГО персонажа/темы в едином стиле "
-                "за 1 генерацию! Автоматически нарезает сетку на отдельные прозрачные 512x512 WebP стикеры с белой обводкой, "
-                "подтягивает аватарки и референсы стиля из чата через gemini-decision-1, и заливает весь сет в стикерпак Славика "
-                "(или создаёт ОТДЕЛЬНЫЙ публичный стикерпак, если задан custom_pack_title!)."
+                "Сгенерировать серию из 4 (2x2) или 6 (3x2) разных стикеров ОДНОГО персонажа в едином стиле за 1 проход, "
+                "нарезать в 512x512 WebP и залить в стикерпак Славика (или новый пак при custom_pack_title)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Персонаж, стиль и общая тема стикер-сета."},
-                    "count": {"type": "integer", "enum": [4, 6], "default": 4, "description": "Сколько стикеров в сете: 4 (2x2) или 6 (3x2)."},
-                    "emotions": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Список эмоций/поз (напр. ['😂 ржёт', '😱 в шоке', '🤨 подозревает', '😎 мафиози']).",
-                    },
-                    "participant_names": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Имена/@username участников чата для подтягивания аватарок.",
-                    },
+                    "prompt": {"type": "string", "description": "Персонаж, стиль и тема сета."},
+                    "count": {"type": "integer", "enum": [4, 6], "default": 4},
+                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Список эмоций/поз."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}},
                     "include_sender_avatar": {"type": "boolean", "default": False},
-                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id сообщений со стикерами/фото-референсами стиля."},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "ID картинок из галереи этого чата (media_vault)."},
-                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 публичных URL картинок (напр. i.pinimg.com из pinterest_search) как референс стиля."},
-                    "custom_pack_title": {"type": "string", "description": "Если просят ОТДЕЛЬНЫЙ новый стикерпак — его название (напр. 'Колобки Мафии'). Пусто = залить в общий пак Славика."},
-                    "ack_text": {"type": "string", "description": "Короткая фраза сразу до генерации."},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}},
+                    "ref_urls": {"type": "array", "items": {"type": "string"}},
+                    "custom_pack_title": {"type": "string", "description": "Название нового отдельного стикерпака (пусто = общий пак Славика)."},
                 },
                 "required": ["prompt"],
             },
@@ -271,16 +241,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": (
-                "Умный охотник за визуальными референсами (стикерами, фото, мемами, стилями) по ВСЕЙ галерее и истории "
-                "ТОЛЬКО этого чата на базе gemini-decision-1! Используй ПЕРЕД генерацией арта или стикеров, когда упомянут локальный "
-                "стиль/мем/стикерпак чата (напр. 'колобки Влады', 'та фотка с котом') — вернёт точные vault_id и #msg_id для ref_media_ids / ref_msg_ids."
-            ),
+            "description": "Поиск визуальных референсов (стикеров, фото, мемов, стилей) по галерее и истории ТОЛЬКО этого чата через gemini-decision-1. Возвращает ref_media_ids и ref_msg_ids.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Что именно ищем (стиль, персонаж, стикерпак, сцена)."},
-                    "sender": {"type": "string", "description": "Опциональный фильтр по отправителю (имя или @username, напр. 'Влада')."},
+                    "query": {"type": "string", "description": "Стиль, персонаж, стикерпак или сцена."},
+                    "sender": {"type": "string", "description": "Опционально: автор (имя/@username)."},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
                     "limit": {"type": "integer", "default": 5},
                 },
@@ -293,52 +259,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "Отправить голосовое сообщение на базе Gemini 3.8 Flash TTS с ПОЛНЫМ режиссёрским управлением голосом! "
-                "У тебя 30 встроенных голосов (мужские: Puck живой дефолт, Fenrir дерзкий, Charon глубокий бас-диктор, Algenib хриплый нуар, "
-                "Orus твёрдый техлид, Enceladus интимный с придыханием, Umbriel мягкий, Iapetus чёткий критик, Algieba бархатный, Alnilam боевой, "
-                "Gacrux мудрый, Rasalgethi ведущий, Sadachbia энергичный, Sadaltager эксперт, Zephyr яркий молодой, Zubenelgenubi свойский; "
-                "женские: Kore уверенная, Leda игривая молодая, Aoede воздушная, Vindemiatrix нежная, Achernar шелковистая/АСМР, Sulafat тёплая, "
-                "Autonoe яркая, Laomedeia весёлая, Callirrhoe расслабленная, Despina гладкая, Erinome диктор, Pulcherrima дерзкая, Schedar глубокая, Achird дружелюбная). "
-                "ПОДДЕРЖИВАЕТ инлайн-теги прямо в text: звуки [смеётся], [вздыхает], [кашляет], [ахает], [зевает], [вдох], [пауза]; "
-                "смена эмоции посреди фразы: [шёпотом], [асмр], [громко], [кричит], [радостно], [грустно], [саркастично], [нежно], [серьёзно], [драматично], [устало]! "
-                "А также параметры режиссёра: style (подача/эмоция), scene (акустика/обстановка), pace (темп), accent (акцент), и speakers (для 2-голосых сценок!)."
+                "Отправить голосовое на Gemini 3.8 Flash TTS (30 голосов + режиссура). "
+                "Мужские: Puck (дефолт), Fenrir (дерзкий), Charon (бас-диктор), Algenib (хриплый нуар), Orus (техлид), Enceladus (интимный), Iapetus (критик), Zephyr, Gacrux; "
+                "женские: Kore (уверенная), Leda (игривая), Aoede (воздушная), Vindemiatrix (нежная), Achernar (АСМР), Sulafat (тёплая) — либо русское описание тембра. "
+                "Инлайн-теги в text: [смеётся], [вздыхает], [кашляет], [ахает], [зевает], [пауза], [шёпотом], [асмр], [громко], [радостно], [грустно], [саркастично], [нежно], [драматично]. "
+                "Также поддерживает style, scene, pace, accent и 2-голосые сценки (speakers). После отправки НЕ пиши короткий текст-подтверждение!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Естественный разговорный текст без markdown и без ||. Можно вставлять нативные теги: [смеётся], [вздыхает], [пауза], [шёпотом], [саркастично], [радостно] и т.д.",
-                    },
-                    "voice_id": {
-                        "type": "string",
-                        "description": "Имя любого из 30 голосов Gemini TTS (напр. 'Puck', 'Charon', 'Fenrir', 'Algenib', 'Kore', 'Leda', 'Vindemiatrix') ИЛИ русское описание ('женский нежный', 'хриплый бас', 'бодрый парень'). Пусто = текущий голос чата/режима.",
-                    },
-                    "style": {
-                        "type": "string",
-                        "description": "Режиссёрская подача / эмоция (Director's Notes Style): напр. 'саркастично и ехидно', 'тихий нуарный шёпот', 'АСМР близко к микрофону', 'эпический кинотрейлер', 'бодрый радиоведущий'.",
-                    },
-                    "scene": {
-                        "type": "string",
-                        "description": "Опционально: обстановка/акустика (The Scene): напр. 'поздняя ночь, дождь за окном', 'студия ночного радио', 'уютная кухня'.",
-                    },
-                    "pace": {
-                        "type": "string",
-                        "description": "Опционально: темп речи (Pace): напр. 'медленный размеренный', 'быстрый энергичный', 'ленивый тягучий'.",
-                    },
-                    "accent": {
-                        "type": "string",
-                        "description": "Опционально: акцент/манера (Accent): напр. 'чистый русский', 'лёгкий британский акцент', 'французский акцент'.",
-                    },
+                    "text": {"type": "string", "description": "Живой разговорный текст без markdown и ||; можно вставлять инлайн-теги эмоций/звуков."},
+                    "voice_id": {"type": "string", "description": "Имя голоса Gemini TTS или русское описание ('женский нежный', 'хриплый бас'). Пусто = текущий голос чата."},
+                    "style": {"type": "string", "description": "Подача/эмоция (напр. 'тихий нуарный шёпот', 'АСМР', 'саркастично')."},
+                    "scene": {"type": "string", "description": "Обстановка/акустика (напр. 'студия ночного радио')."},
+                    "pace": {"type": "string", "description": "Темп речи ('медленный', 'быстрый энергичный')."},
+                    "accent": {"type": "string", "description": "Акцент/манера речи."},
                     "speakers": {
                         "type": "array",
-                        "description": "Опционально: для 2-голосых аудио-сценок/диалогов — ровно 2 спикера [{name, voice}], а text в формате 'Имя1: реплика\\nИмя2: реплика'.",
+                        "description": "Для 2-голосой сценки: ровно 2 спикера [{name, voice}], а text — 'Имя1: реплика\\nИмя2: реплика'.",
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "name": {"type": "string"},
-                                "voice": {"type": "string"},
-                            },
+                            "properties": {"name": {"type": "string"}, "voice": {"type": "string"}},
                             "required": ["name", "voice"],
                         },
                     },
@@ -350,98 +291,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "fish_voice_search",
-            "description": "Посмотреть и подобрать голоса из 30 встроенных голосов Gemini 3.8 Flash TTS (по полу, тембру, настроению: 'женский', 'бас', 'хриплый', 'нежный', 'все').",
+            "name": "voice_settings",
+            "description": "Подбор и смена голоса Gemini 3.8 TTS: action='search' (поиск из 30 голосов по полу/тембру) или action='select' (навсегда сменить голос/стиль чата; только Owner или ЛС).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Поисковый запрос (напр. 'все', 'женский', 'мужской бас', 'хриплый', 'нежный', 'весёлый')."},
+                    "action": {"type": "string", "enum": ["search", "select"]},
+                    "query": {"type": "string", "description": "Для search: запрос ('все', 'женский', 'бас', 'хриплый')."},
+                    "voice_id": {"type": "string", "description": "Для select: имя голоса ('Charon', 'Kore'), русское описание или 'default'."},
+                    "style": {"type": "string", "description": "Для select: постоянный стиль речи для чата (опционально)."},
                 },
-                "required": ["query"],
+                "required": ["action"],
             },
         },
     },
+    # ---- 3. MEDIA VAULT, STICKERS, REACTIONS & CHAT ACTIONS ----
     {
         "type": "function",
         "function": {
-            "name": "fish_voice_select",
+            "name": "media_vault",
             "description": (
-                "Навсегда переключить основной голос (и опционально постоянный стиль речи) Славика для этого чата на любой из 30 голосов Gemini TTS "
-                "(по имени 'Charon'/'Kore'/'Fenrir' или описанию 'женский нежный'/'хриплый бас', либо 'default' для сброса на Puck). "
-                "Доступно по просьбе владельца Owner (или в ЛС)."
+                "Управление Медиа-сейфом и Фандом-картинками этого чата: "
+                "save_chat (сохранить медиа из #message_id), save_web (безопасно сохранить веб-картинку по url), "
+                "list (найти в сейфе), send (отправить элемент по media_id), fandom (скинуть картинку персонажа из Фандом-БД по query)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "voice_id": {"type": "string", "description": "Имя голоса Gemini TTS (напр. 'Charon', 'Kore', 'Algenib', 'Leda'), русское описание ('хриплый бас', 'женский мягкий') или 'default'/'reset'."},
-                    "style": {"type": "string", "description": "Опционально: постоянный стиль/манера подачи для этого чата (напр. 'тихий нуарный тон', 'бодрый радиоведущий'). Пусто = без фиксированного стиля."},
+                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom"]},
+                    "message_id": {"type": "integer", "description": "Для save_chat: #msg_id."},
+                    "url": {"type": "string", "description": "Для save_web: прямой http/https URL."},
+                    "media_id": {"type": "integer", "description": "Для send: ID из Медиа-сейфа."},
+                    "query": {"type": "string", "description": "Для list / fandom: поисковый запрос."},
+                    "title": {"type": "string", "description": "Для save_chat / save_web: короткое название."},
+                    "tags": {"type": "string", "description": "Теги через запятую."},
+                    "note": {"type": "string", "description": "Заметка (опционально)."},
+                    "caption": {"type": "string", "description": "Для send / fandom: подпись в чат."},
+                    "limit": {"type": "integer", "default": 15},
                 },
-                "required": ["voice_id"],
-            },
-        },
-    },
-    # ---- 3. UNIVERSAL MEDIA VAULT & STICKERS & REACTIONS ----
-    {
-        "type": "function",
-        "function": {
-            "name": "save_chat_media",
-            "description": (
-                "Забрать ЛЮБОЕ медиа из сообщения чата (#message_id: фото, мем, GIF, видео, кружок, голосовое, стикер, файл) "
-                "и сохранить себе в постоянный Медиа-сейф, чтобы потом кидать в чат когда захочется или брать как референс для артов."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "message_id": {"type": "integer", "description": "#id сообщения в чате, из которого забираем медиа."},
-                    "title": {"type": "string", "description": "Короткое понятное название (напр. 'Кот смотрит с осуждением')."},
-                    "tags": {"type": "string", "description": "Теги через запятую (напр. 'мем, кот, осуждение, реакция')."},
-                    "note": {"type": "string", "description": "Когда уместно кидать или кто на картинке."},
-                },
-                "required": ["message_id", "title"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_saved_media",
-            "description": "Посмотреть или найти сохранённые картинки, мемы, гифки и видео в твоём Медиа-сейфе.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Поиск по названию, тегам или описанию (пусто = последние 15)."},
-                    "limit": {"type": "integer", "description": "Сколько вернуть (по умолчанию 15)."},
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "send_saved_media",
-            "description": "Скинуть в чат сохранённый мем, картинку, гифку, видео или файл из твоего Медиа-сейфа по его media_id.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "media_id": {"type": "integer", "description": "ID элемента из Медиа-сейфа."},
-                    "caption": {"type": "string", "description": "Короткая подпись в стиле Славика (опционально)."},
-                },
-                "required": ["media_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "send_fandom_image",
-            "description": "Скинуть готовую картинку/аватарку персонажа прямо из локальной Фандом-БД.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Имя персонажа или маскота."},
-                    "caption": {"type": "string", "description": "Короткая подпись (опционально)."},
-                },
-                "required": ["query"],
+                "required": ["action"],
             },
         },
     },
@@ -449,11 +337,28 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "Отправить стикер из утверждённой медиатеки Славика по его числовому doc_id. Используй умеренно и точно в эмоцию.",
+            "description": "Отправить стикер из утверждённой медиатеки Славика по числовому doc_id. Умеренно и точно в эмоцию.",
             "parameters": {
                 "type": "object",
-                "properties": {"doc_id": {"type": "integer", "description": "Числовой id стикера из списка медиатеки."}},
+                "properties": {"doc_id": {"type": "integer"}},
                 "required": ["doc_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sticker_pack",
+            "description": "Собственный публичный стикерпак Славика: action='info' (ссылка t.me/addstickers/... и кол-во) или action='add' (добавить фото/стикер из #message_id в пак и отправить в чат).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["info", "add"]},
+                    "message_id": {"type": "integer", "description": "Для add: #msg_id с фото/стикером."},
+                    "emoji": {"type": "string", "description": "Для add: эмодзи (по умолчанию '😎')."},
+                    "description": {"type": "string", "description": "Для add: краткое описание."},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -466,7 +371,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
-                    "emoji": {"type": "string", "description": "Один стандартный эмодзи (🔥, 👍, 😂, 🤔, ❤️, 💀, 🗿)."},
+                    "emoji": {"type": "string", "description": "Один эмодзи (🔥, 👍, 😂, 🤔, ❤️, 💀, 🗿)."},
                 },
                 "required": ["message_id", "emoji"],
             },
@@ -477,32 +382,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "reply_to_message",
             "description": (
-                "Отправить ответ Славика ПРЯМЫМ Telegram-реплаем на КОНКРЕТНОЕ сообщение другого участника или найденное старое сообщение "
-                "(НЕ на сообщение того, кто попросил!). "
-                "ОБЯЗАТЕЛЬНО используй этот инструмент (или [reply #msg_id] в начале ответа), когда тебя просят «сделай реплай Васе», "
-                "«ответь этому челу», «дай реплай на первое сообщение чата», «передай ему реплаем»! "
-                "Укажи message_id (число #msg_id ИЛИ 'replied' если просящий сам ответил реплаем на нужного человека) ИЛИ target_user (имя/@username — сам найдёт его последнее сообщение). "
-                "После успешного вызова НЕ повторяй этот ответ и НЕ пиши «Готово, ответил» в финальном ответе!"
+                "Отправить ответ ПРЯМЫМ Telegram-реплаем на конкретное сообщение другого участника или старое #msg_id (НЕ на автора просьбы!). "
+                "Укажи message_id (число или 'replied') ИЛИ target_user (имя/@username). После вызова НЕ пиши «Готово, ответил»!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {
-                        "type": ["integer", "string"],
-                        "description": "Точный #msg_id целевого сообщения ИЛИ строка 'replied' (взять сообщение, на которое ответил реплаем автор просьбы).",
-                    },
-                    "target_user": {
-                        "type": "string",
-                        "description": "Опционально (если message_id неизвестен): имя или @username участника — автоматически найдёт его последнее сообщение в чате и ответит реплаем именно ему!",
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "Текст ответа Славика для этого реплая (поддерживает || и кликабельные ссылки [текст](#msg_id)).",
-                    },
-                    "quote_text": {
-                        "type": "string",
-                        "description": "Опционально: точная короткая цитата (3–12 слов) из целевого сообщения для нативного выделения.",
-                    },
+                    "message_id": {"type": ["integer", "string"], "description": "#msg_id ИЛИ 'replied'."},
+                    "target_user": {"type": "string", "description": "Имя/@username участника (если message_id неизвестен)."},
+                    "text": {"type": "string", "description": "Текст ответа (поддерживает || и [текст](#msg_id))."},
+                    "quote_text": {"type": "string", "description": "Точная короткая цитата (3–12 слов) для выделения."},
                 },
                 "required": ["text"],
             },
@@ -512,28 +401,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": (
-                "Удалить СВОИ собственные сообщения Славика в текущем чате по просьбе Owner или участника "
-                "(например «славик удали это», «убери своё прошлое сообщение», «сотри кринж»). "
-                "Удаляет ТОЛЬКО сообщения самого Славика, чужие никогда не трогает."
-            ),
+            "description": "Удалить СВОИ собственные сообщения Славика в текущем чате (по msg_ids, last_n или текстовому query). Чужие не трогает.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "msg_ids": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "description": "Конкретные msg_id сообщений Славика для удаления (например из реплая или истории).",
-                    },
-                    "last_n": {
-                        "type": "integer",
-                        "description": "Если конкретные msg_id не указаны — удалить последние N своих сообщений (1..10 для владельца, 1..3 для участника).",
-                        "default": 1,
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Поиск по тексту/теме среди недавних СВОИХ сообщений прямо в Telegram (например 'лимит', 'тариф', 'опрос', 'график') — удаляет именно подходящие сообщения Славика!",
-                    },
+                    "msg_ids": {"type": "array", "items": {"type": "integer"}},
+                    "last_n": {"type": "integer", "default": 1},
+                    "query": {"type": "string", "description": "Поиск среди недавних своих сообщений по теме/тексту."},
                 },
             },
         },
@@ -542,34 +416,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_self_settings",
-            "description": (
-                "Управление чёрным списком (игнор-листом) и собственными настройками Славика (текущего чата и глобальными). "
-                "ДОСТУПНО СТРОГО ТОЛЬКО ПО ПРОСЬБЕ ВЛАДЕЛЬЦА (Owner, проверка по Telegram user_id в коде — для остальных участников всегда отказ)."
-            ),
+            "description": "ЧС и настройки Славика (СТРОГО только для владельца Owner, проверка user_id в коде).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings", "reset_limits", "adjust_user_limit"],
-                        "description": "Действие: добавить/убрать/показать ЧС, изменить настройки текущего чата, глобальные настройки или посмотреть текущие.",
                     },
-                    "target": {
-                        "type": "string",
-                        "description": "Для ignore_add / ignore_remove: @username, user_id, имя или 'replied'.",
-                    },
-                    "reason": {
-                        "type": "string",
-                        "description": "Причина добавления в ЧС (опционально).",
-                    },
+                    "target": {"type": "string", "description": "@username, user_id, имя или 'replied'."},
+                    "reason": {"type": "string"},
                     "settings": {
                         "type": "object",
                         "description": (
-                            "Для update_chat: поля текущего чата (allow_spontaneous, spontaneous_chance, human_typos, "
-                            "allow_deletion_react, allow_proactive, allow_sandbox, sandbox_owner_only, allow_art, allow_voice, "
-                            "allow_stickers, allow_reactions, allow_user_save_stickers, user_daily_msg_limit, user_daily_art_limit, "
-                            "daily_msg_limit, daily_art_limit, art_cooldown_sec, dynamic_limits_enabled, persona_id, model_override, voice_override, "
-                            "active_hours, custom_note). Для update_global: reasoning_effort, chat_model, aux_model, visual_qa_enabled, web_refs_enabled, trigger_aliases."
+                            "update_chat: allow_tg_links, allow_spontaneous, spontaneous_chance, human_typos, allow_deletion_react, allow_proactive, "
+                            "allow_sandbox, sandbox_owner_only, allow_art, allow_voice, allow_stickers, allow_reactions, persona_id, model_override, voice_override, "
+                            "user_daily_msg_limit, user_daily_art_limit, daily_msg_limit, daily_art_limit, active_hours, custom_note. "
+                            "update_global: reasoning_effort, chat_model, aux_model, visual_qa_enabled, web_refs_enabled, trigger_aliases."
                         ),
                     },
                 },
@@ -577,41 +440,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
-    # ---- 4. DEEP CHAT SEARCH & INSPECTION (POCKET_BITIK SUITE + FULL-HISTORY ENGINE) ----
+    # ---- 4. FULL-HISTORY CHAT INSPECTION & SEARCH ----
     {
         "type": "function",
         "function": {
             "name": "chat_read_history",
             "description": (
-                "Прямое чтение ЛЮБОГО участка реальной истории этого чата прямо из Telegram (от самого первого сообщения #1 до сейчас, "
-                "за любые месяцы/годы назад!). "
-                "Используй mode='oldest' чтобы МГНОВЕННО найти САМОЕ ПЕРВОЕ сообщение чата или первые сообщения после after_id/date_from! "
-                "Используй mode='latest' чтобы собрать последние N сообщений; mode='range' для дат/окна (order='oldest'|'newest', before_id/after_id, sender); "
-                "mode='message' чтобы прочитать конкретное сообщение #message_id."
+                "Прямое чтение любого участка реальной истории Telegram этого чата (от #1 до сейчас!). "
+                "mode='oldest' (мгновенно самые первые сообщения с #1), 'latest' (последние N), 'range' (даты/ID, order='oldest'|'newest'), 'message' (одно #message_id)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["oldest", "latest", "range", "message"],
-                        "description": "'oldest' — самые первые сообщения чата с #1 (или от date_from/after_id вперёд); 'latest' — последние N; 'range' — по датам/ID; 'message' — одно сообщение #message_id.",
-                        "default": "oldest",
-                    },
-                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть (1–150, по умолчанию 30).", "default": 30},
-                    "order": {
-                        "type": "string",
-                        "enum": ["oldest", "newest"],
-                        "description": "Для mode='range': 'oldest' — читать от date_from/after_id ВПЕРЁД (с ранних), 'newest' — от date_to/before_id НАЗАД (со свежих).",
-                    },
-                    "message_id": {"type": "integer", "description": "Для mode='message': точный #msg_id."},
-                    "after_id": {"type": "integer", "description": "Читать сообщения НОВЕЕ этого #msg_id (min_id)."},
-                    "before_id": {"type": "integer", "description": "Читать сообщения СТАРШЕ этого #msg_id (offset_id)."},
-                    "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'DD.MM.YYYY'."},
-                    "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
-                    "period": {"type": "string", "description": "Быстрый пресет: 'today', 'yesterday', 'last_24h', 'last_7d', 'YYYY-MM-DD'."},
-                    "sender": {"type": "string", "description": "Опционально: фильтр по участнику (имя / @username)."},
-                    "include_service": {"type": "boolean", "description": "Включать ли служебные события (создание чата, смена фото и т.п.).", "default": False},
+                    "mode": {"type": "string", "enum": ["oldest", "latest", "range", "message"], "default": "oldest"},
+                    "limit": {"type": "integer", "default": 30},
+                    "order": {"type": "string", "enum": ["oldest", "newest"]},
+                    "message_id": {"type": "integer"},
+                    "after_id": {"type": "integer"},
+                    "before_id": {"type": "integer"},
+                    "date_from": {"type": "string", "description": "UTC+5: 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'DD.MM.YYYY'."},
+                    "date_to": {"type": "string"},
+                    "period": {"type": "string", "description": "'today', 'yesterday', 'last_24h', 'last_7d'."},
+                    "sender": {"type": "string"},
+                    "include_service": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -621,44 +472,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_search",
             "description": (
-                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (вплоть до #1, за все месяцы и годы!). "
-                "Поддерживает: мульти-поиск сразу по нескольким словоформам/синонимам (queries=[...]), "
-                "глубокий проход по ВСЕЙ истории с авто-пагинацией и точной статистикой по уникальным авторам (deep=true — для вопросов «за всё время», «все угадайки», «сколько людей»), "
-                "поиск с САМЫХ РАННИХ сообщений (reverse=true), пагинацию (before_id / min_id), даты (date_from/date_to/period), exact, regex, фильтр по автору и медиа (media_filter='photo')."
+                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (до #1). "
+                "Поддерживает queries=[...] (мульти-синонимы), deep=true (до 1500 совпадений + точная статистика уникальных авторов), reverse=true, before_id/min_id, даты, exact, regex, sender, media_filter."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Ключевое слово, фраза (можно несколько через '|' для ИЛИ) или regex."},
-                    "queries": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Список до 5 синонимов/словоформ для полного охвата всей истории за 1 вызов (напр. ['угадайка', 'угадайку', 'угадайте', 'найди общее', 'что общего']).",
-                    },
-                    "deep": {
-                        "type": "boolean",
-                        "description": "Ставь true для вопросов «за всё время / сколько всего / найди абсолютно все»: пролистывает ВСЮ историю (до 1500 совпадений), считает точную статистику по уникальным авторам и даёт охват от самых первых до последних!",
-                        "default": False,
-                    },
-                    "reverse": {
-                        "type": "boolean",
-                        "description": "Если true — искать и возвращать начиная с САМЫХ СТАРЫХ сообщений (от начала чата вперёд).",
-                        "default": False,
-                    },
-                    "before_id": {"type": "integer", "description": "Пагинация вглубь: искать только сообщения СТАРШЕ этого #msg_id."},
-                    "min_id": {"type": "integer", "description": "Нижняя граница: искать только сообщения НОВЕЕ этого #msg_id."},
-                    "sender": {"type": "string", "description": "Опционально: имя, кириллическое имя/падеж или @username автора."},
-                    "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM', 'DD.MM.YYYY' или 'yesterday'/'today'."},
-                    "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'now'."},
-                    "period": {"type": "string", "description": "Быстрый пресет периода: 'today', 'yesterday', 'day_before_yesterday', 'last_6h', 'last_24h', 'last_48h', 'last_7d'."},
-                    "exact": {"type": "boolean", "description": "Если true — искать СТРОГОЕ точное вхождение подстроки query без нечёткого поиска Telegram.", "default": False},
-                    "regex": {"type": "boolean", "description": "Если true — трактовать query как регулярное выражение Python re.", "default": False},
-                    "case_sensitive": {"type": "boolean", "description": "Учитывать регистр букв (для exact/regex).", "default": False},
-                    "media_filter": {
-                        "type": "string",
-                        "enum": ["all", "photo", "document", "voice", "video"],
-                        "description": "Фильтр медиа: all (по умолчанию), photo, document, voice, video.",
-                    },
-                    "limit": {"type": "integer", "description": "Сколько сообщений вернуть в выдачу (по умолчанию 40, до 150; при deep=true сканирует до 1500!)."},
+                    "query": {"type": "string", "description": "Слово, фраза ('a|b' для ИЛИ) или regex."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 словоформ/синонимов за 1 вызов."},
+                    "deep": {"type": "boolean", "default": False, "description": "true для 'за всё время / сколько всего / все угадайки'."},
+                    "reverse": {"type": "boolean", "default": False},
+                    "before_id": {"type": "integer"},
+                    "min_id": {"type": "integer"},
+                    "sender": {"type": "string"},
+                    "date_from": {"type": "string"},
+                    "date_to": {"type": "string"},
+                    "period": {"type": "string"},
+                    "exact": {"type": "boolean", "default": False},
+                    "regex": {"type": "boolean", "default": False},
+                    "case_sensitive": {"type": "boolean", "default": False},
+                    "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video"]},
+                    "limit": {"type": "integer"},
                 },
             },
         },
@@ -667,13 +501,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "Прочитать реальные сообщения ДО и ПОСЛЕ конкретного #message_id в этом чате (работает даже при удалённых сообщениях + подтягивает родителя реплая!), чтобы восстановить полный контекст спора/разговора.",
+            "description": "Прочитать сообщения ДО и ПОСЛЕ #message_id (устойчиво к удалениям + подтягивает родителя реплая).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {"type": "integer", "description": "#id сообщения в чате."},
-                    "before": {"type": "integer", "description": "Сообщений ДО (1-30, по умолчанию 8)."},
-                    "after": {"type": "integer", "description": "Сообщений ПОСЛЕ (1-30, по умолчанию 8)."},
+                    "message_id": {"type": "integer"},
+                    "before": {"type": "integer", "default": 8},
+                    "after": {"type": "integer", "default": 8},
                 },
                 "required": ["message_id"],
             },
@@ -683,12 +517,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "Скачать и детально рассмотреть картинку/фото/стикер из сообщения #message_id через Vision-модель (OCR, мем, скриншот, детали).",
+            "description": "Рассмотреть фото/стикер/скрин из #message_id через Vision (OCR, детали, мем).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {"type": "integer", "description": "#id сообщения с картинкой."},
-                    "question": {"type": "string", "description": "Что конкретно нужно разглядеть или прочитать (опционально)."},
+                    "message_id": {"type": "integer"},
+                    "question": {"type": "string"},
                 },
                 "required": ["message_id"],
             },
@@ -698,238 +532,80 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": (
-                "Умный поисковый разведчик (Scout на базе Gemini Decision 1 + векторная память + серверные кандидаты по ВСЕЙ истории!): "
-                "пробегает до 1500 последних сообщений + подмешивает давние совпадения за месяцы/годы из всей истории чата, "
-                "находит самые релевантные куски по смыслу и достаёт точные #msg_id, время и цитаты! "
-                "Поддерживает любые диапазоны дат (date_from / date_to), пресеты (period) и фильтр по автору (sender)."
-            ),
+            "description": "Смысловой разведчик (Gemini Decision 1 Scout + вся история): пробегает до 1500 сообщений + давние совпадения, находит релевантные эпизоды и #msg_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Что ищем по смыслу (тема, спор, мем, цитата, событие)."},
-                    "period": {
-                        "type": "string",
-                        "description": "'recent' (по умолчанию), 'today', 'yesterday', 'day_before_yesterday', 'last_24h', 'last_48h', 'last_7d' или 'YYYY-MM-DD' (UTC+5).",
-                        "default": "recent",
-                    },
-                    "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
-                    "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
-                    "sender": {"type": "string", "description": "Опционально: сузить поиск до конкретного участника (имя / кириллица / @username)."},
-                    "limit": {"type": "integer", "description": "Глубина сканирования сообщений (по умолчанию 600, макс 1500)."},
+                    "query": {"type": "string"},
+                    "period": {"type": "string", "default": "recent"},
+                    "date_from": {"type": "string"},
+                    "date_to": {"type": "string"},
+                    "sender": {"type": "string"},
+                    "limit": {"type": "integer"},
                 },
                 "required": ["query"],
             },
-        },
-    },
-    # ---- 5. PROACTIVE SELF-WRITING LIVING MEMORY ----
-    {
-        "type": "function",
-        "function": {
-            "name": "update_user_fact",
-            "description": (
-                "Записать новый устойчивый нейтральный факт в досье участника чата (интересы, стек, игры, шутки, предпочтения, имя). "
-                "НЕ записывай личные секреты, оскорбления или интимные темы. Используй проактивно, когда узнаёшь что-то интересное о человеке."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "description": "user_id, @username или имя участника (или 'sender' для текущего собеседника)."},
-                    "fact": {"type": "string", "description": "Короткий проверяемый нейтральный факт (до 140 символов)."},
-                },
-                "required": ["target", "fact"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_memory_note",
-            "description": (
-                "Записать важную заметку, локальный мем чата, договорённость, правило или факт в долговременную память (Фандом-БД/Лор), "
-                "чтобы помнить это спустя недели и месяцы."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "Короткий заголовок факта/мема."},
-                    "content": {"type": "string", "description": "Суть того, что нужно запомнить."},
-                    "aliases": {"type": "string", "description": "Ключевые слова через запятую, по которым это вспоминать."},
-                    "scope": {"type": "string", "enum": ["chat", "global"], "description": "chat (для этого чата) или global."},
-                    "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"], "description": "Зал Дворца Памяти (open_loops — незакрытая ветка/план)."},
-                    "salience": {"type": "integer", "description": "Важность 1..10 (по умолчанию 6)."},
-                },
-                "required": ["title", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_lore",
-            "description": "Найти факты в долговременной памяти: Фандом-БД/Лоре, досье участников и Медиа-сейфе.",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_daily_pulse",
-            "description": "Получить краткую сводку (пульс дня) по тому, что сегодня происходило в этом чате.",
-            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": (
-                "Прочитать РЕАЛЬНУЮ историю этого чата прямо из Telegram (включая всё, что было ДО твоего добавления!) "
-                "за любой период или промежуток между датами (date_from..date_to, включая часы/минуты UTC+5). "
-                "Если сообщений много — сам делает полную выжимку по темам и участникам; если задан focus — подключает Gemini Decision 1 для отбора нужных кусков!"
-            ),
+            "description": "Собрать и сжать реальную историю этого чата за любой период/даты (до 3000 сообщений параллельно, с focus через Gemini Decision 1).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "period": {
-                        "type": "string",
-                        "description": "'recent' (по умолчанию), 'today', 'yesterday', 'day_before_yesterday', 'last_6h', 'last_24h', 'last_48h', 'last_3d', 'last_7d' или 'YYYY-MM-DD' (UTC+5).",
-                        "default": "recent",
-                    },
-                    "date_from": {"type": "string", "description": "Начало диапазона (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
-                    "date_to": {"type": "string", "description": "Конец диапазона включительно (UTC+5): 'YYYY-MM-DD' или 'YYYY-MM-DD HH:MM'."},
-                    "focus": {"type": "string", "description": "Опционально: фокус/тема, на которой сфокусировать сводку (подключает Gemini Decision 1)."},
-                    "limit": {
-                        "type": "integer",
-                        "description": "Сколько сообщений читать (для recent: 30..1000, для диапазонов дат: до 3000 параллельно!).",
-                        "default": 200,
-                    },
+                    "period": {"type": "string", "default": "recent"},
+                    "date_from": {"type": "string"},
+                    "date_to": {"type": "string"},
+                    "focus": {"type": "string"},
+                    "limit": {"type": "integer", "default": 200},
                 },
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "schedule_followup",
-            "description": (
-                "Поставить напоминание (одноразовое или повторяющееся) в этом чате (UTC+5). "
-                "Поддерживает естественные русские даты в параметре `when`: 'через 30 минут', 'завтра в 10:00', "
-                "'в пятницу 19:00', 'каждый день 09:00', 'по будням 09:30', '2026-12-01 18:00' ИЛИ `delay_minutes`."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "about": {"type": "string", "description": "О чём напомнить или спросить позже."},
-                    "when": {"type": "string", "description": "Когда напомнить по-русски или датой в UTC+5 (напр. 'завтра в 10:00', 'каждый день в 09:00', 'в пятницу в 19:00')."},
-                    "delay_minutes": {"type": "integer", "description": "Если `when` не указан — через сколько минут напомнить (1..43200)."},
-                    "target_user": {"type": "string", "description": "Кого упомянуть (имя или @username)."},
-                },
-                "required": ["about"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_reminders",
-            "description": "Показать список всех активных (pending) напоминаний в этом чате (с их ID, датой UTC+5 и повторением).",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "cancel_reminder",
-            "description": "Отменить активное напоминание по его ID в этом чате.",
-            "parameters": {
-                "type": "object",
-                "properties": {"reminder_id": {"type": "integer", "description": "ID напоминания из list_reminders."}},
-                "required": ["reminder_id"],
-            },
-        },
-    },
-    # ---- 5b. V3 HYBRID ETERNAL MEMORY, GAMES, PRIVACY & SKILLS FORGE ----
     {
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": (
-                "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторные эмбеддинги gemini-embedding-2 + "
-                "переранжирование gemini-decision-1). Ищет одновременно по сообщениям, Дворцу Памяти, лору и медиа-сейфу "
-                "ТОЛЬКО текущего чата. Используй, когда нужно вспомнить давний эпизод, шутку, обещание или тему по смыслу!"
-            ),
+            "description": "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторы gemini-embedding-2 + реранк gemini-decision-1) по сообщениям, Дворцу Памяти, лору и сейфу.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Смысловой или ключевой поисковый запрос."},
-                    "kinds": {
-                        "type": "string",
-                        "enum": ["all", "msg", "palace", "lore", "vault"],
-                        "description": "Где искать (по умолчанию 'all' — везде в этом чате).",
-                    },
-                    "period": {"type": "string", "description": "Опциональный фильтр периода ('today', 'yesterday', 'last_7d', 'YYYY-MM-DD')."},
-                    "limit": {"type": "integer", "description": "Сколько лучших совпадений вернуть (1..20, по умолчанию 10)."},
+                    "query": {"type": "string"},
+                    "kinds": {"type": "string", "enum": ["all", "msg", "palace", "lore", "vault"]},
+                    "period": {"type": "string"},
+                    "limit": {"type": "integer"},
                 },
                 "required": ["query"],
             },
         },
     },
+    # ---- 5. LIVING MEMORY, REMINDERS, GAMES, PRIVACY & SKILLS ----
     {
         "type": "function",
         "function": {
-            "name": "web_digest_link",
+            "name": "memory_store",
             "description": (
-                "Умный разбор ссылки: YouTube (вытаскивает реальные субтитры!), GitHub-репозиторий (мета + README), "
-                "PDF-файл или длинная статья -> 5 чётких тезисов без воды + честный вердикт «стоит читать/смотреть или вода»."
+                "Долговременная память чата: "
+                "user_fact (записать нейтральный факт в досье target), "
+                "note (сохранить мем/правило/договорённость в Лор и Дворец Памяти), "
+                "search (поиск по Лору, досье и сейфу), "
+                "daily_pulse (пульс дня по сегодняшним событиям чата)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "http/https ссылка на YouTube, GitHub, PDF или статью."},
-                    "focus": {"type": "string", "description": "На чём сделать акцент (опционально)."},
-                },
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "game_start",
-            "description": (
-                "Запустить интерактивную чат-игру с сохранением состояния и лидербордом: "
-                "'danetki' (Данетки), 'spy' (Шпион), 'quiz' (Викторина/Своя игра), 'crop_guess' (Угадай картинку по кропу)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess"]},
-                    "topic": {"type": "string", "description": "Тема викторины/данетки или локация (опционально)."},
-                    "players": {"type": "array", "items": {"type": "string"}, "description": "Список имён игроков (для Шпиона)."},
-                },
-                "required": ["game_type"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "game_action",
-            "description": (
-                "Управлять активной игрой в этом чате: выдать подсказку ('hint'), расширить кроп ('next_crop'), "
-                "засчитать правильный ответ и начислить очки победителю ('award'), пропустить вопрос ('next_question') или завершить ('finish')."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"]},
-                    "user": {"type": "string", "description": "Имя или @username победителя (для 'award', по умолчанию текущий собеседник)."},
-                    "points": {"type": "integer", "description": "Сколько очков начислить (0 = автоматически по игре)."},
+                    "action": {"type": "string", "enum": ["user_fact", "note", "search", "daily_pulse"]},
+                    "target": {"type": "string", "description": "Для user_fact: 'sender', имя, @username или user_id."},
+                    "fact": {"type": "string", "description": "Для user_fact: короткий нейтральный факт (до 140 символов)."},
+                    "title": {"type": "string", "description": "Для note: заголовок."},
+                    "content": {"type": "string", "description": "Для note: суть факта/мема."},
+                    "aliases": {"type": "string", "description": "Для note: ключевые слова через запятую."},
+                    "scope": {"type": "string", "enum": ["chat", "global"]},
+                    "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"]},
+                    "salience": {"type": "integer"},
+                    "query": {"type": "string", "description": "Для search: запрос."},
                 },
                 "required": ["action"],
             },
@@ -938,63 +614,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "game_status",
-            "description": "Посмотреть состояние активной игры в этом чате.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "game_leaderboard",
-            "description": "Показать таблицу лидеров (очки и победы) по играм в этом чате.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "forget_me",
-            "description": (
-                "Приватность: немедленно удалить сохранённые факты о текущем собеседнике в этом чате "
-                "(или во всех чатах, если scope='all' и это ЛС). ВСЕГДА вызывай напрямую (НЕ через python_repl!), "
-                "если участник просит «забудь меня / сотри все факты обо мне / удали досье»."
-            ),
+            "name": "reminders",
+            "description": "Напоминания чата (UTC+5): schedule (по natural when вроде 'завтра в 10:00'/'каждый день 09:00' или delay_minutes), list (активные), cancel (отменить по reminder_id).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "scope": {"type": "string", "enum": ["chat", "all"], "default": "chat"},
+                    "action": {"type": "string", "enum": ["schedule", "list", "cancel"]},
+                    "about": {"type": "string", "description": "Для schedule: о чём напомнить."},
+                    "when": {"type": "string", "description": "Для schedule: дата/время по-русски или YYYY-MM-DD HH:MM (UTC+5)."},
+                    "delay_minutes": {"type": "integer"},
+                    "target_user": {"type": "string"},
+                    "reminder_id": {"type": "integer", "description": "Для cancel: ID напоминания."},
                 },
+                "required": ["action"],
             },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "get_sticker_pack",
-            "description": (
-                "Получить ссылку (https://t.me/addstickers/...) и статистику собственного публичного стикерпака Славика, "
-                "куда автоматически попадают все созданные им стикеры и который может добавить себе любой участник."
-            ),
-            "parameters": {"type": "object", "properties": {}},
+            "name": "chat_game",
+            "description": "Чат-игры с сохранением счёта: start (danetki/spy/quiz/crop_guess), action (hint/next_crop/award/next_question/finish), status (текущая игра), leaderboard (топ очков).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "action", "status", "leaderboard"]},
+                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess"]},
+                    "topic": {"type": "string"},
+                    "players": {"type": "array", "items": {"type": "string"}},
+                    "move": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"], "description": "Для action='action': игровое действие."},
+                    "user": {"type": "string", "description": "Победитель для award."},
+                    "points": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "add_to_sticker_pack",
-            "description": (
-                "Добавить картинку или стикер из сообщения чата (#message_id) в официальный публичный стикерпак Славика "
-                "(проходит фильтр безопасности, авто-вырезается в 512x512 и сразу отправляется в чат как стикер из пака!)."
-            ),
+            "name": "forget_me",
+            "description": "Приватность: немедленно удалить факты о текущем собеседнике в этом чате (или 'all' в ЛС). Вызывай напрямую!",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "message_id": {"type": "integer", "description": "#msg_id сообщения с фото или стикером из этого чата."},
-                    "emoji": {"type": "string", "description": "Подходящий эмодзи для стикера (по умолчанию '😎')."},
-                    "description": {"type": "string", "description": "Краткое описание стикера (опционально)."},
-                },
-                "required": ["message_id"],
+                "properties": {"scope": {"type": "string", "enum": ["chat", "all"], "default": "chat"}},
             },
         },
     },
@@ -1002,39 +665,34 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "propose_skill",
-            "description": (
-                "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик нового скилла "
-                "(появится в Meta Astryx UI на одобрение владельцу Owner)."
-            ),
+            "description": "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик скилла на одобрение Owner.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "slug": {"type": "string", "description": "Латинский идентификатор (напр. 'gif_captions')."},
-                    "title": {"type": "string", "description": "Короткое название скилла."},
-                    "description": {"type": "string", "description": "Когда использовать этот рецепт."},
-                    "code_recipe": {"type": "string", "description": "Чистый рабочий Python-код рецепта."},
+                    "slug": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "code_recipe": {"type": "string"},
                 },
                 "required": ["slug", "title", "code_recipe"],
             },
         },
     },
-    # ---- 6. WEB RESEARCH SUITE (POCKET_BITIK TAVILY SUITE) ----
+    # ---- 6. WEB, PINTEREST & SMART LINK RESEARCH ----
     {
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": (
-                "Поиск в интернете через Tavily (до 8 результатов + краткий ответ). Для свежих новостей ставь topic='news' и time_range."
-            ),
+            "description": "Поиск в интернете через Tavily (до 8 результатов + ответ; для новостей topic='news' и time_range).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Конкретный поисковый запрос."},
+                    "query": {"type": "string"},
                     "topic": {"type": "string", "enum": ["general", "news"]},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
-                    "max_results": {"type": "integer", "description": "1-8 (по умолчанию 5)."},
+                    "max_results": {"type": "integer"},
                     "search_depth": {"type": "string", "enum": ["basic", "advanced"]},
-                    "include_images": {"type": "boolean", "description": "Если true — вернуть также найденные безопасные картинки с URL и описаниями.", "default": False},
+                    "include_images": {"type": "boolean", "default": False},
                 },
                 "required": ["query"],
             },
@@ -1044,16 +702,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": (
-                "Найти картинки/фото/мемы/арты в интернете через веб-поиск (возвращает прямые URL, заголовки и описания). "
-                "Автоматически отфильтровывает NSFW, жесть, экстремизм и шок-контент. "
-                "Найденные URL можно рассмотреть глазами через web_inspect_image, отправить в чат через send_web_image или сохранить в сейф через save_web_image."
-            ),
+            "description": "Безопасный поиск картинок/мемов/фото в интернете (NSFW/жесть отфильтрованы). Возвращает прямые URL для web_inspect_image / send_web_image / generate_art(ref_urls).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Поисковый запрос (лучше конкретный, можно на русском или английском)."},
-                    "max_results": {"type": "integer", "description": "Сколько картинок вернуть (1–8, по умолчанию 6)."},
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer"},
                 },
                 "required": ["query"],
             },
@@ -1062,37 +716,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "pinterest_search",
-            "description": (
-                "Публичный поиск пинов, эстетики, артов, референсов, обоев и мемов прямо в Pinterest (без ключей, возвращает прямые оригиналы i.pinimg.com и описания). "
-                "Идеально, когда пользователь просит найти что-то на Pinterest, подобрать эстетику/референсы или сгенерировать арт/стикеры по референсу из Pinterest! "
-                "Найденные URL можно отправить через send_web_image, рассмотреть через web_inspect_image, сохранить через save_web_image или передать в ref_urls в generate_art / generate_sticker_set."
-            ),
+            "name": "pinterest",
+            "description": "Публичный Pinterest (прямые оригиналы i.pinimg.com): action='search' (поиск эстетики/артов/референсов по query) или action='board' (прочитать доску user/board или пин pin.it по board_or_url). URL можно передать в send_web_image или ref_urls в generate_art!",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Запрос в Pinterest (на русском или английском, напр. 'cyberpunk cat aesthetic' или 'нуар детектив комикс')."},
-                    "max_results": {"type": "integer", "description": "Сколько пинов вернуть (1–10, по умолчанию 6).", "default": 6},
+                    "action": {"type": "string", "enum": ["search", "board"]},
+                    "query": {"type": "string", "description": "Для search: запрос."},
+                    "board_or_url": {"type": "string", "description": "Для board: URL доски/пина или 'user/board'."},
+                    "max_results": {"type": "integer", "default": 6},
                 },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "pinterest_board",
-            "description": (
-                "Прочитать публичную доску Pinterest (https://www.pinterest.com/user/board/ или user/board) "
-                "ИЛИ извлечь картинку и описание из ссылки на конкретный пин (pin.it/... или pinterest.com/pin/...)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "board_or_url": {"type": "string", "description": "Ссылка на доску/пин Pinterest или путь вида username/board-name."},
-                    "max_results": {"type": "integer", "description": "Сколько пинов вернуть для доски (1–15, по умолчанию 8).", "default": 8},
-                },
-                "required": ["board_or_url"],
+                "required": ["action"],
             },
         },
     },
@@ -1100,15 +734,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": (
-                "Скачать и внимательно рассмотреть картинку из интернета по прямому URL через Vision (проверить качество, текст, детали перед отправкой или сохранением). "
-                "Автоматически проверяется строгим фильтром безопасности (NSFW/жесть/экстремизм блокируются)."
-            ),
+            "description": "Скачать, проверить фильтром безопасности и рассмотреть картинку из веба по URL через Vision.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Прямой http/https URL изображения (напр. из web_image_search)."},
-                    "question": {"type": "string", "description": "Что конкретно нужно проверить или разглядеть на картинке (опционально)."},
+                    "url": {"type": "string"},
+                    "question": {"type": "string"},
                 },
                 "required": ["url"],
             },
@@ -1118,67 +749,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": (
-                "Скачать картинку из интернета по URL, прогнать через СТРОГИЙ фильтр безопасности (NSFW/жесть/экстремизм/шок блокируются!) "
-                "и отправить её прямо в этот чат. Можно сразу сохранить в медиа-сейф чата (save_to_vault=true)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "Прямой http/https URL изображения."},
-                    "caption": {"type": "string", "description": "Короткая подпись к картинке в чат (опционально)."},
-                    "save_to_vault": {"type": "boolean", "description": "Если true — также сохранить проверенную картинку в медиа-сейф этого чата.", "default": False},
-                    "title": {"type": "string", "description": "Название для сейфа (если save_to_vault=true)."},
-                    "tags": {"type": "string", "description": "Теги через запятую для сейфа (если save_to_vault=true)."},
-                },
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_web_image",
-            "description": (
-                "Скачать картинку из интернета по URL, проверить строгим фильтром безопасности (NSFW/жесть/экстремизм/шок ЗАПРЕЩЕНЫ и никогда не сохраняются!) "
-                "и сохранить её в медиа-сейф этого чата, чтобы использовать позже (отправлять или брать как референс для артов)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "Прямой http/https URL изображения."},
-                    "title": {"type": "string", "description": "Короткое понятное название картинки в сейфе."},
-                    "tags": {"type": "string", "description": "Теги через запятую (напр. 'мем, кот, киберпанк')."},
-                    "note": {"type": "string", "description": "Краткая заметка (опционально)."},
-                },
-                "required": ["url", "title"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_extract",
-            "description": "Скачать и извлечь полный текст веб-страниц по URL (до 5 штук за раз) в markdown. Идеально для ссылок из чата, статей и доков.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Список от 1 до 5 URL."},
-                },
-                "required": ["urls"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_crawl",
-            "description": "Обойти раздел сайта по ссылкам начиная с URL (до 6 страниц) для изучения документации/каталога.",
+            "description": "Проверить веб-картинку строгим фильтром безопасности и отправить в этот чат (опционально сохранить в сейф при save_to_vault=true).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "instructions": {"type": "string", "description": "Что именно искать на сайте (опционально)."},
+                    "caption": {"type": "string"},
+                    "save_to_vault": {"type": "boolean", "default": False},
+                    "title": {"type": "string"},
+                    "tags": {"type": "string"},
                 },
                 "required": ["url"],
             },
@@ -1187,11 +766,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "web_map",
-            "description": "Построить карту URL сайта (до 40 ссылок), чтобы выбрать нужные страницы для web_extract.",
+            "name": "web_digest_link",
+            "description": "Умный разбор ссылки: YouTube (субтитры), GitHub (README+мета), PDF или статья -> 5 тезисов без воды + вердикт.",
             "parameters": {
                 "type": "object",
-                "properties": {"url": {"type": "string"}},
+                "properties": {
+                    "url": {"type": "string"},
+                    "focus": {"type": "string"},
+                },
                 "required": ["url"],
             },
         },
@@ -1200,11 +782,28 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Быстро прочитать публичную веб-страницу напрямую по HTTP.",
+            "description": "Умное чтение веб-страницы по URL (авто-обход *.fandom.com через MediaWiki API + авто-фолбэк на Tavily Extract при 403/Cloudflare).",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_research",
+            "description": "Глубокое извлечение веб-страниц через Tavily: action='extract' (полный текст 1–5 urls), 'crawl' (обход раздела сайта по url), 'map' (карта до 40 ссылок сайта).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["extract", "crawl", "map"]},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Для extract: 1–5 URL."},
+                    "url": {"type": "string", "description": "Для crawl / map: стартовый URL."},
+                    "instructions": {"type": "string", "description": "Для crawl: что искать."},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -1231,6 +830,7 @@ class ToolContext:
     sender_username: str = ""
     is_dm: bool = False
     sent_media_in_turn: bool = False
+    sent_voice_in_turn: bool = False
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_ack_in_turn: bool = False
@@ -1619,6 +1219,7 @@ class ToolExecutor:
             caption=cap or None,
             reply_to=self.ctx.msg_id,
             action="video" if ext == "gif" else "photo",
+            allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
         )
         self.ctx.sent_media_in_turn = True
         await self._record_bot_media(sent_id, "gif" if ext == "gif" else "photo", f"веб-картинка ({url[:100]})", cap)
@@ -1664,19 +1265,100 @@ class ToolExecutor:
             "saved": saved_info,
         }
 
-    async def _do_fetch_url(self, url: str) -> str:
-        """SSRF-safe direct fetch: DNS check, IP pinning, per-hop redirect validation, 2 MB cap."""
+    @staticmethod
+    def _build_fandom_api_url(url: str) -> Optional[str]:
+        """Rewrite *.fandom.com[/lang]/wiki/<Page> to MediaWiki api.php?action=parse (avoids Cloudflare 403)."""
+        from urllib.parse import quote, unquote, urlparse
+
         try:
-            r = await safe_get(str(url or "").strip(), max_bytes=2_000_000, timeout=18.0)
+            pu = urlparse(str(url or "").strip())
+        except Exception:
+            return None
+        host = (pu.hostname or "").lower()
+        if not host.endswith(".fandom.com") or "/wiki/" not in pu.path:
+            return None
+        prefix, page_raw = pu.path.split("/wiki/", 1)
+        page = unquote(page_raw).strip("/")
+        if not page:
+            return None
+        base = f"{pu.scheme or 'https'}://{host}{prefix.rstrip('/')}"
+        return f"{base}/api.php?action=parse&page={quote(page, safe='')}&prop=text|images&format=json&redirects=1"
+
+    async def _do_fetch_url(self, url: str, *, _allow_tavily_fallback: bool = True) -> str:
+        """SSRF-safe smart fetch:
+        1) Auto-rewrites *.fandom.com/.../wiki/<Page> to MediaWiki api.php (zero 403s!).
+        2) Direct SSRF-guarded HTTP GET (2 MB cap).
+        3) Auto-falls back to Tavily Extract on 403/429/503/Cloudflare/empty SPA pages."""
+        u = str(url or "").strip()
+        if not u:
+            raise ValueError("Пустой URL")
+
+        # 1. Fandom MediaWiki API smart bypass
+        mw_url = self._build_fandom_api_url(u)
+        if mw_url:
+            try:
+                rm = await safe_get(mw_url, max_bytes=2_000_000, timeout=18.0)
+                if rm.status_code == 200:
+                    j = json.loads(rm.text())
+                    parse_obj = j.get("parse") if isinstance(j, dict) else None
+                    if isinstance(parse_obj, dict):
+                        raw_html = ((parse_obj.get("text") or {}).get("*") or "")
+                        title = str(parse_obj.get("title") or "")
+                        imgs = [str(im) for im in (parse_obj.get("images") or [])[:10]]
+                        body_txt = html_to_text(raw_html, limit=5600)
+                        if body_txt:
+                            hdr = f"[Fandom Wiki API: {title}]\n" if title else "[Fandom Wiki API]\n"
+                            tail = ("\nИзображения на странице: " + ", ".join(imgs)) if imgs else ""
+                            return (hdr + body_txt + tail)[:6200]
+            except SSRFError:
+                raise
+            except Exception as e:
+                log.debug("Fandom MediaWiki bypass skipped for %s: %s", u[:80], e)
+
+        # 2. Direct SSRF-guarded HTTP GET
+        need_fallback = False
+        fallback_reason = ""
+        try:
+            r = await safe_get(u, max_bytes=2_000_000, timeout=18.0)
         except SSRFError as e:
             raise ValueError(f"URL заблокирован (разрешены только публичные http/https адреса): {e}") from None
-        r.raise_for_status()
-        ct = r.content_type
-        if ct and not (ct.startswith("text/") or "json" in ct or "xml" in ct or "javascript" in ct):
-            return f"[{ct}, {len(r.content)} байт — не текстовая страница]"
-        raw = r.text()
-        txt = raw.strip()[:6000] if ("json" in ct or ct == "text/plain") else html_to_text(raw, limit=6000)
-        return txt + (" …[обрезано]" if r.truncated else "")
+
+        if r.status_code in (401, 403, 429, 503):
+            need_fallback = True
+            fallback_reason = f"HTTP {r.status_code}"
+        else:
+            r.raise_for_status()
+            ct = r.content_type
+            if ct and not (ct.startswith("text/") or "json" in ct or "xml" in ct or "javascript" in ct):
+                return f"[{ct}, {len(r.content)} байт — не текстовая страница]"
+            raw = r.text()
+            txt = raw.strip()[:6000] if ("json" in ct or ct == "text/plain") else html_to_text(raw, limit=6000)
+            low_t = txt.lower()
+            is_cf_gate = (
+                "just a moment" in low_t
+                or "checking your browser" in low_t
+                or "enable javascript and cookies" in low_t
+                or ("text/html" in (ct or "") and len(txt.strip()) < 100)
+            )
+            if not is_cf_gate:
+                return txt + (" …[обрезано]" if r.truncated else "")
+            need_fallback = True
+            fallback_reason = "Cloudflare/JS-заглушка"
+
+        # 3. Auto-fallback to Tavily Extract on 403/429/Cloudflare/empty SPA
+        if need_fallback and _allow_tavily_fallback and self.ctx.settings.tavily_api_key:
+            try:
+                ext_res = await self._do_web_extract([u])
+                pages = ext_res.get("pages") or []
+                if pages and pages[0].get("content"):
+                    log.info("fetch_url auto-fallback to Tavily extract succeeded (%s) for %s", fallback_reason, u[:80])
+                    return f"[Извлечено через Tavily Extract после {fallback_reason}]\n" + str(pages[0]["content"])[:5800]
+            except Exception as fe:
+                log.debug("fetch_url Tavily fallback failed for %s: %s", u[:80], fe)
+
+        if r.status_code >= 400:
+            r.raise_for_status()
+        return txt
 
     async def _do_web_extract(self, urls: list[str]) -> dict[str, Any]:
         if isinstance(urls, str):
@@ -1707,11 +1389,11 @@ class ToolExecutor:
                     return {"pages": pages}
             except Exception as e:
                 log.debug("Tavily extract fallback to HTTP: %s", e)
-        # Fallback direct HTTP
+        # Fallback direct HTTP (no recursive Tavily retry)
         pages = []
         for u in clean_urls[:3]:
             try:
-                pages.append({"url": u, "content": await self._do_fetch_url(u)})
+                pages.append({"url": u, "content": await self._do_fetch_url(u, _allow_tavily_fallback=False)})
             except Exception as e:
                 pages.append({"url": u, "error": str(e)})
         return {"pages": pages}
@@ -3280,6 +2962,7 @@ class ToolExecutor:
             quote_lookup=ql,
             chat_username=str(c.chat.get("username") or ""),
             auto_collapse=True,
+            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
         )
         if sent_ids:
             await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=target_id)
@@ -3317,6 +3000,7 @@ class ToolExecutor:
             reply_to=self.ctx.msg_id,
             voice_note=(kind == "voice"),
             action=action,
+            allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
         )
         await self.ctx.db.bump_media_use(int(media_id))
         await self._record_bot_media(sent_id, kind, f"Из медиа-сейфа #{media_id}: {item.get('title', '')}", caption=caption)
@@ -3517,6 +3201,7 @@ class ToolExecutor:
             act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
             sent_id = await c.sender.send_file_safe(
                 c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
             )
             mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
             await self._record_bot_media(sent_id, mtype, f"Создано в python_repl ({bio.name})", caption=cap or "")
@@ -3597,6 +3282,7 @@ class ToolExecutor:
             sent_ids = await c.sender.send_burst(
                 c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
                 quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
             )
             if sent_ids:
                 await self._record_bot_media(sent_ids[-1], "", "", caption=txt.replace("||", "\n"), reply_to=rt)
@@ -3621,6 +3307,52 @@ class ToolExecutor:
                 return await get_pinterest_client().fetch_board(raw_b, max_results=int(args.get("max_results") or 10))
             return await get_pinterest_client().fetch_pin(raw_b)
 
+        if method == "reply_to_message":
+            return await self._do_reply_to_message(
+                message_id=args.get("message_id"),
+                target_user=str(args.get("target_user") or ""),
+                text=str(args.get("text") or ""),
+                quote_text=str(args.get("quote_text") or ""),
+            )
+
+        if method == "find_chat_references":
+            return await c.art.find_chat_visual_refs(
+                c.client,
+                c.chat_id,
+                str(args.get("query") or "").strip(),
+                sender_hint=str(args.get("sender") or "").strip(),
+                media_kind=str(args.get("media_kind") or "all").strip().lower(),
+                limit=max(1, min(8, int(args.get("limit") or 5))),
+                download=False,
+                min_prob=0.30,
+            )
+
+        if method == "chat_read_history":
+            mode = str(args.get("mode") or "oldest").strip().lower()
+            lim = max(1, min(1500, int(args.get("limit") or 30)))
+            df = str(args.get("date_from") or "").strip()
+            dt_ = str(args.get("date_to") or "").strip()
+            per = str(args.get("period") or "").strip()
+            after_id = int(args.get("after_id") or 0)
+            before_id = int(args.get("before_id") or 0)
+            snd_f = str(args.get("sender") or "").strip()
+            inc_srv = bool(args.get("include_service", False))
+            order = str(args.get("order") or "").strip().lower()
+            rev = (mode == "oldest") or (mode == "range" and ((order == "oldest") or (bool(df) and not dt_ and order != "newest")))
+            rows, _ = await self._fetch_tg_history(
+                period=(per or ("recent" if not df and not dt_ else "")),
+                date_from=df,
+                date_to=dt_,
+                limit=lim,
+                offset_id=before_id,
+                min_id=after_id,
+                reverse=rev,
+                sender=snd_f,
+                parallel=(not rev and lim >= 400),
+                include_service=inc_srv,
+            )
+            return rows
+
         if method == "edit_my_message":
             mid = int(args.get("msg_id") or 0)
             new_txt = str(args.get("text") or "").strip()[:4000]
@@ -3634,7 +3366,9 @@ class ToolExecutor:
                 raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
             if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
                 raise PermissionError("Редактировать старые сообщения (>30 мин) может только Owner")
-            edit_html, edit_pm = render_telegram_html(new_txt)
+            edit_html, edit_pm = render_telegram_html(
+                new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1))
+            )
             await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
             await c.db.update_message_text(c.chat_id, mid, new_txt)
             await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
@@ -3691,7 +3425,10 @@ class ToolExecutor:
                 bios.append(b)
                 names.append(b.name)
             self._consume_media_send()
-            ids = await c.sender.send_album_safe(c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id)
+            ids = await c.sender.send_album_safe(
+                c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+            )
             if ids:
                 await self._record_bot_media(ids[-1], "photo", f"Альбом ({len(ids)} фото: {', '.join(names)})", caption=cap or "")
             c.sent_media_in_turn = True
@@ -3822,6 +3559,7 @@ class ToolExecutor:
                     "allow_stickers": bool(c.chat.get("allow_stickers", 1)),
                     "allow_reactions": bool(c.chat.get("allow_reactions", 1)),
                     "allow_proactive": bool(c.chat.get("allow_proactive", 0)),
+                    "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
                 },
                 "limits": {
                     "user_daily_msg_limit": int(c.chat.get("user_daily_msg_limit") or 10),
@@ -4268,7 +4006,7 @@ class ToolExecutor:
             allowed_chat = {
                 "enabled", "allow_spontaneous", "spontaneous_chance", "human_typos", "allow_deletion_react",
                 "allow_proactive", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
-                "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw",
+                "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
                 "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override", "voice_override",
                 "active_hours", "custom_note", "limit_stub_text",
@@ -4430,7 +4168,12 @@ class ToolExecutor:
         style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
         await self._record_bot_media(sent_id, "voice", f"Голосовое ({voice}{style_tag}): {txt[:180]}")
         c.sent_media_in_turn = True
-        return f"Голосовое отправлено (голос: {voice}{style_tag}). Не дублируй тот же текст текстом."
+        c.sent_voice_in_turn = True
+        return (
+            f"Голосовое отправлено (голос: {voice}{style_tag}). "
+            "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс») и не дублируй сказанное текстом — "
+            "если в запросе не было отдельных текстовых вопросов, верни пустой финальный ответ."
+        )
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:
         """Telegram file_reference expires: re-fetch the sticker set and store fresh refs for the whole pack."""
@@ -4480,6 +4223,36 @@ class ToolExecutor:
         return f"Стикер {match['alt_emoji']} отправлен."
 
     # ---------- Main Direct Tool Dispatcher ----------
+    @staticmethod
+    def is_read_only_call(name: str, args: Optional[dict[str, Any]] = None) -> bool:
+        """True iff the tool call is strictly side-effect-free (safe for caching & asyncio.gather parallel runs)."""
+        a = args if isinstance(args, dict) else {}
+        act = str(a.get("action") or "").strip().lower()
+        if name in (
+            "get_tool_result", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
+            "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
+            "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",
+            "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
+            "list_saved_media", "list_reminders", "game_status", "game_leaderboard", "get_sticker_pack",
+            "search_lore", "fish_voice_search",
+        ):
+            return True
+        if name == "voice_settings":
+            return act == "search"
+        if name == "media_vault":
+            return act == "list"
+        if name == "sticker_pack":
+            return act == "info"
+        if name == "memory_store":
+            return act in ("search", "daily_pulse")
+        if name == "reminders":
+            return act == "list"
+        if name == "chat_game":
+            return act in ("status", "leaderboard")
+        if name == "manage_self_settings":
+            return act in ("get_settings", "ignore_list")
+        return False
+
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         """Run one tool call. Identical repeated calls within a turn are answered from cache (anti-loop),
         outputs are size-capped and third-party content is wrapped as untrusted data."""
@@ -4488,13 +4261,7 @@ class ToolExecutor:
             key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
         except Exception:
             key = f"{name}:{args!r}"
-        side_effect_free = name not in (
-            "python_repl", "generate_art", "generate_sticker_set", "send_voice", "send_saved_media", "send_fandom_image", "send_sticker",
-            "send_web_image", "save_web_image",
-            "react_to_message", "reply_to_message", "delete_my_message", "manage_self_settings", "fish_voice_select", "save_chat_media",
-            "update_user_fact", "save_memory_note", "schedule_followup", "cancel_reminder",
-            "game_start", "game_action", "forget_me", "propose_skill", "add_to_sticker_pack",
-        )
+        side_effect_free = self.is_read_only_call(name, args)
         cached = self.ctx.tool_cache.get(key)
         if cached is not None:
             if side_effect_free:
@@ -4509,6 +4276,94 @@ class ToolExecutor:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
         try:
+            # 0. DIRECT COMPACTED HANDLE READER + CONSOLIDATED TOOL ROUTER (100% backward-compatible with legacy names!)
+            if name == "get_tool_result":
+                rk = str(args.get("handle") or args.get("ref_key") or "").strip()
+                if not rk or rk not in c.tool_results:
+                    avail = ", ".join(sorted(c.tool_results.keys())) or "пусто"
+                    return f"Хэндл '{rk}' не найден в этом ходе (доступны: {avail})."
+                full_val = c.tool_results[rk]
+                off = max(0, int(args.get("offset") or 0))
+                lim = max(200, min(10000, int(args.get("limit") or 4500)))
+                chunk = full_val[off : off + lim]
+                hdr = f"[{rk}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
+                more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}))" if (off + lim) < len(full_val) else ""
+                return hdr + chunk + more
+
+            if name == "voice_settings":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "search":
+                    name = "fish_voice_search"
+                elif act == "select":
+                    name = "fish_voice_select"
+                else:
+                    return "Неизвестное action для voice_settings (используй 'search' или 'select')."
+            elif name == "media_vault":
+                act = str(args.get("action") or "").strip().lower()
+                _mv_map = {
+                    "save_chat": "save_chat_media",
+                    "save_web": "save_web_image",
+                    "list": "list_saved_media",
+                    "send": "send_saved_media",
+                    "fandom": "send_fandom_image",
+                }
+                if act not in _mv_map:
+                    return "Неизвестное action для media_vault (save_chat|save_web|list|send|fandom)."
+                name = _mv_map[act]
+            elif name == "sticker_pack":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "info":
+                    name = "get_sticker_pack"
+                elif act == "add":
+                    name = "add_to_sticker_pack"
+                else:
+                    return "Неизвестное action для sticker_pack (используй 'info' или 'add')."
+            elif name == "memory_store":
+                act = str(args.get("action") or "").strip().lower()
+                _ms_map = {
+                    "user_fact": "update_user_fact",
+                    "note": "save_memory_note",
+                    "search": "search_lore",
+                    "daily_pulse": "get_daily_pulse",
+                }
+                if act not in _ms_map:
+                    return "Неизвестное action для memory_store (user_fact|note|search|daily_pulse)."
+                name = _ms_map[act]
+            elif name == "reminders":
+                act = str(args.get("action") or "").strip().lower()
+                _rem_map = {"schedule": "schedule_followup", "list": "list_reminders", "cancel": "cancel_reminder"}
+                if act not in _rem_map:
+                    return "Неизвестное action для reminders (schedule|list|cancel)."
+                name = _rem_map[act]
+            elif name == "chat_game":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "start":
+                    name = "game_start"
+                elif act == "action":
+                    name = "game_action"
+                    args = dict(args)
+                    args["action"] = str(args.get("move") or args.get("game_action") or "").strip()
+                elif act == "status":
+                    name = "game_status"
+                elif act == "leaderboard":
+                    name = "game_leaderboard"
+                else:
+                    return "Неизвестное action для chat_game (start|action|status|leaderboard)."
+            elif name == "pinterest":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "search":
+                    name = "pinterest_search"
+                elif act == "board":
+                    name = "pinterest_board"
+                else:
+                    return "Неизвестное action для pinterest (используй 'search' или 'board')."
+            elif name == "web_research":
+                act = str(args.get("action") or "").strip().lower()
+                _wr_map = {"extract": "web_extract", "crawl": "web_crawl", "map": "web_map"}
+                if act not in _wr_map:
+                    return "Неизвестное action для web_research (extract|crawl|map)."
+                name = _wr_map[act]
+
             # 1. UNHARNESSED PERSISTENT IPYTHON REPL
             if name == "python_repl":
                 if not c.chat.get("allow_sandbox", 1):
@@ -4705,7 +4560,10 @@ class ToolExecutor:
                     ip = (h.get("image_path") or "").strip()
                     if ip and Path(ip).is_file():
                         self._consume_media_send()
-                        await c.sender.send_file_safe(c.client, c.chat_id, ip, caption=cap, reply_to=c.msg_id, action="photo")
+                        await c.sender.send_file_safe(
+                            c.client, c.chat_id, ip, caption=cap, reply_to=c.msg_id, action="photo",
+                            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                        )
                         c.sent_media_in_turn = True
                         return f"Картинка персонажа «{h['title']}» отправлена."
                 return f"В Фандом-БД нет картинки по запросу '{q}'."
@@ -4805,7 +4663,8 @@ class ToolExecutor:
                     dt_s = m_dt.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if m_dt else ""
                     med = type(m.media).__name__ if m.media else ""
                     rep = f" ->#{m.reply_to_msg_id}" if m.reply_to_msg_id else ""
-                    link = build_tg_msg_url(c.chat_id, m.id, str(c.chat.get("username") or ""))
+                    allow_links = bool(c.chat.get("allow_tg_links", 1))
+                    link = build_tg_msg_url(c.chat_id, m.id, str(c.chat.get("username") or "")) if allow_links else ""
                     body = f"[#{m.id} {dt_s}]{rep} {sname}{(' @'+suname) if suname else ''}{(' ['+med+']') if med else ''}: {(m.raw_text or '').strip()}"
                     if link:
                         body += f"\nСсылка: {link}"
@@ -4840,7 +4699,8 @@ class ToolExecutor:
                 )
                 if not rows:
                     return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
-                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or ""))
+                allow_links = bool(c.chat.get("allow_tg_links", 1))
+                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Ссылки на сообщения: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
                 snip = 150 if len(rows) > 50 else 280
                 lines = []
@@ -4887,7 +4747,8 @@ class ToolExecutor:
                 if not hits:
                     return "По этому запросу в истории чата ничего не найдено."
                 stats = getattr(self, "_last_search_stats", None) or {}
-                sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or ""))
+                allow_links = bool(c.chat.get("allow_tg_links", 1))
+                sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
                 stats_hdr = ""
                 if stats and (is_deep or stats.get("total_matched", 0) > len(hits)):
@@ -4927,7 +4788,8 @@ class ToolExecutor:
                 )
                 if not rows:
                     return "Не удалось загрузить контекст вокруг сообщения."
-                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or ""))
+                allow_links = bool(c.chat.get("allow_tg_links", 1))
+                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Ссылки на сообщения этого чата: [текст](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
                 return wrap_untrusted("контекст чата", link_hdr + "\n".join(
                     f"{'>>> ' if r.get('is_target') else ''}[#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
@@ -5031,7 +4893,8 @@ class ToolExecutor:
                 if not hits:
                     return f"В гибридной памяти этого чата ничего не найдено по запросу «{q}»."
                 meta = res.get("meta") or {}
-                sample_link = build_tg_msg_url(c.chat_id, c.msg_id, str(c.chat.get("username") or ""))
+                allow_links = bool(c.chat.get("allow_tg_links", 1))
+                sample_link = build_tg_msg_url(c.chat_id, c.msg_id, str(c.chat.get("username") or "")) if allow_links else ""
                 link_tip = f" (ссылайся на сообщения через [текст](#msg_id) — напр. {sample_link})" if sample_link else ""
                 lines = [f"Найдено {len(hits)} (bm25={meta.get('bm25')}, vec={meta.get('vec')}, rerank={meta.get('reranked')}, {meta.get('ms')}мс){link_tip}:"]
                 for h in hits:

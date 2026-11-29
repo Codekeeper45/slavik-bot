@@ -130,7 +130,7 @@ class ChatGameManager:
                             f"Придумай оригинальную детективную данетку на русском (тема: {topic.strip()}). "
                             'Верни СТРОГО JSON: {"riddle": "загадка 2-3 предложения", "answer": "логичная разгадка", "hints": ["подсказка 1", "подсказка 2", "подсказка 3"]}'
                         )}],
-                        model=mdl, temperature=0.75, reasoning_effort="none", max_tokens=600, session_key="game_gen",
+                        model=mdl, temperature=0.75, reasoning_effort="none", max_tokens=1200, session_key="game_gen",
                     )
                     m = json.loads(res["content"][res["content"].find("{") : res["content"].rfind("}") + 1])
                     if m.get("riddle") and m.get("answer"):
@@ -191,7 +191,7 @@ class ChatGameManager:
                         'Верни СТРОГО JSON-массив: [{"q": "вопрос", "a": "короткий точный ответ", "points": 100, "hint": "подсказка"}] '
                         "с возрастающей сложностью (100, 200, 300, 400, 500)."
                     )}],
-                    model=mdl, temperature=0.65, reasoning_effort="none", max_tokens=900, session_key="game_gen",
+                    model=mdl, temperature=0.65, reasoning_effort="none", max_tokens=1600, session_key="game_gen",
                 )
                 txt = res.get("content") or ""
                 arr = json.loads(txt[txt.find("[") : txt.rfind("]") + 1])

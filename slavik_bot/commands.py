@@ -162,8 +162,11 @@ class CommandHandler:
         parse_mode: str | None = "html",
         auto_delete_sec: float = 30.0,
     ) -> list[int]:
+        chat_cfg = await self.db.get_chat(chat_id) or {}
+        allow_links = bool(chat_cfg.get("allow_tg_links", 1))
         sent_ids = await self.sender.send_burst(
-            client, chat_id, text, reply_to=reply_to, burst_enabled=False, parse_mode=parse_mode
+            client, chat_id, text, reply_to=reply_to, burst_enabled=False, parse_mode=parse_mode,
+            allow_tg_links=allow_links,
         )
         if sent_ids:
             try:
@@ -1604,7 +1607,8 @@ class CommandHandler:
             else:
                 msg_html = f"{hdr}\n{body}"
             await self.sender.send_burst(
-                client, chat_id, msg_html, reply_to=event.id, burst_enabled=False, parse_mode="html"
+                client, chat_id, msg_html, reply_to=event.id, burst_enabled=False, parse_mode="html",
+                allow_tg_links=bool(chat_row.get("allow_tg_links", 1)),
             )
             return True
 
@@ -1753,6 +1757,7 @@ class CommandHandler:
                 ans = f"Собрал {len(msgs_sorted)} сообщений ({first_dt} … {last_dt}), но модель вернула пустой ответ — повтори запрос."
             header_line = f"🔎 Собрал {len(msgs_sorted)} сообщ. ({first_dt} … {last_dt})\n\n"
             full_ans = header_line + ans
+            allow_links = bool(chat_row.get("allow_tg_links", 1))
             sent_ids = await self.sender.send_burst(
                 client,
                 chat_id,
@@ -1761,9 +1766,12 @@ class CommandHandler:
                 burst_enabled=False,
                 chat_username=chat_un,
                 auto_collapse=True,
+                allow_tg_links=allow_links,
             )
             if sent_ids:
-                rendered_s, pm_s = render_telegram_html(full_ans, chat_id=chat_id, chat_username=chat_un)
+                rendered_s, pm_s = render_telegram_html(
+                    full_ans, chat_id=chat_id, chat_username=chat_un, allow_tg_links=allow_links
+                )
                 stored_s = strip_html_tags(rendered_s) if pm_s == "html" else rendered_s
                 try:
                     me = await client.get_me()
@@ -1833,6 +1841,13 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, dynamic_limits_enabled=val)
                 await reply_html(f"Динамические лимиты в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ'}</b>")
                 return True
+            if sub in ("ссылки", "links", "tglinks"):
+                val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл", "да")) else 0
+                await self.db.update_chat(chat_id, allow_tg_links=val)
+                await reply_html(
+                    f"Кликабельные <code>t.me/</code> ссылки в этом чате: <b>{'ВКЛ' if val else 'ВЫКЛ (защита от анти-спам ботов типа Iris)'}</b>"
+                )
+                return True
             if sub == "list":
                 chats = await self.db.list_chats()
                 en = [c for c in chats if c["enabled"]]
@@ -1888,7 +1903,7 @@ class CommandHandler:
                     f"• Модель: <code>{esc_html(c.get('model_override') or g_mdl)}</code> (обвязка: <code>{esc_html(aux_mdl)}</code>)\n"
                     f"• Персона: <code>{esc_html(c.get('persona_id') or 'slavik')}</code> | Кэш (24ч): <b>{st['cache_hit_pct']}%</b>\n"
                     f"• Лимиты: {c.get('user_daily_msg_limit', 10)}/чел, {c.get('user_daily_art_limit', 2)} арт/чел, чат={c.get('daily_msg_limit', 50)}/{c.get('daily_art_limit', 10)}, динам.={'✅' if c.get('dynamic_limits_enabled', 1) else '❌'}\n"
-                    f"• Права: арт={'✅' if c.get('allow_art',1) else '❌'}, голос={'✅' if c.get('allow_voice',1) else '❌'}, стикеры={'✅' if c.get('allow_stickers',1) else '❌'}, NSFW={'⚠️' if c.get('allow_nsfw',0) else '❌'}\n"
+                    f"• Права: арт={'✅' if c.get('allow_art',1) else '❌'}, голос={'✅' if c.get('allow_voice',1) else '❌'}, стикеры={'✅' if c.get('allow_stickers',1) else '❌'}, ссылки={'✅' if c.get('allow_tg_links',1) else '🚫'}, NSFW={'⚠️' if c.get('allow_nsfw',0) else '❌'}\n"
                     f"• Пульс дня: {sm.get('pulse_date') or 'не собирался'}"
                 )
                 return True

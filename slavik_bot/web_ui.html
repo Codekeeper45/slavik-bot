@@ -1641,13 +1641,15 @@
             <div class="ax-field">
               <label class="ax-label" for="setTtsProv">TTS провайдер</label>
               <select id="setTtsProv" class="ax-select">
-                <option value="edge">Edge TTS (бесплатный)</option>
+                <option value="gemini">Gemini 3.8 Flash TTS (30 голосов + режиссура)</option>
+                <option value="edge">Edge TTS (резервный)</option>
                 <option value="fish">Fish Audio</option>
                 <option value="grok">Grok Voice TTS</option>
               </select>
             </div>
-            <div class="ax-field"><label class="ax-label" for="setTtsVoice">Голос TTS (Edge / Fish voice_id)</label><input id="setTtsVoice" class="ax-input"></div>
+            <div class="ax-field"><label class="ax-label" for="setTtsVoice">Голос TTS (Gemini имя / Edge / Fish ID)</label><input id="setTtsVoice" class="ax-input" placeholder="Puck / Charon / Kore / Algenib"></div>
           </div>
+          <div id="geminiTtsBadge" style="margin-top:var(--spacing-2);font-size:12px;color:var(--color-text-secondary)"></div>
 
           <div class="ax-row" style="margin-top:var(--spacing-4)">
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setVqa"> Visual QA + авто-ремонт артов</label>
@@ -2251,8 +2253,15 @@ async function loadAll(notify = false) {
   fillSel('setImgModel', cfg.image_model || 'gpt-image-2.6');
   fillSel('sbModel', '', true);
   document.getElementById('setEffort').value = cfg.reasoning_effort || 'low';
-  document.getElementById('setTtsProv').value = cfg.tts_provider || 'edge';
-  document.getElementById('setTtsVoice').value = cfg.tts_voice || 'ru-RU-DmitryNeural';
+  document.getElementById('setTtsProv').value = cfg.tts_provider || 'gemini';
+  document.getElementById('setTtsVoice').value = cfg.tts_voice || 'Puck';
+  const ttsSt = st.tts_status || {};
+  const gBadge = document.getElementById('geminiTtsBadge');
+  if (gBadge) {
+    gBadge.textContent = ttsSt.gemini_available
+      ? `Gemini TTS активен: пул ${ttsSt.gemini_keys} ключей · модели: ${(ttsSt.gemini_models || []).slice(0, 3).join(' → ')}`
+      : 'Gemini TTS: ключи не заданы (работает резервный Edge TTS)';
+  }
   document.getElementById('setAliases').value = cfg.trigger_aliases || '';
   document.getElementById('setArtStyle').value = cfg.art_style_prefix || '';
   document.getElementById('setVqa').checked = (cfg.visual_qa_enabled || '1') === '1';
@@ -2413,10 +2422,11 @@ function renderChats() {
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csav_${c.chat_id}" ${c.allow_user_save_stickers ? 'checked' : ''}> Юзеры сохр. стикеры</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cspon_${c.chat_id}" ${c.allow_spontaneous ? 'checked' : ''}> Спонтанные реплики</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbx_${c.chat_id}" ${c.allow_sandbox !== 0 ? 'checked' : ''}> Песочница Python REPL</label>
-            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbxo_${c.chat_id}" ${c.sandbox_owner_only ? 'checked' : ''}> REPL только владельцу</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="csbxo_${c.chat_id}" ${c.sandbox_owner_only ? 'checked' : ''}> REPL только Owner</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="ctypo_${c.chat_id}" ${c.human_typos ? 'checked' : ''}> Живые опечатки</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cdel_${c.chat_id}" ${c.allow_deletion_react ? 'checked' : ''}> Реакция на удаления</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cpro_${c.chat_id}" ${c.allow_proactive ? 'checked' : ''}> Проактивные пинги</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="ctgl_${c.chat_id}" ${c.allow_tg_links !== 0 ? 'checked' : ''}> Ссылки t.me (выкл для Iris)</label>
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="cnsfw_${c.chat_id}" ${c.allow_nsfw ? 'checked' : ''}> NSFW</label>
           </div>
           <div class="ax-field">
@@ -2653,6 +2663,7 @@ async function saveChat(id) {
       human_typos: document.getElementById('ctypo_' + id).checked ? 1 : 0,
       allow_deletion_react: document.getElementById('cdel_' + id).checked ? 1 : 0,
       allow_proactive: document.getElementById('cpro_' + id).checked ? 1 : 0,
+      allow_tg_links: document.getElementById('ctgl_' + id).checked ? 1 : 0,
       allow_nsfw: document.getElementById('cnsfw_' + id).checked ? 1 : 0,
       custom_note: document.getElementById('cn_' + id).value,
     }),

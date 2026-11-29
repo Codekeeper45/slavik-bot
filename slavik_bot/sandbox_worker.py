@@ -343,6 +343,66 @@ class SlavikSandboxAPI:
         """Send a text message (optionally with native Telegram partial quote) to the current chat."""
         return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)
 
+    def reply_to_message(
+        self,
+        text: str,
+        message_id: Optional[int | str] = None,
+        target_user: str = "",
+        quote_text: str = "",
+    ) -> dict[str, Any]:
+        """Reply DIRECTLY to a specific #msg_id, 'replied', or the latest message of target_user in THIS chat."""
+        return _rpc_call(
+            "reply_to_message",
+            text=str(text),
+            message_id=message_id,
+            target_user=str(target_user or ""),
+            quote_text=str(quote_text or ""),
+        )
+
+    def find_chat_references(
+        self,
+        query: str,
+        sender: str = "",
+        media_kind: str = "all",
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Search visual references (stickers/photos/memes) in THIS chat's gallery and history via gemini-decision-1."""
+        return _rpc_call(
+            "find_chat_references",
+            query=str(query),
+            sender=str(sender or ""),
+            media_kind=str(media_kind or "all"),
+            limit=int(limit),
+        )
+
+    def chat_read_history(
+        self,
+        mode: str = "oldest",
+        limit: int = 30,
+        after_id: int = 0,
+        before_id: int = 0,
+        date_from: str = "",
+        date_to: str = "",
+        period: str = "",
+        sender: str = "",
+        order: str = "",
+        include_service: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read any slice of THIS chat's Telegram history ('oldest' from #1, 'latest', or 'range')."""
+        return _rpc_call(
+            "chat_read_history",
+            mode=str(mode or "oldest"),
+            limit=int(limit),
+            after_id=int(after_id or 0),
+            before_id=int(before_id or 0),
+            date_from=str(date_from or ""),
+            date_to=str(date_to or ""),
+            period=str(period or ""),
+            sender=str(sender or ""),
+            order=str(order or ""),
+            include_service=bool(include_service),
+        )
+
     def edit_my_message(self, msg_id: int, text: str) -> dict[str, Any]:
         """Edit one of Slavik's OWN messages in the current chat."""
         return _rpc_call("edit_my_message", msg_id=int(msg_id), text=str(text))
@@ -792,19 +852,19 @@ class SlavikSandboxAPI:
             "=== AI & Web (SSRF-safe) ===",
             "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
             "transcribe_audio(path_or_msg_id)",
-            "web_search(...) / web_image_search(query) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls) / web_digest_link(url, focus='')",
+            "web_search(...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_extract(urls) / web_digest_link(url, focus='')",
             "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
             "=== Полное чтение текущего чата (только CHAT_ID, вся история от #1 до сейчас!) ===",
-            "chat_oldest(limit=30, after_id=0, sender='') — МГНОВЕННО самые первые сообщения чата с #1",
+            "chat_oldest(limit=30, after_id=0, sender='') / chat_read_history(mode='oldest'|'latest'|'range', ...) — чтение от #1 или диапазона",
             "chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='') — до 5000 сообщений параллельно!",
             "chat_history_by_date(period='', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='') — до 5000 сообщений за любые даты (UTC+5)",
-            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target)",
+            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target) / find_chat_references(query, sender='')",
             "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False) [до 2000!] / chat_context(msg_id, before=8, after=8) / chat_semantic_search(query, limit=600) / hybrid_search(query, kinds=None, limit=10)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
             "=== Действия, стикеры, GIF-мемы и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
             "make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True) / send_sticker_file(path)",
             "video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4.0, fps=12, width=420, top_text='', bottom_text='')",
-            "send_message(text, reply_to=None, quote_text='') / send_quote(text, reply_to=None, quote_text='')",
+            "reply_to_message(text, message_id=None, target_user='', quote_text='') / send_message(text, reply_to=None, quote_text='') / send_quote(...)",
             "edit_my_message(msg_id, text) / delete_my_message(msg_ids=None, last_n=1) / react(msg_id, emoji)",
             "send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text)",
             "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None, explanation='')",
