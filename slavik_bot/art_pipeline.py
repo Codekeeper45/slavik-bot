@@ -27,6 +27,7 @@ from telethon.tl.types import (
 from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database
+from .media_utils import download_best_visual
 from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
@@ -65,11 +66,12 @@ def _sniff_image_mime(raw: bytes) -> Optional[str]:
     return None
 
 
-def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thresh: int = 38) -> bytes:
-    """Convert any generated illustration into a crisp 512x512 RGBA die-cut Telegram WebP sticker.
-    Uses Pillow's native C border floodfill to remove solid white/chroma backgrounds without touching
-    interior whites (eyes, shirts, teeth), auto-crops to subject, adds a smooth white die-cut contour,
-    and guarantees <=512 KB WebP output."""
+def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thresh: int = 32) -> bytes:
+    """Convert any image/illustration into a crisp 512x512 RGBA Telegram WebP sticker.
+    - Scales BOTH up and down proportionally so small sprites never become tiny stamps.
+    - Checks full-perimeter backdrop uniformity before floodfill so real photos/dark memes are never chewed.
+    - Uses full-perimeter floodfill + 1px anti-halo choke on uniform studio/white backgrounds.
+    - Renders the white die-cut outline on the padded 512x512 canvas so borders never clip flat at crop edges."""
     with Image.open(io.BytesIO(img_bytes)) as raw_im:
         im = ImageOps.exif_transpose(raw_im).convert("RGBA")
 
@@ -80,65 +82,99 @@ def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thr
     w, h = im.size
     alpha = im.getchannel("A")
     already_transparent = (alpha.getextrema()[0] < 200)
+    did_floodfill = False
 
-    if not already_transparent:
-        # Sample corners to check if the image has a reasonably uniform background
-        corners = [im.getpixel((2, 2))[:3], im.getpixel((w - 3, 2))[:3], im.getpixel((2, h - 3))[:3], im.getpixel((w - 3, h - 3))[:3]]
-        avg_bg = tuple(sum(c[i] for c in corners) / 4.0 for i in range(3))
-        max_dev = max(abs(c[i] - avg_bg[i]) for c in corners for i in range(3))
-        if max_dev <= 48:
+    if not already_transparent and w >= 16 and h >= 16:
+        arr_rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+        # Inspect ALL 4 perimeter edges to tell a genuine uniform studio/white backdrop apart from real photos/memes
+        edges = [arr_rgb[0, :, :], arr_rgb[h - 1, :, :], arr_rgb[:, 0, :], arr_rgb[:, w - 1, :]]
+        perim = np.concatenate(edges, axis=0)
+        bg_med = np.median(perim, axis=0)
+        perim_dist = np.linalg.norm(perim - bg_med, axis=1)
+        uniform_ratio = float(np.mean(perim_dist <= 34.0))
+        min_edge_u = min(float(np.mean(np.linalg.norm(e - bg_med, axis=1) <= 34.0)) for e in edges)
+        corners = np.asarray([
+            arr_rgb[min(2, h - 1), min(2, w - 1)],
+            arr_rgb[min(2, h - 1), max(0, w - 3)],
+            arr_rgb[max(0, h - 3), min(2, w - 1)],
+            arr_rgb[max(0, h - 3), max(0, w - 3)],
+        ], dtype=np.float32)
+        corner_max_dev = float(np.max(np.abs(corners - bg_med)))
+        is_bright_studio = float(np.min(bg_med)) >= 215.0
+        # Bright white/off-white backdrop: >=75% per edge; dark/colored backdrop: strict >=92% on ALL 4 edges so photos never get chewed!
+        is_clean_backdrop = (
+            (is_bright_studio and uniform_ratio >= 0.82 and min_edge_u >= 0.72 and corner_max_dev <= 38.0)
+            or (not is_bright_studio and uniform_ratio >= 0.94 and min_edge_u >= 0.90 and corner_max_dev <= 24.0)
+        )
+
+        if is_clean_backdrop:
             work = im.copy()
-            seeds = [
-                (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
-                (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
-            ]
+            eff_thresh = max(14, min(int(thresh or 32), 34))
+            step_x = max(4, w // 24)
+            step_y = max(4, h // 24)
+            seeds: list[tuple[int, int]] = []
+            for sx in range(0, w, step_x):
+                seeds.append((sx, 0))
+                seeds.append((sx, h - 1))
+            for sy in range(0, h, step_y):
+                seeds.append((0, sy))
+                seeds.append((w - 1, sy))
+            seeds.extend([(w - 1, 0), (0, h - 1), (w - 1, h - 1)])
             for sx, sy in seeds:
                 px = work.getpixel((sx, sy))
-                if px[3] > 0 and max(abs(px[i] - avg_bg[i]) for i in range(3)) <= 55:
-                    try:
-                        ImageDraw.floodfill(work, (sx, sy), (0, 0, 0, 0), thresh=thresh)
-                    except Exception:
-                        pass
+                if px[3] > 0:
+                    d_px = ((px[0] - bg_med[0]) ** 2 + (px[1] - bg_med[1]) ** 2 + (px[2] - bg_med[2]) ** 2) ** 0.5
+                    if d_px <= 40.0:
+                        try:
+                            ImageDraw.floodfill(work, (sx, sy), (0, 0, 0, 0), thresh=eff_thresh)
+                        except Exception:
+                            pass
             wa = work.getchannel("A")
-            # Keep result only if floodfill removed background while preserving subject (10%..94% opaque)
             hist = wa.histogram()
             opaque_ratio = sum(hist[128:]) / float(max(1, w * h))
-            if 0.08 <= opaque_ratio <= 0.94:
-                # Feather edge slightly to remove jagged anti-alias halo
-                smooth_a = wa.filter(ImageFilter.GaussianBlur(0.8))
-                work.putalpha(smooth_a)
+            if 0.06 <= opaque_ratio <= 0.94:
+                # 1px choke on high-res images removes anti-alias fringe; keep alpha crisp before upscaling small sprites!
+                choked = wa.filter(ImageFilter.MinFilter(3)) if min(w, h) >= 120 else wa
+                work.putalpha(choked)
                 im = work
-            else:
-                # Complex non-uniform scene fallback: clean rounded-square sticker mask
-                mask = Image.new("L", (w, h), 0)
-                ImageDraw.Draw(mask).rounded_rectangle((4, 4, w - 5, h - 5), radius=min(w, h) // 6, fill=255)
-                im.putalpha(mask)
-        else:
+                did_floodfill = True
+
+        if not did_floodfill:
+            # Real photo / meme / complex scene: crisp full-bleed rounded-rectangle sticker (never chew holes!)
             mask = Image.new("L", (w, h), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((4, 4, w - 5, h - 5), radius=min(w, h) // 6, fill=255)
+            rad = max(6, min(w, h) // 8)
+            ImageDraw.Draw(mask).rounded_rectangle((1, 1, w - 2, h - 2), radius=rad, fill=255)
             im.putalpha(mask)
 
-    # Auto-crop transparent padding so subject fills the 512x512 sticker nicely
-    bbox = im.getchannel("A").point(lambda v: 255 if v > 24 else 0).getbbox()
+    # Auto-crop transparent padding so subject fills the 512x512 sticker cleanly
+    bbox = im.getchannel("A").point(lambda v: 255 if v > 36 else 0).getbbox()
     if bbox:
         im = im.crop(bbox)
 
+    # Scale BOTH UP and DOWN proportionally so small images/crops fill the sticker (never tiny 40x30 stamps!)
     pad = 24 if outline else 8
     max_side = 512 - 2 * pad
-    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    scale = min(max_side / float(max(1, im.width)), max_side / float(max(1, im.height)))
+    nw = max(1, min(max_side, int(round(im.width * scale))))
+    nh = max(1, min(max_side, int(round(im.height * scale))))
+    if (nw, nh) != im.size:
+        im = im.resize((nw, nh), Image.Resampling.LANCZOS)
 
-    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    # Place subject onto padded 512x512 foreground canvas FIRST so outline expands smoothly into margins (never clipped!)
+    fg_canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     ox = (512 - im.width) // 2
     oy = (512 - im.height) // 2
+    fg_canvas.alpha_composite(im, (ox, oy))
 
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     if outline:
-        fg_a = im.getchannel("A")
-        # Crisp smooth white die-cut sticker border
+        # Binarize solid subject mask before MaxFilter so die-cut border is crisp opaque white (alpha=255)
+        fg_a = fg_canvas.getchannel("A").point(lambda v: 255 if v >= 128 else 0)
         expanded = fg_a.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(0.7))
-        border_layer = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        border_layer = Image.new("RGBA", (512, 512), (255, 255, 255, 255))
         border_layer.putalpha(expanded)
-        canvas.alpha_composite(border_layer, (ox, oy))
-    canvas.alpha_composite(im, (ox, oy))
+        canvas.alpha_composite(border_layer, (0, 0))
+    canvas.alpha_composite(fg_canvas, (0, 0))
 
     for q in (92, 84, 72):
         out = io.BytesIO()
@@ -151,22 +187,58 @@ def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thr
 
 def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[bytes]:
     """Smartly slice a generated 2x2 (4) or 3x2 (6) sticker sheet into individual 512x512 RGBA WebP die-cut stickers.
-    Searches a +-6% band around each nominal grid seam for the brightest/whitest column or row so hats/ears never clip."""
+    1) Trims outer white margins so off-center sheets align properly.
+    2) Searches a wide +-18% band around each nominal grid seam and picks the center of the widest white gutter valley."""
     with Image.open(io.BytesIO(img_bytes)) as raw_im:
         rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
     arr = np.asarray(rgb, dtype=np.float32)
+
+    # 1. Trim outer uniform white sheet margins before computing grid splits
+    non_white = arr.min(axis=2) < 238.0
+    ys = np.where(non_white.any(axis=1))[0]
+    xs = np.where(non_white.any(axis=0))[0]
+    if len(ys) > 20 and len(xs) > 20:
+        h0, w0, _ = arr.shape
+        x0 = max(0, int(xs[0]) - 6)
+        y0 = max(0, int(ys[0]) - 6)
+        x1 = min(w0, int(xs[-1]) + 7)
+        y1 = min(h0, int(ys[-1]) + 7)
+        rgb = rgb.crop((x0, y0, x1, y1))
+        arr = np.asarray(rgb, dtype=np.float32)
+
     h, w, _ = arr.shape
     luma = arr.mean(axis=2)  # 0..255 (255 = pure white empty gutter)
 
     def _find_seams(length: int, parts: int, axis_profile: np.ndarray) -> list[int]:
         pts = [0]
-        band = max(4, int(length * 0.06))
+        band = max(8, int(length * 0.18))
         for i in range(1, parts):
             nom = int(round(length * i / parts))
-            lo = max(pts[-1] + 20, nom - band)
-            hi = min(length - 20, nom + band)
+            lo = max(pts[-1] + 24, nom - band)
+            hi = min(length - 24, nom + band)
             if hi > lo:
-                best = lo + int(np.argmax(axis_profile[lo:hi]))
+                seg = axis_profile[lo:hi]
+                peak = float(seg.max())
+                # Prefer the center of the widest contiguous near-peak white gutter run!
+                is_gutter = seg >= max(246.0, peak - 2.0)
+                best_run_len = 0
+                best_center = -1
+                cur_start = -1
+                for idx_g, flag in enumerate(is_gutter):
+                    if flag and cur_start < 0:
+                        cur_start = idx_g
+                    elif not flag and cur_start >= 0:
+                        rlen = idx_g - cur_start
+                        if rlen > best_run_len:
+                            best_run_len = rlen
+                            best_center = cur_start + rlen // 2
+                        cur_start = -1
+                if cur_start >= 0:
+                    rlen = len(is_gutter) - cur_start
+                    if rlen > best_run_len:
+                        best_run_len = rlen
+                        best_center = cur_start + rlen // 2
+                best = (lo + best_center) if best_center >= 0 else (lo + int(np.argmax(seg)))
             else:
                 best = nom
             pts.append(best)
@@ -180,7 +252,6 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
     for r in range(len(y_pts) - 1):
         for c in range(len(x_pts) - 1):
             cell = rgb.crop((x_pts[c], y_pts[r], x_pts[c + 1], y_pts[r + 1]))
-            # Tiny outer trim (2px) to drop any residual hairline from neighbor gutter
             cw, ch = cell.size
             if cw > 40 and ch > 40:
                 cell = cell.crop((2, 2, cw - 2, ch - 2))
@@ -459,13 +530,8 @@ class ArtPipeline:
                     try:
                         m_obj = cand.get("tg_msg") or await client.get_messages(chat_id, ids=int(cand["msg_id"]))
                         if m_obj and m_obj.media:
-                            mime_doc = (getattr(getattr(m_obj, "file", None), "mime_type", "") or "").lower()
-                            size_doc = int(getattr(getattr(m_obj, "file", None), "size", 0) or 0)
-                            if (getattr(m_obj, "photo", None) or mime_doc.startswith("image/")) and size_doc <= 6_000_000:
-                                raw_b = await client.download_media(m_obj, file=bytes) or b""
-                            else:
-                                raw_b = await client.download_media(m_obj, file=bytes, thumb=-1) or b""
-                            mime_b = _sniff_image_mime(raw_b) or "image/jpeg"
+                            raw_b, mime_b = await download_best_visual(client, m_obj, max_bytes=16_000_000)
+                            mime_b = _sniff_image_mime(raw_b) or mime_b or "image/jpeg"
                     except Exception:
                         raw_b = b""
                 if raw_b and _sniff_image_mime(raw_b):
@@ -1064,15 +1130,9 @@ class ArtPipeline:
                 try:
                     m = await client.get_messages(job.chat_id, ids=int(mid))
                     if m and m.media:
-                        size = int(getattr(getattr(m, "file", None), "size", 0) or 0)
-                        mime_doc = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower()
-                        if mime_doc.startswith("image/") or getattr(m, "photo", None):
-                            raw_m = await client.download_media(m, file=bytes) if size <= 6_000_000 else None
-                        else:
-                            # videos / GIFs / animated stickers: use the preview frame, never the whole file
-                            raw_m = await client.download_media(m, file=bytes, thumb=-1)
-                        sniffed = _sniff_image_mime(raw_m or b"")
-                        if raw_m and sniffed and len(raw_m) < 6_000_000:
+                        raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                        sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
+                        if raw_m and sniffed and len(raw_m) < 16_000_000:
                             ref_images.append((raw_m, sniffed))
                             ref_sources.append(f"сообщ.#{int(mid)}")
                 except Exception as e:
@@ -1126,46 +1186,8 @@ class ArtPipeline:
             if lore_text_notes:
                 prompt = "Canon lore context: " + " | ".join(lore_text_notes[:3]) + "\n" + prompt
 
-            # 3b. Auto visual reference hunt across THIS chat's gallery & sticker/photo history via gemini-decision-1!
-            # Skip any vault_id / msg_id already attached so we never duplicate the same image twice!
-            used_vault_ids = {int(x) for x in (ref_media_ids or []) if str(x).isdigit()}
-            used_msg_ids = {int(x) for x in (ref_msg_ids or []) if str(x).isdigit()}
-            has_explicit_visual_ref = bool(
-                ref_images and (ref_msg_ids or ref_media_ids or ref_urls or extra_ref_paths)
-            )
-            if not has_explicit_visual_ref and len(ref_images) < 5:
-                try:
-                    auto_refs = await self.find_chat_visual_refs(
-                        client, job.chat_id, job.raw_request, limit=min(2, 5 - len(ref_images)), download=True, min_prob=0.52
-                    )
-                    for ar in auto_refs:
-                        v_id = int(ar.get("vault_id") or 0)
-                        m_id = int(ar.get("msg_id") or 0)
-                        if (v_id and v_id in used_vault_ids) or (m_id and m_id in used_msg_ids):
-                            continue
-                        if ar.get("bytes") and len(ref_images) < 6:
-                            if v_id:
-                                used_vault_ids.add(v_id)
-                            if m_id:
-                                used_msg_ids.add(m_id)
-                            ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
-                            ref_sources.append(f"авто-реф чата ({str(ar.get('label') or '')[:45]})")
-                            prompt = (
-                                f"Reference image #{len(ref_images)} is a style/subject visual reference found in THIS chat "
-                                f"({ar.get('label', '')[:120]}) — match its relevant style/details where requested.\n"
-                                + prompt
-                            )
-                except Exception as are:
-                    log.debug("Auto chat ref hunter skipped: %s", are)
-
-            # 4. Safe public web reference image (Pocket_bitik superpower!)
-            web_q = str(plan.get("web_ref_query") or "").strip()
-            web_refs_on = (await self.db.get_setting("web_refs_enabled", "1")) == "1"
-            if web_refs_on and web_q and len(ref_images) < 4:
-                wrefs = await self._fetch_web_ref_images(web_q, limit=1)
-                if wrefs:
-                    ref_images.extend(wrefs)
-                    ref_sources.append(f"авто-веб ({web_q[:40]})")
+            # v4.9: Pure agency — NEVER silently inject unrequested chat gallery or web images behind the agent's back!
+            # The agent itself searches, inspects, and selects explicit ref_msg_ids / ref_media_ids / ref_urls / participant_names.
 
             job.refs_count = len(ref_images)
             job.refs_planned = list(ref_sources[:6])
@@ -1464,9 +1486,8 @@ class ArtPipeline:
                 try:
                     m = await client.get_messages(job.chat_id, ids=int(mid))
                     if m and m.media:
-                        mime_doc = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower()
-                        raw_m = await client.download_media(m, file=bytes) if (getattr(m, "photo", None) or mime_doc.startswith("image/")) else await client.download_media(m, file=bytes, thumb=-1)
-                        sn = _sniff_image_mime(raw_m or b"")
+                        raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                        sn = _sniff_image_mime(raw_m or b"") or _m_mime
                         if raw_m and sn:
                             ref_images.append((raw_m, sn))
                             ref_labels.append(f"Reference image #{len(ref_images)} is a style/character reference from this chat — match its art style!")
@@ -1492,18 +1513,7 @@ class ArtPipeline:
                     ref_images.append(got_r)
                     ref_labels.append(f"Reference image #{len(ref_images)} is a Pinterest/web visual style reference — match its art style!")
 
-            # Auto-hunt style/character references across THIS chat using gemini-decision-1!
-            if len(ref_images) < 4:
-                try:
-                    auto_refs = await self.find_chat_visual_refs(
-                        client, job.chat_id, raw_request, limit=min(2, 4 - len(ref_images)), download=True, min_prob=0.50
-                    )
-                    for ar in auto_refs:
-                        if ar.get("bytes") and len(ref_images) < 5:
-                            ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
-                            ref_labels.append(f"Reference image #{len(ref_images)} is a visual style reference from THIS chat ({ar.get('label','')[:100]}).")
-                except Exception:
-                    pass
+            # v4.9: Pure agency — no silent background chat ref mixing; only explicit agent-selected refs are used.
 
             panel_lines = "\n".join(f"- Panel {i+1}: {desc}" for i, (_, desc) in enumerate(slot_spec))
             sheet_prompt = (

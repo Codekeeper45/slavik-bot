@@ -43,6 +43,7 @@ from .art_pipeline import ArtPipeline
 from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from .config import Settings
 from .db import Database
+from .media_utils import download_best_visual, is_animated_video_msg, sniff_image_mime
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
 from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, search_gemini_voices
@@ -1387,7 +1388,7 @@ class ToolExecutor:
         if not thumb and size and size > max_bytes:
             raise ValueError(f"Медиа слишком большое ({size // 1_000_000} МБ, лимит {max_bytes // 1_000_000} МБ)")
         if thumb:
-            raw = await self.ctx.client.download_media(msg, file=bytes, thumb=-1)
+            raw, _ = await download_best_visual(self.ctx.client, msg, max_bytes=min(max_bytes, 16_000_000))
         else:
             raw = await self.ctx.client.download_media(msg, file=bytes)
         if not raw:
@@ -2837,7 +2838,7 @@ class ToolExecutor:
                         "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
                         "sender": sname,
                         "username": suname,
-                        "reply_to": m.reply_to_msg_id,
+                        "reply_to": getattr(m, "reply_to_msg_id", None) or getattr(getattr(m, "reply_to", None), "reply_to_msg_id", None),
                         "text": (m.raw_text or "")[:420],
                         "has_media": bool(m.media),
                         "media_type": type(m.media).__name__ if m.media else "",
@@ -2846,6 +2847,39 @@ class ToolExecutor:
                 )
         except Exception as e:
             log.debug("chat_read_context live error: %s", e)
+        if not out:
+            try:
+                async with self.ctx.db.conn.execute(
+                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                       FROM (
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                         FROM messages WHERE chat_id=? AND msg_id <= ? ORDER BY msg_id DESC LIMIT ?
+                       )
+                       UNION
+                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                       FROM (
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                         FROM messages WHERE chat_id=? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?
+                       )
+                       ORDER BY msg_id ASC""",
+                    (self.ctx.chat_id, mid, b + 1, self.ctx.chat_id, mid, a),
+                ) as cur:
+                    db_rows = await cur.fetchall()
+                for r in db_rows:
+                    dt_loc = datetime.fromtimestamp(float(r[6] or 0), TZ_LOCAL) if r[6] else None
+                    out.append({
+                        "msg_id": int(r[0]),
+                        "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                        "sender": str(r[1] or ""),
+                        "username": str(r[2] or ""),
+                        "reply_to": r[3],
+                        "text": str(r[4] or "")[:420],
+                        "has_media": bool(r[5]),
+                        "media_type": str(r[5] or ""),
+                        "is_target": (int(r[0]) == mid),
+                    })
+            except Exception as dbe:
+                log.debug("chat_read_context DB fallback error: %s", dbe)
         return out
 
     async def _do_inspect_image(self, target: int | str, question: str = "") -> str:
@@ -2864,18 +2898,19 @@ class ToolExecutor:
                 dm = msg.media.document.mime_type or ""
                 if dm in ("image/png", "image/webp", "image/jpeg"):
                     mime = dm
-                    raw = await self._download_msg_media(msg, max_bytes=12_000_000)
+                    raw = await self._download_msg_media(msg, max_bytes=16_000_000)
                 else:
-                    # Video / GIF / animated or video sticker / other document: look at the thumbnail only
+                    # Video / GIF / animated or video sticker: full-res frame or best real thumb
                     try:
-                        raw = await self._download_msg_media(msg, thumb=True)
+                        raw, best_m = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
                     except Exception:
-                        raw = None
-                    mime = "image/jpeg"
+                        raw, best_m = b"", ""
+                    mime = sniff_image_mime(raw) or best_m or "image/png"
                     if not raw:
                         return f"У сообщения #{mid} ({dm or 'документ'}) нет превью-картинки для зрения."
             else:
-                raw = await self._download_msg_media(msg, max_bytes=12_000_000)
+                raw = await self._download_msg_media(msg, max_bytes=16_000_000)
+                mime = sniff_image_mime(raw) or mime
         else:
             fp, raw = self._read_ws_file(str(target))
             ext = fp.suffix.lower()
@@ -3701,10 +3736,13 @@ class ToolExecutor:
                         model=vis_mdl,
                     )
                 elif kind in ("gif", "video"):
-                    thumb = await self.ctx.client.download_media(msg, file=bytes, thumb=-1)
+                    pre_vid = dest.read_bytes() if dest.exists() and dest.stat().st_size <= 16_000_000 else None
+                    thumb, t_mime = await download_best_visual(
+                        self.ctx.client, msg, max_bytes=16_000_000, preloaded_video=pre_vid
+                    )
                     if thumb:
                         vision_desc = await self.ctx.llm.vision_describe(
-                            thumb, mime_type="image/jpeg",
+                            thumb, mime_type=t_mime or "image/png",
                             prompt="Кратко (1 предложение) опиши этот кадр из гифки/видео.",
                             model=vis_mdl,
                         )
@@ -7005,12 +7043,32 @@ class ToolExecutor:
                 m = await c.client.get_messages(c.chat_id, ids=mid)
                 if not m or not m.media:
                     return f"В сообщении #{mid} нет медиа."
-                raw_m = await self._download_msg_media(m, max_bytes=10_000_000, thumb=(not bool(getattr(m, "photo", None)) and not (getattr(getattr(m, "file", None), "mime_type", "") or "").startswith("image/")))
-                # Global public sticker pack -> ALWAYS enforce safety gate regardless of chat allow_nsfw!
-                await self._assert_media_safe(raw_m, label=f"pack_msg_{mid}")
-                is_webp = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower() == "image/webp"
                 em = str(args.get("emoji") or "😎").strip()[:4] or "😎"
                 desc = str(args.get("description") or f"Стикер из #{mid}")[:180]
+                # Animated GIF / video / round video / video-sticker -> real animated WEBM video sticker!
+                if is_animated_video_msg(m):
+                    vres = await self._do_video_to_meme(
+                        message_id=mid,
+                        output_format="video_sticker",
+                        subtitle_text="none",
+                        add_to_pack=True,
+                        emoji=em,
+                    )
+                    if vres.get("ok"):
+                        if vres.get("in_pack"):
+                            return (
+                                f"Добавил видео-стикер в видео-стикерпак «{vres['pack_title']}» "
+                                f"({vres['pack_count']} шт.): {vres['pack_url']}"
+                            )
+                        return f"Сделал и отправил видео-стикер из #{mid} ({vres.get('pack_note') or 'без добавления в пак'})."
+                raw_m, raw_mime = await download_best_visual(c.client, m, max_bytes=16_000_000)
+                if not raw_m:
+                    return f"Не удалось скачать визуал из сообщения #{mid}."
+                # Global public sticker pack -> ALWAYS enforce safety gate regardless of chat allow_nsfw!
+                await self._assert_media_safe(raw_m, mime=raw_mime or "image/png", label=f"pack_msg_{mid}")
+                is_webp = (raw_mime == "image/webp") or (
+                    (getattr(getattr(m, "file", None), "mime_type", "") or "").lower() == "image/webp"
+                )
                 pres = await c.sticker_pack.add_sticker(
                     c.client, raw_m, emoji=em, description=desc, convert_die_cut=(not is_webp)
                 )
@@ -7275,5 +7333,6 @@ class ToolExecutor:
 
             return f"Неизвестный инструмент: {name}"
         except Exception as e:
-            log.warning("Tool %s error: %s", name, e)
-            return f"Ошибка инструмента {name}: {public_error(e)}"
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            log.warning("Tool %s error: %s", name, err_msg)
+            return f"Ошибка инструмента {name}: {public_error(e) or type(e).__name__}"

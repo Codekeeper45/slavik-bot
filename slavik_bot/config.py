@@ -50,7 +50,7 @@ class Settings:
     cache_dir: Path = BASE_DIR / "data" / "cache"
 
     # Runtime defaults (editable live in Web Panel / SQLite settings)
-    default_chat_model: str = "opencode-go/glm-5.3-flash"
+    default_chat_model: str = "opencode-go/mimo-v2.6-pro"
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
     default_audio_model: str = "opencode-go/mimo-v2.6-flash"
     default_image_model: str = "gpt-image-2.6"

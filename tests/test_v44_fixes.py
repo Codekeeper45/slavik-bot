@@ -425,7 +425,7 @@ print("CHART2_OK")
 
     from slavik_bot.art_pipeline import ArtPipeline
     art_src = inspect.getsource(ArtPipeline)
-    assert "has_explicit_visual_ref" in art_src and "if not has_explicit_visual_ref and len(ref_images) < 5:" in art_src
+    assert "find_chat_visual_refs(" not in inspect.getsource(ArtPipeline._run_job), "Silent background auto-ref crutch must stay removed (v4.9)"
     assert "dup_item = await self.db.find_media_by_dhash" in tg_src
     assert "get_vault_desc_by_msg_id" in tg_src
     print("[PASS] 9. v4.6 reply on-demand Vision, dHash media_desc back-prop, and explicit art-ref auto-gallery isolation")
