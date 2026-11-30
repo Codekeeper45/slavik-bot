@@ -32,6 +32,7 @@ from telethon.tl.types import (
     UpdateMessageReactions,
     DocumentAttributeAnimated,
     DocumentAttributeAudio,
+    DocumentAttributeFilename,
     DocumentAttributeSticker,
     DocumentAttributeVideo,
     InputStickerSetShortName,
@@ -579,12 +580,32 @@ class SlavikUserbot:
             vid = next((a for a in attrs if isinstance(a, DocumentAttributeVideo)), None)
             if vid:
                 return ("кружок" if getattr(vid, "round_message", False) else "видео"), ""
+            fname_attr = next((a for a in attrs if isinstance(a, DocumentAttributeFilename)), None)
+            fname = str(getattr(fname_attr, "file_name", "") or "").strip()[:120]
             aud = next((a for a in attrs if isinstance(a, DocumentAttributeAudio)), None)
             if aud:
-                return ("голосовое" if getattr(aud, "voice", False) else "аудио"), ""
+                is_voice = bool(getattr(aud, "voice", False))
+                dur_s = int(getattr(aud, "duration", 0) or 0)
+                dur_txt = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s > 0 else ""
+                if is_voice:
+                    return "голосовое", (f"длительность {dur_txt}" if dur_txt else "")
+                perf = str(getattr(aud, "performer", "") or "").strip()[:100]
+                title = str(getattr(aud, "title", "") or "").strip()[:120]
+                meta_parts: list[str] = []
+                if perf and title:
+                    meta_parts.append(f"Трек: {perf} — {title}")
+                elif title:
+                    meta_parts.append(f"Трек: {title}")
+                elif perf:
+                    meta_parts.append(f"Исполнитель: {perf}")
+                if dur_txt:
+                    meta_parts.append(f"({dur_txt})")
+                if fname and fname.lower() not in (f"{perf} - {title}".lower(), title.lower()):
+                    meta_parts.append(f"[файл: {fname}]")
+                return "аудио", " ".join(meta_parts).strip()
             if mime.startswith("image/"):
-                return "картинка-файл", ""
-            return f"файл:{mime or 'unknown'}", ""
+                return "картинка-файл", (f"файл: {fname}" if fname else "")
+            return f"файл:{mime or 'unknown'}", (f"файл: {fname}" if fname else "")
         return type(media).__name__, ""
 
     @staticmethod
@@ -872,8 +893,16 @@ class SlavikUserbot:
 
             # Fail-closed NSFW safety gate BEFORE saving into gallery!
             if not chat.get("allow_nsfw", 0):
+                _aux_g = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                _main_g = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
                 verdict = await self.media_gate.check_bytes(
-                    raw, mime_hint=mime or "image/jpeg", chat_id=chat_id, user_id=sender_id, label=f"auto_gallery:{media_label}"
+                    raw,
+                    mime_hint=mime or "image/jpeg",
+                    vision_model=(chat.get("vision_model_override") or _aux_g),
+                    fallback_models=[m for m in (_aux_g, _main_g) if m],
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    label=f"auto_gallery:{media_label}",
                 )
                 if not verdict.get("safe"):
                     return
@@ -1000,14 +1029,18 @@ class SlavikUserbot:
                             desc = vd or desc
                     return "стикер", desc
                 if label in ("голосовое", "аудио") or "audio" in mime:
+                    meta_prefix = (cheap_desc or "").strip()
                     # Check the size BEFORE downloading (previously a 1 GB audio file was fully downloaded first)
                     if size and size > MAX_AUDIO_BYTES:
-                        return label or "аудио", ""
+                        return label or "аудио", meta_prefix
                     raw = await self.client.download_media(msg, file=bytes)
                     if raw and len(raw) <= MAX_AUDIO_BYTES:
-                        tr = await self.llm.transcribe_audio(raw, mime_type=mime or "audio/ogg", model=aud_mdl)
-                        return label or "голосовое", tr
-                    return label or "голосовое", ""
+                        tr = (await self.llm.transcribe_audio(raw, mime_type=mime or "audio/ogg", model=aud_mdl) or "").strip()
+                        if meta_prefix and label == "аудио":
+                            full_desc = f"{meta_prefix} | Текст/вокал: {tr}" if tr else meta_prefix
+                            return "аудио", full_desc
+                        return label or "голосовое", (tr or meta_prefix)
+                    return label or "голосовое", meta_prefix
                 if label == "кружок":
                     parts_desc: list[str] = []
                     if size <= 8_000_000:
@@ -1866,6 +1899,7 @@ class SlavikUserbot:
             recent_actions=recent_actions,
             forum_topics=forum_topics,
             current_thread_id=thread_id,
+            sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
         )
 
         reply_block = ""
@@ -2307,6 +2341,7 @@ class SlavikUserbot:
                 replied_to_trigger=tctx.replied_to_trigger_in_turn,
                 replied_in_turn=tctx.replied_in_turn,
                 replied_to_other=tctx.replied_to_other_in_turn,
+                sent_media=tctx.sent_media_in_turn,
             )
             if sup_reason:
                 suppressed_reason = sup_reason
@@ -2315,6 +2350,19 @@ class SlavikUserbot:
                 final_text = ""
         if final_text and tctx.progress_texts_in_turn and self._is_duplicate_of_sent(final_text, tctx.progress_texts_in_turn):
             suppressed_reason = "duplicate_of_progress"
+            emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
+            final_text = ""
+        # Suppress 3rd redundant "ща рисую / по рефам / минуту" ack when background art is already running AND a status was already sent!
+        if (
+            final_text
+            and tctx.progress_sent_in_turn
+            and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names)
+            and len(final_text) <= 170
+            and final_text.count("\n") <= 1
+            and re.search(r"(?:рису|реф|минут|секунд|щас?|погнал|в\s+работ|запустил|скоро\s+будет|стикер)", final_text.lower())
+        ):
+            suppressed_reason = "post_progress_art_ack_dup"
+            log.info("Suppressed redundant post-progress art ack chat=%s: %r", chat_id, final_text[:90])
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
         # Suppress redundant short meta-ack / caption recap after send_file(..., caption=...)!
@@ -2356,6 +2404,7 @@ class SlavikUserbot:
             and not tctx.sent_ack_in_turn
             and not tctx.sent_texts_in_turn
             and not tctx.replied_in_turn
+            and not (tctx.progress_sent_in_turn and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names))
         ):
             if not err_txt:
                 try:
@@ -2383,17 +2432,34 @@ class SlavikUserbot:
             # HuntYourMind voice hygiene (main 'slavik' persona only): remove AI '))' smilies & em-dash spam in short casual lines
             if str(persona.get("id") or "slavik") == "slavik":
                 final_text = self._polish_slavik_voice(final_text)
-            # Guard inline [reply #id]: never hijack a fresh question back to Slavik's own msg or an older msg from the SAME sender!
+            # Guard inline [reply #id]: never hijack a fresh question back to Slavik's own msg, an older msg from the SAME sender,
+            # OR an ancient search-retrieved msg outside recent history unless the user explicitly asked to reply there!
             _m_ro = re.match(r"^\s*\[\s*reply\s*#?\s*(\d+)\s*\]\s*", final_text, flags=re.I)
             if _m_ro:
                 _ro_id = int(_m_ro.group(1))
-                _ro_row = next((m for m in recent if int(m.get("msg_id") or 0) == _ro_id), None)
+                _in_recent = next((m for m in recent if int(m.get("msg_id") or 0) == _ro_id), None)
+                _ro_row = _in_recent
                 if _ro_row is None and _ro_id != int(msg_id):
                     _ro_row = await self.db.get_message_by_id(chat_id, _ro_id)
-                if _ro_row and (
-                    _ro_row.get("is_bot")
-                    or (int(_ro_row.get("sender_id") or 0) == int(sender_id) and _ro_id != int(msg_id))
-                ):
+                _explicit_reply_req = (
+                    str(_ro_id) in (trigger_text or "")
+                    or bool(re.search(
+                        r"(?:ответь|реплай|reply|напиши\s+(?:ему|ей|им|админу|туда|под)|на\s+#\d+)",
+                        (trigger_text or "").lower(),
+                    ))
+                )
+                _is_bad_self_or_same = bool(
+                    _ro_row and (
+                        _ro_row.get("is_bot")
+                        or (int(_ro_row.get("sender_id") or 0) == int(sender_id) and _ro_id != int(msg_id))
+                    )
+                )
+                _is_unrequested_ancient = (_ro_id != int(msg_id) and _in_recent is None and not _explicit_reply_req)
+                if _is_bad_self_or_same or _is_unrequested_ancient:
+                    log.info(
+                        "Stripped hijacked inline [reply #%s] (self_or_same=%s ancient=%s) chat=%s trig=#%s",
+                        _ro_id, _is_bad_self_or_same, _is_unrequested_ancient, chat_id, msg_id,
+                    )
                     final_text = final_text[_m_ro.end() :].lstrip()
             # Only force single bubble on pure 1-word minimal fillers when Slavik did NOT intentionally burst with `||`!
             _minimal_filler = bool(
@@ -2565,6 +2631,7 @@ class SlavikUserbot:
         replied_to_trigger: bool = False,
         replied_in_turn: bool = False,
         replied_to_other: bool = False,
+        sent_media: bool = False,
     ) -> str:
         """Suppress exact duplicate text and robotic meta-reports after reply_to_message,
         while preserving cute short human sign-offs like '(готово)'."""
@@ -2584,16 +2651,20 @@ class SlavikUserbot:
         )
         if is_robotic_meta and len(ft) <= 260:
             return "post_reply_meta_ack"
-        # Allow cute ultra-short human sign-offs like "(готово)", "готово", "всё, держи" (<=32 chars)
+        if replied_to_trigger and len(ft) <= 360:
+            return "post_reply_to_trigger_dup"
+        # Allow cute ultra-short human sign-offs like "(готово)" ONLY when replying to ANOTHER person without already sending media+reply!
         is_cute_short = (
-            len(ft) <= 32
+            replied_to_other
+            and not sent_media
+            and len(ft) <= 32
             and not ft.startswith("*")
             and bool(re.match(r"^\(?\s*(?:готово|вс[её],?\s*готово|держи|сделано|чек\w*|ок)\b", ft_low))
         )
         if is_cute_short:
             return ""
-        if replied_to_trigger and len(ft) <= 360:
-            return "post_reply_to_trigger_dup"
+        if sent_media and replied_in_turn and len(ft) <= 64:
+            return "post_media_and_reply_dup"
         if (replied_in_turn or replied_to_other) and len(ft) <= 180:
             if re.search(r"(?:отправил\w*\s+репла|передал\w*\s+репла|уш[её]л\s+точечно|done|replied)", ft_low):
                 return "post_reply_meta_ack"

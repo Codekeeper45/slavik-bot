@@ -410,7 +410,19 @@ class ArtPipeline:
                     f"Подходит ли этот элемент (картинка, стикер, стиль или персонаж из чата) как визуальный референс "
                     f"для запроса: «{q}»" + (f" (от участника {sender_hint})" if sender_hint else "")
                 )
-                scored, _ = await self.llm.score_chat_chunks(labels, score_q, model="gemini-decision-1", batch_size=12)
+                _fb_ap: list[str] = []
+                try:
+                    _cr = await self.db.get_chat(chat_id) or {}
+                    _am = _cr.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    _mm = _cr.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                    for _x in (_am, _mm):
+                        if _x and str(_x) not in _fb_ap:
+                            _fb_ap.append(str(_x))
+                except Exception:
+                    pass
+                scored, _ = await self.llm.score_chat_chunks(
+                    labels, score_q, model="gemini-decision-1", batch_size=12, fallback_models=_fb_ap
+                )
                 decision_succeeded = True
                 for idx_c, prob in scored:
                     if prob >= min_prob:

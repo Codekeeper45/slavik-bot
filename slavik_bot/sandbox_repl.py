@@ -83,11 +83,18 @@ class SandboxManager:
         return d
 
     def resolve_workspace_path(self, chat_id: int, sandbox_path: str, is_owner: bool = False) -> Path:
-        """Safely map '/workspace/foo.png' or 'foo.png' strictly inside chat's workspace dir."""
+        """Safely map '/workspace/foo.png', '/chat_workspace/foo.png' (owner read-only), or 'foo.png' inside workspace."""
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
         raw = (sandbox_path or "").strip()
         if "\x00" in raw:
             raise ValueError("Недопустимый путь")
+        if is_owner and (raw.startswith("/chat_workspace/") or raw == "/chat_workspace"):
+            chat_ws = self.workspace_for(chat_id, is_owner=False).resolve()
+            rel_c = raw[len("/chat_workspace/"):] if raw.startswith("/chat_workspace/") else ""
+            cand_c = (chat_ws / rel_c).resolve()
+            if cand_c != chat_ws and chat_ws not in cand_c.parents:
+                raise ValueError(f"Path escapes chat workspace: {sandbox_path}")
+            return cand_c
         if raw.startswith("/workspace/"):
             rel = raw[len("/workspace/"):]
         elif raw == "/workspace":
@@ -97,6 +104,12 @@ class SandboxManager:
         candidate = (ws / rel).resolve()
         if candidate != ws and ws not in candidate.parents:
             raise ValueError(f"Path escapes sandbox workspace: {sandbox_path}")
+        # Owner fallback: if file wasn't in _owner workspace yet, check chat's shared non-owner workspace (read-only)
+        if is_owner and rel and not candidate.exists():
+            chat_ws = self.workspace_for(chat_id, is_owner=False).resolve()
+            alt = (chat_ws / rel).resolve()
+            if (alt == chat_ws or chat_ws in alt.parents) and alt.exists():
+                return alt
         return candidate
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -231,6 +244,7 @@ class SandboxManager:
                 "-e", "LC_ALL=C.UTF-8",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
                 "-v", f"{ws}:/workspace:rw",
+                *(["-v", f"{self.workspace_for(chat_id, is_owner=False)}:/chat_workspace:ro"] if is_owner else []),
                 "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
                 *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
                 "-w", "/workspace",
@@ -249,7 +263,7 @@ class SandboxManager:
             # Wait for {"type": "ready"}
             try:
                 assert proc.stdout is not None
-                deadline = time.monotonic() + 20.0
+                deadline = time.monotonic() + 40.0
                 while True:
                     rem = deadline - time.monotonic()
                     if rem <= 0:

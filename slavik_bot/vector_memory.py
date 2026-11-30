@@ -279,7 +279,19 @@ class HybridVectorMemory:
                     tm = datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if r.get("ts") else ""
                     prefix = f"[#{r['ref_id']} {tm}]" if r["kind"] == "msg" else f"[{r['kind']} #{r['ref_id']}]"
                     chunk_strs.append(f"{prefix} {r.get('author','')}: {r.get('text','')}")
-                scored, _ = await self.llm.score_chat_chunks(chunk_strs, q, model="gemini-decision-1", batch_size=12)
+                fb_vm: list[str] = []
+                try:
+                    c_row = await self.db.get_chat(chat_id) or {}
+                    a_m = c_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.llm.settings.default_aux_model)
+                    m_m = c_row.get("model_override") or await self.db.get_setting("chat_model", self.llm.settings.default_chat_model)
+                    for x in (a_m, m_m):
+                        if x and x not in fb_vm:
+                            fb_vm.append(str(x))
+                except Exception:
+                    pass
+                scored, _ = await self.llm.score_chat_chunks(
+                    chunk_strs, q, model="gemini-decision-1", batch_size=12, fallback_models=fb_vm
+                )
                 for c_idx, prob in scored:
                     decision_probs[int(candidates[c_idx]["id"])] = prob
                 candidates.sort(

@@ -280,12 +280,13 @@ class QuotaManager:
         )
 
     async def format_user_status(self, chat_id: int, user_id: int, display_name: str = "") -> str:
-        if user_id == self.owner_id:
-            return "Тариф: <b>OWNER</b> (безлимит по сообщениям и картинкам)"
         day = today_str()
         now = time.time()
         chat = await self.db.get_chat(chat_id)
-        tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id)
+        limit_owner = bool((chat or {}).get("limit_owner"))
+        if user_id == self.owner_id and not limit_owner:
+            return "Тариф: <b>OWNER</b> (безлимит по сообщениям и картинкам)"
+        tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
         dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
         d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
         usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
@@ -306,6 +307,76 @@ class QuotaManager:
             f"• Картинки (день): <b>{usage['art_used']}/{a_cap}</b> (осталось {max(0, a_cap - usage['art_used'])})"
             f"{dyn_line}"
         )
+
+    async def format_user_status_plain(
+        self, chat_id: int, user_id: int, display_name: str = "", *, include_chat_budget: bool = True
+    ) -> str:
+        """Plain-text read-only quota snapshot for LLM tool check_my_quota (safe for all users)."""
+        day = today_str()
+        now = time.time()
+        chat = await self.db.get_chat(chat_id) or {}
+        limit_owner = bool(chat.get("limit_owner"))
+        strict_hard = bool(chat.get("strict_hard_limits"))
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        raw_cm = int(chat.get("daily_msg_limit") or 0)
+        raw_ca = int(chat.get("daily_art_limit") or 0)
+        cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
+        ca_cap = (raw_ca + int(cb.get("extra_art") or 0)) if raw_ca > 0 else 0
+
+        lines: list[str] = []
+        who = f" ({display_name})" if display_name else ""
+        if user_id == self.owner_id and not limit_owner:
+            lines.append(f"Тариф{who}: OWNER (безлимит по сообщениям и картинкам в этом чате)")
+        else:
+            tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
+            dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
+            d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+            w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
+            exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})" if exp else ""
+            mode_txt = " [строгий лимит чата]" if strict_hard else ""
+            lines.append(f"Тариф{who}: {tier.upper()}{exp_txt}{mode_txt}")
+            lines.append(f"• Сообщения (сутки): {usage['msg_used']}/{d_cap} (осталось {max(0, d_cap - usage['msg_used'])})")
+            if not strict_hard or w_cap != d_cap:
+                lines.append(f"• Сообщения (5ч окно): {w5h_msg}/{w_cap} (осталось {max(0, w_cap - w5h_msg)})")
+            lines.append(f"• Картинки/арты (сутки): {usage['art_used']}/{a_cap} (осталось {max(0, a_cap - usage['art_used'])})")
+            if dyn_active and tier != "free" and not strict_hard:
+                lines.append(f"• Динамическое сжатие активно ({act_users} чел./5ч, бюджет {pct}%)")
+
+        if include_chat_budget:
+            m_chat_s = f"{cb['msg_used']}/{cm_cap} (осталось {max(0, cm_cap - cb['msg_used'])})" if cm_cap > 0 else f"{cb['msg_used']} (без общего потолка)"
+            a_chat_s = f"{cb['art_used']}/{ca_cap} (осталось {max(0, ca_cap - cb['art_used'])})" if ca_cap > 0 else f"{cb['art_used']} (без общего потолка)"
+            lines.append(f"• Общий бюджет чата на сегодня: сообщения {m_chat_s}; арты {a_chat_s}")
+            cd_sec = int(chat.get("art_cooldown_sec") or 0)
+            if cd_sec > 0:
+                lines.append(f"• Кулдаун на генерацию арта в чате: {cd_sec} сек")
+        return "\n".join(lines)
+
+    async def format_compact_quota_hint(self, chat_id: int, user_id: int) -> str:
+        """Ultra-compact 1-line quota hint for volatile dynamic_context (~15 tokens)."""
+        try:
+            day = today_str()
+            now = time.time()
+            chat = await self.db.get_chat(chat_id) or {}
+            limit_owner = bool(chat.get("limit_owner"))
+            cb = await self.db.get_chat_budget_daily(day, chat_id)
+            raw_cm = int(chat.get("daily_msg_limit") or 0)
+            cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
+            chat_part = f", бюджет чата {cb['msg_used']}/{cm_cap}" if cm_cap > 0 else ""
+            if user_id == self.owner_id and not limit_owner:
+                return f"OWNER безлимит{chat_part}"
+            tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
+            dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
+            d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+            w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
+            w_part = f", 5ч {w5h_msg}/{w_cap}" if w_cap != d_cap else ""
+            return (
+                f"тариф {tier.upper()}, сообщ {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
+                f"{w_part}, арты {usage['art_used']}/{a_cap}{chat_part}"
+            )
+        except Exception:
+            return ""
 
     async def format_chat_limits(self, chat_id: int) -> str:
         day = today_str()
