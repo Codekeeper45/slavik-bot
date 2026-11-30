@@ -517,6 +517,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "check_my_quota",
+            "description": "Read-only проверка лимитов сообщений/артов участника и бюджета чата (доступна ВСЕМ).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_user": {"type": "string", "description": "'sender' (по умолчанию), @username или имя."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_self_settings",
             "description": "ЧС и настройки Славика (СТРОГО только для владельца Owner, проверка user_id в коде).",
             "parameters": {
@@ -608,6 +621,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video"]},
                     "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты','Умамусуме']) или ['all']."},
                     "limit": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "count_mentions",
+            "description": "Точный подсчёт упоминаний слова/темы по всей истории чата/форума: точное число, топ авторов и разделов за 1 вызов.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "queries": {"type": "array", "items": {"type": "string"}},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
+                    "sender": {"type": "string"},
+                    "max_scan": {"type": "integer", "default": 3000},
                 },
             },
         },
@@ -1006,6 +1036,9 @@ class ToolContext:
     art_research_nudged: bool = False
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
+    web_searches_in_turn: int = 0
+    web_search_queries_in_turn: list[str] = field(default_factory=list)
+    reply_calls_in_turn: int = 0
     rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)
     tool_results: dict[str, str] = field(default_factory=dict)
@@ -1282,17 +1315,34 @@ class ToolExecutor:
         if used_bytes + int(incoming_bytes or 0) > MAX_VAULT_BYTES_PER_CHAT:
             raise ValueError(f"Превышен лимит объёма медиа-сейфа этого чата ({MAX_VAULT_BYTES_PER_CHAT // (1024*1024)} МБ).")
 
+    async def _search_fallback_models(self) -> list[str]:
+        """Ordered fallback chain for search/safety when Google/SystemOne blocks NSFW content: aux_model -> Slavik's main chat model."""
+        aux_m = self.ctx.chat.get("aux_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        main_m = self.ctx.chat.get("model_override") or await self.ctx.db.get_setting(
+            "chat_model", self.ctx.settings.default_chat_model
+        )
+        out: list[str] = []
+        for m in (aux_m, main_m):
+            ms = str(m or "").strip()
+            if ms and ms not in out:
+                out.append(ms)
+        return out
+
     async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
         """Unified fail-closed MediaEgressGate (H2 + Claude #1):
         Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache."""
         vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
             "aux_model", self.ctx.settings.default_aux_model
         )
+        fb_mdls = await self._search_fallback_models()
         if self.ctx.media_gate is not None:
             return await self.ctx.media_gate.assert_safe(
                 raw,
                 mime_hint=mime,
                 vision_model=vis_mdl,
+                fallback_models=fb_mdls,
                 chat_id=self.ctx.chat_id,
                 user_id=self.ctx.sender_id,
                 label=label,
@@ -1301,7 +1351,7 @@ class ToolExecutor:
         eff_mime = sniff_mime or (mime if (mime or "").lower().startswith("image/") else "")
         if not eff_mime:
             return {"safe": True, "category": "non_image", "score": 0.0, "model": "skip"}
-        verdict = await self.ctx.llm.check_image_safety(raw, mime_type=eff_mime, vision_model=vis_mdl)
+        verdict = await self.ctx.llm.check_image_safety(raw, mime_type=eff_mime, vision_model=vis_mdl, fallback_models=fb_mdls)
         try:
             await self.ctx.db.log_audit(
                 chat_id=self.ctx.chat_id,
@@ -1548,7 +1598,7 @@ class ToolExecutor:
             "aux_model", self.ctx.settings.default_aux_model
         )
         verdict = await self.ctx.llm.check_image_safety(
-            raw, mime_type=mime, context_hint=context_hint, vision_model=vis_mdl
+            raw, mime_type=mime, context_hint=context_hint, vision_model=vis_mdl, fallback_models=await self._search_fallback_models()
         )
         try:
             await self.ctx.db.log_audit(
@@ -2490,7 +2540,7 @@ class ToolExecutor:
                             break
                     return found_local
 
-                extra_hits = await asyncio.wait_for(asyncio.to_thread(_scan_sync), timeout=2.0)
+                extra_hits = await asyncio.wait_for(asyncio.to_thread(_scan_sync), timeout=8.0)
                 results.extend(extra_hits)
             except Exception as e:
                 log.debug("Range exact scan partial error: %s", e)
@@ -2528,6 +2578,190 @@ class ToolExecutor:
         if _return_stats:
             return results, search_stats
         return results
+
+    async def _do_count_mentions(
+        self,
+        query: str = "",
+        *,
+        queries: Optional[list[str]] = None,
+        topic_ids: Any = "all",
+        sender: str = "",
+        max_scan: int = 3000,
+    ) -> dict[str, Any]:
+        """Fast all-history mention counter across a chat or all/selected forum topics via Telegram server search."""
+        c = self.ctx
+        terms: list[str] = []
+        if queries and isinstance(queries, list):
+            for x in queries[:5]:
+                sx = str(x or "").strip()
+                if sx and sx not in terms:
+                    terms.append(sx)
+        q_clean = str(query or "").strip()
+        if q_clean:
+            if "|" in q_clean:
+                for part in q_clean.split("|")[:5]:
+                    sp = part.strip()
+                    if sp and sp not in terms:
+                        terms.append(sp)
+            elif q_clean not in terms:
+                terms.insert(0, q_clean)
+        terms = terms[:5]
+        if not terms:
+            raise ValueError("Укажи query или queries=[...] — что именно считать (напр. query='ТостеРия').")
+
+        sel_topics, topic_title_map = await self._resolve_topic_ids(topic_ids if topic_ids is not None else "all")
+        if sel_topics is None or len(sel_topics) == 0:
+            iter_topic_targets = [0]
+        else:
+            iter_topic_targets = list(sel_topics[:8])
+
+        from_user_id: Optional[int] = None
+        if sender.strip():
+            try:
+                uid_r, _, _ = await self._resolve_user(sender.strip())
+                if uid_r:
+                    from_user_id = int(uid_r)
+            except Exception:
+                from_user_id = None
+
+        cap = max(50, min(5000, int(max_scan or 3000)))
+        seen_ids: set[int] = set()
+        matches: list[dict[str, Any]] = []
+        sender_cache: dict[int, tuple[str, str]] = {}
+        server_totals: dict[str, int] = {}
+
+        if c.client is not None:
+            for target_tid in iter_topic_targets:
+                for q_term in terms:
+                    # 1) Fast exact server total count via get_messages(..., limit=0).total
+                    try:
+                        cnt_kw: dict[str, Any] = {"search": q_term, "limit": 0}
+                        if target_tid > 0:
+                            cnt_kw["reply_to"] = int(target_tid)
+                        if from_user_id:
+                            cnt_kw["from_user"] = from_user_id
+                        res_cnt = await c.client.get_messages(c.chat_id, **cnt_kw)
+                        tot_i = int(getattr(res_cnt, "total", 0) or 0)
+                        k_tot = f"{q_term}" + (f" [topic={target_tid}]" if target_tid > 0 else "")
+                        server_totals[k_tot] = tot_i
+                    except Exception:
+                        pass
+
+                    # 2) Iterate ONLY matching messages from Telegram server (fast!)
+                    iter_kw: dict[str, Any] = {"search": q_term, "limit": cap}
+                    if target_tid > 0:
+                        iter_kw["reply_to"] = int(target_tid)
+                    if from_user_id:
+                        iter_kw["from_user"] = from_user_id
+                    try:
+                        async for m in c.client.iter_messages(c.chat_id, **iter_kw):
+                            if not m or m.id in seen_ids:
+                                continue
+                            sid_m, sname_m, sun_m = await self._extract_tg_sender(m, sender_cache)
+                            if sender.strip() and not from_user_id:
+                                if name_match_score(sender.strip(), sname_m, sun_m) < 0.72:
+                                    continue
+                            txt_m = (getattr(m, "raw_text", None) or "").strip()
+                            seen_ids.add(int(m.id))
+                            mtid = self._msg_topic_id(m) or (target_tid if target_tid > 0 else 0)
+                            ts_m = m.date.timestamp() if getattr(m, "date", None) else 0.0
+                            dt_m = m.date.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if getattr(m, "date", None) else ""
+                            matches.append({
+                                "msg_id": int(m.id),
+                                "sender_id": sid_m,
+                                "sender": sname_m,
+                                "username": sun_m,
+                                "topic_id": mtid,
+                                "topic_title": topic_title_map.get(mtid, ""),
+                                "ts": int(ts_m),
+                                "date_local": dt_m,
+                                "text": txt_m[:200],
+                            })
+                            if len(matches) >= cap:
+                                break
+                    except FloodWaitError as fw:
+                        log.warning("count_mentions FloodWait %ss (q=%r), keeping %d matches", fw.seconds, q_term, len(matches))
+                        if fw.seconds <= 6:
+                            await asyncio.sleep(fw.seconds + 1)
+                    except Exception as e_cm:
+                        log.debug("count_mentions partial error (q=%r): %s", q_term, e_cm)
+        else:
+            # Offline/test fallback via SQLite
+            for q_term in terms:
+                db_hits = await c.db.search_messages(c.chat_id, q_term, sender_filter="", limit=min(cap, 500))
+                for h in db_hits:
+                    mid = int(h["msg_id"])
+                    if mid in seen_ids:
+                        continue
+                    sid_h = int(h.get("sender_id") or 0)
+                    sn_h = "Админ чата" if sid_h == 0 else (h.get("sender_name") or str(sid_h))
+                    if sender.strip() and name_match_score(sender.strip(), sn_h, h.get("sender_username") or "") < 0.72:
+                        continue
+                    seen_ids.add(mid)
+                    ts_h = float(h.get("ts") or 0)
+                    dt_h = datetime.fromtimestamp(ts_h, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_h else ""
+                    tid_h = int(h.get("thread_id") or 0)
+                    matches.append({
+                        "msg_id": mid,
+                        "sender_id": sid_h,
+                        "sender": sn_h,
+                        "username": h.get("sender_username") or "",
+                        "topic_id": tid_h,
+                        "topic_title": topic_title_map.get(tid_h, ""),
+                        "ts": int(ts_h),
+                        "date_local": dt_h,
+                        "text": (h.get("text") or "")[:200],
+                    })
+
+        matches.sort(key=lambda x: x["msg_id"])
+        sender_counts: dict[str, int] = {}
+        topic_counts: dict[str, int] = {}
+        for m in matches:
+            sk = m["sender"] + (f" (@{m['username']})" if m.get("username") else "")
+            sender_counts[sk] = sender_counts.get(sk, 0) + 1
+            tk = m.get("topic_title") or (f"Топик #{m['topic_id']}" if m.get("topic_id") else "Общий")
+            topic_counts[tk] = topic_counts.get(tk, 0) + 1
+
+        top_senders = sorted(sender_counts.items(), key=lambda kv: kv[1], reverse=True)[:15]
+        top_topics = sorted(topic_counts.items(), key=lambda kv: kv[1], reverse=True)[:15]
+        samples = matches[:5] + (matches[-5:] if len(matches) > 5 else [])
+        # Dedup samples preserving order
+        seen_s: set[int] = set()
+        uniq_samples = []
+        for s_m in samples:
+            if s_m["msg_id"] not in seen_s:
+                seen_s.add(s_m["msg_id"])
+                uniq_samples.append(s_m)
+
+        return {
+            "terms": terms,
+            "unique_matched_messages": len(matches),
+            "server_totals": server_totals,
+            "hit_cap": len(matches) >= cap,
+            "oldest": ({"msg_id": matches[0]["msg_id"], "date": matches[0]["date_local"], "sender": matches[0]["sender"]} if matches else None),
+            "newest": ({"msg_id": matches[-1]["msg_id"], "date": matches[-1]["date_local"], "sender": matches[-1]["sender"]} if matches else None),
+            "top_senders": [{"sender": k, "count": v} for k, v in top_senders],
+            "top_topics": [{"topic": k, "count": v} for k, v in top_topics],
+            "samples": uniq_samples,
+        }
+
+    async def _do_check_my_quota(self, target_user: str = "sender") -> str:
+        """Read-only quota inspector safe for ANY chat participant."""
+        c = self.ctx
+        if c.quotas is None:
+            return "Менеджер лимитов сейчас не инициализирован."
+        tu = str(target_user or "sender").strip()
+        uid = c.sender_id
+        dname = c.sender_name
+        if tu and tu.lower() not in ("sender", "me", "self", "я", "мой", "свой"):
+            try:
+                r_uid, r_name, _ = await self._resolve_user(tu)
+                if r_uid:
+                    uid = int(r_uid)
+                    dname = r_name or tu
+            except Exception:
+                pass
+        return await c.quotas.format_user_status_plain(c.chat_id, uid, display_name=dname, include_chat_budget=True)
 
     async def _do_chat_read_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
         """Pocket_bitik-style gap-safe context reader: uses offset_id / min_id+reverse (survives deleted msg gaps!)
@@ -2984,7 +3218,9 @@ class ToolExecutor:
         scout_note = ""
         if focus.strip() and len(chunks) > 3:
             try:
-                scored, smeta = await self.ctx.llm.score_chat_chunks(chunks, focus.strip(), model="gemini-decision-1")
+                scored, smeta = await self.ctx.llm.score_chat_chunks(
+                    chunks, focus.strip(), model="gemini-decision-1", fallback_models=await self._search_fallback_models()
+                )
                 picked = [idx for idx, prob in scored if prob >= 0.25][:5] or [idx for idx, _ in scored[:3]]
                 picked.sort()
                 use_chunks = [chunks[i] for i in picked]
@@ -3164,7 +3400,9 @@ class ToolExecutor:
         selected_blocks: list[str] = []
         scout_header = ""
         try:
-            scored, smeta = await self.ctx.llm.score_chat_chunks(chunks, query, model="gemini-decision-1")
+            scored, smeta = await self.ctx.llm.score_chat_chunks(
+                chunks, query, model="gemini-decision-1", fallback_models=await self._search_fallback_models()
+            )
             try:
                 await self.ctx.db.log_audit(
                     chat_id=self.ctx.chat_id,
@@ -3227,15 +3465,37 @@ class ToolExecutor:
             "Если в фрагментах реально нет ответа на запрос — честно напиши «Ничего не найдено».\n\n"
             + "\n\n".join(selected_blocks)[:34000]
         )
-        res = await self.ctx.llm.chat_complete(
-            [{"role": "user", "content": prompt}],
-            model=aux_mdl,
-            temperature=0.1,
-            reasoning_effort="none",
-            max_tokens=850,
-            session_key="ant_search",
-        )
-        return scout_header + (res.get("content") or "Ничего не найдено").strip()
+        from .llm import is_policy_refusal
+        fb_chain = [aux_mdl]
+        for fm in await self._search_fallback_models():
+            if fm not in fb_chain:
+                fb_chain.append(fm)
+        ext_txt = ""
+        last_ext_err: Optional[Exception] = None
+        for ext_m in fb_chain:
+            try:
+                res = await self.ctx.llm.chat_complete(
+                    [{"role": "user", "content": prompt}],
+                    model=ext_m,
+                    temperature=0.1,
+                    reasoning_effort="none",
+                    max_tokens=850,
+                    session_key="ant_search",
+                    allow_fallback=False,
+                )
+                cand_txt = (res.get("content") or "").strip()
+                if cand_txt and not is_policy_refusal(cand_txt, is_error=False):
+                    ext_txt = cand_txt
+                    break
+                log.warning("ant_search extractor %s refused/empty, trying next fallback", ext_m)
+            except Exception as e_ext:
+                last_ext_err = e_ext
+                log.warning("ant_search extractor %s failed (%s), trying next fallback", ext_m, str(e_ext)[:140])
+        if not ext_txt:
+            if last_ext_err is not None:
+                return scout_header + "Поиск по этим фрагментам отклонён фильтром моделей (включая основную) — значит не судьба."
+            return scout_header + "Ничего не найдено"
+        return scout_header + ext_txt
 
     async def _is_user_in_current_chat(self, uid: int) -> bool:
         if uid == self.ctx.sender_id or self.ctx.is_owner:
@@ -3631,10 +3891,26 @@ class ToolExecutor:
                 ),
             }
 
+        if c.reply_calls_in_turn >= 3:
+            return {
+                "ok": False,
+                "error": "СТОП: лимит точечных реплаев за один ход (3) исчерпан — не засыпай чат серией реплаев, объедини оставшееся в один итоговый ответ!",
+            }
+
         if not target_id:
             return {
                 "ok": False,
                 "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search (или передай target_user='админ').",
+            }
+
+        # Hard guard: NEVER use reply_to_message just to answer the current trigger message (final_answer already replies to it!)
+        if int(target_id) == int(c.msg_id) and not str(quote_text or "").strip():
+            return {
+                "ok": False,
+                "error": (
+                    f"ОТКАЗ: сообщение #{target_id} — это и есть текущий триггер! Твой обычный финальный ответ и так автоматически уйдёт реплаем на #{target_id}. "
+                    "НЕ вызывай reply_to_message для ответа текущему отправителю — просто напиши свой ответ обычным текстом!"
+                ),
             }
 
         self._consume_media_send()
@@ -3689,6 +3965,7 @@ class ToolExecutor:
                 int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
             )
         if sent_ids:
+            c.reply_calls_in_turn += 1
             extra_cnt = len(sent_ids) if already_rep else max(0, len(sent_ids) - 1)
             if extra_cnt > 0 and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
                 try:
@@ -4053,6 +4330,16 @@ class ToolExecutor:
                 regex=bool(args.get("regex", False)),
                 topic_ids=args.get("topic_ids"),
             )
+        if method == "count_mentions":
+            return await self._do_count_mentions(
+                query=str(args.get("query") or ""),
+                queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                topic_ids=args.get("topic_ids", "all"),
+                sender=str(args.get("sender") or ""),
+                max_scan=int(args.get("max_scan") or 3000),
+            )
+        if method == "check_my_quota":
+            return await self._do_check_my_quota(target_user=str(args.get("target_user") or "sender"))
         if method == "chat_context":
             return await self._do_chat_read_context(
                 int(args.get("msg_id") or 0),
@@ -5118,6 +5405,10 @@ class ToolExecutor:
     ) -> dict[str, Any]:
         c = self.ctx
         if not c.is_owner:
+            if (action or "").strip().lower() == "get_settings":
+                raise PermissionError(
+                    "Настройки бота доступны только Owner. Чтобы узнать лимиты участника или бюджет чата — вызови read-only инструмент check_my_quota!"
+                )
             raise PermissionError("Менять чёрный список и настройки Славика может только Owner.")
 
         act = (action or "").strip().lower()
@@ -5405,7 +5696,7 @@ class ToolExecutor:
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
         if name in (
-            "get_tool_result", "chat_topics", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
+            "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
             "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
@@ -5745,8 +6036,8 @@ class ToolExecutor:
                     refs_planned.append(f"веб-реф ({ru[:45]})")
                 as_sticker = bool(args.get("as_sticker", False))
                 if not as_sticker and c.chat.get("allow_stickers", 1):
-                    p_low = prompt.lower()
-                    if re.search(r"\b(?:стикер[ауоме]?|sticker)\b", p_low) and not re.search(r"\bне\s+стикер", p_low):
+                    trig_low_st = (c.trigger_text or "").lower()
+                    if re.search(r"\b(?:стикер\w*|sticker\w*)\b", trig_low_st) and not re.search(r"\bне\s+стикер", trig_low_st):
                         as_sticker = True
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 job = c.art.spawn_background_art(
@@ -5770,6 +6061,11 @@ class ToolExecutor:
                 refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
+                if c.progress_sent_in_turn and not unresolved_names:
+                    return (
+                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{refs_note}. "
+                        "Промежуточный статус в чат УЖЕ отправлен — НЕ дублируй однотипное «ща рисую / минуту» (верни пустой ответ, арт придёт сам!)."
+                    )
                 return (
                     f"Фоновое задание #{job.job_id} запущено{fmt_note}{refs_note}{miss_note}. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
@@ -5933,8 +6229,20 @@ class ToolExecutor:
                 p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
                 if not p_txt:
                     return "Ошибка: пустой текст промежуточной реплики."
-                if any(p_txt.lower() == prev.lower() for prev in c.progress_texts_in_turn):
-                    return "Такую же промежуточную реплику ты уже отправил — продолжай задачу и дай итог."
+                _p_toks = set(re.findall(r"[a-zа-яё0-9]{3,}", p_txt.lower()))
+                _dup_prog = False
+                for prev in c.progress_texts_in_turn:
+                    if p_txt.lower() == prev.lower():
+                        _dup_prog = True
+                        break
+                    _pr_toks = set(re.findall(r"[a-zа-яё0-9]{3,}", prev.lower()))
+                    if _p_toks and _pr_toks:
+                        _ov = len(_p_toks & _pr_toks) / max(1, min(len(_p_toks), len(_pr_toks)))
+                        if _ov >= 0.5:
+                            _dup_prog = True
+                            break
+                if _dup_prog:
+                    return "Похожий статус хода работы ты уже отправил в чат — НЕ повторяйся, продолжай задачу и дай финальный результат!"
                 receipts_p = await c.sender.send_burst(
                     c.client,
                     c.chat_id,
@@ -5977,6 +6285,9 @@ class ToolExecutor:
                     int(args.get("last_n") or 1),
                     str(args.get("query") or ""),
                 )
+
+            if name == "check_my_quota":
+                return await self._do_check_my_quota(target_user=str(args.get("target_user") or "sender"))
 
             if name == "manage_self_settings":
                 res = await self._do_manage_self_settings(
@@ -6142,9 +6453,59 @@ class ToolExecutor:
                     footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
                 return wrap_untrusted("реальная история чата из Telegram", link_hdr + "\n".join(lines) + footer)
 
+            if name == "count_mentions":
+                res_cm = await self._do_count_mentions(
+                    query=str(args.get("query") or ""),
+                    queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                    topic_ids=args.get("topic_ids", "all"),
+                    sender=str(args.get("sender") or ""),
+                    max_scan=int(args.get("max_scan") or 3000),
+                )
+                allow_links = bool(c.chat.get("allow_tg_links", 1))
+                tot_m = res_cm["unique_matched_messages"]
+                if tot_m == 0:
+                    return f"По запросу {res_cm['terms']} во всей истории чата совпадений не найдено (0)."
+                lines_cm = [
+                    f"📊 ТОЧНЫЙ ПОДСЧЁТ УПОМИНАНИЙ ({', '.join(res_cm['terms'])}):",
+                    f"• Уникальных сообщений найдено: {tot_m}" + (" (достигнут потолок скана)" if res_cm.get("hit_cap") else ""),
+                ]
+                if res_cm.get("server_totals"):
+                    st_str = ", ".join(f"{k}: {v}" for k, v in res_cm["server_totals"].items())
+                    lines_cm.append(f"• Серверные счётчики Telegram: {st_str}")
+                if res_cm.get("oldest") and res_cm.get("newest"):
+                    o_m, n_m = res_cm["oldest"], res_cm["newest"]
+                    lines_cm.append(f"• Диапазон: {o_m['date']} (#{o_m['msg_id']}) … {n_m['date']} (#{n_m['msg_id']})")
+                if res_cm.get("top_senders"):
+                    ts_s = ", ".join(f"{x['sender']}: {x['count']}" for x in res_cm["top_senders"][:12])
+                    lines_cm.append(f"• Топ авторов: {ts_s}")
+                if res_cm.get("top_topics") and len(res_cm["top_topics"]) > 1:
+                    tt_s = ", ".join(f"{x['topic']}: {x['count']}" for x in res_cm["top_topics"][:10])
+                    lines_cm.append(f"• По разделам: {tt_s}")
+                if res_cm.get("samples"):
+                    lines_cm.append("• Примеры (первые и последние):")
+                    for sm in res_cm["samples"]:
+                        tp = f" [{sm['topic_title']}]" if sm.get("topic_title") else ""
+                        lines_cm.append(f"  [#{sm['msg_id']} {sm['date_local']}]{tp} {sm['sender']}: {sm['text'][:140]}")
+                if allow_links:
+                    sample_url = build_tg_msg_url(c.chat_id, res_cm["samples"][0]["msg_id"], str(c.chat.get("username") or ""))
+                    lines_cm.insert(0, f"(Ссылки на сообщения: [текст](#msg_id) — напр. {sample_url})")
+                return wrap_untrusted("точный подсчёт упоминаний в истории чата", "\n".join(lines_cm))
+
             if name == "chat_search":
                 is_deep = bool(args.get("deep", False))
                 is_rev = bool(args.get("reverse", False))
+                is_exact = bool(args.get("exact", False))
+                q_arg = str(args.get("query") or "").strip()
+                qs_arg = [str(x).strip() for x in (args.get("queries") or []) if str(x).strip()] if isinstance(args.get("queries"), list) else []
+                snd_arg = str(args.get("sender") or "").strip()
+                mf_arg = str(args.get("media_filter") or "all").strip().lower()
+                has_filter = bool(q_arg or qs_arg or snd_arg or mf_arg != "all" or args.get("date_from") or args.get("date_to") or args.get("period"))
+                if not has_filter and (is_deep or is_exact):
+                    return (
+                        "Ошибка: chat_search вызван с deep=true/exact=true БЕЗ поискового запроса (query/queries пустые)! "
+                        "Передай конкретные слова в query='...' или queries=['...'] (или используй count_mentions(query='...', topic_ids=['all']) для подсчёта упоминаний, "
+                        "а chat_read_history — для чтения ленты без фильтра)."
+                    )
                 req_lim = max(1, min(150, int(args.get("limit") or (60 if is_deep else 40))))
                 hits, stats = await self._do_chat_search(
                     query=str(args.get("query") or ""),
@@ -6588,6 +6949,14 @@ class ToolExecutor:
             if name == "web_search":
                 inc_img = bool(args.get("include_images", False))
                 q_str = str(args.get("query") or "").strip()
+                if c.web_searches_in_turn >= 6:
+                    return (
+                        "СТОП — достигнут лимит веб-поисков за один ход (6). Хватит повторять однотипные поиски: "
+                        "прямо сейчас подведи итог по уже найденному или честно скажи, что точного совпадения в сети не нашлось."
+                    )
+                c.web_searches_in_turn += 1
+                if q_str:
+                    c.web_search_queries_in_turn.append(q_str.lower())
                 data = await self._do_web_search(
                     q_str,
                     topic=str(args.get("topic") or "general"),
@@ -6613,11 +6982,13 @@ class ToolExecutor:
                     lines.append("\nНайденные изображения:")
                     for idx_im, im in enumerate(data["images"], 1):
                         lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
+                rem_ws = max(0, 6 - c.web_searches_in_turn)
                 if lines:
-                    lines.append(
-                        "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/кода нужной страницы вызови web_extract!)"
-                    )
-                return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено."
+                    tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/кода нужной страницы вызови web_extract!)"
+                    if rem_ws <= 2:
+                        tail_note += f" [Осталось веб-поисков в этом ходе: {rem_ws} — не зацикливайся, если точного совпадения нет, ответь честно!]"
+                    lines.append(tail_note)
+                return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено (осталось поисков в ходе: {rem_ws})."
 
             if name == "web_image_search":
                 data = await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))

@@ -27,7 +27,7 @@ EN_NEIGHBORS: dict[str, str] = {
 }
 
 SKIP_RE = re.compile(r"(```|`[^`]+`|https?://|www\.|t\.me/|@\w+|/[a-zA-Zа-яА-Я])", re.I)
-WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{4,}")
+WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{5,}")
 
 
 def _preserve_case(src: str, repl: str) -> str:
@@ -35,10 +35,10 @@ def _preserve_case(src: str, repl: str) -> str:
 
 
 def _corrupt_word(word: str) -> str:
-    if len(word) < 4:
+    if len(word) < 5:
         return word
-    idx = random.randint(1, len(word) - 1)
-    op = random.choice(("neighbor", "neighbor", "swap", "drop", "dup"))
+    idx = random.randint(1, len(word) - 2)
+    op = random.choice(("swap", "dup", "neighbor", "drop"))
     if op == "neighbor":
         ch = word[idx]
         neigh = RU_NEIGHBORS.get(ch.lower()) or EN_NEIGHBORS.get(ch.lower()) or ""
@@ -53,16 +53,20 @@ def _corrupt_word(word: str) -> str:
     return word
 
 
-def maybe_inject_human_typo(text: str, chance: float = 0.24) -> str:
-    """Apply at most 1 realistic keyboard typo on ~24% of casual short messages."""
+def maybe_inject_human_typo(text: str, chance: float = 0.07) -> str:
+    """Apply at most 1 subtle realistic keyboard typo on ~7% of casual short messages (never mangling names/ALLCAPS)."""
     raw = text or ""
-    if not raw or len(raw) > 220 or len(raw) < 12:
+    if not raw or len(raw) > 200 or len(raw) < 16:
         return raw
     if SKIP_RE.search(raw):
         return raw
     if random.random() > chance:
         return raw
-    matches = list(WORD_RE.finditer(raw))
+    matches = [
+        m for m in WORD_RE.finditer(raw)
+        if not m.group(0).isupper()
+        and (m.start() == 0 or not m.group(0)[0].isupper())
+    ]
     if not matches:
         return raw
     m = random.choice(matches)

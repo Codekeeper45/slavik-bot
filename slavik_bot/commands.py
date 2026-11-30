@@ -1827,7 +1827,12 @@ class CommandHandler:
                 if buf_b:
                     blocks.append("\n".join(buf_b))
                 try:
-                    scored, smeta = await self.llm.score_chat_chunks(blocks, question, model="gemini-decision-1")
+                    _aux_c = chat_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    _main_c = chat_row.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                    _fb_c = [m for i, m in enumerate([_aux_c, _main_c]) if m and m not in [_aux_c, _main_c][:i]]
+                    scored, smeta = await self.llm.score_chat_chunks(
+                        blocks, question, model="gemini-decision-1", fallback_models=_fb_c
+                    )
                     picked = sorted([idx for idx, p in scored if p >= 0.22][:5] or [idx for idx, _ in scored[:5]])
                     joined_log = "\n\n---\n\n".join(blocks[i] for i in picked)
                     scout_note = f" (отбор {len(picked)}/{len(blocks)} блоков через {smeta['model']})"

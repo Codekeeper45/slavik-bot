@@ -357,6 +357,29 @@ class SlavikSandboxAPI:
             topic_ids=topic_ids,
         )
 
+    def count_mentions(
+        self,
+        query: str = "",
+        *,
+        queries: Optional[list[str]] = None,
+        topic_ids: Any = "all",
+        sender: str = "",
+        max_scan: int = 3000,
+    ) -> dict[str, Any]:
+        """Fast exact mention counter across whole chat / all forum topics (returns total, per-sender top, per-topic top, samples)."""
+        return _rpc_call(
+            "count_mentions",
+            query=str(query or ""),
+            queries=queries,
+            topic_ids=topic_ids,
+            sender=str(sender or ""),
+            max_scan=int(max_scan),
+        )
+
+    def check_my_quota(self, target_user: str = "sender") -> str:
+        """Read-only check of remaining message/art limits for current sender (or target_user) and chat daily budget."""
+        return _rpc_call("check_my_quota", target_user=str(target_user or "sender"))
+
     def chat_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
         """Read surrounding real messages before & after #msg_id in this chat (survives deleted msg gaps, up to 30 each)."""
         return _rpc_call("chat_context", msg_id=int(msg_id), before=int(before), after=int(after))
@@ -1172,10 +1195,22 @@ class TavilySandboxClient:
 
 
 def _workspace_listing() -> list[str]:
+    out: list[str] = []
     try:
-        return sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:40]
+        out.extend(sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:35])
     except Exception:
-        return []
+        pass
+    chat_ws = Path("/chat_workspace")
+    try:
+        if chat_ws.is_dir():
+            for p in sorted(chat_ws.iterdir(), key=lambda x: x.name):
+                if not p.name.startswith("."):
+                    out.append(f"/chat_workspace/{p.name}")
+                    if len(out) >= 45:
+                        break
+    except Exception:
+        pass
+    return out
 
 
 def main() -> None:

@@ -824,13 +824,13 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
             client=rep_cli, db=db, llm=llm, memory=None, quotas=None, sender=rep_sender,
             art=None, fish=None, sandbox=None, settings=settings,
             chat=await db.get_chat(del_chat),
-            chat_id=del_chat, msg_id=200, sender_id=1000000001, sender_name="Owner", sender_username="owner", is_dm=False,
+            chat_id=del_chat, msg_id=205, sender_id=1000000001, sender_name="Owner", sender_username="owner", is_dm=False,
         )
         tex_del = ToolExecutor(tctx_del)
         # Send 2-bubble reply via reply_to_message (triggers both bubble #201 reply_to=200 AND bubble #202!)
         r_two = await tex_del._do_reply_to_message(message_id=200, text="Первый пузырь реплая || Второй пузырь продолжение")
         assert r_two["ok"] and r_two["sent_msg_ids"] == [201, 202], f"2-bubble reply failed: {r_two}"
-        assert tctx_del.replied_in_turn is True and tctx_del.replied_to_trigger_in_turn is True
+        assert tctx_del.replied_in_turn is True and tctx_del.replied_to_other_in_turn is True
         # BOTH bubbles MUST be saved in DB!
         assert await db.get_message_by_id(del_chat, 201) is not None, "Bubble #1 (reply!) was dropped from DB!"
         assert await db.get_message_by_id(del_chat, 202) is not None, "Bubble #2 was dropped from DB!"
@@ -853,7 +853,7 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
             client=rep_cli, db=db, llm=llm, memory=None, quotas=None, sender=rep_sender,
             art=None, fish=None, sandbox=None, settings=settings,
             chat=await db.get_chat(del_chat),
-            chat_id=del_chat, msg_id=300, sender_id=777, sender_name="User777", sender_username="u777", is_dm=False,
+            chat_id=del_chat, msg_id=305, sender_id=777, sender_name="User777", sender_username="u777", is_dm=False,
         )
         tex_u = ToolExecutor(tctx_u)
         r_u2 = await tex_u._do_reply_to_message(message_id=300, text="Ответ юзеру ч.1 || Ответ юзеру ч.2")
@@ -1278,7 +1278,7 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert any("Неизвестная подкоманда" in s and "model" in s for s in sent_cmd38), f"Missing subcommand help: {sent_cmd38}"
 
         # 25f. v3.9: chat_update (max 1 per turn, doesn't silence final answer), cute "(готово)" allowed while robotic meta-reports blocked, anti-slop rules
-        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Вот текст пасты"], replied_to_trigger=True, replied_in_turn=True) == ""
+        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Вот текст пасты"], replied_to_trigger=True, replied_in_turn=True) == "post_reply_to_trigger_dup"
         assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Вот текст пасты"], replied_to_other=True, replied_in_turn=True) == ""
         assert SlavikUserbot._should_suppress_post_reply("*Ответил Wayne реплаем на сообщение*", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"
         assert SlavikUserbot._should_suppress_post_reply("Ответ отправлен реплаем Николаю 🐋", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"

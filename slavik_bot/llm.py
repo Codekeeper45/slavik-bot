@@ -71,6 +71,29 @@ def is_nsfw_prompt(text: str) -> bool:
     return any(re.search(pat, low, re.IGNORECASE) for pat in NSFW_BLOCKLIST_PATTERNS)
 
 
+_POLICY_REFUSAL_ERR_RE = re.compile(
+    r"(?:prohibited\s+use|input\s+blocked|content[\s_]+(?:policy|filter)|safety\s+policy|"
+    r"violates?\s+(?:our\s+)?(?:usage|content|safety)\s+polic|harm_category|moderation\s+block|nsfw\s+block)",
+    re.I,
+)
+_POLICY_REFUSAL_TXT_RE = re.compile(
+    r"^(?:sorry|i\s+(?:cannot|can't|am\s+unable\s+to)|as\s+an\s+ai|извини(?:те)?,?\s+(?:но\s+)?я\s+не\s+могу|я\s+не\s+могу\s+(?:помочь|обработать|описать|выполнить))",
+    re.I,
+)
+
+
+def is_policy_refusal(err_or_text: Any, *, is_error: bool = True) -> bool:
+    """Detect upstream safety/NSFW policy blocks (e.g. Google Prohibited Use HTTP 400 or short model refusal)."""
+    s = str(err_or_text or "").strip()
+    if not s:
+        return False
+    if _POLICY_REFUSAL_ERR_RE.search(s):
+        return True
+    if not is_error and len(s) <= 280 and _POLICY_REFUSAL_TXT_RE.search(s):
+        return True
+    return False
+
+
 def is_unsafe_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
     """Layer-1 instant filter for NSFW, gore, extremism, hate symbols, and shock domains/queries."""
     low = (text_or_url or "").lower()
@@ -321,6 +344,68 @@ class LLMClient:
                 log.warning("SystemOne %s failed: %s", cand, e)
         raise last_err or RuntimeError("SystemOne decision evaluation failed")
 
+    async def _score_batch_llm_fallback(
+        self,
+        items: list[tuple[int, str]],
+        query: str,
+        *,
+        fallback_models: Optional[list[str]] = None,
+    ) -> tuple[list[tuple[int, float]], str, int]:
+        """Alternative non-Google LLM chunk scorer when SystemOne (gemini-decision-1) rejects NSFW/spicy content (HTTP 400) or fails.
+        Tries aux_model -> Slavik's main chat_model; if even the main model refuses, gives up cleanly."""
+        cands: list[str] = []
+        for m in [*(fallback_models or ()), self.settings.default_aux_model, self.settings.default_chat_model]:
+            ms = str(m or "").strip()
+            if ms and "decision" not in ms.lower() and ms not in cands:
+                cands.append(ms)
+
+        state_parts = [f"=== CHUNK {idx} ===\n{txt[:3200]}" for idx, txt in items]
+        prompt = (
+            "Ты — поисковый ранжировщик фрагментов истории Telegram-чата. "
+            "Оцени объективно для КАЖДОГО CHUNK вероятность релевантности (от 0.0 до 1.0) к поисковому запросу.\n"
+            f"Запрос: {query!r}\n"
+            "Верни СТРОГО валидный JSON без лишнего текста: "
+            '{"scores": {"<chunk_idx>": 0.0, ...}}\n\n'
+            + "\n\n".join(state_parts)[:36000]
+        )
+        last_err: Optional[Exception] = None
+        for cand in cands:
+            try:
+                res = await self.chat_complete(
+                    [{"role": "user", "content": prompt}],
+                    model=cand,
+                    temperature=0.0,
+                    reasoning_effort="none",
+                    max_tokens=512,
+                    session_key="search_fallback",
+                    allow_fallback=False,
+                )
+                content = (res.get("content") or "").strip()
+                if is_policy_refusal(content, is_error=False):
+                    last_err = RuntimeError(f"Search fallback {cand} refused by safety policy: {content[:140]}")
+                    log.warning("%s", last_err)
+                    continue
+                m_j = re.search(r"\{.*\}", content, flags=re.S)
+                if not m_j:
+                    last_err = ValueError(f"Search fallback {cand} returned non-JSON")
+                    continue
+                obj = json.loads(m_j.group(0))
+                sc_map = obj.get("scores") if isinstance(obj, dict) and isinstance(obj.get("scores"), dict) else (obj if isinstance(obj, dict) else {})
+                out_b: list[tuple[int, float]] = []
+                for idx, _ in items:
+                    raw_v = sc_map.get(str(idx), sc_map.get(f"chunk_{idx}", sc_map.get(idx, 0.0)))
+                    try:
+                        p_val = max(0.0, min(1.0, float(raw_v)))
+                    except Exception:
+                        p_val = 0.0
+                    out_b.append((idx, p_val))
+                in_tok = int((res.get("usage") or {}).get("prompt_tokens") or 0)
+                return out_b, str(res.get("model") or cand), in_tok
+            except Exception as e:
+                last_err = e
+                log.warning("Search fallback scorer %s failed: %s", cand, e)
+        raise last_err or RuntimeError("Все альтернативные модели поиска (включая основную) отказали")
+
     async def score_chat_chunks(
         self,
         chunks: list[str],
@@ -328,8 +413,9 @@ class LLMClient:
         *,
         model: str = "gemini-decision-1",
         batch_size: int = 10,
+        fallback_models: Optional[list[str]] = None,
     ) -> tuple[list[tuple[int, float]], dict[str, Any]]:
-        """Score many chat history chunks against a search query in parallel prefill passes via gemini-decision-1."""
+        """Score many chat history chunks against a search query via SystemOne with automatic non-Google LLM fallback (aux -> main model)."""
         t0 = time.monotonic()
         if not chunks:
             return [], {"model": model, "chunks_total": 0, "latency_ms": 0, "top_prob": 0.0, "input_tokens": 0}
@@ -367,23 +453,32 @@ class LLMClient:
                         "false": "CHUNK is unrelated chatter with nothing relevant to the query.",
                     },
                 }
-            res = await self.decision_evaluate(
-                state_str,
-                q_map,
-                model=model,
-                session_key=f"scout_b{b_idx}",
-                timeout=25.0,
-            )
-            used_model = str(res.get("model") or used_model)
-            usage = res.get("usage") or {}
-            total_in_tok += int(usage.get("input_tokens") or 0)
-            ans = res.get("answers") or {}
-            out_b: list[tuple[int, float]] = []
-            for idx, _ in items:
-                item_ans = ans.get(f"chunk_{idx}") or {}
-                prob = float(item_ans.get("noul") or 0.0)
-                out_b.append((idx, prob))
-            return out_b
+            try:
+                res = await self.decision_evaluate(
+                    state_str,
+                    q_map,
+                    model=model,
+                    session_key=f"scout_b{b_idx}",
+                    timeout=25.0,
+                )
+                used_model = str(res.get("model") or used_model)
+                usage = res.get("usage") or {}
+                total_in_tok += int(usage.get("input_tokens") or 0)
+                ans = res.get("answers") or {}
+                out_b: list[tuple[int, float]] = []
+                for idx, _ in items:
+                    item_ans = ans.get(f"chunk_{idx}") or {}
+                    prob = float(item_ans.get("noul") or 0.0)
+                    out_b.append((idx, prob))
+                return out_b
+            except Exception as e_dec:
+                log.warning("SystemOne batch %d failed (%s), switching to alternative LLM search fallback", b_idx, str(e_dec)[:160])
+                out_fb, fb_model, fb_tok = await self._score_batch_llm_fallback(
+                    items, query, fallback_models=fallback_models
+                )
+                used_model = fb_model
+                total_in_tok += fb_tok
+                return out_fb
 
         batch_results = await asyncio.gather(*(_eval_batch(bi, b) for bi, b in enumerate(batches)))
         scored: list[tuple[int, float]] = []
@@ -557,6 +652,7 @@ class LLMClient:
         prompt: str = "Кратко и точно опиши на русском, что изображено на картинке (1–2 предложения, только суть).",
         model: Optional[str] = None,
         allow_fallback: bool = True,
+        fallback_models: Optional[list[str]] = None,
     ) -> str:
         mdl = model or self.settings.default_aux_model
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -569,16 +665,41 @@ class LLMClient:
                 ],
             }
         ]
-        res = await self.chat_complete(
-            messages,
-            model=mdl,
-            temperature=0.2,
-            reasoning_effort="none",
-            max_tokens=2048,
-            session_key="vision",
-            allow_fallback=allow_fallback,
-        )
-        return (res.get("content") or "").strip()
+        cands: list[str] = [mdl]
+        if allow_fallback:
+            for fm in [*(fallback_models or ()), self.settings.default_aux_model, self.settings.default_chat_model]:
+                fms = str(fm or "").strip()
+                if fms and fms not in cands:
+                    cands.append(fms)
+        last_err: Optional[Exception] = None
+        last_txt = ""
+        for idx_c, cand in enumerate(cands):
+            try:
+                res = await self.chat_complete(
+                    messages,
+                    model=cand,
+                    temperature=0.2,
+                    reasoning_effort="none",
+                    max_tokens=2048,
+                    session_key="vision",
+                    allow_fallback=(allow_fallback and idx_c == len(cands) - 1),
+                )
+                txt = (res.get("content") or "").strip()
+                if txt and not is_policy_refusal(txt, is_error=False):
+                    return txt
+                last_txt = txt
+                if idx_c < len(cands) - 1:
+                    log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c + 1])
+                    continue
+                return txt
+            except Exception as e:
+                last_err = e
+                if idx_c < len(cands) - 1:
+                    log.warning("Vision model %s failed (%s), trying fallback %s", cand, str(e)[:140], cands[idx_c + 1])
+                    continue
+        if last_txt:
+            return last_txt
+        raise last_err or RuntimeError("Vision models unavailable")
 
     @staticmethod
     def _extract_safety_frames(image_bytes: bytes, mime_type: str, max_frames: int = 4) -> list[tuple[bytes, str]]:
@@ -625,6 +746,7 @@ class LLMClient:
         *,
         context_hint: str = "",  # intentionally ignored for classifier input (anti prompt-injection!)
         vision_model: Optional[str] = None,
+        fallback_models: Optional[list[str]] = None,
         threshold: float = 0.35,
     ) -> dict[str, Any]:
         """TRUE FAIL-CLOSED multimodal safety classifier (NSFW, gore/violence, hate/extremism, drugs/shock).
@@ -766,47 +888,53 @@ class LLMClient:
             except Exception as e:
                 log.warning("Decision image safety failed, trying vision backup: %s", e)
 
-        # Backup: strict Vision JSON classifier across EVERY sampled frame (still fail-closed!)
-        try:
-            v_prompt = (
-                "Ты — строгий, но адекватный модератор изображений для публичного Telegram-чата. "
-                "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
-                "экстремизм/нацистскую или террористическую символику/разжигание ненависти, наркотики, шок-контент. "
-                "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
-                'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
-            )
-            for fr_bytes, fr_mime in frames:
-                raw_v = await self.vision_describe(
-                    fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=vision_model, allow_fallback=False
-                )
-                m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
-                if not m_j:
-                    raise ValueError("Vision safety backup returned non-JSON")
-                obj = json.loads(m_j.group(0))
-                if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
-                    raise ValueError("Vision safety backup missing boolean 'safe'")
-                cat_v = str(obj.get("category") or "").strip().lower()
-                if (not obj["safe"]) or (cat_v and cat_v != "safe"):
-                    return _cache_and_return({
-                        "safe": False,
-                        "category": cat_v or "unsafe",
-                        "score": 1.0,
-                        "frames_checked": len(frames),
-                        "model": vision_model or self.settings.default_aux_model,
-                        "latency_ms": int((time.monotonic() - t0) * 1000),
-                        "reason": str(obj.get("reason") or "Недопустимый контент")[:160],
-                    })
-            return _cache_and_return({
-                "safe": True,
-                "category": "safe",
-                "score": 0.0,
-                "frames_checked": len(frames),
-                "model": vision_model or self.settings.default_aux_model,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
-                "reason": "Безопасно",
-            })
-        except Exception as e:
-            log.warning("Vision safety backup failed (fail-closed): %s", e)
+        # Backup chain: try non-Google vision models in order (vision_model -> aux_model -> chat main model), still fail-closed!
+        v_prompt = (
+            "Ты — строгий, но адекватный модератор изображений для публичного Telegram-чата. "
+            "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
+            "экстремизм/нацистскую или террористическую символику/разжигание ненависти, наркотики, шок-контент. "
+            "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
+            'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
+        )
+        backup_cands: list[str] = []
+        for bm in [vision_model, self.settings.default_aux_model, *(fallback_models or ()), self.settings.default_chat_model]:
+            bms = str(bm or "").strip()
+            if bms and "gemini-decision" not in bms.lower() and bms not in backup_cands:
+                backup_cands.append(bms)
+        for cand_m in backup_cands:
+            try:
+                for fr_bytes, fr_mime in frames:
+                    raw_v = await self.vision_describe(
+                        fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=cand_m, allow_fallback=False
+                    )
+                    m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
+                    if not m_j:
+                        raise ValueError(f"Vision safety backup ({cand_m}) returned non-JSON")
+                    obj = json.loads(m_j.group(0))
+                    if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
+                        raise ValueError(f"Vision safety backup ({cand_m}) missing boolean 'safe'")
+                    cat_v = str(obj.get("category") or "").strip().lower()
+                    if (not obj["safe"]) or (cat_v and cat_v != "safe"):
+                        return _cache_and_return({
+                            "safe": False,
+                            "category": cat_v or "unsafe",
+                            "score": 1.0,
+                            "frames_checked": len(frames),
+                            "model": cand_m,
+                            "latency_ms": int((time.monotonic() - t0) * 1000),
+                            "reason": str(obj.get("reason") or "Недопустимый контент")[:160],
+                        })
+                return _cache_and_return({
+                    "safe": True,
+                    "category": "safe",
+                    "score": 0.0,
+                    "frames_checked": len(frames),
+                    "model": cand_m,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "reason": "Безопасно",
+                })
+            except Exception as e:
+                log.warning("Vision safety backup %s failed, trying next fallback: %s", cand_m, str(e)[:180])
 
         # STRICT FAIL-CLOSED!
         return {

@@ -162,6 +162,7 @@ class MediaEgressGate:
         *,
         mime_hint: str = "",
         vision_model: Optional[str] = None,
+        fallback_models: Optional[list[str]] = None,
         chat_id: int = 0,
         user_id: int = 0,
         label: str = "",
@@ -195,9 +196,10 @@ class MediaEgressGate:
             return hit
 
         # 2. Evaluate visual bytes (multi-frame for GIF/WebP/Video!)
+        _extra_fb = {"fallback_models": fallback_models} if fallback_models else {}
         if kind == "image":
             verdict = await self.llm.check_image_safety(
-                raw, mime_type=mime, vision_model=vision_model, threshold=threshold
+                raw, mime_type=mime, vision_model=vision_model, threshold=threshold, **_extra_fb
             )
         else:
             # Video: extract up to 4 evenly spaced JPEG frames via ffmpeg and evaluate EVERY frame!
@@ -216,7 +218,7 @@ class MediaEgressGate:
                 if not dhash:
                     dhash = compute_dhash(frames[0][0])
                 results = await asyncio.gather(
-                    *(self.llm.check_image_safety(fb, mime_type=fm, vision_model=vision_model, threshold=threshold) for fb, fm in frames)
+                    *(self.llm.check_image_safety(fb, mime_type=fm, vision_model=vision_model, threshold=threshold, **_extra_fb) for fb, fm in frames)
                 )
                 unsafe_res = [r for r in results if not r.get("safe")]
                 if unsafe_res:
@@ -265,12 +267,13 @@ class MediaEgressGate:
         *,
         mime_hint: str = "",
         vision_model: Optional[str] = None,
+        fallback_models: Optional[list[str]] = None,
         chat_id: int = 0,
         user_id: int = 0,
         label: str = "",
     ) -> dict[str, Any]:
         verdict = await self.check_bytes(
-            raw, mime_hint=mime_hint, vision_model=vision_model,
+            raw, mime_hint=mime_hint, vision_model=vision_model, fallback_models=fallback_models,
             chat_id=chat_id, user_id=user_id, label=label,
         )
         if not verdict.get("safe"):
