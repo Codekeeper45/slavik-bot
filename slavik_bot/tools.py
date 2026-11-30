@@ -211,7 +211,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_topics/chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/chat_admins/find_chat_references (поддерживают topic_ids=[...]|'all' для разделов сверхгрупп!), "
                 "download_chat_media/download_avatar/fetch_file, generate_image/vision/llm/transcribe_audio, "
                 "make_sticker_webp/video_to_gif/show/send_photo/send_album/send_file/send_sticker_file/send_poll/send_dice/reply_to_message/send_voice, "
-                "web_search/web_extract/web_crawl/web_map/tavily_api/tavily.*/pinterest_search/pinterest_board/fetch_url, read_skill(name)/list_skills()/help_api(). "
+                "web_search/web_extract/web_crawl/web_map/tavily_api/tavily.*/pinterest_search/pinterest_board/fetch_url, clean_plot_label/read_skill/list_skills/help_api. "
                 "Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace', FONT_BOLD. Лимит: до 4 отправок медиа за ход."
             ),
             "parameters": {
@@ -1042,6 +1042,7 @@ class ToolContext:
     show_sends_in_turn: int = 0
     get_tool_result_reads: dict[str, list[int]] = field(default_factory=dict)
     last_voice_id_in_turn: str = ""
+    tg_history_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     web_searches_in_turn: int = 0
     web_search_queries_in_turn: list[str] = field(default_factory=list)
     reply_calls_in_turn: int = 0
@@ -4848,10 +4849,15 @@ class ToolExecutor:
             mid_f = int(args.get("min_id") or 0)
             rev = bool(args.get("reverse", False))
             snd = str(args.get("sender") or "").strip()
+            ckey = json.dumps(["chat_recent", lim, off, mid_f, rev, snd, args.get("topic_ids")], ensure_ascii=False, sort_keys=True, default=str)
+            if ckey in c.tg_history_cache:
+                return [dict(r) for r in c.tg_history_cache[ckey]]
             rows, _ = await self._fetch_tg_history(
                 period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
                 topic_ids=args.get("topic_ids"),
             )
+            if rows and len(c.tg_history_cache) < 6:
+                c.tg_history_cache[ckey] = [dict(r) for r in rows]
             return rows
 
         if method == "chat_oldest":
@@ -4876,11 +4882,16 @@ class ToolExecutor:
             mid_f = int(args.get("min_id") or 0)
             rev = bool(args.get("reverse", False))
             snd = str(args.get("sender") or "").strip()
+            ckey = json.dumps(["chat_history_by_date", per, df, dt_, lim, off, mid_f, rev, snd, args.get("topic_ids")], ensure_ascii=False, sort_keys=True, default=str)
+            if ckey in c.tg_history_cache:
+                return [dict(r) for r in c.tg_history_cache[ckey]]
             rows, _ = await self._fetch_tg_history(
                 period=per, date_from=df, date_to=dt_, limit=lim,
                 offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
                 topic_ids=args.get("topic_ids"),
             )
+            if rows and len(c.tg_history_cache) < 6:
+                c.tg_history_cache[ckey] = [dict(r) for r in rows]
             return rows
 
         if method == "chat_get_message":

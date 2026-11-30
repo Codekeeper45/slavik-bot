@@ -80,7 +80,7 @@ log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
 MAX_TOOL_STEPS = 50
-MAX_TURN_WALL_SEC = 240.0
+MAX_TURN_WALL_SEC = 300.0
 MAX_AUDIO_BYTES = 4_000_000
 MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
@@ -667,7 +667,7 @@ class SlavikUserbot:
         if not low or len(low) < 6:
             return ""
         rules = (
-            (r"\b(график\w*|диаграмм\w*|статистик\w*|активност\w*|флудер\w*|облако\s+слов|чарт\w*|аналитик\w*\s+чат\w*|сколько\s+сообщений)\b",
+            (r"\b(график\w*|диаграмм\w*|статистик\w*|стат[уы]|гонк\w*\s+лидеров|активност\w*|флудер\w*|облако\s+слов|чарт\w*|аналитик\w*\s+чат\w*|сколько\s+сообщений)\b",
              "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('chat_analytics')` (графики/статистика чата: matplotlib + chat_recent)."),
             (r"\b(демотиватор\w*|коллаж\w*|подпись\s+на\s+(?:фот\w*|картинк\w*)|наложи\s+текст|мем\s+из\s+(?:фот\w*|ав\w*)|склей\s+ав\w*)\b",
              "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('memes_and_collages')` (мемы, демотиваторы и коллажи из аватарок: Pillow + FONT_BOLD)."),
@@ -888,7 +888,16 @@ class SlavikUserbot:
                 return
 
             dh = compute_dhash(raw)
-            if not dh or await self.db.find_media_by_dhash(chat_id, dh):
+            if not dh:
+                return
+            dup_item = await self.db.find_media_by_dhash(chat_id, dh)
+            if dup_item:
+                dup_desc = str(dup_item.get("vision_desc") or "").strip()
+                if dup_desc:
+                    try:
+                        await self.db.update_message_media_desc(chat_id, int(msg.id), dup_desc[:500])
+                    except Exception:
+                        pass
                 return
 
             # Fail-closed NSFW safety gate BEFORE saving into gallery!
@@ -969,6 +978,11 @@ class SlavikUserbot:
                 source_kind=("auto_sticker" if is_sticker else "auto_photo"),
                 sender_name=sender_name,
             )
+            if desc:
+                try:
+                    await self.db.update_message_media_desc(chat_id, int(msg.id), desc[:500])
+                except Exception:
+                    pass
             if vid:
                 await self.vec_mem.index_items([{
                     "chat_id": chat_id,
@@ -1907,6 +1921,24 @@ class SlavikUserbot:
         if reply_to_id:
             tgt = tgt_for_recall or await self.db.get_message_by_id(chat_id, int(reply_to_id))
             if tgt:
+                _tgt_mt = str(tgt.get("media_type") or "").strip().lower()
+                _tgt_md = str(tgt.get("media_desc") or "").strip()
+                if _tgt_mt in ("фото", "картинка-файл", "стикер", "photo", "sticker") and (
+                    not _tgt_md or _tgt_md.startswith("эмодзи ") or len(_tgt_md) < 18
+                ):
+                    try:
+                        _v_desc = await self.db.get_vault_desc_by_msg_id(chat_id, int(reply_to_id))
+                        if not _v_desc and self.client is not None:
+                            _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id))
+                            if _r_msg and getattr(_r_msg, "media", None):
+                                _, _v_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=10.0)
+                                _v_desc = (_v_desc or "").strip()
+                        if _v_desc and not _v_desc.startswith("эмодзи "):
+                            tgt = dict(tgt)
+                            tgt["media_desc"] = _v_desc[:500]
+                            await self.db.update_message_media_desc(chat_id, int(reply_to_id), _v_desc[:500])
+                    except Exception as _ve:
+                        log.debug("On-demand reply vision skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ve)
                 who = "тебе (Славику)" if tgt.get("is_bot") else (tgt.get("sender_name") or "участнику")
                 media = f" [{tgt.get('media_type')}: {tgt.get('media_desc')}]" if tgt.get("media_desc") else (
                     f" [{tgt.get('media_type')}]" if tgt.get("media_type") else ""
@@ -2053,7 +2085,7 @@ class SlavikUserbot:
                 if last_step and tool_names:
                     messages.append({
                         "role": "user",
-                        "content": "Инструменты на этом шаге отключены. НЕ пиши никаких тегов вызова функций/XML/DSML — сразу дай короткий живой ответ по уже собранным данным.",
+                        "content": "Инструменты на этом шаге отключены (лимит времени/шагов хода исчерпан). НЕ пиши никаких тегов вызова функций/XML/DSML и НЕ обещай «ща дожму / ща кину позже» (после этого ответа ход завершится). Коротко и честно ответь по тому, что реально успел сделать.",
                     })
                 # Smart res#N handle compaction (Claude #5 + M4): keep last 4 tool results intact, compact older ones with res#N pointers
                 tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
@@ -2203,9 +2235,10 @@ class SlavikUserbot:
                         return item["parse_err"], 0, False
                     tc_t0 = time.monotonic()
                     try:
-                        out_val = str(await asyncio.wait_for(executor.execute(item["fn"], item["parsed_args"]), timeout=120.0))
+                        _tc_to = 150.0 if item["fn"] == "python_repl" else 120.0
+                        out_val = str(await asyncio.wait_for(executor.execute(item["fn"], item["parsed_args"]), timeout=_tc_to))
                     except asyncio.TimeoutError:
-                        out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения (120с)."
+                        out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения ({int(_tc_to)}с)."
                     except Exception as te:
                         log.warning("Tool %s unexpected crash: %s", item["fn"], te)
                         out_val = f"Ошибка инструмента {item['fn']}: {type(te).__name__}: {str(te)[:200]}"
@@ -2315,6 +2348,12 @@ class SlavikUserbot:
                         rk = f"res#{res_counter}"
                         tctx.tool_results[rk] = out_s
                         tool_msg_handles[msg_idx] = rk
+                    _rem_turn = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
+                    if fn == "python_repl" and not tctx.sent_media_in_turn and 0 < _rem_turn <= 65.0:
+                        out_s = (
+                            out_s
+                            + f"\n[⏱ До лимита времени хода осталось ~{int(_rem_turn)}с — если файл/график/гифка уже готовы, отправь их прямо сейчас через send_file/send_photo!]"
+                        )
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # Auto live progress heartbeat on long multi-step turns (>= 10s & >= 2 steps) if Slavik hasn't posted a status yet
                 if (

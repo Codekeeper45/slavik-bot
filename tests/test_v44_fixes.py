@@ -367,6 +367,69 @@ print("CHART2_OK")
     assert m_ack is not None, "post_voice_meta_ack regex did not match #12647 case!"
     print("[PASS] 7. max_burst_override 3500-char budget + tg_client owner inflight/compactor/voice-ack guards")
 
+    # ── 8. v4.6: in-turn chat_recent / chat_history_by_date cache, 90s/300s budgets, deadline warning, skill hint priority ──
+    from slavik_bot.sandbox_repl import DEFAULT_EXEC_TIMEOUT_SEC
+    from slavik_bot.tg_client import MAX_TURN_WALL_SEC
+    from slavik_bot.tools import TOOL_SCHEMAS
+    assert DEFAULT_EXEC_TIMEOUT_SEC == 90.0, f"Unexpected exec timeout: {DEFAULT_EXEC_TIMEOUT_SEC}"
+    assert MAX_TURN_WALL_SEC == 300.0, f"Unexpected turn wall sec: {MAX_TURN_WALL_SEC}"
+    py_schema = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "python_repl")
+    assert "clean_plot_label" in py_schema["function"]["description"]
+    assert "До лимита времени хода осталось" in tg_src and "НЕ обещай" in tg_src
+
+    # Skill hint priority: "стату ввиде гифки" -> chat_analytics (not video_and_stickers!)
+    h_stat = SlavikUserbot._match_skill_hint("славик сделай также как мурка стату ввиде гифки")
+    assert "chat_analytics" in h_stat, f"Expected chat_analytics hint for GIF stats, got: {h_stat!r}"
+    h_vid = SlavikUserbot._match_skill_hint("славик сделай гифку из кружка с субтитрами")
+    assert "video_and_stickers" in h_vid, f"Expected video_and_stickers hint for circle GIF, got: {h_vid!r}"
+
+    # In-turn history cache stops FloodWait on repeated chat_recent / chat_history_by_date retries
+    fetch_calls = []
+    async def _fake_fetch(**kw):
+        fetch_calls.append(dict(kw))
+        return ([{"msg_id": 1, "text": "hi", "sender_name": "Owner"}], "recent")
+
+    ex._fetch_tg_history = _fake_fetch
+    r_c1 = await ex._sandbox_rpc("chat_recent", {"limit": 2000})
+    r_c1[0]["text"] = "MUTATED"
+    r_c2 = await ex._sandbox_rpc("chat_recent", {"limit": 2000})
+    assert len(fetch_calls) == 1, f"chat_recent was not cached in turn: {len(fetch_calls)}"
+    assert r_c2[0]["text"] == "hi", "Shallow copy failed: caller mutation leaked into cache!"
+    await ex._sandbox_rpc("chat_recent", {"limit": 500})
+    assert len(fetch_calls) == 2, f"Different limit should fetch fresh: {len(fetch_calls)}"
+    await ex._sandbox_rpc("chat_history_by_date", {"date_from": "2026-11-30", "max_messages": 2000})
+    await ex._sandbox_rpc("chat_history_by_date", {"date_from": "2026-11-30", "max_messages": 2000})
+    assert len(fetch_calls) == 3, f"chat_history_by_date was not cached in turn: {len(fetch_calls)}"
+    print("[PASS] 8. v4.6 in-turn history cache, 90s/300s budgets, deadline warning, and GIF-stats skill hint")
+
+    # ── 9. v4.6 (#739429): DB media_desc sync, dHash dedup desc back-prop, reply on-demand Vision, explicit art ref isolation ──
+    await db.save_message(
+        chat_id=chat_id, msg_id=739423, sender_id=1000001169,
+        sender_name="Luchnik", sender_username="member14",
+        reply_to_msg_id=None, text="", media_type="стикер",
+        media_desc="эмодзи 👍", is_bot=False, thread_id=0,
+    )
+    await db.save_media_item(
+        chat_id=chat_id, source_msg_id=739423, media_kind="sticker",
+        title="Стикер Сюся", tags="стикер, Luchnik", note="",
+        vision_desc="Полосатый котёнок с широко раскрытыми глазами и надписью СЮСЯ",
+        file_path=str(tmp / "fake.webp"), mime_type="image/webp",
+        added_by=1000001169, dhash="abcdef0123456789",
+        source_kind="auto_sticker", sender_name="Luchnik",
+    )
+    vd = await db.get_vault_desc_by_msg_id(chat_id, 739423)
+    assert "СЮСЯ" in vd, f"get_vault_desc_by_msg_id failed: {vd!r}"
+    await db.update_message_media_desc(chat_id, 739423, vd)
+    row_upd = await db.get_message_by_id(chat_id, 739423)
+    assert row_upd and "СЮСЯ" in (row_upd.get("media_desc") or ""), f"update_message_media_desc failed: {row_upd}"
+
+    from slavik_bot.art_pipeline import ArtPipeline
+    art_src = inspect.getsource(ArtPipeline)
+    assert "has_explicit_visual_ref" in art_src and "if not has_explicit_visual_ref and len(ref_images) < 5:" in art_src
+    assert "dup_item = await self.db.find_media_by_dhash" in tg_src
+    assert "get_vault_desc_by_msg_id" in tg_src
+    print("[PASS] 9. v4.6 reply on-demand Vision, dHash media_desc back-prop, and explicit art-ref auto-gallery isolation")
+
 
 async def _run_all() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -377,7 +440,7 @@ async def _run_all() -> None:
             await _run_tests(tmp, db)
         finally:
             await db.close()
-    print("\nALL 7/7 v4.4 REGRESSION TESTS PASSED!")
+    print("\nALL 9/9 v4.4+v4.6 REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":
