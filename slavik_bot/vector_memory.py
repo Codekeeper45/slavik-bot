@@ -74,24 +74,48 @@ class HybridVectorMemory:
         if not clean:
             return 0
 
+        if self.db.conn is None:
+            return 0
+        # Skip redundant re-embedding & DB writes when (chat_id, kind, ref_id) text + vector are already up to date
+        need_embed_idx: list[int] = []
+        skip_upsert: set[int] = set()
+        for idx, it in enumerate(clean):
+            cur = await self.db.conn.execute(
+                "SELECT text, author, thread_id, vec FROM vec_index WHERE chat_id = ? AND kind = ? AND ref_id = ?",
+                (it["chat_id"], it["kind"], it["ref_id"]),
+            )
+            ex = await cur.fetchone()
+            if ex is not None and str(ex["text"] or "") == it["text"] and ex["vec"] is not None:
+                if str(ex["author"] or "") == it["author"] and int(ex["thread_id"] or 0) == it["thread_id"]:
+                    skip_upsert.add(idx)
+                continue
+            need_embed_idx.append(idx)
+
         blobs: list[Optional[bytes]] = [None] * len(clean)
-        if compute_embeddings and self.llm.settings.opencode_go_api_key:
-            # Embed in batches of 32 for high throughput
-            for i in range(0, len(clean), 32):
-                batch = clean[i : i + 32]
-                texts = [f"{b['author']}: {b['text']}" if b["author"] else b["text"] for b in batch]
+        if compute_embeddings and need_embed_idx and self.llm.settings.opencode_go_api_key:
+            # Embed only new/changed items in batches of 32
+            for i in range(0, len(need_embed_idx), 32):
+                sub_idxs = need_embed_idx[i : i + 32]
+                texts = [
+                    f"{clean[k]['author']}: {clean[k]['text']}" if clean[k]["author"] else clean[k]["text"]
+                    for k in sub_idxs
+                ]
                 try:
                     vecs = await self.llm.embed_texts(texts, dimensions=EMBED_DIM)
-                    for j, v in enumerate(vecs):
+                    for k_idx, v in zip(sub_idxs, vecs):
                         if v:
-                            blobs[i + j] = _vec_to_blob(v, dim=EMBED_DIM)
+                            blobs[k_idx] = _vec_to_blob(v, dim=EMBED_DIM)
                 except Exception as e:
                     log.debug("Embedding batch failed (FTS5 still indexed): %s", e)
 
         saved = 0
         async with self._index_lock:
-            for it, blob in zip(clean, blobs):
-                await self.db.upsert_vec_item(
+            if self.db.conn is None:
+                return 0
+            for idx, (it, blob) in enumerate(zip(clean, blobs)):
+                if idx in skip_upsert:
+                    continue
+                vid = await self.db.upsert_vec_item(
                     chat_id=it["chat_id"],
                     thread_id=it["thread_id"],
                     kind=it["kind"],
@@ -103,8 +127,10 @@ class HybridVectorMemory:
                     dim=EMBED_DIM if blob else 0,
                     commit=False,
                 )
-                saved += 1
-            await self.db.conn.commit()
+                if vid:
+                    saved += 1
+            if self.db.conn is not None:
+                await self.db.conn.commit()
         return saved
 
     async def index_single_message(
@@ -193,7 +219,60 @@ class HybridVectorMemory:
             }
             for l in lore
         ])
-        return {"messages": n_msg, "palace": n_pal, "vault": n_v, "lore": n_l}
+        exps = await self.db.list_active_experiences(chat_id=chat_id, include_global=False, limit=120)
+        n_e = await self.index_items([
+            {
+                "chat_id": chat_id,
+                "thread_id": 0,
+                "kind": "experience",
+                "ref_id": int(e["id"]),
+                "ts": float(e.get("created_at") or 0),
+                "author": f"опыт/{e.get('episode_type', 'social')}",
+                "text": f"{e.get('lesson', '')} {e.get('situation', '')} {' '.join(e.get('people') or [])}".strip(),
+            }
+            for e in exps if e.get("id")
+        ])
+        return {"messages": n_msg, "palace": n_pal, "vault": n_v, "lore": n_l, "experience": n_e}
+
+    async def index_experience(self, exp: dict[str, Any]) -> None:
+        if not exp or not exp.get("id"):
+            return
+        await self.index_items([{
+            "chat_id": int(exp.get("chat_id") or 0),
+            "thread_id": 0,
+            "kind": "experience",
+            "ref_id": int(exp["id"]),
+            "ts": float(exp.get("created_at") or time.time()),
+            "author": f"опыт/{exp.get('episode_type', 'social')}",
+            "text": f"{exp.get('lesson', '')} {exp.get('situation', '')} {' '.join(exp.get('people') or [])}".strip(),
+        }])
+
+    async def recall_experiences(
+        self, chat_id: int, query: str, *, limit: int = 2
+    ) -> list[dict[str, Any]]:
+        """Semantically retrieve up to `limit` chat-local past episodes/lessons relevant to query."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        try:
+            res = await self.hybrid_search(
+                int(chat_id), q, kinds=["experience"], thread_id=None, limit=max(4, limit * 2), use_rerank=False
+            )
+            hits = res.get("hits") or []
+            out: list[dict[str, Any]] = []
+            for h in hits:
+                eid = int(h.get("ref_id") or 0)
+                if not eid:
+                    continue
+                row = await self.db.get_experience_by_id(eid)
+                if row and int(row.get("active") or 0) == 1:
+                    out.append(row)
+                    if len(out) >= limit:
+                        break
+            return out
+        except Exception as e:
+            log.debug("recall_experiences skipped: %s", e)
+            return []
 
     async def hybrid_search(
         self,

@@ -21,12 +21,12 @@ from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, re
 log = logging.getLogger("slavik.llm")
 
 FALLBACK_CHAT_MODELS = (
-    "opencode-go/deepseek-v4.1-flash",
-    "opencode-go/glm-5.3-flash",
-    "opencode-go/gpt-6-luna",
     "gpt-6.2-sol",
+    "opencode-go/qwen4-max",
+    "gpt-5.6-sol",
+    "gpt-6-sol",
+    "opencode-go/deepseek-v4.1-flash",
     "gpt-6-luna",
-    "grok-4.6",
 )
 
 NSFW_BLOCKLIST_PATTERNS = [
@@ -148,22 +148,37 @@ _XML_TOOL_CALL_RE = re.compile(
 )
 
 
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Return character spans covered by fenced ```...``` blocks or inline `...` code."""
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"```[\s\S]*?```|`[^`\n]+`", text):
+        spans.append((m.start(), m.end()))
+    return spans
+
+
+def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in spans)
+
+
 def salvage_inline_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]]:
-    """Recover raw DSML / <tool_call> blocks emitted into text content when upstream parser misses them."""
+    """Recover raw DSML / <tool_call> blocks emitted into text content when upstream parser misses them.
+    NEVER executes examples inside markdown code fences/backticks or explanatory prose!"""
     if not content:
         return "", []
     found: list[dict[str, Any]] = []
     cleaned = content
+    code_spans = _code_spans(content)
 
     if "DSML" in content:
         for m_inv in _DSML_INVOKE_RE.finditer(content):
+            if _inside_spans(m_inv.start(), code_spans):
+                continue
             fn_name = m_inv.group(1).strip()
             body = m_inv.group(2)
             args_dict: dict[str, Any] = {}
             for m_p in _DSML_PARAM_RE.finditer(body):
                 pname = m_p.group(1).strip()
                 pval_raw = m_p.group(2)
-                # Try JSON decode for lists/ints/bools unless string="true"
                 if 'string="true"' in m_p.group(0) or "string='true'" in m_p.group(0):
                     args_dict[pname] = pval_raw
                 else:
@@ -177,27 +192,37 @@ def salvage_inline_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]]:
                     "type": "function",
                     "function": {"name": fn_name, "arguments": json.dumps(args_dict, ensure_ascii=False)},
                 })
-        cleaned = _DSML_BLOCK_RE.sub("", cleaned)
-        cleaned = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", cleaned, flags=re.I)
+        if found:
+            cleaned = _DSML_BLOCK_RE.sub("", cleaned)
+            cleaned = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", cleaned, flags=re.I)
 
     if not found and ("<tool_call>" in content or "<function_call>" in content):
-        for m_tc in _XML_TOOL_CALL_RE.finditer(content):
-            try:
-                obj = json.loads(m_tc.group(1))
-                fn = obj.get("name") or (obj.get("function") or {}).get("name")
-                ar = obj.get("arguments") or (obj.get("function") or {}).get("arguments") or {}
-                if fn:
-                    found.append({
-                        "id": f"xml_{uuid.uuid4().hex[:10]}",
-                        "type": "function",
-                        "function": {
-                            "name": str(fn),
-                            "arguments": ar if isinstance(ar, str) else json.dumps(ar, ensure_ascii=False),
-                        },
-                    })
-            except Exception:
-                continue
-        cleaned = _XML_TOOL_CALL_RE.sub("", cleaned)
+        matches = [m for m in _XML_TOOL_CALL_RE.finditer(content) if not _inside_spans(m.start(), code_spans)]
+        if matches:
+            remainder = _XML_TOOL_CALL_RE.sub("", content).strip()
+            is_explanatory_prose = bool(
+                len(remainder) > 140
+                or re.search(r"\b(пример|формат|например|синтаксис|выглядит|вот\s+как|example|syntax|format)\b", remainder.lower())
+            )
+            if not is_explanatory_prose:
+                for m_tc in matches:
+                    try:
+                        obj = json.loads(m_tc.group(1))
+                        fn = obj.get("name") or (obj.get("function") or {}).get("name")
+                        ar = obj.get("arguments") or (obj.get("function") or {}).get("arguments") or {}
+                        if fn:
+                            found.append({
+                                "id": f"xml_{uuid.uuid4().hex[:10]}",
+                                "type": "function",
+                                "function": {
+                                    "name": str(fn),
+                                    "arguments": ar if isinstance(ar, str) else json.dumps(ar, ensure_ascii=False),
+                                },
+                            })
+                    except Exception:
+                        continue
+                if found:
+                    cleaned = remainder
 
     return cleaned.strip(), found
 
@@ -399,7 +424,7 @@ class LLMClient:
                     except Exception:
                         p_val = 0.0
                     out_b.append((idx, p_val))
-                in_tok = int((res.get("usage") or {}).get("prompt_tokens") or 0)
+                in_tok = int(res.get("prompt_tokens") or (res.get("usage") or {}).get("prompt_tokens") or 0)
                 return out_b, str(res.get("model") or cand), in_tok
             except Exception as e:
                 last_err = e

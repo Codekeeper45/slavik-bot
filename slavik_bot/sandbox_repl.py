@@ -134,6 +134,7 @@ class SandboxManager:
 
     # ---------- docker helpers ----------
     async def _docker(self, *args: str, timeout: float = 10.0) -> tuple[int, str]:
+        p = None
         try:
             p = await asyncio.create_subprocess_exec(
                 "docker", *args,
@@ -142,7 +143,24 @@ class SandboxManager:
             )
             out, _ = await asyncio.wait_for(p.communicate(), timeout=timeout)
             return p.returncode or 0, (out or b"").decode("utf-8", errors="replace")
+        except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+            if p is not None and p.returncode is None:
+                try:
+                    p.kill()
+                    await p.wait()
+                except Exception:
+                    pass
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            log.debug("docker %s timed out after %.1fs", args[:2], timeout)
+            return -1, ""
         except Exception as e:
+            if p is not None and p.returncode is None:
+                try:
+                    p.kill()
+                    await p.wait()
+                except Exception:
+                    pass
             log.debug("docker %s failed: %s", args[:2], e)
             return -1, ""
 
