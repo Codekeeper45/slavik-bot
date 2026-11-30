@@ -5782,32 +5782,35 @@ class ToolExecutor:
     @classmethod
     def _needs_art_canon_check(cls, trigger_text: str, prompt: str, as_sticker: bool = False) -> bool:
         """General entity/canon heuristic: True when generating a sticker, quoted meme/character name,
-        fandom/chat subject, or named entity WITHOUT refs or prior search — leaves generic scenes untouched."""
+        fandom/chat subject, or user-named entity WITHOUT refs or prior search — leaves original/creative scenes untouched."""
         if as_sticker:
             return True
         trig = (trigger_text or "").strip()
         pr = (prompt or "").strip()
-        hay = f"{trig} {pr}".strip()
-        # 1. Explicit quoted name/meme in trigger or prompt (e.g. кота "сюся", «Станкошка», 'Gold Ship')
-        if re.search(r"[«\x22\x27]([A-Za-zА-Яа-яЁё0-9][^«»\x22\x27]{1,38})[»\x22\x27]", hay):
+        src_for_entities = trig if trig else pr
+        # 1. Explicit quoted name/meme in user request (ignore caption requests like 'с табличкой "привет"')
+        src_no_captions = re.sub(
+            r"(?:с\s+(?:надпись\w*|табличк\w*|текст\w*|словами|подпись\w*|фразой))\s+[«\x22\x27][^«»\x22\x27]{1,50}[»\x22\x27]",
+            " ",
+            src_for_entities,
+            flags=re.I,
+        )
+        if re.search(r"[«\x22\x27]([A-Za-zА-Яа-яЁё0-9][^«»\x22\x27]{1,38})[»\x22\x27]", src_no_captions):
             return True
-        # 2. Explicit character / meme / fandom / chat-reference / style cues
+        # 2. Explicit character / meme / fandom / chat-reference cues in user request (or prompt when trigger empty)
         if re.search(
             r"(?:стикер\w*|аниме|перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле\w*|канон\w*|"
-            r"в\s+стиле|по\s+чату|рефер\w*|ф[эа]ндом\w*|геро[йяи]|мем(?:а|у|е|ом|н\w*)?\b|"
+            r"по\s+чату|рефер\w*|ф[эа]ндом\w*|геро[йяи]|мем(?:а|у|е|ом|н\w*)?\b|"
             r"из\s+(?:игр\w*|сериал\w*|фильм\w*|мульт\w*|аниме|шоу|чат\w*))",
-            hay,
+            src_for_entities,
             re.I,
         ):
             return True
-        # 3. Mid-sentence proper noun in trigger OR prompt (e.g. "Миту Заводчанку из MiSide", "Гемму и Мистраля", "Gold Ship")
-        for segment in (trig, pr):
-            if not segment:
-                continue
-            body = re.sub(r"^[^.!?\n]{0,2}\s*[A-Za-zА-Яа-яЁё]+\b", "", segment).strip()
-            for tok in re.findall(r"(?<![.!?:\n]\s)\b([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё]{2,})\b", body):
-                if tok not in cls._ART_STYLE_CAPS:
-                    return True
+        # 3. Mid-sentence proper noun in user trigger (fallback to prompt only when trigger is empty)
+        body = re.sub(r"^[^.!?\n]{0,2}\s*[A-Za-zА-Яа-яЁё]+\b", "", src_for_entities).strip()
+        for tok in re.findall(r"(?<![.!?:\n]\s)\b([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё]{2,})\b", body):
+            if tok not in cls._ART_STYLE_CAPS:
+                return True
         return False
 
     @staticmethod
