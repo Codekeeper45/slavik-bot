@@ -13,8 +13,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import traceback
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -132,6 +134,31 @@ class SlavikSandboxAPI:
     def vision(self, path_or_msg_id: str | int, question: str = "Подробно опиши изображение и текст на нём.") -> str:
         """Analyze an image from /workspace/<file> or a Telegram chat message #id using Vision LLM."""
         return str(_rpc_call("vision", target=path_or_msg_id, question=question))
+
+    def inspect_image(
+        self,
+        path_or_msg_id: str | int,
+        question: str = "Подробно опиши изображение: заголовок, цвета, легенду, цифры и текст.",
+    ) -> str:
+        """Alias for vision() — visually inspect a /workspace image or chat #msg_id."""
+        return self.vision(path_or_msg_id, question=question)
+
+    def clean_plot_label(self, text: str, max_len: int = 32) -> str:
+        """Clean Telegram display names for matplotlib/DejaVu Sans (normalizes fancy Unicode fonts & strips unsupported emoji glyphs so □ boxes never appear)."""
+        s = unicodedata.normalize("NFKC", str(text or ""))
+        # Remove combining diacritics (Zalgo) and characters outside BMP/DejaVu Sans safe range
+        chars = []
+        for ch in s:
+            if unicodedata.category(ch) == "Mn":
+                continue
+            code = ord(ch)
+            if code > 0x2FFF or (0x2600 <= code <= 0x27BF):
+                continue
+            chars.append(ch)
+        cleaned = re.sub(r"\s+", " ", "".join(chars)).strip()
+        if not cleaned:
+            cleaned = str(text or "user").strip()
+        return cleaned[: max(6, int(max_len or 32))]
 
     def llm(self, prompt: str, model: str = "", temperature: float = 0.4) -> str:
         """Ask Slavik's auxiliary LLM for summarization, translation, JSON extraction, or sub-reasoning."""
@@ -996,7 +1023,8 @@ class SlavikSandboxAPI:
     def help_api(self) -> str:
         methods = [
             "=== AI & Web (SSRF-safe) ===",
-            "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / llm(prompt, model='')",
+            "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / inspect_image(path_or_msg_id, question=...) / llm(prompt, model='')",
+            "clean_plot_label(name, max_len=32) — чистит ники от эмодзи/Zalgo перед matplotlib, чтобы не было квадратиков □",
             "transcribe_audio(path_or_msg_id)",
             "web_search(query, topic='general'|'news'|'finance', time_range='', max_results=5, search_depth='basic'|'advanced', include_domains=None, exclude_domains=None, include_raw_content=False)",
             "web_extract(urls, extract_depth='basic'|'advanced', format='markdown') / web_crawl(url, instructions='', max_depth=2, limit=8) / web_map(url, instructions='', max_depth=2, limit=40)",

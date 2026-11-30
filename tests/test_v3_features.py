@@ -1380,6 +1380,9 @@ assert "tavily.search" in h and "tavily.extract" in h and "tavily.map" in h and 
 assert "tavily_api" in help_api() and "web_crawl" in help_api() and "web_map" in help_api()
 assert "chat_topics" in help_api() and "chat_admins" in help_api()
 assert callable(chat_topics) and callable(chat_admins)
+assert callable(inspect_image) and callable(clean_plot_label)
+assert clean_plot_label("Евгения (Тая) ✨ Буран") == "Евгения (Тая) Буран"
+assert clean_plot_label("𝐕𝐮𝐥𝐜𝐚𝐧_̷13") == "Vulcan_13"
 sk = read_skill("web_and_files")
 assert "tavily.search" in sk and "tavily.extract" in sk
 r_s = tavily.search("Python 3.13 release", max_results=2, include_domains=["python.org"])
@@ -1603,7 +1606,52 @@ print(f"TAVILY_SBX_OK search_n={len(r_s.get('results') or [])} extract_n={len(r_
         )
         assert "реальные рефы:" in dyn_sk and "Muuuuuuurs" in dyn_sk and "ЛИМИТ ФОРМАТА В ЭТОМ ЧАТЕ" in dyn_sk, f"Missing active refs / strict hint in dyn ctx: {dyn_sk}"
 
-        print("[PASS] v4.1+v4.2 HuntYourMind voice + NSFW negation + anon/channel admin + multi-topic forum + strict per-chat limits + boardgames_chat art refs!")
+        # 27i. TosterScriptChat #737137 Regression: auto-vision on python_repl send_file, bare placeholder media_desc detection,
+        #      chat_inspect_image file_path support + DB persistence, and caption anti-duplicate tracking!
+        assert SlavikUserbot._is_placeholder_media_desc("") is True
+        assert SlavikUserbot._is_placeholder_media_desc("Создано в python_repl (donut.png)") is True
+        assert SlavikUserbot._is_placeholder_media_desc("Создано в python_repl (donut.png): Сектор Остальные — бирюзовый (542)") is False
+        assert SlavikUserbot._is_placeholder_media_desc("Сгенерированный арт [рефы: аватар Nestor]") is False
+        cii_schema = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "chat_inspect_image")
+        assert "file_path" in cii_schema["parameters"]["properties"] and "message_id" in cii_schema["parameters"]["properties"]
+        assert cii_schema["parameters"]["required"] == []
+
+        # Mock send_file with a real PNG -> auto-vision populates DB media_desc & returns visual_summary + sets sent_media_caption_in_turn!
+        c_vis = -1004177
+        await db.upsert_chat(c_vis, title="VisChartTest", username="vis_chart_test")
+        png_buf = _io.BytesIO()
+        _PILImage.new("RGB", (64, 64), (0, 180, 200)).save(png_buf, format="PNG")
+        ws_vis = Path(tdir) / "ws_vis"
+        ws_vis.mkdir(exist_ok=True)
+        (ws_vis / "donut.png").write_bytes(png_buf.getvalue())
+        class _FakeSbxVis:
+            def workspace_for(self, cid, is_owner=False): return ws_vis
+            def resolve_workspace_path(self, cid, path, is_owner=False): return ws_vis / Path(path).name
+        class _FakeLLMVis:
+            async def vision_describe(self, raw, mime_type="image/png", prompt="", model=None, **kw):
+                return "Круговая диаграмма: сектор Остальные — бирюзовый (542), Twixaro — розовый (60)."
+        class _FakeSenderVis:
+            async def send_file_safe(self, *a, **kw): return 77135
+        class _FakeClientVis:
+            async def get_me(self): return SimpleNamespace(id=99999, username="slavik_userbot")
+        tc_vis = _TC38(
+            client=_FakeClientVis(), db=db, llm=_FakeLLMVis(), memory=mm37, quotas=dq38, sender=_FakeSenderVis(),
+            art=ap38, fish=None, sandbox=_FakeSbxVis(), settings=settings,
+            chat={"chat_id": c_vis, "allow_nsfw": 1, "allow_tg_links": 1, "max_burst_override": 1},
+            chat_id=c_vis, msg_id=77134, sender_id=1000000001, sender_name="Owner",
+        )
+        ex_vis = _TE38(tc_vis)
+        sf_res = await ex_vis._sandbox_rpc("send_file", {"path": "donut.png", "caption": "Топ-15 за 2000 сообщений"})
+        assert sf_res["ok"] and sf_res["sent_msg_id"] == 77135 and "бирюзовый (542)" in sf_res.get("visual_summary", ""), f"send_file auto-vision failed: {sf_res}"
+        assert tc_vis.sent_media_caption_in_turn is True and "Топ-15 за 2000 сообщений" in tc_vis.sent_texts_in_turn
+        row_vis = await db.get_message_by_id(c_vis, 77135)
+        assert row_vis and "бирюзовый (542)" in (row_vis.get("media_desc") or ""), f"DB media_desc missing auto-vision: {row_vis}"
+        assert SlavikUserbot._is_placeholder_media_desc(row_vis["media_desc"]) is False
+        # Inspect workspace image directly via chat_inspect_image(file_path='donut.png')!
+        ws_desc = await ex_vis.execute("chat_inspect_image", {"file_path": "donut.png", "question": "какого цвета Остальные?"})
+        assert "бирюзовый (542)" in ws_desc, f"chat_inspect_image(file_path) failed: {ws_desc}"
+
+        print("[PASS] v4.1+v4.2 HuntYourMind voice + NSFW negation + anon/channel admin + multi-topic forum + strict per-chat limits + boardgames_chat art refs + chart auto-vision!")
 
 
 if __name__ == "__main__":

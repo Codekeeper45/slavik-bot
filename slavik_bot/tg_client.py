@@ -965,7 +965,15 @@ class SlavikUserbot:
             if isinstance(msg.media, MessageMediaPhoto):
                 raw = await self.client.download_media(msg, file=bytes)
                 if raw:
-                    return "фото", await self.llm.vision_describe(raw, mime_type="image/jpeg", model=vis_mdl)
+                    return "фото", await self.llm.vision_describe(
+                        raw,
+                        mime_type="image/jpeg",
+                        prompt=(
+                            "Кратко и точно опиши на русском, что изображено на картинке (2–3 предложения). "
+                            "Если это график, диаграмма или таблица — обязательно перечисли заголовок, цвета и значения ключевых сегментов/легенды."
+                        ),
+                        model=vis_mdl,
+                    )
                 return "фото", ""
             if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
                 doc = msg.media.document
@@ -1687,9 +1695,17 @@ class SlavikUserbot:
                 if cur_inf["active"] <= 0:
                     self._user_inflight.pop(ukey, None)
 
+    @staticmethod
+    def _is_placeholder_media_desc(desc: str) -> bool:
+        """True when media_desc is empty or a bare python_repl filename stub (without real Vision text)."""
+        d = (desc or "").strip()
+        if not d:
+            return True
+        return bool(re.fullmatch(r"Создано в python_repl\s*\([^)]*\)\.?", d))
+
     async def _cache_single_message(self, msg, chat_id: int, chat: dict[str, Any], describe_media: bool = True, commit: bool = True) -> None:
         cached = await self.db.get_message_by_id(chat_id, msg.id)
-        need_desc = describe_media and bool(msg.media) and not (cached and cached.get("media_desc"))
+        need_desc = describe_media and bool(msg.media) and self._is_placeholder_media_desc((cached or {}).get("media_desc") or "")
         if cached and not need_desc:
             return
         rt, rd = ("", "")
@@ -2301,6 +2317,28 @@ class SlavikUserbot:
             suppressed_reason = "duplicate_of_progress"
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
+        # Suppress redundant short meta-ack / caption recap after send_file(..., caption=...)!
+        if final_text and tctx.sent_media_in_turn and tctx.sent_media_caption_in_turn and not tctx.replied_to_other_in_turn:
+            cur_c_cap = tctx.chat or chat
+            strict_1msg = int(cur_c_cap.get("max_burst_override") or 0) == 1
+            ft_low_m = final_text.lower()
+            is_media_recap = (
+                len(final_text) <= (360 if strict_1msg else 260)
+                and final_text.count("\n") <= 2
+                and (
+                    strict_1msg
+                    or bool(re.search(
+                        r"(?:готов\w*|улетел\w*|отправил\w*|скинул\w*|пончик|график|диаграмм|картинк|файл|легенд)",
+                        ft_low_m,
+                    ))
+                    or self._is_duplicate_of_sent(final_text, tctx.sent_texts_in_turn)
+                )
+            )
+            if is_media_recap:
+                suppressed_reason = "post_media_caption_dup"
+                log.info("Suppressed redundant post-media caption recap chat=%s: %r", chat_id, final_text[:90])
+                emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
+                final_text = ""
         # Suppress redundant short meta-ack after send_voice ("Голосовое улетело...", "Записал войс...")
         if final_text and tctx.sent_voice_in_turn and len(final_text) <= 240 and final_text.count("\n") <= 2:
             if re.search(
@@ -2405,9 +2443,10 @@ class SlavikUserbot:
             except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                 err_txt = f"{type(ae).__name__}: {ae}"[:300]
                 await self._handle_chat_access_error(chat_id, str(cur_chat.get("title") or ""), ae)
-            if len(sent_receipts) > 1 and bool(cur_chat.get("strict_hard_limits")):
+            extra_out_n = len(sent_receipts) if tctx.sent_media_in_turn else max(0, len(sent_receipts) - 1)
+            if extra_out_n > 0 and bool(cur_chat.get("strict_hard_limits")):
                 try:
-                    await self.quotas.record_extra_outgoing(chat_id, delta_msg=len(sent_receipts) - 1)
+                    await self.quotas.record_extra_outgoing(chat_id, delta_msg=extra_out_n)
                 except Exception:
                     pass
             for rc in sent_receipts:
