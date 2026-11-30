@@ -48,6 +48,7 @@ def test_2_lazy_shrug_gate() -> None:
     assert SlavikUserbot._detect_lazy_shrug("Славик ответьпро дотс снова", "Бро, я хз что за дотс", {"chat_search"}) == ""
     assert SlavikUserbot._detect_lazy_shrug("Что это за модель?", "Не знаю что за модель", {"web_search"}) == ""
     assert SlavikUserbot._detect_lazy_shrug("Славик привет как дела", "Я хз вообще", set()) == ""
+    assert SlavikUserbot._detect_lazy_shrug("Славик, а я вообще сдам сессию?", "Я хз, чел, от тебя зависит", set()) == ""
     assert SlavikUserbot._detect_lazy_shrug("Славик ответьпро дотс снова", "По дотсам на Plus ситуация такая...", set()) == ""
     print("[PASS 2] Anti-Shrug epistemic gate catches unverified shrugs without false positives")
 
@@ -59,6 +60,9 @@ def test_3_general_pre_art_canon_gate() -> None:
     assert ToolExecutor._needs_art_canon_check("Сделай стикер с котом", "Кот", True) is True
     assert ToolExecutor._needs_art_canon_check("О нарисуй мне кота рыжего", "Рыжий полосатый кот", False) is False
     assert ToolExecutor._needs_art_canon_check("Нарисуй чашку кофе на столе", "Чашка горячего кофе у окна", False) is False
+    assert ToolExecutor._needs_art_canon_check("нарисуй неонового кота под дождём", "Neon Cyberpunk Cat in Rain, Tokyo Rooftop", False) is False
+    assert ToolExecutor._needs_art_canon_check('нарисуй кота с табличкой "привет"', "Cat holding sign привет", False) is False
+    assert ToolExecutor._needs_art_canon_check("", "Нарисуй Миту Заводчанку из MiSide на заводе", False) is True
     print("[PASS 3] General Pre-Art Canon Gate catches quoted memes & named characters, allows generic scenes")
 
 
