@@ -180,6 +180,7 @@ class SlavikUserbot:
         self._seen_reactions: "OrderedDict[tuple[int, int, int, str], float]" = OrderedDict()
         self._last_proactive: dict[int, float] = {}
         self._last_gallery_ts: dict[int, float] = {}
+        self._msg_since_compress: dict[int, int] = {}
         self._kick_alerted: set[int] = set()
         self._gallery_dir = settings.db_path.parent / "media_vault"
         self._gallery_dir.mkdir(parents=True, exist_ok=True)
@@ -761,6 +762,52 @@ class SlavikUserbot:
             if re.search(pat, low):
                 return reason
         return ""
+
+    @staticmethod
+    def _detect_lazy_shrug(
+        trigger_text: str, draft: str, ok_tools: set[str], *, has_reply: bool = False
+    ) -> str:
+        """Epistemic Anti-Shrug Gate: catch unverified 'хз / не знаю / не помню / не говорили' replies
+        when ZERO chat/memory/web lookup tools were called yet."""
+        read_tools = {
+            "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
+            "get_chat_digest", "hybrid_search", "find_chat_references", "memory_store",
+            "web_search", "web_image_search", "web_extract", "fetch_url", "web_research",
+            "web_digest_link", "pinterest", "python_repl", "count_mentions", "chat_topics",
+            "chat_inspect_image", "media_vault", "check_my_quota", "sticker_pack",
+        }
+        if ok_tools & read_tools:
+            return ""
+        d_txt = (draft or "").strip()
+        if len(d_txt) < 6 or len(d_txt) > 480:
+            return ""
+        d_low = d_txt.lower().replace("ё", "е")
+        shrug_re = re.search(
+            r"(?:\bя\s+хз\b|\bхз\s+(?:что|кто|где|когда|как|про\s+что|че|чего)\b"
+            r"|\bне\s+знаю(?:,|\s)+(?:что|кто|где|когда|про\s+что|че|чего)\b"
+            r"|\bмы\s+(?:про|об?)\s+[^.!?\n]{1,35}\s+не\s+говорили\b"
+            r"|\bне\s+помню\b|\bпонятия\s+не\s+имею\b|\bбез\s+понятия\b|\bне\s+в\s+курсе\b)",
+            d_low,
+        )
+        if not shrug_re:
+            return ""
+        t_low = (trigger_text or "").strip().lower().replace("ё", "е")
+        # Never gate pure casual greetings/smalltalk
+        if re.fullmatch(r"(?:славик[,!\s]*)?(?:(?:привет|ку|здаров\w*|хай|йоу|как\s+(?:дела|сам|жизнь|ты)|че\s+(?:как|делаешь)|ты\s+тут|живой|ок|ага|понял|спасиб\w*|пасиб)[,?!.\s]*)+", t_low):
+            return ""
+        looks_checkable = bool(
+            has_reply
+            or "?" in t_low
+            or len(t_low) >= 14
+            or re.search(
+                r"(?:снова|опять|еще\s+раз|помнишь|напомни|выше|раньше|кто|что|где|когда|почему|сколько|какой|какая|какие|откуда|про\s+[a-zа-я0-9])",
+                t_low,
+            )
+            or re.search(r'[«"\x27][^«»"\x27]{2,30}[»"\x27]', trigger_text or "")
+        )
+        if not looks_checkable:
+            return ""
+        return "ответ «хз / не знаю / не помню» без предварительной проверки чата или сети"
 
     @staticmethod
     async def _extract_video_audio_ogg(video_bytes: bytes) -> bytes:
@@ -1385,8 +1432,9 @@ class SlavikUserbot:
         is_anon_admin = (sender is None) and (not is_dm)
         if not sender and not is_anon_admin:
             return
-        if sender is not None and (getattr(sender, "id", None) == self.me.id or getattr(sender, "bot", False)):
+        if sender is not None and getattr(sender, "id", None) == self.me.id:
             return
+        is_other_bot = bool(sender is not None and getattr(sender, "bot", False))
 
         chat_title = getattr(chat_entity, "title", None) or (
             f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() if sender else str(chat_id)
@@ -1450,6 +1498,35 @@ class SlavikUserbot:
         else:
             reply_to_id = rt_hdr.reply_to_msg_id if rt_hdr else None
 
+        if is_other_bot:
+            if not chat.get("enabled") or is_dm:
+                return
+            bot_disp = f"{sender_name} [бот]" if "[бот]" not in sender_name else sender_name
+            stored_bot_txt = self._format_forwarded_text(event.message, text)
+            b_ml, b_mc = self._media_label(event.message) if event.media else ("", "")
+            await self.db.save_message(
+                chat_id=chat_id,
+                msg_id=event.id,
+                sender_id=sender_id,
+                sender_name=bot_disp,
+                sender_username=sender_username,
+                reply_to_msg_id=reply_to_id,
+                text=stored_bot_txt,
+                media_type=b_ml,
+                media_desc=b_mc,
+                is_bot=False,
+                max_keep=self.settings.max_stored_msgs_per_chat,
+                thread_id=thread_id,
+            )
+            if stored_bot_txt.strip() or b_mc.strip():
+                self._spawn_bg(
+                    self.vec_mem.index_single_message(
+                        chat_id=chat_id, msg_id=event.id, author=bot_disp,
+                        text=stored_bot_txt, media_desc=b_mc, thread_id=thread_id,
+                    )
+                )
+            return
+
         try:
             if await self.commands.try_handle(
                 self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
@@ -1508,8 +1585,12 @@ class SlavikUserbot:
 
         if msg_cnt >= 15:
             self._spawn_bg(self.memory.maybe_update_user_dossier(chat_id, sender_id, sender_name, sender_username))
-        if event.id % 25 == 0:
+        _cc = self._msg_since_compress.get(chat_id, 0) + 1
+        if _cc >= 15:
+            self._msg_since_compress[chat_id] = 0
             self._spawn_bg(self.memory.maybe_compress_history(chat_id))
+        else:
+            self._msg_since_compress[chat_id] = _cc
 
         triggered = await self._is_triggered(event, text, chat, is_dm)
         emit_event(
@@ -1814,18 +1895,59 @@ class SlavikUserbot:
         turn_id = uuid.uuid4().hex[:10]
         eff_is_owner = (int(sender_id) == int(self.settings.owner_id)) if is_owner is None else bool(is_owner)
         persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        recent = await self.db.get_recent_messages(chat_id, limit=75, thread_id=(thread_id or None))
+        recent = await self.db.get_recent_messages(chat_id, limit=160, thread_id=(thread_id or None))
         if thread_id and len(recent) < 10:
-            recent = await self.db.get_recent_messages(chat_id, limit=75)
+            recent = await self.db.get_recent_messages(chat_id, limit=160)
         summary_row = await self.db.get_summary(chat_id)
-        active_uids = list({int(sender_id)} | {int(m["sender_id"]) for m in recent if not m["is_bot"]})
-        dossiers = await self.db.get_dossiers_for_users(active_uids, chat_id=chat_id)
+        tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
+        # Focused dossier selection: current sender + reply target + up to 5 active recent participants + mentioned users
+        focused_uids: list[int] = [int(sender_id)]
+        if tgt_for_recall and not tgt_for_recall.get("is_bot") and int(tgt_for_recall.get("sender_id") or 0) > 0:
+            t_uid = int(tgt_for_recall["sender_id"])
+            if t_uid not in focused_uids:
+                focused_uids.append(t_uid)
+        for m_r in reversed(recent[-18:]):
+            if m_r.get("is_bot"):
+                continue
+            uid_r = int(m_r.get("sender_id") or 0)
+            if uid_r > 0 and uid_r not in focused_uids:
+                focused_uids.append(uid_r)
+                if len(focused_uids) >= 7:
+                    break
+        trig_low_d = (trigger_text or "").lower()
+        if trig_low_d:
+            for m_r in reversed(recent):
+                if len(focused_uids) >= 10:
+                    break
+                if m_r.get("is_bot"):
+                    continue
+                uid_r = int(m_r.get("sender_id") or 0)
+                if uid_r <= 0 or uid_r in focused_uids:
+                    continue
+                sn_r = str(m_r.get("sender_name") or "").strip().lower()
+                un_r = str(m_r.get("sender_username") or "").strip().lower()
+                first_tok = sn_r.split()[0] if sn_r else ""
+                if (un_r and len(un_r) >= 3 and un_r in trig_low_d) or (len(first_tok) >= 4 and first_tok[:4] in trig_low_d):
+                    focused_uids.append(uid_r)
+        dossiers = await self.db.get_dossiers_for_users(focused_uids, chat_id=chat_id)
+        # Hydrate out-of-window reply targets from the last 20 messages so old reply chains stay understandable
+        recent_id_set = {int(m["msg_id"]) for m in recent if m.get("msg_id")}
+        missing_rids: list[int] = []
+        for m_r in reversed(recent[-20:]):
+            rid_m = int(m_r.get("reply_to_msg_id") or 0)
+            if rid_m > 0 and rid_m not in recent_id_set and rid_m not in missing_rids:
+                missing_rids.append(rid_m)
+                if len(missing_rids) >= 8:
+                    break
+        extra_reply_targets = await self.db.get_messages_by_ids(chat_id, missing_rids) if missing_rids else {}
         hist_lines = format_history_lines(
-            recent, char_budget=self.settings.live_context_char_budget, owner_id=self.settings.owner_id
+            recent,
+            char_budget=self.settings.live_context_char_budget,
+            owner_id=self.settings.owner_id,
+            extra_reply_targets=extra_reply_targets,
         )
         lore_hits = await self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id)
         stickers = await self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else []
-        tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         recall_query = " ".join(filter(None, [
             trigger_text,
             quote_text,
@@ -1858,11 +1980,17 @@ class SlavikUserbot:
         palace_hits = await self.living.recall_palace(chat_id, recall_query, limit=5, thread_id=thread_id)
 
         active_art_jobs = self.art.get_active_jobs(chat_id)
-        raw_traces = await self.db.list_turn_traces(limit=12, chat_id=chat_id)
+        raw_traces = await self.db.list_turn_traces(limit=25, chat_id=chat_id)
         recent_actions = [
             tr for tr in raw_traces
             if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
         ][:5]
+        visible_bot_lines = sum(1 for ln in hist_lines if "Славик (ты)" in ln)
+        recent_bot_turns: list[dict[str, Any]] = []
+        if visible_bot_lines < 3:
+            recent_bot_turns = await self.db.get_recent_bot_interactions(
+                chat_id, limit=6, thread_id=(thread_id or None)
+            )
         # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
         forum_topics: list[dict[str, Any]] = []
         if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
@@ -1915,6 +2043,7 @@ class SlavikUserbot:
             forum_topics=forum_topics,
             current_thread_id=thread_id,
             sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
+            recent_bot_turns=recent_bot_turns,
         )
 
         reply_block = ""
@@ -2164,9 +2293,14 @@ class SlavikUserbot:
                         if (not ungrounded and not tcalls and not last_step and grounding_retries < 1 and not tctx.sent_media_in_turn)
                         else ""
                     )
-                    if ungrounded or lazy_analytics:
+                    lazy_shrug = (
+                        self._detect_lazy_shrug(trigger_text, draft_text, ok_tool_names, has_reply=bool(reply_to_id))
+                        if (not ungrounded and not lazy_analytics and not tcalls and not last_step and grounding_retries < 1 and not tctx.sent_media_in_turn)
+                        else ""
+                    )
+                    if ungrounded or lazy_analytics or lazy_shrug:
                         grounding_retries += 1
-                        gate_reason = ungrounded or lazy_analytics
+                        gate_reason = ungrounded or lazy_analytics or lazy_shrug
                         emit_event(
                             "grounding_retry" if ungrounded else "agentic_gate",
                             chat_id=chat_id,
@@ -2188,6 +2322,13 @@ class SlavikUserbot:
                                 "но НЕ вызвал нужный инструмент (или он не выполнился успешно). "
                                 "НЕ выдумывай и НЕ обещай впустую — прямо сейчас вызови реальный инструмент для выполнения задачи "
                                 "ИЛИ перепиши ответ честно, без вымышленных действий!"
+                            )
+                        elif lazy_shrug:
+                            nudge_msg = (
+                                f"[ПРОВЕРКА КОНТЕКСТА]: В черновике ты слился в «хз / не знаю / не помню» ({lazy_shrug}), "
+                                "но ещё НЕ проверил ни историю/память чата, ни интернет! "
+                                "Сделай 1 быстрый параллельный поиск (`chat_search` / `hybrid_search` и/или `web_search`). "
+                                "Если после реальной проверки ничего не найдётся — тогда честно скажи."
                             )
                         else:
                             nudge_msg = (
