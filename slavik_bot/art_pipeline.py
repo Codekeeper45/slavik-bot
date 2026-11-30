@@ -767,6 +767,7 @@ class ArtPipeline:
         lore_titles: list[str],
         roster_lines: Optional[list[str]] = None,
         as_sticker: bool = False,
+        lore_context: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -804,10 +805,17 @@ class ArtPipeline:
             + ("" if allow_nsfw else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести.\n")
             + (f"- Обязательный стиль-префикс: {style_prefix}\n" if style_prefix else "")
         )
+        canon_block = (
+            "Каноны и лор чата (учитывай внешность и детали, если речь о них):\n"
+            + "\n".join(f"- {c[:260]}" for c in (lore_context or [])[:4])
+            + "\n"
+            if lore_context else ""
+        )
         user_msg = (
             f"Автор запроса: {sender_name}\n"
             f"Активные участники этого чата: {', '.join((roster_lines or [])[:25]) or 'неизвестно'}\n"
             f"Доступные карточки фандома: {', '.join(lore_titles[:20]) or 'нет'}\n"
+            f"{canon_block}"
             f"Запрос: {raw_request}"
         )
         try:
@@ -900,6 +908,7 @@ class ArtPipeline:
         use_prompt_master: bool = True,
         as_sticker: bool = False,
         sticker_emoji: str = "😎",
+        thread_id: int = 0,
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -929,6 +938,7 @@ class ArtPipeline:
                 use_prompt_master=use_prompt_master,
                 as_sticker=bool(as_sticker),
                 sticker_emoji=(sticker_emoji or "😎")[:4],
+                thread_id=int(thread_id or 0),
             )
         )
         self._tasks.add(task)
@@ -952,6 +962,7 @@ class ArtPipeline:
         use_prompt_master: bool,
         as_sticker: bool = False,
         sticker_emoji: str = "😎",
+        thread_id: int = 0,
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
@@ -967,10 +978,15 @@ class ArtPipeline:
                 for r in roster
             ]
             plan: dict[str, Any]
+            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id)
+            pre_lore_ctx = [
+                f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
+                for lr in pre_lore if str(lr.get("content") or "").strip()
+            ]
             if use_prompt_master:
                 plan = await self.run_prompt_master(
                     job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
-                    roster_lines=roster_lines, as_sticker=as_sticker,
+                    roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
                 )
             else:
                 style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -1095,6 +1111,8 @@ class ArtPipeline:
             # 3. Fandom DB local character reference images
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
             matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id)
+            pre_slugs = {lr.get("slug") for lr in pre_lore}
+            lore_text_notes: list[str] = []
             for lr in matched_lore:
                 ip = (lr.get("image_path") or "").strip()
                 if ip and Path(ip).is_file() and len(ref_images) < 6:
@@ -1102,6 +1120,11 @@ class ArtPipeline:
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
                     ref_sources.append(f"лор ({str(lr.get('title') or '')[:35]})")
+                l_content = str(lr.get("content") or "").strip()
+                if l_content and (not use_prompt_master or lr.get("slug") not in pre_slugs):
+                    lore_text_notes.append(f"{lr.get('title', '')}: {l_content[:200]}")
+            if lore_text_notes:
+                prompt = "Canon lore context: " + " | ".join(lore_text_notes[:3]) + "\n" + prompt
 
             # 3b. Auto visual reference hunt across THIS chat's gallery & sticker/photo history via gemini-decision-1!
             # Skip any vault_id / msg_id already attached so we never duplicate the same image twice!
@@ -1244,7 +1267,17 @@ class ArtPipeline:
                         media_desc=mdesc_saved,
                         is_bot=True,
                         max_keep=self.settings.max_stored_msgs_per_chat,
+                        thread_id=int(thread_id or 0),
                     )
+                    if self.vec_mem is not None:
+                        await self.vec_mem.index_single_message(
+                            chat_id=job.chat_id,
+                            msg_id=int(sent_id),
+                            author=self.settings.bot_name,
+                            text="",
+                            media_desc=mdesc_saved,
+                            thread_id=int(thread_id or 0),
+                        )
                 except Exception:
                     pass
                 try:
@@ -1323,6 +1356,7 @@ class ArtPipeline:
         ref_media_ids: Optional[list[int]] = None,
         ref_urls: Optional[list[str]] = None,
         custom_pack_title: str = "",
+        thread_id: int = 0,
     ) -> ArtJob:
         """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
         512x512 die-cut RGBA WebP stickers, upload ALL to Slavik's pack (or a brand-new themed pack), and post preview + link."""
@@ -1352,6 +1386,7 @@ class ArtPipeline:
                 ref_media_ids=list(ref_media_ids or []),
                 ref_urls=list(ref_urls or []),
                 custom_pack_title=(custom_pack_title or "").strip()[:60],
+                thread_id=int(thread_id or 0),
             )
         )
         self._tasks.add(task)
@@ -1374,6 +1409,7 @@ class ArtPipeline:
         ref_media_ids: list[int],
         ref_urls: Optional[list[str]] = None,
         custom_pack_title: str,
+        thread_id: int = 0,
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
@@ -1593,6 +1629,7 @@ class ArtPipeline:
                         text="", media_type="sticker",
                         media_desc=f"Стикер #{idx_s+1}/{len(sliced_webps)} из сета: {raw_request[:140]}",
                         is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
+                        thread_id=int(thread_id or 0),
                     )
                 if sum_ids:
                     plain_sum = re.sub(r"<[^>]+>", "", summary_msg)
@@ -1601,7 +1638,14 @@ class ArtPipeline:
                         sender_name=self.settings.bot_name, sender_username=me_un,
                         reply_to_msg_id=reply_to_msg_id, text=plain_sum,
                         is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
+                        thread_id=int(thread_id or 0),
                     )
+                    if self.vec_mem is not None:
+                        await self.vec_mem.index_single_message(
+                            chat_id=job.chat_id, msg_id=int(sum_ids[-1]),
+                            author=self.settings.bot_name, text=plain_sum,
+                            thread_id=int(thread_id or 0),
+                        )
             except Exception:
                 pass
             try:

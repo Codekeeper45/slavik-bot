@@ -3749,6 +3749,9 @@ class ToolExecutor:
             me_id = me.id if me else 0
             me_un = (getattr(me, "username", "") or "") if me else ""
             resolved_reply = self.ctx.msg_id if reply_to is self._UNSET else (int(reply_to) if reply_to else None)
+            tid = int(self.ctx.thread_id or 0)
+            cap_clean = (caption or "").strip()
+            md_clean = (media_desc or "")[:360]
             await self.ctx.db.save_message(
                 chat_id=self.ctx.chat_id,
                 msg_id=int(sent_id),
@@ -3756,12 +3759,30 @@ class ToolExecutor:
                 sender_name=self.ctx.settings.bot_name,
                 sender_username=me_un,
                 reply_to_msg_id=resolved_reply,
-                text=(caption or "").strip(),
+                text=cap_clean,
                 media_type=media_type,
-                media_desc=(media_desc or "")[:240],
+                media_desc=md_clean,
                 is_bot=True,
                 max_keep=self.ctx.settings.max_stored_msgs_per_chat,
+                thread_id=tid,
             )
+            if self.ctx.vec_mem is not None and (cap_clean or md_clean):
+                async def _idx_bot_media() -> None:
+                    try:
+                        await self.ctx.vec_mem.index_single_message(
+                            chat_id=self.ctx.chat_id,
+                            msg_id=int(sent_id),
+                            author=self.ctx.settings.bot_name,
+                            text=cap_clean,
+                            media_desc=md_clean,
+                            thread_id=tid,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    asyncio.create_task(_idx_bot_media())
+                except RuntimeError:
+                    pass
         except Exception as e:
             log.debug("Failed to record bot media #%s: %s", sent_id, e)
 
@@ -5749,6 +5770,46 @@ class ToolExecutor:
         return f"Стикер {match['alt_emoji']} отправлен."
 
     # ---------- Main Direct Tool Dispatcher ----------
+    _ART_STYLE_CAPS = frozenset({
+        "Vibrant", "Full", "Color", "Anime", "Cartoon", "Digital", "Illustration", "Portrait",
+        "Sticker", "Dark", "Light", "Cute", "Funny", "Scene", "Style", "Background", "Comic",
+        "Manga", "Noir", "Cyberpunk", "Retro", "Pixel", "Realistic", "High", "Quality", "Detailed",
+        "Russian", "English", "Telegram", "Chibi", "Meme", "Grid", "Panel", "Page",
+        "Стиль", "Фон", "Сцена", "Портрет", "Арт", "Мем", "Комикс", "Манга", "Стикер", "Кот",
+        "Рыжий", "Милый", "Мультяшный", "Цифровой", "Яркий", "Тёмный", "Светлый", "Славик", "Слава",
+    })
+
+    @classmethod
+    def _needs_art_canon_check(cls, trigger_text: str, prompt: str, as_sticker: bool = False) -> bool:
+        """General entity/canon heuristic: True when generating a sticker, quoted meme/character name,
+        fandom/chat subject, or named entity WITHOUT refs or prior search — leaves generic scenes untouched."""
+        if as_sticker:
+            return True
+        trig = (trigger_text or "").strip()
+        pr = (prompt or "").strip()
+        hay = f"{trig} {pr}".strip()
+        # 1. Explicit quoted name/meme in trigger or prompt (e.g. кота "сюся", «Станкошка», 'Gold Ship')
+        if re.search(r"[«\x22\x27]([A-Za-zА-Яа-яЁё0-9][^«»\x22\x27]{1,38})[»\x22\x27]", hay):
+            return True
+        # 2. Explicit character / meme / fandom / chat-reference / style cues
+        if re.search(
+            r"(?:стикер\w*|аниме|перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле\w*|канон\w*|"
+            r"в\s+стиле|по\s+чату|рефер\w*|ф[эа]ндом\w*|геро[йяи]|мем(?:а|у|е|ом|н\w*)?\b|"
+            r"из\s+(?:игр\w*|сериал\w*|фильм\w*|мульт\w*|аниме|шоу|чат\w*))",
+            hay,
+            re.I,
+        ):
+            return True
+        # 3. Mid-sentence proper noun in trigger OR prompt (e.g. "Миту Заводчанку из MiSide", "Гемму и Мистраля", "Gold Ship")
+        for segment in (trig, pr):
+            if not segment:
+                continue
+            body = re.sub(r"^[^.!?\n]{0,2}\s*[A-Za-zА-Яа-яЁё]+\b", "", segment).strip()
+            for tok in re.findall(r"(?<![.!?:\n]\s)\b([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё]{2,})\b", body):
+                if tok not in cls._ART_STYLE_CAPS:
+                    return True
+        return False
+
     @staticmethod
     def is_read_only_call(name: str, args: Optional[dict[str, Any]] = None) -> bool:
         """True iff the tool call is strictly side-effect-free (safe for caching & asyncio.gather parallel runs)."""
@@ -6064,14 +6125,7 @@ class ToolExecutor:
                 # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn,
                 # nudge the model ONCE to gather & inspect real refs first (Research -> Inspect -> Select -> Generate)!
                 if not has_any_ref and not c.used_research_in_turn and not c.art_research_nudged:
-                    needs_refs = bool(
-                        args.get("as_sticker")
-                        or re.search(
-                            r"(?:стикер|мита|мит[аыуе]|miside|умамусуме|umamusume|геншин|genshin|хонкай|honkai|аниме|перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле|в\s+стиле|по\s+чату|рефер|фэндом|фандом|геро[йя]|из\s+игр|из\s+сериал|из\s+фильм|[A-Z][a-z]{2,})",
-                            prompt,
-                            re.I,
-                        )
-                    )
+                    needs_refs = self._needs_art_canon_check(c.trigger_text, prompt, as_sticker=bool(args.get("as_sticker")))
                     if needs_refs:
                         c.art_research_nudged = True
                         emit_event(
@@ -6135,6 +6189,7 @@ class ToolExecutor:
                     use_prompt_master=True,
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
+                    thread_id=int(c.thread_id or 0),
                 )
                 refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
@@ -6205,6 +6260,7 @@ class ToolExecutor:
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
+                    thread_id=int(c.thread_id or 0),
                 )
                 return (
                     f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
@@ -6607,7 +6663,11 @@ class ToolExecutor:
                     _return_stats=True,
                 )
                 if not hits:
-                    return "По этому запросу в истории чата ничего не найдено."
+                    return (
+                        "По этому запросу в ленте чата точных совпадений не найдено. "
+                        "Если искал по смыслу, локальный мем, лор или медиа-сейф — проверь через `hybrid_search(query=...)` "
+                        "(либо повтори `chat_search` с синонимами в `queries=[...]`, а если термин внешний — проверь через `web_search`)."
+                    )
                 allow_links = bool(c.chat.get("allow_tg_links", 1))
                 sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""

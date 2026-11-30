@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_msgid ON messages(chat_id, msg_id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_bot_ts ON messages(chat_id, is_bot, ts DESC);
 
 CREATE TABLE IF NOT EXISTS chat_summaries (
     chat_id INTEGER PRIMARY KEY,
@@ -689,6 +690,62 @@ class Database:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+
+    async def get_messages_by_ids(self, chat_id: int, msg_ids: list[int]) -> dict[int, dict[str, Any]]:
+        """Batch-fetch stored messages by IDs for hydrating out-of-window reply targets."""
+        ids = list(dict.fromkeys(int(i) for i in (msg_ids or []) if int(i) > 0))[:40]
+        if not ids:
+            return {}
+        ph = ",".join("?" for _ in ids)
+        cur = await self.conn.execute(
+            f"SELECT * FROM messages WHERE chat_id = ? AND msg_id IN ({ph})",
+            [int(chat_id), *ids],
+        )
+        return {int(r["msg_id"]): dict(r) for r in await cur.fetchall()}
+
+    async def get_recent_bot_interactions(
+        self, chat_id: int, limit: int = 6, thread_id: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        """Return Slavik's recent replies in this chat (optionally thread-scoped), enriched with trigger msg context."""
+        lim = max(1, min(15, int(limit or 6)))
+        if thread_id is not None and int(thread_id) > 0:
+            cur = await self.conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND is_bot = 1 AND thread_id = ? ORDER BY ts DESC LIMIT ?",
+                (int(chat_id), int(thread_id), lim),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND is_bot = 1 ORDER BY ts DESC LIMIT ?",
+                (int(chat_id), lim),
+            )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if not rows:
+            return []
+        rows.reverse()
+        rids = [int(r["reply_to_msg_id"]) for r in rows if r.get("reply_to_msg_id")]
+        parents = await self.get_messages_by_ids(chat_id, rids) if rids else {}
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rid = int(r["reply_to_msg_id"]) if r.get("reply_to_msg_id") else 0
+            p_row = parents.get(rid) if rid else None
+            item = dict(r)
+            if p_row:
+                item["trigger_msg_id"] = int(p_row["msg_id"])
+                item["trigger_sender"] = str(p_row.get("sender_name") or "")
+                item["trigger_text"] = str(p_row.get("text") or "")
+                item["trigger_media_desc"] = str(p_row.get("media_desc") or "")
+            elif rid:
+                item["trigger_msg_id"] = rid
+            out.append(item)
+        return out
+
+    async def count_messages_since(self, chat_id: int, after_msg_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT count(*) AS cnt FROM messages WHERE chat_id = ? AND msg_id > ?",
+            (int(chat_id), int(after_msg_id or 0)),
+        )
+        row = await cur.fetchone()
+        return int(row["cnt"] or 0) if row else 0
 
     async def update_message_media_desc(self, chat_id: int, msg_id: int, media_desc: str) -> None:
         desc = (media_desc or "").strip()[:700]
@@ -1391,20 +1448,54 @@ class Database:
         scope = (row.get("scope") or "global").strip()
         return scope in ("global", "", f"chat_{chat_id}")
 
+    @staticmethod
+    def _lore_key_variants(key: str) -> set[str]:
+        """Generate normalized + Russian case-stemmed forms for a lore key (e.g. 'мита' -> {'мита', 'мит'})."""
+        k = (key or "").strip().lower().replace("ё", "е")
+        if len(k) < 3:
+            return set()
+        out = {k}
+        # Only stem single words >= 4 chars (avoid chopping multi-word phrases falsely)
+        if " " not in k and len(k) >= 4:
+            for suf in ("ами", "ями", "ого", "его", "ому", "ему", "ов", "ев", "ей", "ом", "ем", "ой", "ам", "ям", "ах", "ях", "ую", "юю", "а", "я", "у", "ю", "е", "и", "ы"):
+                if k.endswith(suf) and len(k) - len(suf) >= 3:
+                    out.add(k[: -len(suf)])
+                    break
+        return out
+
     async def search_lore(self, text: str, limit: int = 6, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
-        """Keyword lore match. With chat_id, only global + this chat's notes are visible
-        (notes written in a DM must never surface in a public group)."""
-        low = (text or "").lower()
+        """Keyword + Russian-stemmed lore match. Strictly chat-scoped when chat_id is provided."""
+        low = (text or "").lower().replace("ё", "е")
+        words = set(re.findall(r"[a-zа-я0-9]{3,}", low))
+        word_stems: set[str] = set(words)
+        for w in words:
+            if len(w) >= 4:
+                for suf in ("ами", "ями", "ого", "его", "ому", "ему", "ов", "ев", "ей", "ом", "ем", "ой", "ам", "ям", "ах", "ях", "ую", "юю", "а", "я", "у", "ю", "е", "и", "ы"):
+                    if w.endswith(suf) and len(w) - len(suf) >= 3:
+                        word_stems.add(w[: -len(suf)])
+                        break
         all_rows = await self.list_lore()
         matched = []
         for r in all_rows:
             if not self._lore_visible(r, chat_id):
                 continue
-            keys = [r["slug"].lower(), r["title"].lower()] + [
+            raw_keys = [r["slug"].lower(), r["title"].lower()] + [
                 a.strip().lower() for a in (r["aliases"] or "").split(",") if a.strip()
             ]
-            # very short keys ("ии", "го") would match almost every message
-            if any(k and len(k) >= 3 and k in low for k in keys):
+            hit = False
+            for rk in raw_keys:
+                kn = rk.replace("ё", "е").strip()
+                if len(kn) < 3:
+                    continue
+                if kn in low:
+                    hit = True
+                    break
+                if " " not in kn:
+                    kvars = self._lore_key_variants(kn)
+                    if kvars & word_stems:
+                        hit = True
+                        break
+            if hit:
                 matched.append(r)
         return matched[:limit]
 
