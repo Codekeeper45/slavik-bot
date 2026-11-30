@@ -40,7 +40,7 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline
-from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_quote_tags
+from .burst_sender import AntiBanSender, PartialSendError, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from .config import Settings
 from .db import Database
 from .media_utils import download_best_visual, is_animated_video_msg, sniff_image_mime
@@ -738,18 +738,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "memory_store",
             "description": (
-                "Память чата: user_fact (факт в досье), note (мем/правило в Лор и Дворец Памяти), "
-                "search (поиск по Лору/досье/сейфу), daily_pulse (пульс дня), "
-                "my_trace (твоя цепочка прошлых действий/рефов/промптов в этом чате, чтобы объяснить, почему так вышло)."
+                "Память: user_fact (факт), note (Лор/Дворец), reflect (твой личный вывод/урок/мнение о человеке), "
+                "search (поиск), daily_pulse (пульс дня), my_trace (твои прошлые действия/рефы)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["user_fact", "note", "search", "daily_pulse", "my_trace"]},
-                    "target": {"type": "string", "description": "Для user_fact: 'sender', имя, @username или user_id."},
-                    "fact": {"type": "string", "description": "Для user_fact: короткий нейтральный факт (до 140 символов)."},
-                    "title": {"type": "string", "description": "Для note: заголовок."},
-                    "content": {"type": "string", "description": "Для note: суть факта/мема."},
+                    "action": {"type": "string", "enum": ["user_fact", "note", "reflect", "search", "daily_pulse", "my_trace"]},
+                    "target": {"type": "string", "description": "Для user_fact/reflect: 'sender', имя, @username или user_id."},
+                    "fact": {"type": "string", "description": "Для user_fact: короткий факт (до 140 симв)."},
+                    "title": {"type": "string", "description": "Для note/reflect: заголовок или ситуация."},
+                    "content": {"type": "string", "description": "Для note/reflect: суть или твой вывод/урок."},
                     "aliases": {"type": "string", "description": "Для note: ключевые слова через запятую."},
                     "scope": {"type": "string", "enum": ["chat", "global"]},
                     "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"]},
@@ -1061,6 +1060,8 @@ class ToolContext:
     persona: Optional[dict[str, Any]] = None
     turn_id: str = ""
     is_owner_verified: Optional[bool] = None
+    last_tool_ok: bool = True
+    last_raw_tool_out: str = ""
 
     @property
     def is_owner(self) -> bool:
@@ -4014,27 +4015,35 @@ class ToolExecutor:
         chat_bcap = int(c.chat.get("max_burst_override") or 0)
         rep_max_burst = 1 if chat_bcap == 1 else (min(2, chat_bcap) if chat_bcap > 0 else 2)
         already_rep = bool(c.replied_in_turn)
-        receipts = await c.sender.send_burst(
-            c.client,
-            c.chat_id,
-            payload,
-            reply_to=target_id,
-            burst_enabled=("||" in txt and rep_max_burst > 1),
-            max_burst=rep_max_burst,
-            quote_lookup=ql,
-            chat_username=str(c.chat.get("username") or ""),
-            auto_collapse=True,
-            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-            thread_id=c.thread_id,
-            return_receipts=True,
-        )
+        partial_err: Optional[Exception] = None
+        try:
+            receipts = await c.sender.send_burst(
+                c.client,
+                c.chat_id,
+                payload,
+                reply_to=target_id,
+                burst_enabled=("||" in txt and rep_max_burst > 1),
+                max_burst=rep_max_burst,
+                quote_lookup=ql,
+                chat_username=str(c.chat.get("username") or ""),
+                auto_collapse=True,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
+                return_receipts=True,
+            )
+        except PartialSendError as pse:
+            receipts = list(pse.receipts or [])
+            partial_err = pse.cause
         norm_rc = [
             rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": target_id}
             for rc in (receipts or [])
         ]
         sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+        delivered_texts: list[str] = []
         for rc in norm_rc:
             rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+            if rc_txt:
+                delivered_texts.append(rc_txt)
             await self._record_bot_media(
                 int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
             )
@@ -4052,7 +4061,18 @@ class ToolExecutor:
                 c.replied_to_trigger_in_turn = True
             else:
                 c.replied_to_other_in_turn = True
-            c.sent_texts_in_turn.append(strip_quote_tags(txt))
+            c.sent_texts_in_turn.append(" ".join(delivered_texts) if delivered_texts else strip_quote_tags(txt))
+        if partial_err is not None:
+            return {
+                "ok": False,
+                "partial": True,
+                "replied_to_msg_id": target_id,
+                "sent_msg_ids": sent_ids,
+                "error": (
+                    f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено в чат (#{sent_ids}) — "
+                    f"НЕ повторяй уже отправленную часть! Причина обрыва: {type(partial_err).__name__}: {str(partial_err)[:140]}"
+                ),
+            }
         return {
             "ok": bool(sent_ids),
             "replied_to_msg_id": target_id,
@@ -4703,20 +4723,28 @@ class ToolExecutor:
             payload = f"[quote #{rt}: {qt}] {txt}" if qt else txt
             tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
             ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
-            receipts = await c.sender.send_burst(
-                c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
-                quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
-                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                thread_id=c.thread_id,
-                return_receipts=True,
-            )
+            partial_err: Optional[Exception] = None
+            try:
+                receipts = await c.sender.send_burst(
+                    c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
+                    quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
+                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                    thread_id=c.thread_id,
+                    return_receipts=True,
+                )
+            except PartialSendError as pse:
+                receipts = list(pse.receipts or [])
+                partial_err = pse.cause
             norm_rc = [
                 rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": rt}
                 for rc in (receipts or [])
             ]
             sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+            delivered_texts: list[str] = []
             for rc in norm_rc:
                 rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+                if rc_txt:
+                    delivered_texts.append(rc_txt)
                 await self._record_bot_media(int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"))
             if sent_ids:
                 c.sent_media_in_turn = True
@@ -4725,7 +4753,17 @@ class ToolExecutor:
                     c.replied_to_trigger_in_turn = True
                 else:
                     c.replied_to_other_in_turn = True
-                c.sent_texts_in_turn.append(strip_quote_tags(txt))
+                c.sent_texts_in_turn.append(" ".join(delivered_texts) if delivered_texts else strip_quote_tags(txt))
+            if partial_err is not None:
+                return {
+                    "ok": False,
+                    "partial": True,
+                    "sent_msg_ids": sent_ids,
+                    "error": (
+                        f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено (#{sent_ids}) — "
+                        f"НЕ повторяй отправленное! ({type(partial_err).__name__}: {str(partial_err)[:140]})"
+                    ),
+                }
             return {
                 "ok": bool(sent_ids),
                 "sent_msg_ids": sent_ids,
@@ -5891,24 +5929,47 @@ class ToolExecutor:
         except Exception:
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
+        display_out, _, _ = await self.execute_detailed(name, args)
+        return display_out
+
+    async def execute_detailed(self, name: str, args: dict[str, Any]) -> tuple[str, str, bool]:
+        """Execute tool and return (display_out, uncut_raw_out, ok) without parallel state races."""
+        args = args if isinstance(args, dict) else {}
+        try:
+            key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
+        except Exception:
+            key = f"{name}:{args!r}"
+        side_effect_free = self.is_read_only_call(name, args)
         cached = self.ctx.tool_cache.get(key)
         if cached is not None:
             if side_effect_free:
-                return cached
-            return "Этот же вызов с теми же аргументами уже выполнен в этом ходе — результат выше, не повторяй его."
+                raw_c = self.ctx.tool_cache.get(f"__raw__:{key}", cached)
+                return cached, raw_c, True
+            dup_msg = "Этот же вызов с теми же аргументами уже выполнен в этом ходе — результат выше, не повторяй его."
+            return dup_msg, dup_msg, True
+
+        self.ctx.last_tool_ok = True
+        self.ctx.last_raw_tool_out = ""
         out = await self._execute_inner(name, args)
+        # Capture uncut raw output (up to 250KB) BEFORE 18K truncation so res#N handles expose the real tail!
+        raw_out = (self.ctx.last_raw_tool_out or out)[:250000]
+        inner_ok = bool(self.ctx.last_tool_ok)
         if len(out) > MAX_TOOL_OUTPUT_CHARS:
             out = out[:MAX_TOOL_OUTPUT_CHARS] + "\n…[вывод обрезан]"
         is_failed = (
-            out.startswith("Ошибка")
+            (not inner_ok)
+            or out.startswith("Ошибка")
             or out.startswith("ОТКАЗ")
             or out.startswith("СТОП —")
             or out.startswith("STDERR:")
-            or "Traceback (most recent call last):" in out[:500]
+            or out.startswith("Песочница Python отключена")
+            or "Traceback (most recent call last):" in out[:1200]
             or out.startswith("Удалять можно только")
             or out.startswith("Не нашёл своих сообщений")
-            or '"ok": false' in out[:120].lower()
+            or '"ok": false' in out[:320].lower()
         )
+        self.ctx.last_tool_ok = not is_failed
+        self.ctx.last_raw_tool_out = raw_out
         _research_tools = {
             "chat_topics", "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
             "web_image_search", "web_search", "web_extract", "web_crawl", "web_map",
@@ -5923,15 +5984,19 @@ class ToolExecutor:
             # Invalidate read-only cached entries after any mutating tool so follow-up reads see fresh state!
             for k_old in list(self.ctx.tool_cache.keys()):
                 if k_old.startswith("__ro__:"):
+                    raw_k = k_old[len("__ro__:"):]
                     self.ctx.tool_cache.pop(k_old, None)
-                    self.ctx.tool_cache.pop(k_old[len("__ro__:"):], None)
+                    self.ctx.tool_cache.pop(raw_k, None)
+                    self.ctx.tool_cache.pop(f"__raw__:{raw_k}", None)
         if not is_failed:
             self.ctx.tool_cache[key] = out
+            if len(raw_out) > len(out):
+                self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
         elif not side_effect_free and not out.startswith("СТОП —"):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
-        return out
+        return out, raw_out, (not is_failed)
 
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -5998,12 +6063,13 @@ class ToolExecutor:
                 _ms_map = {
                     "user_fact": "update_user_fact",
                     "note": "save_memory_note",
+                    "reflect": "reflect_memory",
                     "search": "search_lore",
                     "daily_pulse": "get_daily_pulse",
                     "my_trace": "get_my_trace",
                 }
                 if act not in _ms_map:
-                    return "Неизвестное action для memory_store (user_fact|note|search|daily_pulse|my_trace)."
+                    return "Неизвестное action для memory_store (user_fact|note|reflect|search|daily_pulse|my_trace)."
                 name = _ms_map[act]
             elif name == "reminders":
                 act = str(args.get("action") or "").strip().lower()
@@ -6076,6 +6142,16 @@ class ToolExecutor:
                     summary=code.replace("\n", " ")[:160],
                     error=(res.get("stderr") or "")[:200] if not res.get("ok") else "",
                 )
+                c.last_tool_ok = bool(res.get("ok", True))
+                raw_parts = []
+                if res.get("stdout"):
+                    raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")
+                if res.get("repr"):
+                    raw_parts.append(f"RESULT:\n{res['repr'][:16000]}")
+                if res.get("stderr"):
+                    raw_parts.append(f"STDERR:\n{res['stderr'][:16000]}")
+                if raw_parts:
+                    c.last_raw_tool_out = "\n".join(raw_parts)
                 parts = []
                 if res.get("stdout"):
                     parts.append(f"STDOUT:\n{res['stdout'][:6000]}")
@@ -7105,6 +7181,52 @@ class ToolExecutor:
                 if media:
                     blocks.append("МЕДИА-СЕЙФ:\n" + "\n".join(f"• id={m['id']} [{m['media_kind']}] {m['title']} ({m['tags']})" for m in media))
                 return "\n\n".join(blocks) or "В памяти ничего не найдено."
+
+            if name == "reflect_memory":
+                lesson = normalize_owner_name(str(args.get("content") or args.get("fact") or "").strip())[:340]
+                situation = normalize_owner_name(str(args.get("title") or "").strip())[:280]
+                target = str(args.get("target") or "").strip()
+                if not lesson:
+                    return "Нужен текст вывода/урока в поле content."
+                scope_raw = str(args.get("scope") or "chat").strip().lower()
+                exp_cid = 0 if (scope_raw == "global" and c.is_owner) else int(c.chat_id)
+                sal = max(1, min(10, int(args.get("salience") or 7)))
+                people: list[str] = []
+                # Optionally nudge the target person's living portrait dynamic_note
+                if target:
+                    t_uid, t_name, t_uname = await self._resolve_user(target)
+                    if t_uid:
+                        is_t_own = (int(t_uid) == int(c.settings.owner_id))
+                        # SECURITY: Only owner turns may update global owner portrait (chat_id=0)!
+                        p_cid = 0 if (is_t_own and c.is_owner) else int(c.chat_id)
+                        await c.db.update_portrait_dynamic_note(
+                            p_cid,
+                            int(t_uid),
+                            display_name=("Owner" if is_t_own else (t_name or target)),
+                            username=t_uname or "",
+                            dynamic_note=lesson[:220],
+                        )
+                        people.append("Owner" if is_t_own else (t_name or target))
+                    else:
+                        people.append(target[:48])
+                eid = await c.db.add_experience(
+                    chat_id=exp_cid,
+                    episode_type="insight",
+                    situation=situation or "Собственное наблюдение в диалоге",
+                    lesson=lesson,
+                    people=people,
+                    salience=sal,
+                )
+                if c.vec_mem is not None and eid:
+                    try:
+                        await c.vec_mem.index_experience({
+                            "id": eid, "chat_id": exp_cid, "episode_type": "insight",
+                            "situation": situation or "Собственное наблюдение в диалоге",
+                            "lesson": lesson, "people": people, "created_at": time.time(),
+                        })
+                    except Exception:
+                        pass
+                return f"Зафиксировал в своей памяти опыта (#{eid})."
 
             if name == "get_daily_pulse":
                 sm = await c.db.get_summary(c.chat_id)

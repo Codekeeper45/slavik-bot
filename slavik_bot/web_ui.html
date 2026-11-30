@@ -1486,6 +1486,33 @@
           </div>
           <div id="ignoreList"></div>
         </div>
+        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
+          <div class="ax-surface-header">
+            <div>
+              <h3 class="ax-surface-title">Журнал опыта и уроков Славика (v5.0)</h3>
+              <p class="ax-surface-desc">Накопленные выводы из споров, правок Owner и ситуаций — влияют на ответы тихо, без цитирования.</p>
+            </div>
+            <span class="ax-badge neutral tabular" id="expCountBadge">0</span>
+          </div>
+          <div class="ax-row" style="margin-bottom:var(--spacing-3);gap:var(--spacing-2);flex-wrap:wrap">
+            <input id="expSituation" class="ax-input" style="max-width:260px" placeholder="Ситуация (опционально)">
+            <input id="expLesson" class="ax-input" style="flex:1;min-width:220px" placeholder="Новый глобальный урок / вывод для Славика...">
+            <button type="button" class="ax-btn primary" onclick="addExperienceUI()">Записать урок</button>
+          </div>
+          <div id="experiencesList"></div>
+        </div>
+
+        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
+          <div class="ax-surface-header">
+            <div>
+              <h3 class="ax-surface-title">Субъективные портреты людей (мнение Славика)</h3>
+              <p class="ax-surface-desc">Живое описание каждого собеседника глазами Славика: характер, манера спора, динамика и вектор (уважение / свой / трение).</p>
+            </div>
+            <span class="ax-badge neutral tabular" id="portraitCountBadge">0</span>
+          </div>
+          <div id="portraitsList"></div>
+        </div>
+
         <div class="ax-surface" style="padding:var(--spacing-4)">
           <div class="ax-row">
             <input type="search" class="ax-input" id="dossierFilterInput" placeholder="Поиск по имени, @username или факту..." style="max-width:360px" oninput="renderDossiers()">
@@ -1909,6 +1936,8 @@ let MODELS = [];
 let PERSONAS = [];
 let CHATS = [];
 let DOSSIERS = [];
+let PORTRAITS = [];
+let EXPERIENCES = [];
 let STICKERS = [];
 let VAULT = [];
 let IGNORED = [];
@@ -2065,6 +2094,8 @@ async function loadAll(notify = false) {
     api('/api/media_vault'), api('/api/ignore'),
     api('/api/traces?limit=30'),
     api('/api/skills/drafts'),
+    api('/api/portraits?limit=120'),
+    api('/api/experiences?limit=120'),
   ]);
   const val = (i, def) => (settled[i] && settled[i].status === 'fulfilled' && settled[i].value) ? settled[i].value : def;
   const md = val(0, { models: [] }), ch = val(1, { chats: [] }), ps = val(2, { personas: [] });
@@ -2078,6 +2109,8 @@ async function loadAll(notify = false) {
   STICKERS = sk.stickers || [];
   VAULT = mv.items || [];
   IGNORED = ig.ignored || [];
+  PORTRAITS = Array.isArray(val(12, [])) ? val(12, []) : [];
+  EXPERIENCES = Array.isArray(val(13, [])) ? val(13, []) : [];
 
   // Account status in sidebar
   const dot = document.getElementById('statusDot');
@@ -2276,6 +2309,8 @@ async function loadAll(notify = false) {
   // Render dynamic lists
   renderChats();
   renderIgnored();
+  renderExperiences();
+  renderPortraits();
   renderDossiers();
   renderStickers();
   renderVault();
@@ -2496,6 +2531,80 @@ async function addIgnore() {
 async function delIgnore(id) {
   await api('/api/ignore/' + Number(id), { method: 'DELETE' });
   toast('Убрано из чёрного списка', 'success');
+  loadAll();
+}
+
+function renderExperiences() {
+  const box = document.getElementById('experiencesList');
+  const bdg = document.getElementById('expCountBadge');
+  if (!box) return;
+  if (bdg) bdg.textContent = String(EXPERIENCES.filter(e => e.active).length) + '/' + String(EXPERIENCES.length);
+  if (!EXPERIENCES.length) {
+    box.innerHTML = '<div style="font-size:0.85rem;color:var(--color-text-secondary)">Пока нет записей опыта.</div>';
+    return;
+  }
+  box.innerHTML = EXPERIENCES.slice(0, 30).map(e => `
+    <div style="border-top:1px solid var(--color-border-subtle);padding:var(--spacing-2) 0;opacity:${e.active ? 1 : 0.55}">
+      <div class="ax-row" style="justify-content:space-between;align-items:flex-start;gap:var(--spacing-2)">
+        <div style="flex:1">
+          <span class="ax-badge neutral">${Number(e.chat_id) === 0 ? '🌍 глоб' : '💬 ' + esc(e.chat_id)}</span>
+          <span class="ax-badge neutral">${esc(e.episode_type || 'insight')} ★${esc(e.salience || 5)}</span>
+          <strong style="margin-left:6px">${esc(e.lesson || '')}</strong>
+          ${e.situation ? `<div style="font-size:0.78rem;color:var(--color-text-secondary);margin-top:2px">Ситуация: ${esc(e.situation)}</div>` : ''}
+        </div>
+        <button type="button" class="ax-btn ghost sm" onclick="delExperienceUI(${Number(e.id)})">Удалить</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function addExperienceUI() {
+  const lesson = (document.getElementById('expLesson')?.value || '').trim();
+  const situation = (document.getElementById('expSituation')?.value || '').trim();
+  if (!lesson) return toast('Напиши текст урока', 'error');
+  await api('/api/experiences', { method: 'POST', body: JSON.stringify({ chat_id: 0, episode_type: 'correction', situation, lesson, salience: 9 }) });
+  document.getElementById('expLesson').value = '';
+  document.getElementById('expSituation').value = '';
+  toast('Глобальный урок записан', 'success');
+  loadAll();
+}
+
+async function delExperienceUI(id) {
+  await api('/api/experiences/' + Number(id), { method: 'DELETE' });
+  toast('Запись опыта удалена', 'success');
+  loadAll();
+}
+
+function renderPortraits() {
+  const box = document.getElementById('portraitsList');
+  const bdg = document.getElementById('portraitCountBadge');
+  if (!box) return;
+  if (bdg) bdg.textContent = String(PORTRAITS.length);
+  if (!PORTRAITS.length) {
+    box.innerHTML = '<div style="font-size:0.85rem;color:var(--color-text-secondary)">Живых портретов пока нет.</div>';
+    return;
+  }
+  box.innerHTML = PORTRAITS.slice(0, 40).map(pt => `
+    <div style="border-top:1px solid var(--color-border-subtle);padding:var(--spacing-3) 0">
+      <div class="ax-row" style="justify-content:space-between;align-items:flex-start;gap:var(--spacing-2)">
+        <div style="flex:1">
+          <strong>${esc(pt.display_name || pt.user_id)}</strong>
+          ${pt.username ? `<span style="color:var(--color-text-secondary)"> @${esc(pt.username)}</span>` : ''}
+          <span class="ax-badge neutral" style="margin-left:6px">${Number(pt.chat_id) === 0 ? '🌍 общий' : 'чат ' + esc(pt.chat_id)}</span>
+          <span class="ax-badge neutral">уваж ${esc(pt.respect)} · свой ${esc(pt.trust)} · трение ${esc(pt.friction)}</span>
+          <div style="margin-top:4px;font-size:0.88rem">${esc(pt.portrait || '')}</div>
+          ${pt.debate_style ? `<div style="margin-top:2px;font-size:0.78rem;color:var(--color-text-secondary)"><b>Манера:</b> ${esc(pt.debate_style)}</div>` : ''}
+          ${pt.dynamic_note ? `<div style="margin-top:2px;font-size:0.78rem;color:var(--color-text-secondary)"><b>Динамика:</b> ${esc(pt.dynamic_note)}</div>` : ''}
+        </div>
+        <button type="button" class="ax-btn ghost sm" onclick="delPortraitUI(${Number(pt.chat_id)}, ${Number(pt.user_id)})">Удалить</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function delPortraitUI(cid, uid) {
+  await api('/api/portraits/' + Number(cid) + '/' + Number(uid), { method: 'DELETE' });
+  toast('Портрет удалён', 'success');
   loadAll();
 }
 

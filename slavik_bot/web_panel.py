@@ -161,6 +161,26 @@ class AuthPassReq(BaseModel):
     password: str
 
 
+class PortraitUpsertReq(BaseModel):
+    display_name: str = ""
+    username: str = ""
+    portrait: str = ""
+    debate_style: str = ""
+    dynamic_note: str = ""
+    respect: int = 0
+    trust: int = 0
+    friction: int = 0
+
+
+class ExperienceCreateReq(BaseModel):
+    chat_id: int = 0
+    episode_type: str = "insight"
+    situation: str = ""
+    lesson: str
+    people: list[str] = []
+    salience: int = 8
+
+
 def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUserbot) -> FastAPI:
     app = FastAPI(title="Slavik Control Panel", docs_url=None, redoc_url=None)
     static_dir = Path(__file__).resolve().parent / "static"
@@ -506,6 +526,62 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])
     async def save_dossier(user_id: int, req: DossierUpdateReq):
         await db.save_dossier_facts(user_id, req.facts, req.display_name, req.username, chat_id=int(req.chat_id or 0))
+        return {"ok": True}
+
+    # ---- v5.0: Subjective Person Portraits & Experience Journal ----
+    @app.get("/api/portraits", dependencies=[Depends(require_auth)])
+    async def list_portraits(chat_id: Optional[int] = None, limit: int = 120):
+        return await db.list_all_portraits(chat_id=chat_id, limit=min(300, max(1, limit)))
+
+    @app.put("/api/portraits/{chat_id}/{user_id}", dependencies=[Depends(require_auth)])
+    async def upsert_portrait(chat_id: int, user_id: int, req: PortraitUpsertReq):
+        await db.upsert_person_portrait(
+            chat_id,
+            user_id,
+            display_name=req.display_name,
+            username=req.username,
+            portrait=req.portrait,
+            debate_style=req.debate_style,
+            dynamic_note=req.dynamic_note,
+            respect=req.respect,
+            trust=req.trust,
+            friction=req.friction,
+            reset_counter=False,
+        )
+        return {"ok": True, "portrait": await db.get_person_portrait(chat_id, user_id)}
+
+    @app.delete("/api/portraits/{chat_id}/{user_id}", dependencies=[Depends(require_auth)])
+    async def delete_portrait(chat_id: int, user_id: int):
+        await db.delete_person_portrait(chat_id, user_id)
+        return {"ok": True}
+
+    @app.get("/api/experiences", dependencies=[Depends(require_auth)])
+    async def list_experiences(chat_id: Optional[int] = None, active_only: int = 0, limit: int = 120):
+        return await db.list_all_experiences(
+            chat_id=chat_id, active_only=bool(active_only), limit=min(300, max(1, limit))
+        )
+
+    @app.post("/api/experiences", dependencies=[Depends(require_auth)])
+    async def create_experience(req: ExperienceCreateReq):
+        eid = await db.add_experience(
+            chat_id=req.chat_id,
+            episode_type=req.episode_type,
+            situation=req.situation or "Добавлено Owner в панели",
+            lesson=req.lesson,
+            people=req.people,
+            salience=req.salience,
+        )
+        exp_row = await db.get_experience_by_id(eid)
+        if bot.vec_mem is not None and exp_row:
+            try:
+                await bot.vec_mem.index_experience(exp_row)
+            except Exception:
+                pass
+        return {"ok": True, "id": eid, "experience": exp_row}
+
+    @app.delete("/api/experiences/{exp_id}", dependencies=[Depends(require_auth)])
+    async def delete_experience(exp_id: int):
+        await db.delete_experience(exp_id)
         return {"ok": True}
 
     @app.delete("/api/dossiers/{user_id}", dependencies=[Depends(require_auth)])

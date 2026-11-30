@@ -260,7 +260,7 @@ class LivingEngine:
     # ---- Memory Palace Retrieval ----
     async def recall_palace(self, chat_id: int, incoming_text: str, limit: int = 5, thread_id: int = 0) -> list[dict[str, Any]]:
         kws = extract_keywords(incoming_text, limit=10)
-        rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=80, thread_id=thread_id)
+        rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=250, thread_id=thread_id)
         if not rows:
             return []
         now_ts = time.time()

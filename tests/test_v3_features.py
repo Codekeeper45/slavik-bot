@@ -1283,7 +1283,10 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         assert SlavikUserbot._should_suppress_post_reply("*Ответил Wayne реплаем на сообщение*", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"
         assert SlavikUserbot._should_suppress_post_reply("Ответ отправлен реплаем Николаю 🐋", ["Привет"], replied_to_other=True, replied_in_turn=True) == "post_reply_meta_ack"
         assert SlavikUserbot._should_suppress_post_reply("Вот текст пасты", ["Вот текст пасты"], replied_to_trigger=True, replied_in_turn=True) == "duplicate_of_tool_sent"
-        assert SlavikUserbot._should_suppress_post_reply("А вот ещё длинный дублирующий ответ сверху на тот же вопрос", ["Привет"], replied_to_trigger=True, replied_in_turn=True) == "post_reply_to_trigger_dup"
+        # v5.0 Codex hardening #4: short filler acks & real duplicates are suppressed, while genuine new caveats/negations are preserved!
+        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Привет"], replied_to_trigger=True, replied_in_turn=True) == "post_reply_to_trigger_dup"
+        assert SlavikUserbot._should_suppress_post_reply("Привет, дружище", ["Привет, дружище"], replied_to_trigger=True, replied_in_turn=True) == "duplicate_of_tool_sent"
+        assert SlavikUserbot._should_suppress_post_reply("Только учти, второй файл не прикрепился", ["Привет"], replied_to_trigger=True, replied_in_turn=True) == ""
 
         prog_sent: list[str] = []
         class _ProgSender39:

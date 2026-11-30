@@ -2203,6 +2203,59 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, persona_id=pid)
                 await reply_html(f"Переключил характер чата на <b>{esc_html(p['name'])}</b> (<code>{esc_html(pid)}</code>)")
                 return True
+            if sub in ("опыт", "уроки", "experience", "exp"):
+                exps = await self.db.list_active_experiences(chat_id=chat_id, include_global=True, limit=12)
+                if not exps:
+                    await reply_html("<b>Журнал опыта Славика пока пуст.</b> Он наполняется автоматически после споров, правок и ситуаций.")
+                    return True
+                lines_e = []
+                for ex in exps:
+                    sc = "🌍 глоб" if int(ex.get("chat_id") or 0) == 0 else "💬 чат"
+                    sit_part = f"\n  <i>Ситуация: {esc_html(ex.get('situation','')[:140])}</i>" if ex.get("situation") else ""
+                    lines_e.append(
+                        f"• <b>#{ex['id']}</b> [{sc}/{esc_html(ex.get('episode_type',''))} ★{ex.get('salience',5)}] "
+                        f"{esc_html(ex.get('lesson',''))}{sit_part}"
+                    )
+                await reply_html("<b>Опыт и уроки Славика:</b>\n" + "\n".join(lines_e))
+                return True
+            if sub in ("мнение", "портрет", "opinion", "portrait"):
+                q_who = rest.strip().lstrip("@").lower()
+                ports = await self.db.list_all_portraits(chat_id=chat_id, limit=60)
+                own_p = await self.db.get_person_portrait(0, self.settings.owner_id)
+                if own_p and (own_p.get("portrait") or own_p.get("dynamic_note")):
+                    ports = [own_p] + [p for p in ports if int(p.get("user_id") or 0) != int(self.settings.owner_id)]
+                if not ports:
+                    await reply_html("<b>Живых портретов в этом чате пока нет.</b> Они формируются автоматически по сообщениям участников.")
+                    return True
+                if q_who:
+                    hit = next(
+                        (
+                            p for p in ports
+                            if q_who in str(p.get("display_name") or "").lower()
+                            or q_who in str(p.get("username") or "").lower()
+                            or q_who == str(p.get("user_id") or "")
+                        ),
+                        None,
+                    )
+                    if not hit:
+                        await reply_html(f"Портрет по запросу <code>{esc_html(q_who)}</code> не найден.")
+                        return True
+                    await reply_html(
+                        f"<b>Мнение Славика о {esc_html(hit.get('display_name') or str(hit.get('user_id')))}</b> "
+                        f"(уваж={hit.get('respect',0)}, свой={hit.get('trust',0)}, трение={hit.get('friction',0)}):\n"
+                        f"• <b>Портрет:</b> {esc_html(hit.get('portrait') or '—')}\n"
+                        f"• <b>Манера:</b> {esc_html(hit.get('debate_style') or '—')}\n"
+                        f"• <b>Динамика:</b> {esc_html(hit.get('dynamic_note') or '—')}"
+                    )
+                    return True
+                lines_p = [
+                    f"• <b>{esc_html(p.get('display_name') or str(p.get('user_id')))}</b> "
+                    f"(уваж={p.get('respect',0)}, свой={p.get('trust',0)}, тр={p.get('friction',0)}): "
+                    f"{esc_html((p.get('portrait') or p.get('dynamic_note') or '')[:140])}"
+                    for p in ports[:10]
+                ]
+                await reply_html("<b>Живые портреты Славика:</b>\n" + "\n".join(lines_p) + "\n\n<i>Детально: /славик мнение имя</i>")
+                return True
             if sub in ("pulse", "пульс", "сводка"):
                 pulse = await self.memory.build_daily_pulse(chat_id)
                 # LLM output is untrusted markup: escape it for parse_mode=html
@@ -2227,7 +2280,7 @@ class CommandHandler:
             await reply_html(
                 f"Неизвестная подкоманда <code>{esc_html(sub)}</code>.\n"
                 "Доступно: <code>status</code> (статус) · <code>model</code> (модель) · <code>on</code>/<code>off</code> (вкл/выкл) · "
-                "<code>list</code> (чаты) · <code>persona</code> (режим) · <code>pulse</code> (пульс) · "
+                "<code>list</code> (чаты) · <code>persona</code> (режим) · <code>pulse</code> (пульс) · <code>опыт</code> · <code>мнение</code> · "
                 "<code>links</code> (ссылки) · <code>динамика</code> · <code>typos</code> (опечатки) · "
                 "<code>reset</code> (сброс) · <code>help</code> (помощь)"
             )

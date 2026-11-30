@@ -361,6 +361,51 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_skill_drafts_status ON skill_drafts(status, id DESC);
+
+CREATE TABLE IF NOT EXISTS person_portraits (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    portrait TEXT NOT NULL DEFAULT '',
+    debate_style TEXT NOT NULL DEFAULT '',
+    dynamic_note TEXT NOT NULL DEFAULT '',
+    respect INTEGER NOT NULL DEFAULT 0,
+    trust INTEGER NOT NULL DEFAULT 0,
+    friction INTEGER NOT NULL DEFAULT 0,
+    msg_count_since_update INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_portraits_chat_upd ON person_portraits(chat_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS experience_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    episode_type TEXT NOT NULL DEFAULT 'social',
+    situation TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    people_json TEXT NOT NULL DEFAULT '[]',
+    salience INTEGER NOT NULL DEFAULT 5,
+    times_recalled INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    last_used_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_exp_chat_active ON experience_journal(chat_id, active, salience DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS memory_epochs (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_ts ON messages(chat_id, sender_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_chat_id ON turn_traces(chat_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_vec_chat_thread_ts ON vec_index(chat_id, thread_id, ts DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -415,6 +460,7 @@ class Database:
         self.path = Path(path)
         self.conn: Optional[aiosqlite.Connection] = None
         self._vec_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -464,6 +510,9 @@ class Database:
             if col not in cols_cache[table]:
                 await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols_cache[table].add(col)
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_thread_ts ON messages(chat_id, thread_id, ts DESC)"
+        )
 
     async def close(self) -> None:
         if self.conn:
@@ -669,7 +718,7 @@ class Database:
 
     async def get_messages_since(self, chat_id: int, after_msg_id: int, limit: int = 500) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
-            "SELECT * FROM messages WHERE chat_id = ? AND msg_id > ? ORDER BY ts ASC LIMIT ?",
+            "SELECT * FROM messages WHERE chat_id = ? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?",
             (chat_id, after_msg_id, limit),
         )
         return [dict(r) for r in await cur.fetchall()]
@@ -941,6 +990,13 @@ class Database:
             )
         return [str(r["fact"]) for r in await cur.fetchall()]
 
+    async def get_local_dossier_facts(self, user_id: int, chat_id: int) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT fact FROM dossier_facts WHERE user_id = ? AND chat_id = ? ORDER BY updated_at ASC, id ASC",
+            (int(user_id), int(chat_id)),
+        )
+        return [str(r["fact"]) for r in await cur.fetchall() if str(r["fact"]).strip()]
+
     async def get_dossier(self, user_id: int, chat_id: Optional[int] = None) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM user_dossiers WHERE user_id = ?", (user_id,))
         row = await cur.fetchone()
@@ -1037,42 +1093,43 @@ class Database:
         now = time.time()
         counter_sql = "0" if reset_counter else "user_dossiers.msg_count_since_update"
         # Global admin edit (chat_id==0) writes to user_dossiers.facts_json; chat-scoped writes ONLY to dossier_facts!
-        if int(chat_id) == 0:
-            await self.conn.execute(
-                f"""
-                INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
-                VALUES(?, ?, ?, ?, 0, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
-                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
-                    facts_json = excluded.facts_json,
-                    msg_count_since_update = {counter_sql},
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, display_name or "", username or "", json.dumps(clean_facts, ensure_ascii=False), now),
-            )
-        else:
-            await self.conn.execute(
-                f"""
-                INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
-                VALUES(?, ?, ?, '[]', 0, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
-                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
-                    msg_count_since_update = {counter_sql},
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, display_name or "", username or "", now),
-            )
-            await self.conn.execute(
-                "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (user_id, int(chat_id))
-            )
-            for txt in clean_facts:
+        async with self._write_lock:
+            if int(chat_id) == 0:
                 await self.conn.execute(
-                    "INSERT OR IGNORE INTO dossier_facts(user_id, chat_id, fact, updated_at) VALUES(?, ?, ?, ?)",
-                    (user_id, int(chat_id), txt, now),
+                    f"""
+                    INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
+                    VALUES(?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
+                        username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
+                        facts_json = excluded.facts_json,
+                        msg_count_since_update = {counter_sql},
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, display_name or "", username or "", json.dumps(clean_facts, ensure_ascii=False), now),
                 )
-        await self.conn.commit()
+            else:
+                await self.conn.execute(
+                    f"""
+                    INSERT INTO user_dossiers(user_id, display_name, username, facts_json, msg_count_since_update, updated_at)
+                    VALUES(?, ?, ?, '[]', 0, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE user_dossiers.display_name END,
+                        username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_dossiers.username END,
+                        msg_count_since_update = {counter_sql},
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, display_name or "", username or "", now),
+                )
+                await self.conn.execute(
+                    "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (user_id, int(chat_id))
+                )
+                for txt in clean_facts:
+                    await self.conn.execute(
+                        "INSERT OR IGNORE INTO dossier_facts(user_id, chat_id, fact, updated_at) VALUES(?, ?, ?, ?)",
+                        (user_id, int(chat_id), txt, now),
+                    )
+            await self.conn.commit()
 
     async def reset_dossier_counter(self, user_id: int) -> None:
         await self.conn.execute("UPDATE user_dossiers SET msg_count_since_update = 0 WHERE user_id = ?", (user_id,))
@@ -1833,44 +1890,54 @@ class Database:
         quote = (quote or "")[:500]
         key = _norm_text(quote)
         key_words = {w for w in key.split() if len(w) >= 3}
-        cur = await self.conn.execute(
-            "SELECT id, quote, salience, keywords FROM memory_palace WHERE chat_id = ? AND hall = ? ORDER BY id DESC LIMIT 300",
-            (chat_id, hall),
-        )
-        for r in await cur.fetchall():
-            rk = _norm_text(r["quote"])
-            if not key or not rk:
-                continue
-            is_dup = (rk == key) or (len(key) >= 24 and len(rk) >= 24 and (key in rk or rk in key))
-            if not is_dup and len(key_words) >= 4:
-                rw = {w for w in rk.split() if len(w) >= 3}
-                if rw:
-                    jacc = len(key_words & rw) / float(len(key_words | rw))
-                    if jacc >= 0.78:
-                        is_dup = True
-            if is_dup:
-                better_q = quote if len(quote) > len(str(r["quote"] or "")) else str(r["quote"] or "")
-                merged_kw = " ".join(dict.fromkeys((f"{r['keywords'] or ''} {keywords or ''}").split()))[:300]
-                await self.conn.execute(
-                    "UPDATE memory_palace SET quote = ?, salience = MAX(salience, ?), keywords = ?, room = ?, created_at = ? WHERE id = ?",
-                    (better_q, sal, merged_kw, room, time.time(), r["id"]),
-                )
-                await self.conn.commit()
-                return int(r["id"])
-        ins = await self.conn.execute(
-            "INSERT INTO memory_palace(chat_id, hall, room, quote, keywords, salience, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (chat_id, hall, room, quote, (keywords or "")[:300], sal, time.time()),
-        )
-        await self.conn.execute(
-            """
-            DELETE FROM memory_palace WHERE chat_id = ? AND id NOT IN (
-                SELECT id FROM memory_palace WHERE chat_id = ? ORDER BY salience DESC, id DESC LIMIT ?
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "SELECT id, quote, salience, keywords, created_at FROM memory_palace WHERE chat_id = ? AND hall = ? ORDER BY id DESC LIMIT 300",
+                (chat_id, hall),
             )
-            """,
-            (chat_id, chat_id, PALACE_MAX_PER_CHAT),
-        )
-        await self.conn.commit()
-        return int(ins.lastrowid or 0)
+            for r in await cur.fetchall():
+                rk = _norm_text(r["quote"])
+                if not key or not rk:
+                    continue
+                is_dup = (rk == key) or (len(key) >= 24 and len(rk) >= 24 and (key in rk or rk in key))
+                if not is_dup and len(key_words) >= 4:
+                    rw = {w for w in rk.split() if len(w) >= 3}
+                    if rw:
+                        jacc = len(key_words & rw) / float(len(key_words | rw))
+                        if jacc >= 0.78:
+                            is_dup = True
+                if is_dup:
+                    better_q = quote if len(quote) > len(str(r["quote"] or "")) else str(r["quote"] or "")
+                    merged_kw = " ".join(dict.fromkeys((f"{r['keywords'] or ''} {keywords or ''}").split()))[:300]
+                    # Preserve original created_at for open_loops so stale promises never reset their 72h TTL!
+                    kept_ts = float(r["created_at"] or time.time()) if hall == "open_loops" else time.time()
+                    await self.conn.execute(
+                        "UPDATE memory_palace SET quote = ?, salience = MAX(salience, ?), keywords = ?, room = ?, created_at = ? WHERE id = ?",
+                        (better_q, sal, merged_kw, room, kept_ts, r["id"]),
+                    )
+                    await self.conn.commit()
+                    return int(r["id"])
+            ins = await self.conn.execute(
+                "INSERT INTO memory_palace(chat_id, hall, room, quote, keywords, salience, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, hall, room, quote, (keywords or "")[:300], sal, time.time()),
+            )
+            pruned_cur = await self.conn.execute(
+                """
+                SELECT id FROM memory_palace WHERE chat_id = ? AND id NOT IN (
+                    SELECT id FROM memory_palace WHERE chat_id = ? ORDER BY salience DESC, id DESC LIMIT ?
+                )
+                """,
+                (chat_id, chat_id, PALACE_MAX_PER_CHAT),
+            )
+            pruned_ids = [int(pr["id"]) for pr in await pruned_cur.fetchall()]
+            if pruned_ids:
+                ph = ",".join("?" for _ in pruned_ids)
+                await self.conn.execute(f"DELETE FROM memory_palace WHERE id IN ({ph})", pruned_ids)
+                await self._delete_vec_by_query(
+                    f"kind = 'palace' AND ref_id IN ({ph})", pruned_ids, commit=False
+                )
+            await self.conn.commit()
+            return int(ins.lastrowid or 0)
 
     async def close_palace_loop(self, chat_id: int, room: str) -> None:
         """An open loop that was followed up becomes a plain event (stops being force-injected)."""
@@ -2255,9 +2322,21 @@ class Database:
         dim: int,
         commit: bool = True,
     ) -> int:
+        if self.conn is None:
+            return 0
         clean_author = author[:64]
         clean_text = text[:900]
         async with self._vec_lock:
+            if self.conn is None:
+                return 0
+            # Tombstone guard: never resurrect a deleted chat message via a delayed background embedding task
+            if kind == "msg":
+                ex_cur = await self.conn.execute(
+                    "SELECT 1 FROM messages WHERE chat_id = ? AND msg_id = ? LIMIT 1",
+                    (int(chat_id), int(ref_id)),
+                )
+                if (await ex_cur.fetchone()) is None:
+                    return 0
             cur = await self.conn.execute(
                 """
                 INSERT INTO vec_index(chat_id, thread_id, kind, ref_id, ts, author, text, vec, dim)
@@ -2328,7 +2407,7 @@ class Database:
             sql.append(f"AND v.kind IN ({ph})")
             params.extend(kinds)
         if thread_id is not None and int(thread_id) > 0:
-            sql.append("AND (v.thread_id = ? OR v.kind IN ('lore', 'vault'))")
+            sql.append("AND (v.thread_id = ? OR v.kind IN ('lore', 'vault', 'experience'))")
             params.append(int(thread_id))
         if start_ts is not None:
             sql.append("AND v.ts >= ?")
@@ -2361,7 +2440,7 @@ class Database:
             sql.append(f"AND kind IN ({ph})")
             params.extend(kinds)
         if thread_id is not None and int(thread_id) > 0:
-            sql.append("AND (thread_id = ? OR kind IN ('lore', 'vault'))")
+            sql.append("AND (thread_id = ? OR kind IN ('lore', 'vault', 'experience'))")
             params.append(int(thread_id))
         if start_ts is not None:
             sql.append("AND ts >= ?")
@@ -2384,17 +2463,41 @@ class Database:
         return r
 
     # ---- v3: User Privacy Self-Service ("Славик, забудь меня") ----
-    async def forget_user_in_chat(self, chat_id: int, user_id: int, *, all_chats: bool = False) -> dict[str, int]:
-        if all_chats:
-            c1 = await self.conn.execute("DELETE FROM dossier_facts WHERE user_id = ?", (int(user_id),))
-            await self.conn.execute("UPDATE user_dossiers SET facts_json = '[]' WHERE user_id = ?", (int(user_id),))
-            await self.conn.commit()
-            return {"facts_deleted": int(c1.rowcount or 0), "scope": 0}
-        c1 = await self.conn.execute(
-            "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (int(user_id), int(chat_id))
+    async def get_memory_epoch(self, chat_id: int, user_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(MAX(epoch), 0) FROM memory_epochs WHERE user_id = ? AND chat_id IN (0, ?)",
+            (int(user_id), int(chat_id)),
         )
-        await self.conn.commit()
-        return {"facts_deleted": int(c1.rowcount or 0), "scope": int(chat_id)}
+        row = await cur.fetchone()
+        return int(row[0] if row else 0)
+
+    async def forget_user_in_chat(self, chat_id: int, user_id: int, *, all_chats: bool = False) -> dict[str, int]:
+        now = time.time()
+        async with self._write_lock:
+            if all_chats:
+                c1 = await self.conn.execute("DELETE FROM dossier_facts WHERE user_id = ?", (int(user_id),))
+                await self.conn.execute("UPDATE user_dossiers SET facts_json = '[]' WHERE user_id = ?", (int(user_id),))
+                await self.conn.execute("DELETE FROM person_portraits WHERE user_id = ?", (int(user_id),))
+                await self.conn.execute(
+                    """INSERT INTO memory_epochs(chat_id, user_id, epoch, updated_at) VALUES(0, ?, 1, ?)
+                       ON CONFLICT(chat_id, user_id) DO UPDATE SET epoch = epoch + 1, updated_at = excluded.updated_at""",
+                    (int(user_id), now),
+                )
+                await self.conn.commit()
+                return {"facts_deleted": int(c1.rowcount or 0), "scope": 0}
+            c1 = await self.conn.execute(
+                "DELETE FROM dossier_facts WHERE user_id = ? AND chat_id = ?", (int(user_id), int(chat_id))
+            )
+            await self.conn.execute(
+                "DELETE FROM person_portraits WHERE user_id = ? AND chat_id = ?", (int(user_id), int(chat_id))
+            )
+            await self.conn.execute(
+                """INSERT INTO memory_epochs(chat_id, user_id, epoch, updated_at) VALUES(?, ?, 1, ?)
+                   ON CONFLICT(chat_id, user_id) DO UPDATE SET epoch = epoch + 1, updated_at = excluded.updated_at""",
+                (int(chat_id), int(user_id), now),
+            )
+            await self.conn.commit()
+            return {"facts_deleted": int(c1.rowcount or 0), "scope": int(chat_id)}
 
     # ---- v3: Interactive Chat Games & Leaderboard ----
     async def create_game(self, chat_id: int, game_type: str, state: dict[str, Any]) -> int:
@@ -2555,3 +2658,332 @@ class Database:
                 (status[:24], time.time(), int(draft_id)),
             )
         await self.conn.commit()
+
+    # ---- v5.0: Subjective Person Portraits & Relational Vectors ----
+    async def get_person_portrait(
+        self, chat_id: int, user_id: int, *, fallback_global: bool = False
+    ) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM person_portraits WHERE chat_id = ? AND user_id = ?",
+            (int(chat_id), int(user_id)),
+        )
+        row = await cur.fetchone()
+        if row:
+            return dict(row)
+        if fallback_global and int(chat_id) != 0:
+            cur2 = await self.conn.execute(
+                "SELECT * FROM person_portraits WHERE chat_id = 0 AND user_id = ?",
+                (int(user_id),),
+            )
+            row2 = await cur2.fetchone()
+            if row2:
+                return dict(row2)
+        return None
+
+    async def get_chat_portraits(
+        self, chat_id: int, user_ids: list[int], *, owner_id: int = 0
+    ) -> dict[int, dict[str, Any]]:
+        clean_ids = sorted({int(u) for u in (user_ids or []) if int(u or 0) > 0})
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
+        cur = await self.conn.execute(
+            f"SELECT * FROM person_portraits WHERE chat_id = ? AND user_id IN ({ph})",
+            [int(chat_id), *clean_ids],
+        )
+        out: dict[int, dict[str, Any]] = {int(r["user_id"]): dict(r) for r in await cur.fetchall()}
+        # Owner portrait may live globally at chat_id=0 (cross-chat friendship with Owner)
+        if owner_id and int(owner_id) in clean_ids and int(owner_id) not in out:
+            own_p = await self.get_person_portrait(0, int(owner_id))
+            if own_p:
+                out[int(owner_id)] = own_p
+        return out
+
+    async def upsert_person_portrait(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        display_name: str = "",
+        username: str = "",
+        portrait: str = "",
+        debate_style: str = "",
+        dynamic_note: str = "",
+        respect: int = 0,
+        trust: int = 0,
+        friction: int = 0,
+        reset_counter: bool = True,
+    ) -> None:
+        now = time.time()
+        r = max(-10, min(10, int(respect or 0)))
+        t = max(-10, min(10, int(trust or 0)))
+        f = max(0, min(10, int(friction or 0)))
+        async with self._write_lock:
+            existing = await self.get_person_portrait(int(chat_id), int(user_id))
+            if existing:
+                new_ver = int(existing.get("version") or 1) + 1
+                cnt_sql = "0" if reset_counter else "msg_count_since_update"
+                await self.conn.execute(
+                    f"""UPDATE person_portraits
+                        SET display_name=?, username=?, portrait=?, debate_style=?, dynamic_note=?,
+                            respect=?, trust=?, friction=?, msg_count_since_update={cnt_sql},
+                            version=?, updated_at=?
+                        WHERE chat_id=? AND user_id=?""",
+                    (
+                        (display_name or existing.get("display_name") or "")[:80],
+                        (username or existing.get("username") or "").lstrip("@")[:48],
+                        (portrait if portrait != "" else existing.get("portrait") or "")[:650],
+                        (debate_style if debate_style != "" else existing.get("debate_style") or "")[:240],
+                        (dynamic_note if dynamic_note != "" else existing.get("dynamic_note") or "")[:240],
+                        r, t, f, new_ver, now, int(chat_id), int(user_id),
+                    ),
+                )
+            else:
+                await self.conn.execute(
+                    """INSERT INTO person_portraits(
+                           chat_id, user_id, display_name, username, portrait, debate_style, dynamic_note,
+                           respect, trust, friction, msg_count_since_update, version, updated_at
+                       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)""",
+                    (
+                        int(chat_id), int(user_id),
+                        (display_name or "")[:80], (username or "").lstrip("@")[:48],
+                        (portrait or "")[:650], (debate_style or "")[:240], (dynamic_note or "")[:240],
+                        r, t, f, now,
+                    ),
+                )
+            await self.conn.commit()
+
+    async def bump_portrait_counter(self, chat_id: int, user_id: int, display_name: str = "", username: str = "") -> int:
+        now = time.time()
+        await self.conn.execute(
+            """INSERT INTO person_portraits(chat_id, user_id, display_name, username, msg_count_since_update, updated_at)
+               VALUES(?, ?, ?, ?, 1, ?)
+               ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                   msg_count_since_update = msg_count_since_update + 1,
+                   display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE person_portraits.display_name END,
+                   username = CASE WHEN excluded.username != '' THEN excluded.username ELSE person_portraits.username END""",
+            (int(chat_id), int(user_id), (display_name or "")[:80], (username or "").lstrip("@")[:48], now),
+        )
+        await self.conn.commit()
+        cur = await self.conn.execute(
+            "SELECT msg_count_since_update FROM person_portraits WHERE chat_id=? AND user_id=?",
+            (int(chat_id), int(user_id)),
+        )
+        row = await cur.fetchone()
+        return int(row[0] if row else 0)
+
+    async def reset_portrait_counter(self, chat_id: int, user_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE person_portraits SET msg_count_since_update = 0 WHERE chat_id = ? AND user_id = ?",
+            (int(chat_id), int(user_id)),
+        )
+        await self.conn.commit()
+
+    async def update_portrait_dynamic_note(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        display_name: str = "",
+        username: str = "",
+        dynamic_note: str = "",
+        respect_delta: int = 0,
+        trust_delta: int = 0,
+        friction_delta: int = 0,
+    ) -> None:
+        now = time.time()
+        rd = int(respect_delta or 0)
+        td = int(trust_delta or 0)
+        fd = int(friction_delta or 0)
+        dn = (display_name or "")[:80]
+        un = (username or "").lstrip("@")[:48]
+        note = (dynamic_note or "")[:240]
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT INTO person_portraits(
+                       chat_id, user_id, display_name, username, portrait, debate_style, dynamic_note,
+                       respect, trust, friction, msg_count_since_update, version, updated_at
+                   ) VALUES(
+                       ?, ?, ?, ?, '', '', ?,
+                       MAX(-10, MIN(10, ?)), MAX(-10, MIN(10, ?)), MAX(0, MIN(10, ?)),
+                       0, 1, ?
+                   )
+                   ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                       display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE person_portraits.display_name END,
+                       username = CASE WHEN excluded.username != '' THEN excluded.username ELSE person_portraits.username END,
+                       dynamic_note = CASE WHEN excluded.dynamic_note != '' THEN excluded.dynamic_note ELSE person_portraits.dynamic_note END,
+                       respect = MAX(-10, MIN(10, person_portraits.respect + ?)),
+                       trust = MAX(-10, MIN(10, person_portraits.trust + ?)),
+                       friction = MAX(0, MIN(10, person_portraits.friction + ?)),
+                       version = person_portraits.version + 1,
+                       updated_at = excluded.updated_at""",
+                (int(chat_id), int(user_id), dn, un, note, rd, td, fd, now, rd, td, fd),
+            )
+            await self.conn.commit()
+
+    async def list_all_portraits(self, chat_id: Optional[int] = None, limit: int = 120) -> list[dict[str, Any]]:
+        if chat_id is not None:
+            cur = await self.conn.execute(
+                "SELECT * FROM person_portraits WHERE chat_id = ? AND (portrait != '' OR dynamic_note != '') ORDER BY updated_at DESC LIMIT ?",
+                (int(chat_id), int(limit)),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM person_portraits WHERE portrait != '' OR dynamic_note != '' ORDER BY updated_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_person_portrait(self, chat_id: int, user_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM person_portraits WHERE chat_id = ? AND user_id = ?",
+            (int(chat_id), int(user_id)),
+        )
+        await self.conn.commit()
+
+    # ---- v5.0: Episodic Experience & Lessons Journal ----
+    async def add_experience(
+        self,
+        *,
+        chat_id: int,
+        episode_type: str,
+        situation: str,
+        lesson: str,
+        people: Optional[list[str]] = None,
+        salience: int = 6,
+    ) -> int:
+        now = time.time()
+        etype = (episode_type or "social").strip().lower()[:24]
+        if etype not in ("correction", "clash", "mistake", "win", "insight", "social"):
+            etype = "insight"
+        sal = max(1, min(10, int(salience or 6)))
+        cur = await self.conn.execute(
+            """INSERT INTO experience_journal(
+                   chat_id, episode_type, situation, lesson, people_json, salience,
+                   times_recalled, active, created_at, last_used_at
+               ) VALUES(?, ?, ?, ?, ?, ?, 0, 1, ?, 0)""",
+            (
+                int(chat_id),
+                etype,
+                (situation or "").strip()[:320],
+                (lesson or "").strip()[:360],
+                json.dumps([str(x)[:64] for x in (people or [])[:6]], ensure_ascii=False),
+                sal,
+                now,
+            ),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def list_active_experiences(
+        self,
+        *,
+        chat_id: Optional[int] = None,
+        include_global: bool = True,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        if chat_id is None:
+            cur = await self.conn.execute(
+                "SELECT * FROM experience_journal WHERE active = 1 ORDER BY salience DESC, id DESC LIMIT ?",
+                (int(limit),),
+            )
+        elif include_global and int(chat_id) != 0:
+            cur = await self.conn.execute(
+                "SELECT * FROM experience_journal WHERE active = 1 AND chat_id IN (0, ?) ORDER BY salience DESC, id DESC LIMIT ?",
+                (int(chat_id), int(limit)),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM experience_journal WHERE active = 1 AND chat_id = ? ORDER BY salience DESC, id DESC LIMIT ?",
+                (int(chat_id), int(limit)),
+            )
+        rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            try:
+                r["people"] = json.loads(r.get("people_json") or "[]")
+            except Exception:
+                r["people"] = []
+        return rows
+
+    async def list_all_experiences(
+        self, *, chat_id: Optional[int] = None, active_only: bool = False, limit: int = 120
+    ) -> list[dict[str, Any]]:
+        conds = []
+        params: list[Any] = []
+        if chat_id is not None:
+            conds.append("chat_id = ?")
+            params.append(int(chat_id))
+        if active_only:
+            conds.append("active = 1")
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        params.append(int(limit))
+        cur = await self.conn.execute(
+            f"SELECT * FROM experience_journal {where} ORDER BY active DESC, salience DESC, id DESC LIMIT ?",
+            params,
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            try:
+                r["people"] = json.loads(r.get("people_json") or "[]")
+            except Exception:
+                r["people"] = []
+        return rows
+
+    async def get_experience_by_id(self, exp_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM experience_journal WHERE id = ?", (int(exp_id),))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["people"] = json.loads(d.get("people_json") or "[]")
+        except Exception:
+            d["people"] = []
+        return d
+
+    async def touch_experience_recalled(self, exp_ids: list[int]) -> None:
+        clean = [int(i) for i in (exp_ids or []) if int(i or 0) > 0]
+        if not clean:
+            return
+        now = time.time()
+        ph = ",".join("?" for _ in clean)
+        await self.conn.execute(
+            f"UPDATE experience_journal SET times_recalled = times_recalled + 1, last_used_at = ? WHERE id IN ({ph})",
+            [now, *clean],
+        )
+        await self.conn.commit()
+
+    async def deactivate_experience(self, exp_id: int) -> None:
+        async with self._write_lock:
+            await self.conn.execute("UPDATE experience_journal SET active = 0 WHERE id = ?", (int(exp_id),))
+            await self._delete_vec_by_query("kind = 'experience' AND ref_id = ?", [int(exp_id)], commit=False)
+            await self.conn.commit()
+
+    async def delete_experience(self, exp_id: int) -> None:
+        await self.conn.execute("DELETE FROM experience_journal WHERE id = ?", (int(exp_id),))
+        await self._delete_vec_by_query("kind = 'experience' AND ref_id = ?", [int(exp_id)], commit=False)
+        await self.conn.commit()
+
+    async def get_user_dialog_exchanges_with_bot(
+        self, chat_id: int, user_id: int, limit: int = 24
+    ) -> list[dict[str, Any]]:
+        """Return chronological messages where this user spoke or Slavik replied directly to them."""
+        cur = await self.conn.execute(
+            """SELECT m.msg_id, m.sender_id, m.sender_name, m.text, m.media_desc, m.is_bot, m.reply_to_msg_id, m.ts
+               FROM messages m
+               WHERE m.chat_id = ?
+                 AND (
+                   m.sender_id = ?
+                   OR (
+                     m.is_bot = 1
+                     AND m.reply_to_msg_id IN (
+                       SELECT msg_id FROM messages WHERE chat_id = ? AND sender_id = ? ORDER BY ts DESC LIMIT 80
+                     )
+                   )
+                 )
+               ORDER BY m.ts DESC LIMIT ?""",
+            (int(chat_id), int(user_id), int(chat_id), int(user_id), int(limit)),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
