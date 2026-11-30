@@ -30,6 +30,7 @@ from .art_pipeline import ArtPipeline, convert_image_to_sticker_webp
 from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_html_tags
 from .config import Settings
 from .db import Database
+from .media_utils import download_best_visual
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
 from .gemini_tts import GEMINI_VOICES, resolve_gemini_voice, search_gemini_voices
@@ -233,9 +234,9 @@ class CommandHandler:
 
         desc = ""
         try:
-            raw = await client.download_media(replied, file=bytes, thumb=-1)
+            raw, mime = await download_best_visual(client, replied, max_bytes=10_000_000)
             if raw:
-                mime = "image/webp" if doc.mime_type == "image/webp" else "image/jpeg"
+                mime = mime or ("image/webp" if doc.mime_type == "image/webp" else "image/jpeg")
                 vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                 desc = await self.llm.vision_describe(
                     raw, mime_type=mime,
@@ -595,18 +596,48 @@ class CommandHandler:
             return True
         return True
 
+    @staticmethod
+    def _is_animated_video_msg(msg) -> bool:
+        if not msg or not getattr(msg, "media", None):
+            return False
+        mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
+        if mime.startswith("video/") or mime == "image/gif":
+            return True
+        if getattr(msg, "gif", False) or getattr(msg, "video", False) or getattr(msg, "video_note", False):
+            return True
+        return False
+
+    @staticmethod
+    async def _extract_fullres_video_frame(video_bytes: bytes) -> bytes:
+        """Extract a sharp full-resolution PNG frame from video/GIF bytes via ffmpeg (never tiny 40x30 Telegram thumbs!)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "in.mp4"
+            out = Path(td) / "frame.png"
+            inp.write_bytes(video_bytes)
+            for ss_arg in ("0.15", "0.0"):
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-y", "-ss", ss_arg, "-i", str(inp), "-frames:v", "1", "-f", "image2", str(out),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    continue
+                if out.is_file() and out.stat().st_size > 200:
+                    return out.read_bytes()
+        return b""
+
     async def _download_visual_for_sticker(self, client: TelegramClient, msg) -> bytes:
-        """Download image bytes (or video/GIF thumbnail) from a Telegram message for instant sticker conversion."""
+        """Download full-res image bytes (or extract a full-res frame from video/GIF via ffmpeg) for sticker conversion."""
         if not msg or not getattr(msg, "media", None):
             return b""
         size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
         mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
         try:
-            if getattr(msg, "photo", None) or (mime.startswith("image/") and size <= 10_000_000):
-                raw = await client.download_media(msg, file=bytes)
-                return raw or b""
-            # Video / GIF / animated sticker -> preview thumbnail frame
-            raw = await client.download_media(msg, file=bytes, thumb=-1)
+            raw, _ = await download_best_visual(client, msg, max_bytes=16_000_000)
             return raw or b""
         except Exception:
             return b""
@@ -658,6 +689,75 @@ class CommandHandler:
                         reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
                     )
                 return True
+            # Animated GIF / video / circle -> build a REAL animated Telegram WEBM video sticker (<=512px, <=3s, <=256KB)!
+            if self._is_animated_video_msg(media_source_msg):
+                vsize = int(getattr(getattr(media_source_msg, "file", None), "size", 0) or 0)
+                if vsize <= 16_000_000:
+                    try:
+                        vraw = await client.download_media(media_source_msg, file=bytes)
+                    except Exception:
+                        vraw = b""
+                    if vraw:
+                        if not chat.get("allow_nsfw", 0):
+                            try:
+                                v_mime = (getattr(getattr(media_source_msg, "file", None), "mime_type", "") or "video/mp4").lower()
+                                if self.media_gate is not None:
+                                    await self.media_gate.assert_safe(vraw, mime_hint=v_mime, chat_id=event.chat_id, user_id=sender_id, label="cmd_video_sticker")
+                                else:
+                                    vv = await self.llm.check_image_safety(vraw, mime_type=v_mime)
+                                    if not vv.get("safe"):
+                                        raise PermissionError(vv.get("reason") or vv.get("category") or "unsafe")
+                            except Exception as e:
+                                await self._send_cmd_reply(
+                                    client, event.chat_id, f"Видео-стикер заблокирован фильтром безопасности ({esc_html(public_error(e))})",
+                                    reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=25.0,
+                                )
+                                return True
+                        try:
+                            from .video_meme import build_subtitled_video_sticker
+                            is_circle = bool(getattr(media_source_msg, "video_note", False))
+                            vs = await build_subtitled_video_sticker(vraw, circle_mask=is_circle, fit_speed=True)
+                            webm_bytes = vs.get("bytes") or b""
+                            if webm_bytes:
+                                vpack_doc = None
+                                if self.sticker_pack is not None and not chat.get("allow_nsfw", 0):
+                                    try:
+                                        vpres = await self.sticker_pack.add_video_sticker(
+                                            client, webm_bytes, emoji="😎", description=f"Видео-стикер от {sender_name}",
+                                        )
+                                        vpack_doc = vpres.get("input_doc")
+                                    except Exception:
+                                        vpack_doc = None
+                                if vpack_doc is not None:
+                                    vsent_id = await self.sender.send_file_safe(
+                                        client, event.chat_id, vpack_doc, reply_to=event.id, action="typing",
+                                    )
+                                else:
+                                    vbio = io.BytesIO(webm_bytes)
+                                    vbio.name = "sticker.webm"
+                                    vattrs = [
+                                        DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
+                                        DocumentAttributeFilename(file_name="sticker.webm"),
+                                    ]
+                                    vsent_id = await self.sender.send_file_safe(
+                                        client, event.chat_id, vbio, reply_to=event.id, action="typing", attributes=vattrs,
+                                    )
+                                if vsent_id:
+                                    try:
+                                        me = await client.get_me()
+                                        await self.db.save_message(
+                                            chat_id=event.chat_id, msg_id=int(vsent_id),
+                                            sender_id=me.id if me else 0, sender_name=self.settings.bot_name,
+                                            sender_username=(getattr(me, "username", "") or "") if me else "",
+                                            reply_to_msg_id=event.id, text="",
+                                            media_type="sticker", media_desc="Анимированный видео-стикер из GIF/видео (/слстикер)",
+                                            is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
+                                        )
+                                    except Exception:
+                                        pass
+                                return True
+                        except Exception as ve:
+                            log.warning("/слстикер animated video sticker failed, falling back to full-res static frame: %s", ve)
             raw = await self._download_visual_for_sticker(client, media_source_msg)
             if not raw:
                 await self._send_cmd_reply(

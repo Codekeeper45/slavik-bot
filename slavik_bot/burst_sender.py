@@ -855,6 +855,12 @@ class AntiBanSender:
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
+            if "||" in caption:
+                _segs = re.split(r"(```.*?```|`[^`\n]+`)", caption, flags=re.S)
+                caption = "".join(
+                    s if s.startswith("`") else re.sub(r"\s*\|\|\s*", "\n", s)
+                    for s in _segs
+                ).strip()
             if len(caption) > 1024:
                 caption = caption[:1020] + "…"
             caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)
@@ -919,6 +925,12 @@ class AntiBanSender:
         """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
         cap_pm: Optional[str] = None
         if caption:
+            if "||" in caption:
+                _segs = re.split(r"(```.*?```|`[^`\n]+`)", caption, flags=re.S)
+                caption = "".join(
+                    s if s.startswith("`") else re.sub(r"\s*\|\|\s*", "\n", s)
+                    for s in _segs
+                ).strip()
             if len(caption) > 1024:
                 caption = caption[:1020] + "…"
             caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)

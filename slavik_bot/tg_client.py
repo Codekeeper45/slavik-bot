@@ -55,6 +55,7 @@ from .burst_sender import (
 from .commands import CommandHandler
 from .config import Settings
 from .db import Database
+from .media_utils import download_best_visual
 from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
 from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
@@ -663,31 +664,31 @@ class SlavikUserbot:
 
     @staticmethod
     def _match_skill_hint(trigger_text: str) -> str:
-        """Return at most 1 compact skill / research playbook hint when the user's request matches a rich workflow."""
+        """Return at most 1 optional, non-steering skill/tool reference pointer (never overrides the agent's plan)."""
         low = (trigger_text or "").lower()
         if not low or len(low) < 6:
             return ""
         rules = (
             (r"\b(график\w*|диаграмм\w*|статистик\w*|стат[уы]|гонк\w*\s+лидеров|активност\w*|флудер\w*|облако\s+слов|чарт\w*|аналитик\w*\s+чат\w*|сколько\s+сообщений)\b",
-             "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('chat_analytics')` (графики/статистика чата: matplotlib + chat_recent)."),
+             "Справка: если пойдёшь в `python_repl`, там есть готовый рецепт `read_skill('chat_analytics')` (matplotlib + chat_recent)."),
             (r"\b(демотиватор\w*|коллаж\w*|подпись\s+на\s+(?:фот\w*|картинк\w*)|наложи\s+текст|мем\s+из\s+(?:фот\w*|ав\w*)|склей\s+ав\w*)\b",
-             "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('memes_and_collages')` (мемы, демотиваторы и коллажи из аватарок: Pillow + FONT_BOLD)."),
+             "Справка: если пойдёшь в `python_repl`, там есть рецепт `read_skill('memes_and_collages')` (Pillow + FONT_BOLD)."),
             (r"\b(кружок|кружоч\w*|видео-?стикер\w*|субтитр\w*|с\s+тем\s*,?\s*что\s+он\s+(?:там\s+)?сказал|гифк\w*\s+из\s+(?:кружк|видео)|стикер\w*\s+из\s+(?:кружк|видео))\b",
-             "ВИДЕО/КРУЖОК → ГИФКА ИЛИ ВИДЕО-СТИКЕР: вызови напрямую `video_to_meme(output_format='gif'|'video_sticker', subtitle_text='auto', add_to_pack=True)` — он САМ расшифрует кружок, обрежет, наложит жирные субтитры и зальёт видео-стикер в пак (подробности в `read_skill('video_and_stickers')`)!"),
+             "Справка: для кружка/видео с субтитрами есть готовый инструмент `video_to_meme` (или ручная сборка в `python_repl` по рецепту `read_skill('video_and_stickers')`)."),
             (r"\b(гифк\w*|gif|видео-?мем\w*|обреж\w*\s+видео|ускор\w*\s+видео|выреж\w*\s+стикер\w*|преврати\s+в\s+гиф\w*)\b",
-             "Подсказка скилла: для видео/кружка с субтитрами сразу используй `video_to_meme`; если нужна ручная сборка в python_repl — глянь `read_skill('video_and_stickers')`."),
+             "Справка: для видео/гифок есть `video_to_meme`, а в `python_repl` — рецепт `read_skill('video_and_stickers')`."),
             (r"\b(qr[-\s]?код\w*|уравнени\w*|интеграл\w*|производн\w*|матриц\w*|симуляц\w*|вероятност\w*|sympy|реши\s+задач\w*)\b",
-             "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('math_qr_code')` (точная математика и QR-коды: sympy + numpy + qrcode)."),
+             "Справка: если пойдёшь в `python_repl`, там есть рецепт `read_skill('math_qr_code')` (sympy + numpy + qrcode)."),
             (r"\b(опрос\w*|голосован\w*|викторин\w*|розыгрыш\w*|рандомайзер\w*|кинь\s+кубик|слоты|дартс)\b",
-             "Подсказка скилла: если будешь делать через python_repl — глянь `read_skill('chat_games_and_polls')` (нативные опросы, квизы, розыгрыши и дайсы: send_poll + send_dice)."),
+             "Справка: если пойдёшь в `python_repl`, там есть рецепт `read_skill('chat_games_and_polls')` (send_poll + send_dice)."),
             (r"(не\s+добавил\w*|не\s+найден\w*|ссылк\w*\s+не\s+работ\w*|не\s+удалил\w*|ты\s+(?:соврал|вр[её]ш|наврал))",
-             "ПРОВЕРКА ФАКТОВ: НЕ придумывай отмазки! СНАЧАЛА проверь реальное состояние инструментом (`sticker_pack(action='info')` или `chat_read_history`) и честно скажи что видишь."),
+             "Справка: не придумывай отмазки — реальное состояние всегда можно проверить через `sticker_pack(action='info')` или `chat_read_history`."),
             (r"\b(стикер\w*|стикерпак\w*|нарисуй|арт\w*|наделай\s+стикер\w*)\b",
-             "ПЕРЕД генерацией стикеров/арта собери реальный контекст и референсы: по чату/персам/разделам — `get_chat_digest` + `find_chat_references`; по аниме/играм/фандомам — `web_search` + `pinterest(action='search')` и передай `ref_urls`! В `generate_sticker_set` оставляй `custom_pack_title=''` (общий пак Славика), если не просят отдельный пак."),
+             "Справка: для стикеров/артов доступны `find_chat_references` / `pinterest` / `web_image_search`; в `generate_sticker_set` пустой `custom_pack_title` добавляет в общий стикерпак."),
             (r"\b(истори\w*\s+чат\w*|перв\w+\s+сообщени\w*|все\s+раздел\w*|разных\s+раздел\w*|сколько\s+(?:всего|раз|человек)|за\s+вс[её]\s+время|найди\s+(?:все|вс[её]|когда|кто)|собери\s+(?:инф|факт|все))\b",
-             "ГЛУБОКИЙ СБОР КОНТЕКСТА: не гадай из последних 10 строк — вызови параллельно `chat_search(deep=True)` / `chat_read_history` / `get_chat_digest` / `chat_ant_search` / `hybrid_search` (+ `chat_read_context`); для сложных срезов см. `read_skill('deep_research_and_context')`."),
+             "Справка: если пойдёшь в `python_repl` за сложными срезами истории — есть рецепт `read_skill('deep_research_and_context')`."),
             (r"\b(погугли\w*|загугли\w*|найди\s+в\s+(?:инете|интернете|сети)|проверь\s+в\s+(?:инете|интернете|сети)|свеж\w+\s+новост\w*|последн\w+\s+(?:новост\w*|верси\w*|релиз\w*)|документаци\w*\s+сайт\w*|обойди\s+сайт|карта\s+сайта|сравни\s+альтернатив\w*|бенчмарк\w*)\b",
-             "ГЛУБОКИЙ ВЕБ-ПОИСК (TAVILY): используй `web_search` (topic='news'+time_range для новостей, search_depth='advanced' для сложных вопросов), читай полные страницы через `web_extract`, строй карту сайта через `web_map` / обходи через `web_crawl`; для пакетного ресёрча в `python_repl` доступны `tavily.search/extract/map/crawl` и `tavily_api` (см. `read_skill('web_and_files')`)."),
+             "Справка: если понадобится пакетный веб-ресёрч в `python_repl` — есть рецепт `read_skill('web_and_files')` (`tavily_api`)."),
         )
         for pat, hint in rules:
             if re.search(pat, low):
@@ -926,11 +927,7 @@ class SlavikUserbot:
                 if pack_short and await self.db.count_chat_auto_pack_stickers(chat_id, pack_short) >= 3:
                     return
 
-            mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
-            if getattr(msg, "photo", None) or (mime.startswith("image/") and size <= 6_000_000):
-                raw = await self.client.download_media(msg, file=bytes)
-            else:
-                raw = await self.client.download_media(msg, file=bytes, thumb=-1)
+            raw, _ = await download_best_visual(self.client, msg, max_bytes=12_000_000)
             if not raw or len(raw) < 400:
                 return
 
@@ -1081,10 +1078,10 @@ class SlavikUserbot:
                             if vd:
                                 desc = vd
                     elif mime in ("video/webm", "application/x-tgsticker"):
-                        thumb = await self.client.download_media(msg, file=bytes, thumb=-1)
+                        thumb, t_mime = await download_best_visual(self.client, msg, max_bytes=8_000_000)
                         if thumb:
                             vd = await self.llm.vision_describe(
-                                thumb, mime_type="image/jpeg",
+                                thumb, mime_type=t_mime or "image/png",
                                 prompt="Кратко (до 12 слов) опиши этот стикер и его эмоцию.", model=vis_mdl,
                             )
                             desc = vd or desc
@@ -1104,28 +1101,31 @@ class SlavikUserbot:
                     return label or "голосовое", meta_prefix
                 if label == "кружок":
                     parts_desc: list[str] = []
-                    if size <= 8_000_000:
+                    raw_v = None
+                    if size <= 12_000_000:
                         raw_v = await self.client.download_media(msg, file=bytes)
-                        if raw_v and len(raw_v) <= 8_000_000:
+                        if raw_v and len(raw_v) <= 12_000_000:
                             ogg = await self._extract_video_audio_ogg(raw_v)
                             if ogg:
                                 tr = (await self.llm.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_mdl) or "").strip()
                                 if tr:
                                     parts_desc.append(f"Речь в кружке: {tr}")
-                    thumb = await self.client.download_media(msg, file=bytes, thumb=-1)
+                    thumb, t_mime = await download_best_visual(
+                        self.client, msg, max_bytes=12_000_000, preloaded_video=raw_v
+                    )
                     if thumb:
                         vd = await self.llm.vision_describe(
-                            thumb, mime_type="image/jpeg",
+                            thumb, mime_type=t_mime or "image/png",
                             prompt="Кратко (1 предложение) опиши этот кадр кружка.", model=vis_mdl,
                         )
                         if vd:
                             parts_desc.append(f"Кадр: {vd}")
                     return label, " | ".join(parts_desc)
                 if label in ("гифка", "видео"):
-                    thumb = await self.client.download_media(msg, file=bytes, thumb=-1)
+                    thumb, t_mime = await download_best_visual(self.client, msg, max_bytes=12_000_000)
                     if thumb:
                         vd = await self.llm.vision_describe(
-                            thumb, mime_type="image/jpeg",
+                            thumb, mime_type=t_mime or "image/png",
                             prompt=f"Кратко (1 предложение) опиши этот кадр ({label}).", model=vis_mdl,
                         )
                         return label, vd
@@ -2248,7 +2248,7 @@ class SlavikUserbot:
                     tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=effort,
-                    max_tokens=4096,
+                    max_tokens=6144,
                     session_key=f"chat_{chat_id}",
                     allow_empty=bool(
                         tctx.sent_voice_in_turn
@@ -2496,45 +2496,7 @@ class SlavikUserbot:
                             + f"\n[⏱ До лимита времени хода осталось ~{int(_rem_turn)}с — если файл/график/гифка уже готовы, отправь их прямо сейчас через send_file/send_photo!]"
                         )
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
-                # Auto live progress heartbeat on long multi-step turns (>= 10s & >= 2 steps) if Slavik hasn't posted a status yet
-                if (
-                    step >= 1
-                    and (time.monotonic() - turn_t0) >= 10.0
-                    and bool(chat.get("allow_progress_updates", 1))
-                    and not tctx.progress_sent_in_turn
-                    and not tctx.sent_media_in_turn
-                    and not tctx.replied_in_turn
-                    and not tctx.sent_ack_in_turn
-                    and not tctx.sent_texts_in_turn
-                ):
-                    last_fn = tool_names[-1] if tool_names else ""
-                    if last_fn in ("web_search", "web_extract", "web_crawl", "web_map", "web_digest_link", "fetch_url"):
-                        hb_txt = "Ща ещё пару источников досмотрю, секунду"
-                    elif last_fn in ("pinterest", "pinterest_search", "pinterest_board", "web_image_search", "find_chat_references", "web_inspect_image", "chat_inspect_image"):
-                        hb_txt = "Подбираю и сверяю рефы, щас будет"
-                    elif last_fn in ("chat_topics", "chat_search", "chat_read_history", "get_chat_digest", "chat_ant_search", "hybrid_search"):
-                        hb_txt = "Копаюсь в истории чата, ща соберу всё в кучу"
-                    elif last_fn == "python_repl":
-                        hb_txt = "Докручиваю скрипт, пару секунд"
-                    else:
-                        hb_txt = ""
-                    if hb_txt:
-                        try:
-                            hb_rc = await self.sender.send_burst(
-                                self.client, chat_id, hb_txt,
-                                reply_to=msg_id, burst_enabled=False, max_burst=1,
-                                human_typos=bool(chat.get("human_typos", 0)),
-                                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                                thread_id=thread_id, return_receipts=True,
-                            )
-                            for rc_h in (hb_rc or []):
-                                if isinstance(rc_h, dict) and rc_h.get("msg_id"):
-                                    await self._save_bot_message(chat_id, int(rc_h["msg_id"]), str(rc_h.get("text") or hb_txt), rc_h.get("reply_to"), thread_id=thread_id)
-                            tctx.progress_sent_in_turn = True
-                            tctx.progress_texts_in_turn.append(hb_txt)
-                            emit_event("chat_update", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id, ok=True, data={"auto_heartbeat": True, "preview": hb_txt})
-                        except Exception:
-                            pass
+                # v4.9: No robotic auto_heartbeat — Slavik decides naturally when to call chat_update.
             self.diag.record_ok()
         except Exception as e:
             err_txt = str(e)[:300]
@@ -2600,9 +2562,12 @@ class SlavikUserbot:
                 final_text = ""
         # Suppress redundant short meta-ack after send_voice ("Голосовое улетело...", "Записал войс...")
         if final_text and tctx.sent_voice_in_turn and len(final_text) <= 240 and final_text.count("\n") <= 2:
-            if re.search(
-                r"(?:голосов\w*|войс\w*|озвуч\w*|записал\w*|наговорил\w*|улетел\w*|отправил\w*|скинул\w*|готов\w*|слушай|штук\w*\s+ушл\w*|тембр\w*|голос\w*\s+в\s+чате|voice\s+sent)",
-                final_text.lower(),
+            if (
+                not re.search(r"[a-zA-Zа-яА-ЯёЁ0-9]", final_text)
+                or re.search(
+                    r"(?:голосов\w*|войс\w*|озвуч\w*|записал\w*|наговорил\w*|улетел\w*|отправил\w*|скинул\w*|готов\w*|слушай|штук\w*\s+ушл\w*|тембр\w*|голос\w*\s+в\s+чате|voice\s+sent)",
+                    final_text.lower(),
+                )
             ):
                 suppressed_reason = "post_voice_meta_ack"
                 log.info("Suppressed redundant post-voice ack chat=%s: %r", chat_id, final_text[:90])
@@ -2624,7 +2589,7 @@ class SlavikUserbot:
                         "content": "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл.",
                     })
                     res_fix = await self.llm.chat_complete(
-                        messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=1200, session_key=f"chat_{chat_id}",
+                        messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=3072, session_key=f"chat_{chat_id}",
                     )
                     final_text = self._clean_final_text(res_fix.get("content") or "")
                 except Exception as e_fix:
@@ -2971,7 +2936,7 @@ class SlavikUserbot:
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
         res = await self.llm.chat_complete(
             msgs, model=mdl, temperature=float(persona.get("temperature") or 0.85),
-            reasoning_effort=effort, max_tokens=800, session_key="sandbox",
+            reasoning_effort=effort, max_tokens=1500, session_key="sandbox",
         )
         from .burst_sender import split_into_burst
         chunks = split_into_burst(

@@ -2328,7 +2328,7 @@ class Database:
             sql.append(f"AND v.kind IN ({ph})")
             params.extend(kinds)
         if thread_id is not None and int(thread_id) > 0:
-            sql.append("AND v.thread_id = ?")
+            sql.append("AND (v.thread_id = ? OR v.kind IN ('lore', 'vault'))")
             params.append(int(thread_id))
         if start_ts is not None:
             sql.append("AND v.ts >= ?")
@@ -2361,7 +2361,7 @@ class Database:
             sql.append(f"AND kind IN ({ph})")
             params.extend(kinds)
         if thread_id is not None and int(thread_id) > 0:
-            sql.append("AND thread_id = ?")
+            sql.append("AND (thread_id = ? OR kind IN ('lore', 'vault'))")
             params.append(int(thread_id))
         if start_ts is not None:
             sql.append("AND ts >= ?")

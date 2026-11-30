@@ -887,17 +887,23 @@ class SlavikSandboxAPI:
             oy = pad + max(0, (box_h - side) // 2)
         else:
             fg = im.copy()
-            fg.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+            sc_fg = min(box_w / float(max(1, fg.width)), box_h / float(max(1, fg.height)))
+            nw_fg = max(1, min(box_w, int(round(fg.width * sc_fg))))
+            nh_fg = max(1, min(box_h, int(round(fg.height * sc_fg))))
+            if (nw_fg, nh_fg) != fg.size:
+                fg = fg.resize((nw_fg, nh_fg), Image.Resampling.LANCZOS)
             ox = (512 - fg.width) // 2
             oy = pad + max(0, (box_h - fg.height) // 2)
 
+        fg_canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        fg_canvas.alpha_composite(fg, (ox, oy))
         if outline:
-            alpha = fg.getchannel("A")
-            expanded = alpha.filter(ImageFilter.MaxFilter(15))
-            border_layer = Image.new("RGBA", fg.size, (255, 255, 255, 255))
+            alpha = fg_canvas.getchannel("A")
+            expanded = alpha.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(0.8))
+            border_layer = Image.new("RGBA", (512, 512), (255, 255, 255, 255))
             border_layer.putalpha(expanded)
-            canvas.alpha_composite(border_layer, (ox, oy))
-        canvas.alpha_composite(fg, (ox, oy))
+            canvas.alpha_composite(border_layer, (0, 0))
+        canvas.alpha_composite(fg_canvas, (0, 0))
 
         cap = (caption or "").strip()
         if cap:
