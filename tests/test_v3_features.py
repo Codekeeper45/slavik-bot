@@ -650,9 +650,9 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
 
         schema_names = [t["function"]["name"] for t in TOOL_SCHEMAS]
         schema_chars = len(_json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
-        assert len(schema_names) <= 40, f"Expected compact <=40 tools, got {len(schema_names)}"
-        assert schema_chars < 29500, f"Expected compact TOOL_SCHEMAS <29.5k chars, got {schema_chars}"
-        for req_tool in ("get_tool_result", "voice_settings", "media_vault", "sticker_pack", "memory_store", "reminders", "chat_game", "pinterest", "web_search", "web_extract", "web_crawl", "web_map"):
+        assert len(schema_names) <= 42, f"Expected compact <=42 tools, got {len(schema_names)}"
+        assert schema_chars < 31500, f"Expected compact TOOL_SCHEMAS <31.5k chars, got {schema_chars}"
+        for req_tool in ("get_tool_result", "voice_settings", "media_vault", "sticker_pack", "memory_store", "reminders", "chat_game", "pinterest", "web_search", "web_extract", "web_crawl", "web_map", "chat_topics", "chat_update"):
             assert req_tool in schema_names, f"Missing core tool {req_tool}"
 
         # Direct get_tool_result slicing + consolidated router + legacy compat + read-only classifier
@@ -1298,10 +1298,16 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
         )
         ex39 = _TE38(tc39)
         p1 = await ex39.execute("chat_update", {"text": "Ща пошарюсь по рефам, секунду"})
-        assert "Промежуточная реплика отправлена" in p1 and len(prog_sent) == 1
+        assert "#1/3" in p1 and "отправлена" in p1 and len(prog_sent) == 1, f"chat_update #1 failed: {p1}"
         assert tc39.progress_sent_in_turn is True and not tc39.sent_texts_in_turn and not tc39.sent_ack_in_turn
-        p2 = await ex39.execute("chat_update", {"text": "Второе сообщение не должно уйти"})
-        assert "уже отправлена" in p2 and len(prog_sent) == 1
+        p_dup = await ex39.execute("chat_update", {"text": "Ща пошарюсь по рефам, секунду"})
+        assert "уже" in p_dup and len(prog_sent) == 1, f"chat_update dup not blocked: {p_dup}"
+        p2 = await ex39.execute("chat_update", {"text": "Нашёл пару годных рефов, сверяю"})
+        assert "#2/3" in p2 and len(prog_sent) == 2, f"chat_update #2 failed: {p2}"
+        p3 = await ex39.execute("chat_update", {"text": "Отобрал лучшие, запускаю генерацию"})
+        assert "#3/3" in p3 and len(prog_sent) == 3, f"chat_update #3 failed: {p3}"
+        p4 = await ex39.execute("chat_update", {"text": "Четвёртое не должно уйти"})
+        assert "Лимит промежуточных реплик" in p4 and len(prog_sent) == 3, f"chat_update #4 not capped: {p4}"
         from slavik_bot.persona import AUTONOMOUS_SKILLS_RULES as _ASR39
         assert "АНТИСЛОП" in _ASR39 and "chat_update" in _ASR39
 
@@ -1372,6 +1378,8 @@ assert "TAVILY_API_KEY" not in os.environ, "API key leaked into sandbox env!"
 h = tavily.help()
 assert "tavily.search" in h and "tavily.extract" in h and "tavily.map" in h and "tavily.crawl" in h
 assert "tavily_api" in help_api() and "web_crawl" in help_api() and "web_map" in help_api()
+assert "chat_topics" in help_api() and "chat_admins" in help_api()
+assert callable(chat_topics) and callable(chat_admins)
 sk = read_skill("web_and_files")
 assert "tavily.search" in sk and "tavily.extract" in sk
 r_s = tavily.search("Python 3.13 release", max_results=2, include_domains=["python.org"])
@@ -1403,6 +1411,199 @@ print(f"TAVILY_SBX_OK search_n={len(r_s.get('results') or [])} extract_n={len(r_
             print(f"[PASS] v4.0 Pocket-DeepSeek Web Suite + Sandbox Tavily API ({res40['stdout'].strip()})!")
         finally:
             await sbx40.stop_all()
+
+        # 27. v4.1 Audit Fix Suite: HuntYourMind voice hygiene, NSFW negation guard, anonymous/channel admin labels,
+        #     reply_to_message anti-self-reply + target_user='админ', multi-topic forum resolution & context injection, non-image proxy block!
+        from slavik_bot.llm import is_nsfw_prompt as _is_nsfw41
+        from slavik_bot.memory import format_history_lines as _fmt_hist41
+        from slavik_bot.tools import _NON_IMAGE_PROXY_URL_PARTS as _BAD_IMG41
+
+        # 27a. HuntYourMind voice hygiene (_polish_slavik_voice)
+        assert SlavikUserbot._polish_slavik_voice("Окей, всё норм))) || Ща сделаю ))") == "Окей, всё норм || Ща сделаю"
+        assert SlavikUserbot._polish_slavik_voice("(готово)") == "(готово)"
+        assert SlavikUserbot._polish_slavik_voice("(текст (внутри))") == "(текст (внутри))"
+        assert SlavikUserbot._polish_slavik_voice("(готово) ахаха)))") == "(готово) ахаха"
+        pol_dash = SlavikUserbot._polish_slavik_voice("Ахаха — да не — это имба — реально круто")
+        assert pol_dash.startswith("Ахаха, ") and pol_dash.count(" — ") <= 1, f"Em-dash polish failed: {pol_dash!r}"
+        code_blk = "```python\nx = (1))\n```"
+        assert SlavikUserbot._polish_slavik_voice(code_blk) == code_blk, "Code block was mutated!"
+
+        # 27b. NSFW negation guard (no gore / без nsfw must NOT false-positive on gaming prompts!)
+        assert _is_nsfw41("Mita from MiSide in DOOM armor, no gore, no nsfw, strictly no nudity") is False
+        assert _is_nsfw41("Мита в стиле DOOM, без крови и без nsfw") is False
+        assert _is_nsfw41("draw explicit nude Mita with gore") is True
+
+        # 27c. Anonymous & channel admin labels in format_history_lines
+        hist41 = "\n".join(_fmt_hist41([
+            {"msg_id": 10, "ts": time.time(), "sender_id": 0, "sender_name": "0", "sender_username": "", "text": "Новые правила чата", "is_bot": 0},
+            {"msg_id": 11, "ts": time.time(), "sender_id": -1001000001597, "sender_name": "Магазин", "sender_username": "", "text": "Поставка приехала", "is_bot": 0},
+        ]))
+        assert "Админ чата [анонимный админ]" in hist41 and " 0:" not in hist41, f"Bad anon admin label: {hist41!r}"
+        assert "Магазин [канал/админ]" in hist41, f"Bad channel admin label: {hist41!r}"
+
+        # 27d. reply_to_message: hard-block self-reply AND smart target_user='админ' -> anonymous admin message!
+        c41 = -1004141
+        await db.upsert_chat(c41, title="ShopRepro", username="shop_repro")
+        await db.save_message(c41, 501, 0, "0", "", None, "Всем привет, по поводу правил магазина", is_bot=False)
+        await db.save_message(c41, 502, 99999, "Славик", "slavik", None, "Чё происходит?", is_bot=True)
+        await db.save_message(c41, 503, 1000000001, "Owner", "owner", None, "Славик ответь админу", is_bot=False)
+        rep41_capture: list[tuple[Any, str]] = []
+        class _Sender41:
+            async def send_burst(self, client, cid, text, reply_to=None, **kw):
+                rep41_capture.append((reply_to, text))
+                return [{"msg_id": 600 + len(rep41_capture), "text": text, "reply_to": reply_to}]
+        tc41 = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_Sender41(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": c41, "title": "ShopRepro", "allow_tg_links": 1, "human_typos": 0},
+            chat_id=c41, msg_id=503, sender_id=1000000001, sender_name="Owner", sender_username="owner",
+        )
+        ex41 = _TE38(tc41)
+        self_rep = await ex41._do_reply_to_message(message_id=502, text="Сам себе реплай")
+        assert self_rep["ok"] is False and "нельзя реплаить на самого себя" in self_rep["error"] and "#501" in self_rep["error"], (
+            f"Self-reply guard failed: {self_rep}"
+        )
+        adm_rep = await ex41._do_reply_to_message(target_user="админ", text="Отвечаю админу магазина!")
+        assert adm_rep["ok"] is True and adm_rep["replied_to_msg_id"] == 501 and rep41_capture[-1][0] == 501, (
+            f"target_user='админ' failed to pick #501: {adm_rep} / {rep41_capture}"
+        )
+
+        # 27e. Multi-topic supergroup forum resolution + dynamic context injection
+        assert _TE38.is_read_only_call("chat_topics", {}) is True
+        c41_forum = -1004142
+        fake_topics = [
+            {"topic_id": 1, "title": "General", "top_message": 100, "unread_count": 0, "closed": False, "pinned": False},
+            {"topic_id": 6528, "title": "Арты и мемы", "top_message": 6600, "unread_count": 2, "closed": False, "pinned": False},
+            {"topic_id": 7504, "title": "Новости", "top_message": 7600, "unread_count": 0, "closed": False, "pinned": False},
+        ]
+        _TE38._topics_cache[c41_forum] = (time.monotonic(), fake_topics)
+        try:
+            tc41_f = _TC38(
+                client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_Sender41(),
+                art=ap38, fish=None, sandbox=None, settings=settings,
+                chat={"chat_id": c41_forum, "title": "ForumTest", "allow_tg_links": 1},
+                chat_id=c41_forum, msg_id=6550, sender_id=1000000001, sender_name="Owner", thread_id=6528,
+            )
+            ex41_f = _TE38(tc41_f)
+            sel_ids, t_map = await ex41_f._resolve_topic_ids(["Арты", "Новости"])
+            assert sel_ids == [6528, 7504] and t_map[6528] == "Арты и мемы", f"Fuzzy topic resolve failed: {sel_ids}, {t_map}"
+            all_ids, _ = await ex41_f._resolve_topic_ids("all")
+            assert all_ids == [], f"topic_ids='all' should resolve to [], got {all_ids}"
+            none_ids, _ = await ex41_f._resolve_topic_ids(None)
+            assert none_ids is None
+            dyn41_f = _dyn37(
+                chat={"chat_id": c41_forum, "title": "ForumTest", "chat_type": "group", "allow_tg_links": 1},
+                owner_id=1000000001, owner_username="owner",
+                sender_id=1000000001, sender_name="Owner", sender_username="owner",
+                summary_row={}, dossiers=[], matched_lore=[],
+                forum_topics=fake_topics, current_thread_id=6528,
+            )
+            assert "РАЗДЕЛЫ (ТОПИКИ) ЭТОЙ СВЕРХГРУППЫ" in dyn41_f and "#6528 «Арты и мемы» [ТЕКУЩИЙ]" in dyn41_f and "#7504 «Новости»" in dyn41_f, (
+                f"Forum topics dynamic context block missing: {dyn41_f}"
+            )
+        finally:
+            _TE38._topics_cache.pop(c41_forum, None)
+
+        # 27f. Non-image proxy URL blocklist (lookaside.instagram.com etc.)
+        assert any(p in "https://lookaside.instagram.com/seo/google_widget/crawler/?media_id=123" for p in _BAD_IMG41)
+
+        # 27g. First-class Per-Chat Strict Limits System (3/user or bot, 50/chat, silent_on_limit, no VIP bypass, max_burst_override, allow_progress_updates=0, limit_owner)
+        c_lim = -1004199
+        await db.upsert_chat(c_lim, title="StrictLimitChat", username="strict_test")
+        await db.update_chat(
+            c_lim,
+            enabled=1,
+            daily_msg_limit=5,
+            user_daily_msg_limit=3,
+            strict_hard_limits=1,
+            silent_on_limit=1,
+            max_burst_override=1,
+            allow_progress_updates=0,
+            limit_owner=1,
+            allow_spontaneous=0,
+            spontaneous_chance=0.0,
+            allow_proactive=0,
+            allow_deletion_react=0,
+            dynamic_limits_enabled=0,
+        )
+        # Even a MAX VIP user with +50 bonus MUST be strictly capped at 3/day & silent on 4th!
+        await db.set_subscription(c_lim, 7701, "max", None, bonus_msg=50, bonus_art=10)
+        qm41 = QuotaManager(db, settings.owner_id)
+        for i_q in range(3):
+            dec = await qm41.check_and_consume(c_lim, 7701, kind="msg", is_dm=False)
+            assert dec.allowed is True, f"Strict user msg #{i_q+1} should pass: {dec}"
+        dec4 = await qm41.check_and_consume(c_lim, 7701, kind="msg", is_dm=False)
+        assert dec4.allowed is False and dec4.should_warn is False and dec4.warning_text == "", f"Strict 4th msg not silently blocked: {dec4}"
+        # With limit_owner=1, owner also counts toward both user (3) & chat (5) caps (chat already at 3/5 -> 2 left!)
+        d_o1 = await qm41.check_and_consume(c_lim, settings.owner_id, kind="msg", is_dm=False)
+        d_o2 = await qm41.check_and_consume(c_lim, settings.owner_id, kind="msg", is_dm=False)
+        d_o3 = await qm41.check_and_consume(c_lim, settings.owner_id, kind="msg", is_dm=False)
+        assert d_o1.allowed and d_o2.allowed and (not d_o3.allowed) and d_o3.reason == "chat_daily_msg_limit" and not d_o3.should_warn, (
+            f"Strict chat_daily_msg_limit (5) failed: {d_o1}, {d_o2}, {d_o3}"
+        )
+        # Reset chat daily budget -> counters back to 0!
+        from slavik_bot.quotas import today_str as _today41
+        await db.reset_all_usage(_today41(), chat_id=c_lim)
+        d_after_rst = await qm41.check_and_consume(c_lim, 7701, kind="msg", is_dm=False)
+        assert d_after_rst.allowed is True, "reset_all_usage did not clear strict chat budget!"
+        # chat_update disabled when allow_progress_updates=0
+        tc_noprg = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=qm41, sender=_Sender41(),
+            art=ap38, fish=None, sandbox=None, settings=settings,
+            chat=await db.get_chat(c_lim),
+            chat_id=c_lim, msg_id=10, sender_id=7701, sender_name="User7701",
+        )
+        ex_noprg = _TE38(tc_noprg)
+        np_out = await ex_noprg.execute("chat_update", {"text": "Ща гляну"})
+        assert "отключены" in np_out.lower(), f"allow_progress_updates=0 did not block chat_update: {np_out}"
+
+        # 27h. boardgames_chat/1/65088 Regression: stretched/Unicode/Zalgo nicks + auto-extract participants & replied photo in generate_art!
+        from slavik_bot.memory import name_match_score as _nms41
+        assert _nms41("Нурс", "Muuuuuuurs", "member03") >= 0.90
+        assert _nms41("Нурса", "Muuuuuuurs", "member03") >= 0.90
+        assert _nms41("Дженнифер", "𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫𓆩ꨄ︎𓆪", "member07") >= 0.85
+        assert _nms41("Вулкан", "𝐕𝐮𝐥𝐜𝐚𝐧_̷͓̭̱͇̎̔̃̍̌1̴͊ ͎̲̟͍̓̈3̸̭̞̇̾̽", "member09") >= 0.90
+        assert _nms41("Лика", "Виктор", "") < 0.50
+
+        c_art41 = -1004188
+        await db.upsert_chat(c_art41, title="SkateRepro", username="skate_repro")
+        await db.save_message(c_art41, 65070, 1000001746, "Dofin 🫂", "member10", None, "Ну зумеры", is_bot=False)
+        await db.save_message(c_art41, 65071, 1000001367, "Muuuuuuurs", "member03", None, "Так есть", is_bot=False)
+        await db.save_message(c_art41, 65072, 100002584, "Nestor", "member08", None, "На одном", is_bot=False)
+        await db.save_message(c_art41, 65081, 99999, "Славик", "slavik_userbot", 65078, "", media_type="photo", media_desc="Комикс", is_bot=True)
+        # Stub spawn_background_art so no live image API call fires during unit test
+        captured_spawn: dict[str, Any] = {}
+        class _ArtStub41(_AP38):
+            def spawn_background_art(self, **kw):
+                captured_spawn.clear()
+                captured_spawn.update(kw)
+                j = _AJ38(job_id="repro41", chat_id=kw["chat_id"], user_id=kw["user_id"], user_name=kw["user_name"], raw_request=kw["raw_request"], status="running", refs_planned=list(kw.get("refs_planned") or []))
+                self.jobs.append(j)
+                return j
+        ap_stub41 = _ArtStub41(settings, db, llm, _ABS38())
+        tc_sk = _TC38(
+            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_Sender41(),
+            art=ap_stub41, fish=None, sandbox=None, settings=settings,
+            chat={"chat_id": c_art41, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
+            chat_id=c_art41, msg_id=65082, sender_id=1000000001, sender_name="Owner",
+            reply_to_id=65081, trigger_text="добавь еще рофина и нурса",
+        )
+        ex_sk = _TE38(tc_sk)
+        # Even if LLM forgets BOTH participant_names AND ref_msg_ids, generate_art MUST auto-extract Dofin 🫂 + Muuuuuuurs + photo #65081!
+        ga_out = await ex_sk.execute("generate_art", {"prompt": "Four guys riding one skateboard comic"})
+        assert "Dofin 🫂" in ga_out and "Muuuuuuurs" in ga_out and "фото #65081" in ga_out, f"Auto participant/photo extraction failed: {ga_out}"
+        assert captured_spawn.get("ref_msg_ids") == [65081], f"Missing auto ref_msg_ids=[65081]: {captured_spawn}"
+        assert set(captured_spawn.get("participant_names") or []) >= {"Dofin 🫂", "Muuuuuuurs"}, f"Missing auto participants: {captured_spawn}"
+        dyn_sk = _dyn37(
+            chat={"chat_id": c_art41, "title": "SkateRepro", "chat_type": "group", "allow_tg_links": 1, "max_burst_override": 1, "allow_progress_updates": 0},
+            owner_id=1000000001, owner_username="owner",
+            sender_id=1000000001, sender_name="Owner", sender_username="owner",
+            summary_row={}, dossiers=[], matched_lore=[],
+            active_art_jobs=ap_stub41.get_active_jobs(c_art41),
+        )
+        assert "реальные рефы:" in dyn_sk and "Muuuuuuurs" in dyn_sk and "ЛИМИТ ФОРМАТА В ЭТОМ ЧАТЕ" in dyn_sk, f"Missing active refs / strict hint in dyn ctx: {dyn_sk}"
+
+        print("[PASS] v4.1+v4.2 HuntYourMind voice + NSFW negation + anon/channel admin + multi-topic forum + strict per-chat limits + boardgames_chat art refs!")
 
 
 if __name__ == "__main__":

@@ -47,8 +47,10 @@ class QuotaManager:
         # or two handlers) both read "1 left" and both pass.
         self._lock = asyncio.Lock()
 
-    async def get_effective_tier(self, chat_id: int, user_id: int) -> tuple[str, int, int, Optional[float]]:
-        if user_id == self.owner_id:
+    async def get_effective_tier(
+        self, chat_id: int, user_id: int, *, ignore_owner: bool = False
+    ) -> tuple[str, int, int, Optional[float]]:
+        if user_id == self.owner_id and not ignore_owner:
             return "owner", 9999, 9999, None
         sub = await self.db.get_subscription(chat_id, user_id)
         if not sub:
@@ -87,6 +89,9 @@ class QuotaManager:
         raw_a = (chat or {}).get("user_daily_art_limit")
         base_msg = 10 if raw_m is None else max(0, int(raw_m))
         base_art = 2 if raw_a is None else max(0, int(raw_a))
+        # Strict hard-limit chat mode (e.g. admin-enforced 3/user & 50/chat): no VIP multipliers or bonus bypass!
+        if bool((chat or {}).get("strict_hard_limits")):
+            return base_msg, base_msg, base_art
         eff_tier = "free" if (dynamic_active and tier != "free") else tier
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
 
@@ -96,10 +101,21 @@ class QuotaManager:
         daily_art_cap = max(0, base_art * spec["art_mult"] + bonus_art)
         return daily_msg_cap, w5h_msg_cap, daily_art_cap
 
+    async def record_extra_outgoing(self, chat_id: int, delta_msg: int = 1) -> None:
+        """In strict_hard_limits chats, count extra outgoing bubbles/art sends toward daily_msg_limit accurately."""
+        dm = max(0, int(delta_msg or 0))
+        if not dm:
+            return
+        async with self._lock:
+            chat = await self.db.get_chat(chat_id)
+            if not chat or not bool(chat.get("strict_hard_limits")):
+                return
+            await self.db.add_chat_budget_used(today_str(), chat_id, delta_msg=dm)
+
     async def check_and_consume(
         self, chat_id: int, user_id: int, kind: str = "msg", is_dm: bool = False
     ) -> QuotaDecision:
-        if user_id == self.owner_id:
+        if user_id == self.owner_id and is_dm:
             return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
         async with self._lock:
             return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm)
@@ -110,7 +126,44 @@ class QuotaManager:
         day = today_str()
         now = time.time()
         chat = await self.db.get_chat(chat_id)
-        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id)
+        strict_hard = bool((chat or {}).get("strict_hard_limits"))
+        limit_owner = bool((chat or {}).get("limit_owner"))
+        silent = bool((chat or {}).get("silent_on_limit"))
+
+        if user_id == self.owner_id and not limit_owner:
+            if not strict_hard or is_dm:
+                return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
+            # Strict-chat budget accounting even for owner: never exceed chat's hard daily cap!
+            cb_o = await self.db.get_chat_budget_daily(day, chat_id)
+            if kind == "msg":
+                raw_cm = int((chat or {}).get("daily_msg_limit") or 0)
+                cap_cm = (raw_cm + int(cb_o["extra_msg"])) if raw_cm > 0 else 0
+                if cap_cm > 0 and cb_o["msg_used"] >= cap_cm:
+                    return QuotaDecision(
+                        allowed=False,
+                        should_warn=False,
+                        warning_text="",
+                        reason="chat_daily_msg_limit",
+                        tier="owner",
+                    )
+                await self.db.add_chat_budget_used(day, chat_id, delta_msg=1)
+                return QuotaDecision(allowed=True, tier="owner", remaining_daily=max(0, cap_cm - (cb_o["msg_used"] + 1)) if cap_cm else 9999, remaining_5h=9999, remaining_art=9999)
+            raw_ca = int((chat or {}).get("daily_art_limit") or 0)
+            cap_ca = (raw_ca + int(cb_o["extra_art"])) if raw_ca > 0 else 0
+            if cap_ca > 0 and cb_o["art_used"] >= cap_ca:
+                return QuotaDecision(
+                    allowed=False,
+                    should_warn=False,
+                    warning_text="",
+                    reason="chat_daily_art_limit",
+                    tier="owner",
+                )
+            await self.db.add_chat_budget_used(day, chat_id, delta_art=1)
+            return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=max(0, cap_ca - (cb_o["art_used"] + 1)) if cap_ca else 9999)
+
+        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
+            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
+        )
         dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
         user_daily_cap, user_5h_cap, user_art_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
 
@@ -126,23 +179,24 @@ class QuotaManager:
 
         if kind == "msg":
             if not is_dm and chat_msg_cap > 0 and cb["msg_used"] >= chat_msg_cap:
-                warn = not bool(usage["warned_msg"])
+                # Announce chat-wide exhaustion at most ONCE per chat per day (never when silent_on_limit=1)
+                warn = (not silent) and (not bool(cb.get("warned_chat", 0)))
                 if warn:
-                    await self.db.mark_user_warned(day, chat_id, user_id, "msg")
+                    await self.db.mark_chat_budget_warned(day, chat_id)
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
-                    warning_text=custom_stub or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра",
+                    warning_text="" if silent else (custom_stub or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра"),
                     reason="chat_daily_msg_limit",
                     tier=tier,
                     dynamic_throttled=dyn_active,
                 )
             if usage["msg_used"] >= user_daily_cap:
-                warn = not bool(usage["warned_msg"])
+                warn = (not silent) and (not bool(usage["warned_msg"]))
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
-                stub = custom_stub or "Лимит на сегодня всё, выдыхай. Глянь /подписка если интересно"
-                if dyn_active and tier != "free":
+                stub = "" if silent else (custom_stub or "Лимит на сегодня всё, выдыхай. Глянь /подписка если интересно")
+                if stub and dyn_active and tier != "free" and not strict_hard:
                     stub += " (сейчас в чате пик активности, включён динамический лимит)"
                 return QuotaDecision(
                     allowed=False,
@@ -153,13 +207,13 @@ class QuotaManager:
                     dynamic_throttled=dyn_active,
                 )
             if w5h_msg >= user_5h_cap:
-                warn = not bool(usage["warned_msg"])
+                warn = (not silent) and (not bool(usage["warned_msg"]))
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
-                    warning_text=custom_stub or "Притормози немного, 5-часовой лимит выбил. Попозже продолжим",
+                    warning_text="" if silent else (custom_stub or "Притормози немного, 5-часовой лимит выбил. Попозже продолжим"),
                     reason="user_5h_msg_limit",
                     tier=tier,
                     dynamic_throttled=dyn_active,
@@ -187,30 +241,30 @@ class QuotaManager:
                 rem = max(1, int(cd_sec - since_art))
                 return QuotaDecision(
                     allowed=False,
-                    should_warn=True,
-                    warning_text=f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
+                    should_warn=not silent,
+                    warning_text="" if silent else f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
                     reason="chat_art_cooldown",
                     tier=tier,
                 )
         if not is_dm and chat_art_cap > 0 and cb["art_used"] >= chat_art_cap:
-            warn = not bool(usage["warned_art"])
+            warn = (not silent) and (not bool(usage["warned_art"]))
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
             return QuotaDecision(
                 allowed=False,
                 should_warn=warn,
-                warning_text="Дневной лимит картинок по чату уже всё на сегодня",
+                warning_text="" if silent else "Дневной лимит картинок по чату уже всё на сегодня",
                 reason="chat_daily_art_limit",
                 tier=tier,
             )
         if usage["art_used"] >= user_art_cap:
-            warn = not bool(usage["warned_art"])
+            warn = (not silent) and (not bool(usage["warned_art"]))
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
             return QuotaDecision(
                 allowed=False,
                 should_warn=warn,
-                warning_text="По картинкам у тебя лимит на сегодня кончился, завтра нарисую",
+                warning_text="" if silent else "По картинкам у тебя лимит на сегодня кончился, завтра нарисую",
                 reason="user_daily_art_limit",
                 tier=tier,
             )
@@ -264,12 +318,27 @@ class QuotaManager:
         a_cap_s = f"{raw_a + cb['extra_art']}" if raw_a > 0 else "без лимита"
         dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
         top_users = await self.db.get_top_daily_users(day, chat_id, limit=10)
+        strict_flags = []
+        if chat.get("strict_hard_limits"):
+            strict_flags.append("жёсткие лимиты")
+        if int(chat.get("max_burst_override") or 0) > 0:
+            strict_flags.append(f"макс. {int(chat['max_burst_override'])} сообщ./ответ")
+        if chat.get("silent_on_limit"):
+            strict_flags.append("молча при лимите")
+        if not chat.get("allow_progress_updates", 1):
+            strict_flags.append("без пром. статусов")
+        if not chat.get("allow_spontaneous") and not chat.get("allow_proactive") and not chat.get("allow_deletion_react"):
+            strict_flags.append("без инициативы")
+        if chat.get("limit_owner"):
+            strict_flags.append("лимит и на Owner")
         lines = [
             f"<b>Бюджет чата за {day}:</b>",
-            f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (база/чел: {chat.get('user_daily_msg_limit', 10)})",
-            f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (база/чел: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 30)}с)",
+            f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (на юзера/бота: {chat.get('user_daily_msg_limit', 10)})",
+            f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (на юзера: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 30)}с)",
             f"• Динамический лимит: <b>{'АКТИВЕН ⚠️' if dyn_active else 'спокойно ✅'}</b> ({act_users} чел. за 5ч, бюджет {pct}%)",
         ]
+        if strict_flags:
+            lines.append(f"• Режим чата: <b>{', '.join(strict_flags)}</b>")
         if top_users:
             lines.append("\n<b>Активность сегодня:</b>")
             for u in top_users:
@@ -287,8 +356,12 @@ class QuotaManager:
         dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
         rows = await self.db.get_top_daily_users(day, chat_id, limit=50)
         out = []
+        limit_owner = bool((chat or {}).get("limit_owner"))
         for r in rows:
-            eff_tier, eff_bm, eff_ba, _ = await self.get_effective_tier(chat_id, int(r["user_id"]))
+            uid_r = int(r["user_id"])
+            eff_tier, eff_bm, eff_ba, _ = await self.get_effective_tier(
+                chat_id, uid_r, ignore_owner=(uid_r == self.owner_id and limit_owner)
+            )
             d_cap, _, a_cap = self.compute_user_caps(
                 chat, eff_tier, eff_bm, eff_ba, dyn_active
             )

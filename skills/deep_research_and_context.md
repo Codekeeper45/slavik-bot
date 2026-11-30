@@ -36,3 +36,9 @@ print("Свежие медиа:", [(m["msg_id"], m["sender_name"], (m.get("text"
 
 ## 3. Проверка фактов и честность
 - Если пользователь говорит «не добавилось / ссылка не работает / не удалилось» — не придумывай оправданий: сразу вызови `sticker_pack(action="info")` или `chat_read_history(mode="latest", limit=15)` и скажи ровно то, что реально подтверждено API.
+
+
+## Работа со сверхгруппами-форумами (мульти-разделы / топики) и админами
+- **Список разделов:** `topics = chat_topics()` — возвращает `[{"topic_id": ..., "title": ...}]`.
+- **Выборочный поиск сразу по нескольким разделам:** передавай `topic_ids=["Арты", "Новости"]` (названия или ID) или `topic_ids=["all"]` в `chat_read_history`, `chat_search`, `get_chat_digest`, `find_chat_references`, `hybrid_search`, `chat_recent`, `chat_history_by_date`!
+- **Список админов (включая анонимных и создателя):** `admins = chat_admins()` или `chat_members(admins_only=True)` — возвращает `is_admin`, `role` (`creator`/`admin`), `custom_title`, `anonymous`. Для реплая админу можно сразу передавать `reply_to_message(target_user="админ", text=...)`.

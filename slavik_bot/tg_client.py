@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -27,6 +28,7 @@ from telethon.errors import (
 from telethon.tl.functions.messages import GetStickerSetRequest
 from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import (
+    Channel,
     UpdateMessageReactions,
     DocumentAttributeAnimated,
     DocumentAttributeAudio,
@@ -35,6 +37,7 @@ from telethon.tl.types import (
     InputStickerSetShortName,
     MessageMediaDocument,
     MessageMediaPhoto,
+    PeerChannel,
     User,
 )
 
@@ -136,7 +139,7 @@ class SlavikUserbot:
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
-            media_gate=self.media_gate, sticker_pack=self.sticker_pack, vec_mem=self.vec_mem,
+            media_gate=self.media_gate, sticker_pack=self.sticker_pack, vec_mem=self.vec_mem, quotas=self.quotas,
         )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
@@ -197,13 +200,32 @@ class SlavikUserbot:
 
     async def bootstrap_defaults(self) -> None:
         for p in DEFAULT_PERSONAS:
-            if not await self.db.get_persona(p["id"]):
+            existing_p = await self.db.get_persona(p["id"])
+            code_hash = hashlib.sha256(p["system_prompt"].encode("utf-8")).hexdigest()[:16]
+            hash_key = f"default_persona_hash_{p['id']}"
+            prev_hash = await self.db.get_setting(hash_key, "")
+            if not existing_p:
                 await self.db.upsert_persona(
                     p["id"], p["name"], p["description"], p["system_prompt"],
                     p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
                     voice_id=str(p.get("voice_id") or ""),
                     tts_provider=str(p.get("tts_provider") or ""),
                 )
+                await self.db.set_setting(hash_key, code_hash)
+            elif p["id"] == "slavik" and existing_p.get("system_prompt") != p["system_prompt"]:
+                cur_db_hash = hashlib.sha256(str(existing_p.get("system_prompt") or "").encode("utf-8")).hexdigest()[:16]
+                is_stock = (prev_hash and cur_db_hash == prev_hash) or (
+                    not prev_hash and str(existing_p.get("system_prompt") or "").startswith("Ты — Славик (иногда тебя называют Слава")
+                )
+                if is_stock:
+                    await self.db.upsert_persona(
+                        p["id"], p["name"], p["description"], p["system_prompt"],
+                        p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
+                        voice_id=str(existing_p.get("voice_id") or p.get("voice_id") or ""),
+                        tts_provider=str(existing_p.get("tts_provider") or p.get("tts_provider") or ""),
+                    )
+                    await self.db.set_setting(hash_key, code_hash)
+                    log.info("Auto-synced stock persona 'slavik' to latest HuntYourMind prompt (%s)", code_hash)
         existing_lore = {r["slug"] for r in await self.db.list_lore()}
         for item in DEFAULT_LORE:
             if item["slug"] not in existing_lore:
@@ -1300,21 +1322,19 @@ class SlavikUserbot:
             while len(self._seen_msg_ids) > 5000:
                 self._seen_msg_ids.popitem(last=False)
 
-        sender = await event.get_sender()
-        if not sender:
-            return
-        sender_id = sender.id
-        if sender_id == self.me.id or getattr(sender, "bot", False):
-            return
-        is_owner = isinstance(sender, User) and int(sender_id) == int(self.settings.owner_id)
-        sender_username_early = getattr(sender, "username", "") or ""
-        if not is_owner and await self.db.is_user_ignored(sender_id, sender_username_early):
-            return
-
         is_dm = bool(event.is_private)
         chat_entity = await event.get_chat()
+        sender = await event.get_sender()
+        from_id = getattr(event.message, "from_id", None)
+        post_author = str(getattr(event.message, "post_author", None) or "").strip()[:48]
+        is_anon_admin = (sender is None) and (not is_dm)
+        if not sender and not is_anon_admin:
+            return
+        if sender is not None and (getattr(sender, "id", None) == self.me.id or getattr(sender, "bot", False)):
+            return
+
         chat_title = getattr(chat_entity, "title", None) or (
-            f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip()
+            f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() if sender else str(chat_id)
         )
         chat_uname = getattr(chat_entity, "username", "") or ""
         ctype = "dm" if is_dm else ("channel" if (getattr(event, "is_channel", False) and not getattr(event, "is_group", False)) else "group")
@@ -1329,16 +1349,42 @@ class SlavikUserbot:
         else:
             chat = await self.db.upsert_chat(chat_id, title=chat_title, username=chat_uname, chat_type=ctype)
 
-        sender_name = (
-            "Owner"
-            if is_owner
-            else (
-                f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip()
-                or getattr(sender, "title", "")
-                or str(sender_id)
-            )
+        is_peer_chan = isinstance(from_id, PeerChannel) or isinstance(sender, Channel)
+        abs_chat = abs(int(chat_id or 0))
+        from_chan_id = int(getattr(from_id, "channel_id", 0) or 0) if isinstance(from_id, PeerChannel) else (
+            int(getattr(sender, "id", 0) or 0) if isinstance(sender, Channel) else 0
         )
-        sender_username = getattr(sender, "username", "") or ""
+        is_self_chat_admin = is_anon_admin or (
+            from_chan_id > 0 and (abs_chat == from_chan_id or str(abs_chat).endswith(str(from_chan_id)))
+        )
+
+        if is_self_chat_admin:
+            sender_id = int(chat_id)
+            is_owner = False
+            sender_username = ""
+            sender_name = f"Админ чата ({post_author})" if post_author else f"Админ чата ({chat_title[:42]})"
+        elif is_peer_chan:
+            raw_cid = int(getattr(sender, "id", 0) or from_chan_id or 0)
+            sender_id = -int(f"100{raw_cid}") if raw_cid > 0 else raw_cid
+            is_owner = False
+            sender_username = getattr(sender, "username", "") or ""
+            ch_t = (getattr(sender, "title", "") or chat_title or "Канал")[:44]
+            sender_name = f"{ch_t} ({post_author}) [канал/админ]" if post_author else f"{ch_t} [канал/админ]"
+        else:
+            sender_id = int(sender.id)
+            is_owner = isinstance(sender, User) and int(sender_id) == int(self.settings.owner_id)
+            sender_username = getattr(sender, "username", "") or ""
+            if not is_owner and await self.db.is_user_ignored(sender_id, sender_username):
+                return
+            sender_name = (
+                "Owner"
+                if is_owner
+                else (
+                    f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip()
+                    or getattr(sender, "title", "")
+                    or str(sender_id)
+                )
+            )
         text = event.raw_text or ""
 
         thread_id = self._extract_thread_id(event.message)
@@ -1529,7 +1575,7 @@ class SlavikUserbot:
                     ok=False,
                     state={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
                 )
-                if not st_inf["warned"]:
+                if not st_inf["warned"] and not bool(chat.get("silent_on_limit")):
                     st_inf["warned"] = True
                     try:
                         await self.sender.send_burst(
@@ -1753,6 +1799,36 @@ class SlavikUserbot:
             tr for tr in raw_traces
             if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
         ][:5]
+        # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
+        forum_topics: list[dict[str, Any]] = []
+        if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
+            try:
+                _cached_ft = ToolExecutor._topics_cache.get(int(chat_id))
+                if _cached_ft is not None and (time.monotonic() - _cached_ft[0]) < 300.0:
+                    forum_topics = list(_cached_ft[1])
+                else:
+                    from telethon.tl.functions.messages import GetForumTopicsRequest
+                    ent_f = await self.client.get_entity(chat_id)
+                    if getattr(ent_f, "forum", False) or thread_id > 0:
+                        ft_res = await self.client(
+                            GetForumTopicsRequest(peer=chat_id, offset_date=None, offset_id=0, offset_topic=0, limit=40)
+                        )
+                        forum_topics = [
+                            {
+                                "topic_id": int(t.id),
+                                "title": str(getattr(t, "title", "") or "")[:64],
+                                "top_message": int(getattr(t, "top_message", 0) or 0),
+                                "closed": bool(getattr(t, "closed", False)),
+                                "pinned": bool(getattr(t, "pinned", False)),
+                            }
+                            for t in (getattr(ft_res, "topics", None) or [])
+                            if int(getattr(t, "id", 0) or 0) > 0 and str(getattr(t, "title", "") or "").strip()
+                        ]
+                        ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), list(forum_topics))
+                    else:
+                        ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), [])
+            except Exception:
+                forum_topics = []
         # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
         dyn_ctx = build_dynamic_context_block(
@@ -1772,6 +1848,8 @@ class SlavikUserbot:
             meme_hits=meme_hits,
             active_art_jobs=active_art_jobs,
             recent_actions=recent_actions,
+            forum_topics=forum_topics,
+            current_thread_id=thread_id,
         )
 
         reply_block = ""
@@ -1866,6 +1944,7 @@ class SlavikUserbot:
             sticker_pack=self.sticker_pack,
             thread_id=thread_id,
             reply_to_id=reply_to_id,
+            trigger_text=trigger_text,
             persona=persona,
             turn_id=turn_id,
             is_owner_verified=eff_is_owner,
@@ -2086,11 +2165,25 @@ class SlavikUserbot:
                             j += 1
                         batch = prepared_calls[idx_p:j]
                         if len(batch) >= 2:
-                            raw_res_list = await asyncio.gather(
-                                *(_run_one_tc(it, parallel_batch=len(batch)) for it in batch),
+                            # Deduplicate identical read-only calls inside the SAME parallel batch (e.g. double web_digest_link)
+                            uniq_items: list[dict[str, Any]] = []
+                            key_to_uidx: dict[str, int] = {}
+                            batch_map: list[int] = []
+                            for it in batch:
+                                try:
+                                    bkey = f"{it['fn']}:{json.dumps(it['parsed_args'], ensure_ascii=False, sort_keys=True, default=str)}"
+                                except Exception:
+                                    bkey = f"{it['fn']}:{it['parsed_args']!r}"
+                                if bkey not in key_to_uidx:
+                                    key_to_uidx[bkey] = len(uniq_items)
+                                    uniq_items.append(it)
+                                batch_map.append(key_to_uidx[bkey])
+                            raw_uniq = await asyncio.gather(
+                                *(_run_one_tc(it, parallel_batch=len(uniq_items)) for it in uniq_items),
                                 return_exceptions=True,
                             )
-                            for it, res_item in zip(batch, raw_res_list):
+                            for it, uidx in zip(batch, batch_map):
+                                res_item = raw_uniq[uidx]
                                 if isinstance(res_item, BaseException):
                                     out_s = f"Ошибка инструмента {it['fn']}: {type(res_item).__name__}: {str(res_item)[:180]}"
                                     executed_results.append((it, out_s, 0, False))
@@ -2142,6 +2235,45 @@ class SlavikUserbot:
                         tctx.tool_results[rk] = out_s
                         tool_msg_handles[msg_idx] = rk
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
+                # Auto live progress heartbeat on long multi-step turns (>= 10s & >= 2 steps) if Slavik hasn't posted a status yet
+                if (
+                    step >= 1
+                    and (time.monotonic() - turn_t0) >= 10.0
+                    and bool(chat.get("allow_progress_updates", 1))
+                    and not tctx.progress_sent_in_turn
+                    and not tctx.sent_media_in_turn
+                    and not tctx.replied_in_turn
+                    and not tctx.sent_ack_in_turn
+                    and not tctx.sent_texts_in_turn
+                ):
+                    last_fn = tool_names[-1] if tool_names else ""
+                    if last_fn in ("web_search", "web_extract", "web_crawl", "web_map", "web_digest_link", "fetch_url"):
+                        hb_txt = "Ща ещё пару источников досмотрю, секунду"
+                    elif last_fn in ("pinterest", "pinterest_search", "pinterest_board", "web_image_search", "find_chat_references", "web_inspect_image", "chat_inspect_image"):
+                        hb_txt = "Подбираю и сверяю рефы, щас будет"
+                    elif last_fn in ("chat_topics", "chat_search", "chat_read_history", "get_chat_digest", "chat_ant_search", "hybrid_search"):
+                        hb_txt = "Копаюсь в истории чата, ща соберу всё в кучу"
+                    elif last_fn == "python_repl":
+                        hb_txt = "Докручиваю скрипт, пару секунд"
+                    else:
+                        hb_txt = ""
+                    if hb_txt:
+                        try:
+                            hb_rc = await self.sender.send_burst(
+                                self.client, chat_id, hb_txt,
+                                reply_to=msg_id, burst_enabled=False, max_burst=1,
+                                human_typos=bool(chat.get("human_typos", 0)),
+                                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                                thread_id=thread_id, return_receipts=True,
+                            )
+                            for rc_h in (hb_rc or []):
+                                if isinstance(rc_h, dict) and rc_h.get("msg_id"):
+                                    await self._save_bot_message(chat_id, int(rc_h["msg_id"]), str(rc_h.get("text") or hb_txt), rc_h.get("reply_to"), thread_id=thread_id)
+                            tctx.progress_sent_in_turn = True
+                            tctx.progress_texts_in_turn.append(hb_txt)
+                            emit_event("chat_update", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id, ok=True, data={"auto_heartbeat": True, "preview": hb_txt})
+                        except Exception:
+                            pass
             self.diag.record_ok()
         except Exception as e:
             err_txt = str(e)[:300]
@@ -2210,14 +2342,40 @@ class SlavikUserbot:
                 quote_lookup[int(tgt_for_recall["msg_id"])] = tgt_for_recall.get("text") or ""
             chat_un = str(cur_chat.get("username") or "")
             allow_links = bool(cur_chat.get("allow_tg_links", 1))
-            # P1 #6: Enforce single crisp bubble on tiny casual reactions ("Ого", "Понял", "Норм", "Красавчик")
+            # HuntYourMind voice hygiene (main 'slavik' persona only): remove AI '))' smilies & em-dash spam in short casual lines
+            if str(persona.get("id") or "slavik") == "slavik":
+                final_text = self._polish_slavik_voice(final_text)
+            # Guard inline [reply #id]: never hijack a fresh question back to Slavik's own msg or an older msg from the SAME sender!
+            _m_ro = re.match(r"^\s*\[\s*reply\s*#?\s*(\d+)\s*\]\s*", final_text, flags=re.I)
+            if _m_ro:
+                _ro_id = int(_m_ro.group(1))
+                _ro_row = next((m for m in recent if int(m.get("msg_id") or 0) == _ro_id), None)
+                if _ro_row is None and _ro_id != int(msg_id):
+                    _ro_row = await self.db.get_message_by_id(chat_id, _ro_id)
+                if _ro_row and (
+                    _ro_row.get("is_bot")
+                    or (int(_ro_row.get("sender_id") or 0) == int(sender_id) and _ro_id != int(msg_id))
+                ):
+                    final_text = final_text[_m_ro.end() :].lstrip()
+            # Only force single bubble on pure 1-word minimal fillers when Slavik did NOT intentionally burst with `||`!
+            _minimal_filler = bool(
+                re.fullmatch(
+                    r"(?:ок|окей|пон|понял|ага|угу|норм|ясно|ого|лол|кек|аха+х*|ха+х*|привет|ку|здарова|\+)",
+                    clean_trig.lower().strip(".,!? )("),
+                )
+            )
             is_tiny_reaction = (
-                len(clean_trig) <= 24
+                _minimal_filler
+                and "||" not in final_text
                 and not tool_names
-                and len(final_text) <= 220
+                and len(final_text) <= 110
                 and "\n" not in final_text
             )
-            eff_max_burst = 1 if is_tiny_reaction else int(persona.get("max_burst") or self.settings.max_burst_messages)
+            chat_burst_cap = int(cur_chat.get("max_burst_override") or 0)
+            base_max_burst = int(persona.get("max_burst") or self.settings.max_burst_messages)
+            if chat_burst_cap > 0:
+                base_max_burst = min(base_max_burst, chat_burst_cap)
+            eff_max_burst = 1 if is_tiny_reaction else base_max_burst
             try:
                 sent_receipts = await self.sender.send_burst(
                     self.client,
@@ -2247,6 +2405,11 @@ class SlavikUserbot:
             except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                 err_txt = f"{type(ae).__name__}: {ae}"[:300]
                 await self._handle_chat_access_error(chat_id, str(cur_chat.get("title") or ""), ae)
+            if len(sent_receipts) > 1 and bool(cur_chat.get("strict_hard_limits")):
+                try:
+                    await self.quotas.record_extra_outgoing(chat_id, delta_msg=len(sent_receipts) - 1)
+                except Exception:
+                    pass
             for rc in sent_receipts:
                 await self._save_bot_message(
                     chat_id,
@@ -2325,6 +2488,34 @@ class SlavikUserbot:
                     final_answer=final_text,
                 )
             )
+
+    @staticmethod
+    def _polish_slavik_voice(text: str) -> str:
+        """HuntYourMind voice hygiene on casual Slavik replies:
+        - Strips stray trailing '))' / ')))' smilies (keeps balanced '(готово)' / URLs intact)
+        - Softens overused AI em-dash ' — ' spam inside short casual bubbles (leaves code blocks & long reports untouched)."""
+        s = (text or "").strip()
+        if not s or "```" in s or len(s) > 520:
+            return s
+        segs = s.split("||")
+        out_segs: list[str] = []
+        for seg in segs:
+            p = seg.strip()
+            if not p:
+                continue
+            # Remove stray '))' / ')))' smilies (only when unmatched ')' outnumber '(' so balanced '(a (b))' & '(готово)' stay intact)
+            if p.count(")") > p.count("("):
+                p = re.sub(r"\s*\){2,}(?=\s|$|[.,!?])", "", p)
+            # Soften AI em-dash ' — ' overuse inside short casual bubbles (skip bullet/numbered lists)
+            if len(p) <= 260 and not re.search(r"(?m)^\s*(?:•|\d+\.|\-|\*)\s+", p):
+                # Convert artificial AI opener pause like 'Ахаха — ...' or 'Ну да — ...' to comma
+                p = re.sub(r"^((?:А?хаха+|Та\s+(?:не|да|ладно|окей)|Ну\s+(?:да|ок|окей|ладно)|Ого|Ага|Короче))\s+—\s+", r"\1, ", p)
+                # If still has em-dashes in casual banter, keep at most 0..1 natural dash, replace extra with comma
+                if p.count(" — ") >= 2:
+                    first_i = p.find(" — ")
+                    p = p[: first_i + 3] + p[first_i + 3 :].replace(" — ", ", ")
+            out_segs.append(p.strip())
+        return " || ".join(out_segs) if out_segs else s
 
     @classmethod
     def _should_suppress_post_reply(

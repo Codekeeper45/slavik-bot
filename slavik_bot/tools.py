@@ -87,6 +87,14 @@ _ADULT_EXCLUDE_DOMAINS = [
     "pornhub.com", "xvideos.com", "xnxx.com", "onlyfans.com", "rule34.xxx",
     "nhentai.net", "e621.net", "danbooru.donmai.us", "gelbooru.com", "redgifs.com",
 ]
+_NON_IMAGE_PROXY_URL_PARTS = (
+    "lookaside.instagram.com",
+    "lookaside.fbsbx.com",
+    "/seo/google_widget/",
+    "google.com/imgres",
+    "instagram.com/accounts/",
+    "facebook.com/login",
+)
 _SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9._-]")
 _SECRET_HINT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)[^\s'\"]*", re.I)
 
@@ -199,7 +207,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Постоянная изолированная IPython-песочница (/workspace, переменные и файлы сохраняются между вызовами). "
                 "Используй для нестандартных, аналитических, графических (Pillow/matplotlib/qrcode/ffmpeg), математических (sympy/numpy) или многошаговых задач. "
                 "НЕ вызывай для обычного текстового ответа/приветствия! "
-                "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/find_chat_references, "
+                "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_topics/chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/chat_admins/find_chat_references (поддерживают topic_ids=[...]|'all' для разделов сверхгрупп!), "
                 "download_chat_media/download_avatar/fetch_file, generate_image/vision/llm/transcribe_audio, "
                 "make_sticker_webp/video_to_gif/show/send_photo/send_album/send_file/send_sticker_file/send_poll/send_dice/reply_to_message/send_voice, "
                 "web_search/web_extract/web_crawl/web_map/tavily_api/tavily.*/pinterest_search/pinterest_board/fetch_url, read_skill(name)/list_skills()/help_api(). "
@@ -287,13 +295,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": "Поиск визуальных референсов (стикеров, фото, мемов, стилей) по галерее и истории ТОЛЬКО этого чата через gemini-decision-1. Возвращает ref_media_ids и ref_msg_ids.",
+            "description": "Поиск визуальных референсов (стикеров, фото, мемов, стилей) по галерее и истории ТОЛЬКО этого чата (включая выборочные разделы форума через topic_ids). Возвращает ref_media_ids и ref_msg_ids.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Стиль, персонаж, стикерпак или сцена."},
                     "sender": {"type": "string", "description": "Опционально: автор (имя/@username)."},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты']) или ['all']."},
                     "limit": {"type": "integer", "default": 5},
                 },
                 "required": ["query"],
@@ -459,14 +468,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "reply_to_message",
             "description": (
-                "ТОЛЬКО для реплая ДРУГОМУ участнику или на СТАРОЕ #msg_id! НИКОГДА не вызывай для ответа текущему собеседнику "
-                "(обычный текст сам уйдёт ему реплаем). Укажи message_id (число/'replied') или target_user."
+                "ТОЛЬКО для реплая ДРУГОМУ участнику, админу чата или на СТАРОЕ #msg_id! НИКОГДА не реплай на своё же сообщение Славика "
+                "и не вызывай ради ответа текущему собеседнику. Укажи message_id (число/'replied') или target_user (в т.ч. 'админ')."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": ["integer", "string"], "description": "#msg_id ИЛИ 'replied'."},
-                    "target_user": {"type": "string", "description": "Имя/@username участника (если message_id неизвестен)."},
+                    "target_user": {"type": "string", "description": "Имя/@username или 'админ' (находит даже анонимных админов от имени чата!)."},
                     "text": {"type": "string", "description": "Текст ответа (поддерживает || и [текст](#msg_id))."},
                     "quote_text": {"type": "string", "description": "Точная короткая цитата (3–12 слов) для выделения."},
                 },
@@ -478,10 +487,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_update",
-            "description": "Кинуть 1 короткую живую реплику по ходу ДОЛГОЙ задачи (пока ищешь рефы/копаешь историю/считаешь; макс 1 раз за ход, НЕ для простых ответов!). После неё обязательно доведи задачу до конца.",
+            "description": "Кинуть короткую живую реплику в чат ПРЯМО ВО ВРЕМЯ долгой многошаговой задачи (до 3 раз за ход), чтобы люди видели прогресс: «ща пошарюсь по сети/разделам», «нашёл 1, 2, 3 — ща сравню», «погнали рисовать». НЕ заменяет финальный ответ!",
             "parameters": {
                 "type": "object",
-                "properties": {"text": {"type": "string", "description": "Живая фраза ≤160 симв., напр. «Ща копну историю, секунду»."}},
+                "properties": {"text": {"type": "string", "description": "Живая фраза ≤160 симв., напр. «Ща копну разделы и сеть, секунду»."}},
                 "required": ["text"],
             },
         },
@@ -533,14 +542,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
-    # ---- 4. FULL-HISTORY CHAT INSPECTION & SEARCH ----
+    # ---- 4. FULL-HISTORY CHAT INSPECTION, FORUM TOPICS & SEARCH ----
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_topics",
+            "description": "Список разделов (топиков) сверхгруппы-форума (topic_id + названия), чтобы выборочно читать и искать сразу в нескольких нужных разделах через topic_ids.",
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "default": 40}},
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "chat_read_history",
             "description": (
-                "Прямое чтение любого участка реальной истории Telegram этого чата (от #1 до сейчас!). "
-                "mode='oldest' (мгновенно самые первые сообщения с #1), 'latest' (последние N), 'range' (даты/ID, order='oldest'|'newest'), 'message' (одно #message_id)."
+                "Прямое чтение любого участка реальной истории Telegram этого чата (от #1 до сейчас, включая выборочные разделы сверхгруппы через topic_ids!). "
+                "mode='oldest' (самые первые с #1), 'latest' (последние N), 'range' (даты/ID, order='oldest'|'newest'), 'message' (одно #message_id)."
             ),
             "parameters": {
                 "type": "object",
@@ -555,6 +575,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_to": {"type": "string"},
                     "period": {"type": "string", "description": "'today', 'yesterday', 'last_24h', 'last_7d'."},
                     "sender": {"type": "string"},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты','Новости']) или ['all']."},
                     "include_service": {"type": "boolean", "default": False},
                 },
             },
@@ -565,8 +586,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_search",
             "description": (
-                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (до #1). "
-                "Поддерживает queries=[...] (мульти-синонимы), deep=true (до 1500 совпадений + точная статистика уникальных авторов), reverse=true, before_id/min_id, даты, exact, regex, sender, media_filter."
+                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (до #1, включая выборочный поиск сразу в нескольких разделах форума через topic_ids!). "
+                "Поддерживает queries=[...] (синонимы), deep=true (до 1500 + статистика), reverse=true, before_id/min_id, даты, exact, regex, sender, media_filter."
             ),
             "parameters": {
                 "type": "object",
@@ -585,6 +606,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
                     "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video"]},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты','Умамусуме']) или ['all']."},
                     "limit": {"type": "integer"},
                 },
             },
@@ -625,7 +647,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "Смысловой разведчик (Gemini Decision 1 Scout + вся история): пробегает до 1500 сообщений + давние совпадения, находит релевантные эпизоды и #msg_id.",
+            "description": "Смысловой разведчик (Gemini Decision 1 Scout + вся история): пробегает до 1500 сообщений + давние совпадения (в т.ч. по выбранным topic_ids в форумах), находит релевантные эпизоды и #msg_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -634,6 +656,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "sender": {"type": "string"},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
                     "limit": {"type": "integer"},
                 },
                 "required": ["query"],
@@ -644,7 +667,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "Собрать и сжать реальную историю этого чата за любой период/даты (до 3000 сообщений параллельно, с focus через Gemini Decision 1).",
+            "description": "Собрать и сжать реальную историю этого чата за любой период/даты (до 3000 сообщений, с focus и выборочными topic_ids для разделов сверхгрупп).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -652,6 +675,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "focus": {"type": "string"},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
                     "limit": {"type": "integer", "default": 200},
                 },
             },
@@ -661,13 +685,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторы gemini-embedding-2 + реранк gemini-decision-1) по сообщениям, Дворцу Памяти, лору и сейфу.",
+            "description": "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторы gemini-embedding-2 + реранк) по сообщениям, Дворцу Памяти, лору и сейфу (в форумах поддерживает topic_ids или ['all']).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "kinds": {"type": "string", "enum": ["all", "msg", "palace", "lore", "vault"]},
                     "period": {"type": "string"},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
                     "limit": {"type": "integer"},
                 },
                 "required": ["query"],
@@ -989,6 +1014,7 @@ class ToolContext:
     sticker_pack: Any = None
     thread_id: int = 0
     reply_to_id: Optional[int] = None
+    trigger_text: str = ""
     persona: Optional[dict[str, Any]] = None
     turn_id: str = ""
     is_owner_verified: Optional[bool] = None
@@ -1001,10 +1027,226 @@ class ToolContext:
 
 
 class ToolExecutor:
+    _topics_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+
     def __init__(self, ctx: ToolContext):
         self.ctx = ctx
         self.vault_dir = ctx.settings.db_path.parent / "media_vault"
         self.vault_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _msg_topic_id(m_obj: Any) -> int:
+        rt = getattr(m_obj, "reply_to", None)
+        if not rt or not getattr(rt, "forum_topic", False):
+            return 0
+        return int(getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None) or 0)
+
+    async def _extract_tg_sender(
+        self, m_obj: Any, sender_cache: Optional[dict[int, tuple[str, str]]] = None
+    ) -> tuple[int, str, str]:
+        """Extract (sender_id, sender_name, sender_username) cleanly, properly labeling anonymous
+        group admins and channel-identity posts instead of returning '0'."""
+        c = self.ctx
+        raw_sid = getattr(m_obj, "sender_id", None)
+        sid = int(raw_sid or 0)
+        chat_title = str(c.chat.get("title") or "Чат")[:48]
+        post_author = str(getattr(m_obj, "post_author", None) or "").strip()[:48]
+        from_id = getattr(m_obj, "from_id", None)
+        is_peer_channel = (from_id is not None and type(from_id).__name__ == "PeerChannel")
+
+        if sid and sender_cache is not None and sid in sender_cache:
+            sn, su = sender_cache[sid]
+            return sid, sn, su
+
+        s = getattr(m_obj, "sender", None)
+        if s is None and hasattr(m_obj, "get_sender"):
+            try:
+                s = await m_obj.get_sender()
+            except Exception:
+                s = None
+
+        # Anonymous admin writing on behalf of the group itself (from_id=None or PeerChannel(this_chat))
+        abs_chat = abs(int(c.chat_id or 0))
+        from_chan_id = int(getattr(from_id, "channel_id", 0) or 0) if is_peer_channel else 0
+        if s is None or (from_chan_id and (abs_chat == from_chan_id or str(abs_chat).endswith(str(from_chan_id)))):
+            sn = f"Админ чата ({post_author})" if post_author else f"Админ чата ({chat_title})"
+            eff_sid = sid if sid else int(c.chat_id or 0)
+            return eff_sid, sn[:64], ""
+
+        if is_peer_channel or (sid < 0):
+            ch_title = (getattr(s, "title", "") or chat_title).strip()[:44]
+            sn = f"{ch_title} ({post_author}) [канал/админ]" if post_author else f"{ch_title} [канал/админ]"
+            su = (getattr(s, "username", "") or "")[:40]
+            if sender_cache is not None and sid:
+                sender_cache[sid] = (sn[:64], su)
+            return sid, sn[:64], su
+
+        if c.settings.owner_id and sid == int(c.settings.owner_id):
+            sn = "Owner"
+        else:
+            sn = (
+                f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
+                or getattr(s, "title", "")
+                or (str(sid) if sid else f"Админ чата ({chat_title})")
+            )[:64]
+        su = (getattr(s, "username", "") or "")[:40]
+        if sender_cache is not None and sid:
+            sender_cache[sid] = (sn, su)
+        return sid, sn, su
+
+    async def _do_list_forum_topics(self, limit: int = 40, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """List Telegram supergroup forum topics via GetForumTopicsRequest (cached 5 min per chat)."""
+        c = self.ctx
+        cid = int(c.chat_id or 0)
+        now = time.monotonic()
+        cached = self._topics_cache.get(cid)
+        if not force_refresh and cached is not None and (now - cached[0]) < 300.0:
+            return list(cached[1])
+        if not c.client or cid >= 0:
+            return []
+        try:
+            from telethon.tl.functions.messages import GetForumTopicsRequest
+            res = await c.client(
+                GetForumTopicsRequest(
+                    peer=cid,
+                    offset_date=None,
+                    offset_id=0,
+                    offset_topic=0,
+                    limit=max(1, min(50, int(limit or 40))),
+                )
+            )
+            out: list[dict[str, Any]] = []
+            for t in (getattr(res, "topics", None) or []):
+                tid = int(getattr(t, "id", 0) or 0)
+                title = str(getattr(t, "title", "") or "").strip()
+                if tid > 0 and title:
+                    out.append({
+                        "topic_id": tid,
+                        "title": title[:64],
+                        "top_message": int(getattr(t, "top_message", 0) or 0),
+                        "unread_count": int(getattr(t, "unread_count", 0) or 0),
+                        "closed": bool(getattr(t, "closed", False)),
+                        "pinned": bool(getattr(t, "pinned", False)),
+                    })
+            self._topics_cache[cid] = (now, out)
+            return list(out)
+        except Exception as e:
+            # Non-forum groups cleanly cache empty list for 5 min so we never spam RPCs
+            log.debug("list_forum_topics skipped chat=%s: %s", cid, e)
+            self._topics_cache[cid] = (now, [])
+            return []
+
+    async def _resolve_topic_ids(self, topic_ids: Any) -> tuple[Optional[list[int]], dict[int, str]]:
+        """Resolve topic_ids parameter into:
+        - None: default current scope (c.thread_id if inside a topic, or whole chat if 0)
+        - []: explicit 'all' topics across entire supergroup (no single-topic filter!)
+        - [id1, id2, ...]: explicit selected forum topic IDs (accepts int IDs or fuzzy topic title strings!)."""
+        topics = await self._do_list_forum_topics(limit=50)
+        title_map = {int(t["topic_id"]): str(t["title"]) for t in topics}
+        if topic_ids is None:
+            return None, title_map
+        if isinstance(topic_ids, (int, str)):
+            raw_list = [topic_ids]
+        elif isinstance(topic_ids, (list, tuple, set)):
+            raw_list = list(topic_ids)
+        else:
+            return None, title_map
+        if not raw_list:
+            return None, title_map
+
+        resolved: list[int] = []
+        for item in raw_list[:8]:
+            s = str(item or "").strip().lstrip("#")
+            if not s:
+                continue
+            low = s.lower()
+            if low in ("all", "все", "всё", "*"):
+                return [], title_map
+            if s.isdigit():
+                iv = int(s)
+                if iv > 0 and iv not in resolved:
+                    resolved.append(iv)
+                continue
+            # Fuzzy / substring match by topic title
+            best_tid = 0
+            best_sc = 0.0
+            for t in topics:
+                tl = str(t["title"]).lower()
+                if low == tl:
+                    best_tid, best_sc = int(t["topic_id"]), 1.0
+                    break
+                if low in tl or tl in low:
+                    sc = 0.85
+                else:
+                    sc = name_match_score(low, tl, "")
+                if sc > best_sc and sc >= 0.62:
+                    best_sc = sc
+                    best_tid = int(t["topic_id"])
+            if best_tid and best_tid not in resolved:
+                resolved.append(best_tid)
+        return (resolved if resolved else None), title_map
+
+    async def _do_chat_members(self, query: str = "", limit: int = 50, admins_only: bool = False) -> list[dict[str, Any]]:
+        """List/search chat members WITH real admin/creator roles, custom titles, and anonymous-admin flags."""
+        c = self.ctx
+        if not c.client:
+            return []
+        from telethon.tl.types import ChannelParticipantsAdmins, ChannelParticipantCreator, ChannelParticipantAdmin
+
+        admin_meta: dict[int, dict[str, Any]] = {}
+        try:
+            adm_parts = await c.client.get_participants(c.chat_id, filter=ChannelParticipantsAdmins(), limit=50)
+            for u in (adm_parts or []):
+                p_obj = getattr(u, "participant", None)
+                is_creator = isinstance(p_obj, ChannelParticipantCreator)
+                is_adm = is_creator or isinstance(p_obj, ChannelParticipantAdmin)
+                rights = getattr(p_obj, "admin_rights", None)
+                is_anon = bool(getattr(rights, "anonymous", False)) if rights else False
+                rank = str(getattr(p_obj, "rank", None) or "").strip()[:40]
+                admin_meta[int(u.id)] = {
+                    "role": "creator" if is_creator else ("admin" if is_adm else "admin"),
+                    "is_admin": True,
+                    "custom_title": rank,
+                    "anonymous": is_anon,
+                    "user": u,
+                }
+        except Exception as e:
+            log.debug("get_participants(Admins) skipped chat=%s: %s", c.chat_id, e)
+
+        lim = max(1, min(100, int(limit or 50)))
+        if admins_only:
+            out_a: list[dict[str, Any]] = []
+            for uid_a, meta in admin_meta.items():
+                u = meta["user"]
+                out_a.append({
+                    "user_id": uid_a,
+                    "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
+                    "username": getattr(u, "username", "") or "",
+                    "is_bot": bool(getattr(u, "bot", False)),
+                    "is_admin": True,
+                    "role": meta["role"],
+                    "custom_title": meta["custom_title"],
+                    "anonymous": meta["anonymous"],
+                })
+            return out_a[:lim]
+
+        q = str(query or "").strip()[:60]
+        parts = await c.client.get_participants(c.chat_id, limit=lim, search=q)
+        out_u: list[dict[str, Any]] = []
+        for u in (parts or []):
+            uid_u = int(u.id)
+            am = admin_meta.get(uid_u)
+            out_u.append({
+                "user_id": uid_u,
+                "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
+                "username": getattr(u, "username", "") or "",
+                "is_bot": bool(getattr(u, "bot", False)),
+                "is_admin": bool(am),
+                "role": am["role"] if am else "member",
+                "custom_title": am["custom_title"] if am else "",
+                "anonymous": am["anonymous"] if am else False,
+            })
+        return out_u
 
     # ---------- Guards ----------
     def _consume_media_send(self) -> None:
@@ -1217,6 +1459,9 @@ class ToolExecutor:
                 else:
                     continue
                 if not u.startswith(("http://", "https://")):
+                    continue
+                u_low = u.lower()
+                if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
                     continue
                 bad_i, _ = is_unsafe_web_query_or_url(f"{u} {t} {desc}")
                 if bad_i:
@@ -1925,6 +2170,7 @@ class ToolExecutor:
         exact: bool = False,
         case_sensitive: bool = False,
         regex: bool = False,
+        topic_ids: Any = None,
         _return_stats: bool = False,
     ) -> Any:
         hard_cap = 2000 if (deep or max_return > 150) else 200
@@ -1936,6 +2182,17 @@ class ToolExecutor:
         mid_floor = max(0, int(min_id or 0))
         if regex and q_clean:
             self._validate_safe_regex(q_clean)
+        sel_topics, topic_title_map = await self._resolve_topic_ids(topic_ids)
+        # Effective per-topic targets for live Telegram iteration:
+        # None -> default (current c.thread_id if set, else whole chat [0])
+        # [] -> explicit 'all' -> whole supergroup [0] without reply_to filter!
+        # [t1, t2, ...] -> selectively search each requested topic!
+        if sel_topics is None:
+            iter_topic_targets = [int(self.ctx.thread_id)] if self.ctx.thread_id else [0]
+        elif len(sel_topics) == 0:
+            iter_topic_targets = [0]
+        else:
+            iter_topic_targets = list(sel_topics[:6])
 
         # Build list of synonym queries (supports queries=[...] OR '|' separated query when not regex)
         q_list: list[str] = []
@@ -2002,25 +2259,7 @@ class ToolExecutor:
             return mf in (mk or "").lower()
 
         async def _get_sender_fast(m_obj: Any) -> tuple[int, str, str]:
-            sid = int(getattr(m_obj, "sender_id", None) or 0)
-            if sid and sid in sender_cache:
-                sn, su = sender_cache[sid]
-                return sid, sn, su
-            s = getattr(m_obj, "sender", None)
-            if s is None:
-                try:
-                    s = await m_obj.get_sender()
-                except Exception:
-                    s = None
-            sn = (
-                f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
-                or getattr(s, "title", "")
-                or (str(sid) if sid else "Чат")
-            )[:64]
-            su = (getattr(s, "username", "") or "")[:40]
-            if sid:
-                sender_cache[sid] = (sn, su)
-            return sid, sn, su
+            return await self._extract_tg_sender(m_obj, sender_cache)
 
         # 1. Local SQLite search (fast supplement for cached vision/voice media_desc — NEVER blocks live Telegram search!)
         if mf == "all" and q_list and not regex and not exact and not reverse:
@@ -2030,10 +2269,15 @@ class ToolExecutor:
                     mid = int(h["msg_id"])
                     if mid in seen_ids or (bid and mid >= bid) or (mid_floor and mid <= mid_floor):
                         continue
+                    h_tid = int(h.get("thread_id") or 0)
+                    if sel_topics and len(sel_topics) > 0 and h_tid not in sel_topics:
+                        continue
                     ts_val = float(h.get("ts") or 0)
                     if not _time_ok(ts_val):
                         continue
-                    if not _sender_ok(int(h.get("sender_id") or 0), h.get("sender_name") or "", h.get("sender_username") or ""):
+                    sid_h = int(h.get("sender_id") or 0)
+                    sn_h = "Админ чата" if sid_h == 0 or str(h.get("sender_name") or "").strip() == "0" else (h.get("sender_name") or str(sid_h))
+                    if not _sender_ok(sid_h, sn_h, h.get("sender_username") or ""):
                         continue
                     hay = f"{h.get('text') or ''} {h.get('media_desc') or ''}"
                     if not self._text_matches(hay, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive):
@@ -2043,14 +2287,16 @@ class ToolExecutor:
                     results.append(
                         {
                             "msg_id": mid,
-                            "sender_id": int(h.get("sender_id") or 0),
-                            "sender": h.get("sender_name") or str(h.get("sender_id")),
+                            "sender_id": sid_h,
+                            "sender": sn_h,
                             "username": h.get("sender_username") or "",
                             "text": (h.get("text") or "")[:320],
                             "media_type": h.get("media_type") or "",
                             "media_desc": (h.get("media_desc") or "")[:160],
                             "ts": int(ts_val),
                             "date_local": dt_str,
+                            "topic_id": h_tid,
+                            "topic_title": topic_title_map.get(h_tid, ""),
                         }
                     )
 
@@ -2075,117 +2321,124 @@ class ToolExecutor:
                 )
             per_term_lim = min(per_term_lim, 1800)
 
-            for q_term in search_terms:
-                iter_kwargs: dict[str, Any] = {
-                    "search": (q_term or None),
-                    "filter": tl_filter,
-                    "limit": per_term_lim,
-                }
-                # Native reverse=True works cleanly in Telethon when there is NO text `search` query
-                use_native_rev = bool(reverse and not q_term)
-                if use_native_rev:
-                    iter_kwargs["reverse"] = True
-                    if mid_floor:
-                        iter_kwargs["min_id"] = mid_floor
-                    if bid:
-                        iter_kwargs["max_id"] = bid
-                    if start_dt is not None and not mid_floor:
-                        iter_kwargs["offset_date"] = start_dt.astimezone(timezone.utc)
-                else:
-                    if bid:
-                        iter_kwargs["offset_id"] = bid
-                    if mid_floor:
-                        iter_kwargs["min_id"] = mid_floor
-                    if end_dt is not None:
-                        iter_kwargs["offset_date"] = end_dt.astimezone(timezone.utc)
-                if from_user_id:
-                    iter_kwargs["from_user"] = from_user_id
-
-                start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
-                end_utc = end_dt.astimezone(timezone.utc) if end_dt else None
-
-                async def _run_iter(kw: dict[str, Any], local_media_filter: bool) -> int:
-                    nonlocal hit_server_cap
-                    added_here = 0
-                    scanned_here = 0
-                    async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **kw):
-                        if not m:
-                            continue
-                        scanned_here += 1
-                        if bid and m.id >= bid:
-                            continue
-                        if mid_floor and m.id <= mid_floor:
-                            if not use_native_rev:
-                                break
-                            continue
-                        m_dt = m.date
-                        if m_dt is not None and m_dt.tzinfo is None:
-                            m_dt = m_dt.replace(tzinfo=timezone.utc)
-                        if not use_native_rev and start_utc is not None and m_dt is not None and m_dt < start_utc:
-                            break
-                        if use_native_rev and end_utc is not None and m_dt is not None and m_dt >= end_utc:
-                            break
-                        if m.id in seen_ids:
-                            continue
-                        ts_val = m_dt.timestamp() if m_dt else 0.0
-                        if not _time_ok(ts_val):
-                            continue
-                        if (local_media_filter or mf != "all") and not _media_ok(m):
-                            continue
-                        if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
-                            continue
-                        sid, sname, suname = await _get_sender_fast(m)
-                        if not _sender_ok(sid, sname, suname):
-                            continue
-                        raw_t = m.raw_text or ""
-                        if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
-                            continue
-                        seen_ids.add(m.id)
-                        dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
-                        results.append(
-                            {
-                                "msg_id": m.id,
-                                "sender_id": sid,
-                                "sender": sname,
-                                "username": suname,
-                                "text": raw_t[:320],
-                                "media_type": type(m.media).__name__ if m.media else "",
-                                "media_desc": "",
-                                "ts": int(ts_val),
-                                "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
-                            }
-                        )
-                        added_here += 1
-                        if not deep and not reverse and len(search_terms) == 1 and added_here >= lim:
-                            hit_server_cap = True
-                            break
-                        if added_here >= per_term_lim:
-                            hit_server_cap = True
-                            break
-                    if scanned_here >= per_term_lim:
-                        hit_server_cap = True
-                    return added_here
-
-                try:
-                    await _run_iter(iter_kwargs, local_media_filter=False)
-                except FloodWaitError as fw:
-                    log.warning("Telegram chat_search FloodWait %ss (q=%r), keeping %d results", fw.seconds, q_term, len(results))
-                    if fw.seconds <= 8:
-                        await asyncio.sleep(fw.seconds + 1)
-                except Exception as e:
-                    # Pocket_bitik fix: some Telegram peers reject combined search + media filter -> retry without filter!
-                    if tl_filter is not None and "filter" in str(e).lower():
-                        retry_kw = dict(iter_kwargs)
-                        retry_kw.pop("filter", None)
-                        retry_kw["limit"] = min(per_term_lim * 2, 1800)
-                        try:
-                            await _run_iter(retry_kw, local_media_filter=True)
-                        except Exception as e2:
-                            log.debug("Live Telegram chat_search retry error (q=%r): %s", q_term, e2)
+            for target_tid in iter_topic_targets:
+                for q_term in search_terms:
+                    eff_term_lim = max(20, per_term_lim // max(1, len(iter_topic_targets)))
+                    iter_kwargs: dict[str, Any] = {
+                        "search": (q_term or None),
+                        "filter": tl_filter,
+                        "limit": eff_term_lim,
+                    }
+                    if target_tid > 0:
+                        iter_kwargs["reply_to"] = int(target_tid)
+                    # Native reverse=True works cleanly in Telethon when there is NO text `search` query
+                    use_native_rev = bool(reverse and not q_term)
+                    if use_native_rev:
+                        iter_kwargs["reverse"] = True
+                        if mid_floor:
+                            iter_kwargs["min_id"] = mid_floor
+                        if bid:
+                            iter_kwargs["max_id"] = bid
+                        if start_dt is not None and not mid_floor:
+                            iter_kwargs["offset_date"] = start_dt.astimezone(timezone.utc)
                     else:
-                        log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
+                        if bid:
+                            iter_kwargs["offset_id"] = bid
+                        if mid_floor:
+                            iter_kwargs["min_id"] = mid_floor
+                        if end_dt is not None:
+                            iter_kwargs["offset_date"] = end_dt.astimezone(timezone.utc)
+                    if from_user_id:
+                        iter_kwargs["from_user"] = from_user_id
 
-        # 3. Local exact/regex scan over real Telegram range (now honors before_id, min_id, reverse & deeper limit!)
+                    start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
+                    end_utc = end_dt.astimezone(timezone.utc) if end_dt else None
+
+                    async def _run_iter(kw: dict[str, Any], local_media_filter: bool, _tid_hint: int = target_tid, _elim: int = eff_term_lim) -> int:
+                        nonlocal hit_server_cap
+                        added_here = 0
+                        scanned_here = 0
+                        async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **kw):
+                            if not m:
+                                continue
+                            scanned_here += 1
+                            if bid and m.id >= bid:
+                                continue
+                            if mid_floor and m.id <= mid_floor:
+                                if not use_native_rev:
+                                    break
+                                continue
+                            m_dt = m.date
+                            if m_dt is not None and m_dt.tzinfo is None:
+                                m_dt = m_dt.replace(tzinfo=timezone.utc)
+                            if not use_native_rev and start_utc is not None and m_dt is not None and m_dt < start_utc:
+                                break
+                            if use_native_rev and end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                                break
+                            if m.id in seen_ids:
+                                continue
+                            ts_val = m_dt.timestamp() if m_dt else 0.0
+                            if not _time_ok(ts_val):
+                                continue
+                            if (local_media_filter or mf != "all") and not _media_ok(m):
+                                continue
+                            if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
+                                continue
+                            sid, sname, suname = await _get_sender_fast(m)
+                            if not _sender_ok(sid, sname, suname):
+                                continue
+                            raw_t = m.raw_text or ""
+                            if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                                continue
+                            seen_ids.add(m.id)
+                            dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
+                            mtid = _tid_hint or self._msg_topic_id(m)
+                            results.append(
+                                {
+                                    "msg_id": m.id,
+                                    "sender_id": sid,
+                                    "sender": sname,
+                                    "username": suname,
+                                    "text": raw_t[:320],
+                                    "media_type": type(m.media).__name__ if m.media else "",
+                                    "media_desc": "",
+                                    "ts": int(ts_val),
+                                    "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                                    "topic_id": mtid,
+                                    "topic_title": topic_title_map.get(mtid, ""),
+                                }
+                            )
+                            added_here += 1
+                            if not deep and not reverse and len(search_terms) == 1 and len(iter_topic_targets) == 1 and added_here >= lim:
+                                hit_server_cap = True
+                                break
+                            if added_here >= _elim:
+                                hit_server_cap = True
+                                break
+                        if scanned_here >= _elim:
+                            hit_server_cap = True
+                        return added_here
+
+                    try:
+                        await _run_iter(iter_kwargs, local_media_filter=False)
+                    except FloodWaitError as fw:
+                        log.warning("Telegram chat_search FloodWait %ss (q=%r), keeping %d results", fw.seconds, q_term, len(results))
+                        if fw.seconds <= 8:
+                            await asyncio.sleep(fw.seconds + 1)
+                    except Exception as e:
+                        # Pocket_bitik fix: some Telegram peers reject combined search + media filter -> retry without filter!
+                        if tl_filter is not None and "filter" in str(e).lower():
+                            retry_kw = dict(iter_kwargs)
+                            retry_kw.pop("filter", None)
+                            retry_kw["limit"] = min(eff_term_lim * 2, 1800)
+                            try:
+                                await _run_iter(retry_kw, local_media_filter=True)
+                            except Exception as e2:
+                                log.debug("Live Telegram chat_search retry error (q=%r): %s", q_term, e2)
+                        else:
+                            log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
+
+        # 3. Local exact/regex scan over real Telegram range (now honors before_id, min_id, reverse, topic_ids & deeper limit!)
         if len(results) < scan_cap and (exact or (regex and not regex_is_plain_words) or case_sensitive or (has_time_filter and len(results) == 0)):
             try:
                 scan_rows, _ = await self._fetch_tg_history(
@@ -2193,6 +2446,7 @@ class ToolExecutor:
                     date_from=date_from,
                     date_to=date_to,
                     limit=2000 if (has_time_filter or deep) else 1000,
+                    topic_ids=topic_ids,
                     offset_id=bid,
                     min_id=mid_floor,
                     reverse=reverse,
@@ -2406,10 +2660,11 @@ class ToolExecutor:
         sender: str = "",
         parallel: bool = True,
         include_service: bool = False,
+        topic_ids: Any = None,
     ) -> tuple[list[dict[str, Any]], str]:
         """Fetch real message history directly from Telegram:
         - Supports reverse=True (instant read from msg #1 or date_from forward in ~150ms!)
-        - Supports parallel 4-worker add_offset collection (Pocket_bitik-style: 2000-5000 msgs in ~2-4s!)
+        - Supports multi-topic forum reads via topic_ids=[...] or topic_ids='all'
         - Supports native server-side from_user, arbitrary date_from..date_to, offset_id & min_id."""
         c = self.ctx
         start_dt, end_dt, label = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
@@ -2417,6 +2672,16 @@ class ToolExecutor:
         max_total = max(1, min(5000, limit_int or 120))
         if (start_dt is not None or end_dt is not None) and not reverse and max_total < 400 and limit_int >= 120:
             max_total = 1000
+        sel_topics, topic_title_map = await self._resolve_topic_ids(topic_ids)
+        if sel_topics is None:
+            fetch_tids = [int(c.thread_id)] if c.thread_id else [0]
+        elif len(sel_topics) == 0:
+            fetch_tids = [0]
+            label = f"{label}, все разделы"
+        else:
+            fetch_tids = list(sel_topics[:6])
+            t_names = ", ".join(topic_title_map.get(t, f"#{t}") for t in fetch_tids)
+            label = f"{label}, разделы: {t_names}"
 
         me_id = 0
         try:
@@ -2457,91 +2722,105 @@ class ToolExecutor:
                 return True
             return False
 
+        per_topic_cap = max(25, max_total // max(1, len(fetch_tids))) if len(fetch_tids) > 1 else max_total
+        msg_topic_hint: dict[int, int] = {}
+
         if reverse:
-            # Instant chronological read from the beginning of the chat (#1) or from date_from/min_id forward!
-            iter_kw: dict[str, Any] = {"reverse": True, "limit": max_total + (15 if not include_service else 0)}
-            if c.thread_id:
-                iter_kw["reply_to"] = int(c.thread_id)
-            if mid_floor:
-                iter_kw["min_id"] = mid_floor
-            if cur_offset_id:
-                iter_kw["max_id"] = cur_offset_id
-            if start_utc is not None and not mid_floor:
-                iter_kw["offset_date"] = start_utc
-            if from_user_id:
-                iter_kw["from_user"] = from_user_id
-            try:
-                async for m in c.client.iter_messages(c.chat_id, **iter_kw):
-                    if not m:
-                        continue
-                    if mid_floor and m.id <= mid_floor:
-                        continue
-                    if cur_offset_id and m.id >= cur_offset_id:
-                        break
-                    m_dt = m.date
-                    if m_dt is not None and m_dt.tzinfo is None:
-                        m_dt = m_dt.replace(tzinfo=timezone.utc)
-                    if start_utc is not None and m_dt is not None and m_dt < start_utc:
-                        continue
-                    if end_utc is not None and m_dt is not None and m_dt >= end_utc:
-                        break
-                    if _is_skipped_service(m):
-                        continue
-                    collected_map[int(m.id)] = m
-                    if len(collected_map) >= max_total:
-                        break
-            except FloodWaitError as fw:
-                log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
+            # Instant chronological read from the beginning of the chat (#1) or per selected forum topics!
+            for target_tid in fetch_tids:
+                iter_kw: dict[str, Any] = {"reverse": True, "limit": per_topic_cap + (15 if not include_service else 0)}
+                if target_tid > 0:
+                    iter_kw["reply_to"] = int(target_tid)
+                if mid_floor:
+                    iter_kw["min_id"] = mid_floor
+                if cur_offset_id:
+                    iter_kw["max_id"] = cur_offset_id
+                if start_utc is not None and not mid_floor:
+                    iter_kw["offset_date"] = start_utc
+                if from_user_id:
+                    iter_kw["from_user"] = from_user_id
+                added_t = 0
+                try:
+                    async for m in c.client.iter_messages(c.chat_id, **iter_kw):
+                        if not m:
+                            continue
+                        if mid_floor and m.id <= mid_floor:
+                            continue
+                        if cur_offset_id and m.id >= cur_offset_id:
+                            break
+                        m_dt = m.date
+                        if m_dt is not None and m_dt.tzinfo is None:
+                            m_dt = m_dt.replace(tzinfo=timezone.utc)
+                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                            continue
+                        if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                            break
+                        if _is_skipped_service(m):
+                            continue
+                        collected_map[int(m.id)] = m
+                        if target_tid > 0:
+                            msg_topic_hint[int(m.id)] = int(target_tid)
+                        added_t += 1
+                        if added_t >= per_topic_cap:
+                            break
+                except FloodWaitError as fw:
+                    log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
             if first_service_note:
                 label = f"{label} (с самого начала; {first_service_note})"
             else:
                 label = f"{label} (хронологически с ранних)"
         else:
-            # Stable cursor-based sequential paginated pull (no moving add_offset gaps!)
-            cur_off_id_seq = cur_offset_id
-            cur_off_date_seq = end_utc if (end_utc is not None and not cur_off_id_seq) else None
-            for _ in range(30):
-                want = min(200, max_total - len(collected_map))
-                if want <= 0:
-                    break
-                kwargs: dict[str, Any] = {"limit": want}
-                if c.thread_id:
-                    kwargs["reply_to"] = int(c.thread_id)
-                if cur_off_id_seq:
-                    kwargs["offset_id"] = cur_off_id_seq
-                elif cur_off_date_seq is not None:
-                    kwargs["offset_date"] = cur_off_date_seq
-                if from_user_id:
-                    kwargs["from_user"] = from_user_id
-                try:
-                    batch = list(await c.client.get_messages(c.chat_id, **kwargs) or [])
-                except FloodWaitError as fw:
-                    log.warning("Sequential history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
-                    break
-                if not batch:
-                    break
-                reached_before = False
-                for m in batch:
-                    if not m:
-                        continue
-                    if mid_floor and m.id <= mid_floor:
-                        reached_before = True
+            # Stable cursor-based sequential paginated pull (per selected forum topic when multi-topic!)
+            for target_tid in fetch_tids:
+                cur_off_id_seq = cur_offset_id
+                cur_off_date_seq = end_utc if (end_utc is not None and not cur_off_id_seq) else None
+                added_t = 0
+                for _ in range(30):
+                    want = min(200, per_topic_cap - added_t)
+                    if want <= 0:
                         break
-                    m_dt = m.date
-                    if m_dt is not None and m_dt.tzinfo is None:
-                        m_dt = m_dt.replace(tzinfo=timezone.utc)
-                    if start_utc is not None and m_dt is not None and m_dt < start_utc:
-                        reached_before = True
+                    kwargs: dict[str, Any] = {"limit": want}
+                    if target_tid > 0:
+                        kwargs["reply_to"] = int(target_tid)
+                    if cur_off_id_seq:
+                        kwargs["offset_id"] = cur_off_id_seq
+                    elif cur_off_date_seq is not None:
+                        kwargs["offset_date"] = cur_off_date_seq
+                    if from_user_id:
+                        kwargs["from_user"] = from_user_id
+                    try:
+                        batch = list(await c.client.get_messages(c.chat_id, **kwargs) or [])
+                    except FloodWaitError as fw:
+                        log.warning("Sequential history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
                         break
-                    if end_utc is not None and m_dt is not None and m_dt >= end_utc:
-                        continue
-                    if _is_skipped_service(m):
-                        continue
-                    collected_map[int(m.id)] = m
-                cur_off_id_seq = int(batch[-1].id)
-                cur_off_date_seq = None
-                if reached_before or len(batch) < want:
-                    break
+                    if not batch:
+                        break
+                    reached_before = False
+                    for m in batch:
+                        if not m:
+                            continue
+                        if mid_floor and m.id <= mid_floor:
+                            reached_before = True
+                            break
+                        m_dt = m.date
+                        if m_dt is not None and m_dt.tzinfo is None:
+                            m_dt = m_dt.replace(tzinfo=timezone.utc)
+                        if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                            reached_before = True
+                            break
+                        if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                            continue
+                        if _is_skipped_service(m):
+                            continue
+                        if int(m.id) not in collected_map:
+                            added_t += 1
+                        collected_map[int(m.id)] = m
+                        if target_tid > 0:
+                            msg_topic_hint[int(m.id)] = int(target_tid)
+                    cur_off_id_seq = int(batch[-1].id)
+                    cur_off_date_seq = None
+                    if reached_before or len(batch) < want:
+                        break
 
         # Sort chronologically (oldest -> newest) and enforce max_total cap from the requested side
         collected_sorted = sorted(collected_map.values(), key=lambda x: int(x.id))
@@ -2561,23 +2840,7 @@ class ToolExecutor:
         rows: list[dict[str, Any]] = []
         need_local_sender_filter = bool((sender or "").strip() and not from_user_id)
         for m in collected_sorted:
-            sid = int(getattr(m, "sender_id", None) or 0)
-            if sid and sid in sender_cache:
-                sname, suname = sender_cache[sid]
-            else:
-                snd = getattr(m, "sender", None)
-                if snd is None:
-                    try:
-                        snd = await m.get_sender()
-                    except Exception:
-                        snd = None
-                sname = (
-                    f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
-                    or getattr(snd, "title", "") or (str(sid) if sid else "Чат")
-                )[:64]
-                suname = (getattr(snd, "username", "") or "")[:40]
-                if sid:
-                    sender_cache[sid] = (sname, suname)
+            sid, sname, suname = await self._extract_tg_sender(m, sender_cache)
             if need_local_sender_filter and name_match_score(sender.strip(), sname, suname) < 0.72:
                 continue
             m_dt = m.date
@@ -2604,6 +2867,7 @@ class ToolExecutor:
                 for rr in m.reactions.results[:10]:
                     reacts.append({"emoji": getattr(rr.reaction, "emoticon", None) or "custom", "count": int(rr.count or 0)})
             is_own = bool(me_id and sid == me_id) or bool(c.sender.is_own_message(c.chat_id, int(m.id)))
+            mtid = msg_topic_hint.get(int(m.id)) or self._msg_topic_id(m)
             rows.append({
                 "msg_id": int(m.id),
                 "ts": dt_loc.timestamp(),
@@ -2620,6 +2884,8 @@ class ToolExecutor:
                 "media_desc": media_descs.get(int(m.id), ""),
                 "is_bot": is_own,
                 "reactions": reacts,
+                "topic_id": mtid,
+                "topic_title": topic_title_map.get(mtid, ""),
             })
         return rows, label
 
@@ -2631,9 +2897,10 @@ class ToolExecutor:
         date_from: str = "",
         date_to: str = "",
         focus: str = "",
+        topic_ids: Any = None,
     ) -> str:
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
-        rows, label = await self._fetch_tg_history(period=period, date_from=date_from, date_to=date_to, limit=limit)
+        rows, label = await self._fetch_tg_history(period=period, date_from=date_from, date_to=date_to, limit=limit, topic_ids=topic_ids)
         if not rows:
             db_rows = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=min(250, int(limit or 120)))
             if start_dt is not None or end_dt is not None:
@@ -2649,6 +2916,7 @@ class ToolExecutor:
         for r in rows:
             tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
             who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
+            tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
             txt = (r.get("text") or "").replace("\n", " ").strip()
             mk = r.get("media_kind") or r.get("media_type") or ""
             md = (r.get("media_desc") or "").replace("\n", " ").strip()[:220]
@@ -2657,7 +2925,7 @@ class ToolExecutor:
             else:
                 m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
             if txt or m_tag:
-                formatted.append(f"[#{r['msg_id']} {tm}] {who}:{m_tag} {txt[:260]}".strip())
+                formatted.append(f"[#{r['msg_id']} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip())
 
         if not formatted:
             return f"За период «{label}» нет текстовых сообщений."
@@ -2743,12 +3011,13 @@ class ToolExecutor:
         date_from: str = "",
         date_to: str = "",
         sender: str = "",
+        topic_ids: Any = None,
     ) -> str:
         """Gemini Decision 1 Scout + deep extractor over up to 1500 real Telegram messages + all-time server & vector candidates!"""
         lim = max(50, min(1500, int(limit or 600)))
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         rows, label = await self._fetch_tg_history(
-            period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True
+            period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True, topic_ids=topic_ids
         )
         if not rows:
             db_rows = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=min(250, lim))
@@ -3199,11 +3468,42 @@ class ToolExecutor:
         text: str = "",
         quote_text: str = "",
     ) -> dict[str, Any]:
-        """Send a reply DIRECTLY targeting another message (#msg_id, 'replied', or latest msg of target_user)."""
+        """Send a reply DIRECTLY targeting another message (#msg_id, 'replied', or latest msg of target_user/admin).
+        Strictly blocks replying to Slavik's own bot message and supports anonymous/channel chat admins."""
         c = self.ctx
         txt = str(text or "").strip()[:3800]
         if not txt:
             raise ValueError("Пустой текст для реплая")
+
+        me_id = 0
+        if c.client is not None:
+            try:
+                me_obj = await c.client.get_me()
+                me_id = int(me_obj.id) if me_obj else 0
+            except Exception:
+                me_id = 0
+
+        async def _is_bot_msg(mid_chk: int) -> bool:
+            if mid_chk <= 0:
+                return False
+            is_own_fn = getattr(c.sender, "is_own_message", None)
+            if callable(is_own_fn) and is_own_fn(c.chat_id, mid_chk):
+                return True
+            row_chk = await c.db.get_message_by_id(c.chat_id, mid_chk)
+            if row_chk is not None:
+                if row_chk.get("is_bot"):
+                    return True
+                if me_id and int(row_chk.get("sender_id") or 0) == me_id:
+                    return True
+                return False
+            if c.client is not None:
+                try:
+                    tm_c = await c.client.get_messages(c.chat_id, ids=mid_chk)
+                    if tm_c and me_id and int(getattr(tm_c, "sender_id", 0) or 0) == me_id:
+                        return True
+                except Exception:
+                    pass
+            return False
 
         target_id = 0
         raw_mid = str(message_id or "").strip().lstrip("#").lower()
@@ -3211,7 +3511,7 @@ class ToolExecutor:
             target_id = int(raw_mid)
         elif raw_mid in ("replied", "reply", "parent", "реплай", "") and not (target_user or "").strip():
             # Check what the requester replied to!
-            cur = await c.client.get_messages(c.chat_id, ids=c.msg_id)
+            cur = await c.client.get_messages(c.chat_id, ids=c.msg_id) if c.client else None
             if cur and getattr(cur, "reply_to", None) and cur.reply_to.reply_to_msg_id:
                 target_id = int(cur.reply_to.reply_to_msg_id)
             else:
@@ -3219,25 +3519,92 @@ class ToolExecutor:
                 if row_cur and row_cur.get("reply_to_msg_id"):
                     target_id = int(row_cur["reply_to_msg_id"])
 
-        # Fallback: find latest message by target_user in this chat
+        # Fallback: find latest message by target_user (including 'админ' / anonymous chat admin / linked channel!)
         if not target_id and (target_user or "").strip():
             tu = target_user.strip()
-            recent = await c.db.get_recent_messages(c.chat_id, limit=120)
-            for m_r in reversed(recent):
-                if m_r.get("is_bot"):
+            tu_low = tu.lower()
+            is_admin_req = bool(
+                re.search(
+                    r"^(?:админ\w*|admin\w*|модер\w*|владелец\s+чат\w*|создател\w*\s+чат\w*|канал\w*|чат\s+админ\w*)$",
+                    tu_low,
+                )
+            )
+            recent = await c.db.get_recent_messages(c.chat_id, limit=160)
+            if is_admin_req:
+                admin_ids: set[int] = set()
+                try:
+                    adms = await self._do_chat_members(admins_only=True, limit=30)
+                    for a in adms:
+                        uid_a = int(a.get("user_id") or 0)
+                        if uid_a and uid_a != me_id and not a.get("is_bot"):
+                            admin_ids.add(uid_a)
+                except Exception:
+                    pass
+                # Prefer non-requester admin / anonymous admin (sender_id <= 0) / channel post in recent DB!
+                for m_r in reversed(recent):
+                    if m_r.get("is_bot"):
+                        continue
+                    sid_r = int(m_r.get("sender_id") or 0)
+                    sn_low = str(m_r.get("sender_name") or "").lower()
+                    if sid_r <= 0 or "админ" in sn_low or "канал" in sn_low or (sid_r in admin_ids and sid_r != c.sender_id):
+                        target_id = int(m_r["msg_id"])
+                        break
+                if not target_id and admin_ids:
+                    for m_r in reversed(recent):
+                        if not m_r.get("is_bot") and int(m_r.get("sender_id") or 0) in admin_ids:
+                            target_id = int(m_r["msg_id"])
+                            break
+                if not target_id and c.client:
+                    try:
+                        live_rows, _ = await self._fetch_tg_history(period="recent", limit=80, parallel=False)
+                        for lr in reversed(live_rows):
+                            if lr.get("is_bot"):
+                                continue
+                            sid_l = int(lr.get("sender_id") or 0)
+                            sn_l = str(lr.get("sender_name") or "").lower()
+                            if sid_l <= 0 or "админ" in sn_l or "канал" in sn_l or (sid_l in admin_ids and sid_l != c.sender_id):
+                                target_id = int(lr["msg_id"])
+                                break
+                    except Exception:
+                        pass
+            else:
+                for m_r in reversed(recent):
+                    if m_r.get("is_bot"):
+                        continue
+                    if name_match_score(tu, m_r.get("sender_name") or "", m_r.get("sender_username") or "") >= 0.72:
+                        target_id = int(m_r["msg_id"])
+                        break
+                if not target_id:
+                    hits = await self._do_chat_search(sender=tu, limit=5)
+                    if hits:
+                        target_id = int(hits[-1]["msg_id"])
+
+        # Hard guard: NEVER reply to Slavik's OWN message!
+        if target_id and await _is_bot_msg(target_id):
+            recent_cands = await c.db.get_recent_messages(c.chat_id, limit=40)
+            cand_lines = []
+            for mr in reversed(recent_cands):
+                if mr.get("is_bot") or int(mr.get("msg_id") or 0) == int(c.msg_id):
                     continue
-                if name_match_score(tu, m_r.get("sender_name") or "", m_r.get("sender_username") or "") >= 0.72:
-                    target_id = int(m_r["msg_id"])
+                sid_c = int(mr.get("sender_id") or 0)
+                sn_c = "Админ чата [анонимный]" if sid_c == 0 else (mr.get("sender_name") or str(sid_c))
+                cand_lines.append(f"#{mr['msg_id']} от {sn_c}: {(mr.get('text') or '[медиа]')[:60]}")
+                if len(cand_lines) >= 5:
                     break
-            if not target_id:
-                hits = await self._do_chat_search(sender=tu, limit=5)
-                if hits:
-                    target_id = int(hits[-1]["msg_id"])
+            hint = (" Недавние сообщения других участников/админов:\n" + "\n".join(cand_lines)) if cand_lines else ""
+            return {
+                "ok": False,
+                "error": (
+                    f"ОТКАЗ: сообщение #{target_id} принадлежит тебе самому (Славику) — нельзя реплаить на самого себя! "
+                    "Выбери #msg_id нужного участника или вызови reply_to_message(target_user='админ', text=...). "
+                    + hint
+                ),
+            }
 
         if not target_id:
             return {
                 "ok": False,
-                "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search и передай его точный message_id.",
+                "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search (или передай target_user='админ').",
             }
 
         self._consume_media_send()
@@ -3264,13 +3631,16 @@ class ToolExecutor:
             except Exception:
                 pass
         ql = {target_id: tgt_txt} if tgt_txt else {}
+        chat_bcap = int(c.chat.get("max_burst_override") or 0)
+        rep_max_burst = 1 if chat_bcap == 1 else (min(2, chat_bcap) if chat_bcap > 0 else 2)
+        already_rep = bool(c.replied_in_turn)
         receipts = await c.sender.send_burst(
             c.client,
             c.chat_id,
             payload,
             reply_to=target_id,
-            burst_enabled=("||" in txt),
-            max_burst=2,
+            burst_enabled=("||" in txt and rep_max_burst > 1),
+            max_burst=rep_max_burst,
             quote_lookup=ql,
             chat_username=str(c.chat.get("username") or ""),
             auto_collapse=True,
@@ -3289,6 +3659,12 @@ class ToolExecutor:
                 int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
             )
         if sent_ids:
+            extra_cnt = len(sent_ids) if already_rep else max(0, len(sent_ids) - 1)
+            if extra_cnt > 0 and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
+                try:
+                    await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=extra_cnt)
+                except Exception:
+                    pass
             c.sent_media_in_turn = True
             c.replied_in_turn = True
             if target_id == c.msg_id:
@@ -3623,6 +3999,9 @@ class ToolExecutor:
             c.used_research_in_turn = True
             return await self._do_fetch_url(str(args.get("url") or ""))
 
+        if method == "chat_topics":
+            return await self._do_list_forum_topics(limit=int(args.get("limit") or 40))
+
         if method == "chat_search":
             req_l = max(1, min(2000, int(args.get("limit") or 100)))
             return await self._do_chat_search(
@@ -3642,6 +4021,7 @@ class ToolExecutor:
                 exact=bool(args.get("exact", False)),
                 case_sensitive=bool(args.get("case_sensitive", False)),
                 regex=bool(args.get("regex", False)),
+                topic_ids=args.get("topic_ids"),
             )
         if method == "chat_context":
             return await self._do_chat_read_context(
@@ -3658,6 +4038,7 @@ class ToolExecutor:
                 date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""),
                 sender=str(args.get("sender") or ""),
+                topic_ids=args.get("topic_ids"),
             )
 
         if method == "vision":
@@ -3908,16 +4289,30 @@ class ToolExecutor:
             )
 
         if method == "find_chat_references":
-            return await c.art.find_chat_visual_refs(
-                c.client,
-                c.chat_id,
-                str(args.get("query") or "").strip(),
-                sender_hint=str(args.get("sender") or "").strip(),
-                media_kind=str(args.get("media_kind") or "all").strip().lower(),
-                limit=max(1, min(8, int(args.get("limit") or 5))),
-                download=False,
-                min_prob=0.30,
+            q_r = str(args.get("query") or "").strip()
+            snd_r = str(args.get("sender") or "").strip()
+            mk_r = str(args.get("media_kind") or "all").strip().lower()
+            lim_r = max(1, min(8, int(args.get("limit") or 5)))
+            hits_r = await c.art.find_chat_visual_refs(
+                c.client, c.chat_id, q_r, sender_hint=snd_r, media_kind=mk_r, limit=lim_r, download=False, min_prob=0.30,
             )
+            if args.get("topic_ids"):
+                thits = await self._do_chat_search(
+                    query=q_r, sender=snd_r, media_filter=("photo" if mk_r == "photo" else "all"),
+                    limit=20, topic_ids=args.get("topic_ids"),
+                )
+                seen_m = {int(h.get("msg_id") or 0) for h in hits_r if h.get("source") != "vault"}
+                for th in thits:
+                    if th.get("media_type") and int(th["msg_id"]) not in seen_m:
+                        seen_m.add(int(th["msg_id"]))
+                        hits_r.append({
+                            "source": "chat_topic",
+                            "msg_id": int(th["msg_id"]),
+                            "kind": th["media_type"],
+                            "label": f"[{th.get('topic_title') or 'раздел'}] {th.get('sender')}: {(th.get('text') or '')[:90]}",
+                            "prob": 0.75,
+                        })
+            return hits_r[:lim_r + 4]
 
         if method == "chat_read_history":
             mode = str(args.get("mode") or "oldest").strip().lower()
@@ -3942,6 +4337,7 @@ class ToolExecutor:
                 sender=snd_f,
                 parallel=(not rev and lim >= 400),
                 include_service=inc_srv,
+                topic_ids=args.get("topic_ids"),
             )
             return rows
 
@@ -4050,7 +4446,8 @@ class ToolExecutor:
             rev = bool(args.get("reverse", False))
             snd = str(args.get("sender") or "").strip()
             rows, _ = await self._fetch_tg_history(
-                period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True
+                period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
+                topic_ids=args.get("topic_ids"),
             )
             return rows
 
@@ -4060,7 +4457,8 @@ class ToolExecutor:
             snd = str(args.get("sender") or "").strip()
             inc_srv = bool(args.get("include_service", False))
             rows, _ = await self._fetch_tg_history(
-                period="recent", limit=lim, min_id=after_id, reverse=True, sender=snd, include_service=inc_srv
+                period="recent", limit=lim, min_id=after_id, reverse=True, sender=snd, include_service=inc_srv,
+                topic_ids=args.get("topic_ids"),
             )
             return rows
 
@@ -4078,6 +4476,7 @@ class ToolExecutor:
             rows, _ = await self._fetch_tg_history(
                 period=per, date_from=df, date_to=dt_, limit=lim,
                 offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
+                topic_ids=args.get("topic_ids"),
             )
             return rows
 
@@ -4088,11 +4487,7 @@ class ToolExecutor:
             m = await c.client.get_messages(c.chat_id, ids=mid)
             if not m:
                 return {"found": False, "msg_id": mid}
-            snd = await m.get_sender()
-            sname = (
-                f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
-                or getattr(snd, "title", "") or str(m.sender_id or 0)
-            )
+            sid_m, sname, suname = await self._extract_tg_sender(m)
             reacts = []
             if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
                 for rr in m.reactions.results[:12]:
@@ -4101,9 +4496,10 @@ class ToolExecutor:
                 "found": True,
                 "msg_id": int(m.id),
                 "date": m.date.isoformat() if m.date else "",
-                "sender_id": int(m.sender_id or 0),
+                "sender_id": sid_m,
                 "sender_name": sname[:64],
-                "username": getattr(snd, "username", "") or "",
+                "username": suname,
+                "topic_id": self._msg_topic_id(m),
                 "text": (m.raw_text or "")[:3000],
                 "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
                 "quote_text": (getattr(m.reply_to, "quote_text", None) or "") if m.reply_to else "",
@@ -4166,18 +4562,14 @@ class ToolExecutor:
             }
 
         if method == "chat_members":
-            q = str(args.get("query") or "").strip()[:60]
-            lim = max(1, min(100, int(args.get("limit") or 50)))
-            parts = await c.client.get_participants(c.chat_id, limit=lim, search=q)
-            out_u = []
-            for u in (parts or []):
-                out_u.append({
-                    "user_id": int(u.id),
-                    "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
-                    "username": getattr(u, "username", "") or "",
-                    "is_bot": bool(getattr(u, "bot", False)),
-                })
-            return out_u
+            return await self._do_chat_members(
+                query=str(args.get("query") or ""),
+                limit=int(args.get("limit") or 50),
+                admins_only=bool(args.get("admins_only", False)),
+            )
+
+        if method == "chat_admins":
+            return await self._do_chat_members(limit=int(args.get("limit") or 50), admins_only=True)
 
         if method == "get_user_info":
             uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
@@ -4306,8 +4698,30 @@ class ToolExecutor:
             raw_k = args.get("kinds")
             kinds = [str(k) for k in raw_k] if isinstance(raw_k, list) and raw_k else None
             lim = max(1, min(20, int(args.get("limit") or 10)))
+            sel_t, _ = await self._resolve_topic_ids(args.get("topic_ids"))
+            if sel_t is None:
+                eff_tid = c.thread_id or None
+            elif len(sel_t) == 0:
+                eff_tid = None
+            elif len(sel_t) == 1:
+                eff_tid = sel_t[0]
+            else:
+                sub = await asyncio.gather(
+                    *(c.vec_mem.hybrid_search(c.chat_id, q, kinds=kinds, thread_id=ts_, limit=max(4, lim // len(sel_t) + 2)) for ts_ in sel_t[:5]),
+                    return_exceptions=True,
+                )
+                merged_h, seen_k = [], set()
+                for sr in sub:
+                    if isinstance(sr, dict):
+                        for hh in (sr.get("hits") or []):
+                            hk = (str(hh.get("kind") or ""), int(hh.get("ref_id") or 0))
+                            if hk not in seen_k:
+                                seen_k.add(hk)
+                                merged_h.append(hh)
+                merged_h.sort(key=lambda x: float(x.get("decision_p") or x.get("score") or 0.0), reverse=True)
+                return {"hits": merged_h[:lim], "meta": {"multi_topic": True, "topics": sel_t[:5]}}
             return await c.vec_mem.hybrid_search(
-                c.chat_id, q, kinds=kinds, thread_id=(c.thread_id or None), limit=lim
+                c.chat_id, q, kinds=kinds, thread_id=eff_tid, limit=lim
             )
 
         if method == "web_digest_link":
@@ -4909,7 +5323,7 @@ class ToolExecutor:
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
         if name in (
-            "get_tool_result", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
+            "get_tool_result", "chat_topics", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
             "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
@@ -4962,7 +5376,7 @@ class ToolExecutor:
             or '"ok": false' in out[:120].lower()
         )
         _research_tools = {
-            "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
+            "chat_topics", "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
             "web_image_search", "web_search", "web_extract", "web_crawl", "web_map",
             "web_inspect_image", "chat_inspect_image",
             "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search",
@@ -5145,7 +5559,7 @@ class ToolExecutor:
                     aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
                     overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
                     is_explicit_redo = bool(re.search(r"\b(ещ[её]\s+раз|перегенер\w*|передел\w*|разукрас\w*|измен\w*|заново|друг\w+)\b", prompt.lower()))
-                    if (not c.is_owner and age_s < 90) or (age_s < 65 and overlap >= 0.45 and not is_explicit_redo):
+                    if (not c.is_owner and age_s < 210) or (age_s < 200 and overlap >= 0.45 and not is_explicit_redo):
                         return (
                             f"В этом чате прямо сейчас уже рисуется арт #{aj['job_id']} («{str(aj.get('raw_request') or '')[:80]}», идёт {age_s}с). "
                             "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
@@ -5155,8 +5569,45 @@ class ToolExecutor:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
                         media_ids.append(int(x))
                 ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
-                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:4]
+                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
                 ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3]
+
+                # v4.1+: Auto-carry replied photo/sticker on edit/addition requests ("добавь еще рофина и нурса", "используй авы")
+                trig_low = (c.trigger_text or "").lower()
+                is_edit_reply = bool(
+                    c.reply_to_id
+                    and not ref_msg_ids_clean
+                    and re.search(r"(?:добав|убер|передел|перерис|измен|дорис|поменя|ав[ыуой]|реф|сюда|туда|ещ[её]|с\s+ним|с\s+ней|к\s+ним)", trig_low)
+                )
+                if is_edit_reply:
+                    try:
+                        r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
+                        if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
+                            ref_msg_ids_clean.append(int(c.reply_to_id))
+                    except Exception:
+                        pass
+
+                # v4.1+: Auto-extract explicitly named chat members from user's original trigger_text + prompt
+                # (catches stretched nicks like Muuuuuuurs, Unicode fonts like 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, even if LLM forgot participant_names!)
+                if len(p_raw) < 5 and (c.trigger_text or prompt):
+                    try:
+                        me_uid = 0
+                        try:
+                            me_o = await c.client.get_me() if c.client else None
+                            me_uid = int(getattr(me_o, "id", 0) or 0)
+                        except Exception:
+                            me_uid = 0
+                        auto_hits = await c.art.extract_requested_participants(
+                            c.client, c.chat_id, f"{c.trigger_text} {prompt}", exclude_bot_id=me_uid
+                        )
+                        existing_low = {x.lower() for x in p_raw}
+                        for _, nm_h, _ in auto_hits:
+                            if nm_h.lower() not in existing_low and len(p_raw) < 5:
+                                p_raw.append(nm_h)
+                                existing_low.add(nm_h.lower())
+                    except Exception:
+                        pass
+
                 has_any_ref = bool(media_ids or ref_urls or ref_msg_ids_clean or p_raw or args.get("include_sender_avatar"))
                 # Agentic Pre-Generation Research Gate:
                 # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn,
@@ -5188,12 +5639,28 @@ class ToolExecutor:
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 resolved_names: list[str] = []
+                unresolved_names: list[str] = []
                 for pn in p_raw:
                     try:
                         hit = await c.art.resolve_participant_in_chat(c.client, c.chat_id, pn)
-                        resolved_names.append(hit[1] if hit else pn)
+                        if hit:
+                            if hit[1] not in resolved_names:
+                                resolved_names.append(hit[1])
+                        else:
+                            unresolved_names.append(pn)
                     except Exception:
-                        resolved_names.append(pn)
+                        unresolved_names.append(pn)
+                refs_planned: list[str] = []
+                if bool(args.get("include_sender_avatar", False)):
+                    refs_planned.append(f"аватар {c.sender_name}")
+                for rn in resolved_names:
+                    refs_planned.append(f"аватар {rn}")
+                for rmid in ref_msg_ids_clean:
+                    refs_planned.append(f"фото #{rmid}")
+                for mid_v in media_ids:
+                    refs_planned.append(f"сейф#{mid_v}")
+                for ru in ref_urls:
+                    refs_planned.append(f"веб-реф ({ru[:45]})")
                 as_sticker = bool(args.get("as_sticker", False))
                 if not as_sticker and c.chat.get("allow_stickers", 1):
                     p_low = prompt.lower()
@@ -5208,21 +5675,23 @@ class ToolExecutor:
                     user_id=c.sender_id,
                     user_name=c.sender_name,
                     raw_request=prompt,
-                    participant_names=resolved_names or p_raw,
+                    participant_names=resolved_names,
                     include_sender_avatar=bool(args.get("include_sender_avatar", False)),
                     ref_msg_ids=ref_msg_ids_clean,
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
+                    refs_planned=refs_planned,
                     use_prompt_master=True,
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
                 )
-                av_note = f" (участники для аватарок: {', '.join(resolved_names)})" if resolved_names else ""
+                refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
+                miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{av_note}. "
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{refs_note}{miss_note}. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
-                    "(если в сообщении были ещё текстовые вопросы — ответь на них здесь же)."
+                    "(называй ТОЛЬКО тех, кто реально в списке рефов выше!)."
                 )
 
             if name == "generate_sticker_set":
@@ -5294,6 +5763,22 @@ class ToolExecutor:
                 hits = await c.art.find_chat_visual_refs(
                     c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.30
                 )
+                if args.get("topic_ids"):
+                    thits = await self._do_chat_search(
+                        query=q_ref, sender=snd_f, media_filter=("photo" if mk_f == "photo" else "all"),
+                        limit=20, topic_ids=args.get("topic_ids"),
+                    )
+                    seen_m = {int(h.get("msg_id") or 0) for h in hits if h.get("source") != "vault"}
+                    for th in thits:
+                        if th.get("media_type") and int(th["msg_id"]) not in seen_m:
+                            seen_m.add(int(th["msg_id"]))
+                            hits.append({
+                                "source": "chat_topic",
+                                "msg_id": int(th["msg_id"]),
+                                "kind": th["media_type"],
+                                "label": f"[{th.get('topic_title') or 'раздел'}] {th.get('sender')}: {(th.get('text') or '')[:90]}",
+                                "prob": 0.75,
+                            })
                 if not hits:
                     return f"Визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = []
@@ -5359,16 +5844,20 @@ class ToolExecutor:
                 return json.dumps(res, ensure_ascii=False)
 
             if name == "chat_update":
-                if c.progress_sent_in_turn:
-                    return "Промежуточная реплика уже отправлена в этом ходе — продолжай задачу и дай итоговый ответ."
+                if not int(c.chat.get("allow_progress_updates", 1)):
+                    return "В этом чате промежуточные статусы хода работы отключены — продолжай задачу и дай один итоговый ответ."
+                if len(c.progress_texts_in_turn) >= 3:
+                    return "Лимит промежуточных реплик за ход (3) исчерпан — доводи задачу до финала и дай итоговый ответ."
                 p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
                 if not p_txt:
                     return "Ошибка: пустой текст промежуточной реплики."
+                if any(p_txt.lower() == prev.lower() for prev in c.progress_texts_in_turn):
+                    return "Такую же промежуточную реплику ты уже отправил — продолжай задачу и дай итог."
                 receipts_p = await c.sender.send_burst(
                     c.client,
                     c.chat_id,
                     p_txt,
-                    reply_to=c.msg_id,
+                    reply_to=(c.msg_id if not c.progress_texts_in_turn else None),
                     burst_enabled=False,
                     max_burst=1,
                     human_typos=bool(c.chat.get("human_typos", 0)),
@@ -5389,11 +5878,16 @@ class ToolExecutor:
                         )
                 c.progress_sent_in_turn = True
                 c.progress_texts_in_turn.append(p_txt)
+                if c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
+                    try:
+                        await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=1)
+                    except Exception:
+                        pass
                 emit_event(
                     "chat_update", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
-                    turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120]},
+                    turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120], "count": len(c.progress_texts_in_turn)},
                 )
-                return "Промежуточная реплика отправлена в чат. Теперь ОБЯЗАТЕЛЬНО доведи задачу до конца и дай итоговый ответ!"
+                return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/3 отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
 
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
@@ -5467,7 +5961,28 @@ class ToolExecutor:
                 st_info = f" со стилем «{v_style}»" if v_style else ""
                 return f"Голос чата переключён на {prof['emoji']} {prof['name']} ({prof['personality']}){st_info}."
 
-            # 5. DEEP CHAT SEARCH & INSPECTION (chat content = untrusted third-party text)
+            # 5. DEEP CHAT SEARCH, FORUM TOPICS & INSPECTION (chat content = untrusted third-party text)
+            if name == "chat_topics":
+                topics = await self._do_list_forum_topics(limit=int(args.get("limit") or 40), force_refresh=True)
+                if not topics:
+                    return "В этом чате нет разделов (топиков) — это обычный чат/супергруппа без режима форума."
+                cur_t = int(c.thread_id or 0)
+                lines_tp = []
+                for t in topics:
+                    mark = " [ТЕКУЩИЙ]" if (t["topic_id"] == cur_t or (cur_t == 0 and t["topic_id"] == 1)) else ""
+                    flags = []
+                    if t.get("pinned"):
+                        flags.append("закреп")
+                    if t.get("closed"):
+                        flags.append("закрыт")
+                    fl_s = f" ({', '.join(flags)})" if flags else ""
+                    lines_tp.append(f"• topic_id={t['topic_id']} «{t['title']}»{mark}{fl_s} (последнее #{t.get('top_message', 0)})")
+                return (
+                    f"Разделы сверхгруппы ({len(topics)} шт.). Передавай нужные topic_ids=[...] (ID или названия) "
+                    "или topic_ids=['all'] в chat_read_history / chat_search / get_chat_digest / find_chat_references / hybrid_search:\n"
+                    + "\n".join(lines_tp)
+                )
+
             if name == "chat_read_history":
                 mode = str(args.get("mode") or "oldest").strip().lower()
                 if mode == "message":
@@ -5477,12 +5992,7 @@ class ToolExecutor:
                     m = await c.client.get_messages(c.chat_id, ids=mid)
                     if not m:
                         return f"Сообщение #{mid} в этом чате не найдено (возможно, удалено)."
-                    snd = getattr(m, "sender", None) or await m.get_sender()
-                    sname = (
-                        f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip()
-                        or getattr(snd, "title", "") or str(m.sender_id or 0)
-                    )
-                    suname = getattr(snd, "username", "") or ""
+                    _, sname, suname = await self._extract_tg_sender(m)
                     m_dt = m.date
                     if m_dt is not None and m_dt.tzinfo is None:
                         m_dt = m_dt.replace(tzinfo=timezone.utc)
@@ -5522,6 +6032,7 @@ class ToolExecutor:
                     sender=snd_f,
                     parallel=(not rev and lim >= 400),
                     include_service=inc_srv,
+                    topic_ids=args.get("topic_ids"),
                 )
                 if not rows:
                     return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
@@ -5533,11 +6044,12 @@ class ToolExecutor:
                 for r in rows:
                     who = "Славик (ты)" if r.get("is_bot") else r["sender_name"]
                     un = f" @{r['sender_username']}" if r.get("sender_username") else ""
+                    tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
                     mk = f" [{r['media_kind']}]" if r.get("media_kind") else ""
                     rep = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
                     txt = (r.get("text") or "").replace("\n", " ")[:snip]
                     md = f" ({r['media_desc'][:80]})" if r.get("media_desc") else ""
-                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{rep} {who}{un}{mk}: {txt}{md}".strip())
+                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}".strip())
                 footer = (
                     f"\n— Показано {len(rows)} сообщ. ({lbl}), диапазон: "
                     f"{rows[0]['date_local']} (#{rows[0]['msg_id']}) … {rows[-1]['date_local']} (#{rows[-1]['msg_id']})."
@@ -5569,6 +6081,7 @@ class ToolExecutor:
                     exact=bool(args.get("exact", False)),
                     case_sensitive=bool(args.get("case_sensitive", False)),
                     regex=bool(args.get("regex", False)),
+                    topic_ids=args.get("topic_ids"),
                     _return_stats=True,
                 )
                 if not hits:
@@ -5588,7 +6101,8 @@ class ToolExecutor:
                     )
                 snip_len = 130 if len(hits) > 40 else 280
                 body_lines = [
-                    f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}] "
+                    f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}]"
+                    f"{(' [Раздел: '+h['topic_title']+']') if h.get('topic_title') else ''} "
                     f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
                     f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}"
                     for h in hits
@@ -5637,6 +6151,7 @@ class ToolExecutor:
                         date_from=str(args.get("date_from") or ""),
                         date_to=str(args.get("date_to") or ""),
                         sender=str(args.get("sender") or ""),
+                        topic_ids=args.get("topic_ids"),
                     ),
                 )
 
@@ -5711,21 +6226,65 @@ class ToolExecutor:
                     start_ts = s_dt.timestamp() if s_dt else None
                     end_ts = e_dt.timestamp() if e_dt else None
                 lim = max(1, min(20, int(args.get("limit") or 10)))
-                res = await c.vec_mem.hybrid_search(
-                    c.chat_id, q, kinds=kinds, thread_id=(c.thread_id or None),
-                    start_ts=start_ts, end_ts=end_ts, limit=lim,
-                )
-                hits = res.get("hits") or []
+                sel_t, t_map = await self._resolve_topic_ids(args.get("topic_ids"))
+                if sel_t is None:
+                    res = await c.vec_mem.hybrid_search(
+                        c.chat_id, q, kinds=kinds, thread_id=(c.thread_id or None),
+                        start_ts=start_ts, end_ts=end_ts, limit=lim,
+                    )
+                    hits = res.get("hits") or []
+                    meta = res.get("meta") or {}
+                elif len(sel_t) == 0:
+                    res = await c.vec_mem.hybrid_search(
+                        c.chat_id, q, kinds=kinds, thread_id=None,
+                        start_ts=start_ts, end_ts=end_ts, limit=lim,
+                    )
+                    hits = res.get("hits") or []
+                    meta = res.get("meta") or {}
+                elif len(sel_t) == 1:
+                    res = await c.vec_mem.hybrid_search(
+                        c.chat_id, q, kinds=kinds, thread_id=sel_t[0],
+                        start_ts=start_ts, end_ts=end_ts, limit=lim,
+                    )
+                    hits = res.get("hits") or []
+                    for hh in hits:
+                        hh["topic_title"] = t_map.get(sel_t[0], "")
+                    meta = res.get("meta") or {}
+                else:
+                    sub_res = await asyncio.gather(
+                        *(
+                            c.vec_mem.hybrid_search(
+                                c.chat_id, q, kinds=kinds, thread_id=tid_s,
+                                start_ts=start_ts, end_ts=end_ts, limit=max(4, lim // len(sel_t) + 2),
+                            )
+                            for tid_s in sel_t[:5]
+                        ),
+                        return_exceptions=True,
+                    )
+                    merged: list[dict[str, Any]] = []
+                    seen_hk: set[tuple[str, int]] = set()
+                    for tid_s, sr in zip(sel_t[:5], sub_res):
+                        if isinstance(sr, BaseException) or not isinstance(sr, dict):
+                            continue
+                        for hh in (sr.get("hits") or []):
+                            hk = (str(hh.get("kind") or ""), int(hh.get("ref_id") or 0))
+                            if hk not in seen_hk:
+                                seen_hk.add(hk)
+                                hh["topic_title"] = t_map.get(tid_s, f"#{tid_s}")
+                                merged.append(hh)
+                    merged.sort(key=lambda x: float(x.get("decision_p") or x.get("score") or 0.0), reverse=True)
+                    hits = merged[:lim]
+                    meta = {"bm25": len(hits), "vec": len(hits), "reranked": True, "ms": 0}
                 if not hits:
                     return f"В гибридной памяти этого чата ничего не найдено по запросу «{q}»."
-                meta = res.get("meta") or {}
                 allow_links = bool(c.chat.get("allow_tg_links", 1))
                 sample_link = build_tg_msg_url(c.chat_id, c.msg_id, str(c.chat.get("username") or "")) if allow_links else ""
                 link_tip = f" (ссылайся на сообщения через [текст](#msg_id) — напр. {sample_link})" if sample_link else ""
                 lines = [f"Найдено {len(hits)} (bm25={meta.get('bm25')}, vec={meta.get('vec')}, rerank={meta.get('reranked')}, {meta.get('ms')}мс){link_tip}:"]
                 for h in hits:
                     dp = f" rel={h['decision_p']:.2f}" if h.get("decision_p") is not None else ""
-                    lines.append(f"[{h['kind']} #{h['ref_id']} {h['date_local']}{dp}] {h['author']}: {h['text']}")
+                    tt = f" [Раздел: {h['topic_title']}]" if h.get("topic_title") else ""
+                    lines.append(f"[{h['kind']} #{h['ref_id']} {h['date_local']}{dp}]{tt} {h['author']}: {h['text']}")
                 return wrap_untrusted("гибридная память чата", "\n".join(lines))
 
             if name == "web_digest_link":
@@ -5935,7 +6494,9 @@ class ToolExecutor:
                     lim = max(20, min(3000, int(args.get("limit") or 200)))
                 except (TypeError, ValueError):
                     lim = 200
-                digest = await self._do_chat_digest(period=period, date_from=df, date_to=dt_, limit=lim, focus=focus)
+                digest = await self._do_chat_digest(
+                    period=period, date_from=df, date_to=dt_, limit=lim, focus=focus, topic_ids=args.get("topic_ids")
+                )
                 return wrap_untrusted("реальная история чата из Telegram", digest)
 
             # 7. WEB RESEARCH SUITE (Pocket-DeepSeek Tavily Suite; web content = untrusted)
@@ -5987,12 +6548,23 @@ class ToolExecutor:
                 return wrap_untrusted("найденные картинки в интернете", "\n".join(lines))
 
             if name == "pinterest_search":
-                data = await get_pinterest_client().search_pins(
-                    str(args.get("query") or ""), max_results=int(args.get("max_results") or 6)
-                )
+                q_pin = str(args.get("query") or "").strip()
+                lim_pin = int(args.get("max_results") or 6)
+                data = await get_pinterest_client().search_pins(q_pin, max_results=lim_pin)
+                pins = data.get("pins") or []
+                if not data.get("error") and not pins:
+                    # Auto-simplify verbose 4+ word Pinterest queries once so we don't fail on over-specific prompts
+                    _stop_p = {"art", "character", "photo", "picture", "wallpaper", "aesthetic", "image", "арт", "картинка", "фото", "персонаж", "стиль"}
+                    toks_p = [w for w in re.split(r"\s+", q_pin) if w and w.lower().strip(",.!?:;") not in _stop_p]
+                    if len(toks_p) >= 3 and len(q_pin.split()) >= 4:
+                        q_short = " ".join(toks_p[:3])
+                        if q_short.lower() != q_pin.lower():
+                            data2 = await get_pinterest_client().search_pins(q_short, max_results=lim_pin)
+                            if not data2.get("error") and (data2.get("pins") or []):
+                                data = data2
+                                pins = data.get("pins") or []
                 if data.get("error"):
                     return data["error"]
-                pins = data.get("pins") or []
                 if not pins:
                     return "По этому запросу в Pinterest ничего безопасного не нашлось."
                 lines = []

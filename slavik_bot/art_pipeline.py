@@ -200,6 +200,7 @@ class ArtJob:
     status: str = "queued"  # queued | running | qa_repair | done | failed
     model: str = ""
     refs_count: int = 0
+    refs_planned: list[str] = field(default_factory=list)
     qa_verdict: str = ""
     error: str = ""
     created_at: float = field(default_factory=time.time)
@@ -215,6 +216,7 @@ class ArtJob:
             "status": self.status,
             "model": self.model,
             "refs_count": self.refs_count,
+            "refs_planned": list(self.refs_planned[:6]),
             "qa_verdict": self.qa_verdict,
             "error": self.error[:200],
             "created_at": self.created_at,
@@ -225,7 +227,7 @@ class ArtJob:
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None, vec_mem: Any = None):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None, vec_mem: Any = None, quotas: Any = None):
         self.settings = settings
         self.db = db
         self.llm = llm
@@ -233,6 +235,7 @@ class ArtPipeline:
         self.media_gate = media_gate
         self.sticker_pack = sticker_pack
         self.vec_mem = vec_mem
+        self.quotas = quotas
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self.fandom_dir = settings.db_path.parent / "fandom"
@@ -511,6 +514,74 @@ class ArtPipeline:
                 pass
         return list(roster.values())
 
+    async def extract_requested_participants(
+        self, client: Optional[TelegramClient], chat_id: int, text: str, *, exclude_bot_id: int = 0
+    ) -> list[tuple[int, str, str]]:
+        """Auto-detect real chat members mentioned by name/declension/translit/@username in text (works even for Muuuuuuurs, 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, 𝐕𝐮𝐥𝐜𝐚𝐧!)."""
+        raw_t = str(text or "").strip()
+        if not raw_t:
+            return []
+        roster = await self._get_chat_roster(client, chat_id, limit=35) if client else []
+        if not roster:
+            # Fallback to DB-only roster when client is None (unit tests / offline)
+            try:
+                recent = await self.db.get_recent_messages(chat_id, limit=250)
+                seen_r: dict[int, dict[str, Any]] = {}
+                for m in reversed(recent):
+                    uid = int(m.get("sender_id") or 0)
+                    if uid <= 0 or uid in seen_r:
+                        continue
+                    seen_r[uid] = {
+                        "user_id": uid,
+                        "name": (m.get("sender_name") or str(uid))[:64],
+                        "username": (m.get("sender_username") or "")[:40],
+                        "is_bot": bool(m.get("is_bot")),
+                    }
+                roster = list(seen_r.values())
+            except Exception:
+                return []
+        req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{3,}", raw_t)
+        _stop = {
+            "славик", "славика", "славику", "славиком", "slavik",
+            "мем", "арт", "аву", "авы", "авой", "аватар", "аватары", "аватарку", "аватарки",
+            "про", "его", "него", "её", "нее", "них", "ещё", "еще", "все", "всех", "вместе",
+            "нарисуй", "сгенерируй", "сделай", "добавь", "убери", "удали", "перерисуй", "переделай",
+            "используй", "реф", "рефы", "реферов", "референс", "референсы", "стиле", "стиль",
+            "комикс", "манга", "мангу", "стикер", "стикеры", "скейт", "скейте", "одном", "одной",
+            "катаются", "едут", "рядом", "вместе", "чат", "чата", "чате", "участник", "участники",
+            "участников", "портрет", "картинку", "арты", "парни", "парней", "ребята", "ребят",
+            "four", "three", "young", "guys", "comic", "manga", "style", "panel", "skateboard",
+            "together", "with", "from", "into", "over", "under", "train", "sunset", "panic",
+        }
+        hits: list[tuple[int, str, str]] = []
+        seen_uids: set[int] = set()
+        for tok in req_tokens:
+            tl = tok.lower().lstrip("@")
+            if len(tl) < 3 or tl in _stop:
+                continue
+            best_sc = 0.0
+            best_item: Optional[dict[str, Any]] = None
+            thr = 0.84 if tok.startswith("@") else 0.86
+            for r_item in roster:
+                uid_r = int(r_item.get("user_id") or 0)
+                if uid_r <= 0 or uid_r in seen_uids:
+                    continue
+                if exclude_bot_id and uid_r == int(exclude_bot_id):
+                    continue
+                if r_item.get("is_bot"):
+                    continue
+                sc = name_match_score(tok, r_item.get("name") or "", r_item.get("username") or "")
+                if sc >= thr and sc > best_sc:
+                    best_sc = sc
+                    best_item = r_item
+            if best_item is not None:
+                uid_b = int(best_item["user_id"])
+                seen_uids.add(uid_b)
+                hits.append((uid_b, str(best_item.get("name") or uid_b), str(best_item.get("username") or "")))
+                if len(hits) >= 5:
+                    break
+        return hits
+
     async def resolve_participant_in_chat(
         self, client: TelegramClient, chat_id: int, query: str
     ) -> Optional[tuple[int, str, str]]:
@@ -712,8 +783,8 @@ class ArtPipeline:
             '"web_ref_query": ""}\n'
             "ПРАВИЛА:\n"
             + sticker_rules
-            + "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true.\n"
-            "- Если упомянуты участники чата (даже кириллицей или в падеже, напр. «про ареле», «с авой стрелка», «оунер») -> ОБЯЗАТЕЛЬНО сопоставь их со списком участников чата и добавь точные имена в participant_names!\n"
+            + "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
+            "- Если упомянуты участники чата (даже кириллицей или в падеже, напр. «нурс» -> «Muuuuuuurs», «рофин» -> «Dofin 🫂», «назар» -> «Nestor») -> ОБЯЗАТЕЛЬНО сопоставь их со списком участников чата и добавь точные имена в participant_names! НИКОГДА не добавляй Славика или посторонних участников, которых не просили!\n"
             "- Если просят мем/комикс с конкретными надписями, репликами, вопросами или диалогом — ОБЯЗАТЕЛЬНО включи этот текст/надписи прямо в prompt (в кавычках, чётким читаемым шрифтом на русском языке).\n"
             "- Если будут переданы аватарки участников — явно укажи в prompt сохранить узнаваемую внешность/персонажа с приложенной референс-аватарки.\n"
             "- Если упомянуты персонажи из фандома чата -> добавь в fandom_queries.\n"
@@ -813,6 +884,7 @@ class ArtPipeline:
         ref_media_ids: Optional[list[int]] = None,
         ref_urls: Optional[list[str]] = None,
         extra_ref_paths: Optional[list[Path]] = None,
+        refs_planned: Optional[list[str]] = None,
         use_prompt_master: bool = True,
         as_sticker: bool = False,
         sticker_emoji: str = "😎",
@@ -823,6 +895,7 @@ class ArtPipeline:
             user_id=user_id,
             user_name=user_name,
             raw_request=raw_request,
+            refs_planned=list(refs_planned or [])[:6],
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -905,8 +978,13 @@ class ArtPipeline:
             ref_sources: list[str] = []
             seen_uids: set[int] = set()
 
-            # 1. Sender avatar
-            if plan.get("include_sender_avatar") or include_sender_avatar:
+            # 1. Sender avatar (ONLY if explicitly requested — never hijack group scenes with requester's avatar!)
+            req_low = (job.raw_request or "").lower()
+            explicit_self_cue = bool(
+                re.search(r"(?<![а-яёa-z])(?:меня|со\s+мной|мою\s+ав\w*|себя|мне\s+ав\w*)(?![а-яёa-z])", req_low)
+                or (job.user_name and name_match_score(job.user_name, job.raw_request, "") >= 0.85)
+            )
+            if include_sender_avatar or (plan.get("include_sender_avatar") and explicit_self_cue):
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
                     ref_images.append(av)
@@ -914,35 +992,33 @@ class ArtPipeline:
                     ref_sources.append(f"аватар {job.user_name}")
                     seen_uids.add(job.user_id)
 
-            # 2. Mentioned chat participants' avatars (supports Cyrillic translit, Russian declensions & live Telegram roster!)
+            # 2. Mentioned chat participants' avatars (supports Cyrillic translit, stretched nicks, Unicode fonts & live Telegram roster!)
+            me_uid = 0
+            try:
+                me_o = await client.get_me() if client else None
+                me_uid = int(getattr(me_o, "id", 0) or 0)
+            except Exception:
+                me_uid = 0
+            explicit_bot_cue = bool(
+                any(str(x).strip().lower().lstrip("@") in ("славик", "slavik", "slavik_userbot", "тебя", "твою аву", "себя") for x in participant_names)
+                or re.search(r"(?:со\s+славиком|славика\s+в\s+кадр|с\s+тобой|твою\s+ав\w*|аву\s+славика)", req_low)
+            )
             all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
 
-            # Auto-detect mentioned roster members ONLY when prompt mentions avatars/memes/participants or uses @username / strong match
-            req_low = (job.raw_request or "").lower()
-            has_av_cue = bool(re.search(r"(ав[ауойы]|аватар|мем\s+про|про\s+|участник|портрет|@\w+)", req_low))
-            if len(all_pnames) < 4 and has_av_cue:
-                req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{4,}", job.raw_request or "")
-                _stop_art = {
-                    "славик", "славика", "мем", "арт", "аву", "авой", "аватар", "аватарку",
-                    "про", "его", "него", "вопросы", "нужно", "сказать", "нарисуй", "сгенерируй",
-                    "сделай", "кота", "котик", "кот", "мафия", "совет", "стиле", "нуар", "комикс",
-                }
-                for r_item in roster:
-                    if int(r_item["user_id"]) in seen_uids:
-                        continue
-                    for tok in req_tokens:
-                        if tok.lower().lstrip("@") in _stop_art:
-                            continue
-                        thr = 0.84 if tok.startswith("@") else 0.88
-                        if name_match_score(tok, r_item["name"], r_item.get("username") or "") >= thr:
-                            if r_item["name"] not in all_pnames:
-                                all_pnames.append(r_item["name"])
-                            break
+            # Auto-detect mentioned roster members from raw_request if still under 5 participants
+            if len(all_pnames) < 5:
+                auto_p = await self.extract_requested_participants(client, job.chat_id, job.raw_request or "", exclude_bot_id=(0 if explicit_bot_cue else me_uid))
+                for _, nm_a, _ in auto_p:
+                    if nm_a not in all_pnames:
+                        all_pnames.append(nm_a)
 
-            for pname in all_pnames[:4]:
+            for pname in all_pnames[:5]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, _ = resolved
+                    # Never silently inject Slavik's own avatar unless user explicitly asked for Slavik in the art!
+                    if me_uid and uid_r == me_uid and not explicit_bot_cue:
+                        continue
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
                         ref_images.append(av)
@@ -1016,13 +1092,24 @@ class ArtPipeline:
                     ref_sources.append(f"лор ({str(lr.get('title') or '')[:35]})")
 
             # 3b. Auto visual reference hunt across THIS chat's gallery & sticker/photo history via gemini-decision-1!
+            # Skip any vault_id / msg_id already attached so we never duplicate the same image twice!
+            used_vault_ids = {int(x) for x in (ref_media_ids or []) if str(x).isdigit()}
+            used_msg_ids = {int(x) for x in (ref_msg_ids or []) if str(x).isdigit()}
             if len(ref_images) < 5:
                 try:
                     auto_refs = await self.find_chat_visual_refs(
                         client, job.chat_id, job.raw_request, limit=min(2, 5 - len(ref_images)), download=True, min_prob=0.52
                     )
                     for ar in auto_refs:
+                        v_id = int(ar.get("vault_id") or 0)
+                        m_id = int(ar.get("msg_id") or 0)
+                        if (v_id and v_id in used_vault_ids) or (m_id and m_id in used_msg_ids):
+                            continue
                         if ar.get("bytes") and len(ref_images) < 6:
+                            if v_id:
+                                used_vault_ids.add(v_id)
+                            if m_id:
+                                used_msg_ids.add(m_id)
                             ref_images.append((ar["bytes"], ar.get("mime") or "image/jpeg"))
                             ref_sources.append(f"авто-реф чата ({str(ar.get('label') or '')[:45]})")
                             prompt = (
@@ -1043,6 +1130,7 @@ class ArtPipeline:
                     ref_sources.append(f"авто-веб ({web_q[:40]})")
 
             job.refs_count = len(ref_images)
+            job.refs_planned = list(ref_sources[:6])
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
 
@@ -1122,6 +1210,11 @@ class ArtPipeline:
                     f"запрос=«{job.raw_request[:170]}» | итоговый промпт=«{scene_prompt[:320]}»"
                 )
             if sent_id:
+                if self.quotas is not None:
+                    try:
+                        await self.quotas.record_extra_outgoing(job.chat_id, delta_msg=1)
+                    except Exception:
+                        pass
                 try:
                     me = await client.get_me()
                     await self.db.save_message(

@@ -58,8 +58,16 @@ UNSAFE_IMAGE_DOMAINS = (
 )
 
 
+_NEGATED_SAFE_RE = re.compile(
+    r"\b(?:no|without|non[-\s]?|zero|strictly\s+no|без|не|никак(?:ого|ой|их))\s+"
+    r"(?:nsfw|nudity|nude|naked|hentai|porn|erotic|sexual(?:ized)?|sex|explicit|fetish|bdsm|gore|bloodbath|blood|"
+    r"порно|эротик\w*|секс\w*|хента\w*|фетиш\w*|расчлен\w*|обнаж[её]н\w*)\b",
+    re.IGNORECASE,
+)
+
+
 def is_nsfw_prompt(text: str) -> bool:
-    low = (text or "").lower()
+    low = _NEGATED_SAFE_RE.sub(" ", (text or "").lower())
     return any(re.search(pat, low, re.IGNORECASE) for pat in NSFW_BLOCKLIST_PATTERNS)
 
 

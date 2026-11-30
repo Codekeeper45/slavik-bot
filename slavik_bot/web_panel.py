@@ -63,6 +63,11 @@ class ChatUpdateReq(BaseModel):
     cross_chat_visible: Optional[int] = None
     active_hours: Optional[str] = None
     custom_note: Optional[str] = None
+    max_burst_override: Optional[int] = None
+    allow_progress_updates: Optional[int] = None
+    silent_on_limit: Optional[int] = None
+    strict_hard_limits: Optional[int] = None
+    limit_owner: Optional[int] = None
 
 
 class ActivityActionReq(BaseModel):
@@ -449,6 +454,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             )
         else:
             raise HTTPException(status_code=400, detail="Unknown action")
+        return {"ok": True, "activity": await bot.quotas.get_chat_activity_rows(chat_id)}
+
+    @app.post("/api/chats/{chat_id}/reset_budget", dependencies=[Depends(require_auth)])
+    async def reset_chat_budget(chat_id: int):
+        await db.reset_all_usage(today_str(), chat_id=chat_id)
         return {"ok": True, "activity": await bot.quotas.get_chat_activity_rows(chat_id)}
 
     @app.post("/api/chats/{chat_id}/reset", dependencies=[Depends(require_auth)])

@@ -2360,6 +2360,8 @@ function renderChats() {
           <strong style="font-size:0.9375rem">${esc(c.title || c.chat_id)}</strong>
           <code class="tabular">${c.chat_id}</code>
           <span class="ax-badge ${c.enabled ? 'green' : 'neutral'}">${c.enabled ? 'Включён' : 'Выкл'}</span>
+          ${c.strict_hard_limits ? `<span class="ax-badge yellow">Строгий лимит (${c.user_daily_msg_limit ?? 10}/юзер · ${c.daily_msg_limit || '∞'}/чат)</span>` : ''}
+          ${(!c.allow_spontaneous && !c.allow_proactive && !c.allow_deletion_react) ? '<span class="ax-badge neutral">Без инициативы</span>' : ''}
           <span class="ax-badge ${act.dynamic_active ? 'yellow' : 'neutral'}">${act.dynamic_active ? 'Динамика активна' : `Динамика: ${c.dynamic_limits_enabled ? 'вкл' : 'выкл'}`}</span>
           <span class="ax-badge blue tabular">Бюджет: ${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} · арт ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'}</span>
         </div>
@@ -2388,18 +2390,27 @@ function renderChats() {
         <!-- Subtab 1: Limits & Dynamic -->
         <div id="cs_${c.chat_id}_limits" class="ax-subpanel active">
           <div class="ax-grid-4">
-            <div class="ax-field"><label class="ax-label">Бюджет чата/день (0=∞)</label><input class="ax-input sm tabular" type="number" id="cdm_${c.chat_id}" value="${c.daily_msg_limit}"></div>
-            <div class="ax-field"><label class="ax-label">Бюджет артов/день</label><input class="ax-input sm tabular" type="number" id="cda_${c.chat_id}" value="${c.daily_art_limit}"></div>
-            <div class="ax-field"><label class="ax-label">Лимит юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cudm_${c.chat_id}" value="${c.user_daily_msg_limit ?? 10}"></div>
-            <div class="ax-field"><label class="ax-label">Артов юзера/день (FREE)</label><input class="ax-input sm tabular" type="number" id="cuda_${c.chat_id}" value="${c.user_daily_art_limit ?? 2}"></div>
-            <div class="ax-field"><label class="ax-label">Кулдаун артов (сек)</label><input class="ax-input sm tabular" type="number" id="cacd_${c.chat_id}" value="${c.art_cooldown_sec ?? 30}"></div>
-            <div class="ax-field"><label class="ax-label">Динамика: юзеров за 5ч</label><input class="ax-input sm tabular" type="number" id="cdthr_${c.chat_id}" value="${c.dynamic_active_users_threshold ?? 4}"></div>
-            <div class="ax-field"><label class="ax-label">Динамика: порог бюджета %</label><input class="ax-input sm tabular" type="number" id="cdpct_${c.chat_id}" value="${c.dynamic_chat_budget_pct ?? 55}"></div>
-            <div class="ax-field"><label class="ax-label">Часы работы (напр. 09-23)</label><input class="ax-input sm tabular" id="chrs_${c.chat_id}" value="${esc(c.active_hours || '')}" placeholder="круглосуточно"></div>
+            <div class="ax-field"><label class="ax-label">Бюджет чата/день (0=∞)</label><input class="ax-input sm tabular" type="number" min="0" id="cdm_${c.chat_id}" value="${c.daily_msg_limit}"></div>
+            <div class="ax-field"><label class="ax-label">Бюджет артов/день (0=∞)</label><input class="ax-input sm tabular" type="number" min="0" id="cda_${c.chat_id}" value="${c.daily_art_limit}"></div>
+            <div class="ax-field"><label class="ax-label">Лимит юзера/бота в день</label><input class="ax-input sm tabular" type="number" min="0" id="cudm_${c.chat_id}" value="${c.user_daily_msg_limit ?? 10}"></div>
+            <div class="ax-field"><label class="ax-label">Артов юзера/день</label><input class="ax-input sm tabular" type="number" min="0" id="cuda_${c.chat_id}" value="${c.user_daily_art_limit ?? 2}"></div>
+            <div class="ax-field"><label class="ax-label">Макс. сообщ. в ответе (0=персона, 1=строго 1)</label><input class="ax-input sm tabular" type="number" min="0" max="5" id="cmbo_${c.chat_id}" value="${c.max_burst_override ?? 0}"></div>
+            <div class="ax-field"><label class="ax-label">Кулдаун артов (сек)</label><input class="ax-input sm tabular" type="number" min="0" id="cacd_${c.chat_id}" value="${c.art_cooldown_sec ?? 30}"></div>
+            <div class="ax-field"><label class="ax-label">Динамика: юзеров за 5ч</label><input class="ax-input sm tabular" type="number" min="1" id="cdthr_${c.chat_id}" value="${c.dynamic_active_users_threshold ?? 4}"></div>
+            <div class="ax-field"><label class="ax-label">Динамика: порог бюджета %</label><input class="ax-input sm tabular" type="number" min="10" max="100" id="cdpct_${c.chat_id}" value="${c.dynamic_chat_budget_pct ?? 55}"></div>
           </div>
-          <div class="ax-grid-2" style="margin-top:var(--spacing-3)">
-            <div class="ax-field"><label class="ax-label">Свой текст заглушки при исчерпании лимита</label><input class="ax-input sm" id="cstub_${c.chat_id}" value="${esc(c.limit_stub_text || '')}" placeholder="Пусто = стандартная фраза Славика"></div>
-            <div class="ax-field"><label class="ax-label">Шанс спонтанного сообщения (0–0.2)</label><input class="ax-input sm tabular" type="number" step="0.01" min="0" max="1" id="cspch_${c.chat_id}" value="${c.spontaneous_chance ?? 0}"></div>
+          <div class="ax-grid-3" style="margin-top:var(--spacing-3)">
+            <div class="ax-field"><label class="ax-label">Часы работы (напр. 09-23)</label><input class="ax-input sm tabular" id="chrs_${c.chat_id}" value="${esc(c.active_hours || '')}" placeholder="круглосуточно"></div>
+            <div class="ax-field"><label class="ax-label">Текст заглушки при лимите</label><input class="ax-input sm" id="cstub_${c.chat_id}" value="${esc(c.limit_stub_text || '')}" placeholder="Пусто = стандартная фраза"></div>
+            <div class="ax-field"><label class="ax-label">Шанс спонтанного (0–0.2)</label><input class="ax-input sm tabular" type="number" step="0.01" min="0" max="1" id="cspch_${c.chat_id}" value="${c.spontaneous_chance ?? 0}"></div>
+          </div>
+          <div class="ax-row" style="margin-top:var(--spacing-3);flex-wrap:wrap;gap:var(--spacing-2)">
+            <label class="ax-switch-label" title="Отключает VIP-множители и считает каждый реальный пузырь/арт в общий дневной бюджет чата"><input type="checkbox" role="switch" class="ax-switch" id="cstr_${c.chat_id}" ${c.strict_hard_limits ? 'checked' : ''}> Жёсткие лимиты (все юзеры/боты)</label>
+            <label class="ax-switch-label" title="При исчерпании лимита бот молчит, не тратя доп. сообщения на заглушки"><input type="checkbox" role="switch" class="ax-switch" id="csil_${c.chat_id}" ${c.silent_on_limit ? 'checked' : ''}> Молчать при лимите</label>
+            <label class="ax-switch-label" title="Разрешить промежуточные сообщения о ходе работы (chat_update / пульс)"><input type="checkbox" role="switch" class="ax-switch" id="cprg_${c.chat_id}" ${c.allow_progress_updates !== 0 ? 'checked' : ''}> Промежуточные статусы</label>
+            <label class="ax-switch-label" title="Применять дневной лимит юзера также к Owner в этом чате"><input type="checkbox" role="switch" class="ax-switch" id="clow_${c.chat_id}" ${c.limit_owner ? 'checked' : ''}> Лимит и на Owner</label>
+            <button type="button" class="ax-btn outline sm" onclick="applyStrictPreset(${c.chat_id})" title="Выставляет: 3/юзер, 50/чат, 1 сообщ./ответ, без инициативы, без пром. статусов, молча при лимите">Пресет: Строгий чат (3/50)</button>
+            <button type="button" class="ax-btn outline sm" onclick="resetChatBudget(${c.chat_id})">Сбросить счётчики дня</button>
           </div>
         </div>
 
@@ -2652,12 +2663,17 @@ async function saveChat(id) {
       daily_art_limit: +document.getElementById('cda_' + id).value,
       user_daily_msg_limit: +document.getElementById('cudm_' + id).value,
       user_daily_art_limit: +document.getElementById('cuda_' + id).value,
+      max_burst_override: +document.getElementById('cmbo_' + id).value,
       art_cooldown_sec: +document.getElementById('cacd_' + id).value,
       dynamic_active_users_threshold: +document.getElementById('cdthr_' + id).value,
       dynamic_chat_budget_pct: +document.getElementById('cdpct_' + id).value,
       active_hours: document.getElementById('chrs_' + id).value.trim(),
       limit_stub_text: document.getElementById('cstub_' + id).value.trim(),
       spontaneous_chance: +document.getElementById('cspch_' + id).value,
+      strict_hard_limits: document.getElementById('cstr_' + id).checked ? 1 : 0,
+      silent_on_limit: document.getElementById('csil_' + id).checked ? 1 : 0,
+      allow_progress_updates: document.getElementById('cprg_' + id).checked ? 1 : 0,
+      limit_owner: document.getElementById('clow_' + id).checked ? 1 : 0,
       model_override: document.getElementById('cm_' + id).value.trim(),
       aux_model_override: document.getElementById('caux_' + id).value.trim(),
       vision_model_override: document.getElementById('cvis_' + id).value.trim(),
@@ -2682,6 +2698,30 @@ async function saveChat(id) {
     }),
   });
   toast('Настройки чата сохранены', 'success');
+  loadAll();
+}
+
+function applyStrictPreset(id) {
+  document.getElementById('cdm_' + id).value = 50;
+  document.getElementById('cudm_' + id).value = 3;
+  document.getElementById('cmbo_' + id).value = 1;
+  document.getElementById('cspch_' + id).value = 0;
+  document.getElementById('cdyn_' + id).checked = false;
+  document.getElementById('cspon_' + id).checked = false;
+  document.getElementById('cpro_' + id).checked = false;
+  document.getElementById('cdel_' + id).checked = false;
+  document.getElementById('cstr_' + id).checked = true;
+  document.getElementById('csil_' + id).checked = true;
+  document.getElementById('cprg_' + id).checked = false;
+  document.getElementById('clow_' + id).checked = true;
+  toast('Пресет 3/юзер · 50/чат · без инициативы заполнен — нажми «Сохранить чат»', 'info');
+}
+
+async function resetChatBudget(id) {
+  const ok = await confirmAction('Сбросить дневные счётчики лимитов?', 'Счётчики сообщений и артов за сегодня для этого чата и его участников обнулятся.', 'Сбросить');
+  if (!ok) return;
+  await api('/api/chats/' + id + '/reset_budget', { method: 'POST' });
+  toast('Дневные счётчики чата сброшены', 'success');
   loadAll();
 }
 

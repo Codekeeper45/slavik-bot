@@ -98,13 +98,32 @@ _RU_CASE_SUFFIXES = (
 )
 
 
+def _clean_unicode_name(text: str) -> str:
+    """Normalize fancy Unicode math/stylized fonts (𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, 𝐕𝐮𝐥𝐜𝐚𝐧, 𝙾𝚛𝚋𝕚𝕥𝕦𝕞) and strip Zalgo combining marks."""
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+
+
+def _squeeze_repeats(s: str) -> str:
+    """Collapse stretched nickname letters (e.g. 'muuuuuuurs' -> 'mirs') without altering normal doubles."""
+    return re.sub(r"(.)\1{2,}", r"\1", s or "")
+
+
+def _split_ident_tokens(raw: str) -> list[str]:
+    """Split display name / username on separators AND CamelCase boundaries (e.g. 'member03' -> ['RSB', 'Mirs'])."""
+    cleaned = _clean_unicode_name(raw)
+    camel = re.sub(r"([a-z])([A-Z])", r"\1 \2", cleaned)
+    camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
+    return [t for t in re.split(r"[\s_\-.]+", camel) if t]
+
+
 def ru_to_lat(text: str) -> str:
-    low = (text or "").strip().lower()
+    low = _clean_unicode_name(text).strip().lower()
     return "".join(_RU_TO_LAT_MAP.get(ch, ch) for ch in low)
 
 
 def _norm_ident(text: str) -> str:
-    return re.sub(r"[^a-zа-яё0-9]+", "", (text or "").strip().lower())
+    return re.sub(r"[^a-zа-яё0-9]+", "", _clean_unicode_name(text).strip().lower())
 
 
 def _ru_stems(word: str) -> set[str]:
@@ -112,27 +131,47 @@ def _ru_stems(word: str) -> set[str]:
     out = {w}
     if not w:
         return out
-    lat = _norm_ident(ru_to_lat(w))
-    if lat:
+    sq = _squeeze_repeats(w)
+    if sq:
+        out.add(sq)
+
+    def _add_lat_variants(src: str) -> None:
+        lat = _norm_ident(ru_to_lat(src))
+        if not lat:
+            return
         out.add(lat)
+        out.add(_squeeze_repeats(lat))
+        # Common Russian phonetic translits of English nicks (Дженнифер->jasmin, Вулкан->vulcan, Макс->max)
+        if len(src) >= 4 and ("дж" in src or "кс" in src or "к" in src):
+            alt = _norm_ident(ru_to_lat(src.replace("дж", "j").replace("кс", "x")))
+            if alt:
+                out.add(alt)
+            if "к" in src and len(alt or lat) >= 5:
+                out.add((alt or lat).replace("k", "c"))
+
+    _add_lat_variants(w)
     if len(w) >= 4:
         for suf in _RU_CASE_SUFFIXES:
             if w.endswith(suf) and len(w) - len(suf) >= 4:
                 st = w[: -len(suf)]
                 out.add(st)
-                out.add(_norm_ident(ru_to_lat(st)))
+                out.add(_squeeze_repeats(st))
+                _add_lat_variants(st)
                 break
     return {x for x in out if len(x) >= 2}
 
 
 def name_match_score(query: str, display_name: str, username: str = "") -> float:
-    """Score how well a Russian/Latin/declined query matches a Telegram display name or @username (0.0..1.0).
+    """Score how well a Russian/Latin/declined/Unicode/stretched query matches a Telegram display name or @username (0.0..1.0).
     Avoids false prefix collisions like 'Лика'->'Виктор', 'Ника'->'Никита', 'Марина'->'Мария'."""
-    q_raw = (query or "").strip().lstrip("@").lower()
+    q_clean = _clean_unicode_name(query).strip().lstrip("@")
+    q_raw = q_clean.lower()
     if not q_raw:
         return 0.0
-    dn_raw = (display_name or "").strip().lower()
-    un_raw = (username or "").strip().lstrip("@").lower()
+    dn_clean = _clean_unicode_name(display_name).strip()
+    un_clean = _clean_unicode_name(username).strip().lstrip("@")
+    dn_raw = dn_clean.lower()
+    un_raw = un_clean.lower()
 
     if un_raw and q_raw == un_raw:
         return 1.0
@@ -151,35 +190,47 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
     if dn_norm and q_norm == dn_norm:
         return 0.97
 
-    # Exact token match on multi-word display names (e.g. "Owner" in "Owner Dev")
-    dn_tokens = [_norm_ident(t) for t in re.split(r"[\s_\-.]+", dn_raw) if _norm_ident(t)]
+    # Exact token match on multi-word / CamelCase display names (e.g. "Owner" in "Owner Dev", "Vulcan" in "𝐕𝐮𝐥𝐜𝐚𝐧_13")
+    dn_tokens = [_norm_ident(t) for t in _split_ident_tokens(dn_clean) if _norm_ident(t)]
     if q_norm in dn_tokens:
         return 0.95
 
-    # Transliterated & Russian case-stemmed matching (e.g., "Ареле"/"Арелю" -> "Arele" / "member01")
+    # Transliterated, stretched-letter & Russian case-stemmed matching (e.g. "Нурс"->"Muuuuuuurs"/"member03", "Дженнифер"->"𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫")
     q_variants = _ru_stems(q_raw)
     cands_dn: set[str] = set()
     cands_un: set[str] = set()
     if dn_raw:
-        cands_dn.add(_norm_ident(dn_raw))
-        cands_dn.add(_norm_ident(ru_to_lat(dn_raw)))
+        for base in (dn_norm, _squeeze_repeats(dn_norm), _norm_ident(ru_to_lat(dn_raw)), _squeeze_repeats(_norm_ident(ru_to_lat(dn_raw)))):
+            if len(base) >= 2:
+                cands_dn.add(base)
         for tok in dn_tokens:
             if len(tok) >= 2:
                 cands_dn.add(tok)
+                cands_dn.add(_squeeze_repeats(tok))
+                tok_nodig = re.sub(r"\d+$", "", tok)
+                if len(tok_nodig) >= 4:
+                    cands_dn.add(tok_nodig)
+                    cands_dn.add(_squeeze_repeats(tok_nodig))
                 cands_dn.add(_norm_ident(ru_to_lat(tok)))
                 # Also stem candidate display name (e.g. "Влада" -> "свет" matches "Влады" -> "свет"!)
                 for st in _ru_stems(tok):
                     cands_dn.add(st)
     if un_raw:
         cands_un.add(un_norm)
+        cands_un.add(_squeeze_repeats(un_norm))
         un_nodig = re.sub(r"\d+$", "", un_norm)
         if len(un_nodig) >= 4:
             cands_un.add(un_nodig)
+            cands_un.add(_squeeze_repeats(un_nodig))
         cands_un.add(_norm_ident(ru_to_lat(un_raw)))
-        for tok in re.split(r"[\s_\-.]+", un_raw):
+        for tok in _split_ident_tokens(un_clean):
             nt = _norm_ident(tok)
             if len(nt) >= 3:
                 cands_un.add(nt)
+                cands_un.add(_squeeze_repeats(nt))
+                nt_nodig = re.sub(r"\d+$", "", nt)
+                if len(nt_nodig) >= 4:
+                    cands_un.add(nt_nodig)
     cands_dn.discard("")
     cands_un.discard("")
 
@@ -225,13 +276,19 @@ def format_history_lines(
         if m["is_bot"]:
             who = "Славик (ты)"
         else:
-            if owner_id and int(m.get("sender_id") or 0) == int(owner_id):
+            sid_m = int(m.get("sender_id") or 0)
+            raw_sn = str(m.get("sender_name") or "").strip()
+            if owner_id and sid_m == int(owner_id):
                 who = "Owner"
+            elif sid_m == 0 or raw_sn == "0":
+                who = "Админ чата [анонимный админ]"
+            elif sid_m < 0:
+                who = _safe_display_name(raw_sn or "Канал чата") + " [канал/админ]"
             else:
-                who = _safe_display_name(m.get("sender_name") or str(m.get("sender_id")))
+                who = _safe_display_name(raw_sn or str(sid_m))
             if m.get("sender_username"):
                 who += f" (@{m['sender_username']})"
-            if owner_id and int(m.get("sender_id") or 0) == int(owner_id):
+            if owner_id and sid_m == int(owner_id):
                 who += " [владелец]"
         re_part = ""
         rid = m.get("reply_to_msg_id")
