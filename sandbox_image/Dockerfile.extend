@@ -1,0 +1,5 @@
+FROM slavik-sandbox:v4.3-base
+USER root
+RUN pip install --no-cache-dir openpyxl python-docx xlsxwriter pandas
+USER sandbox
+WORKDIR /workspace

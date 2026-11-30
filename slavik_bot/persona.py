@@ -536,7 +536,7 @@ def build_dynamic_context_block(
     if int(chat.get("max_burst_override") or 0) == 1 or not int(chat.get("allow_progress_updates", 1)):
         strict_bits = []
         if int(chat.get("max_burst_override") or 0) == 1:
-            strict_bits.append("СТРОГО ОДНО сообщение на ответ — БЕЗ `||` очередей")
+            strict_bits.append("СТРОГО ОДНО сообщение на ответ — БЕЗ `||` очередей и длиной до 3500 символов (чтобы Telegram не резал на два)")
         if not int(chat.get("allow_progress_updates", 1)):
             strict_bits.append("БЕЗ промежуточных `chat_update`")
         if strict_bits:

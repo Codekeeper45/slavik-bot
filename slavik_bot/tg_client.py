@@ -1606,7 +1606,8 @@ class SlavikUserbot:
         ukey = (chat_id, sender_id)
         st_inf = self._user_inflight.get(ukey)
         if st_inf is not None:
-            if st_inf["active"] >= 2:
+            _max_inf = 4 if int(sender_id) == int(self.settings.owner_id) else 2
+            if st_inf["active"] >= _max_inf:
                 st_inf["dropped"] = st_inf.get("dropped", 0) + 1
                 emit_event(
                     "quota_check",
@@ -2037,6 +2038,11 @@ class SlavikUserbot:
                     for ti in tool_idxs[:-keep_tail]:
                         raw_c = str(messages[ti].get("content") or "")
                         if len(raw_c) > 650:
+                            # Never re-compact a get_tool_result slice into a brand-new res#N handle (prevents recursive res# loops!)
+                            if raw_c.startswith("[res#"):
+                                if len(raw_c) > 2200:
+                                    messages[ti]["content"] = raw_c[:900] + "\n...[ранее прочитанный фрагмент обрезан]..."
+                                continue
                             rk = tool_msg_handles.get(ti)
                             if not rk:
                                 res_counter += 1
@@ -2390,7 +2396,7 @@ class SlavikUserbot:
         # Suppress redundant short meta-ack after send_voice ("Голосовое улетело...", "Записал войс...")
         if final_text and tctx.sent_voice_in_turn and len(final_text) <= 240 and final_text.count("\n") <= 2:
             if re.search(
-                r"(?:голосов\w*|войс\w*|озвуч\w*|записал\w*|наговорил\w*|улетел\w*|отправил\w*|скинул\w*|готов\w*|слушай|voice\s+sent)",
+                r"(?:голосов\w*|войс\w*|озвуч\w*|записал\w*|наговорил\w*|улетел\w*|отправил\w*|скинул\w*|готов\w*|слушай|штук\w*\s+ушл\w*|тембр\w*|голос\w*\s+в\s+чате|voice\s+sent)",
                 final_text.lower(),
             ):
                 suppressed_reason = "post_voice_meta_ack"
