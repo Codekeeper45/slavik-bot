@@ -231,9 +231,17 @@ class SlavikSandboxAPI:
         """Digest a YouTube video (transcript), GitHub repo (README+meta), PDF, or article into 5 points + verdict."""
         return str(_rpc_call("web_digest_link", url=str(url), focus=str(focus or "")))
 
-    def hybrid_search(self, query: str, kinds: Optional[list[str]] = None, limit: int = 10) -> dict[str, Any]:
-        """Hybrid eternal memory search (FTS5 BM25 + gemini-embedding-2 + gemini-decision-1 rerank) for THIS chat."""
-        return _rpc_call("hybrid_search", query=str(query), kinds=list(kinds) if kinds else None, limit=int(limit))
+    def hybrid_search(
+        self, query: str, kinds: Optional[list[str]] = None, limit: int = 10, topic_ids: Optional[Any] = None
+    ) -> dict[str, Any]:
+        """Hybrid eternal memory search (FTS5 BM25 + gemini-embedding-2 + gemini-decision-1 rerank) for THIS chat (supports topic_ids for forums)."""
+        return _rpc_call(
+            "hybrid_search",
+            query=str(query),
+            kinds=list(kinds) if kinds else None,
+            limit=int(limit),
+            topic_ids=topic_ids,
+        )
 
     def get_tool_result(self, ref_key: str) -> str:
         """Retrieve a full compacted tool output handle (e.g. 'res#1') saved during this turn."""
@@ -277,7 +285,11 @@ class SlavikSandboxAPI:
         """Fetch raw cleaned text/JSON of a public URL (SSRF-guarded)."""
         return str(_rpc_call("fetch_url", url=url))
 
-    # --- Telegram Chat Inspection & History ---
+    # --- Telegram Chat Inspection, Forum Topics & History ---
+    def chat_topics(self, limit: int = 40) -> list[dict[str, Any]]:
+        """List supergroup forum topics ([{topic_id, title, top_message, closed, pinned}]) for selective multi-topic reads."""
+        return _rpc_call("chat_topics", limit=int(limit))
+
     def chat_search(
         self,
         query: str = "",
@@ -295,8 +307,9 @@ class SlavikSandboxAPI:
         exact: bool = False,
         case_sensitive: bool = False,
         regex: bool = False,
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Full-history server + regex/date-range/sender search over real Telegram chat history (up to 2000 hits, UTC+5)."""
+        """Full-history server + regex/date-range/sender/multi-topic search over real Telegram chat history (up to 2000 hits, UTC+5)."""
         return _rpc_call(
             "chat_search",
             query=query,
@@ -314,6 +327,7 @@ class SlavikSandboxAPI:
             exact=bool(exact),
             case_sensitive=bool(case_sensitive),
             regex=bool(regex),
+            topic_ids=topic_ids,
         )
 
     def chat_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
@@ -321,9 +335,16 @@ class SlavikSandboxAPI:
         return _rpc_call("chat_context", msg_id=int(msg_id), before=int(before), after=int(after))
 
     def chat_semantic_search(
-        self, query: str, limit: int = 600, period: str = "recent", date_from: str = "", date_to: str = "", sender: str = ""
+        self,
+        query: str,
+        limit: int = 600,
+        period: str = "recent",
+        date_from: str = "",
+        date_to: str = "",
+        sender: str = "",
+        topic_ids: Optional[Any] = None,
     ) -> str:
-        """Gemini Decision 1 Scout semantic search over up to 1500 real Telegram messages + all-time candidates."""
+        """Gemini Decision 1 Scout semantic search over up to 1500 real Telegram messages + all-time candidates (supports topic_ids)."""
         return str(
             _rpc_call(
                 "chat_semantic_search",
@@ -333,6 +354,7 @@ class SlavikSandboxAPI:
                 date_from=str(date_from or ""),
                 date_to=str(date_to or ""),
                 sender=str(sender or ""),
+                topic_ids=topic_ids,
             )
         )
 
@@ -417,14 +439,16 @@ class SlavikSandboxAPI:
         sender: str = "",
         media_kind: str = "all",
         limit: int = 5,
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Search visual references (stickers/photos/memes) in THIS chat's gallery and history via gemini-decision-1."""
+        """Search visual references (stickers/photos/memes) in THIS chat's gallery and history (supports topic_ids for forums)."""
         return _rpc_call(
             "find_chat_references",
             query=str(query),
             sender=str(sender or ""),
             media_kind=str(media_kind or "all"),
             limit=int(limit),
+            topic_ids=topic_ids,
         )
 
     def chat_read_history(
@@ -439,8 +463,9 @@ class SlavikSandboxAPI:
         sender: str = "",
         order: str = "",
         include_service: bool = False,
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Read any slice of THIS chat's Telegram history ('oldest' from #1, 'latest', or 'range')."""
+        """Read any slice of THIS chat's Telegram history ('oldest' from #1, 'latest', or 'range'; supports topic_ids)."""
         return _rpc_call(
             "chat_read_history",
             mode=str(mode or "oldest"),
@@ -453,6 +478,7 @@ class SlavikSandboxAPI:
             sender=str(sender or ""),
             order=str(order or ""),
             include_service=bool(include_service),
+            topic_ids=topic_ids,
         )
 
     def edit_my_message(self, msg_id: int, text: str) -> dict[str, Any]:
@@ -495,8 +521,9 @@ class SlavikSandboxAPI:
         min_id: int = 0,
         reverse: bool = False,
         sender: str = "",
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Fetch up to 5000 messages directly from Telegram in parallel (supports offset_id, min_id, reverse=True from #1, sender)."""
+        """Fetch up to 5000 messages directly from Telegram (supports offset_id, min_id, reverse=True from #1, sender, topic_ids)."""
         return _rpc_call(
             "chat_recent",
             limit=int(limit),
@@ -504,6 +531,7 @@ class SlavikSandboxAPI:
             min_id=int(min_id or 0),
             reverse=bool(reverse),
             sender=str(sender or ""),
+            topic_ids=topic_ids,
         )
 
     def chat_oldest(
@@ -512,14 +540,16 @@ class SlavikSandboxAPI:
         after_id: int = 0,
         sender: str = "",
         include_service: bool = False,
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Instantly fetch the earliest messages of THIS chat starting from #1 (or after_id) in chronological order!"""
+        """Instantly fetch the earliest messages of THIS chat starting from #1 (or after_id) in chronological order (supports topic_ids)."""
         return _rpc_call(
             "chat_oldest",
             limit=int(limit),
             after_id=int(after_id or 0),
             sender=str(sender or ""),
             include_service=bool(include_service),
+            topic_ids=topic_ids,
         )
 
     def chat_history_by_date(
@@ -532,8 +562,9 @@ class SlavikSandboxAPI:
         min_id: int = 0,
         reverse: bool = False,
         sender: str = "",
+        topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Fetch up to 5000 real Telegram messages for a period or arbitrary date_from..date_to range (UTC+5; reverse=True starts from date_from forward!)."""
+        """Fetch up to 5000 real Telegram messages for a period or arbitrary date_from..date_to range (UTC+5; supports topic_ids)."""
         return _rpc_call(
             "chat_history_by_date",
             period=str(period or ""),
@@ -544,6 +575,7 @@ class SlavikSandboxAPI:
             min_id=int(min_id or 0),
             reverse=bool(reverse),
             sender=str(sender or ""),
+            topic_ids=topic_ids,
         )
 
     def chat_get_message(self, msg_id: int) -> dict[str, Any]:
@@ -558,9 +590,13 @@ class SlavikSandboxAPI:
         """Get metadata, description, member count, rights, and quotas of THIS chat."""
         return _rpc_call("chat_info")
 
-    def chat_members(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
-        """List/search members of THIS chat (up to 100) for giveaways, stats, avatar collages."""
-        return _rpc_call("chat_members", query=str(query or ""), limit=int(limit))
+    def chat_members(self, query: str = "", limit: int = 50, admins_only: bool = False) -> list[dict[str, Any]]:
+        """List/search members of THIS chat WITH real roles (is_admin, role='creator'|'admin'|'member', custom_title, anonymous)."""
+        return _rpc_call("chat_members", query=str(query or ""), limit=int(limit), admins_only=bool(admins_only))
+
+    def chat_admins(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List admins & creator of THIS chat (includes custom_title and anonymous flag)."""
+        return _rpc_call("chat_admins", limit=int(limit))
 
     def get_user_info(self, target: str | int = "sender") -> dict[str, Any]:
         """Get profile, bio, dossier, and quota info of a member in THIS chat."""
@@ -968,11 +1004,12 @@ class SlavikSandboxAPI:
             "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_digest_link(url, focus='')",
             "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
             "=== Полное чтение текущего чата (только CHAT_ID, вся история от #1 до сейчас!) ===",
-            "chat_oldest(limit=30, after_id=0, sender='') / chat_read_history(mode='oldest'|'latest'|'range', ...) — чтение от #1 или диапазона",
-            "chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='') — до 5000 сообщений параллельно!",
-            "chat_history_by_date(period='', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='') — до 5000 сообщений за любые даты (UTC+5)",
-            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50) / get_user_info(target) / find_chat_references(query, sender='')",
-            "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False) [до 2000!] / chat_context(msg_id, before=8, after=8) / chat_semantic_search(query, limit=600) / hybrid_search(query, kinds=None, limit=10)",
+            "chat_topics(limit=40) — разделы (топики) сверхгруппы-форума; передавай topic_ids=[...]|'all' во все функции ниже!",
+            "chat_oldest(limit=30, after_id=0, sender='', topic_ids=None) / chat_read_history(mode='oldest'|'latest'|'range', ..., topic_ids=None) — чтение от #1 или диапазона",
+            "chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='', topic_ids=None) — до 5000 сообщений!",
+            "chat_history_by_date(period='', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='', topic_ids=None) — до 5000 сообщений за любые даты (UTC+5)",
+            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50, admins_only=False) / chat_admins() / get_user_info(target) / find_chat_references(query, sender='', topic_ids=None)",
+            "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False, topic_ids=None) [до 2000!] / chat_context(msg_id, before=8, after=8) / chat_semantic_search(query, limit=600, topic_ids=None) / hybrid_search(query, kinds=None, limit=10, topic_ids=None)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
             "=== Действия, стикеры, GIF-мемы и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
             "make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True) / send_sticker_file(path)",

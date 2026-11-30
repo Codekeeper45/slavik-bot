@@ -400,6 +400,12 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("media_vault", "source_kind", "TEXT NOT NULL DEFAULT 'manual'"),
     ("media_vault", "sender_name", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "allow_tg_links", "INTEGER NOT NULL DEFAULT 1"),
+    ("chats", "max_burst_override", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "allow_progress_updates", "INTEGER NOT NULL DEFAULT 1"),
+    ("chats", "silent_on_limit", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "strict_hard_limits", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "limit_owner", "INTEGER NOT NULL DEFAULT 0"),
+    ("chat_budget_daily", "warned_chat", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -529,6 +535,9 @@ class Database:
             # v2 columns (were silently dropped by the panel PATCH before)
             "allow_sandbox", "sandbox_owner_only", "human_typos",
             "allow_deletion_react", "allow_proactive", "allow_tg_links",
+            # v4.1+ first-class per-chat strict limits & pacing controls
+            "max_burst_override", "allow_progress_updates", "silent_on_limit",
+            "strict_hard_limits", "limit_owner",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not await self.get_chat(chat_id):
@@ -1060,14 +1069,14 @@ class Database:
             await self.conn.execute("DELETE FROM usage_daily WHERE day = ? AND chat_id = ?", (day, int(chat_id)))
             await self.conn.execute("DELETE FROM usage_window WHERE chat_id = ?", (int(chat_id),))
             await self.conn.execute(
-                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0 WHERE day = ? AND chat_id = ?",
+                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ? AND chat_id = ?",
                 (day, int(chat_id)),
             )
         else:
             await self.conn.execute("DELETE FROM usage_daily WHERE day = ?", (day,))
             await self.conn.execute("DELETE FROM usage_window")
             await self.conn.execute(
-                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0 WHERE day = ?",
+                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ?",
                 (day,),
             )
         await self.conn.commit()
@@ -1112,7 +1121,38 @@ class Database:
         row = await cur.fetchone()
         if row:
             return dict(row)
-        return {"day": day, "chat_id": chat_id, "msg_used": 0, "art_used": 0, "extra_msg": 0, "extra_art": 0, "last_art_ts": 0.0}
+        return {
+            "day": day, "chat_id": chat_id, "msg_used": 0, "art_used": 0,
+            "extra_msg": 0, "extra_art": 0, "last_art_ts": 0.0, "warned_chat": 0,
+        }
+
+    async def mark_chat_budget_warned(self, day: str, chat_id: int) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, warned_chat)
+            VALUES(?, ?, 0, 0, 1)
+            ON CONFLICT(day, chat_id) DO UPDATE SET warned_chat = 1
+            """,
+            (day, int(chat_id)),
+        )
+        await self.conn.commit()
+
+    async def add_chat_budget_used(self, day: str, chat_id: int, delta_msg: int = 0, delta_art: int = 0) -> None:
+        dm = max(0, int(delta_msg or 0))
+        da = max(0, int(delta_art or 0))
+        if not dm and not da:
+            return
+        await self.conn.execute(
+            """
+            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(day, chat_id) DO UPDATE SET
+                msg_used = chat_budget_daily.msg_used + excluded.msg_used,
+                art_used = chat_budget_daily.art_used + excluded.art_used
+            """,
+            (day, int(chat_id), dm, da),
+        )
+        await self.conn.commit()
 
     async def add_chat_budget(self, day: str, chat_id: int, extra_msg: int = 0, extra_art: int = 0) -> None:
         await self.conn.execute(
