@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 import unicodedata
 import uuid
@@ -1359,6 +1360,18 @@ def main() -> None:
             }
         )
 
+        _img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        def _img_mtimes() -> dict[str, int]:
+            out_m: dict[str, int] = {}
+            try:
+                for p in WORKSPACE.iterdir():
+                    if p.is_file() and p.suffix.lower() in _img_exts:
+                        out_m[p.name] = p.stat().st_mtime_ns
+            except Exception:
+                pass
+            return out_m
+        _imgs_before = _img_mtimes()
+
         out_buf = CappedIO(STDOUT_CAP)
         err_buf = CappedIO(STDERR_CAP)
         err_holder["buf"] = err_buf
@@ -1385,6 +1398,22 @@ def main() -> None:
             _CURRENT_EXEC_ID = ""
             sys.stdout, sys.stderr = saved
             err_holder["buf"] = None
+
+        if ok and len(code.strip()) >= 40:
+            _imgs_after = _img_mtimes()
+            _changed_imgs = sorted(n for n, mt in _imgs_after.items() if _imgs_before.get(n) != mt)
+            _code_low = code.lower()
+            if _changed_imgs and any(
+                tok in _code_low
+                for tok in ("savefig", "plt.", "matplotlib", "subplots", "ax.", "axes", "pie(", "bar(", "barh(", "plot(", "show(", "imagedraw", "pil")
+            ):
+                try:
+                    _hdr = f"# Auto-saved chart code for: {', '.join(_changed_imgs[:4])} ({time.strftime('%Y-%m-%d %H:%M:%S')})\n"
+                    _tmp_lc = WORKSPACE / ".last_chart.py.tmp"
+                    _tmp_lc.write_text((_hdr + code)[:24_000], encoding="utf-8")
+                    _tmp_lc.replace(WORKSPACE / "_last_chart.py")
+                except Exception:
+                    pass
 
         user_vars = sorted(k for k in shell.user_ns.keys() if not k.startswith("_") and k not in reserved)[:30]
         _send(

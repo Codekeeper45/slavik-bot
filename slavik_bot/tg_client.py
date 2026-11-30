@@ -1928,6 +1928,31 @@ class SlavikUserbot:
                 )
 
         skill_hint = self._match_skill_hint(trigger_text) or self.skills_forge.match_approved_custom_skill(trigger_text)
+        try:
+            _chart_ctx = f"{trigger_text or ''} {reply_block}".lower()
+            if (
+                "создано в python_repl (" in _chart_ctx
+                or re.search(
+                    r"\b(отсортируй\w*|перерисуй\w*|поправ\w*\s+график|доработ\w*\s+график|столб\w*|легенд\w*|график\w*|диаграмм\w*)\b",
+                    _chart_ctx,
+                )
+            ):
+                _lc_path = self.sandbox.workspace_for(chat_id, is_owner=eff_is_owner) / "_last_chart.py"
+                _lc_in_sb = "/workspace/_last_chart.py"
+                if not _lc_path.is_file() and eff_is_owner:
+                    _alt_lc = self.sandbox.workspace_for(chat_id, is_owner=False) / "_last_chart.py"
+                    if _alt_lc.is_file():
+                        _lc_path = _alt_lc
+                        _lc_in_sb = "/chat_workspace/_last_chart.py"
+                if _lc_path.is_file() and (time.time() - _lc_path.stat().st_mtime) < 43200:
+                    _lc_note = (
+                        f"Правка прошлого графика: код последнего графика автосохранён в `{_lc_in_sb}` — "
+                        "если просят доработать/пересортировать именно его, прочитай файл (и проверь живые переменные `msgs`/`all_msgs`), "
+                        "чтобы сохранить стиль и не выкачивать историю заново; для новой задачи можно рисовать с нуля."
+                    )
+                    skill_hint = f"{skill_hint}\n{_lc_note}" if skill_hint else _lc_note
+        except Exception:
+            pass
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
         trig_tail = f": «{clean_trig}»" if clean_trig else ""

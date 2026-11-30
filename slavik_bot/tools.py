@@ -3107,10 +3107,16 @@ class ToolExecutor:
         except Exception:
             media_descs = {}
         sender_cache: dict[int, tuple[str, str]] = {}
+        bot_cache: dict[int, bool] = {}
         rows: list[dict[str, Any]] = []
         need_local_sender_filter = bool((sender or "").strip() and not from_user_id)
         for m in collected_sorted:
             sid, sname, suname = await self._extract_tg_sender(m, sender_cache)
+            if sid and sid not in bot_cache:
+                _ms = getattr(m, "sender", None)
+                if _ms is not None:
+                    bot_cache[sid] = bool(getattr(_ms, "bot", False))
+            is_tg_bot = bool(bot_cache.get(sid, False)) if sid else False
             if need_local_sender_filter and name_match_score(sender.strip(), sname, suname) < 0.72:
                 continue
             m_dt = m.date
@@ -3153,6 +3159,8 @@ class ToolExecutor:
                 "media_kind": mk,
                 "media_desc": media_descs.get(int(m.id), ""),
                 "is_bot": is_own,
+                "is_self": is_own,
+                "is_tg_bot": is_tg_bot,
                 "reactions": reacts,
                 "topic_id": mtid,
                 "topic_title": topic_title_map.get(mtid, ""),

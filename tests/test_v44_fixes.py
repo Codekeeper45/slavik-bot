@@ -153,7 +153,47 @@ print("PHASE2_OK")
         r2 = await sandbox.execute(chat_id=test_chat_id, code=code_2, context={}, rpc_handler=_fake_rpc)
         assert r2.get("ok") and "PHASE2_OK" in (r2.get("stdout") or ""), f"Sandbox phase 2 failed: {r2}"
         assert any(op == "send_photo" and p.get("caption") == "test_path_kwarg" for op, p in rpc_seen), f"show(path=...) RPC not received: {rpc_seen}"
-        print("[PASS] 1. Docker slavik-sandbox:latest E2E (openpyxl/docx/pandas, DejaVuSans clean_plot_label, import read_skill, SDK restore, show(path=...))")
+        # 1c. Auto-save /workspace/_last_chart.py on matplotlib chart + non-clobber on 1-line send_photo + single-file overwrite
+        code_3 = """
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots(figsize=(4, 3))
+ax.barh(["A", "B"], [10, 20])
+fig.savefig("/workspace/chart_v1.png")
+plt.close(fig)
+print("CHART1_OK")
+"""
+        r3 = await sandbox.execute(chat_id=test_chat_id, code=code_3, context={}, rpc_handler=_fake_rpc)
+        assert r3.get("ok") and "CHART1_OK" in (r3.get("stdout") or ""), f"Chart 1 failed: {r3}"
+        ws_real = sandbox.workspace_for(test_chat_id, is_owner=False)
+        lc = ws_real / "_last_chart.py"
+        assert lc.is_file(), "_last_chart.py was not auto-saved!"
+        lc_txt1 = lc.read_text(encoding="utf-8")
+        assert "chart_v1.png" in lc_txt1 and 'ax.barh(["A", "B"]' in lc_txt1, f"Bad _last_chart.py content: {lc_txt1}"
+
+        # 1-line send_photo must NOT overwrite _last_chart.py
+        r4 = await sandbox.execute(chat_id=test_chat_id, code='send_photo("/workspace/chart_v1.png", caption="ok")', context={}, rpc_handler=_fake_rpc)
+        assert r4.get("ok"), f"send_photo failed: {r4}"
+        assert lc.read_text(encoding="utf-8") == lc_txt1, "send_photo cell clobbered _last_chart.py!"
+
+        # Drawing a 2nd chart overwrites the SAME single _last_chart.py file
+        code_5 = """
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots(figsize=(4, 3))
+ax.barh(["B", "A"], [20, 10])
+fig.savefig("/workspace/chart_v2.png")
+plt.close(fig)
+print("CHART2_OK")
+"""
+        r5 = await sandbox.execute(chat_id=test_chat_id, code=code_5, context={}, rpc_handler=_fake_rpc)
+        assert r5.get("ok") and "CHART2_OK" in (r5.get("stdout") or ""), f"Chart 2 failed: {r5}"
+        lc_txt2 = lc.read_text(encoding="utf-8")
+        assert "chart_v2.png" in lc_txt2 and 'ax.barh(["B", "A"]' in lc_txt2, f"_last_chart.py not updated: {lc_txt2}"
+        assert len(list(ws_real.glob("*last_chart*.py"))) == 1, "More than 1 last_chart script file created!"
+
+        # TTL cleanup: fresh script kept, 13h-old script pruned automatically
+        assert sandbox.prune_stale_chart_scripts(max_age_sec=43200.0) == 0 and lc.is_file()
+        assert sandbox.prune_stale_chart_scripts(max_age_sec=-1.0) == 1 and not lc.exists()
+        print("[PASS] 1. Docker slavik-sandbox:latest E2E (openpyxl/docx/pandas, clean_plot_label, import read_skill, SDK restore, show(path), auto _last_chart.py + 12h TTL)")
     finally:
         await sandbox.stop_all()
 
@@ -308,6 +348,9 @@ print("PHASE2_OK")
     tg_src = inspect.getsource(SlavikUserbot)
     assert "_max_inf = 4 if int(sender_id) == int(self.settings.owner_id) else 2" in tg_src
     assert 'if raw_c.startswith("[res#"):' in tg_src
+    assert '"_last_chart.py"' in tg_src
+    tools_src = inspect.getsource(ToolExecutor._fetch_tg_history)
+    assert '"is_self": is_own' in tools_src and '"is_tg_bot": is_tg_bot' in tools_src
     m_ack = re.search(
         r"(?:голосов\w*|войс\w*|озвуч\w*|записал\w*|наговорил\w*|улетел\w*|отправил\w*|скинул\w*|готов\w*|слушай|штук\w*\s+ушл\w*|тембр\w*|голос\w*\s+в\s+чате|voice\s+sent)",
         "Две штуки ушло — надеюсь, тембр зашёл!".lower(),

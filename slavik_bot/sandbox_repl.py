@@ -542,6 +542,22 @@ class SandboxManager:
                     except Exception:
                         pass
 
+    def prune_stale_chart_scripts(self, max_age_sec: float = 43200.0) -> int:
+        """Remove auto-saved _last_chart.py snapshots older than max_age_sec (default 12h)."""
+        now = time.time()
+        removed = 0
+        try:
+            for fp in self.root_dir.glob("chat_*/_last_chart.py"):
+                try:
+                    if fp.is_file() and (now - fp.stat().st_mtime) > max_age_sec:
+                        fp.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        return removed
+
     async def reap_idle(self) -> int:
         now = time.time()
         reaped = 0
@@ -553,6 +569,7 @@ class SandboxManager:
                 cid, role = skey
                 await self.reset_session(cid, wipe_files=False, only=s, is_owner=role)
                 reaped += 1
+        self.prune_stale_chart_scripts()
         return reaped
 
     async def stop_all(self) -> None:
