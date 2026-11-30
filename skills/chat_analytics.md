@@ -1,15 +1,22 @@
-# Скилл: Статистика, графики и аналитика текущего чата (matplotlib + chat_recent)
-Используй, когда просят статистику чата, топ активных/флудеров, график сообщений по часам, топ реакций, анализ темы или облако/частотность слов.
+# Скилл: Статистика, графики, Excel/Word и аналитика чата
+Используй, когда просят статистику чата, топ активных/флудеров, несколько графиков (donut + символы + слова), график по часам/дням или выгрузку в Excel/Word.
 
-## Сбор данных
+> ⚠️ Все хелперы (`chat_recent`, `chat_history_by_date`, `clean_plot_label`, `inspect_image`, `send_photo`, `send_file`, `read_skill`) **УЖЕ доступны глобально** — НЕ пиши `import read_skill` и НЕ переопределяй `clean_plot_label`!
+> ⚠️ Библиотеки **`matplotlib`, `PIL`, `numpy`, `pandas`, `openpyxl`, `xlsxwriter`, `docx` (`python-docx`)** уже предустановлены — НЕ запускай `!pip install` (в контейнере нет сети).
+
+## 1. Сбор данных
 ```python
-msgs = chat_recent(limit=200)  # свежие сообщения прямо из Telegram (UTC+5) с sender_name, date_local, text, reactions
-# Или за конкретный день (вчера / сегодня / 'YYYY-MM-DD', даже если Славик зашёл в чат позже!):
-# msgs = chat_history_by_date(period='yesterday', max_messages=600)
+msgs = chat_recent(limit=2000)  # свежие сообщения прямо из Telegram (UTC+5)
+# Или за конкретный день / период:
+# msgs = chat_history_by_date(date_from='2026-11-24', date_to='2026-11-30', max_messages=3000)
+# Свои сообщения бота ищи через m['is_bot'] (в Telegram имя аккаунта 'Slavik', а не 'Славик'!)
 info = chat_info()
 ```
 
-## Оформление графика (чистый dark-mode + кириллица)
+## 2. ОБЯЗАТЕЛЬНЫЙ пайплайн для графиков: `savefig` → `inspect_image` → ОДИН `send_photo`
+**НИКОГДА не вызывай `show(fig)` внутри пробных итераций** — `show()` мгновенно отправляет картинку в Telegram, и при правках ты заспамишь чат дублями!
+Если просят **несколько графиков** (напр. donut по сообщениям + символы + слова) — рисуй их **ВСЕ В ОДНОЙ широкой фигуре** (`figsize=(21, 8)`, `subplots(1, 3)` или `GridSpec`), а не 3 отдельными сообщениями!
+
 ```python
 import matplotlib.pyplot as plt
 from collections import Counter
@@ -17,24 +24,52 @@ from collections import Counter
 plt.style.use("dark_background")
 plt.rcParams["font.family"] = "DejaVu Sans"
 
-counts = Counter(m["sender_name"] for m in msgs if m["sender_name"])
-top = counts.most_common(8)
-tail = counts.most_common()[8:]  # Хвост («Остальные») — сохраняй, чтобы легко перечислить текстом по просьбе!
-names = [clean_plot_label(k) for k, _ in reversed(top)]  # чистит эмодзи/Zalgo, чтобы не было квадратиков □!
-vals = [v for _, v in reversed(top)]
+counts = Counter(m["sender_name"] for m in msgs if m.get("sender_name"))
+top = counts.most_common(20)
+tail = counts.most_common()[20:]  # Хвост («Остальные») — сохраняй в переменной для ответов текстом!
 
-fig, ax = plt.subplots(figsize=(9, 5), dpi=150)
+# ВСЕГДА прогоняй ники через встроенный clean_plot_label() — он сам конвертит 𝐕𝐮𝐥𝐜𝐚𝐧 -> Vulcan и убирает все неподдерживаемые глифы!
+labels = [clean_plot_label(k, 20) for k, _ in top]
+vals = [v for _, v in top]
+
+fig, axes = plt.subplots(1, 3, figsize=(21, 8), dpi=140)
 fig.patch.set_facecolor("#111318")
-ax.set_facecolor("#161922")
-bars = ax.barh(names, vals, color="#6c8cff", height=0.6)
-ax.bar_label(bars, padding=6, color="#e8ecf5", fontsize=10, fontweight="bold")
-ax.set_title(f"Топ активности в «{clean_plot_label(info['title'], 40)}» (последние {len(msgs)} сообщ.)", color="#ffffff", fontsize=13, pad=12)
-ax.spines[["top", "right"]].set_visible(False)
+# ... рисуй 1-я панель Donut (ax.pie + wedgeprops=dict(width=0.42)), 2-я и 3-я — отсортированные по убыванию barh ...
 plt.tight_layout()
-show(fig, caption="Срез активности чата")  # caption уже улетел с картинкой — не дублируй вторым сообщением!
+
+# ШАГ А: сначала сохрани локально (в чат НИЧЕГО не улетает!)
+fig.savefig("/workspace/dashboard.png", dpi=140, bbox_inches="tight", facecolor=fig.get_facecolor())
 plt.close(fig)
 ```
 
-## Проверка и уточнения после графика
-- Чтобы самому проверить цвета/подписи готового графика: `inspect_image('/workspace/chart.png', 'перечисли цвета и значения сегментов')`.
-- Если спросили «кто такие остальные?» — НЕ перерисовывай график! Просто выведи `tail` (`counts.most_common()[15:]`) текстом!
+- **ШАГ Б: обязательно проверь вёрстку глазами ДО отправки:**
+  `inspect_image('/workspace/dashboard.png', 'Читаемы ли подписи и легенда? Нет ли наложений, обрезанных краёв или квадратиков?')`
+  Если нашёл косяк — поправь код и пересохрани `/workspace/dashboard.png` (в чат всё ещё ничего не улетело!).
+- **ШАГ В: когда график идеален — отправь ОДИН раз:**
+  `send_photo('/workspace/dashboard.png', caption='Топ-20 за последние 2000 сообщений: сообщения / символы / слова')`
+
+## 3. Экспорт в Excel (`.xlsx`) и Word (`.docx`)
+Используй предустановленные `openpyxl` и `docx` (не собирай XML вручную!):
+```python
+import openpyxl
+from docx import Document
+
+wb = openpyxl.Workbook()
+ws = wb.active
+ws.title = "Топ-20"
+ws.append(["Участник", "Сообщений", "Символов", "Слов"])
+# ... заполни строки ...
+wb.save("/workspace/аналитика_чата.xlsx")
+
+doc = Document()
+doc.add_heading("Аналитика чата", level=1)
+doc.add_paragraph("...")
+doc.save("/workspace/аналитика_чата.docx")
+
+# Отправляй каждый файл по одному и печатай результат:
+print(send_file("/workspace/аналитика_чата.xlsx", caption="Excel: топ-20 и выгрузка"))
+print(send_file("/workspace/аналитика_чата.docx", caption="Word: сводка обсуждений"))
+```
+
+## 4. Уточнения после графика
+- Если спросили «кто такие остальные?» — НЕ перерисовывай график! Просто выведи `tail` текстом.

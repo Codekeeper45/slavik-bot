@@ -143,22 +143,59 @@ class SlavikSandboxAPI:
         """Alias for vision() — visually inspect a /workspace image or chat #msg_id."""
         return self.vision(path_or_msg_id, question=question)
 
+    _DEJAVU_CMAP: Optional[set[int]] = None
+    _DEJAVU_CMAP_LOADED: bool = False
+
+    @classmethod
+    def _get_dejavu_cmap(cls) -> Optional[set[int]]:
+        if cls._DEJAVU_CMAP_LOADED:
+            return cls._DEJAVU_CMAP
+        cls._DEJAVU_CMAP_LOADED = True
+        try:
+            from fontTools.ttLib import TTFont
+
+            for fp in (
+                "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ):
+                if Path(fp).is_file():
+                    with TTFont(fp) as font:
+                        cm = font.getBestCmap()
+                        if cm:
+                            cls._DEJAVU_CMAP = set(cm.keys())
+                            break
+        except Exception:
+            cls._DEJAVU_CMAP = None
+        return cls._DEJAVU_CMAP
+
     def clean_plot_label(self, text: str, max_len: int = 32) -> str:
-        """Clean Telegram display names for matplotlib/DejaVu Sans (normalizes fancy Unicode fonts & strips unsupported emoji glyphs so □ boxes never appear)."""
+        """Clean Telegram display names for matplotlib/DejaVu Sans using exact font glyph cmap + NFKC
+        (turns Math-Bold '𝐕𝐮𝐥𝐜𝐚𝐧' -> 'Vulcan', '𝔯𝔦𝔳𝔢𝔯' -> 'river', strips runes/emojis/Zalgo so ZERO Glyph warnings occur!)."""
         s = unicodedata.normalize("NFKC", str(text or ""))
-        # Remove combining diacritics (Zalgo) and characters outside BMP/DejaVu Sans safe range
+        cmap = self._get_dejavu_cmap()
         chars = []
         for ch in s:
-            if unicodedata.category(ch) == "Mn":
+            cat = unicodedata.category(ch)
+            if cat in ("Mn", "Me", "Cf", "Cs", "Co", "Cn"):
                 continue
             code = ord(ch)
-            if code > 0x2FFF or (0x2600 <= code <= 0x27BF):
+            # Always drop dingbats/emoji symbols even if monochrome fallback exists, plus non-BMP
+            if code >= 0xFE00 or (0x2600 <= code <= 0x27BF) or (0x2B00 <= code <= 0x2BFF):
                 continue
+            if cmap is not None:
+                if code not in cmap:
+                    continue
+            else:
+                if code >= 0x2500:
+                    continue
             chars.append(ch)
         cleaned = re.sub(r"\s+", " ", "".join(chars)).strip()
         if not cleaned:
-            cleaned = str(text or "user").strip()
-        return cleaned[: max(6, int(max_len or 32))]
+            cleaned = "user"
+        lim = max(6, int(max_len or 32))
+        if len(cleaned) > lim:
+            return cleaned[: lim - 1].rstrip() + "…"
+        return cleaned
 
     def llm(self, prompt: str, model: str = "", temperature: float = 0.4) -> str:
         """Ask Slavik's auxiliary LLM for summarization, translation, JSON extraction, or sub-reasoning."""
@@ -765,11 +802,11 @@ class SlavikSandboxAPI:
             out.append(f"{p.relative_to(base) if base.is_dir() else p.name}  ({human})")
         return out
 
-    def show(self, fig_or_path: Any = None, caption: str = "", filename: str = "") -> dict[str, Any]:
+    def show(self, fig_or_path: Any = None, caption: str = "", filename: str = "", path: str = "") -> dict[str, Any]:
         """Send a picture to the chat in one call: current matplotlib figure (default), a Figure,
-        a PIL.Image or a /workspace path."""
+        a PIL.Image or a /workspace path. (Prefer fig.savefig + inspect_image + send_photo for multi-panel dashboards!)"""
         target = fig_or_path
-        name = filename or f"show_{uuid.uuid4().hex[:6]}.png"
+        name = filename or path or f"show_{uuid.uuid4().hex[:6]}.png"
         dest = WORKSPACE / Path(name).name
         if target is None or (hasattr(target, "savefig") and callable(target.savefig)):
             import matplotlib.pyplot as plt  # lazy: heavy import
@@ -1072,7 +1109,9 @@ class SlavikSandboxAPI:
             "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None, explanation='')",
             "send_dice(emoji='🎲') — 🎲🎯🏀⚽🎳🎰 (возвращает реальное value!)",
             "list_stickers(query='', limit=25) / send_sticker(doc_id)",
-            "show(fig_or_path=None, caption='') — отправить matplotlib/PIL/файл одной строкой · ls('/workspace')",
+            "Графики: fig.savefig('/workspace/chart.png') -> inspect_image('/workspace/chart.png') -> send_photo('/workspace/chart.png', caption='') · clean_plot_label(name)",
+            "Офис/данные уже установлены (НЕ запускай pip install!): openpyxl, python-docx (import docx), xlsxwriter, pandas, matplotlib, PIL, numpy",
+            "Все хелперы (read_skill, chat_recent, clean_plot_label, send_file...) УЖЕ в глобальном namespace — НЕ пиши 'import read_skill'!",
             "=== Память, Дворец Памяти, Скиллы, Хэндлы и Agenda ===",
             "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",
             "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
@@ -1256,6 +1295,29 @@ def main() -> None:
         if not name.startswith("_"):
             ns[name] = getattr(api, name)
     shell.push(ns)
+
+    # Guard against accidental "import read_skill" / "import clean_plot_label" ModuleNotFoundError
+    import types as _types
+    class _CallableHelperMod(_types.ModuleType):
+        def __init__(self, mod_name: str, fn: Any):
+            super().__init__(mod_name)
+            self._fn = fn
+        def __call__(self, *a: Any, **kw: Any) -> Any:
+            return self._fn(*a, **kw)
+    for _hname in ("read_skill", "list_skills", "clean_plot_label", "chat_recent", "count_mentions"):
+        if _hname in ns and _hname not in sys.modules:
+            sys.modules[_hname] = _CallableHelperMod(_hname, ns[_hname])
+
+    # Protected built-in SDK helpers restored before each exec so user code in an earlier turn cannot corrupt them!
+    protected_sdk = {
+        k: ns[k]
+        for k in (
+            "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
+            "chat_search", "count_mentions", "check_my_quota", "show", "send_photo", "send_file",
+            "inspect_image", "vision", "help_api",
+        )
+        if k in ns
+    }
     reserved = set(ns) | {
         "In", "Out", "get_ipython", "exit", "quit", "open",
         "CHAT_ID", "CHAT_TITLE", "SENDER_ID", "SENDER_NAME", "SENDER_USERNAME", "MSG_ID",
@@ -1287,6 +1349,7 @@ def main() -> None:
         ctx = req.get("context") or {}
         shell.push(
             {
+                **protected_sdk,
                 "CHAT_ID": ctx.get("chat_id"),
                 "CHAT_TITLE": ctx.get("chat_title", ""),
                 "SENDER_ID": ctx.get("sender_id"),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -95,7 +96,7 @@ _NON_IMAGE_PROXY_URL_PARTS = (
     "instagram.com/accounts/",
     "facebook.com/login",
 )
-_SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9._-]")
+_SAFE_FNAME_RE = re.compile(r"[^a-zA-Z0-9А-Яа-яЁё._-]")
 _SECRET_HINT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)[^\s'\"]*", re.I)
 
 
@@ -1036,6 +1037,11 @@ class ToolContext:
     art_research_nudged: bool = False
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
+    sent_file_hashes_in_turn: set[str] = field(default_factory=set)
+    sent_files_log_in_turn: list[str] = field(default_factory=list)
+    show_sends_in_turn: int = 0
+    get_tool_result_reads: dict[str, list[int]] = field(default_factory=dict)
+    last_voice_id_in_turn: str = ""
     web_searches_in_turn: int = 0
     web_search_queries_in_turn: list[str] = field(default_factory=list)
     reply_calls_in_turn: int = 0
@@ -4470,6 +4476,22 @@ class ToolExecutor:
             )
             if is_voice and not is_real_audio:
                 is_voice = False
+            f_sha = hashlib.sha256(data).hexdigest()
+            if f_sha in c.sent_file_hashes_in_turn:
+                return {
+                    "ok": False,
+                    "already_sent": True,
+                    "error": f"Файл '{fp.name}' с таким же содержимым УЖЕ отправлен в этом ходе! НЕ дублируй отправку.",
+                }
+            if fp.name.startswith("show_") and c.show_sends_in_turn >= 1:
+                return {
+                    "ok": False,
+                    "error": (
+                        "ОТКАЗ: ты уже отправил график через show(fig) в этом ходе! НЕ спамь повторными show(fig) в чат — "
+                        "сохрани в файл fig.savefig('/workspace/chart.png'), проверь через inspect_image(), при необходимости удали старый через delete_my_message(), "
+                        "и отправь ОДИН раз через send_photo('/workspace/chart.png')."
+                    ),
+                }
             if not is_voice and not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")
             self._consume_media_send()
@@ -4523,6 +4545,10 @@ class ToolExecutor:
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             already_sent_media = bool(c.sent_media_in_turn or c.replied_in_turn or c.sent_texts_in_turn)
             c.sent_media_in_turn = True
+            c.sent_file_hashes_in_turn.add(f_sha)
+            c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
+            if fp.name.startswith("show_"):
+                c.show_sends_in_turn += 1
             if cap:
                 c.sent_media_caption_in_turn = True
                 c.sent_texts_in_turn.append(cap)
@@ -5589,6 +5615,11 @@ class ToolExecutor:
         p_voice = str((c.persona or {}).get("voice_id") or "").strip()
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
         explicit_v = (voice_id or "").strip()
+        if explicit_v:
+            c.last_voice_id_in_turn = explicit_v
+        elif c.last_voice_id_in_turn:
+            # Inherit the voice chosen earlier in THIS same turn (e.g. 2nd voice in "запиши пару голосовых женским голосом")
+            explicit_v = c.last_voice_id_in_turn
         chat_v = (c.chat.get("voice_override") or "").strip()
         # Preserve chat's saved style if user didn't pass explicit style
         saved_style = ""
@@ -5597,8 +5628,17 @@ class ToolExecutor:
         else:
             chat_v_name = chat_v
 
+        # Smart female voice fallback if user clearly asked for female/пикми voice and model omitted voice_id
+        _auto_fem = ""
+        _FEM_VOICES = {"kore", "aoede", "leda", "zephyr", "autonoe", "callirrhoe", "despina", "erinome", "gacrux", "laomedeia", "pulcherrima", "sulafat", "vindemiatrix"}
+        if not explicit_v and chat_v_name.lower() not in _FEM_VOICES:
+            _trig_style = f"{c.trigger_text or ''} {style or ''}".lower()
+            if re.search(r"(?:женск\w*|девушк\w*|девчонк\w*|девочк\w*|пикми|пикмух\w*|тянк\w*)", _trig_style):
+                _auto_fem = "Kore"
+                c.last_voice_id_in_turn = _auto_fem
+
         eff_style = (style or "").strip() or (saved_style if not explicit_v else "")
-        raw_voice = explicit_v or chat_v_name or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+        raw_voice = explicit_v or _auto_fem or chat_v_name or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
 
         if speakers and isinstance(speakers, list) and len(speakers) == 2 and c.llm.gemini_tts.available:
             prov = "gemini"
@@ -5784,6 +5824,21 @@ class ToolExecutor:
                 full_val = c.tool_results[rk]
                 off = max(0, int(args.get("offset") or 0))
                 lim = max(200, min(10000, int(args.get("limit") or 4500)))
+                reads = c.get_tool_result_reads.setdefault(rk, [])
+                if len(reads) >= 4:
+                    return (
+                        f"СТОП — достигнут лимит чтений {rk} (4 раза; уже выполнен в этом ходе). "
+                        "Хватит перечитывать один и тот же вывод — сразу дай итоговый ответ по уже собранным данным!"
+                    )
+                if off in reads:
+                    next_off = min(len(full_val), off + lim)
+                    hint_next = (
+                        f"Если нужна следующая часть, передай offset={next_off}; иначе дай финальный ответ!"
+                        if next_off < len(full_val)
+                        else "Весь нужный фрагмент уже прочитан — дай финальный ответ!"
+                    )
+                    return f"СТОП — {rk} с offset={off} уже выполнен в этом ходе (повтор запрещён). {hint_next}"
+                reads.append(off)
                 chunk = full_val[off : off + lim]
                 hdr = f"[{rk}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
                 more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}))" if (off + lim) < len(full_val) else ""
@@ -5876,6 +5931,7 @@ class ToolExecutor:
                 if len(code) > 60_000:
                     return "Слишком длинный код (лимит 60 000 символов) — разбей на части."
                 t0 = time.monotonic()
+                _sent_before = len(c.sent_files_log_in_turn)
                 res = await c.sandbox.execute(
                     chat_id=c.chat_id,
                     code=code,
@@ -5910,8 +5966,11 @@ class ToolExecutor:
                     parts.append(f"WORKSPACE FILES: {', '.join(res['files'][:20])}")
                 if res.get("vars"):
                     parts.append(f"PERSISTENT VARS: {', '.join(res['vars'][:20])}")
-                if c.media_sends_in_turn:
-                    parts.append(f"(в этом ходе уже отправлено медиа: {c.media_sends_in_turn})")
+                _sent_now = c.sent_files_log_in_turn[_sent_before:]
+                if _sent_now:
+                    parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!): {', '.join(_sent_now)}")
+                elif c.media_sends_in_turn:
+                    parts.append(f"(в этом ходе уже отправлено медиа: {c.media_sends_in_turn} — {', '.join(c.sent_files_log_in_turn[-4:])})")
                 return "\n".join(parts) or ("Выполнено без вывода." if res.get("ok") else "Ошибка выполнения.")
 
             # 2. GENERATE ART (with chat msg refs & media_vault refs!)
@@ -6229,16 +6288,17 @@ class ToolExecutor:
                 p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
                 if not p_txt:
                     return "Ошибка: пустой текст промежуточной реплики."
-                _p_toks = set(re.findall(r"[a-zа-яё0-9]{3,}", p_txt.lower()))
+                _prog_stop = {"щас", "сейчас", "секунду", "секунд", "пару", "минут", "минуту", "посчитаю", "окей", "так", "уже", "скоро", "будет", "беру", "делаю", "идёт"}
+                _p_toks = {t for t in re.findall(r"[a-zа-яё0-9]{3,}", p_txt.lower()) if t not in _prog_stop}
                 _dup_prog = False
                 for prev in c.progress_texts_in_turn:
                     if p_txt.lower() == prev.lower():
                         _dup_prog = True
                         break
-                    _pr_toks = set(re.findall(r"[a-zа-яё0-9]{3,}", prev.lower()))
+                    _pr_toks = {t for t in re.findall(r"[a-zа-яё0-9]{3,}", prev.lower()) if t not in _prog_stop}
                     if _p_toks and _pr_toks:
-                        _ov = len(_p_toks & _pr_toks) / max(1, min(len(_p_toks), len(_pr_toks)))
-                        if _ov >= 0.5:
+                        _jac = len(_p_toks & _pr_toks) / max(1, len(_p_toks | _pr_toks))
+                        if _jac >= 0.65:
                             _dup_prog = True
                             break
                 if _dup_prog:
