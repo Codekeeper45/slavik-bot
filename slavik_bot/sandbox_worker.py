@@ -1411,7 +1411,7 @@ def main() -> None:
                     _hdr = f"# Auto-saved chart code for: {', '.join(_changed_imgs[:4])} ({time.strftime('%Y-%m-%d %H:%M:%S')})\n"
                     _tmp_lc = WORKSPACE / ".last_chart.py.tmp"
                     _tmp_lc.write_text((_hdr + code)[:24_000], encoding="utf-8")
-                    _tmp_lc.replace(WORKSPACE / "_last_chart.py")
+                    _tmp_lc.replace(WORKSPACE / ".last_chart.py")
                 except Exception:
                     pass
 

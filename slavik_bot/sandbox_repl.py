@@ -542,18 +542,19 @@ class SandboxManager:
                     except Exception:
                         pass
 
-    def prune_stale_chart_scripts(self, max_age_sec: float = 43200.0) -> int:
-        """Remove auto-saved _last_chart.py snapshots older than max_age_sec (default 12h)."""
+    def prune_stale_chart_scripts(self, max_age_sec: float = 5400.0) -> int:
+        """Remove auto-saved .last_chart.py snapshots older than max_age_sec (default 1.5h)."""
         now = time.time()
         removed = 0
         try:
-            for fp in self.root_dir.glob("chat_*/_last_chart.py"):
-                try:
-                    if fp.is_file() and (now - fp.stat().st_mtime) > max_age_sec:
-                        fp.unlink()
-                        removed += 1
-                except OSError:
-                    continue
+            for pat in ("chat_*/.last_chart.py", "chat_*/_last_chart.py"):
+                for fp in self.root_dir.glob(pat):
+                    try:
+                        if fp.is_file() and (now - fp.stat().st_mtime) > max_age_sec:
+                            fp.unlink()
+                            removed += 1
+                    except OSError:
+                        continue
         except Exception:
             pass
         return removed

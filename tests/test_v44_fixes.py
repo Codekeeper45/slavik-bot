@@ -165,8 +165,9 @@ print("CHART1_OK")
         r3 = await sandbox.execute(chat_id=test_chat_id, code=code_3, context={}, rpc_handler=_fake_rpc)
         assert r3.get("ok") and "CHART1_OK" in (r3.get("stdout") or ""), f"Chart 1 failed: {r3}"
         ws_real = sandbox.workspace_for(test_chat_id, is_owner=False)
-        lc = ws_real / "_last_chart.py"
-        assert lc.is_file(), "_last_chart.py was not auto-saved!"
+        lc = ws_real / ".last_chart.py"
+        assert lc.is_file(), ".last_chart.py was not auto-saved!"
+        assert ".last_chart.py" not in (r3.get("files") or []), f"Hidden .last_chart.py leaked into WORKSPACE FILES: {r3.get('files')}"
         lc_txt1 = lc.read_text(encoding="utf-8")
         assert "chart_v1.png" in lc_txt1 and 'ax.barh(["A", "B"]' in lc_txt1, f"Bad _last_chart.py content: {lc_txt1}"
 
@@ -191,9 +192,9 @@ print("CHART2_OK")
         assert len(list(ws_real.glob("*last_chart*.py"))) == 1, "More than 1 last_chart script file created!"
 
         # TTL cleanup: fresh script kept, 13h-old script pruned automatically
-        assert sandbox.prune_stale_chart_scripts(max_age_sec=43200.0) == 0 and lc.is_file()
+        assert sandbox.prune_stale_chart_scripts(max_age_sec=5400.0) == 0 and lc.is_file()
         assert sandbox.prune_stale_chart_scripts(max_age_sec=-1.0) == 1 and not lc.exists()
-        print("[PASS] 1. Docker slavik-sandbox:latest E2E (openpyxl/docx/pandas, clean_plot_label, import read_skill, SDK restore, show(path), auto _last_chart.py + 12h TTL)")
+        print("[PASS] 1. Docker slavik-sandbox:latest E2E (openpyxl/docx/pandas, clean_plot_label, import read_skill, SDK restore, show(path), hidden .last_chart.py + 1.5h TTL)")
     finally:
         await sandbox.stop_all()
 
@@ -348,7 +349,15 @@ print("CHART2_OK")
     tg_src = inspect.getsource(SlavikUserbot)
     assert "_max_inf = 4 if int(sender_id) == int(self.settings.owner_id) else 2" in tg_src
     assert 'if raw_c.startswith("[res#"):' in tg_src
-    assert '"_last_chart.py"' in tg_src
+    assert '".last_chart.py"' in tg_src
+    _edit_re = re.compile(
+        r"\b(отсортируй\w*|перерисуй\w*|(?:поправ\w*|доработ\w*|измени\w*|обнови\w*)\s+(?:этот|прошл\w+|предыдущ\w+)?\s*(?:график\w*|диаграмм\w*|чарт\w*)|(?:этот|прошл\w+|предыдущ\w+)\s+(?:график\w*|диаграмм\w*|чарт\w*))\b"
+    )
+    assert not _edit_re.search("сделай график курса биткоина за неделю"), "New chart falsely matched edit regex!"
+    assert not _edit_re.search("нарисуй диаграмму активности участников"), "New chart falsely matched edit regex!"
+    assert _edit_re.search("прошу отсортируй столбы по убыванию"), "Sort request did not match edit regex!"
+    assert _edit_re.search("поправь этот график, сделай тёмный фон"), "Explicit edit did not match edit regex!"
+    assert _edit_re.search("перерисуй в вертикальный формат"), "Redraw request did not match edit regex!"
     tools_src = inspect.getsource(ToolExecutor._fetch_tg_history)
     assert '"is_self": is_own' in tools_src and '"is_tg_bot": is_tg_bot' in tools_src
     m_ack = re.search(
