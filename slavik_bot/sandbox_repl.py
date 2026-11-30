@@ -23,7 +23,7 @@ log = logging.getLogger("slavik.sandbox")
 
 SANDBOX_IMAGE = "slavik-sandbox:latest"
 CONTAINER_PREFIX = "slavik-repl-"
-DEFAULT_EXEC_TIMEOUT_SEC = 55.0
+DEFAULT_EXEC_TIMEOUT_SEC = 90.0
 RPC_EXTRA_BUDGET_SEC = 240.0  # RPC time (art generation, web) is not "CPU time", but is capped too
 IDLE_TTL_SEC = 1800.0  # 30 minutes
 REAP_INTERVAL_SEC = 300.0

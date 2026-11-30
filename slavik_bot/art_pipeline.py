@@ -1107,7 +1107,10 @@ class ArtPipeline:
             # Skip any vault_id / msg_id already attached so we never duplicate the same image twice!
             used_vault_ids = {int(x) for x in (ref_media_ids or []) if str(x).isdigit()}
             used_msg_ids = {int(x) for x in (ref_msg_ids or []) if str(x).isdigit()}
-            if len(ref_images) < 5:
+            has_explicit_visual_ref = bool(
+                ref_images and (ref_msg_ids or ref_media_ids or ref_urls or extra_ref_paths)
+            )
+            if not has_explicit_visual_ref and len(ref_images) < 5:
                 try:
                     auto_refs = await self.find_chat_visual_refs(
                         client, job.chat_id, job.raw_request, limit=min(2, 5 - len(ref_images)), download=True, min_prob=0.52

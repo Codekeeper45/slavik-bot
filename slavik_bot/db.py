@@ -690,6 +690,24 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
+    async def update_message_media_desc(self, chat_id: int, msg_id: int, media_desc: str) -> None:
+        desc = (media_desc or "").strip()[:700]
+        if not desc:
+            return
+        await self.conn.execute(
+            "UPDATE messages SET media_desc=? WHERE chat_id=? AND msg_id=?",
+            (desc, int(chat_id), int(msg_id)),
+        )
+        await self.conn.commit()
+
+    async def get_vault_desc_by_msg_id(self, chat_id: int, source_msg_id: int) -> str:
+        cur = await self.conn.execute(
+            "SELECT vision_desc FROM media_vault WHERE chat_id=? AND source_msg_id=? AND vision_desc != '' ORDER BY id DESC LIMIT 1",
+            (int(chat_id), int(source_msg_id)),
+        )
+        row = await cur.fetchone()
+        return str(row["vision_desc"] or "").strip() if row else ""
+
     async def get_media_descs_map(self, chat_id: int, msg_ids: list[int]) -> dict[int, str]:
         """Batch-fetch cached vision descriptions for live Telegram messages."""
         ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
