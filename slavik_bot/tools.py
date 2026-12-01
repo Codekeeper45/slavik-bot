@@ -1082,6 +1082,7 @@ class ToolContext:
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
+    art_jobs_spawned_in_turn: int = 0
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)
@@ -1124,6 +1125,8 @@ class ToolContext:
 
 class ToolExecutor:
     _topics_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+    _docs_forbidden_chats: dict[int, float] = {}
+    _DOCS_FORBIDDEN_TTL_SEC: float = 6 * 3600.0
 
     def __init__(self, ctx: ToolContext):
         self.ctx = ctx
@@ -1345,12 +1348,33 @@ class ToolExecutor:
         return out_u
 
     # ---------- Guards ----------
-    def _consume_media_send(self) -> None:
-        """Per-turn cap on outgoing media (shared by direct tools and every sandbox RPC)."""
+    def _check_media_send_budget(self) -> None:
+        """Check per-turn outgoing media cap BEFORE sending (does not consume on failure)."""
         c = self.ctx
         if not c.is_owner and c.media_sends_in_turn >= MAX_MEDIA_SENDS_PER_TURN:
             raise RuntimeError(f"Лимит медиа за один ответ исчерпан ({MAX_MEDIA_SENDS_PER_TURN}). Не спамь чат.")
-        c.media_sends_in_turn += 1
+
+    def _record_media_send(self) -> None:
+        """Record a completed outgoing media send."""
+        self.ctx.media_sends_in_turn += 1
+
+    def _consume_media_send(self) -> None:
+        """Per-turn cap on outgoing media (shared by direct tools and every sandbox RPC)."""
+        self._check_media_send_budget()
+        self._record_media_send()
+
+    @classmethod
+    def is_chat_docs_forbidden(cls, chat_id: int) -> bool:
+        ts = cls._docs_forbidden_chats.get(int(chat_id), 0.0)
+        if ts and (time.time() - ts) < cls._DOCS_FORBIDDEN_TTL_SEC:
+            return True
+        if ts:
+            cls._docs_forbidden_chats.pop(int(chat_id), None)
+        return False
+
+    @classmethod
+    def mark_chat_docs_forbidden(cls, chat_id: int) -> None:
+        cls._docs_forbidden_chats[int(chat_id)] = time.time()
 
     async def _get_visible_media(self, media_id: int) -> Optional[dict[str, Any]]:
         """Media vault item visible from the current chat (no DM -> public group leaks)."""
@@ -4656,16 +4680,6 @@ class ToolExecutor:
                 }
             if not is_voice and not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")
-            self._consume_media_send()
-            bio = io.BytesIO(data)
-            bio.name = _safe_fname(fp.name, "file.bin")
-            act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
-            sent_id = await c.sender.send_file_safe(
-                c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act,
-                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                thread_id=c.thread_id,
-            )
-            mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
             img_mime = ""
             if not is_voice:
                 if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -4674,6 +4688,48 @@ class ToolExecutor:
                     img_mime = "image/jpeg"
                 elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
                     img_mime = "image/webp"
+            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime)
+            if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
+                return {
+                    "ok": False,
+                    "docs_forbidden": True,
+                    "error": (
+                        "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
+                        "НЕ вызывай send_file повторно и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                    ),
+                }
+            # Check budget BEFORE sending, consume ONLY AFTER Telegram accepts the upload!
+            self._check_media_send_budget()
+            bio = io.BytesIO(data)
+            bio.name = _safe_fname(fp.name, "file.bin")
+            act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
+            try:
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act,
+                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                    thread_id=c.thread_id,
+                )
+            except Exception as send_err:
+                err_sig = f"{type(send_err).__name__}: {send_err}".lower()
+                if any(k in err_sig for k in ("chatsenddocsforbidden", "chat_send_docs_forbidden", "send_docs", "send documents")):
+                    self.mark_chat_docs_forbidden(c.chat_id)
+                    return {
+                        "ok": False,
+                        "docs_forbidden": True,
+                        "error": (
+                            "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
+                            "НЕ повторяй send_file и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                        ),
+                    }
+                if any(k in err_sig for k in ("chatsendmediaforbidden", "chat_send_media_forbidden", "chatsendphotosforbidden")):
+                    return {
+                        "ok": False,
+                        "media_forbidden": True,
+                        "error": f"В этом чате Telegram запретил отправку данного типа медиа ({type(send_err).__name__}). Ответь текстом.",
+                    }
+                raise
+            self._record_media_send()
+            mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
             if img_mime and mtype == "document":
                 mtype = "photo"
             saved_desc = f"Создано в python_repl ({bio.name})"
@@ -6417,6 +6473,11 @@ class ToolExecutor:
             if name == "generate_art":
                 if not c.chat.get("allow_art", 1):
                     return "Генерация картинок отключена в этом чате."
+                if c.art_jobs_spawned_in_turn >= 1:
+                    return (
+                        "В этом ходе генерация арта уже запущена (лимит: 1 арт за ход, чтобы не спамить чат). "
+                        "Для комикса или серии собирай все панели на ОДНОЙ странице в одном вызове generate_art."
+                    )
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
@@ -6551,6 +6612,7 @@ class ToolExecutor:
                     sticker_emoji=st_emoji,
                     thread_id=int(c.thread_id or 0),
                 )
+                c.art_jobs_spawned_in_turn += 1
                 refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
@@ -6807,8 +6869,8 @@ class ToolExecutor:
             if name == "chat_update":
                 if not int(c.chat.get("allow_progress_updates", 1)):
                     return "В этом чате промежуточные статусы хода работы отключены — продолжай задачу и дай один итоговый ответ."
-                if len(c.progress_texts_in_turn) >= 3:
-                    return "Лимит промежуточных реплик за ход (3) исчерпан — доводи задачу до финала и дай итоговый ответ."
+                if len(c.progress_texts_in_turn) >= 1:
+                    return "Промежуточный статус в этом ходе уже отправлен (лимит: 1 за ход) — не спамь чат, доводи задачу до финала и дай итоговый ответ."
                 p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
                 if not p_txt:
                     return "Ошибка: пустой текст промежуточной реплики."
@@ -6861,7 +6923,7 @@ class ToolExecutor:
                     "chat_update", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
                     turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120], "count": len(c.progress_texts_in_turn)},
                 )
-                return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/3 отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
+                return "Промежуточная реплика (1/1) отправлена в чат. Больше статусов не шли — продолжай задачу и дай итоговый результат!"
 
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
