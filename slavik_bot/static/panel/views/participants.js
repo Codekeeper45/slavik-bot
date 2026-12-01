@@ -43,8 +43,8 @@ export async function renderParticipants(root, state) {
       for (const p of people) {
         const isSel = Number(p.user_id) === Number(selectedUid);
         const item = el("div", {
-          class: "item-row",
-          style: `cursor:pointer; ${isSel ? "border-color: var(--accent);" : ""}`,
+          class: isSel ? "item-row active" : "item-row",
+          style: "cursor:pointer",
           onclick: () => {
             selectedUid = Number(p.user_id);
             state.selectedUid = selectedUid;
@@ -97,7 +97,7 @@ export async function renderParticipants(root, state) {
     loadPerson360(uid);
   });
 
-  const layout = el("div", { style: "display:grid; grid-template-columns: 320px minmax(0,1fr); gap:16px" },
+  const layout = el("div", { class: "split" },
     el("div", { class: "card col", style: "gap:10px; align-self:start" },
       el("h2", { class: "card-title", text: "Участники чата" }),
       searchInp,

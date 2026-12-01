@@ -366,6 +366,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "strict_hard_limits", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "limit_owner", "INTEGER NOT NULL DEFAULT 0"),
     ("chat_budget_daily", "warned_chat", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "reply_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "context_reply_threshold", "REAL NOT NULL DEFAULT 0.68"),
+    ("chats", "context_reply_cooldown_sec", "INTEGER NOT NULL DEFAULT 25"),
 ]
 
 
@@ -505,6 +508,8 @@ class Database:
             # v4.1+ first-class per-chat strict limits & pacing controls
             "max_burst_override", "allow_progress_updates", "silent_on_limit",
             "strict_hard_limits", "limit_owner",
+            # v7.0 per-chat reply mode (mentions | random | context_ai via Gemini Decision-1)
+            "reply_mode", "context_reply_threshold", "context_reply_cooldown_sec",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not await self.get_chat(chat_id):

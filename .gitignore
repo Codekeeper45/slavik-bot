@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 sandbox_image/site_packages/
 sandbox_image/wheels/
+.impeccable/review/
