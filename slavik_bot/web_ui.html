@@ -46,6 +46,10 @@
   --tile: #EFEFE9;
   --tile-hover: #E6E6DF;
   --tile-active: #DDDCD3;
+  --tab-idle: #E6E6DF;
+  --tab-idle-hover: #DCDCD3;
+  --switch-track: #D2D1C8;
+  --switch-thumb: #FFFFFF;
   --ink: #161614;
   --ink-2: #4A4A43;
   --ink-3: #5C5C54;
@@ -56,6 +60,7 @@
   --accent: #2952FF;
   --accent-hover: #1E42E0;
   --accent-soft: rgba(41, 82, 255, 0.10);
+  --accent-text: #2952FF;
   --accent-ink: #FFFFFF;
   --ok: #126E46;
   --ok-soft: rgba(18, 110, 70, 0.11);
@@ -94,7 +99,7 @@
   --color-on-accent: var(--accent-ink);
   --color-info: var(--accent);
   --color-info-muted: var(--accent-soft);
-  --color-on-info-muted: var(--accent);
+  --color-on-info-muted: var(--accent-text);
   --color-success: var(--ok);
   --color-text-success: var(--ok);
   --color-background-green: var(--ok-soft);
@@ -116,6 +121,10 @@
   --tile: #22252B;
   --tile-hover: #2A2E36;
   --tile-active: #323742;
+  --tab-idle: #131518;
+  --tab-idle-hover: #1C1F25;
+  --switch-track: #3B4150;
+  --switch-thumb: #D1D6E0;
   --ink: #F1F2F4;
   --ink-2: #A6ACB8;
   --ink-3: #8D94A2;
@@ -125,6 +134,7 @@
   --accent: #6688FF;
   --accent-hover: #7C99FF;
   --accent-soft: rgba(102, 136, 255, 0.16);
+  --accent-text: #8BA6FF;
   --accent-ink: #0E1117;
   --ok: #3DD08F;
   --ok-soft: rgba(61, 208, 143, 0.14);
@@ -592,7 +602,7 @@ code {
 }
 .ax-badge.green { background: var(--ok-soft); color: var(--ok); }
 .ax-badge.red { background: var(--danger-soft); color: var(--danger); }
-.ax-badge.blue { background: var(--accent-soft); color: var(--accent); }
+.ax-badge.blue { background: var(--accent-soft); color: var(--accent-text); }
 .ax-badge.yellow { background: var(--warn-soft); color: var(--warn); }
 /* Consolidate extra legacy badge variants onto calm monochrome/accent */
 .ax-badge.purple, .ax-badge.teal, .ax-badge.neutral { background: var(--tile); color: var(--ink-2); }
@@ -815,7 +825,7 @@ code {
   width: 38px;
   height: 22px;
   border-radius: var(--r-pill);
-  background: var(--tile-active);
+  background: var(--switch-track);
   position: relative;
   cursor: pointer;
   flex-shrink: 0;
@@ -833,9 +843,9 @@ code {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--surface);
+  background: var(--switch-thumb);
   box-shadow: var(--shadow-sq);
-  transition-property: transform;
+  transition-property: transform, background-color;
   transition-duration: 150ms;
   transition-timing-function: var(--ease);
 }
@@ -979,7 +989,7 @@ code {
   position: relative;
   flex-shrink: 0;
   border: none;
-  background: var(--tile);
+  background: var(--tab-idle);
   color: var(--ink-2);
   font-family: inherit;
   font-size: 13.5px;
@@ -996,7 +1006,7 @@ code {
 }
 
 .folder-tab:hover {
-  background: var(--tile-hover);
+  background: var(--tab-idle-hover);
   color: var(--ink);
 }
 
@@ -1099,6 +1109,15 @@ code {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.reply-mode-panel .num-row {
+  background: transparent;
+  padding: 2px 0;
+  min-height: 38px;
+}
+.reply-mode-panel .num-row:hover {
+  background: transparent;
 }
 
 .reply-mode-head {
@@ -1211,7 +1230,13 @@ code {
 }
 
 .tier-cube .num-row-lbl {
-  font-size: 13px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.tier-cube .num-sq {
+  padding: 2px 4px 2px 7px;
+  min-width: 48px;
 }
 
 .tier-cube-head {
@@ -1225,7 +1250,7 @@ code {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-text);
   text-transform: uppercase;
 }
 
@@ -1498,15 +1523,24 @@ dialog.ax-dialog::backdrop {
 }
 
 @media (max-width: 560px) {
-  .ax-kpi-strip { grid-template-columns: 1fr; }
+  .ax-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .ax-kpi-cell { padding: 14px; }
+  .ax-kpi-value { font-size: 21px; }
   .tiers-grid { grid-template-columns: 1fr; }
   .ax-page-title { font-size: 17.5px; }
-  .chat-folder-tabs { padding: 0 8px; gap: 2px; }
-  .folder-tab { font-size: 12.5px; padding-inline: 12px; }
+  #tab-chats #chatFilterInput { max-width: none !important; width: 100%; }
+  #tab-chats .ax-segmented { width: 100%; justify-content: space-between; }
+  #tab-chats .ax-surface .ax-btn.primary { width: 100%; }
+  .chat-folder-tabs { padding: 0 4px; gap: 2px; }
+  .folder-tab { font-size: 11.5px; padding: 8px 8px 7px; clip-path: polygon(4px 0, calc(100% - 4px) 0, 100% 100%, 0 100%); }
   .chat-folder-body { padding: 14px; }
   .chat-switch-grid { grid-template-columns: 1fr; }
   .reply-mode-pills { grid-template-columns: 1fr; }
   .ax-btn-label { display: none; }
+}
+
+@media (max-width: 359px) {
+  .ax-kpi-strip { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2599,10 +2633,10 @@ function renderTiersEditor() {
           <span class="tier-key-tag">${esc(k)}</span>
         </div>
         <input id="tlbl_${k}" class="tier-label-inp" value="${esc(t.label || k.toUpperCase())}" aria-label="Название тарифа ${k}">
-        ${numRowHtml(`tmm_${k}`, 'Сообщ. / день', t.msg_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
+        ${numRowHtml(`tmm_${k}`, 'Сообщ. / д', t.msg_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
         ${numRowHtml(`t5h_${k}`, 'Мин. за 5ч', t.min_5h_msg ?? 4, { min: 1, max: 500, step: 1, onInput: upd })}
-        ${numRowHtml(`twp_${k}`, 'Доля 5ч окна', t.window_5h_pct ?? 60, { min: 10, max: 100, step: 5, unit: '%', onInput: upd })}
-        ${numRowHtml(`tam_${k}`, 'Арты / день', t.art_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
+        ${numRowHtml(`twp_${k}`, 'Доля 5ч', t.window_5h_pct ?? 60, { min: 10, max: 100, step: 5, unit: '%', onInput: upd })}
+        ${numRowHtml(`tam_${k}`, 'Арты / д', t.art_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
         <div class="tier-preview" id="tprev_${k}"></div>
       </div>`;
   }).join('');
@@ -2620,7 +2654,7 @@ function updateTierPreview(k) {
   const daily = 10 * mm;
   const w5h = Math.min(daily, Math.max(m5, Math.floor((daily * wp) / 100)));
   const arts = 2 * am;
-  el.textContent = `При базе 10/2: ${daily} сообщ/д · ${w5h} за 5ч · ${arts} артов`;
+  el.innerHTML = `База 10/2: <span style="white-space:nowrap">${daily}&nbsp;сообщ/д</span> · <span style="white-space:nowrap">${w5h}&nbsp;за 5ч</span> · <span style="white-space:nowrap">${arts}&nbsp;арт</span>`;
 }
 
 async function saveTiers() {
@@ -2975,9 +3009,7 @@ function renderChats() {
           <h2 class="chat-folder-title" title="${esc(c.title || cid)}">${esc(c.title || cid)}</h2>
           <div class="chat-folder-meta">
             <span class="mono">${cid}</span>
-            <span class="dot-sep" aria-hidden="true"></span>
             <span>${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} сообщ · ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'} арт</span>
-            <span class="dot-sep" aria-hidden="true"></span>
             <span>${esc(modeLabel)}</span>
           </div>
         </div>

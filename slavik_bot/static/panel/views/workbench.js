@@ -96,7 +96,7 @@ export async function renderWorkbench(root, state) {
     ),
     el("div", { class: "row", style: "margin-top:10px; justify-content:space-between" },
       el("div", { class: "row" },
-        el("label", { class: "lbl", for: "wbSenderId", style: "margin:0", text: "sender_id:" }),
+        el("label", { class: "lbl", for: "wbSenderId", style: "margin:0", text: "ID отправителя" }),
         el("div", { style: "width:160px" }, senderInp),
       ),
       runBtn,
@@ -126,9 +126,9 @@ export async function renderWorkbench(root, state) {
           el("td", { class: "mono tabular", text: `#${t.id}` }),
           el("td", { text: t.sender_name || "—" }),
           el("td", { class: "mono", text: (t.model || "").split("/").pop() || "—" }),
-          el("td", { class: "tabular", text: `${t.cached_tokens || 0} / ${t.prompt_tokens || 0}` }),
+          el("td", { class: "tabular", style: "white-space:nowrap", text: `${t.cached_tokens || 0} / ${t.prompt_tokens || 0}` }),
           el("td", {}, cacheBadge(t.cache_hit_pct)),
-          el("td", { class: "tabular", text: `${t.latency_ms || 0} ms` }),
+          el("td", { class: "tabular", style: "white-space:nowrap", text: `${t.latency_ms || 0} ms` }),
           el("td", { class: "muted", text: t.trigger_preview || "—" }),
         );
         row.addEventListener("click", async () => {
