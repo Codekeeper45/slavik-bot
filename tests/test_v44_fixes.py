@@ -370,8 +370,8 @@ print("CHART2_OK")
     from slavik_bot.sandbox_repl import DEFAULT_EXEC_TIMEOUT_SEC
     from slavik_bot.tg_client import MAX_TURN_WALL_SEC
     from slavik_bot.tools import TOOL_SCHEMAS
-    assert DEFAULT_EXEC_TIMEOUT_SEC == 90.0, f"Unexpected exec timeout: {DEFAULT_EXEC_TIMEOUT_SEC}"
-    assert MAX_TURN_WALL_SEC == 300.0, f"Unexpected turn wall sec: {MAX_TURN_WALL_SEC}"
+    assert DEFAULT_EXEC_TIMEOUT_SEC >= 150.0, f"Unexpected exec timeout: {DEFAULT_EXEC_TIMEOUT_SEC}"
+    assert MAX_TURN_WALL_SEC >= 600.0, f"Unexpected turn wall sec: {MAX_TURN_WALL_SEC}"
     py_schema = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "python_repl")
     assert "clean_plot_label" in py_schema["function"]["description"]
     assert "До лимита времени хода осталось" in tg_src and "НЕ обещай" in tg_src

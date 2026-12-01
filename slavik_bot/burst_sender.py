@@ -560,7 +560,7 @@ class AntiBanSender:
     def __init__(
         self,
         max_msgs_per_min: int = 14,
-        min_cross_chat_gap_sec: float = 2.5,
+        min_cross_chat_gap_sec: float = 1.5,
     ):
         self.max_msgs_per_min = max_msgs_per_min
         self.min_cross_chat_gap_sec = min_cross_chat_gap_sec
@@ -770,14 +770,17 @@ class AntiBanSender:
                     if return_receipts and receipts:
                         raise PartialSendError(receipts, e) from e
                     raise
-                # Natural typing delay scaled to chunk length
+                # Snappy human typing cue: LLM already took several seconds, so keep chunk #0 brief
                 plain_chunk = strip_html_tags(chunk) if eff_pm == "html" else chunk
-                typing_sec = min(3.0, max(0.7, len(plain_chunk) * 0.025 + random.uniform(0.25, 0.75)))
+                if idx == 0:
+                    typing_sec = min(0.7, max(0.2, len(plain_chunk) * 0.006 + random.uniform(0.1, 0.25)))
+                else:
+                    typing_sec = min(1.3, max(0.4, len(plain_chunk) * 0.012 + random.uniform(0.15, 0.4)))
                 try:
                     async with client.action(chat_id, "typing"):
                         await asyncio.sleep(typing_sec)
                 except Exception:
-                    await asyncio.sleep(min(1.2, typing_sec))
+                    await asyncio.sleep(min(0.8, typing_sec))
 
                 # Keep burst chunks 2..N inside the same Telegram Forum Topic!
                 fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
@@ -854,7 +857,7 @@ class AntiBanSender:
                     },
                 )
                 if idx + 1 < len(parts):
-                    await asyncio.sleep(random.uniform(0.35, 0.9))
+                    await asyncio.sleep(random.uniform(0.2, 0.45))
         return receipts if return_receipts else sent_ids
 
     async def send_file_safe(
@@ -870,6 +873,8 @@ class AntiBanSender:
         attributes: Optional[list] = None,
         allow_tg_links: bool = True,
         thread_id: int = 0,
+        nosound_video: bool = False,
+        supports_streaming: bool = False,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
@@ -894,6 +899,10 @@ class AntiBanSender:
                 kw = dict(caption=caption, reply_to=rt, voice_note=voice_note, parse_mode=cap_pm)
                 if attributes is not None:
                     kw["attributes"] = attributes
+                if nosound_video:
+                    kw["nosound_video"] = True
+                if supports_streaming:
+                    kw["supports_streaming"] = True
                 return await client.send_file(chat_id, file_obj, **kw)
             return _do
 
@@ -903,7 +912,7 @@ class AntiBanSender:
             await self._wait_rate_limit(chat_id)
             try:
                 async with client.action(chat_id, action):
-                    await asyncio.sleep(random.uniform(0.5, 1.1))
+                    await asyncio.sleep(random.uniform(0.2, 0.45))
             except Exception:
                 pass
             try:

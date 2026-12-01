@@ -462,14 +462,23 @@ class SlavikSandboxAPI:
         """Send an image from /workspace to the current chat."""
         return _rpc_call("send_photo", path=str(path), caption=str(caption))
 
-    def send_file(self, path: str, caption: str = "", voice_note: bool = False, filename: str = "") -> dict[str, Any]:
-        """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat."""
+    def send_file(
+        self,
+        path: str,
+        caption: str = "",
+        voice_note: bool = False,
+        filename: str = "",
+        as_gif: bool = False,
+    ) -> dict[str, Any]:
+        """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat.
+        Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF."""
         return _rpc_call(
             "send_file",
             path=str(path),
             caption=str(caption),
             voice_note=bool(voice_note),
             filename=str(filename or ""),
+            as_gif=bool(as_gif),
         )
 
     def send_voice(
@@ -620,7 +629,7 @@ class SlavikSandboxAPI:
         sender: str = "",
         topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Fetch up to 5000 messages directly from Telegram (supports offset_id, min_id, reverse=True from #1, sender, topic_ids)."""
+        """Fetch up to 15000 messages directly from Telegram (supports offset_id, min_id, reverse=True from #1, sender, topic_ids)."""
         return _rpc_call(
             "chat_recent",
             limit=int(limit),
@@ -661,7 +670,7 @@ class SlavikSandboxAPI:
         sender: str = "",
         topic_ids: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
-        """Fetch up to 5000 real Telegram messages for a period or arbitrary date_from..date_to range (UTC+5; supports topic_ids)."""
+        """Fetch up to 15000 messages for a period or arbitrary date_from..date_to range (UTC+5; uses instant local DB fast-path when covered, else Telegram API)."""
         return _rpc_call(
             "chat_history_by_date",
             period=str(period or ""),
@@ -1495,7 +1504,7 @@ class SlavikSandboxAPI:
         methods = [
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
-            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='', filename='') / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
+            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
             "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",

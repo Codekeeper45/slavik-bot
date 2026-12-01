@@ -669,6 +669,66 @@ class Database:
         rows.reverse()
         return rows
 
+    async def get_local_messages_range(
+        self,
+        chat_id: int,
+        start_ts: float,
+        end_ts: Optional[float] = None,
+        limit: int = 15000,
+        thread_id: int = 0,
+    ) -> tuple[Optional[float], Optional[float], list[dict[str, Any]]]:
+        """Fast local SQLite lookup for a date range. Returns (min_ts, max_ts, chronological_rows).
+        If local history doesn't start at or before start_ts, returns (min_ts, max_ts, []) without scanning rows."""
+        cid = int(chat_id)
+        tid = int(thread_id or 0)
+        if tid > 0:
+            cur = await self.conn.execute(
+                "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM messages WHERE chat_id = ? AND thread_id = ?",
+                (cid, tid),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM messages WHERE chat_id = ?",
+                (cid,),
+            )
+        bounds = await cur.fetchone()
+        if not bounds or bounds["min_ts"] is None or bounds["max_ts"] is None:
+            return None, None, []
+        min_ts = float(bounds["min_ts"])
+        max_ts = float(bounds["max_ts"])
+        if min_ts > float(start_ts):
+            return min_ts, max_ts, []
+        lim = max(1, min(15000, int(limit or 2000)))
+        clauses = ["chat_id = ?", "ts >= ?"]
+        params: list[Any] = [cid, float(start_ts)]
+        if tid > 0:
+            clauses.append("thread_id = ?")
+            params.append(tid)
+        if end_ts is not None:
+            clauses.append("ts < ?")
+            params.append(float(end_ts))
+        params.append(lim)
+        rcur = await self.conn.execute(
+            f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY ts DESC, msg_id DESC LIMIT ?",
+            params,
+        )
+        rows = [dict(r) for r in await rcur.fetchall()]
+        rows.reverse()
+        return min_ts, max_ts, rows
+
+    async def get_chat_senders_cache(self, chat_id: int) -> dict[int, tuple[str, str]]:
+        """Pre-seed (sender_name, sender_username) cache for a chat to skip redundant Telethon get_sender RPCs."""
+        cur = await self.conn.execute(
+            "SELECT sender_id, sender_name, sender_username FROM messages "
+            "WHERE chat_id = ? AND sender_id > 0 AND sender_name != '' "
+            "GROUP BY sender_id",
+            (int(chat_id),),
+        )
+        out: dict[int, tuple[str, str]] = {}
+        for r in await cur.fetchall():
+            out[int(r["sender_id"])] = (str(r["sender_name"] or ""), str(r["sender_username"] or ""))
+        return out
+
     async def get_message_by_id(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
