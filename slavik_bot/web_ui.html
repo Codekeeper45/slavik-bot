@@ -458,10 +458,10 @@ code {
   text-wrap: pretty;
 }
 
-/* ---- KPI Strip (Soft tonal cells, clean tabular figures) ---- */
+/* ---- KPI Strip (Symmetrical 3x2 grid on desktop, zero orphans) ---- */
 .ax-kpi-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
   margin-bottom: 24px;
 }
@@ -712,7 +712,7 @@ code {
 .num-sq-inp {
   field-sizing: content;
   width: auto;
-  min-inline-size: 2ch;
+  min-inline-size: 1.5ch;
   max-inline-size: 7.5ch;
   border: none;
   background: transparent;
@@ -722,7 +722,7 @@ code {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-align: center;
-  padding: 0;
+  padding: 0 2px;
   margin: 0;
   outline: none;
   -moz-appearance: textfield;
@@ -1182,20 +1182,31 @@ code {
 .ax-subpanel { display: none; }
 .ax-subpanel.active { display: block; }
 
-/* ---- Editable Subscription Tiers Cube Grid ---- */
+/* ---- Editable Subscription Tiers Cube Grid (5-up on desktop, zero orphans) ---- */
 .tiers-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .tier-cube {
   background: var(--bg);
   border-radius: 16px;
-  padding: 16px;
+  padding: 14px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tier-cube .num-row {
+  padding: 6px 8px 6px 10px;
+  gap: 6px;
+  min-height: 40px;
+}
+
+.tier-cube .num-row-lbl {
+  font-size: 13px;
 }
 
 .tier-cube-head {
@@ -1450,12 +1461,18 @@ dialog.ax-dialog::backdrop {
 }
 .ax-drawer-scrim.open { display: block; }
 
+@media (max-width: 1220px) {
+  .tiers-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 @media (max-width: 1120px) {
   .chats-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 900px) {
   .ax-shell { grid-template-columns: 1fr; }
+  .ax-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tiers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ax-sidebar {
     position: fixed;
     left: 0;
@@ -1476,6 +1493,9 @@ dialog.ax-dialog::backdrop {
 }
 
 @media (max-width: 560px) {
+  .ax-kpi-strip { grid-template-columns: 1fr; }
+  .tiers-grid { grid-template-columns: 1fr; }
+  .ax-page-title { font-size: 17.5px; }
   .chat-switch-grid { grid-template-columns: 1fr; }
   .reply-mode-pills { grid-template-columns: 1fr; }
   .ax-btn-label { display: none; }
@@ -1595,10 +1615,10 @@ dialog.ax-dialog::backdrop {
   <div class="ax-workspace">
     <header class="ax-topbar">
       <div class="ax-topbar-left">
-        <button type="button" class="ax-btn ghost icon-only ax-mobile-menu-btn" aria-label="Открыть меню" onclick="toggleMobileNav(true)">
+        <button type="button" id="mobileMenuBtn" class="ax-btn ghost icon-only ax-mobile-menu-btn" aria-label="Открыть меню" onclick="toggleMobileNav(true)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
         </button>
-        <h1 class="ax-page-title" id="topbarTitle">Обзор и диагностика кэша</h1>
+        <h1 class="ax-page-title" id="topbarTitle">Обзор и кэш</h1>
       </div>
 
       <div class="ax-topbar-actions">
@@ -1850,15 +1870,15 @@ dialog.ax-dialog::backdrop {
       <!-- UNIFIED MEMORY 3.0 WORKSPACE -->
       <section id="tab-memory" class="ax-tab-panel mem-surface">
         <div class="mem-toolbar">
-          <div class="mem-toolbar-left">
-            <label for="memChatSelect" class="lbl" style="margin:0;white-space:nowrap">Чат памяти</label>
-            <select id="memChatSelect" class="sel mem-chat-sel"></select>
-            <span id="memPolicyBadge" class="badge accent mono">mode: —</span>
-          </div>
-          <div class="row">
-            <span id="memViewSub" class="muted" style="max-width:460px"></span>
+          <div class="mem-toolbar-top">
+            <div class="mem-toolbar-left">
+              <label for="memChatSelect" class="lbl" style="margin:0;white-space:nowrap">Чат памяти</label>
+              <select id="memChatSelect" class="sel mem-chat-sel"></select>
+              <span id="memPolicyBadge" class="badge accent mono">mode: —</span>
+            </div>
             <button type="button" id="memRefreshBtn" class="btn sm">Обновить</button>
           </div>
+          <div id="memViewSub" class="muted mem-toolbar-sub"></div>
         </div>
         <div id="memViewRoot" class="view-root"></div>
       </section>
@@ -2351,7 +2371,7 @@ let SB_HIST = [];
 const TIER_KEYS = ['free', 'plus', 'pro', 'pro10', 'max'];
 
 const TAB_TITLES = {
-  dash: 'Обзор и диагностика кэша',
+  dash: 'Обзор и кэш',
   jobs: 'Арт-задания, REPL и скиллы',
   mem_workbench: 'Память 3.0 · Recall Workbench',
   mem_participants: 'Память 3.0 · Участники 360°',

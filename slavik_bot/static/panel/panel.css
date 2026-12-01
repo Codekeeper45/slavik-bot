@@ -46,16 +46,22 @@
 /* Shared Chat Context Toolbar */
 .mem-surface .mem-toolbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-  padding: 14px 20px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 20px;
   margin-bottom: 20px;
   background: var(--mem-card);
   border: none;
   border-radius: var(--mem-radius);
   box-shadow: var(--mem-shadow);
+}
+
+.mem-surface .mem-toolbar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .mem-surface .mem-toolbar-left {
@@ -64,6 +70,55 @@
   gap: 12px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.mem-surface .mem-toolbar-sub {
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.mem-surface .card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.mem-surface .seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: var(--mem-radius-sm);
+  background: var(--mem-tile);
+  flex-wrap: wrap;
+}
+
+.mem-surface .seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--mem-muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  min-height: 32px;
+  padding: 0 13px;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition-property: background-color, color, box-shadow;
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mem-surface .seg-btn:hover { color: var(--mem-text); }
+.mem-surface .seg-btn.active {
+  background: var(--mem-card);
+  color: var(--mem-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .mem-surface .mem-chat-sel {
