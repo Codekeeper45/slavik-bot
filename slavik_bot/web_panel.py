@@ -270,6 +270,31 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def index():
         return HTMLResponse(UI_PATH.read_text(encoding="utf-8"))
 
+    @app.get("/panel", response_class=HTMLResponse)
+    async def panel_v2():
+        p_idx = Path(__file__).resolve().parent / "static" / "panel" / "index.html"
+        if not p_idx.is_file():
+            raise HTTPException(status_code=404, detail="Panel 2.0 assets not installed")
+        return HTMLResponse(p_idx.read_text(encoding="utf-8"))
+
+    # Mount modular /api/v2 routers (Single Authority via MemoryEngine & PanelContext)
+    from .panel import register_panel_v2
+    from .panel.deps import PanelContext, verify_same_origin
+
+    def require_auth_v2(request: Request) -> None:
+        require_auth(request)
+        verify_same_origin(request)
+
+    pctx = PanelContext(
+        settings=settings,
+        db=db,
+        llm=llm,
+        bot=bot,
+        memory_engine=getattr(bot, "memory_engine", None),
+        ref_engine=getattr(bot, "ref_engine", None),
+    )
+    register_panel_v2(app, pctx, require_auth_v2)
+
     @app.post("/api/login")
     async def login(req: LoginReq, request: Request, response: Response):
         ip = _client_ip(request)

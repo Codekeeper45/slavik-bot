@@ -62,6 +62,7 @@ from .games import ChatGameManager
 from .llm import LLMClient
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines
+from .prompt_assembler import assemble_chat_messages
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
@@ -2112,8 +2113,8 @@ class SlavikUserbot:
             experiences=experiences,
             rendered_exp_ids=(rendered_exp_ids := []),
         )
-        if rendered_exp_ids:
-            self._spawn_bg(self.db.touch_experience_recalled(rendered_exp_ids))
+        # v5.1: Do NOT credit experience recall counters merely on prompt injection (verified-use only!).
+        _ = rendered_exp_ids
 
         reply_block = ""
         if reply_to_id:
@@ -2185,20 +2186,25 @@ class SlavikUserbot:
             pass
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
-        messages, _ = build_multiturn_messages(
+        assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
-            recent=recent,
+            recent_msgs=recent,
             sender_name=sender_name,
             msg_id=msg_id,
             trigger_text=trigger_text,
             reply_block=reply_block,
             skill_block=skill_block,
-            owner_id=self.settings.owner_id,
+            owner_id=int(self.settings.owner_id or 0),
             extra_reply_targets=extra_reply_targets,
             char_budget=self.settings.live_context_char_budget,
-            live_tail_count=28,
+            tail_count=28,
+            stable_world_block="",
         )
+        messages = assembled.messages
+        tctx.ledger.turn_id = turn_id
+        tctx.ledger.prefix_hash = assembled.prefix_hash
+        tctx.ledger.dynamic_hash = assembled.dynamic_hash
 
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
@@ -2320,15 +2326,15 @@ class SlavikUserbot:
                     reasoning_effort=effort,
                     max_tokens=6144,
                     session_key=f"chat_{chat_id}",
-                    allow_empty=bool(
-                        tctx.sent_voice_in_turn
-                        or tctx.sent_media_in_turn
-                        or tctx.replied_in_turn
-                        or tctx.sent_texts_in_turn
-                        or (
+                    allow_empty=tctx.ledger.has_user_facing_action(
+                        sent_voice=bool(tctx.sent_voice_in_turn),
+                        sent_media=bool(tctx.sent_media_in_turn),
+                        replied=bool(tctx.replied_in_turn),
+                        sent_texts=bool(tctx.sent_texts_in_turn),
+                        progress_art=bool(
                             tctx.progress_sent_in_turn
                             and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names)
-                        )
+                        ),
                     ),
                 )
                 used_model = res.get("model") or model
@@ -2352,7 +2358,9 @@ class SlavikUserbot:
                         "step": step + 1,
                         "model": used_model,
                         "prompt_tokens": res["prompt_tokens"],
-                        "cached_tokens": res.get("cached_tokens", 0),
+                        "cached_tokens": res.get("cached_tokens_opt") if res.get("cached_tokens_reported") else None,
+                        "cached_tokens_reported": bool(res.get("cached_tokens_reported", False)),
+                        "prefix_hash": tctx.ledger.prefix_hash,
                         "completion_tokens": res["completion_tokens"],
                         "tool_calls": [((tc.get("function") or {}).get("name", "")) for tc in tcalls],
                         "content_len": len(res.get("content") or ""),
@@ -2589,11 +2597,8 @@ class SlavikUserbot:
                         tctx.tool_results[rk] = store_full
                         tool_msg_handles[msg_idx] = rk
                     _rem_turn = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
-                    if fn == "python_repl" and not tctx.sent_media_in_turn and 0 < _rem_turn <= 65.0:
-                        out_s = (
-                            out_s
-                            + f"\n[⏱ До лимита времени хода осталось ~{int(_rem_turn)}с — если файл/график/гифка уже готовы, отправь их прямо сейчас через send_file/send_photo!]"
-                        )
+                    if fn == "python_repl" and _rem_turn > 0:
+                        out_s = out_s + f"\n[turn_meta: step={step + 1}/{max_steps}, remaining_sec={int(_rem_turn)}]"
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9: No robotic auto_heartbeat — Slavik decides naturally when to call chat_update.
             self.diag.record_ok()
@@ -2890,28 +2895,33 @@ class SlavikUserbot:
     @staticmethod
     def _polish_slavik_voice(text: str) -> str:
         """HuntYourMind voice hygiene on casual Slavik replies:
-        - Strips stray trailing '))' / ')))' smilies (keeps balanced '(готово)' / URLs intact)
-        - Softens overused AI em-dash ' — ' spam inside short casual bubbles (leaves code blocks & long reports untouched)."""
+        - Strips stray trailing '))' / ')))' smilies (keeps balanced '(готово)', quotes & URLs intact)
+        - Softens overused AI em-dash ' — ' spam inside short casual bubbles (leaves code blocks, quotes & long reports untouched)."""
         s = (text or "").strip()
         if not s or "```" in s or len(s) > 520:
             return s
+        # Protect quoted spans («...», "...", [quote: ...]) from any punctuation/dash rewriting!
+        _quote_re = re.compile(r"(\[quote:[^\]]+\]|«[^»]{1,240}»|\"[^\"]{1,240}\")")
         segs = s.split("||")
         out_segs: list[str] = []
         for seg in segs:
             p = seg.strip()
             if not p:
                 continue
-            # Remove stray '))' / ')))' smilies (only when unmatched ')' outnumber '(' so balanced '(a (b))' & '(готово)' stay intact)
+            saved_quotes: list[str] = []
+            def _stash_q(m: re.Match[str]) -> str:
+                saved_quotes.append(m.group(0))
+                return f"\x00Q{len(saved_quotes) - 1}\x00"
+            p = _quote_re.sub(_stash_q, p)
             if p.count(")") > p.count("("):
                 p = re.sub(r"\s*\){2,}(?=\s|$|[.,!?])", "", p)
-            # Soften AI em-dash ' — ' overuse inside short casual bubbles (skip bullet/numbered lists)
             if len(p) <= 260 and not re.search(r"(?m)^\s*(?:•|\d+\.|\-|\*)\s+", p):
-                # Convert artificial AI opener pause like 'Ахаха — ...' or 'Ну да — ...' to comma
                 p = re.sub(r"^((?:А?хаха+|Та\s+(?:не|да|ладно|окей)|Ну\s+(?:да|ок|окей|ладно)|Ого|Ага|Короче))\s+—\s+", r"\1, ", p)
-                # If still has em-dashes in casual banter, keep at most 0..1 natural dash, replace extra with comma
                 if p.count(" — ") >= 2:
                     first_i = p.find(" — ")
                     p = p[: first_i + 3] + p[first_i + 3 :].replace(" — ", ", ")
+            for qi, qv in enumerate(saved_quotes):
+                p = p.replace(f"\x00Q{qi}\x00", qv)
             out_segs.append(p.strip())
         return " || ".join(out_segs) if out_segs else s
 

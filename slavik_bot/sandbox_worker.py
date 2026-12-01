@@ -803,28 +803,277 @@ class SlavikSandboxAPI:
             out.append(f"{p.relative_to(base) if base.is_dir() else p.name}  ({human})")
         return out
 
-    def show(self, fig_or_path: Any = None, caption: str = "", filename: str = "", path: str = "") -> dict[str, Any]:
-        """Send a picture to the chat in one call: current matplotlib figure (default), a Figure,
-        a PIL.Image or a /workspace path. (Prefer fig.savefig + inspect_image + send_photo for multi-panel dashboards!)"""
-        target = fig_or_path
-        name = filename or path or f"show_{uuid.uuid4().hex[:6]}.png"
+    def save_image(self, fig_or_img: Any = None, filename: str = "", dpi: int = 150) -> dict[str, Any]:
+        """Save a matplotlib Figure, PIL.Image, or numpy ndarray strictly LOCALLY into /workspace (NEVER sends to Telegram)."""
+        target = fig_or_img
+        name = filename or f"_preview_{uuid.uuid4().hex[:6]}.png"
         dest = WORKSPACE / Path(name).name
         if target is None or (hasattr(target, "savefig") and callable(target.savefig)):
-            import matplotlib.pyplot as plt  # lazy: heavy import
+            import matplotlib.pyplot as plt
 
             fig = target if target is not None else plt.gcf()
-            fig.savefig(dest, dpi=130, bbox_inches="tight")
+            fig.savefig(dest, dpi=int(dpi), bbox_inches="tight")
             plt.close(fig)
-        elif hasattr(target, "save") and callable(target.save):  # PIL.Image
+        elif hasattr(target, "save") and callable(target.save):
             img = target
             if getattr(img, "mode", "RGB") not in ("RGB", "RGBA", "L"):
                 img = img.convert("RGBA")
             img.save(dest, format="PNG")
+        elif hasattr(target, "ndim") and hasattr(target, "dtype"):
+            from PIL import Image
+            import numpy as np
+
+            arr = np.asarray(target)
+            if arr.dtype != np.uint8:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
+            Image.fromarray(arr).save(dest, format="PNG")
         else:
-            dest = Path(str(target))
-            if not dest.is_absolute():
-                dest = WORKSPACE / dest
-        return self.send_photo(str(dest), caption=caption)
+            src = Path(str(target))
+            dest = src if src.is_absolute() else (WORKSPACE / src)
+        size = [0, 0]
+        try:
+            from PIL import Image
+
+            with Image.open(dest) as _im:
+                size = [int(_im.width), int(_im.height)]
+        except Exception:
+            pass
+        return {
+            "ok": dest.is_file(),
+            "saved_path": str(dest),
+            "size": size,
+            "sent_to_chat": False,
+            "hint": "Сохранено локально (НЕ отправлено в чат). Проверь через inspect_image(path, q) или отправь явно через send_photo(path, caption=...).",
+        }
+
+    def show(self, fig_or_path: Any = None, caption: str = "", filename: str = "", path: str = "") -> dict[str, Any]:
+        """LOCAL-ONLY preview save (v5.1 Zero-Hidden-Auto-Send): saves image/figure to /workspace and NEVER posts to Telegram.
+        To inspect locally use inspect_image(path, question). To deliver to Telegram call send_photo(path, caption=...) explicitly."""
+        return self.save_image(fig_or_path, filename=filename or path)
+
+    def ocr_boxes(
+        self,
+        img_or_path: Any,
+        lang: str = "rus+eng",
+        min_conf: int = 25,
+        psm: int = 6,
+    ) -> dict[str, Any]:
+        """Run local Tesseract OCR on an image (PIL.Image, ndarray, or /workspace path) and return exact word bounding boxes."""
+        from PIL import Image
+        import pytesseract
+
+        if hasattr(img_or_path, "save") and callable(img_or_path.save):
+            im = img_or_path
+        elif hasattr(img_or_path, "ndim"):
+            im = Image.fromarray(img_or_path)
+        else:
+            p = Path(str(img_or_path))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            im = Image.open(p)
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        cfg = f"--psm {int(psm)}"
+        data = pytesseract.image_to_data(im, lang=str(lang), config=cfg, output_type=pytesseract.Output.DICT)
+        words: list[dict[str, Any]] = []
+        n = len(data.get("text") or [])
+        for i in range(n):
+            txt = str(data["text"][i] or "").strip()
+            try:
+                conf = float(data["conf"][i])
+            except Exception:
+                conf = -1.0
+            if not txt or conf < float(min_conf):
+                continue
+            words.append({
+                "text": txt,
+                "x": int(data["left"][i]),
+                "y": int(data["top"][i]),
+                "w": int(data["width"][i]),
+                "h": int(data["height"][i]),
+                "conf": round(conf, 1),
+                "line": (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i])),
+            })
+        full_text = " ".join(w["text"] for w in words)
+        return {"ok": True, "size": [im.width, im.height], "word_count": len(words), "text": full_text, "words": words}
+
+    def draw_grid(self, img_or_path: Any, step: int = 50, out_path: str = "") -> str:
+        """Draw a labeled pixel coordinate grid on a copy of an image for exact visual inspection (local-only)."""
+        from PIL import Image, ImageDraw
+
+        if hasattr(img_or_path, "save") and callable(img_or_path.save):
+            im = img_or_path.convert("RGB").copy()
+        else:
+            p = Path(str(img_or_path))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            im = Image.open(p).convert("RGB")
+        draw = ImageDraw.Draw(im)
+        st = max(20, int(step))
+        w, h = im.size
+        for x in range(0, w, st):
+            draw.line([(x, 0), (x, h)], fill=(255, 0, 80), width=1)
+            draw.rectangle([(x + 1, 1), (x + 34, 14)], fill=(255, 255, 255))
+            draw.text((x + 2, 2), str(x), fill=(200, 0, 50))
+        for y in range(0, h, st):
+            draw.line([(0, y), (w, y)], fill=(0, 120, 255), width=1)
+            draw.rectangle([(1, y + 1), (36, y + 14)], fill=(255, 255, 255))
+            draw.text((2, y + 2), str(y), fill=(0, 80, 220))
+        dest = Path(out_path) if out_path else (WORKSPACE / f"_grid_{uuid.uuid4().hex[:6]}.png")
+        if not dest.is_absolute():
+            dest = WORKSPACE / dest
+        im.save(dest, format="PNG")
+        return str(dest)
+
+    def find_fonts(self, query: str = "", style: str = "", cyrillic: bool = True) -> list[dict[str, Any]]:
+        """Discover installed .ttf/.otf fonts in the sandbox, optionally filtering by query, style (serif/sans/mono/bold), and Cyrillic support."""
+        import glob as _glob
+        from fontTools.ttLib import TTFont
+
+        paths = sorted(set(
+            _glob.glob("/usr/share/fonts/**/*.tt*", recursive=True)
+            + _glob.glob("/usr/share/fonts/**/*.otf", recursive=True)
+        ))
+        ql = (query or "").strip().lower()
+        sl = (style or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        cyr_probe = [ord("А"), ord("я"), ord("Ж"), ord("щ")]
+        for fp in paths:
+            fn = Path(fp).name
+            low = fp.lower()
+            if ql and ql not in low:
+                continue
+            if sl and sl not in low:
+                continue
+            has_cyr = True
+            if cyrillic:
+                try:
+                    if fp.lower().endswith(".ttc"):
+                        tt = TTFont(fp, fontNumber=0, lazy=True)
+                    else:
+                        tt = TTFont(fp, lazy=True)
+                    cmap = tt.getBestCmap() or {}
+                    has_cyr = all(cp in cmap for cp in cyr_probe)
+                    tt.close()
+                except Exception:
+                    has_cyr = False
+                if not has_cyr:
+                    continue
+            out.append({"name": fn, "path": fp, "cyrillic": has_cyr})
+        return out
+
+    def inpaint_region(
+        self,
+        img_or_path: Any,
+        boxes: list[tuple[int, int, int, int]],
+        radius: int = 3,
+        method: str = "telea",
+        pad: int = 2,
+        out_path: str = "",
+    ) -> str:
+        """Seamlessly remove text/objects inside (x, y, w, h) boxes using OpenCV cv2.inpaint, preserving background texture/gradient."""
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        if hasattr(img_or_path, "save") and callable(img_or_path.save):
+            rgb = np.array(img_or_path.convert("RGB"))
+        else:
+            p = Path(str(img_or_path))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            rgb = np.array(Image.open(p).convert("RGB"))
+        h, w = rgb.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        for box in boxes or []:
+            bx, by, bw, bh = [int(v) for v in box]
+            x1 = max(0, bx - int(pad))
+            y1 = max(0, by - int(pad))
+            x2 = min(w, bx + bw + int(pad))
+            y2 = min(h, by + bh + int(pad))
+            mask[y1:y2, x1:x2] = 255
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        flag = cv2.INPAINT_NS if str(method).lower() == "ns" else cv2.INPAINT_TELEA
+        res_bgr = cv2.inpaint(bgr, mask, float(radius), flag)
+        res_rgb = cv2.cvtColor(res_bgr, cv2.COLOR_BGR2RGB)
+        dest = Path(out_path) if out_path else (WORKSPACE / f"_inpaint_{uuid.uuid4().hex[:6]}.png")
+        if not dest.is_absolute():
+            dest = WORKSPACE / dest
+        Image.fromarray(res_rgb).save(dest, format="PNG")
+        return str(dest)
+
+    def make_contact_sheet(
+        self,
+        paths: list[str],
+        cols: int = 3,
+        thumb_size: int = 420,
+        out_path: str = "",
+    ) -> str:
+        """Stitch up to 9 local images into a numbered [1..N] contact sheet for 1-call inspect_image() verification."""
+        from PIL import Image, ImageDraw, ImageOps
+
+        imgs: list[tuple[int, Any]] = []
+        for idx, raw_p in enumerate((paths or [])[:9], 1):
+            p = Path(str(raw_p))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            if not p.is_file():
+                continue
+            try:
+                im = Image.open(p).convert("RGB")
+                im = ImageOps.contain(im, (int(thumb_size), int(thumb_size)))
+                imgs.append((idx, im))
+            except Exception:
+                continue
+        if not imgs:
+            raise ValueError("No readable images for contact sheet")
+        c = max(1, min(int(cols), len(imgs)))
+        r = (len(imgs) + c - 1) // c
+        cell = int(thumb_size) + 24
+        sheet = Image.new("RGB", (c * cell, r * cell), (24, 24, 28))
+        draw = ImageDraw.Draw(sheet)
+        for pos, (num, im) in enumerate(imgs):
+            gx = (pos % c) * cell + (cell - im.width) // 2
+            gy = (pos // c) * cell + (cell - im.height) // 2
+            sheet.paste(im, (gx, gy))
+            bx, by = (pos % c) * cell + 6, (pos // c) * cell + 6
+            draw.rectangle([(bx, by), (bx + 44, by + 26)], fill=(255, 220, 0))
+            draw.text((bx + 10, by + 7), f"[{num}]", fill=(0, 0, 0))
+        dest = Path(out_path) if out_path else (WORKSPACE / f"_sheet_{uuid.uuid4().hex[:6]}.png")
+        if not dest.is_absolute():
+            dest = WORKSPACE / dest
+        sheet.save(dest, format="PNG")
+        return str(dest)
+
+    def list_chat_sticker_packs(self, limit: int = 40) -> list[dict[str, Any]]:
+        """List sticker packs used in THIS chat (from recent messages & media vault) with short_names and counts."""
+        return _rpc_call("list_chat_sticker_packs", limit=int(limit))
+
+    def download_sticker_pack(self, short_name: str, limit: int = 60, out_dir: str = "") -> dict[str, Any]:
+        """Download stickers from a Telegram sticker pack into /workspace/<out_dir> as PNG/WebP for local OCR/visual inspection."""
+        return _rpc_call("download_sticker_pack", short_name=str(short_name), limit=int(limit), out_dir=str(out_dir))
+
+    def env_info(self) -> dict[str, Any]:
+        """Inspect installed Python libraries, CLI tools, Cyrillic fonts, and workspace files in one call."""
+        import importlib.util
+        import shutil
+
+        pkgs = [
+            "PIL", "numpy", "cv2", "scipy", "skimage", "pytesseract", "matplotlib",
+            "seaborn", "pandas", "sympy", "imageio", "qrcode", "fitz", "cairosvg",
+            "reportlab", "weasyprint", "pydub", "soundfile", "openpyxl", "docx",
+            "xlsxwriter", "lxml", "bs4", "fontTools",
+        ]
+        bins = ["ffmpeg", "ffprobe", "tesseract", "convert", "magick", "pdftoppm", "rsvg-convert", "gifsicle", "optipng", "pngquant", "fc-list"]
+        fonts = self.find_fonts(cyrillic=True)
+        return {
+            "python_packages": [p for p in pkgs if importlib.util.find_spec(p)],
+            "cli_tools": [b for b in bins if shutil.which(b)],
+            "cyrillic_fonts_count": len(fonts),
+            "sample_cyrillic_fonts": [f["name"] for f in fonts[:24]],
+            "workspace_files": _workspace_listing()[:30],
+            "limits": {"ram_mb": 1024, "cpus": 2, "network": "offline (use RPC web_*/fetch_file for web)", "max_rpc_per_exec": 50},
+        }
 
     def make_sticker_webp(
         self,
@@ -1087,45 +1336,54 @@ class SlavikSandboxAPI:
         avail = ", ".join(s["name"] for s in self.list_skills())
         return f"Скилл '{name}' не найден. Доступны: {avail}"
 
-    def help_api(self) -> str:
+    def help_api(self, topic: str = "") -> str:
+        """Inspect available sandbox helpers. Pass a function name or keyword (e.g. help_api('ocr_boxes') or help_api('font')) for exact signature & docstring."""
+        import inspect as _inspect
+
+        q = str(topic or "").strip().lower()
+        if q:
+            matches: list[str] = []
+            for name in sorted(dir(self)):
+                if name.startswith("_"):
+                    continue
+                fn = getattr(self, name, None)
+                if not callable(fn):
+                    continue
+                doc = (_inspect.getdoc(fn) or "").strip()
+                if q == name.lower() or q in name.lower() or q in doc.lower():
+                    try:
+                        sig = str(_inspect.signature(fn))
+                    except Exception:
+                        sig = "(...)"
+                    matches.append(f"{name}{sig}\n  {doc}")
+            if matches:
+                return "\n\n".join(matches[:12])
+            return f"Метод '{topic}' не найден. Вызови help_api() для общего списка или env_info() для списка библиотек/шрифтов."
         methods = [
+            "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
+            "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
+            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
+            "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
+            "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
+            "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",
+            "find_fonts(query='', style='', cyrillic=True) -> поиск установленных кириллических шрифтов (Liberation/Noto/PT/Roboto/DejaVu/Anton)!",
+            "draw_grid(img_or_path, step=50) -> координатная сетка · make_contact_sheet(paths, cols=3) -> пронумерованный лист [1..9] для 1-шаговой проверки.",
+            "inspect_image(path_or_msg_id, question=...) / vision(path_or_msg_id, question=...) -> визуальный осмотр картинки из /workspace или #msg_id прямо из Python!",
+            "env_info() -> все установленные Python-библиотеки (cv2, PIL, scipy, skimage, pytesseract, fitz, cairosvg, weasyprint, pydub, reportlab, pandas, seaborn...), CLI-утилиты и шрифты.",
             "=== AI & Web (SSRF-safe) ===",
-            "generate_image(prompt, refs=None, use_prompt_master=True) / vision(path_or_msg_id, question=...) / inspect_image(path_or_msg_id, question=...) / llm(prompt, model='')",
-            "clean_plot_label(name, max_len=32) — чистит ники от эмодзи/Zalgo перед matplotlib, чтобы не было квадратиков □",
-            "transcribe_audio(path_or_msg_id)",
-            "web_search(query, topic='general'|'news'|'finance', time_range='', max_results=5, search_depth='basic'|'advanced', include_domains=None, exclude_domains=None, include_raw_content=False)",
-            "web_extract(urls, extract_depth='basic'|'advanced', format='markdown') / web_crawl(url, instructions='', max_depth=2, limit=8) / web_map(url, instructions='', max_depth=2, limit=40)",
-            "tavily_api(endpoint, payload) / tavily.search(...) / tavily.extract(...) / tavily.crawl(...) / tavily.map(...) — прямой доступ к Tavily Web Search API (сырой JSON!)",
-            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / send_web_image(url, caption='', save_to_vault=False) / save_web_image(url, title) / web_digest_link(url, focus='')",
-            "fetch_url(url) / fetch_file(url, filename='') -> '/workspace/...' (до 15 МБ)",
-            "=== Полное чтение текущего чата (только CHAT_ID, вся история от #1 до сейчас!) ===",
-            "chat_topics(limit=40) — разделы (топики) сверхгруппы-форума; передавай topic_ids=[...]|'all' во все функции ниже!",
-            "chat_oldest(limit=30, after_id=0, sender='', topic_ids=None) / chat_read_history(mode='oldest'|'latest'|'range', ..., topic_ids=None) — чтение от #1 или диапазона",
-            "chat_recent(limit=200, offset_id=0, min_id=0, reverse=False, sender='', topic_ids=None) — до 5000 сообщений!",
-            "chat_history_by_date(period='', date_from='', date_to='', max_messages=2000, offset_id=0, reverse=False, sender='', topic_ids=None) — до 5000 сообщений за любые даты (UTC+5)",
-            "chat_get_message(msg_id) / chat_pinned(limit=10) / chat_info() / chat_members(query='', limit=50, admins_only=False) / chat_admins() / get_user_info(target) / find_chat_references(query, sender='', topic_ids=None)",
-            "chat_search(query='', queries=None, sender='', media_filter='all', limit=100, before_id=0, min_id=0, reverse=False, deep=False, topic_ids=None) [до 2000!] / chat_context(msg_id, before=8, after=8) / chat_semantic_search(query, limit=600, topic_ids=None) / hybrid_search(query, kinds=None, limit=10, topic_ids=None)",
-            "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender')",
-            "=== Действия, стикеры, GIF-мемы и отправка в текущий чат (лимит ≤ 4 отправок за ход) ===",
-            "make_sticker_webp(src_path, out_path='/workspace/sticker.webp', caption='', circle=True, outline=True) / send_sticker_file(path)",
-            "video_to_gif(src_path, out_path='/workspace/meme.gif', start_sec=0, duration_sec=4.0, fps=12, width=420, top_text='', bottom_text='')",
-            "video_to_webm_sticker(src_path, out_path='/workspace/sticker.webm', start_sec=0, duration_sec=2.9, fps=20)",
-            "reply_to_message(text, message_id=None, target_user='', quote_text='') / send_message(text, reply_to=None, quote_text='') / send_quote(...)",
-            "edit_my_message(msg_id, text) / delete_my_message(msg_ids=None, last_n=1) / react(msg_id, emoji)",
-            "send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text)",
-            "send_poll(question, options, anonymous=False, multiple_choice=False, quiz_correct_index=None, explanation='')",
-            "send_dice(emoji='🎲') — 🎲🎯🏀⚽🎳🎰 (возвращает реальное value!)",
-            "list_stickers(query='', limit=25) / send_sticker(doc_id)",
-            "Графики: fig.savefig('/workspace/chart.png') -> inspect_image('/workspace/chart.png') -> send_photo('/workspace/chart.png', caption='') · clean_plot_label(name)",
-            "Офис/данные уже установлены (НЕ запускай pip install!): openpyxl, python-docx (import docx), xlsxwriter, pandas, matplotlib, PIL, numpy",
-            "Все хелперы (read_skill, chat_recent, clean_plot_label, send_file...) УЖЕ в глобальном namespace — НЕ пиши 'import read_skill'!",
-            "=== Память, Дворец Памяти, Скиллы, Хэндлы и Agenda ===",
-            "save_media(msg_id_or_path, title, tags='', note='') / list_media(query='') / send_saved_media(media_id, caption='')",
-            "remember_user(target, fact) / get_dossier(target) / save_memory(title, content, ...) / search_memory(query)",
-            "search_palace(query='', limit=10) / save_palace(hall, quote, room='general', keywords='', salience=6)",
-            "schedule_followup(about, delay_minutes=60, target_user='', when='')",
-            "get_tool_result('res#N') — прочитать полный сжатый вывод прошлого инструмента · propose_skill(slug, title, description, code_recipe)",
-            "Лимиты: ~55с CPU, 512 МБ RAM, 200 МБ /workspace, до 50 RPC/запуск, до 4 отправок в чат за ход, строгая привязка к CHAT_ID.",
+            "generate_image(prompt, refs=None, use_prompt_master=True) -> возвращает локальный путь /workspace/... (НЕ шлёт сам!)",
+            "llm(prompt, model='') / transcribe_audio(path_or_msg_id) / clean_plot_label(name, max_len=32)",
+            "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
+            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='')",
+            "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
+            "chat_topics() / chat_oldest() / chat_recent(limit=200) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
+            "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
+            "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
+            "=== Память, Медиа-сейф, Скиллы и действия ===",
+            "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",
+            "reply_to_message(...) / send_message(...) / edit_my_message(...) / delete_my_message(...) / react(msg_id, emoji) / send_poll(...) / send_dice(...)",
+            "list_skills() / read_skill(name) / get_tool_result('res#N') / propose_skill(...) / help_api('имя_функции')",
+            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 50 RPC/запуск, до 4 отправок медиа за ход.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 
@@ -1320,8 +1578,10 @@ def main() -> None:
         k: ns[k]
         for k in (
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
-            "chat_search", "count_mentions", "check_my_quota", "show", "send_photo", "send_file",
-            "inspect_image", "vision", "help_api",
+            "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
+            "send_file", "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "draw_grid",
+            "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
+            "download_sticker_pack",
         )
         if k in ns
     }
