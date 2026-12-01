@@ -944,8 +944,8 @@ class SlavikSandboxAPI:
 
         qnorm = _norm(query)
         qtoks = [t for t in qnorm.split() if len(t) >= 2]
-        results: list[dict[str, Any]] = []
-        for fp in files[:150]:
+
+        def _ocr_one(fp: Path) -> dict[str, Any]:
             try:
                 r1 = self.ocr_boxes(str(fp), lang=lang, min_conf=15, psm=6, bg="white")
                 txt = str(r1.get("text") or "").strip()
@@ -954,11 +954,6 @@ class SlavikSandboxAPI:
                     txt2 = str(r2.get("text") or "").strip()
                     if len(txt2) > len(txt):
                         txt = txt2
-                if len(txt) < 4:
-                    r3 = self.ocr_boxes(str(fp), lang=lang, min_conf=10, psm=11, bg="white")
-                    txt3 = str(r3.get("text") or "").strip()
-                    if len(txt3) > len(txt):
-                        txt = txt3
             except Exception:
                 txt = ""
             hnorm = _norm(txt)
@@ -979,7 +974,11 @@ class SlavikSandboxAPI:
                     score = round(matched / float(len(qtoks)), 3)
             elif hnorm:
                 score = 0.1
-            results.append({"path": str(fp), "name": fp.name, "score": score, "ocr_text": txt[:400]})
+            return {"path": str(fp), "name": fp.name, "score": score, "ocr_text": txt[:400]}
+
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=2) as pool:
+            results = list(pool.map(_ocr_one, files[:150]))
 
         results.sort(key=lambda x: (-x["score"], -len(x["ocr_text"]), x["name"]))
         return results[: max(1, min(60, int(top_k)))]
@@ -1092,40 +1091,61 @@ class SlavikSandboxAPI:
     def make_contact_sheet(
         self,
         paths: list[str],
-        cols: int = 3,
-        thumb_size: int = 420,
+        cols: int = 4,
+        thumb_size: int = 280,
         out_path: str = "",
+        start_index: int = 1,
     ) -> str:
-        """Stitch up to 9 local images into a numbered [1..N] contact sheet for 1-call inspect_image() verification."""
-        from PIL import Image, ImageDraw, ImageOps
+        """Stitch up to 24 local images/stickers into a numbered [start..N] contact sheet for fast inspect_image() scanning.
+        Properly composites transparent RGBA/WebP stickers onto a light neutral backdrop so both dark & outlined text are legible."""
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
 
         imgs: list[tuple[int, Any]] = []
-        for idx, raw_p in enumerate((paths or [])[:9], 1):
+        base_idx = max(1, int(start_index))
+        for offset, raw_p in enumerate((paths or [])[:24]):
             p = Path(str(raw_p))
             if not p.is_absolute():
                 p = WORKSPACE / p
             if not p.is_file():
                 continue
             try:
-                im = Image.open(p).convert("RGB")
+                raw_im = Image.open(p)
+                if raw_im.mode in ("RGBA", "LA") or ("transparency" in getattr(raw_im, "info", {})):
+                    rgba = raw_im.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (235, 238, 244, 255))
+                    im = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    im = raw_im.convert("RGB")
                 im = ImageOps.contain(im, (int(thumb_size), int(thumb_size)))
-                imgs.append((idx, im))
+                imgs.append((base_idx + offset, im))
             except Exception:
                 continue
         if not imgs:
             raise ValueError("No readable images for contact sheet")
         c = max(1, min(int(cols), len(imgs)))
         r = (len(imgs) + c - 1) // c
-        cell = int(thumb_size) + 24
-        sheet = Image.new("RGB", (c * cell, r * cell), (24, 24, 28))
+        cell = int(thumb_size) + 28
+        sheet = Image.new("RGB", (c * cell, r * cell), (34, 38, 46))
         draw = ImageDraw.Draw(sheet)
+        badge_font = None
+        for fp_f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+            if Path(fp_f).is_file():
+                badge_font = ImageFont.truetype(fp_f, 18)
+                break
         for pos, (num, im) in enumerate(imgs):
+            cx0 = (pos % c) * cell + 4
+            cy0 = (pos // c) * cell + 4
+            cx1 = cx0 + cell - 8
+            cy1 = cy0 + cell - 8
+            draw.rectangle([(cx0, cy0), (cx1, cy1)], fill=(235, 238, 244), outline=(90, 100, 120), width=2)
             gx = (pos % c) * cell + (cell - im.width) // 2
             gy = (pos // c) * cell + (cell - im.height) // 2
             sheet.paste(im, (gx, gy))
-            bx, by = (pos % c) * cell + 6, (pos // c) * cell + 6
-            draw.rectangle([(bx, by), (bx + 44, by + 26)], fill=(255, 220, 0))
-            draw.text((bx + 10, by + 7), f"[{num}]", fill=(0, 0, 0))
+            bx, by = cx0 + 4, cy0 + 4
+            lbl = f"[{num}]"
+            bw = max(46, 14 * len(lbl) + 12)
+            draw.rectangle([(bx, by), (bx + bw, by + 26)], fill=(255, 215, 0), outline=(20, 20, 20), width=1)
+            draw.text((bx + 6, by + 3), lbl, fill=(0, 0, 0), font=badge_font)
         dest = Path(out_path) if out_path else (WORKSPACE / f"_sheet_{uuid.uuid4().hex[:6]}.png")
         if not dest.is_absolute():
             dest = WORKSPACE / dest
@@ -1136,8 +1156,8 @@ class SlavikSandboxAPI:
         """List sticker packs used in THIS chat (scans recent chat messages, official group pack, and saved stickers)."""
         return _rpc_call("list_chat_sticker_packs", limit=int(limit), scan_messages=int(scan_messages))
 
-    def download_sticker_pack(self, short_name: str, limit: int = 80, out_dir: str = "") -> dict[str, Any]:
-        """Download stickers from a Telegram sticker pack into /workspace/<out_dir> as PNG/WebP for local OCR/visual inspection."""
+    def download_sticker_pack(self, short_name: str, limit: int = 120, out_dir: str = "") -> dict[str, Any]:
+        """Download stickers (up to 120+ full pack!) from a Telegram sticker pack into /workspace/<out_dir> for local OCR/visual inspection."""
         return _rpc_call("download_sticker_pack", short_name=str(short_name), limit=int(limit), out_dir=str(out_dir))
 
     def list_artifacts(self, key: str = "", limit: int = 15) -> list[dict[str, Any]]:
