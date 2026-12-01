@@ -1333,6 +1333,74 @@ class SlavikUserbot:
             if r_delta or a_delta:
                 await self.db.adjust_user_attitude(int(uid), r_delta, a_delta)
 
+    async def _bg_post_turn_reflect(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        sender_id: int,
+        trigger_text: str,
+        failed_steps: list[dict[str, Any]],
+        final_preview: str,
+        is_correction: bool,
+        aux_model: str,
+    ) -> None:
+        """Hermes-style background self-reflection: distills 1 concrete anti-mistake lesson into Memory 3.0."""
+        try:
+            from .memory_engine import AuthorityTier
+            fails_txt = "\n".join(
+                f"- {s.get('tool')}: {str(s.get('out') or s.get('error') or '')[:160]}"
+                for s in (failed_steps or [])
+            )
+            prompt_sys = (
+                "Ты — модуль саморефлексии ИИ-агента Славика. На основе сбоя инструментов или поправки от пользователя "
+                "выжми ОДИН короткий конкретный урок (что пошло не так и как поступать в следующий раз). "
+                "Если реального полезного урока нет — верни {\"skip\": true}. "
+                "Иначе верни СТРОГО JSON: {\"skip\": false, \"lesson\": \"короткий конкретный урок <=180 симв.\", \"cues\": [\"ключ1\", \"ключ2\", \"ключ3\"]}"
+            )
+            prompt_usr = (
+                f"Режим: {'поправка пользователя' if is_correction else 'сбои инструментов'}\n"
+                f"Сообщение: {trigger_text}\n"
+                f"Сбои шагов:\n{fails_txt or '(нет)'}\n"
+                f"Финальный ответ: {final_preview}"
+            )
+            res = await asyncio.wait_for(
+                self.llm.chat_complete(
+                    [{"role": "system", "content": prompt_sys}, {"role": "user", "content": prompt_usr}],
+                    model=aux_model,
+                    temperature=0.2,
+                    reasoning_effort="none",
+                    max_tokens=300,
+                    session_key="post_reflect",
+                ),
+                timeout=18.0,
+            )
+            m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
+            if not m:
+                return
+            data = json.loads(m.group(0))
+            if data.get("skip") or not str(data.get("lesson") or "").strip():
+                return
+            lesson = str(data["lesson"]).strip()[:220]
+            cues = [str(x).strip()[:40] for x in (data.get("cues") or []) if str(x).strip()][:6]
+            await self.memory_engine.upsert_memory_item(
+                chat_id=int(chat_id),
+                family="experience",
+                kind="lesson",
+                subject_user_id=0,
+                speaker_user_id=int(sender_id or 0),
+                statement=lesson,
+                associative_cues=cues,
+                provenance="inferred",
+                authority_tier=int(AuthorityTier.PEER_ASSERTION),
+                salience=8,
+                source_msg_id=int(msg_id or 0),
+                share_scope="local",
+            )
+            emit_event("post_turn_reflect", chat_id=chat_id, msg_id=msg_id, data={"lesson": lesson[:120], "cues": cues})
+        except Exception as e:
+            log.debug("Post-turn reflection skipped: %s", e)
+
     async def _save_bot_message(
         self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int], thread_id: int = 0
     ) -> None:
@@ -2879,6 +2947,31 @@ class SlavikUserbot:
                         )
                     except Exception:
                         pass
+
+        # v6.0 Hermes-style Post-Turn Self-Reflection (non-blocking bg lesson capture on >=2 tool failures or user correction)
+        _failed_steps = [
+            st for st in (trace_steps or [])
+            if isinstance(st, dict) and st.get("ok") is False and st.get("tool") not in ("final_answer",)
+        ]
+        _is_user_correction = bool(
+            re.search(
+                r"(?:перепутал|не\s+того|не\s+ту|ошибся|неправильно|не\s+то\s+нарисовал|не\s+выполнил|накосячил|сломал)",
+                (trigger_text or "").lower(),
+            )
+        )
+        if len(_failed_steps) >= 2 or _is_user_correction:
+            self._spawn_bg(
+                self._bg_post_turn_reflect(
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    sender_id=sender_id,
+                    trigger_text=clean_trig[:400],
+                    failed_steps=_failed_steps[:5],
+                    final_preview=(final_text or "")[:350],
+                    is_correction=_is_user_correction,
+                    aux_model=chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model),
+                )
+            )
 
         total_wall_ms = int((time.monotonic() - turn_t0) * 1000)
         emit_event(
