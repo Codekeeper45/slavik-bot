@@ -605,8 +605,9 @@ class MemoryEngine:
         actor_user_id: int = 0,
         authority_tier: int = int(AuthorityTier.ADMIN_POLICY),
         reason: str = "",
+        expected_chat_id: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`) with 409 Conflict guard."""
+        """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`) with 409 Conflict & scope/authority guards."""
         await self.ensure_schema()
         now = time.time()
         op_l = str(op or "").strip().lower()
@@ -615,12 +616,22 @@ class MemoryEngine:
             row = await cur.fetchone()
             if not row:
                 raise KeyError(f"Memory item #{item_id} not found")
+            cid = int(row["scope_chat_id"])
+            if expected_chat_id is not None and cid != int(expected_chat_id):
+                raise PermissionError(f"Cross-chat mutation blocked: item #{item_id} belongs to chat {cid}")
+            sub_uid = int(row["subject_user_id"] or 0)
+            eff_tier = int(authority_tier)
+            if eff_tier in (2, 3) and sub_uid > 0 and int(actor_user_id or 0) > 0 and int(actor_user_id) != sub_uid:
+                eff_tier = int(AuthorityTier.PEER_ASSERTION)
+            if eff_tier < int(row["authority_tier"]) and eff_tier < int(AuthorityTier.ADMIN_POLICY):
+                raise PermissionError(
+                    f"Authority tier {eff_tier} cannot mutate item #{item_id} (tier {row['authority_tier']})"
+                )
             if expected_version is not None and int(row["version_num"]) != int(expected_version):
                 raise VersionConflictError(
                     f"stale_ref: expected version {expected_version}, got {row['version_num']}",
                     current_item=dict(row),
                 )
-            cid = int(row["scope_chat_id"])
             if op_l in ("pin", "unpin"):
                 new_pin = 1 if op_l == "pin" else 0
                 new_ver = int(row["version_num"]) + 1
@@ -672,8 +683,8 @@ class MemoryEngine:
                 (
                     row["series_id"], cid, row_origin, row["visibility_scope"], row_share, row["family"], row["kind"],
                     int(row["subject_user_id"]), row["slot_key"], statement.strip()[:1200], cues_str,
-                    "admin_policy" if authority_tier >= 4 else "self_confirmed",
-                    int(authority_tier), "active", 0.9, int(row["salience"]), int(row["pinned"]),
+                    "admin_policy" if eff_tier >= 4 else ("self_confirmed" if eff_tier >= 3 else "peer_report"),
+                    int(eff_tier), "active", 0.9, int(row["salience"]), int(row["pinned"]),
                     float(row["authored_at"]), now, now, now, now, float(row["last_verified_use_at"]),
                     int(row["verified_use_count"]), new_ver,
                 ),
@@ -684,7 +695,7 @@ class MemoryEngine:
                 """INSERT OR IGNORE INTO memory_evidence(
                      item_version_id, chat_id, msg_id, content_rev, speaker_user_id, polarity, authority_tier, source_event_key, snippet, created_at
                    ) VALUES(?, ?, ?, 1, ?, 1, ?, ?, ?, ?)""",
-                (new_id, cid, int(source_msg_id or 0), int(actor_user_id or 0), int(authority_tier), f"sup:{item_id}->{new_id}", (reason or statement)[:240], now),
+                (new_id, cid, int(source_msg_id or 0), int(actor_user_id or 0), int(eff_tier), f"sup:{item_id}->{new_id}", (reason or statement)[:240], now),
             )
             # Copy people linkage & mark downstream derived items as needing refresh
             await self.conn.execute(
@@ -877,12 +888,15 @@ class MemoryEngine:
             min_jaccard=float(pol.get("federation_min_jaccard", 0.15)),
         )
         shared_ids = sorted(ua & ub)[:50]
-        async with self.db._write_lock:
-            if st == "auto":
+        if st == "auto":
+            async with self.db._write_lock:
                 await self.conn.execute("DELETE FROM chat_federation_links WHERE chat_a = ? AND chat_b = ?", (ca, cb))
                 await self.conn.commit()
-                await self.recompute_chat_federation()
-                return {"ok": True, "chat_a": ca, "chat_b": cb, "status": "auto", "qualified": m.qualified}
+            # Recompute strictly OUTSIDE _write_lock to prevent asyncio.Lock re-entry deadlock!
+            await self.recompute_chat_federation()
+            return {"ok": True, "chat_a": ca, "chat_b": cb, "status": "auto", "qualified": m.qualified}
+
+        async with self.db._write_lock:
             await self.conn.execute(
                 """INSERT INTO chat_federation_links(
                      chat_a, chat_b, status, overlap_ratio, jaccard, shared_users, shared_user_ids_json, origin, updated_at

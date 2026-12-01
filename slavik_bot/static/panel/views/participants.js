@@ -199,7 +199,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   const dynInp = el("input", { class: "inp", value: port.dynamic_note || "" });
   const rInp = el("input", { class: "inp tabular", type: "number", min: "-10", max: "10", value: String(port.respect ?? 0) });
   const tInp = el("input", { class: "inp tabular", type: "number", min: "-10", max: "10", value: String(port.trust ?? 0) });
-  const fInp = el("input", { class: "inp tabular", type: "number", min: "-10", max: "10", value: String(port.friction ?? 0) });
+  const fInp = el("input", { class: "inp tabular", type: "number", min: "0", max: "10", value: String(port.friction ?? 0) });
   const savePortBtn = el("button", { class: "btn primary sm", text: "Сохранить портрет (Admin Policy T4)" });
   savePortBtn.addEventListener("click", async () => {
     try {

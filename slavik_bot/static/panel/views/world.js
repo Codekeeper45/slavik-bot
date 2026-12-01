@@ -37,13 +37,13 @@ export async function renderWorld(root, state) {
         el("div", {
           class: "muted mono",
           text: snap
-            ? `hash=${snap.content_hash} · items=${(snap.included_ids || []).length} · updated=${new Date((snap.updated_at || 0) * 1000).toLocaleString("ru-RU")}`
+            ? `hash=${snap.content_hash} · items=${(snap.included_ids || []).length} · published=${new Date(((snap.published_at || snap.updated_at || 0)) * 1000).toLocaleString("ru-RU")}`
             : "Снапшот ещё не публиковался",
         }),
       ),
       pubBtn,
     ),
-    el("div", { class: "code-box", text: (snap && snap.rendered_block) || "(пусто)" }),
+    el("div", { class: "code-box", text: (snap && (snap.world_text || snap.rendered_block)) || "(пусто)" }),
   );
   root.appendChild(snapCard);
 
