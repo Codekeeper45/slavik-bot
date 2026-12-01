@@ -19,9 +19,11 @@ export async function renderPolicy(root, state) {
   let editGlobal = Boolean(state.policyEditGlobal);
   const scopeId = editGlobal ? 0 : (cid || 0);
 
-  const scopeToggle = el("div", { class: "row" },
+  const scopeToggle = el("div", { class: "seg-group", role: "tablist", "aria-label": "Область политики" },
     el("button", {
-      class: `btn sm ${!editGlobal ? "primary" : ""}`,
+      type: "button",
+      class: `seg-btn ${!editGlobal ? "active" : ""}`,
+      "aria-selected": String(!editGlobal),
       text: cid ? `Политика чата (${cid})` : "Чат не выбран",
       onclick: () => {
         if (!cid) return;
@@ -30,7 +32,9 @@ export async function renderPolicy(root, state) {
       },
     }),
     el("button", {
-      class: `btn sm ${editGlobal ? "primary" : ""}`,
+      type: "button",
+      class: `seg-btn ${editGlobal ? "active" : ""}`,
+      "aria-selected": String(editGlobal),
       text: "Глобальные дефолты (scope=0)",
       onclick: () => {
         state.policyEditGlobal = true;
