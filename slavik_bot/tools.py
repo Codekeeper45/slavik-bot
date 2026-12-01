@@ -1134,6 +1134,7 @@ class ToolContext:
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
+    repl_code_history: list[str] = field(default_factory=list)
 
     @property
     def is_owner(self) -> bool:
@@ -4707,16 +4708,18 @@ class ToolExecutor:
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
                 if c.memory_engine is not None:
                     try:
+                        ws_path_s = str(args.get("path") or f"/workspace/{fp.name}")[:300]
+                        full_recipe = "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000] if c.repl_code_history else c.last_repl_code
                         await c.memory_engine.record_artifact_version(
                             chat_id=c.chat_id,
                             artifact_key=fp.stem[:64] or "artifact",
-                            file_path=str(raw_path)[:300],
-                            recipe_code=c.last_repl_code,
+                            file_path=ws_path_s,
+                            recipe_code=full_recipe,
                             msg_id=int(sent_id),
                             meta={"filename": bio.name, "media_type": mtype, "bytes": len(data), "owner_only": bool(c.is_owner)},
                         )
                     except Exception as ae:
-                        log.debug("record_artifact_version skipped: %s", ae)
+                        log.warning("record_artifact_version failed: %s", ae)
             if cap:
                 c.sent_media_caption_in_turn = True
                 c.sent_texts_in_turn.append(cap)
@@ -6427,6 +6430,7 @@ class ToolExecutor:
                     return "Слишком длинный код (лимит 60 000 символов) — разбей на части."
                 t0 = time.monotonic()
                 c.last_repl_code = code[:24000]
+                c.repl_code_history.append(code[:8000])
                 _sent_before = len(c.sent_files_log_in_turn)
                 res = await c.sandbox.execute(
                     chat_id=c.chat_id,
