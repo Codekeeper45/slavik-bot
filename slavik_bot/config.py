@@ -52,7 +52,7 @@ class Settings:
     # Runtime defaults (editable live in Web Panel / SQLite settings)
     default_chat_model: str = "opencode-go/deepseek-v4.1-flash"
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
-    default_audio_model: str = "opencode-go/mimo-v2.6-flash"
+    default_audio_model: str = "gemini-3.8-flash"
     default_image_model: str = "gpt-image-2.6"
     default_tts_provider: str = "gemini"  # gemini | edge | grok | fish
     default_tts_voice: str = "Puck"

@@ -653,6 +653,36 @@ class LLMClient:
                         content = salvaged_txt
                         tool_calls = salvaged_calls
                 finish_reason = str(choice.get("finish_reason") or "")
+                if not content.strip() and not tool_calls and finish_reason == "length" and payload.get("reasoning_effort") not in (None, "none", "off"):
+                    # Thinking tokens consumed the entire completion budget — retry ONCE on the same model with reasoning_effort="none"
+                    # to preserve prompt KV-cache before falling back to another model!
+                    log.warning(
+                        "Model %s returned empty answer (finish=length, reasoning=%s), retrying same model with reasoning_effort=none...",
+                        mdl_spec, payload.get("reasoning_effort"),
+                    )
+                    retry_payload = dict(payload)
+                    retry_payload["reasoning_effort"] = "none"
+                    r2 = await self._http.post(
+                        f"{base_url}/chat/completions", headers=headers, json=retry_payload, timeout=rem_budget
+                    )
+                    if r2.status_code < 400:
+                        try:
+                            data2 = r2.json()
+                            if isinstance(data2, dict) and not data2.get("error"):
+                                data = data2
+                                choice = (data.get("choices") or [{}])[0] or {}
+                                msg = choice.get("message") or {}
+                                c2 = msg.get("content")
+                                if isinstance(c2, list):
+                                    c2 = "".join(
+                                        str(p.get("text") or "") for p in c2 if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                                    )
+                                content = c2 if isinstance(c2, str) else ""
+                                tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                                finish_reason = str(choice.get("finish_reason") or "")
+                                latency_ms = int((time.monotonic() - t0) * 1000)
+                        except Exception:
+                            pass
                 if not content.strip() and not tool_calls:
                     if not (allow_empty and finish_reason in ("stop", "end_turn", "")):
                         log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, finish_reason)
@@ -921,6 +951,18 @@ class LLMClient:
                     "reason": "Безопасно" if is_safe else f"Обнаружен недопустимый контент: {cat_ru.get(worst_cat, worst_cat)} (p={worst_score:.2f})",
                 })
             except Exception as e:
+                err_low = str(e).lower()
+                if any(k in err_low for k in ("input blocked", "prohibited use policy", "prohibited_content")):
+                    log.warning("Decision image safety policy-blocked image directly: %s", str(e)[:180])
+                    return _cache_and_return({
+                        "safe": False,
+                        "category": "provider_policy_block",
+                        "score": 1.0,
+                        "frames_checked": len(frames),
+                        "model": used_m,
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "reason": "Изображение заблокировано встроенным фильтром безопасности модели (NSFW/недопустимый контент).",
+                    })
                 log.warning("Decision image safety failed, trying vision backup: %s", e)
 
         # Backup chain: try non-Google vision models in order (vision_model -> aux_model -> chat main model), still fail-closed!
@@ -1000,7 +1042,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
         }
-        stt_models = ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash")
+        stt_models = ("gemini-3-flash-preview", "gemini-3.8-flash", "gemini-2.0-flash")
         for gm in stt_models:
             for _ in range(min(len(keys), 5)):
                 k_idx = self._stt_key_idx % len(keys)
