@@ -1,0 +1,285 @@
+"""Participants 360° router (/api/v2/chats/{chat_id}/people/* & /api/v2/memory/{id}/changes)."""
+from __future__ import annotations
+
+import time
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from ...memory_engine import AuthorityTier, MemoryEngine, VersionConflictError
+from ...memory_engine.engine import _norm_alias
+from ..deps import PanelContext
+
+
+class PortraitPatchReq(BaseModel):
+    display_name: str = ""
+    username: str = ""
+    portrait: str = ""
+    debate_style: str = ""
+    dynamic_note: str = ""
+    respect: int = 0
+    trust: int = 0
+    friction: int = 0
+
+
+class MemoryChangeReq(BaseModel):
+    op: str  # pin | unpin | supersede | archive
+    expected_version: Optional[int] = None
+    statement: str = ""
+    cues: Optional[list[str]] = None
+    reason: str = ""
+
+
+class AliasAddReq(BaseModel):
+    alias: str
+
+
+class ForgetReq(BaseModel):
+    all_chats: bool = False
+
+
+class FactCreateReq(BaseModel):
+    statement: str
+    slot_key: str = ""
+    cues: list[str] = []
+    authority_tier: int = int(AuthorityTier.ADMIN_POLICY)
+    pinned: bool = False
+    share_scope: str = "federated"  # federated | local
+
+
+def _get_engine(pctx: PanelContext) -> MemoryEngine:
+    eng = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
+    if eng is None:
+        eng = MemoryEngine(pctx.db)
+        pctx.memory_engine = eng
+    return eng
+
+
+def build_router(pctx: PanelContext) -> APIRouter:
+    router = APIRouter(tags=["participants"])
+
+    @router.get("/chats/{chat_id}/people")
+    async def list_people(chat_id: int, q: str = "", limit: int = 80) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        cid = int(chat_id)
+        people: dict[int, dict[str, Any]] = {}
+
+        # Merge from Memory 3.0 portraits/items + legacy person_portraits/dossiers
+        cur_p = await pctx.db.conn.execute(
+            """SELECT m.subject_user_id AS uid, m.statement, m.id AS item_id,
+                      p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note
+               FROM memory_items m
+               LEFT JOIN portrait_details p ON p.item_version_id = m.id
+               WHERE m.scope_chat_id = ? AND m.family = 'portrait' AND m.status = 'active'""",
+            (cid,),
+        )
+        for r in await cur_p.fetchall():
+            uid = int(r["uid"] or 0)
+            if uid:
+                people[uid] = {
+                    "user_id": uid,
+                    "display_name": r["display_name"] or "",
+                    "username": r["username"] or "",
+                    "portrait": r["statement"] or "",
+                    "respect": int(r["respect"] or 0),
+                    "trust": int(r["trust"] or 0),
+                    "friction": int(r["friction"] or 0),
+                    "fact_count": 0,
+                }
+
+        cur_fc = await pctx.db.conn.execute(
+            """SELECT subject_user_id AS uid, COUNT(*) AS cnt
+               FROM memory_items
+               WHERE scope_chat_id = ? AND family = 'atomic' AND status IN ('active', 'cooling') AND subject_user_id > 0
+               GROUP BY subject_user_id""",
+            (cid,),
+        )
+        for r in await cur_fc.fetchall():
+            uid = int(r["uid"])
+            ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "fact_count": 0})
+            ent["fact_count"] = int(r["cnt"] or 0)
+
+        # Enrich names from legacy person_portraits & user_dossiers
+        cur_lp = await pctx.db.conn.execute(
+            "SELECT user_id, display_name, username, portrait, respect, trust, friction FROM person_portraits WHERE chat_id = ?",
+            (cid,),
+        )
+        for r in await cur_lp.fetchall():
+            uid = int(r["user_id"] or 0)
+            if not uid:
+                continue
+            ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "fact_count": 0})
+            if not ent["display_name"]:
+                ent["display_name"] = r["display_name"] or ""
+            if not ent["username"]:
+                ent["username"] = r["username"] or ""
+            if not ent["portrait"]:
+                ent["portrait"] = r["portrait"] or ""
+
+        rows = list(people.values())
+        ql = (q or "").strip().lower()
+        if ql:
+            rows = [
+                x for x in rows
+                if ql in f"{x['user_id']} {x['display_name']} {x['username']} {x['portrait']}".lower()
+            ]
+        rows.sort(key=lambda x: (-x["fact_count"], -(1 if x["portrait"] else 0), x["display_name"] or str(x["user_id"])))
+        return {"chat_id": cid, "people": rows[: max(1, min(200, int(limit)))]}
+
+    @router.get("/chats/{chat_id}/people/{user_id}")
+    async def get_person_360(chat_id: int, user_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        cid, uid = int(chat_id), int(user_id)
+
+        cur_al = await pctx.db.conn.execute(
+            "SELECT id, alias_norm, display, confidence FROM entity_aliases WHERE chat_id = ? AND user_id = ?",
+            (cid, uid),
+        )
+        aliases = [dict(r) for r in await cur_al.fetchall()]
+
+        cur_port = await pctx.db.conn.execute(
+            """SELECT m.*, p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note
+               FROM memory_items m
+               LEFT JOIN portrait_details p ON p.item_version_id = m.id
+               WHERE m.scope_chat_id = ? AND m.subject_user_id = ? AND m.family = 'portrait' AND m.status = 'active'
+               ORDER BY m.id DESC LIMIT 1""",
+            (cid, uid),
+        )
+        port_row = await cur_port.fetchone()
+        portrait = dict(port_row) if port_row else None
+
+        cur_facts = await pctx.db.conn.execute(
+            """SELECT * FROM memory_items
+               WHERE scope_chat_id = ? AND subject_user_id = ? AND family = 'atomic'
+                 AND status NOT IN ('erased')
+               ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'shadow' THEN 1 ELSE 2 END, pinned DESC, id DESC
+               LIMIT 80""",
+            (cid, uid),
+        )
+        facts = []
+        for fr in await cur_facts.fetchall():
+            fd = dict(fr)
+            c_ev = await pctx.db.conn.execute(
+                "SELECT msg_id, speaker_user_id, polarity, authority_tier, snippet FROM memory_evidence WHERE item_version_id = ?",
+                (int(fd["id"]),),
+            )
+            fd["evidence"] = [dict(e) for e in await c_ev.fetchall()]
+            facts.append(fd)
+
+        cur_sits = await pctx.db.conn.execute(
+            """SELECT DISTINCT m.id, s.title, s.stage, s.heat, m.statement
+               FROM memory_item_people mp
+               JOIN memory_items m ON m.id = mp.item_version_id
+               JOIN situation_details s ON s.item_version_id = m.id
+               WHERE mp.user_id = ? AND m.scope_chat_id = ? AND m.family = 'situation' AND m.status NOT IN ('erased', 'superseded')
+               ORDER BY s.heat DESC LIMIT 20""",
+            (uid, cid),
+        )
+        situations = [dict(r) for r in await cur_sits.fetchall()]
+        g_ep, c_ep = await pctx.db.get_memory_epoch(cid, uid)
+        return {
+            "chat_id": cid,
+            "user_id": uid,
+            "epochs": {"global": g_ep, "chat": c_ep},
+            "aliases": aliases,
+            "portrait": portrait,
+            "facts": facts,
+            "situations": situations,
+        }
+
+    @router.patch("/chats/{chat_id}/people/{user_id}/portrait")
+    async def patch_portrait(chat_id: int, user_id: int, req: PortraitPatchReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        res = await eng.upsert_memory_item(
+            chat_id=int(chat_id),
+            family="portrait",
+            kind="portrait",
+            subject_user_id=int(user_id),
+            speaker_user_id=int(pctx.settings.owner_id or 0),
+            slot_key=f"portrait_{int(user_id)}",
+            statement=(req.portrait or req.dynamic_note or req.display_name or f"user_{user_id}").strip(),
+            provenance="admin_policy",
+            authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            portrait_meta=req.model_dump(),
+        )
+        # Keep legacy portrait table synced for backward compatibility
+        await pctx.db.upsert_person_portrait(
+            chat_id=int(chat_id),
+            user_id=int(user_id),
+            display_name=req.display_name,
+            username=req.username,
+            portrait=req.portrait,
+            debate_style=req.debate_style,
+            dynamic_note=req.dynamic_note,
+            respect=req.respect,
+            trust=req.trust,
+            friction=req.friction,
+        )
+        return {"ok": True, **res}
+
+    @router.post("/chats/{chat_id}/people/{user_id}/facts")
+    async def add_person_fact(chat_id: int, user_id: int, req: FactCreateReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        if not req.statement.strip():
+            raise HTTPException(status_code=400, detail="statement is required")
+        return await eng.upsert_memory_item(
+            chat_id=int(chat_id),
+            family="atomic",
+            kind="fact",
+            subject_user_id=int(user_id),
+            speaker_user_id=int(pctx.settings.owner_id or 0),
+            slot_key=req.slot_key.strip(),
+            statement=req.statement.strip(),
+            associative_cues=req.cues,
+            provenance="admin_policy",
+            authority_tier=int(req.authority_tier),
+            pinned=bool(req.pinned),
+            share_scope=req.share_scope,
+        )
+
+    @router.post("/chats/{chat_id}/people/{user_id}/aliases")
+    async def add_alias(chat_id: int, user_id: int, req: AliasAddReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        an = _norm_alias(req.alias)
+        if len(an) < 2:
+            raise HTTPException(status_code=400, detail="Alias too short")
+        async with pctx.db._write_lock:
+            await pctx.db.conn.execute(
+                "INSERT OR IGNORE INTO entity_aliases(chat_id, alias_norm, display, user_id, valid_from, confidence) VALUES(?, ?, ?, ?, ?, 1.0)",
+                (int(chat_id), an, req.alias.strip()[:64], int(user_id), time.time()),
+            )
+            await pctx.db.conn.commit()
+        return {"ok": True, "alias_norm": an}
+
+    @router.post("/memory/{item_id}/changes")
+    async def change_memory_item(item_id: int, req: MemoryChangeReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        try:
+            return await eng.change_item(
+                item_id=int(item_id),
+                op=req.op,
+                expected_version=req.expected_version,
+                statement=req.statement,
+                associative_cues=req.cues,
+                actor_user_id=int(pctx.settings.owner_id or 0),
+                authority_tier=int(AuthorityTier.ADMIN_POLICY),
+                reason=req.reason,
+            )
+        except VersionConflictError as vce:
+            raise HTTPException(status_code=409, detail={"error": "stale_ref", "message": str(vce), "current": vce.current_item})
+        except KeyError as ke:
+            raise HTTPException(status_code=404, detail=str(ke))
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+    @router.post("/chats/{chat_id}/people/{user_id}/forget")
+    async def forget_person(chat_id: int, user_id: int, req: ForgetReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        rcpt = await eng.forget_user(chat_id=int(chat_id), user_id=int(user_id), all_chats=bool(req.all_chats))
+        return {"ok": True, "receipt": rcpt}
+
+    return router

@@ -1,0 +1,135 @@
+"""Flexible Policy, Jobs, Exports, Backups & Artifacts router (/api/v2/policy/*, /jobs, /exports, /backups)."""
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from ...memory_engine import MemoryEngine
+from ..deps import PanelContext
+
+
+class PolicyPatchReq(BaseModel):
+    mode: Optional[str] = None  # legacy | lite | pro | ultra
+    patch: Optional[dict[str, Any]] = None
+
+
+class JobCreateReq(BaseModel):
+    chat_id: int = 0
+    job_type: str  # migrate_chat | publish_snapshot | defrag_plan | reindex_fts
+
+
+class ExportReq(BaseModel):
+    chat_id: int
+    format: str = "json"  # json | markdown
+
+
+class FederationLinkReq(BaseModel):
+    chat_a: int
+    chat_b: int
+    status: str  # linked | blocked | auto
+
+
+def _get_engine(pctx: PanelContext) -> MemoryEngine:
+    eng = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
+    if eng is None:
+        eng = MemoryEngine(pctx.db)
+        pctx.memory_engine = eng
+    return eng
+
+
+def build_router(pctx: PanelContext) -> APIRouter:
+    router = APIRouter(tags=["engine"])
+
+    @router.get("/policy/{scope_chat_id}")
+    async def get_policy(scope_chat_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        return await eng.get_effective_policy(int(scope_chat_id))
+
+    @router.patch("/policy/{scope_chat_id}")
+    async def patch_policy(scope_chat_id: int, req: PolicyPatchReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        try:
+            return await eng.set_policy(int(scope_chat_id), mode=req.mode, patch=req.patch)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+    @router.get("/jobs")
+    async def list_jobs(limit: int = 30) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        cur = await pctx.db.conn.execute(
+            "SELECT * FROM memory_jobs ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(100, int(limit))),),
+        )
+        rows = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["result"] = json.loads(d.pop("result_json", "{}") or "{}")
+            except Exception:
+                d["result"] = {}
+            rows.append(d)
+        return {"jobs": rows}
+
+    @router.post("/jobs")
+    async def create_job(req: JobCreateReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        return await eng.create_and_run_job(chat_id=int(req.chat_id), job_type=req.job_type)
+
+    @router.delete("/jobs/{job_id}")
+    async def cancel_job(job_id: str) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        async with pctx.db._write_lock:
+            await pctx.db.conn.execute(
+                "UPDATE memory_jobs SET status = 'cancelled' WHERE id = ? AND status IN ('queued', 'running')",
+                (str(job_id),),
+            )
+            await pctx.db.conn.commit()
+        return {"ok": True, "id": job_id}
+
+    @router.post("/exports")
+    async def export_memory(req: ExportReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        return await eng.export_chat_memory(int(req.chat_id), fmt=req.format)
+
+    @router.post("/backups")
+    async def create_backup() -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        bak_dir = pctx.settings.db_path.parent / "backups"
+        return eng.verified_online_backup(bak_dir)
+
+    @router.get("/chats/{chat_id}/federation")
+    async def get_chat_federation(chat_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        return await eng.list_federation_overview(int(chat_id))
+
+    @router.post("/federation/links")
+    async def update_federation_link(req: FederationLinkReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        try:
+            return await eng.set_federation_link(int(req.chat_a), int(req.chat_b), req.status)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+    @router.post("/federation/recompute")
+    async def recompute_federation() -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        bot_me = getattr(pctx.bot, "me", None)
+        bot_self_id = int(getattr(bot_me, "id", 0) or 0)
+        return await eng.recompute_chat_federation(bot_self_id=bot_self_id)
+
+    @router.get("/chats/{chat_id}/artifacts")
+    async def list_artifacts(chat_id: int, limit: int = 30) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        cur = await pctx.db.conn.execute(
+            "SELECT * FROM artifact_versions WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?",
+            (int(chat_id), max(1, min(100, int(limit)))),
+        )
+        return {"artifacts": [dict(r) for r in await cur.fetchall()]}
+
+    return router

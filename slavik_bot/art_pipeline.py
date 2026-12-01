@@ -816,14 +816,35 @@ class ArtPipeline:
             except Exception as e:
                 log.debug("Tavily web ref search skipped: %s", e)
 
-        out: list[tuple[bytes, str]] = []
-        for url in cand_urls[:7]:
+        raw_downloaded: list[tuple[bytes, str]] = []
+        for url in cand_urls[:6]:
             got = await self._download_safe_ref_url(url, allow_nsfw=False, label="web_ref")
             if got:
-                out.append(got)
-                if len(out) >= limit:
+                raw_downloaded.append(got)
+                if len(raw_downloaded) >= max(limit * 2, 4):
                     break
-        return out
+        if not raw_downloaded:
+            return []
+        # Ref Engine 2.0 Contact-Sheet Pixel Judge: verify web refs actually match the target canon/character!
+        try:
+            from .ref_engine import RefEngine
+
+            reng = RefEngine(self.db, self.llm)
+            judged = await reng.judge_candidates_pixels(
+                candidates=[{"idx": i, "bytes": b, "mime": m} for i, (b, m) in enumerate(raw_downloaded)],
+                target_character=q,
+                namespace="public_canon",
+            )
+            verified_idxs = [int(x["idx"]) for x in (judged.get("exact_matches") or []) if "idx" in x]
+            if verified_idxs:
+                return [raw_downloaded[i] for i in verified_idxs[:limit]]
+            # If judge ran and rejected every candidate as WRONG_CHARACTER / FANART_OR_GENDERBEND -> return [] (no blind substitution!)
+            if judged.get("rejected"):
+                log.info("Web ref pixel judge rejected all %d candidates for %r", len(raw_downloaded), q[:60])
+                return []
+        except Exception as pe:
+            log.debug("Web ref pixel judge fallback: %s", pe)
+        return raw_downloaded[:limit]
 
     async def run_prompt_master(
         self,

@@ -1,0 +1,406 @@
+"""Closed-form mathematical core of Slavik Cognitive Memory 3.0 (Eq. 1–4).
+
+Co-designed & mathematically proven with GPT 6.2 Astra (Rounds 4–5):
+  - Eq. 1: Scale-free conformal empirical-null admission (M=999) + honest zero + post-admission RRF & tiering
+  - Eq. 2: Anti-hub-bleed bounded 2-hop Max-Path Beam over eligible edges (pointer >= 0.20, direct fact >= 0.70)
+  - Eq. 3: Anti-immortality bi-temporal heat & capped half-life with hysteresis (active <-> cooling <-> archived)
+  - Eq. 4: Lexicographic authority lattice (0..4) + Beta evidence ledger for atomic slot supersession
+"""
+from __future__ import annotations
+
+import bisect
+import math
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+
+# ==============================================================================
+# Eq. 1 — Scale-Free Conformal Admission & Honest-Zero Abstention
+# ==============================================================================
+
+def conformal_p_value(score: Optional[float], sorted_null_maxima: Sequence[float]) -> float:
+    """Empirical rank p-value with ties counted conservatively against the candidate:
+        p = (1 + #{i : B_i >= score}) / (M + 1)
+    Returns 1.0 when score is missing or calibration array is empty.
+    """
+    if score is None or not math.isfinite(float(score)):
+        return 1.0
+    m = len(sorted_null_maxima)
+    if m == 0:
+        return 1.0
+    # bisect_left finds first index where B_i >= score -> count of B_i >= score is (m - idx)
+    idx = bisect.bisect_left(sorted_null_maxima, float(score))
+    ge_count = m - idx
+    return (1.0 + ge_count) / float(m + 1)
+
+
+def admit_candidate(
+    *,
+    eligible: bool,
+    exact_hit: bool,
+    p_lex: float = 1.0,
+    p_dense: float = 1.0,
+    alpha: float = 0.005,
+) -> bool:
+    """Eq. 1 admission gate:
+        admit(c, q) = [c in C] AND (E(c, q) OR p_L <= alpha OR p_D <= alpha)
+    By union bound, P(any statistical false admission under exchangeable null) <= 2*alpha (0.010 at alpha=0.005)
+    identically for N=10 and N=5,000.
+    """
+    if not eligible:
+        return False
+    return bool(exact_hit or (p_lex <= alpha) or (p_dense <= alpha))
+
+
+def rrf_rank_key(
+    *,
+    exact_hit: bool,
+    rank_lex: Optional[int] = None,
+    p_lex: float = 1.0,
+    rank_dense: Optional[int] = None,
+    p_dense: float = 1.0,
+    alpha: float = 0.005,
+    k: float = 20.0,
+) -> tuple[int, float]:
+    """Post-admission RRF key. A rejected or absent lane contributes strictly ZERO votes."""
+    rrf = 0.0
+    if rank_lex is not None and rank_lex >= 1 and p_lex <= alpha:
+        rrf += 1.0 / (k + float(rank_lex))
+    if rank_dense is not None and rank_dense >= 1 and p_dense <= alpha:
+        rrf += 1.0 / (k + float(rank_dense))
+    return (1 if exact_hit else 0, rrf)
+
+
+def assign_tier(
+    *,
+    rank_pos: int,
+    pinned: bool = False,
+    verified_uses: int = 0,
+    salience: int = 5,
+    hot_cap: int = 3,
+    warm_cap: int = 6,
+) -> str:
+    """Assign HOT / WARM / COLD presentation tier AFTER relevance admission (ClawMem principle)."""
+    if rank_pos <= hot_cap or (pinned and rank_pos <= warm_cap):
+        return "HOT"
+    if rank_pos <= warm_cap or (verified_uses >= 3 and salience >= 7 and rank_pos <= warm_cap + 2):
+        return "WARM"
+    return "COLD"
+
+
+# ==============================================================================
+# Eq. 2 — Bounded Max-Path Beam Spreading Activation (Anti-Hub-Bleed)
+# ==============================================================================
+
+EDGE_WEIGHTS: dict[str, float] = {
+    "explicit_reference": 1.00,
+    "verified_relation": 0.85,
+    "elaborates": 0.85,
+    "same_series": 0.85,
+    "causes": 0.85,
+    "contrasts": 0.80,
+    "shared_specific_entity": 0.60,
+    "temporal_next": 0.60,
+    "mentions": 0.50,
+    "cooccurrence": 0.25,
+    "co_occurs": 0.25,
+}
+
+EXPLICIT_OR_VERIFIED_EDGE_TYPES: frozenset[str] = frozenset({
+    "explicit_reference",
+    "verified_relation",
+    "elaborates",
+    "same_series",
+    "causes",
+})
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    src: int
+    dst: int
+    edge_type: str
+    weight: float
+    edge_id: int = 0
+
+
+@dataclass(frozen=True)
+class GraphHit:
+    node_id: int
+    activation: float
+    depth: int
+    path: tuple[int, ...]
+    edge_types: tuple[str, ...]
+    all_explicit_or_verified: bool
+    role: str  # "fact_candidate" (>=0.70 & verified) | "pointer" (>=0.20)
+
+
+def bounded_max_path_beam(
+    seeds: Sequence[int],
+    outgoing_by_node: Mapping[int, Sequence[GraphEdge]],
+    full_eligible_degree: Mapping[int, int],
+    *,
+    damping: float = 0.90,
+    max_depth: int = 2,
+    beam_width: int = 8,
+    max_neighbors_per_node: int = 8,
+    pointer_threshold: float = 0.20,
+    fact_threshold: float = 0.70,
+) -> list[GraphHit]:
+    """Eq. 2 bounded max-path beam over ALREADY SQL-eligibility-filtered graph edges.
+
+    - Degree d(u) MUST come from ALL distinct eligible outgoing neighbors BEFORE top-8 truncation!
+    - h(u) = 1 / sqrt(max(1, d(u)))
+    - A(P * v) = 0.90 * A(P) * h(u) * w(u, v)
+    - Parallel edges deduplicated by maximum weight; simple paths only (no cycles).
+    - Separate thresholds:
+        * pointer: A >= 0.20 (follow-up handle only, text NOT injected into factual context)
+        * fact_candidate: A >= 0.70 AND every traversed edge is explicit/verified (caller STILL verifies Eq.1/Eq.4!)
+
+    Star-graph proof (hub d=80): hub gets 0.90; every unrelated leaf <= 0.90^2 / sqrt(80) = 0.09056 < 0.20 -> 0 leaks!
+    """
+    seed_ids = list(dict.fromkeys(int(s) for s in seeds))[:8]
+    if not seed_ids:
+        return []
+    seed_set = set(seed_ids)
+
+    # frontier entries: (node_id, activation, path_tuple, edge_types_tuple, all_verified)
+    frontier: list[tuple[int, float, tuple[int, ...], tuple[str, ...], bool]] = [
+        (sid, 1.0, (sid,), (), True) for sid in seed_ids
+    ]
+    best_by_node: dict[int, tuple[float, int, tuple[int, ...], tuple[str, ...], bool]] = {}
+
+    for depth in range(1, max_depth + 1):
+        candidates_at_depth: dict[int, tuple[float, tuple[int, ...], tuple[str, ...], bool]] = {}
+        for u, act_u, path_u, etypes_u, ver_u in frontier:
+            deg_u = max(1, int(full_eligible_degree.get(u, len(outgoing_by_node.get(u) or ()))))
+            h_u = 1.0 / math.sqrt(float(deg_u))
+            # Deduplicate parallel edges (u -> v) by max weight, then select top max_neighbors_per_node by (-w, dst)
+            dedup: dict[int, GraphEdge] = {}
+            for e in outgoing_by_node.get(u) or ():
+                if e.dst in path_u:  # simple paths only
+                    continue
+                w_eff = float(e.weight) if e.weight > 0 else EDGE_WEIGHTS.get(e.edge_type, 0.25)
+                prev = dedup.get(e.dst)
+                if prev is None or w_eff > prev.weight or (w_eff == prev.weight and e.edge_id < prev.edge_id):
+                    dedup[e.dst] = GraphEdge(u, e.dst, e.edge_type, w_eff, e.edge_id)
+            neighbors = sorted(dedup.values(), key=lambda e: (-e.weight, e.dst))[:max_neighbors_per_node]
+            for e in neighbors:
+                act_v = damping * act_u * h_u * float(e.weight)
+                if act_v < pointer_threshold:
+                    continue
+                is_ver = ver_u and (e.edge_type in EXPLICIT_OR_VERIFIED_EDGE_TYPES)
+                new_path = path_u + (e.dst,)
+                new_etypes = etypes_u + (e.edge_type,)
+                cur = candidates_at_depth.get(e.dst)
+                if cur is None or act_v > cur[0] or (act_v == cur[0] and new_path < cur[1]):
+                    candidates_at_depth[e.dst] = (act_v, new_path, new_etypes, is_ver)
+
+        if not candidates_at_depth:
+            break
+        # Retain top beam_width endpoints at this depth
+        top_next = sorted(
+            candidates_at_depth.items(),
+            key=lambda kv: (-kv[1][0], kv[1][1]),
+        )[:beam_width]
+
+        frontier = []
+        for v, (act_v, path_v, etypes_v, is_ver) in top_next:
+            frontier.append((v, act_v, path_v, etypes_v, is_ver))
+            if v in seed_set:
+                continue
+            prev_b = best_by_node.get(v)
+            if prev_b is None or act_v > prev_b[0] or (act_v == prev_b[0] and path_v < prev_b[2]):
+                best_by_node[v] = (act_v, depth, path_v, etypes_v, is_ver)
+
+    hits: list[GraphHit] = []
+    for nid, (act, depth, path, etypes, is_ver) in sorted(
+        best_by_node.items(), key=lambda kv: (-kv[1][0], kv[0])
+    ):
+        role = "fact_candidate" if (act >= fact_threshold and is_ver) else "pointer"
+        hits.append(
+            GraphHit(
+                node_id=nid,
+                activation=round(act, 6),
+                depth=depth,
+                path=path,
+                edge_types=etypes,
+                all_explicit_or_verified=is_ver,
+                role=role,
+            )
+        )
+    return hits
+
+
+# ==============================================================================
+# Eq. 3 — Bi-Temporal Situation Heat & Anti-Immortality Hysteresis
+# ==============================================================================
+
+HALF_LIFE_DEFAULTS: dict[str, tuple[float, float]] = {
+    "situation": (2.0, 14.0),
+    "preference": (30.0, 180.0),
+    "profile_fact": (90.0, 365.0),
+    "culture": (60.0, 365.0),
+    "experience": (30.0, 180.0),
+}
+
+
+def effective_half_life(kind: str, verified_uses: int) -> float:
+    """Eq. 3 capped half-life in UTC days:
+        H = min(H_max, H_0 * [1 + log2(1 + u)])
+    Guarantees anti-immortality even if verified_uses -> infinity.
+    """
+    h0, hmax = HALF_LIFE_DEFAULTS.get(str(kind or "situation"), (2.0, 14.0))
+    u = max(0, int(verified_uses))
+    return min(hmax, h0 * (1.0 + math.log2(1.0 + float(u))))
+
+
+def compute_heat(
+    *,
+    now_days: float,
+    last_obs_days: float,
+    last_use_days: float,
+    verified_uses: int,
+    kind: str = "situation",
+) -> float:
+    """Eq. 3 bi-temporal heat:
+        heat(t) = 0.75 * 2^(-(t - t_e)/H) + 0.25 * 2^(-(t - t_u)/H)
+    Only real-world observations advance last_obs_days; only independently verified uses advance (u, last_use_days).
+    """
+    h = effective_half_life(kind, verified_uses)
+    dt_e = max(0.0, float(now_days) - float(last_obs_days))
+    dt_u = max(0.0, float(now_days) - float(last_use_days))
+    return 0.75 * (2.0 ** (-dt_e / h)) + 0.25 * (2.0 ** (-dt_u / h))
+
+
+def next_situation_stage(current_stage: str, heat: float) -> str:
+    """Apply adjacent hysteresis transitions until fixed point so long offline gaps cleanly cross two boundaries."""
+    st = str(current_stage or "active").lower()
+    if st not in ("active", "cooling", "archived"):
+        st = "active"
+    h = float(heat)
+    for _ in range(4):
+        prev = st
+        if st == "active" and h < 0.55:
+            st = "cooling"
+        elif st == "cooling" and h >= 0.70:
+            st = "active"
+        elif st == "cooling" and h < 0.20:
+            st = "archived"
+        elif st == "archived" and h >= 0.35:
+            st = "cooling"
+        if st == prev:
+            break
+    return st
+
+
+# ==============================================================================
+# Eq. 4 — Authority Lattice & Beta Evidence Algebra for Slot Supersession
+# ==============================================================================
+
+class AuthorityTier(IntEnum):
+    INFERRED_OR_JOKE = 0
+    PEER_ASSERTION = 1
+    AUTH_SELF_ASSERTION = 2
+    EXPLICIT_SELF_CONFIRMATION = 3
+    ADMIN_POLICY = 4
+
+
+AUTHORITY_WEIGHTS: dict[int, float] = {
+    0: 0.25,
+    1: 1.0,
+    2: 2.0,
+    3: 4.0,
+    4: 6.0,
+}
+
+
+@dataclass(frozen=True)
+class SlotCandidate:
+    version_id: int
+    authority_tier: int
+    t_effective: float
+    o_source: int
+    n_pos: int
+    n_neg: int = 0
+
+
+def beta_evidence_score(authority_tier: int, n_pos: int, n_neg: int = 0) -> tuple[float, float, float, float]:
+    """Return (alpha, beta, log_odds, confidence) for deduplicated evidence at authority_tier."""
+    a = max(0, min(4, int(authority_tier)))
+    w = AUTHORITY_WEIGHTS[a]
+    alpha = 1.0 + w * max(0, int(n_pos))
+    beta = 1.0 + w * max(0, int(n_neg))
+    log_odds = math.log(alpha / beta)
+    confidence = alpha / (alpha + beta)
+    return (alpha, beta, log_odds, confidence)
+
+
+def select_slot_winner(candidates: Iterable[SlotCandidate]) -> Optional[SlotCandidate]:
+    """Eq. 4 deterministic lexicographic winner:
+        v* = argmax_lex (a_v, t_effective(v), o_source(v), l_v, id_v)
+    Guarantees: 3 jokes (tier 0) or 3 peer assertions (tier 1) can NEVER beat self_confirmed (tier 3);
+    1 newer self_confirmed atomically wins by t_effective even if incumbent has higher confidence.
+    """
+    best: Optional[SlotCandidate] = None
+    best_key: Optional[tuple[int, float, int, float, int]] = None
+    for c in candidates:
+        _, _, l_v, _ = beta_evidence_score(c.authority_tier, c.n_pos, c.n_neg)
+        key = (int(c.authority_tier), float(c.t_effective), int(c.o_source), l_v, int(c.version_id))
+        if best_key is None or key > best_key:
+            best_key = key
+            best = c
+    return best
+
+
+# ==============================================================================
+# Eq. 5 — Overlap-Gated Cross-Chat Federation (Bilateral & Anti-Manufacture)
+# ==============================================================================
+
+@dataclass(frozen=True)
+class OverlapMetrics:
+    shared_count: int
+    size_a: int
+    size_b: int
+    overlap_ratio: float
+    jaccard: float
+    qualified: bool
+    reason: str
+
+
+def compute_chat_overlap(
+    users_a: Iterable[int],
+    users_b: Iterable[int],
+    *,
+    min_shared: int = 3,
+    min_active_each: int = 3,
+    min_overlap: float = 0.50,
+    min_jaccard: float = 0.15,
+) -> OverlapMetrics:
+    """Closed-form Eq. 5 overlap gate for non-DM cross-chat federation.
+
+    Fail-closed on empty/tiny chats; guards against both tiny 2-person pseudo-DMs
+    and small spam cliques inside large chats while allowing genuine subchats
+    (e.g., 4-person crew inside a 20-person main chat: overlap=1.0, jaccard=0.20).
+    """
+    sa = {int(u) for u in users_a if int(u) > 0}
+    sb = {int(u) for u in users_b if int(u) > 0}
+    na, nb = len(sa), len(sb)
+    if na == 0 or nb == 0:
+        return OverlapMetrics(0, na, nb, 0.0, 0.0, False, "empty_active_set")
+    inter = sa & sb
+    union = sa | sb
+    n_sh = len(inter)
+    ov = n_sh / float(min(na, nb))
+    jac = n_sh / float(len(union)) if union else 0.0
+
+    if min(na, nb) < max(1, int(min_active_each)):
+        return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_active_each")
+    if n_sh < max(1, int(min_shared)):
+        return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_shared")
+    if ov < float(min_overlap):
+        return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_overlap")
+    if jac < float(min_jaccard):
+        return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_jaccard")
+    return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), True, "qualified")

@@ -1,0 +1,151 @@
+"""Pure-NumPy local static encoder for System 1 dense lane (v6.0, zero ML-framework deps).
+
+Supports two modes under a pinned `encoder_id` (vectors with different IDs are NEVER mixed):
+  1. Exported static distilled Model2Vec table (`npz` with vocab + uint8/float16 embeddings + scales)
+  2. Built-in deterministic Russian morphology + char 3/4-gram static random projection (256d,
+     0 external model downloads, ~0.3 ms encode, ~4.9 MiB per 5,000 items on ARM64 Kubik).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+_WORD_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}")
+_STOP_RU = frozenset({
+    "это", "как", "что", "или", "для", "про", "при", "его", "её", "они", "она",
+    "мой", "твой", "наш", "ваш", "тут", "там", "где", "когда", "если", "уже",
+    "ещё", "еще", "вот", "ну", "да", "нет", "не", "на", "по", "за", "из", "от",
+    "до", "со", "об", "во", "то", "же", "бы", "ли", "меня", "тебя", "мне", "тебе",
+})
+
+
+def _norm_ru(text: str) -> list[str]:
+    low = (text or "").lower().replace("ё", "е")
+    return [t for t in _WORD_RE.findall(low) if t not in _STOP_RU]
+
+
+def _token_features(tok: str) -> list[tuple[str, float]]:
+    feats: list[tuple[str, float]] = [(f"w:{tok}", 1.5)]
+    if len(tok) >= 5:
+        feats.append((f"s:{tok[:5]}", 1.1))
+    if len(tok) >= 4:
+        feats.append((f"s4:{tok[:4]}", 0.7))
+    padded = f"<{tok}>"
+    for n in (3, 4):
+        if len(padded) >= n:
+            for i in range(len(padded) - n + 1):
+                feats.append((f"g{n}:{padded[i:i+n]}", 0.45))
+    return feats
+
+
+class LocalStaticDenseIndex:
+    """Per-chat resident float32 dense matrix for sub-millisecond local System 1 cosine scoring."""
+
+    def __init__(
+        self,
+        *,
+        dim: int = 256,
+        encoder_id: str = "slavik-ru-subword-256-v1",
+        model2vec_path: Optional[Path] = None,
+    ) -> None:
+        self.dim = int(dim)
+        self.encoder_id = str(encoder_id)
+        self._m2v_vocab: dict[str, int] = {}
+        self._m2v_mat: Optional[np.ndarray] = None
+        if model2vec_path and Path(model2vec_path).is_file():
+            self._load_model2vec(Path(model2vec_path))
+        # Per-chat cache: chat_id -> (corpus_rev, item_ids_list, unit_float32_matrix)
+        self._chat_mats: dict[int, tuple[int, list[int], np.ndarray]] = {}
+
+    def _load_model2vec(self, path: Path) -> None:
+        data = np.load(path, allow_pickle=False)
+        meta = json.loads(str(data["meta_json"]))
+        self.encoder_id = str(meta["encoder_id"])
+        vocab = json.loads(str(data["vocab_json"]))
+        self._m2v_vocab = {str(k): int(v) for k, v in vocab.items()}
+        emb = data["embeddings"]
+        if emb.dtype == np.uint8:
+            scales = data["scales"].astype(np.float32)[:, None]
+            zp = data["zero_points"].astype(np.float32)[:, None]
+            mat = scales * (emb.astype(np.float32) - zp)
+        else:
+            mat = emb.astype(np.float32)
+        self.dim = int(mat.shape[1])
+        self._m2v_mat = mat
+
+    def encode(self, text: str) -> Optional[np.ndarray]:
+        """Encode text into a unit-norm float32 vector, or None if empty / all-unknown / zero-norm."""
+        toks = _norm_ru(text)
+        if not toks:
+            return None
+        if self._m2v_mat is not None and self._m2v_vocab:
+            idxs = [self._m2v_vocab[t] for t in toks if t in self._m2v_vocab]
+            if not idxs:
+                return None
+            vec = self._m2v_mat[idxs].mean(axis=0).astype(np.float32)
+        else:
+            vec = np.zeros(self.dim, dtype=np.float32)
+            for tok in toks[:48]:
+                for feat, weight in _token_features(tok):
+                    h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+                    h_int = int.from_bytes(h, "little")
+                    b1 = h_int % self.dim
+                    b2 = (h_int >> 17) % self.dim
+                    s1 = 1.0 if (h_int & 1) else -1.0
+                    s2 = 1.0 if (h_int & 2) else -1.0
+                    vec[b1] += s1 * weight
+                    vec[b2] += s2 * weight * 0.7
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-8 or not np.isfinite(norm):
+            return None
+        return vec / norm
+
+    def build_chat_matrix(self, chat_id: int, corpus_rev: int, rows: Sequence[tuple[int, str]]) -> None:
+        ids: list[int] = []
+        vecs: list[np.ndarray] = []
+        for item_id, text in rows:
+            v = self.encode(text)
+            if v is not None:
+                ids.append(int(item_id))
+                vecs.append(v)
+        if vecs:
+            mat = np.vstack(vecs).astype(np.float32, copy=False)
+        else:
+            mat = np.zeros((0, self.dim), dtype=np.float32)
+        self._chat_mats[int(chat_id)] = (int(corpus_rev), ids, mat)
+
+    def invalidate_chat(self, chat_id: int) -> None:
+        self._chat_mats.pop(int(chat_id), None)
+
+    def get_cached(self, chat_id: int) -> Optional[tuple[int, list[int], np.ndarray]]:
+        return self._chat_mats.get(int(chat_id))
+
+    def score_chat(
+        self,
+        chat_id: int,
+        query: str,
+        eligible_ids: Optional[set[int]] = None,
+        top_k: int = 24,
+    ) -> list[tuple[int, float]]:
+        """Score resident chat matrix against query in float32; returns [(item_id, cosine), ...] desc."""
+        entry = self._chat_mats.get(int(chat_id))
+        if not entry or entry[2].shape[0] == 0:
+            return []
+        q = self.encode(query)
+        if q is None:
+            return []
+        _rev, ids, mat = entry
+        sims = mat @ q
+        pairs: list[tuple[int, float]] = []
+        for idx, sim in enumerate(sims.tolist()):
+            iid = ids[idx]
+            if eligible_ids is not None and iid not in eligible_ids:
+                continue
+            pairs.append((iid, float(sim)))
+        pairs.sort(key=lambda x: (-x[1], x[0]))
+        return pairs[:top_k]
