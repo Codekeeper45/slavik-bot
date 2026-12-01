@@ -4713,7 +4713,7 @@ class ToolExecutor:
                             file_path=str(raw_path)[:300],
                             recipe_code=c.last_repl_code,
                             msg_id=int(sent_id),
-                            meta={"filename": bio.name, "media_type": mtype, "bytes": len(data)},
+                            meta={"filename": bio.name, "media_type": mtype, "bytes": len(data), "owner_only": bool(c.is_owner)},
                         )
                     except Exception as ae:
                         log.debug("record_artifact_version skipped: %s", ae)
@@ -4737,12 +4737,15 @@ class ToolExecutor:
                 c.chat_id,
                 artifact_key=str(args.get("key") or ""),
                 limit=max(1, min(50, int(args.get("limit") or 15))),
+                include_owner_only=bool(c.is_owner),
             )
 
         if method == "load_artifact_code":
             if c.memory_engine is None:
                 return {"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}
-            art_row = await c.memory_engine.get_artifact_version(c.chat_id, args.get("key_or_id"))
+            art_row = await c.memory_engine.get_artifact_version(
+                c.chat_id, args.get("key_or_id"), include_owner_only=bool(c.is_owner)
+            )
             if not art_row:
                 return {"ok": False, "error": f"Артефакт '{args.get('key_or_id')}' не найден"}
             return {"ok": True, **art_row}
@@ -4822,15 +4825,40 @@ class ToolExecutor:
             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
             if ws_dir is None:
                 return {"ok": False, "error": "Sandbox workspace unavailable"}
-            dest_dir = ws_dir / out_sub
-            dest_dir.mkdir(parents=True, exist_ok=True)
+            ws_real = ws_dir.resolve()
+            dest_dir = ws_real / out_sub
+            if dest_dir.is_symlink():
+                return {"ok": False, "error": "Refused symlink destination directory"}
+            dest_dir.mkdir(parents=False, exist_ok=True)
+            if dest_dir.resolve().parent != ws_real:
+                return {"ok": False, "error": "Destination escapes sandbox workspace"}
+            dir_fd = os.open(str(dest_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
             from telethon.tl.functions.messages import GetStickerSetRequest
             from telethon.tl.types import InputStickerSetShortName, DocumentAttributeSticker
             try:
                 res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sname), hash=0))
             except Exception as e:
+                os.close(dir_fd)
                 return {"ok": False, "error": f"Не удалось загрузить стикерпак '{sname}': {e}"}
             sem_dl = asyncio.Semaphore(6)
+
+            def _safe_write_rel(rel_name: str, payload: bytes) -> bool:
+                try:
+                    fd = os.open(
+                        rel_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o644,
+                        dir_fd=dir_fd,
+                    )
+                except FileExistsError:
+                    # Only reuse if existing entry is a regular non-symlink file
+                    st_f = os.stat(rel_name, dir_fd=dir_fd, follow_symlinks=False)
+                    return os.path.isfile(dest_dir / rel_name) and not (dest_dir / rel_name).is_symlink() and st_f.st_size > 0
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+                return True
 
             async def _dl_one(idx_d: int, doc: Any) -> Optional[dict[str, Any]]:
                 mime = str(getattr(doc, "mime_type", "") or "").lower()
@@ -4842,7 +4870,14 @@ class ToolExecutor:
                 fname = f"st_{idx_d:03d}_{doc.id}.{ext}"
                 fpath = dest_dir / fname
                 try:
-                    if not fpath.is_file():
+                    already_ok = False
+                    try:
+                        st_e = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
+                        if st_e.st_size > 0 and not fpath.is_symlink():
+                            already_ok = True
+                    except FileNotFoundError:
+                        pass
+                    if not already_ok:
                         async with sem_dl:
                             if "webp" in mime or "png" in mime or "jpeg" in mime:
                                 raw = await c.client.download_media(doc, file=bytes)
@@ -4850,8 +4885,8 @@ class ToolExecutor:
                                 thumbs = getattr(doc, "thumbs", None) or []
                                 raw = await c.client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
                         if raw:
-                            fpath.write_bytes(raw)
-                    if fpath.is_file():
+                            already_ok = _safe_write_rel(fname, raw)
+                    if already_ok:
                         return {
                             "index": idx_d,
                             "doc_id": int(doc.id),
@@ -4863,10 +4898,13 @@ class ToolExecutor:
                     return None
                 return None
 
-            raw_items = await asyncio.gather(
-                *(_dl_one(idx, doc) for idx, doc in enumerate((res_ss.documents or [])[:lim], 1)),
-                return_exceptions=False,
-            )
+            try:
+                raw_items = await asyncio.gather(
+                    *(_dl_one(idx, doc) for idx, doc in enumerate((res_ss.documents or [])[:lim], 1)),
+                    return_exceptions=False,
+                )
+            finally:
+                os.close(dir_fd)
             items_out = [x for x in raw_items if x is not None]
             return {
                 "ok": True,

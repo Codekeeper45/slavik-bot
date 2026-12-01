@@ -73,7 +73,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             """SELECT m.*, s.title, s.stage, s.heat, s.last_obs_at, s.last_use_at
                FROM memory_items m
                JOIN situation_details s ON s.item_version_id = m.id
-               WHERE m.scope_chat_id = ? AND m.family = 'situation' AND m.status NOT IN ('erased', 'superseded')
+               WHERE m.scope_chat_id = ? AND m.family = 'situation' AND m.status NOT IN ('erased', 'quarantined', 'superseded')
                ORDER BY CASE s.stage WHEN 'active' THEN 0 WHEN 'cooling' THEN 1 ELSE 2 END, s.heat DESC, m.id DESC
                LIMIT 60""",
             (cid,),

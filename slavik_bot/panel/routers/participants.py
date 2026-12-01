@@ -154,7 +154,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         cur_facts = await pctx.db.conn.execute(
             """SELECT * FROM memory_items
                WHERE scope_chat_id = ? AND subject_user_id = ? AND family = 'atomic'
-                 AND status NOT IN ('erased')
+                 AND status NOT IN ('erased', 'quarantined')
                ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'shadow' THEN 1 ELSE 2 END, pinned DESC, id DESC
                LIMIT 80""",
             (cid, uid),
@@ -174,7 +174,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                FROM memory_item_people mp
                JOIN memory_items m ON m.id = mp.item_version_id
                JOIN situation_details s ON s.item_version_id = m.id
-               WHERE mp.user_id = ? AND m.scope_chat_id = ? AND m.family = 'situation' AND m.status NOT IN ('erased', 'superseded')
+               WHERE mp.user_id = ? AND m.scope_chat_id = ? AND m.family = 'situation' AND m.status NOT IN ('erased', 'quarantined', 'superseded')
                ORDER BY s.heat DESC LIMIT 20""",
             (uid, cid),
         )

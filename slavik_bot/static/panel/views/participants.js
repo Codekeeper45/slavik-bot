@@ -241,7 +241,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       el("div", { class: "grid-3" },
         el("div", {}, el("label", { class: "lbl", text: "Respect (-10..10)" }), rInp),
         el("div", {}, el("label", { class: "lbl", text: "Trust (-10..10)" }), tInp),
-        el("div", {}, el("label", { class: "lbl", text: "Friction (-10..10)" }), fInp),
+        el("div", {}, el("label", { class: "lbl", text: "Friction (0..10)" }), fInp),
       ),
     ),
   );

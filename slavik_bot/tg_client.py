@@ -2256,9 +2256,6 @@ class SlavikUserbot:
             pure_dialogue_window=bool(win_meta),
         )
         messages = assembled.messages
-        tctx.ledger.turn_id = turn_id
-        tctx.ledger.prefix_hash = assembled.prefix_hash
-        tctx.ledger.dynamic_hash = assembled.dynamic_hash
 
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
@@ -2318,6 +2315,9 @@ class SlavikUserbot:
             turn_id=turn_id,
             is_owner_verified=eff_is_owner,
         )
+        tctx.ledger.turn_id = turn_id
+        tctx.ledger.prefix_hash = assembled.prefix_hash
+        tctx.ledger.dynamic_hash = assembled.dynamic_hash
         executor = ToolExecutor(tctx)
 
         final_text = ""
