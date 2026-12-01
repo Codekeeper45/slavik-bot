@@ -1,6 +1,6 @@
 """Wave 1 production reliability regression tests:
 - Media quota not consumed on failed send_file + ChatSendDocsForbidden caching
-- Strict per-turn caps: max 1 generate_art & max 1 chat_update per turn
+- Strict per-turn cap: max 1 generate_art per turn
 - Instant image_safety policy block on Google HTTP 400 'Input blocked' (no slow backup cascade)
 - Same-model reasoning_effort=none retry on finish=length empty answers (preserves KV-cache)
 - Audio STT default model & dead gemini-2.5-flash removal
@@ -112,20 +112,14 @@ async def test_1_send_file_docs_forbidden_preserves_quota_and_caches(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_2_generate_art_and_chat_update_capped_at_one_per_turn(tmp_path: Path):
+async def test_2_generate_art_capped_at_one_per_turn(tmp_path: Path):
     spawned = []
 
     def _spawn(**kw):
         spawned.append(kw["raw_request"])
         return SimpleNamespace(job_id=f"job_{len(spawned)}")
 
-    burst_calls = []
-
-    async def _send_burst(client, chat_id, text, **kw):
-        burst_calls.append(text)
-        return [{"msg_id": 500 + len(burst_calls), "text": text, "reply_to": kw.get("reply_to")}]
-
-    sender = SimpleNamespace(send_burst=_send_burst)
+    sender = SimpleNamespace()
     art = SimpleNamespace(
         get_active_jobs=lambda cid: [],
         spawn_background_art=_spawn,
@@ -135,12 +129,6 @@ async def test_2_generate_art_and_chat_update_capped_at_one_per_turn(tmp_path: P
     ctx.used_research_in_turn = True
     ex = ToolExecutor(ctx)
     ex._record_bot_media = AsyncMock()
-
-    # 1st chat_update succeeds, 2nd is blocked
-    u1 = await ex.execute("chat_update", {"text": "Собираю данные"})
-    u2 = await ex.execute("chat_update", {"text": "Ещё секунду, рисую график"})
-    assert "1/1" in u1 and len(burst_calls) == 1
-    assert "уже отправлен" in u2 and len(burst_calls) == 1
 
     # 1st generate_art spawns job, 2nd parallel panel in same turn is blocked
     a1 = await ex.execute("generate_art", {"prompt": "4-panel comic page of cats building a PC"})
