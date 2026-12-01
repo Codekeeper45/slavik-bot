@@ -251,17 +251,17 @@ def build_router(pctx: PanelContext) -> APIRouter:
         if len(an) < 2:
             raise HTTPException(status_code=400, detail="Alias too short")
         async with pctx.db._write_lock:
-            await pctx.db.conn.execute(
+            await eng.conn.execute(
                 "INSERT OR IGNORE INTO entity_aliases(chat_id, alias_norm, display, user_id, valid_from, confidence) VALUES(?, ?, ?, ?, ?, 1.0)",
                 (cid, an, req.alias.strip()[:64], uid, time.time()),
             )
-            cur_it = await pctx.db.conn.execute(
+            cur_it = await eng.conn.execute(
                 "SELECT id FROM memory_items WHERE scope_chat_id = ? AND subject_user_id = ? AND status IN ('active', 'cooling')",
                 (cid, uid),
             )
             for ir in await cur_it.fetchall():
                 await eng._sync_fts_row(int(ir["id"]))
-            await pctx.db.conn.commit()
+            await eng.conn.commit()
         eng._bump_corpus_rev(cid)
         return {"ok": True, "alias_norm": an}
 
