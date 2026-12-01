@@ -2807,12 +2807,20 @@ function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '' } = {}) 
   return html;
 }
 
+function providerVoiceIds(prov) {
+  return new Set((VOICES[prov] || []).map(v => v.id));
+}
+
 function refreshGlobalVoiceSelect(preferVal) {
   const prov = document.getElementById('setTtsProv')?.value || 'gemini';
   const sel = document.getElementById('setTtsVoice');
   if (!sel) return;
-  const cur = preferVal !== undefined ? preferVal : sel.value;
   const fallback = prov === 'edge' ? 'kk-KZ-DauletNeural' : (prov === 'grok' ? 'leo' : (prov === 'fish' ? '' : 'Puck'));
+  let cur = preferVal !== undefined ? preferVal : sel.value;
+  // When user switches provider manually, auto-pick a valid voice for that provider instead of dragging an incompatible voice
+  if (preferVal === undefined && prov !== 'fish' && !providerVoiceIds(prov).has(cur)) {
+    cur = fallback;
+  }
   sel.innerHTML = voiceOptionsHtml(cur || fallback, {
     provider: prov,
     emptyLabel: prov === 'fish' ? 'Выбери голос в каталоге Fish Audio ниже...' : '',
@@ -2823,7 +2831,10 @@ function refreshPersonaVoiceSelect(preferVal) {
   const prov = document.getElementById('pTtsProv')?.value || '';
   const sel = document.getElementById('pVoice');
   if (!sel) return;
-  const cur = preferVal !== undefined ? preferVal : sel.value;
+  let cur = preferVal !== undefined ? preferVal : sel.value;
+  if (preferVal === undefined && prov && prov !== 'fish' && cur && !providerVoiceIds(prov).has(cur)) {
+    cur = '';
+  }
   sel.innerHTML = voiceOptionsHtml(cur, {
     provider: prov || 'all',
     emptyLabel: 'По умолчанию (глобал)',
