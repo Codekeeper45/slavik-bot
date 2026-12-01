@@ -378,8 +378,13 @@ class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.conn: Optional[aiosqlite.Connection] = None
+        self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+
+    def register_extra_conn(self, conn: aiosqlite.Connection) -> None:
+        if conn is not None and conn not in self._extra_conns:
+            self._extra_conns.append(conn)
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,6 +392,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         # SQLite's built-in lower() is ASCII-only; override with full Unicode lower() for Cyrillic queries.
         await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+        await self.conn.execute("PRAGMA busy_timeout = 10000")
         await self.conn.executescript(SCHEMA_SQL)
         await self._apply_migrations()
         await self._sync_vec_fts_rowids()
@@ -437,6 +443,12 @@ class Database:
         )
 
     async def close(self) -> None:
+        for ec in list(self._extra_conns):
+            try:
+                await ec.close()
+            except Exception:
+                pass
+        self._extra_conns.clear()
         if self.conn:
             await self.conn.close()
             self.conn = None
@@ -1947,11 +1959,18 @@ class Database:
         async with self._vec_lock:
             if self.conn is None:
                 return 0
-            # Tombstone guard: never resurrect a deleted chat message via a delayed background embedding task
+            # Tombstone guard: never resurrect a deleted chat message or erased/archived/superseded memory item
             if kind == "msg":
                 ex_cur = await self.conn.execute(
                     "SELECT 1 FROM messages WHERE chat_id = ? AND msg_id = ? LIMIT 1",
                     (int(chat_id), int(ref_id)),
+                )
+                if (await ex_cur.fetchone()) is None:
+                    return 0
+            elif kind == "memory_item":
+                ex_cur = await self.conn.execute(
+                    "SELECT 1 FROM memory_items WHERE id = ? AND scope_chat_id = ? AND status = 'active' AND superseded_by_id IS NULL LIMIT 1",
+                    (int(ref_id), int(chat_id)),
                 )
                 if (await ex_cur.fetchone()) is None:
                     return 0

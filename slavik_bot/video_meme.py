@@ -267,6 +267,11 @@ async def extract_clip_audio_ogg(video_bytes: bytes, *, start_sec: float = 0.0, 
         )
         try:
             await asyncio.wait_for(proc.wait(), timeout=20.0)
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -338,6 +343,11 @@ async def build_subtitled_gif(
             )
             try:
                 _, err_b = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
@@ -469,6 +479,11 @@ async def build_subtitled_video_sticker(
             )
             try:
                 _, err_b = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()

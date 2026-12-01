@@ -82,8 +82,9 @@ class SandboxManager:
             pass
         return d
 
-    def resolve_workspace_path(self, chat_id: int, sandbox_path: str, is_owner: bool = False) -> Path:
-        """Safely map '/workspace/foo.png', '/chat_workspace/foo.png' (owner read-only), or 'foo.png' inside workspace."""
+    def resolve_workspace_read(self, chat_id: int, sandbox_path: str, is_owner: bool = False) -> tuple[Path, Path]:
+        """Safely resolve a read path inside workspace, returning (resolved_path, allowed_root).
+        Allows owner read-only access to '/chat_workspace/...' and owner fallback to chat's shared workspace."""
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
         raw = (sandbox_path or "").strip()
         if "\x00" in raw:
@@ -94,7 +95,7 @@ class SandboxManager:
             cand_c = (chat_ws / rel_c).resolve()
             if cand_c != chat_ws and chat_ws not in cand_c.parents:
                 raise ValueError(f"Path escapes chat workspace: {sandbox_path}")
-            return cand_c
+            return cand_c, chat_ws
         if raw.startswith("/workspace/"):
             rel = raw[len("/workspace/"):]
         elif raw == "/workspace":
@@ -109,7 +110,32 @@ class SandboxManager:
             chat_ws = self.workspace_for(chat_id, is_owner=False).resolve()
             alt = (chat_ws / rel).resolve()
             if (alt == chat_ws or chat_ws in alt.parents) and alt.exists():
-                return alt
+                return alt, chat_ws
+        return candidate, ws
+
+    def resolve_workspace_path(
+        self, chat_id: int, sandbox_path: str, is_owner: bool = False, *, for_write: bool = False
+    ) -> Path:
+        """Safely map '/workspace/foo.png' or 'foo.png' inside workspace.
+        When for_write=True, ALWAYS stays inside the caller's own writable workspace (never falls back to /chat_workspace)."""
+        if not for_write:
+            fp, _ = self.resolve_workspace_read(chat_id, sandbox_path, is_owner=is_owner)
+            return fp
+        ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
+        raw = (sandbox_path or "").strip()
+        if "\x00" in raw:
+            raise ValueError("Недопустимый путь")
+        if raw.startswith("/chat_workspace"):
+            raise ValueError("Запись в /chat_workspace запрещена — пиши в /workspace")
+        if raw.startswith("/workspace/"):
+            rel = raw[len("/workspace/"):]
+        elif raw == "/workspace":
+            rel = ""
+        else:
+            rel = raw.lstrip("/")
+        candidate = (ws / rel).resolve()
+        if candidate != ws and ws not in candidate.parents:
+            raise ValueError(f"Path escapes sandbox workspace: {sandbox_path}")
         return candidate
 
     def list_sessions(self) -> list[dict[str, Any]]:

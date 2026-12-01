@@ -300,14 +300,17 @@ class RefEngine:
             (*scopes, cid),
         )
         out = []
-        seen_slugs: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
         for r in await cur.fetchall():
             d = dict(r)
             sl = str(d.get("slug") or "")
-            # Local chat visual entity card takes strict precedence over federated sibling cards
-            if sl in seen_slugs and int(d.get("chat_id") or 0) != cid:
+            ns = str(d.get("namespace") or "community_oc")
+            key = (ns, sl)
+            # Local chat visual entity card takes precedence within the same namespace,
+            # while keeping global public_canon available for explicit prefer_canon=True queries!
+            if key in seen_keys and int(d.get("chat_id") or 0) != cid:
                 continue
-            seen_slugs.add(sl)
+            seen_keys.add(key)
             d["is_federated"] = int(d.get("chat_id") or 0) not in (0, cid)
             try:
                 d["anchor_media_ids"] = json.loads(d.get("anchor_media_ids") or "[]")
@@ -1084,6 +1087,7 @@ class RefEngine:
         art_pipeline: Any = None,
         local_pack_items: Optional[list[dict[str, Any]]] = None,
         extra_media_candidates: Optional[list[dict[str, Any]]] = None,
+        run_id: str = "",
     ) -> dict[str, Any]:
         """One-call multi-pack + chat-photo parallel Vision contact-sheet search & multi-variant pixel judge!
 
@@ -1436,45 +1440,67 @@ class RefEngine:
                     r["reason"] = "Текст есть только в подписи Telegram, а на самих пикселях картинки его нет (обманка)."
         sheet_bytes_final = judged.get("sheet_bytes") or b""
 
-        # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/`!
+        # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/` (or isolated per-call subdir)!
         comparison_ws_path = ""
         if workspace_dir is not None:
             ws_real = workspace_dir.resolve()
-            out_dir = ws_real / "found_refs"
-            if not out_dir.is_symlink():
-                out_dir.mkdir(parents=False, exist_ok=True)
-                if out_dir.resolve().parent == ws_real:
-                    out_fd = os.open(
-                        str(out_dir),
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                    )
-                    try:
-                        # Clean previous search exports so stale refs from unrelated characters never leak!
-                        for old_f in out_dir.iterdir():
-                            if not old_f.is_symlink() and old_f.is_file() and (
-                                old_f.name == "_comparison_sheet.jpg" or old_f.name.startswith("ref_")
-                            ):
-                                try:
-                                    os.unlink(old_f.name, dir_fd=out_fd)
-                                except Exception:
-                                    pass
-                        if sheet_bytes_final and not (out_dir / "_comparison_sheet.jpg").is_symlink():
-                            if _atomic_write_in_dir(out_fd, "_comparison_sheet.jpg", sheet_bytes_final):
-                                comparison_ws_path = "/workspace/found_refs/_comparison_sheet.jpg"
-                        by_sha = {f["sha256_16"]: f.get("bytes") for f in finalists}
-                        for rank_i, em in enumerate(exact_matches, 1):
-                            raw_m = by_sha.get(em.get("sha256_16"))
-                            if not raw_m:
-                                continue
-                            if em.get("source_kind") == "sticker_pack":
-                                safe_pk = re.sub(r"[^a-zA-Z0-9_-]", "_", str(em.get("pack_short") or "pack"))[:28]
-                                fname = f"ref_{rank_i:02d}_{safe_pk}_st{int(em.get('sticker_index') or 0):03d}_{int(em.get('doc_id') or 0)}.webp"
-                            else:
-                                fname = f"ref_{rank_i:02d}_msg_{int(em.get('msg_id') or 0)}.jpg"
-                            if not (out_dir / fname).is_symlink() and _atomic_write_in_dir(out_fd, fname, raw_m):
-                                em["workspace_path"] = f"/workspace/found_refs/{fname}"
-                    finally:
-                        os.close(out_fd)
+            base_dir = ws_real / "found_refs"
+            safe_run = re.sub(r"[^a-zA-Z0-9_-]", "", str(run_id or ""))[:24]
+            if not base_dir.is_symlink():
+                base_dir.mkdir(parents=False, exist_ok=True)
+                if base_dir.resolve().parent == ws_real:
+                    if safe_run:
+                        # Prune only older isolated search dirs beyond the 6 most recent so concurrent/recent searches never wipe each other!
+                        try:
+                            old_runs = sorted(
+                                [p for p in base_dir.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith("s_")],
+                                key=lambda p: p.stat().st_mtime,
+                                reverse=True,
+                            )
+                            for stale_d in old_runs[6:]:
+                                shutil.rmtree(stale_d, ignore_errors=True)
+                        except Exception:
+                            pass
+                        out_dir = base_dir / safe_run
+                        if not out_dir.is_symlink():
+                            out_dir.mkdir(parents=False, exist_ok=True)
+                        ws_prefix = f"/workspace/found_refs/{safe_run}"
+                    else:
+                        out_dir = base_dir
+                        ws_prefix = "/workspace/found_refs"
+                    if not out_dir.is_symlink() and ws_real in out_dir.resolve().parents:
+                        out_fd = os.open(
+                            str(out_dir),
+                            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        )
+                        try:
+                            if not safe_run:
+                                # Legacy flat mode: clean previous search exports in found_refs/
+                                for old_f in out_dir.iterdir():
+                                    if not old_f.is_symlink() and old_f.is_file() and (
+                                        old_f.name == "_comparison_sheet.jpg" or old_f.name.startswith("ref_")
+                                    ):
+                                        try:
+                                            os.unlink(old_f.name, dir_fd=out_fd)
+                                        except Exception:
+                                            pass
+                            if sheet_bytes_final and not (out_dir / "_comparison_sheet.jpg").is_symlink():
+                                if _atomic_write_in_dir(out_fd, "_comparison_sheet.jpg", sheet_bytes_final):
+                                    comparison_ws_path = f"{ws_prefix}/_comparison_sheet.jpg"
+                            by_sha = {f["sha256_16"]: f.get("bytes") for f in finalists}
+                            for rank_i, em in enumerate(exact_matches, 1):
+                                raw_m = by_sha.get(em.get("sha256_16"))
+                                if not raw_m:
+                                    continue
+                                if em.get("source_kind") == "sticker_pack":
+                                    safe_pk = re.sub(r"[^a-zA-Z0-9_-]", "_", str(em.get("pack_short") or "pack"))[:28]
+                                    fname = f"ref_{rank_i:02d}_{safe_pk}_st{int(em.get('sticker_index') or 0):03d}_{int(em.get('doc_id') or 0)}.webp"
+                                else:
+                                    fname = f"ref_{rank_i:02d}_msg_{int(em.get('msg_id') or 0)}.jpg"
+                                if not (out_dir / fname).is_symlink() and _atomic_write_in_dir(out_fd, fname, raw_m):
+                                    em["workspace_path"] = f"{ws_prefix}/{fname}"
+                        finally:
+                            os.close(out_fd)
 
         return {
             "ok": True,

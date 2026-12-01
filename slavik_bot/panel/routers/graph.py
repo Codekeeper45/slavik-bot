@@ -44,6 +44,14 @@ def build_router(pctx: PanelContext) -> APIRouter:
         sup_sql = "" if include_suppressed else "AND suppressed_by_admin = 0"
 
         if ref > 0:
+            cur_ref = await pctx.db.conn.execute(
+                """SELECT 1 FROM memory_items
+                   WHERE id = ? AND scope_chat_id IN (0, ?) AND status NOT IN ('erased', 'quarantined')
+                   LIMIT 1""",
+                (int(ref), cid),
+            )
+            if (await cur_ref.fetchone()) is None:
+                return {"chat_id": cid, "center": int(ref), "depth": d, "nodes": [], "edges": []}
             visited: set[int] = {int(ref)}
             frontier: set[int] = {int(ref)}
             edges_out: dict[int, dict[str, Any]] = {}
@@ -83,22 +91,44 @@ def build_router(pctx: PanelContext) -> APIRouter:
             node_ids = sorted(nset)[:45]
 
         nodes: list[dict[str, Any]] = []
+        allowed_node_ids: set[int] = set()
         if node_ids:
             ph = ",".join("?" for _ in node_ids)
             cur_n = await pctx.db.conn.execute(
-                f"SELECT id, family, kind, status, statement, subject_user_id, pinned FROM memory_items WHERE id IN ({ph})",
-                node_ids,
+                f"""SELECT id, family, kind, status, statement, subject_user_id, pinned
+                    FROM memory_items
+                    WHERE id IN ({ph})
+                      AND scope_chat_id IN (0, ?)
+                      AND status NOT IN ('erased', 'quarantined')""",
+                (*node_ids, cid),
             )
             for nr in await cur_n.fetchall():
                 nd = dict(nr)
                 nd["label"] = (nd.get("statement") or "")[:72]
                 nodes.append(nd)
+                allowed_node_ids.add(int(nd["id"]))
+        edges = [
+            e for e in edges
+            if int(e["src_version"]) in allowed_node_ids and int(e["dst_version"]) in allowed_node_ids
+        ]
         return {"chat_id": cid, "center": int(ref), "depth": d, "nodes": nodes, "edges": edges}
 
     @router.post("/edges")
     async def create_edge(req: EdgeCreateReq) -> dict[str, Any]:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
+        cid = int(req.chat_id)
+        src_v, dst_v = int(req.src_version), int(req.dst_version)
+        cur_chk = await pctx.db.conn.execute(
+            """SELECT id FROM memory_items
+               WHERE id IN (?, ?)
+                 AND scope_chat_id IN (0, ?)
+                 AND status NOT IN ('erased', 'quarantined')""",
+            (src_v, dst_v, cid),
+        )
+        found_ids = {int(r["id"]) for r in await cur_chk.fetchall()}
+        if src_v not in found_ids or dst_v not in found_ids:
+            raise HTTPException(status_code=404, detail="Узлы ребра не найдены в этом чате или находятся в карантине")
         w = EDGE_WEIGHTS.get(req.edge_type, 0.6)
         now = time.time()
         async with pctx.db._write_lock:
@@ -106,11 +136,13 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 """INSERT INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at)
                    VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
                    ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
-                     active=1, suppressed_by_admin=0, weight=excluded.weight, basis=excluded.basis""",
-                (int(req.chat_id), int(req.src_version), int(req.dst_version), req.edge_type, req.direction, w, req.basis[:120], now),
+                     active=1, suppressed_by_admin=0, weight=excluded.weight, basis=excluded.basis
+                   RETURNING id""",
+                (cid, src_v, dst_v, req.edge_type, req.direction, w, req.basis[:120], now),
             )
+            row_e = await cur.fetchone()
             await pctx.db.conn.commit()
-            eid = int(cur.lastrowid or 0)
+            eid = int(row_e["id"]) if row_e else int(cur.lastrowid or 0)
         return {"ok": True, "edge_id": eid, "weight": w}
 
     @router.post("/edges/{edge_id}/suppress")

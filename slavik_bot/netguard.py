@@ -191,6 +191,7 @@ async def safe_get(
     max_bytes: int = 2_000_000,
     timeout: float = 18.0,
     max_redirects: int = 4,
+    return_redirect: bool = False,
     headers: Optional[dict[str, str]] = None,
 ) -> SafeResponse:
     """SSRF-safe GET with DNS validation, IP pinning, manual redirect validation, overall deadline and strict body cap."""
@@ -226,6 +227,15 @@ async def safe_get(
                 ext = {"sni_hostname": host} if parts.scheme.lower() == "https" and lit is None else {}
                 async with hc.stream("GET", pinned, headers=req_headers, extensions=ext) as r:
                     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        if return_redirect:
+                            return SafeResponse(
+                                url=cur,
+                                status_code=r.status_code,
+                                headers={k.lower(): v for k, v in r.headers.items()},
+                                content=b"",
+                                truncated=False,
+                                redirects=hops,
+                            )
                         hops.append(cur)
                         cur = urljoin(cur, r.headers["location"])
                         continue

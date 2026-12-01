@@ -114,6 +114,7 @@ async def extract_fullres_video_frame(raw_video: bytes, *, timeout: float = 15.0
             if ss != "0":
                 cmd += ["-ss", ss]
             cmd += ["-i", str(in_p), "-frames:v", "1", "-f", "image2", str(out_p)]
+            proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -123,7 +124,15 @@ async def extract_fullres_video_frame(raw_video: bytes, *, timeout: float = 15.0
                 await asyncio.wait_for(proc.communicate(), timeout=timeout)
                 if proc.returncode == 0 and out_p.exists() and out_p.stat().st_size > 100:
                     return out_p.read_bytes()
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             except Exception as e:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
                 log.debug("extract_fullres_video_frame ss=%s failed: %s", ss, e)
     return b""
 

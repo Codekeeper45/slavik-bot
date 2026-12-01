@@ -323,7 +323,7 @@ class PinterestClient:
             if not is_pinterest_url(cur):
                 return {"error": "Редирект ведёт за пределы Pinterest — заблокировано."}
             try:
-                r = await safe_get(cur, max_bytes=1_500_000, timeout=12.0, max_redirects=0, headers=hdrs_pin)
+                r = await safe_get(cur, max_bytes=1_500_000, timeout=12.0, max_redirects=0, return_redirect=True, headers=hdrs_pin)
             except SSRFError as e:
                 return {"error": f"URL заблокирован защитой SSRF: {e}"}
             except Exception as e:
