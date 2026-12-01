@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T12:46:00Z",
+  "title": "Design System: Slavik Minimalist Control Surface",
+  "extensions": {
+    "colorMeta": {
+      "paper-canvas": {
+        "role": "neutral",
+        "displayName": "Warm Light Paper",
+        "canonical": "#F4F4F1",
+        "tonalRamp": ["#161614", "#32322D", "#4A4A43", "#6B6B62", "#9A9A90", "#CFCFC7", "#EFEFE9", "#F4F4F1"]
+      },
+      "graphite-canvas": {
+        "role": "neutral",
+        "displayName": "Matte Dark Graphite",
+        "canonical": "#101113",
+        "tonalRamp": ["#101113", "#141619", "#191B1F", "#22252B", "#3B4150", "#6B7280", "#A6ACB8", "#F1F2F4"]
+      },
+      "cobalt-primary": {
+        "role": "primary",
+        "displayName": "Operator Cobalt",
+        "canonical": "#2952FF",
+        "tonalRamp": ["#0E1B5E", "#162D9E", "#1E42E0", "#2952FF", "#4E70FF", "#6688FF", "#8BA6FF", "#DCE4FF"]
+      },
+      "semantic-ok": {
+        "role": "semantic",
+        "displayName": "Signal Pine",
+        "canonical": "#126E46",
+        "tonalRamp": ["#0A3623", "#126E46", "#1D8F5D", "#2CB277", "#3DD08F", "#79E2B3", "#BCEFD8", "#E6F8F0"]
+      },
+      "semantic-danger": {
+        "role": "semantic",
+        "displayName": "Alert Crimson",
+        "canonical": "#B32323",
+        "tonalRamp": ["#571010", "#851919", "#B32323", "#D83D3D", "#F26868", "#F79898", "#FBCACA", "#FDECEC"]
+      }
+    },
+    "typographyMeta": {
+      "headline": { "displayName": "Page Headline", "purpose": "Sticky top-bar H1 screen title." },
+      "kpi": { "displayName": "KPI Counter", "purpose": "Tabular summary numbers in the 3x2 dashboard strip." },
+      "title": { "displayName": "Card & Chat Title", "purpose": "Section titles and chat names above folder tabs." },
+      "body": { "displayName": "Operator Body", "purpose": "Default legible Cyrillic prose and table data at 15px." },
+      "label": { "displayName": "Control Label", "purpose": "Borderless row labels, tabs, and button captions." },
+      "mono": { "displayName": "Telemetry Mono", "purpose": "Chat IDs, model slugs, KV-cache ratios, and policy badges." }
+    },
+    "shadows": [
+      { "name": "card-light", "value": "0 1px 2px rgba(22, 22, 20, 0.04), 0 10px 28px -18px rgba(22, 22, 20, 0.10)", "purpose": "Soft paper elevation without borders." },
+      { "name": "card-dark", "value": "0 1px 2px rgba(0, 0, 0, 0.30), 0 12px 28px -18px rgba(0, 0, 0, 0.55)", "purpose": "Graphite card lift on dark canvas." },
+      { "name": "float", "value": "0 16px 40px -12px rgba(22, 22, 20, 0.18), 0 2px 6px rgba(22, 22, 20, 0.06)", "purpose": "Modal dialogs, toasts, and mobile drawer." },
+      { "name": "micro-sq", "value": "0 1px 2px rgba(22, 22, 20, 0.06)", "purpose": "Grounds .num-sq steppers, switch thumbs, and active pills." }
+    ],
+    "motion": [
+      { "name": "ease-tactile", "value": "cubic-bezier(0.2, 0.8, 0.2, 1)", "purpose": "Crisp 140–150ms state feedback on buttons, tabs, switches, and drawers." }
+    ],
+    "breakpoints": [
+      { "name": "tiers-3col", "value": "1220px" },
+      { "name": "chats-1col", "value": "1120px" },
+      { "name": "drawer-shell", "value": "900px" },
+      { "name": "mobile", "value": "560px" },
+      { "name": "narrow-mobile", "value": "359px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single primary cobalt action per card or toolbar.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Сохранить</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; height: 38px; padding: 0 16px; border: none; border-radius: var(--r-tile, 12px); background: var(--accent, #2952FF); color: var(--accent-ink, #FFFFFF); font-family: var(--font-sans, Onest, sans-serif); font-size: 14px; font-weight: 500; cursor: pointer; transition: background-color 140ms cubic-bezier(0.2, 0.8, 0.2, 1), transform 140ms; } .ds-btn-primary:hover { background: var(--accent-hover, #1E42E0); } .ds-btn-primary:active { transform: scale(0.98); } .ds-btn-primary:focus-visible { outline: 2px solid var(--accent, #2952FF); outline-offset: 2px; }"
+    },
+    {
+      "name": "Dynamic Numeric Square Row",
+      "kind": "input",
+      "refersTo": "num-square",
+      "description": "Borderless label-left tonal row paired with an auto-sizing square numeric stepper.",
+      "html": "<div class=\"ds-num-row\"><label class=\"ds-num-lbl\" for=\"dsN\">Бюджет чата</label><span class=\"ds-num-sq\"><input id=\"dsN\" class=\"ds-num-inp\" type=\"number\" value=\"150\"><span class=\"ds-num-arr\"><button type=\"button\" class=\"ds-num-btn\" aria-label=\"Увеличить\"><svg width=\"11\" height=\"11\" viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M2.5 7.5 6 4l3.5 3.5\"/></svg></button><button type=\"button\" class=\"ds-num-btn\" aria-label=\"Уменьшить\"><svg width=\"11\" height=\"11\" viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M2.5 4.5 6 8l3.5-3.5\"/></svg></button></span></span></div>",
+      "css": ".ds-num-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 6px 8px 6px 14px; border-radius: var(--r-tile, 12px); background: var(--tile, #EFEFE9); font-family: var(--font-sans, Onest, sans-serif); } .ds-num-lbl { font-size: 14px; font-weight: 500; color: var(--ink, #161614); } .ds-num-sq { display: inline-flex; align-items: center; gap: 2px; height: 34px; padding: 3px 5px 3px 9px; border-radius: var(--r-micro, 8px); background: var(--surface, #FFFFFF); box-shadow: var(--shadow-sq, 0 1px 2px rgba(22,22,20,0.06)); } .ds-num-sq:focus-within { box-shadow: 0 0 0 2px var(--accent, #2952FF); } .ds-num-inp { field-sizing: content; min-inline-size: 1.5ch; max-inline-size: 7.5ch; border: none; background: transparent; color: var(--ink, #161614); font-size: 15.5px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: center; outline: none; appearance: textfield; } .ds-num-arr { display: flex; flex-direction: column; gap: 1px; } .ds-num-btn { width: 20px; height: 15px; border: none; border-radius: 5px; background: transparent; color: var(--ink-2, #4A4A43); display: grid; place-items: center; padding: 0; cursor: pointer; } .ds-num-btn:hover { background: var(--tile, #EFEFE9); color: var(--ink, #161614); }"
+    },
+    {
+      "name": "Sculpted Folder Tab Strip",
+      "kind": "nav",
+      "refersTo": "folder-tab-active",
+      "description": "Trapezoidal architectural folder tabs sitting flush onto the top of each chat cube.",
+      "html": "<div class=\"ds-folder-tabs\"><button type=\"button\" class=\"ds-tab active\">Лимиты</button><button type=\"button\" class=\"ds-tab\">Ответы и права</button><button type=\"button\" class=\"ds-tab\">Модели</button></div>",
+      "css": ".ds-folder-tabs { display: flex; align-items: flex-end; gap: 4px; padding: 0 14px; font-family: var(--font-sans, Onest, sans-serif); } .ds-tab { border: none; background: var(--tab-idle, #E6E6DF); color: var(--ink-2, #4A4A43); font-size: 13.5px; font-weight: 500; padding: 9px 18px 8px; border-radius: 12px 12px 0 0; clip-path: polygon(6px 0, calc(100% - 6px) 0, 100% 100%, 0 100%); cursor: pointer; transition: background-color 140ms, color 140ms; } .ds-tab:hover { background: var(--tab-idle-hover, #DCDCD3); color: var(--ink, #161614); } .ds-tab.active { background: var(--surface, #FFFFFF); color: var(--ink, #161614); font-weight: 600; padding: 10px 18px; margin-bottom: -2px; }"
+    },
+    {
+      "name": "Tactile Binary Switch",
+      "kind": "custom",
+      "refersTo": "button-secondary",
+      "description": "High-contrast accessible native checkbox switch for Light Paper and Dark Graphite.",
+      "html": "<label class=\"ds-sw-wrap\"><span>Динам. лимиты</span><input type=\"checkbox\" role=\"switch\" class=\"ds-sw\" checked></label>",
+      "css": ".ds-sw-wrap { display: inline-flex; align-items: center; gap: 12px; font-family: var(--font-sans, Onest, sans-serif); font-size: 14px; font-weight: 500; color: var(--ink, #161614); cursor: pointer; } .ds-sw { appearance: none; width: 38px; height: 22px; border-radius: 999px; background: var(--switch-track, #D2D1C8); position: relative; cursor: pointer; transition: background-color 150ms; } .ds-sw::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--switch-thumb, #FFFFFF); box-shadow: var(--shadow-sq, 0 1px 2px rgba(22,22,20,0.08)); transition: transform 150ms; } .ds-sw:checked { background: var(--accent, #2952FF); } .ds-sw:checked::after { transform: translateX(16px); background: #FFFFFF; }"
+    },
+    {
+      "name": "Segmented Control",
+      "kind": "chip",
+      "refersTo": "button-secondary",
+      "description": "Inset tonal track with floating elevated pill for filters, reply modes, and policy scopes.",
+      "html": "<div class=\"ds-seg\"><button type=\"button\" class=\"ds-seg-btn active\">Упоминания</button><button type=\"button\" class=\"ds-seg-btn\">Случайный %</button><button type=\"button\" class=\"ds-seg-btn\">Decision-1</button></div>",
+      "css": ".ds-seg { display: inline-flex; gap: 3px; padding: 4px; border-radius: var(--r-tile, 12px); background: var(--tile, #EFEFE9); font-family: var(--font-sans, Onest, sans-serif); } .ds-seg-btn { border: none; background: transparent; color: var(--ink-2, #4A4A43); font-size: 13.5px; font-weight: 500; min-height: 32px; padding: 0 14px; border-radius: 9px; cursor: pointer; transition: background-color 140ms, color 140ms; } .ds-seg-btn:hover { color: var(--ink, #161614); } .ds-seg-btn.active { background: var(--surface, #FFFFFF); color: var(--ink, #161614); font-weight: 600; box-shadow: var(--shadow-sq, 0 1px 2px rgba(22,22,20,0.06)); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Architectural Stationery for an Always-On Operator",
+    "overview": "The Slavik Admin Panel is a quiet, single-operator daily control console. It eliminates visual noise, rainbow theme clutter, white text halos, and nested 1px wireframe boxes in favor of tonal layering, disciplined spacing, and tactile mechanical precision.",
+    "keyCharacteristics": [
+      "Dual calibrated modes only: Light Paper (#F4F4F1) and Dark Graphite (#101113) via a 1-click toggle.",
+      "Monochromatic calm anchored by a single purposeful cobalt accent (#2952FF / #6688FF).",
+      "Signature 2-column Folder-Tab Chat Cubes with borderless label-left rows and auto-sizing dynamic numeric squares (.num-sq).",
+      "Shared CSS custom property bridge binding all 5 embedded Memory 3.0 views seamlessly."
+    ],
+    "rules": [
+      { "name": "The Monochromatic Discipline Rule", "body": "Never introduce decorative per-category colors or multi-theme pastel palettes; only the single cobalt accent and the three calibrated semantic status tones carry chromatic saturation.", "section": "colors" },
+      { "name": "The Zero-Halo Rule", "body": "Never apply text-shadow, white glows, or synthetic text outlines anywhere in the interface.", "section": "typography" },
+      { "name": "The No-Cage Rule", "body": "Never wrap cards, form rows, or nested panels in 1px solid borders; separate groups by surface tone and generous whitespace.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do use .num-row + .num-sq for every compact numeric setting so labels sit directly left of tightly hugged auto-sizing digits.",
+      "Do keep Dark Graphite inactive folder tabs (--tab-idle: #131518) strictly darker than active cards (--surface: #191B1F) to preserve elevation polarity.",
+      "Do keep tabular-nums on all counters, steppers, percentages, and table figures.",
+      "Do maintain WCAG AA (>= 4.5:1) contrast across both Light Paper and Dark Graphite, including tinted accent chips (--accent-text: #8BA6FF in dark).",
+      "Do keep Memory 3.0 views bound strictly to the CSS custom property bridge."
+    ],
+    "donts": [
+      "Don't add text-shadow, white text glow/outlines, neon accents, or multi-theme rainbow dropdowns.",
+      "Don't wrap cards or rows in 1px solid wireframe boxes (box-in-box nesting).",
+      "Don't stretch short numeric inputs across full form widths or stack two competing primary cobalt buttons in the same card header.",
+      "Don't hardcode raw color hexes inside view JS modules or copy development contracts into browser-delivered HTML comments."
+    ]
+  }
+}
