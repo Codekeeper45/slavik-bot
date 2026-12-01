@@ -16,6 +16,7 @@ from slavik_bot.living_engine import LivingEngine
 from slavik_bot.memory import MemoryManager
 from slavik_bot.memory_engine import MemoryEngine
 from slavik_bot.persona import (
+    AUTONOMOUS_SKILLS_RULES,
     DEFAULT_PERSONAS,
     SLAVIK_DEEP_PROMPT,
     build_dynamic_context_block,
@@ -31,6 +32,9 @@ def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
     assert "Рентген людей и логики" in SLAVIK_DEEP_PROMPT
     assert "Приноси новое, не будь зеркалом" in SLAVIK_DEEP_PROMPT
     assert "Анти-заезженная пластинка и точность в споре" in SLAVIK_DEEP_PROMPT
+    assert "ЖЁСТКИЙ ЗАПРЕТ на книжные AI-афоризмы" in SLAVIK_DEEP_PROMPT
+    assert "НИКОГДА не называй его «владельцем» или «создателем»" in SLAVIK_DEEP_PROMPT
+    assert "НИКОГДА не обещай в чате «потом сам дособеру" in AUTONOMOUS_SKILLS_RULES
     static_sys = build_static_system_prompt(p_slavik, {"allow_stickers": 1}, [])
     assert len(static_sys) <= 18500, f"static_sys too long: {len(static_sys)}"
 
@@ -62,6 +66,7 @@ def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
     )
     tail_direct = p_direct.messages[-1]["content"]
     assert "Сейчас к тебе обращается Mirs" in tail_direct
+    assert "Если это прикладная задача" in tail_direct
     assert "[SILENT]" not in tail_direct
 
     p_ctx = assemble_chat_messages(
