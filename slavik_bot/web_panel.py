@@ -16,7 +16,7 @@ from .config import Settings
 from .db import Database
 from .llm import LLMClient
 from .netguard import SSRFError, safe_get
-from .quotas import TIER_SPECS, today_str
+from .quotas import DEFAULT_TIER_SPECS, TIER_SPECS, today_str
 from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
@@ -68,6 +68,13 @@ class ChatUpdateReq(BaseModel):
     silent_on_limit: Optional[int] = None
     strict_hard_limits: Optional[int] = None
     limit_owner: Optional[int] = None
+    reply_mode: Optional[str] = None
+    context_reply_threshold: Optional[float] = None
+    context_reply_cooldown_sec: Optional[int] = None
+
+
+class TierSpecsReq(BaseModel):
+    tiers: dict[str, dict[str, Any]]
 
 
 class ActivityActionReq(BaseModel):
@@ -441,6 +448,21 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def patch_chat(chat_id: int, req: ChatUpdateReq):
         prev = await db.get_chat(chat_id)
         fields = {k: v for k, v in req.model_dump().items() if v is not None}
+        if "reply_mode" in fields:
+            rm = str(fields["reply_mode"]).strip().lower()
+            if rm not in ("", "mentions", "random", "context_ai"):
+                raise HTTPException(status_code=400, detail=f"Некорректный reply_mode: {rm}")
+            fields["reply_mode"] = rm
+            if rm == "random":
+                fields["allow_spontaneous"] = 1
+            elif rm in ("mentions", "context_ai"):
+                fields["allow_spontaneous"] = 0
+        if "spontaneous_chance" in fields:
+            fields["spontaneous_chance"] = max(0.0, min(1.0, float(fields["spontaneous_chance"])))
+        if "context_reply_threshold" in fields:
+            fields["context_reply_threshold"] = max(0.40, min(0.95, float(fields["context_reply_threshold"])))
+        if "context_reply_cooldown_sec" in fields:
+            fields["context_reply_cooldown_sec"] = max(5, min(3600, int(fields["context_reply_cooldown_sec"])))
         updated = await db.update_chat(chat_id, **fields)
         if fields.get("enabled") == 1 and not (prev and prev.get("enabled")):
             bot._spawn_bg(bot.backfill_chat_history(chat_id, limit=150))
@@ -509,10 +531,24 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         )
         return {"ok": True}
 
-    # ---- Subscriptions / Quotas ----
+    # ---- Subscriptions / Quotas / Editable Tier Specs ----
+    @app.get("/api/tiers", dependencies=[Depends(require_auth)])
+    async def get_tiers():
+        return {"tiers": TIER_SPECS, "defaults": DEFAULT_TIER_SPECS}
+
+    @app.put("/api/tiers", dependencies=[Depends(require_auth)])
+    async def save_tiers(req: TierSpecsReq):
+        updated = await bot.quotas.save_tier_specs(req.tiers)
+        return {"ok": True, "tiers": updated}
+
+    @app.post("/api/tiers/reset", dependencies=[Depends(require_auth)])
+    async def reset_tiers():
+        updated = await bot.quotas.reset_tier_specs()
+        return {"ok": True, "tiers": updated}
+
     @app.get("/api/subscriptions", dependencies=[Depends(require_auth)])
     async def list_subs(chat_id: Optional[int] = None):
-        return {"subscriptions": await db.list_subscriptions(chat_id)}
+        return {"subscriptions": await db.list_subscriptions(chat_id), "tiers": TIER_SPECS}
 
     @app.post("/api/subscriptions", dependencies=[Depends(require_auth)])
     async def save_sub(req: SubUpdateReq):

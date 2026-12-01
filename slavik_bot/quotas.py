@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import html
+import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -11,15 +13,52 @@ from .db import Database
 
 TZ_LOCAL = timezone(timedelta(hours=5))
 
-# Multipliers relative to chat's base free limit (or absolute minimums)
-TIER_SPECS: dict[str, dict[str, Any]] = {
-    "free":  {"msg_mult": 1,  "min_5h_msg": 4,  "art_mult": 1,  "label": "FREE"},
-    "plus":  {"msg_mult": 3,  "min_5h_msg": 8,  "art_mult": 2,  "label": "PLUS (x3)"},
-    "pro":   {"msg_mult": 6,  "min_5h_msg": 16, "art_mult": 4,  "label": "PRO (x6)"},
-    "pro10": {"msg_mult": 12, "min_5h_msg": 28, "art_mult": 8,  "label": "PRO10 (x12)"},
-    "max":   {"msg_mult": 20, "min_5h_msg": 50, "art_mult": 15, "label": "MAX (x20)"},
+TIER_ORDER: tuple[str, ...] = ("free", "plus", "pro", "pro10", "max")
+
+# Default multipliers relative to chat's base free limit (or absolute minimums)
+DEFAULT_TIER_SPECS: dict[str, dict[str, Any]] = {
+    "free":  {"msg_mult": 1,  "min_5h_msg": 4,  "art_mult": 1,  "window_5h_pct": 60, "label": "FREE"},
+    "plus":  {"msg_mult": 3,  "min_5h_msg": 8,  "art_mult": 2,  "window_5h_pct": 60, "label": "PLUS (x3)"},
+    "pro":   {"msg_mult": 6,  "min_5h_msg": 16, "art_mult": 4,  "window_5h_pct": 60, "label": "PRO (x6)"},
+    "pro10": {"msg_mult": 12, "min_5h_msg": 28, "art_mult": 8,  "window_5h_pct": 60, "label": "PRO10 (x12)"},
+    "max":   {"msg_mult": 20, "min_5h_msg": 50, "art_mult": 15, "window_5h_pct": 60, "label": "MAX (x20)"},
 }
+TIER_SPECS: dict[str, dict[str, Any]] = copy.deepcopy(DEFAULT_TIER_SPECS)
 TIER_LIMITS = TIER_SPECS  # backward-compatible alias
+
+
+def normalize_tier_specs(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate and merge incoming tier specs with DEFAULT_TIER_SPECS safely."""
+    src = raw if isinstance(raw, dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for key in TIER_ORDER:
+        base = DEFAULT_TIER_SPECS[key]
+        item = src.get(key) if isinstance(src.get(key), dict) else {}
+        try:
+            msg_mult = max(1, min(100, int(item.get("msg_mult", base["msg_mult"]))))
+        except (TypeError, ValueError):
+            msg_mult = base["msg_mult"]
+        try:
+            min_5h = max(1, min(500, int(item.get("min_5h_msg", base["min_5h_msg"]))))
+        except (TypeError, ValueError):
+            min_5h = base["min_5h_msg"]
+        try:
+            art_mult = max(1, min(100, int(item.get("art_mult", base["art_mult"]))))
+        except (TypeError, ValueError):
+            art_mult = base["art_mult"]
+        try:
+            w5h_pct = max(10, min(100, int(item.get("window_5h_pct", base["window_5h_pct"]))))
+        except (TypeError, ValueError):
+            w5h_pct = base["window_5h_pct"]
+        label = str(item.get("label", base["label"]) or "").strip()[:40] or base["label"]
+        out[key] = {
+            "msg_mult": msg_mult,
+            "min_5h_msg": min_5h,
+            "art_mult": art_mult,
+            "window_5h_pct": w5h_pct,
+            "label": label,
+        }
+    return out
 
 
 def today_str() -> str:
@@ -46,6 +85,36 @@ class QuotaManager:
         # check-then-consume must be atomic: otherwise parallel requests (direct tool + sandbox RPC,
         # or two handlers) both read "1 left" and both pass.
         self._lock = asyncio.Lock()
+
+    async def load_tier_specs(self) -> dict[str, dict[str, Any]]:
+        """Load persisted custom tier limits from DB settings into live TIER_SPECS."""
+        raw = await self.db.get_setting("tier_specs_json", "")
+        parsed: Any = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {}
+        norm = normalize_tier_specs(parsed)
+        TIER_SPECS.clear()
+        TIER_SPECS.update(norm)
+        return copy.deepcopy(TIER_SPECS)
+
+    async def save_tier_specs(self, specs: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Validate, persist, and hot-apply custom subscription tier multipliers & 5h caps."""
+        norm = normalize_tier_specs(specs)
+        await self.db.set_setting("tier_specs_json", json.dumps(norm, ensure_ascii=False))
+        TIER_SPECS.clear()
+        TIER_SPECS.update(norm)
+        return copy.deepcopy(TIER_SPECS)
+
+    async def reset_tier_specs(self) -> dict[str, dict[str, Any]]:
+        """Reset all subscription tiers to DEFAULT_TIER_SPECS."""
+        norm = copy.deepcopy(DEFAULT_TIER_SPECS)
+        await self.db.set_setting("tier_specs_json", "")
+        TIER_SPECS.clear()
+        TIER_SPECS.update(norm)
+        return copy.deepcopy(TIER_SPECS)
 
     async def get_effective_tier(
         self, chat_id: int, user_id: int, *, ignore_owner: bool = False
@@ -95,10 +164,11 @@ class QuotaManager:
         eff_tier = "free" if (dynamic_active and tier != "free") else tier
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
 
-        daily_msg_cap = max(0, base_msg * spec["msg_mult"] + bonus_msg)
-        raw_5h = max(spec["min_5h_msg"], (daily_msg_cap * 6) // 10)
+        daily_msg_cap = max(0, base_msg * int(spec["msg_mult"]) + bonus_msg)
+        w5h_pct = max(10, min(100, int(spec.get("window_5h_pct", 60))))
+        raw_5h = max(int(spec["min_5h_msg"]), (daily_msg_cap * w5h_pct) // 100)
         w5h_msg_cap = max(0, min(daily_msg_cap, raw_5h))
-        daily_art_cap = max(0, base_art * spec["art_mult"] + bonus_art)
+        daily_art_cap = max(0, base_art * int(spec["art_mult"]) + bonus_art)
         return daily_msg_cap, w5h_msg_cap, daily_art_cap
 
     async def record_extra_outgoing(self, chat_id: int, delta_msg: int = 1) -> None:

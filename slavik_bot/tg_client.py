@@ -185,6 +185,8 @@ class SlavikUserbot:
         # Reaction de-dup: UpdateMessageReactions re-sends the whole recent list on every change
         self._seen_reactions: "OrderedDict[tuple[int, int, int, str], float]" = OrderedDict()
         self._last_proactive: dict[int, float] = {}
+        self._last_ctx_decision_ts: dict[int, float] = {}
+        self._ctx_decision_inflight: set[int] = set()
         self._last_gallery_ts: dict[int, float] = {}
         self._msg_since_compress: dict[int, int] = {}
         self._last_sleep_day: str = ''
@@ -268,6 +270,7 @@ class SlavikUserbot:
         for k, v in defaults.items():
             if await self.db.get_setting(k, "__MISSING__") == "__MISSING__":
                 await self.db.set_setting(k, v)
+        await self.quotas.load_tier_specs()
 
     async def start(self) -> None:
         await self.bootstrap_defaults()
@@ -1217,15 +1220,136 @@ class SlavikUserbot:
             if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
                 return True
 
-        if chat.get("allow_spontaneous") and len(low) >= 18:
+        raw_mode = str(chat.get("reply_mode") or "").strip().lower()
+        if raw_mode not in ("mentions", "random", "context_ai"):
+            raw_mode = "random" if chat.get("allow_spontaneous") else "mentions"
+
+        if raw_mode == "random" and len(low) >= 8:
             try:
-                chance = max(0.0, min(0.5, float(chat.get("spontaneous_chance") or 0.0)))
+                chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
             except (TypeError, ValueError):
                 chance = 0.0
             if chance > 0 and random.random() < chance:
                 return True
+            return False
+
+        if raw_mode == "context_ai":
+            return await self._decide_context_reply(event, text, chat)
 
         return False
+
+    async def _decide_context_reply(self, event, text: str, chat: dict[str, Any]) -> bool:
+        """Context-aware trigger powered by Gemini Decision-1 (`decision_evaluate`).
+        Evaluates recent chat context to decide whether Славик should naturally join the conversation.
+        Fail-closed on errors/timeouts and guarded by per-chat cooldown + single-flight lock."""
+        chat_id = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
+        if not chat_id:
+            return False
+        raw_txt = (text or "").strip()
+        has_media = bool(getattr(getattr(event, "message", None), "media", None))
+        if len(raw_txt) < 4 and not has_media:
+            return False
+        # Avoid triggering on other bots in contextual mode
+        try:
+            snd = await event.get_sender()
+            if snd and getattr(snd, "bot", False):
+                return False
+            sender_name = (
+                " ".join(x for x in (getattr(snd, "first_name", ""), getattr(snd, "last_name", "")) if x).strip()
+                or getattr(snd, "username", "")
+                or "Участник"
+            )
+        except Exception:
+            sender_name = "Участник"
+
+        now = time.time()
+        try:
+            cooldown_sec = max(5, min(3600, int(chat.get("context_reply_cooldown_sec") or 25)))
+        except (TypeError, ValueError):
+            cooldown_sec = 25
+        if now - self._last_ctx_decision_ts.get(chat_id, 0.0) < cooldown_sec:
+            return False
+        if chat_id in self._ctx_decision_inflight:
+            return False
+
+        try:
+            threshold = max(0.40, min(0.95, float(chat.get("context_reply_threshold") or 0.68)))
+        except (TypeError, ValueError):
+            threshold = 0.68
+
+        self._ctx_decision_inflight.add(chat_id)
+        try:
+            thread_id = self._extract_thread_id(getattr(event, "message", None))
+            recent = await self.db.get_recent_messages(
+                chat_id, limit=10, thread_id=thread_id if thread_id > 0 else None
+            )
+            cur_mid = int(getattr(event, "id", 0) or 0)
+            lines: list[str] = []
+            for r in recent:
+                if int(r.get("msg_id") or 0) == cur_mid:
+                    continue
+                who = "Славик (я)" if r.get("is_bot") else (r.get("sender_name") or "Участник")
+                body = (r.get("text") or "").strip()
+                if not body and r.get("media_desc"):
+                    body = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc'))[:120]}]"
+                if body:
+                    lines.append(f"{who}: {body[:260]}")
+            latest_body = raw_txt[:400] or "[медиа без подписи]"
+            state_str = (
+                f"Чат: {chat.get('title') or chat_id}\n"
+                f"Последние реплики:\n" + ("\n".join(lines[-9:]) if lines else "(тихо)") + "\n\n"
+                f"[НОВОЕ СООБЩЕНИЕ] {sender_name}: {latest_body}"
+            )
+            q_map = {
+                "should_reply": {
+                    "type": "noul",
+                    "question": (
+                        "Уместно ли живому участнику чата Славику прямо сейчас органично включиться "
+                        "и ответить на [НОВОЕ СООБЩЕНИЕ] с учётом контекста?"
+                    ),
+                    "true": (
+                        "Новое сообщение поднимает интересную тему, задаёт открытый вопрос в чат, "
+                        "продолжает недавний диалог со Славиком, делится ярким мемом/новостью/артом "
+                        "или естественно ждёт живой реакции — ответ Славика будет уместным и к месту."
+                    ),
+                    "false": (
+                        "Участники общаются строго между собой 1-на-1, кидают односложный шум/реакцию "
+                        "без смысла, обсуждают что-то личное или Славик только что говорил и встревать "
+                        "сейчас будет навязчиво или похоже на спам."
+                    ),
+                }
+            }
+            res = await self.llm.decision_evaluate(
+                state=state_str,
+                questions=q_map,
+                model="gemini-decision-1",
+                session_key=f"ctx_reply_{chat_id}",
+                timeout=8.0,
+            )
+            ans = (res.get("answers") or {}).get("should_reply") or {}
+            score = float(ans.get("noul") or 0.0)
+            ok = score >= threshold
+            # Record cooldown on every completed decision (slightly shorter when silent so busy chats still breathe)
+            self._last_ctx_decision_ts[chat_id] = time.time() if ok else (time.time() - cooldown_sec * 0.5)
+            emit_event(
+                "context_decision",
+                chat_id=chat_id,
+                msg_id=cur_mid,
+                state={"triggered": ok, "mode": "context_ai"},
+                data={
+                    "score": round(score, 3),
+                    "threshold": round(threshold, 2),
+                    "model": str(res.get("model") or "gemini-decision-1"),
+                    "sender": sender_name[:50],
+                },
+                echo_info=ok,
+            )
+            return ok
+        except Exception as e:
+            log.debug("Context reply decision failed chat=%s (fail-closed): %s", chat_id, e)
+            return False
+        finally:
+            self._ctx_decision_inflight.discard(chat_id)
 
     async def _handle_deleted(self, event) -> None:
         chat_id = event.chat_id  # None for private chats / basic groups (Telegram doesn't say where)
