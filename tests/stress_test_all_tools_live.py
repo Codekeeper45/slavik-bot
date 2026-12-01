@@ -373,11 +373,11 @@ async def run_part_a_all_41_tools_contract(td: Path, llm: LLMClient) -> tuple[se
         await _call("chat_ant_search", {"query": "кто писал про кота сюся?", "limit": 5})
         await _call("get_chat_digest", {"limit": 20, "focus": "главные темы"})
         await _call("hybrid_search", {"query": "хитрый мемный кот"}, must_contain="сюся")
-        await _call("memory_store", {"action": "user_fact", "target": "Вася", "fact": "Любит Python"})
-        await _call("memory_store", {"action": "note", "title": "Тест канон", "content": "Кот носит синий шарф", "aliases": "шарф"})
-        await _call("memory_store", {"action": "search", "query": "шарф"}, must_contain="синий шарф")
-        await _call("memory_store", {"action": "daily_pulse"})
-        await _call("memory_store", {"action": "my_trace"})
+        await _call("remember", {"family": "atomic", "target": "Вася", "statement": "Любит Python"})
+        await _call("remember", {"family": "culture", "statement": "Кот носит синий шарф", "cues": ["шарф", "канон"]})
+        await _call("recall", {"query": "шарф"}, must_contain="синий шарф")
+        await _call("recall", {"lane": "daily_pulse"})
+        await _call("recall", {"lane": "my_trace"})
         await _call("reminders", {"action": "schedule", "about": "Проверить стресс-тест", "when": "через 30 минут"}, must_contain="Напоминание")
         out_rl = await _call("reminders", {"action": "list"}, must_contain="Проверить стресс-тест")
         m_rid = re.search(r"#(\d+)", out_rl)
@@ -578,7 +578,7 @@ async def run_part_b_live_mimo_scenarios(td: Path, llm: LLMClient) -> list[str]:
             is_owner=False,
         )
         _check_slavik_hygiene("S2", r2["texts"], issues)
-        if not (set(r2["tools"]) & {"chat_search", "hybrid_search", "find_chat_references", "web_search", "pinterest", "web_image_search", "memory_store"}):
+        if not (set(r2["tools"]) & {"chat_search", "hybrid_search", "find_chat_references", "web_search", "pinterest", "web_image_search", "recall"}):
             issues.append(f"[S2] FAILED: Tried to draw 'сюся' without checking canon first! tools={r2['tools']}")
         if art_calls and not art_calls[-1].get("as_sticker"):
             issues.append("[S2] FAILED: Requested sticker, but as_sticker=False!")

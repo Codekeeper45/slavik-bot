@@ -47,10 +47,10 @@ async def test_panel_v2_full_control_plane_and_security(tmp_path: Path):
 
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8790") as client:
-            # 1. Static /panel shell & all 5 ES modules serve cleanly (200 OK)
-            r_html = await client.get("/panel")
-            assert r_html.status_code == 200
-            assert "Slavik Control Panel 2.0" in r_html.text
+            # 1. Unified single Admin Panel on `/` + /panel 302 redirect + all 5 Memory 3.0 ES modules serve cleanly (200 OK)
+            r_redir = await client.get("/panel", follow_redirects=False)
+            assert r_redir.status_code == 302
+            assert r_redir.headers.get("location") == "/#mem_workbench"
 
             for asset in (
                 "/static/panel/panel.css",
@@ -65,10 +65,14 @@ async def test_panel_v2_full_control_plane_and_security(tmp_path: Path):
                 ra = await client.get(asset)
                 assert ra.status_code == 200, f"Asset missing: {asset}"
 
-            # Classic UI includes link to Panel 2.0 and never uses 'владелец'
+            # Unified Astryx UI embeds all 5 Memory 3.0 tabs natively and never uses 'владелец'
             r_classic = await client.get("/")
             assert r_classic.status_code == 200
-            assert 'href="/panel"' in r_classic.text
+            for tab_id in ("mem_workbench", "mem_participants", "mem_world", "mem_graph", "mem_policy"):
+                assert f'data-tab="{tab_id}"' in r_classic.text, f"Missing embedded Memory 3.0 tab: {tab_id}"
+            assert "/static/panel/app.js" in r_classic.text
+            assert "/static/panel/panel.css" in r_classic.text
+            assert 'href="/panel"' not in r_classic.text
             assert "Марат" not in r_classic.text
 
             # 2. Fail-closed Auth & Cross-Origin Cookie CSRF Guard
@@ -122,6 +126,34 @@ async def test_panel_v2_full_control_plane_and_security(tmp_path: Path):
             assert r_f.status_code == 200
             fact_id = int(r_f.json()["id"])
 
+            # Verify admin-chosen T3 (EXPLICIT_SELF_CONFIRMATION) fact is preserved and not downgraded to T1
+            r_f3 = await client.post(
+                f"/api/v2/chats/{chat_id}/people/{uid}/facts",
+                json={
+                    "statement": "Артур кодит на Go",
+                    "slot_key": "lang_go",
+                    "authority_tier": int(AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                },
+                headers=headers,
+            )
+            assert r_f3.status_code == 200
+            f3_id = int(r_f3.json()["id"])
+
+            # Verify adding a new alias AFTER fact creation re-indexes FTS5 so recall finds the fact by the new alias
+            r_al2 = await client.post(
+                f"/api/v2/chats/{chat_id}/people/{uid}/aliases",
+                json={"alias": "Артурчик"},
+                headers=headers,
+            )
+            assert r_al2.status_code == 200
+            r_wb_al = await client.post(
+                "/api/v2/recall/preview",
+                json={"chat_id": chat_id, "query": "Артурчик", "sender_id": uid, "mode_override": "pro"},
+                headers=headers,
+            )
+            assert r_wb_al.status_code == 200
+            assert any("Алматы" in f["statement"] for f in r_wb_al.json()["recall"]["facts_situations"])
+
             r_list = await client.get(f"/api/v2/chats/{chat_id}/people?q=Артур", headers=headers)
             assert r_list.status_code == 200
             assert any(p["user_id"] == uid for p in r_list.json()["people"])
@@ -131,6 +163,8 @@ async def test_panel_v2_full_control_plane_and_security(tmp_path: Path):
             d360 = r_360.json()
             assert any(a["alias_norm"] == "арти" for a in d360["aliases"])
             assert any(f["id"] == fact_id for f in d360["facts"])
+            f3_row = next((f for f in d360["facts"] if f["id"] == f3_id), None)
+            assert f3_row is not None and int(f3_row["authority_tier"]) == int(AuthorityTier.EXPLICIT_SELF_CONFIRMATION)
 
             # Optimistic concurrency 409 Conflict on wrong expected_version
             r_409 = await client.post(
@@ -226,6 +260,10 @@ async def test_panel_v2_full_control_plane_and_security(tmp_path: Path):
             assert r_pol.status_code == 200
             assert r_pol.json()["effective"]["l1_char_budget"] == 1400
             assert r_pol.json()["sources"]["l1_char_budget"] == "global"
+
+            # Dead 'legacy' mode must be rejected cleanly with 400
+            r_bad_mode = await client.patch(f"/api/v2/policy/{chat_id}", json={"mode": "legacy"}, headers=headers)
+            assert r_bad_mode.status_code == 400
 
             assert (await client.patch(f"/api/v2/policy/{chat_id}", json={"mode": "ultra"}, headers=headers)).status_code == 200
             r_pol2 = await client.get(f"/api/v2/policy/{chat_id}", headers=headers)

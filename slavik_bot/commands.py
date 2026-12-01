@@ -1712,6 +1712,13 @@ class CommandHandler:
             if args and args[0].lower() in ("отмена", "cancel", "удали", "del") and len(args) > 1 and args[1].lstrip("#").isdigit():
                 rid = int(args[1].lstrip("#"))
                 ok = await self.db.cancel_agenda_item(rid, chat_id=chat_id)
+                if ok:
+                    me = getattr(self.memory, "memory_engine", None)
+                    if me is not None:
+                        try:
+                            await me.archive_slot(chat_id, f"agenda_{rid}")
+                        except Exception:
+                            pass
                 await reply_html(f"Отменил напоминание <b>#{rid}</b>" if ok else f"Активное напоминание <b>#{rid}</b> в этом чате не найдено.")
                 return True
             items = await self.db.list_chat_agenda(chat_id, status="pending", limit=20)

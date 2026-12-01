@@ -341,7 +341,6 @@ print("CHART2_OK")
         sender_name="Owner",
         sender_username="owner",
         summary_row={},
-        dossiers=[],
         matched_lore=[],
     )
     assert "3500 символов" in dyn, f"Missing 3500-char hint for max_burst_override=1: {dyn}"

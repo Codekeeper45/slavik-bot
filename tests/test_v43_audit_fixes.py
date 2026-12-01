@@ -114,7 +114,7 @@ async def run_all() -> None:
         dyn = build_dynamic_context_block(
             chat=chat_row, owner_id=settings.owner_id, owner_username="owner",
             sender_id=777001, sender_name="Kalorij", sender_username="kalorij",
-            summary_row={}, dossiers=[], matched_lore=[], sender_quota_hint=own_hint,
+            summary_row={}, matched_lore=[], sender_quota_hint=own_hint,
         )
         assert "Лимиты отправителя сейчас:" in dyn and "check_my_quota" in dyn
         print("[PASS] 2. check_my_quota + limit_owner + dynamic quota hint")

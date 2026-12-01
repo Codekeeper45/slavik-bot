@@ -34,6 +34,57 @@ def _norm_txt(s: str) -> str:
     return re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9]+", " ", (s or "").lower().replace("ё", "е")).strip()
 
 
+def _parse_tile_num(val: Any) -> int:
+    """Safely extract positive integer tile number from Vision JSON (handles 2, '2', '[2]', 'tile 2')."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val if val > 0 else 0
+    m = re.search(r"\d+", str(val or ""))
+    return int(m.group(0)) if m else 0
+
+
+def _atomic_write_in_dir(dir_fd: int, rel_name: str, payload: bytes) -> bool:
+    """Crash-safe, symlink-safe atomic write inside an open directory fd (no short writes, no TOCTOU)."""
+    tmp_name = f".tmp_{os.getpid()}_{time.time_ns()}_{hashlib.sha1(rel_name.encode('utf-8')).hexdigest()[:8]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, rel_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return True
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except Exception:
+            pass
+        return False
+
+
+def _prune_sticker_cache(cache_root: Path, *, max_packs: int = 40) -> None:
+    """Keep persistent sticker pack cache bounded by LRU mtime."""
+    try:
+        dirs = [d for d in cache_root.iterdir() if d.is_dir() and not d.is_symlink()]
+        if len(dirs) <= max_packs:
+            return
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for old_d in dirs[max_packs:]:
+            shutil.rmtree(old_d, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def _text_overlap_ratio(needle: str, haystack: str) -> float:
     ntoks = [t for t in _norm_txt(needle).split() if len(t) >= 2]
     if not ntoks:
@@ -412,7 +463,8 @@ class RefEngine:
         if not cands:
             return {"ok": True, "verdicts": [], "exact_matches": [], "rejected": [], "sheet_bytes": b""}
 
-        sheet_bytes, valid_nums = build_contact_sheet_bytes(
+        sheet_bytes, valid_nums = await asyncio.to_thread(
+            build_contact_sheet_bytes,
             [c.get("bytes") or b"" for c in cands],
             cols=(4 if len(cands) > 6 else 3),
             thumb_size=380,
@@ -482,7 +534,7 @@ class RefEngine:
                 else:
                     verdicts.append({"tile": num, "verdict": "NOT_FOUND", "visible_text": ocr, "style_note": "", "reason": "no_vision_llm"})
 
-        by_tile = {int(v.get("tile") or 0): v for v in verdicts}
+        by_tile = {_parse_tile_num(v.get("tile")): v for v in verdicts if _parse_tile_num(v.get("tile")) > 0}
         exact_matches: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         for num in valid_nums:
@@ -933,20 +985,14 @@ class RefEngine:
 
         def _safe_write(rel_name: str, payload: bytes) -> bool:
             try:
-                fd = os.open(
-                    rel_name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o644,
-                    dir_fd=dir_fd,
-                )
-            except FileExistsError:
                 st_f = os.stat(rel_name, dir_fd=dir_fd, follow_symlinks=False)
-                return not (dest_dir / rel_name).is_symlink() and st_f.st_size > 0
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
-            return True
+                if not (dest_dir / rel_name).is_symlink() and st_f.st_size > 0:
+                    return True
+            except FileNotFoundError:
+                pass
+            if (dest_dir / rel_name).is_symlink():
+                return False
+            return _atomic_write_in_dir(dir_fd, rel_name, payload)
 
         async def _dl_one(idx_d: int, doc: Any) -> Optional[dict[str, Any]]:
             mime = str(getattr(doc, "mime_type", "") or "").lower()
@@ -990,17 +1036,25 @@ class RefEngine:
         try:
             docs = list(getattr(res_ss, "documents", None) or [])[:lim]
             raw_items = await asyncio.gather(*(_dl_one(idx, doc) for idx, doc in enumerate(docs, 1)))
+            items_out = sorted([x for x in raw_items if x is not None], key=lambda x: int(x["index"]))
+            title = str(getattr(res_ss.set, "title", "") or sname)
+            total = int(getattr(res_ss.set, "count", len(items_out)) or len(items_out))
+            try:
+                manifest_bytes = json.dumps(
+                    {"short_name": sname, "title": title, "total_in_pack": total, "stickers": items_out},
+                    ensure_ascii=False,
+                    indent=1,
+                ).encode("utf-8")
+                if not (dest_dir / "manifest.json").is_symlink():
+                    _atomic_write_in_dir(dir_fd, "manifest.json", manifest_bytes)
+            except Exception:
+                pass
         finally:
             os.close(dir_fd)
 
-        items_out = sorted([x for x in raw_items if x is not None], key=lambda x: int(x["index"]))
-        title = str(getattr(res_ss.set, "title", "") or sname)
-        total = int(getattr(res_ss.set, "count", len(items_out)) or len(items_out))
         try:
-            (dest_dir / "manifest.json").write_text(
-                json.dumps({"short_name": sname, "title": title, "total_in_pack": total, "stickers": items_out}, ensure_ascii=False, indent=1),
-                encoding="utf-8",
-            )
+            os.utime(dest_dir, None)
+            await asyncio.to_thread(_prune_sticker_cache, root_real, max_packs=40)
         except Exception:
             pass
         return {
@@ -1164,11 +1218,26 @@ class RefEngine:
                     pass
             if cand_msgs:
                 try:
+                    from telethon.tl.types import MessageMediaPhoto
                     tg_m = await client.get_messages(cid, ids=[mid for mid, _ in cand_msgs[:5]])
                     for (mid_c, lbl_c), m_obj in zip(cand_msgs[:5], tg_m or []):
-                        if not m_obj or not getattr(m_obj, "media", None):
+                        media_o = getattr(m_obj, "media", None) if m_obj else None
+                        if not media_o:
                             continue
-                        raw_b = await client.download_media(m_obj, file=bytes)
+                        raw_b: Optional[bytes] = None
+                        if isinstance(media_o, MessageMediaPhoto):
+                            raw_b = await client.download_media(m_obj, file=bytes)
+                        else:
+                            doc_o = getattr(media_o, "document", None)
+                            if not doc_o:
+                                continue
+                            mime_o = str(getattr(doc_o, "mime_type", "") or "").lower()
+                            size_o = int(getattr(doc_o, "size", 0) or 0)
+                            if mime_o.startswith("image/") and size_o <= 8_000_000:
+                                raw_b = await client.download_media(m_obj, file=bytes)
+                            elif getattr(doc_o, "thumbs", None):
+                                # Never download multi-megabyte videos/documents into RAM — use preview thumbnail only!
+                                raw_b = await client.download_media(m_obj, file=bytes, thumb=-1)
                         if raw_b and len(raw_b) >= 512:
                             photo_cands.append({
                                 "source_kind": "msg",
@@ -1188,28 +1257,37 @@ class RefEngine:
             batches = [all_stickers[i : i + batch_size] for i in range(0, len(all_stickers), batch_size)]
 
             async def _scan_sheet(batch_idx: int, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                blobs: list[bytes] = []
-                valid_batch: list[dict[str, Any]] = []
-                for st in batch:
-                    raw = st.get("bytes")
-                    if raw is None and st.get("abs_path") and Path(st["abs_path"]).is_file():
-                        try:
-                            raw = Path(st["abs_path"]).read_bytes()
-                        except Exception:
-                            raw = None
-                    if raw:
-                        blobs.append(raw)
-                        valid_batch.append({**st, "_bytes": raw})
-                if not blobs:
+                def _load_and_build(items_b: list[dict[str, Any]]) -> tuple[bytes, list[int], list[dict[str, Any]]]:
+                    blobs: list[bytes] = []
+                    v_batch: list[dict[str, Any]] = []
+                    for st in items_b:
+                        raw = st.get("bytes")
+                        if raw is None and st.get("abs_path") and Path(st["abs_path"]).is_file():
+                            try:
+                                raw = Path(st["abs_path"]).read_bytes()
+                            except Exception:
+                                raw = None
+                        if raw:
+                            blobs.append(raw)
+                            v_batch.append({**st, "_bytes": raw})
+                    if not blobs:
+                        return b"", [], []
+                    sb, vnums = build_contact_sheet_bytes(
+                        blobs, cols=4, thumb_size=280, max_tiles=20, start_index=1, quality=88
+                    )
+                    return sb, vnums, v_batch
+
+                sheet_bytes, valid_nums, valid_batch = await asyncio.to_thread(_load_and_build, batch)
+                if not sheet_bytes or not valid_nums:
                     return []
-                sheet_bytes, valid_nums = build_contact_sheet_bytes(
-                    blobs, cols=4, thumb_size=280, max_tiles=20, start_index=1, quality=88
+                badge_desc = (
+                    f"[{valid_nums[0]}]..[{valid_nums[-1]}]"
+                    if len(valid_nums) == (valid_nums[-1] - valid_nums[0] + 1)
+                    else ", ".join(f"[{n}]" for n in valid_nums)
                 )
-                if not sheet_bytes:
-                    return []
                 if on_txt:
                     sprompt = (
-                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами [1]..[{len(valid_nums)}].\n"
+                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами {badge_desc}.\n"
                         f"ЗАДАЧА: найди ВСЕ тайлы, у которых ПРЯМО НА КАРТИНКЕ (в облачке/надписи) есть текст, совпадающий, близкий или содержащий ключевые слова фразы: «{on_txt}»"
                         + (f" (персонаж/тема: «{q}»)" if q else "")
                         + ".\n"
@@ -1221,7 +1299,7 @@ class RefEngine:
                     )
                 else:
                     sprompt = (
-                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами [1]..[{len(valid_nums)}].\n"
+                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами {badge_desc}.\n"
                         f"ЗАДАЧА: найди ВСЕ тайлы, которые лучше всего подходят под визуальный запрос: «{q}».\n"
                         "НЕ останавливайся на первом совпадении — верни до 4 лучших вариантов!\n"
                         'Верни СТРОГО валидный JSON-массив (или []): [{"tile": 1, "match_strength": "exact"|"close", "visible_text": "текст если есть", "style_note": "стиль/поза/детали"}].'
@@ -1242,7 +1320,7 @@ class RefEngine:
                     for item in arr:
                         if not isinstance(item, dict):
                             continue
-                        tnum = int(item.get("tile") or 0)
+                        tnum = _parse_tile_num(item.get("tile"))
                         if 1 <= tnum <= len(valid_batch):
                             st_m = valid_batch[tnum - 1]
                             vtxt = str(item.get("visible_text") or "").strip()
@@ -1269,9 +1347,11 @@ class RefEngine:
                 *(_scan_sheet(i, b) for i, b in enumerate(batches)),
                 return_exceptions=True,
             )
-            for sr in sheet_results:
+            for idx_s, sr in enumerate(sheet_results):
                 if isinstance(sr, list):
                     sheet_hits.extend(sr)
+                elif isinstance(sr, BaseException):
+                    log.warning("deep_visual_search sheet #%d failed: %s", idx_s + 1, sr)
         elif all_stickers:
             # Offline/unit-test deterministic fallback when no Vision LLM attached
             for st in all_stickers:
@@ -1364,25 +1444,37 @@ class RefEngine:
             if not out_dir.is_symlink():
                 out_dir.mkdir(parents=False, exist_ok=True)
                 if out_dir.resolve().parent == ws_real:
-                    if sheet_bytes_final:
-                        comp_f = out_dir / "_comparison_sheet.jpg"
-                        if not comp_f.is_symlink():
-                            comp_f.write_bytes(sheet_bytes_final)
-                            comparison_ws_path = "/workspace/found_refs/_comparison_sheet.jpg"
-                    by_sha = {f["sha256_16"]: f.get("bytes") for f in finalists}
-                    for rank_i, em in enumerate(exact_matches, 1):
-                        raw_m = by_sha.get(em.get("sha256_16"))
-                        if not raw_m:
-                            continue
-                        if em.get("source_kind") == "sticker_pack":
-                            safe_pk = re.sub(r"[^a-zA-Z0-9_-]", "_", str(em.get("pack_short") or "pack"))[:28]
-                            fname = f"ref_{rank_i:02d}_{safe_pk}_st{int(em.get('sticker_index') or 0):03d}_{int(em.get('doc_id') or 0)}.webp"
-                        else:
-                            fname = f"ref_{rank_i:02d}_msg_{int(em.get('msg_id') or 0)}.jpg"
-                        dst_f = out_dir / fname
-                        if not dst_f.is_symlink():
-                            dst_f.write_bytes(raw_m)
-                            em["workspace_path"] = f"/workspace/found_refs/{fname}"
+                    out_fd = os.open(
+                        str(out_dir),
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    try:
+                        # Clean previous search exports so stale refs from unrelated characters never leak!
+                        for old_f in out_dir.iterdir():
+                            if not old_f.is_symlink() and old_f.is_file() and (
+                                old_f.name == "_comparison_sheet.jpg" or old_f.name.startswith("ref_")
+                            ):
+                                try:
+                                    os.unlink(old_f.name, dir_fd=out_fd)
+                                except Exception:
+                                    pass
+                        if sheet_bytes_final and not (out_dir / "_comparison_sheet.jpg").is_symlink():
+                            if _atomic_write_in_dir(out_fd, "_comparison_sheet.jpg", sheet_bytes_final):
+                                comparison_ws_path = "/workspace/found_refs/_comparison_sheet.jpg"
+                        by_sha = {f["sha256_16"]: f.get("bytes") for f in finalists}
+                        for rank_i, em in enumerate(exact_matches, 1):
+                            raw_m = by_sha.get(em.get("sha256_16"))
+                            if not raw_m:
+                                continue
+                            if em.get("source_kind") == "sticker_pack":
+                                safe_pk = re.sub(r"[^a-zA-Z0-9_-]", "_", str(em.get("pack_short") or "pack"))[:28]
+                                fname = f"ref_{rank_i:02d}_{safe_pk}_st{int(em.get('sticker_index') or 0):03d}_{int(em.get('doc_id') or 0)}.webp"
+                            else:
+                                fname = f"ref_{rank_i:02d}_msg_{int(em.get('msg_id') or 0)}.jpg"
+                            if not (out_dir / fname).is_symlink() and _atomic_write_in_dir(out_fd, fname, raw_m):
+                                em["workspace_path"] = f"/workspace/found_refs/{fname}"
+                    finally:
+                        os.close(out_fd)
 
         return {
             "ok": True,

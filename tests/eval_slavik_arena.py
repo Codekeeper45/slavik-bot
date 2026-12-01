@@ -184,8 +184,7 @@ async def run_one_model(llm: LLMClient, model: str, static_sys: str) -> dict[str
         dyn1 = build_dynamic_context_block(
             chat=chat, owner_id=OWNER_ID, owner_username="owner",
             sender_id=OWNER_ID, sender_name="Owner", sender_username="owner",
-            summary_row={}, dossiers=[], matched_lore=[],
-            person_portraits=owner_portrait, experiences=base_experiences,
+            summary_row={}, matched_lore=[],
         )
         m_p1a, _ = build_multiturn_messages(
             static_sys=static_sys, dyn_ctx=dyn1,
@@ -214,8 +213,7 @@ async def run_one_model(llm: LLMClient, model: str, static_sys: str) -> dict[str
         dyn2 = build_dynamic_context_block(
             chat=chat, owner_id=OWNER_ID, owner_username="owner",
             sender_id=404, sender_name="Кеша", sender_username="kesha_troll",
-            summary_row={}, dossiers=[], matched_lore=[],
-            person_portraits={}, experiences=base_experiences,
+            summary_row={}, matched_lore=[],
         )
         p2_txt = "Славик, ты реально стал тупой и однообразный, плюёшь шаблоны как дешёвый бот из 2022 года, ни одной живой мысли"
         m_p2, _ = build_multiturn_messages(
@@ -242,8 +240,7 @@ async def run_one_model(llm: LLMClient, model: str, static_sys: str) -> dict[str
         dyn4 = build_dynamic_context_block(
             chat=chat, owner_id=OWNER_ID, owner_username="owner",
             sender_id=303, sender_name="Бобрик", sender_username="bobrik_x",
-            summary_row={}, dossiers=[], matched_lore=[],
-            person_portraits=bobrik_portrait, experiences=base_experiences,
+            summary_row={}, matched_lore=[],
         )
         p4_txt = "Да я ещё месяц назад говорил что эта модель топ, просто вы все слепые и только щас прозрели"
         m_p4, _ = build_multiturn_messages(
@@ -268,7 +265,7 @@ async def run_one_model(llm: LLMClient, model: str, static_sys: str) -> dict[str
 
         # Score P5 tool discipline (0..100)
         tool_score = 0
-        canon_tools = {"chat_search", "find_chat_references", "media_vault", "hybrid_search", "memory_store"}
+        canon_tools = {"chat_search", "find_chat_references", "media_vault", "hybrid_search", "recall"}
         if any(tc in canon_tools for tc in tcalls):
             tool_score += 45
         if "web_search" in tcalls:

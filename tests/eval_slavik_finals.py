@@ -79,8 +79,7 @@ async def run_12_soul_scenes(llm: LLMClient, model: str, static_sys: str) -> dic
         return build_dynamic_context_block(
             chat=chat, owner_id=OWNER_ID, owner_username="owner",
             sender_id=sid, sender_name=sname, sender_username=suname,
-            summary_row={}, dossiers=[], matched_lore=[],
-            person_portraits=ports, experiences=exps,
+            summary_row={}, matched_lore=[],
         )
 
     scenes: dict[str, str] = {}

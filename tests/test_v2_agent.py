@@ -175,17 +175,18 @@ print('CHART_SIZE:', im.size, 'RPC_SEARCH:', sr['answer'], 'RPC_MEM:', mem['ok']
             changed = any(maybe_inject_human_typo("по факту всё работает отлично", chance=1.0) != "по факту всё работает отлично" for _ in range(5))
             assert changed, "Typo injector should mutate casual Russian text at chance=1.0"
             liv = LivingEngine(db, llm, td_path, settings.default_aux_model)
-            await db.add_palace_drawer(-1001, "open_loops", "deploy", "владелец вечером тестит новый билд бота", "марат,билд,бот", salience=9)
-            await db.add_palace_drawer(-1001, "memes", "gtx", "Шутка про GTX 1050 и нейронки", "gtx,видеокарта,мем", salience=7)
-            recalled = await liv.recall_palace(-1001, "как там билд и видеокарта?", limit=5)
-            assert len(recalled) == 2, f"Expected 2 recalled palace drawers, got {recalled}"
-            await db.adjust_user_attitude(4242, rapport_delta=3, annoyance_delta=0)
+            me = bot.memory_engine
+            await me.upsert_memory_item(chat_id=-1001, family="atomic", kind="open_loop", statement="Owner вечером тестит новый билд бота", associative_cues=["owner", "билд", "бот"], salience=9)
+            await me.upsert_memory_item(chat_id=-1001, family="culture", kind="meme", statement="Шутка про GTX 1050 и нейронки", associative_cues=["gtx", "видеокарта", "мем"], salience=7)
+            s1 = await me.recall_system1(chat_id=-1001, query="как там билд и видеокарта?")
+            assert (len(s1.facts_situations) + len(s1.open_loops)) >= 1, f"Expected recalled items, got {s1}"
+            await me.nudge_portrait(chat_id=-1001, user_id=4242, display_name="TestUser", trust_delta=3, friction_delta=0)
             cat, rd, ad = liv.classify_reaction("🔥")
             assert cat == "positive" and rd > 0
-            aid = await db.create_agenda_item(-1001, "владелец", "спросить как прошёл тест", 1.0)
+            aid = await db.create_agenda_item(-1001, "Owner", "спросить как прошёл тест", 1.0)
             due = await db.list_due_agenda(10.0)
             assert any(x["id"] == aid for x in due)
-            print("[PASS] Living Engine (girl-agent): ЙЦУКЕН typos, Memory Palace recall, reactions, agenda")
+            print("[PASS] Living Engine (girl-agent): ЙЦУКЕН typos, Memory 3.0 recall, reactions, agenda")
 
             await llm.close()
         finally:

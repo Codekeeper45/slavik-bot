@@ -742,19 +742,30 @@ class ArtPipeline:
         if best_score >= 0.72 and best_hit:
             return best_hit
 
-        # 3. Fallback: entity_aliases / portrait_details strictly scoped to THIS chat!
+        # 3. Fallback: entity_aliases strictly scoped to THIS chat (normalized, LIKE-escaped, validity-checked)
         try:
-            ql = q.strip().lstrip("@").lower()
+            from .memory_engine.engine import _norm_alias
+            ql = _norm_alias(q)
             if ql and self.db.conn is not None:
+                esc_ql = ql.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 cur_a = await self.db.conn.execute(
-                    """SELECT user_id, display FROM entity_aliases
-                       WHERE chat_id = ? AND (alias_norm LIKE ? OR lower(display) LIKE ?)
-                       LIMIT 5""",
-                    (int(chat_id), f"%{ql}%", f"%{ql}%"),
+                    """SELECT user_id, display, alias_norm FROM entity_aliases
+                       WHERE chat_id = ? AND (valid_to IS NULL OR valid_to > ?)
+                         AND alias_norm LIKE ? ESCAPE '\\'
+                       LIMIT 20""",
+                    (int(chat_id), time.time(), f"%{esc_ql}%"),
                 )
-                row_a = await cur_a.fetchone()
-                if row_a and int(row_a["user_id"] or 0) > 0:
-                    return int(row_a["user_id"]), str(row_a["display"] or q), ""
+                best_al: Optional[tuple[float, int, str]] = None
+                for row_a in await cur_a.fetchall():
+                    uid_a = int(row_a["user_id"] or 0)
+                    if uid_a <= 0:
+                        continue
+                    disp_a = str(row_a["display"] or row_a["alias_norm"] or q)
+                    sc_a = max(name_match_score(q, disp_a), name_match_score(q, str(row_a["alias_norm"] or "")))
+                    if sc_a >= 0.72 and (best_al is None or sc_a > best_al[0]):
+                        best_al = (sc_a, uid_a, disp_a)
+                if best_al is not None:
+                    return best_al[1], best_al[2], ""
         except Exception:
             pass
         return None

@@ -1,6 +1,7 @@
 """Flexible Policy, Jobs, Exports, Backups & Artifacts router (/api/v2/policy/*, /jobs, /exports, /backups)."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Optional
 
@@ -100,7 +101,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def create_backup() -> dict[str, Any]:
         eng = _get_engine(pctx)
         bak_dir = pctx.settings.db_path.parent / "backups"
-        return eng.verified_online_backup(bak_dir)
+        return await asyncio.to_thread(eng.verified_online_backup, bak_dir)
 
     @router.get("/chats/{chat_id}/federation")
     async def get_chat_federation(chat_id: int) -> dict[str, Any]:
