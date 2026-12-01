@@ -730,8 +730,11 @@ class AntiBanSender:
                 if not chunk:
                     continue
                 eff_pm = parse_mode
+                pre_typo_chunk = chunk
+                typo_injected = False
                 if human_typos and burst_enabled and eff_pm is None and "```" not in chunk and "http" not in chunk and "#" not in chunk:
                     chunk = maybe_inject_human_typo(chunk)
+                    typo_injected = (chunk != pre_typo_chunk)
                 if eff_pm is None:
                     chunk, eff_pm = render_telegram_html(
                         chunk,
@@ -740,8 +743,22 @@ class AntiBanSender:
                         auto_collapse=auto_collapse,
                         allow_tg_links=allow_tg_links,
                     )
+                    if typo_injected:
+                        clean_html, clean_pm = render_telegram_html(
+                            pre_typo_chunk,
+                            chat_id=chat_id,
+                            chat_username=chat_username,
+                            auto_collapse=auto_collapse,
+                            allow_tg_links=allow_tg_links,
+                        )
+                        clean_plain_chunk = strip_html_tags(clean_html) if clean_pm == "html" else clean_html
+                    else:
+                        clean_plain_chunk = None
                 elif not allow_tg_links:
                     chunk = _sanitize_tg_links_html(chunk)
+                    clean_plain_chunk = None
+                else:
+                    clean_plain_chunk = None
                 # Suppress huge Telegram web-preview cards on multi-link lists, t.me message deep-links, or collapsed quotes
                 disable_preview = bool(
                     re.search(r"t\.me/|<blockquote\s+expandable", chunk, re.I)
@@ -818,6 +835,7 @@ class AntiBanSender:
                     receipts.append({
                         "msg_id": int(mid),
                         "text": plain_chunk,
+                        "clean_text": clean_plain_chunk if clean_plain_chunk is not None else plain_chunk,
                         "reply_to": actual_rt,
                         "chunk_idx": idx,
                     })
