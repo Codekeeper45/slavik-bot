@@ -16,6 +16,7 @@
   --mem-subtle: var(--ink-3, #6E6E66);
   --mem-accent: var(--accent, #2952FF);
   --mem-accent-soft: var(--accent-soft, rgba(41, 82, 255, 0.10));
+  --mem-accent-text: var(--accent-text, #2952FF);
   --mem-accent-ink: var(--accent-ink, #FFFFFF);
   --mem-ok: var(--ok, #147A4E);
   --mem-ok-soft: var(--ok-soft, rgba(20, 122, 78, 0.11));
@@ -182,6 +183,10 @@
   transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.mem-surface .sel {
+  padding-right: 32px;
+}
+
 .mem-surface input[type="number"].inp {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
@@ -282,7 +287,7 @@
 .mem-surface .badge.ok { background: var(--mem-ok-soft); color: var(--mem-ok); }
 .mem-surface .badge.warn { background: var(--mem-warn-soft); color: var(--mem-warn); }
 .mem-surface .badge.danger { background: var(--mem-danger-soft); color: var(--mem-danger); }
-.mem-surface .badge.accent { background: var(--mem-accent-soft); color: var(--mem-accent); }
+.mem-surface .badge.accent { background: var(--mem-accent-soft); color: var(--mem-accent-text); }
 
 /* Typography Helpers */
 .mem-surface .mono { font-family: var(--mem-mono); font-size: 13px; }
