@@ -150,7 +150,10 @@ class SlavikUserbot:
         )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
-        self.living = LivingEngine(db, llm, settings.db_path.parent, settings.default_aux_model)
+        self.living = LivingEngine(
+            db, llm, settings.db_path.parent, settings.default_aux_model,
+            tavily_api_key=settings.tavily_api_key,
+        )
         self.started_at = time.time()
         self.commands = CommandHandler(
             db,
@@ -187,6 +190,8 @@ class SlavikUserbot:
         self._last_proactive: dict[int, float] = {}
         self._last_ctx_decision_ts: dict[int, float] = {}
         self._ctx_decision_inflight: set[int] = set()
+        # Maps (chat_id, msg_id) -> trigger kind ('direct' | 'spontaneous' | 'context_ai')
+        self._trigger_kinds: "OrderedDict[tuple[int, int], str]" = OrderedDict()
         self._last_gallery_ts: dict[int, float] = {}
         self._msg_since_compress: dict[int, int] = {}
         self._last_sleep_day: str = ''
@@ -1194,14 +1199,15 @@ class SlavikUserbot:
             log.debug("Media describe error: %s", e)
         return label or type(msg.media).__name__, cheap_desc
 
-    async def _is_triggered(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> bool:
+    async def _classify_trigger(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> Optional[str]:
+        """Classify why Slavik should reply: 'direct' | 'spontaneous' | 'context_ai' | None."""
         if is_dm:
-            return event.sender_id == self.settings.owner_id or bool(chat.get("enabled"))
+            return "direct" if (event.sender_id == self.settings.owner_id or bool(chat.get("enabled"))) else None
 
         if not chat.get("enabled"):
-            return False
+            return None
         if not _in_active_hours(chat.get("active_hours", "")):
-            return False
+            return None
 
         low = (text or "").lower()
         # Do NOT butt in when someone explicitly starts a message with @mention of an ignored bot/user in DB
@@ -1209,7 +1215,7 @@ class SlavikUserbot:
         if stripped.startswith("@"):
             first_tok = stripped.split(None, 1)[0].rstrip(",:!?.;")
             if len(first_tok) >= 2 and await self.db.is_user_ignored(0, first_tok[1:]):
-                return False
+                return None
 
         # Independent combinable reply triggers (all enabled modes work together)
         allow_mentions = bool(chat.get("allow_mentions", 1))
@@ -1222,12 +1228,12 @@ class SlavikUserbot:
                 try:
                     rep = await event.get_reply_message()
                     if rep and self.me and rep.sender_id == self.me.id:
-                        return True
+                        return "direct"
                 except Exception:
                     pass
 
             if self.me and self.me.username and f"@{self.me.username.lower()}" in low:
-                return True
+                return "direct"
 
             alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
             aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
@@ -1239,7 +1245,7 @@ class SlavikUserbot:
             )
             for al in aliases:
                 if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
-                    return True
+                    return "direct"
 
         if allow_random and len(low) >= 8:
             try:
@@ -1247,11 +1253,24 @@ class SlavikUserbot:
             except (TypeError, ValueError):
                 chance = 0.0
             if chance > 0 and random.random() < chance:
-                return True
+                return "spontaneous"
 
         if allow_ctx_ai:
-            return await self._decide_context_reply(event, text, chat)
+            if await self._decide_context_reply(event, text, chat):
+                return "context_ai"
 
+        return None
+
+    async def _is_triggered(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> bool:
+        kind = await self._classify_trigger(event, text, chat, is_dm)
+        if kind:
+            cid = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
+            mid = int(getattr(event, "id", 0) or 0)
+            if cid and mid:
+                self._trigger_kinds[(cid, mid)] = kind
+                while len(self._trigger_kinds) > 256:
+                    self._trigger_kinds.popitem(last=False)
+            return True
         return False
 
     async def _decide_context_reply(self, event, text: str, chat: dict[str, Any]) -> bool:
@@ -1320,18 +1339,18 @@ class SlavikUserbot:
                 "should_reply": {
                     "type": "noul",
                     "question": (
-                        "Уместно ли живому участнику чата Славику прямо сейчас органично включиться "
-                        "и ответить на [НОВОЕ СООБЩЕНИЕ] с учётом контекста?"
+                        "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте содержательный повод живому участнику Славику "
+                        "вклиниться прямо сейчас и принести в разговор что-то НОВОЕ (факт, аргумент, мнение, поворот темы)?"
                     ),
                     "true": (
-                        "Новое сообщение поднимает интересную тему, задаёт открытый вопрос в чат, "
-                        "продолжает недавний диалог со Славиком, делится ярким мемом/новостью/артом "
-                        "или естественно ждёт живой реакции — ответ Славика будет уместным и к месту."
+                        "Новое сообщение поднимает предметную тему, спор, открытый вопрос в чат, новость или "
+                        "продолжает недавний диалог со Славиком — и Славик может реально дополнить беседу новой мыслью, "
+                        "фактом, контраргументом или неожиданным углом."
                     ),
                     "false": (
-                        "Участники общаются строго между собой 1-на-1, кидают односложный шум/реакцию "
-                        "без смысла, обсуждают что-то личное или Славик только что говорил и встревать "
-                        "сейчас будет навязчиво или похоже на спам."
+                        "Участники общаются строго 1-на-1 между собой, кидают односложную реакцию / короткий коммент "
+                        "под мемом или видео без темы для развития, Славик только что говорил или единственное, что тут "
+                        "можно сделать — поддакнуть и пересказать чужую фразу другими словами."
                     ),
                 }
             }
@@ -1792,12 +1811,19 @@ class SlavikUserbot:
             self._msg_since_compress[chat_id] = _cc
 
         triggered = await self._is_triggered(event, text, chat, is_dm)
+        trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
         emit_event(
             "trigger_eval",
             chat_id=chat_id,
             user_id=sender_id,
             msg_id=event.id,
-            state={"triggered": bool(triggered), "enabled": bool(chat.get("enabled")), "is_dm": is_dm, "thread_id": thread_id},
+            state={
+                "triggered": bool(triggered),
+                "trigger_kind": trigger_kind,
+                "enabled": bool(chat.get("enabled")),
+                "is_dm": is_dm,
+                "thread_id": thread_id,
+            },
             data={"sender": sender_name[:50], "preview": text[:120]},
             echo_info=bool(triggered),
         )
@@ -1816,6 +1842,7 @@ class SlavikUserbot:
                 "reply_to_id": reply_to_id,
                 "quote_text": quote_text,
                 "triggered": bool(triggered),
+                "trigger_kind": trigger_kind,
                 "m_label": m_label,
             }
             existing_a = self._album_buf.get(akey)
@@ -1827,6 +1854,11 @@ class SlavikUserbot:
             done_a = self._album_buf.pop(akey, None)
             items_a = (done_a or {}).get("items") or [a_item]
             triggered = any(it["triggered"] for it in items_a)
+            if triggered:
+                if any(it.get("trigger_kind") == "direct" for it in items_a if it["triggered"]):
+                    trigger_kind = "direct"
+                else:
+                    trigger_kind = next((it.get("trigger_kind") or "direct" for it in items_a if it["triggered"]), "direct")
             if not triggered:
                 for it in items_a:
                     ev_i = it["event"]
@@ -2015,6 +2047,7 @@ class SlavikUserbot:
                     reply_to_id=reply_to_id,
                     quote_text=quote_text,
                     thread_id=thread_id,
+                    trigger_kind=(trigger_kind or "direct"),
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -2090,6 +2123,7 @@ class SlavikUserbot:
         quote_text: str = "",
         thread_id: int = 0,
         is_owner: Optional[bool] = None,
+        trigger_kind: str = "direct",
     ) -> None:
         turn_id = uuid.uuid4().hex[:10]
         eff_is_owner = (int(sender_id) == int(self.settings.owner_id)) if is_owner is None else bool(is_owner)
@@ -2363,6 +2397,7 @@ class SlavikUserbot:
             stable_world_block=stable_world_block,
             window_meta=win_meta,
             pure_dialogue_window=bool(win_meta),
+            trigger_kind=trigger_kind,
         )
         messages = assembled.messages
 
@@ -2860,8 +2895,31 @@ class SlavikUserbot:
                 log.info("Suppressed redundant post-voice ack chat=%s: %r", chat_id, final_text[:90])
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
                 final_text = ""
+        _is_silent_opt_out = bool(
+            trigger_kind in ("context_ai", "spontaneous")
+            and not tctx.sent_media_in_turn
+            and not tctx.sent_voice_in_turn
+            and not tctx.sent_texts_in_turn
+            and not tctx.replied_in_turn
+            and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I)
+        )
+        if _is_silent_opt_out:
+            suppressed_reason = "silent_opt_out"
+            log.info("Slavik opted out with [SILENT] (%s) chat=%s trig=#%s", trigger_kind, chat_id, msg_id)
+            emit_event(
+                "outbound_suppressed",
+                chat_id=chat_id,
+                msg_id=msg_id,
+                turn_id=turn_id,
+                data={"reason": suppressed_reason, "trigger_kind": trigger_kind},
+            )
+            final_text = ""
+        elif trigger_kind == "direct" and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+            # Never allow silent opt-out when someone directly addressed Slavik
+            final_text = ""
         if (
             not final_text
+            and not _is_silent_opt_out
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_ack_in_turn
@@ -2986,7 +3044,7 @@ class SlavikUserbot:
                 await self._save_bot_message(
                     chat_id,
                     int(rc["msg_id"]),
-                    str(rc.get("text") or ""),
+                    str(rc.get("clean_text") or rc.get("text") or ""),
                     rc.get("reply_to"),
                     thread_id=thread_id,
                 )
@@ -3068,22 +3126,23 @@ class SlavikUserbot:
             log.debug("record_turn_trace skipped: %s", e)
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
-        self._spawn_bg(
-            self.memory.maybe_reflect_episode(
-                chat_id=chat_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                trigger_text=trigger_text,
-                bot_reply=final_text,
-                recent_msgs=recent,
-                is_owner=eff_is_owner,
-                owner_id=self.settings.owner_id,
-                had_error=bool(err_txt),
-                failed_steps=_failed_steps[:5],
-                msg_id=msg_id,
-                aux_model=chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model),
+        if not _is_silent_opt_out:
+            self._spawn_bg(
+                self.memory.maybe_reflect_episode(
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    trigger_text=trigger_text,
+                    bot_reply=final_text,
+                    recent_msgs=recent,
+                    is_owner=eff_is_owner,
+                    owner_id=self.settings.owner_id,
+                    had_error=bool(err_txt),
+                    failed_steps=_failed_steps[:5],
+                    msg_id=msg_id,
+                    aux_model=chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model),
+                )
             )
-        )
         if not err_txt and python_runs and self.skills_forge.should_reflect_turn(trace_steps, python_runs, tool_names):
             self._spawn_bg(
                 self.skills_forge.maybe_reflect_turn(

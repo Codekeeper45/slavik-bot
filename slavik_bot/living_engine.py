@@ -15,11 +15,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
+
 from .db import Database
 from .llm import LLMClient
 
 log = logging.getLogger("slavik.living")
 TZ_LOCAL = timezone(timedelta(hours=5))
+
+_DAILY_TOPIC_QUERIES: tuple[str, ...] = (
+    "interesting AI LLM model release OR tech breakthrough news",
+    "interesting video games cinema science discovery news",
+    "unusual science technology internet culture news",
+    "AI coding games hardware release news",
+)
 
 TOXIC_EMOJIS = {"👎", "🤡", "💩", "🤮", "🖕", "💀"}
 POSITIVE_EMOJIS = {"❤", "❤️", "🔥", "👏", "🤝", "⚡", "🤩", "💯"}
@@ -27,10 +36,18 @@ FUNNY_EMOJIS = {"😂", "🤣", "😆", "😁"}
 
 
 class LivingEngine:
-    def __init__(self, db: Database, llm: LLMClient, data_dir: Path, aux_model_default: str):
+    def __init__(
+        self,
+        db: Database,
+        llm: LLMClient,
+        data_dir: Path,
+        aux_model_default: str,
+        tavily_api_key: str = "",
+    ):
         self.db = db
         self.llm = llm
         self.aux_model_default = aux_model_default
+        self.tavily_api_key = (tavily_api_key or "").strip()
         self.daily_dir = Path(data_dir) / "daily_life"
         self.daily_dir.mkdir(parents=True, exist_ok=True)
         self._cached_day: str = ""
@@ -39,6 +56,50 @@ class LivingEngine:
         self._fallback_until: float = 0.0
         self._last_delete_react: dict[int, float] = {}
         self._daily_lock = asyncio.Lock()
+
+    async def _fetch_daily_real_topics(self, day_str: str) -> list[str]:
+        """Fetch 2-3 real fresh headlines once a day via Tavily so Slavik has grounded real-world topics."""
+        if not self.tavily_api_key:
+            return []
+        try:
+            day_num = int(day_str.split("-")[-1])
+        except Exception:
+            day_num = 1
+        query = _DAILY_TOPIC_QUERIES[day_num % len(_DAILY_TOPIC_QUERIES)]
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    "https://api.tavily.com/search",
+                    headers={"Authorization": f"Bearer {self.tavily_api_key}"},
+                    json={
+                        "query": query,
+                        "topic": "news",
+                        "time_range": "day",
+                        "search_depth": "basic",
+                        "max_results": 4,
+                        "include_answer": False,
+                    },
+                )
+            if resp.status_code != 200:
+                return []
+            data = resp.json() if resp.content else {}
+            out: list[str] = []
+            for item in (data.get("results") or [])[:4]:
+                title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:100]
+                snip = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()[:140]
+                url = str(item.get("url") or "").strip()[:140]
+                if not title:
+                    continue
+                line = f"{title}: {snip}" if snip else title
+                if url:
+                    line += f" ({url})"
+                out.append(line[:280])
+                if len(out) >= 3:
+                    break
+            return out
+        except Exception as e:
+            log.debug("Daily real topics fetch skipped: %s", e)
+            return []
 
     def get_cached_daily_life(self) -> dict[str, Any]:
         """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status)."""
@@ -60,6 +121,7 @@ class LivingEngine:
             "vibe": "ещё не сгенерирован (сгенерируется при первом сообщении)",
             "blocks": [],
             "events": [],
+            "topics": [],
             "wants": [],
         }
 
@@ -108,37 +170,50 @@ class LivingEngine:
 
             recent_events = self._load_recent_events(day_str, days=5)
             recent_block = (
-                "\nНЕ ПОВТОРЯЙ события прошлых дней:\n- " + "\n- ".join(recent_events)
+                "\nНЕ ПОВТОРЯЙ темы прошлых дней:\n- " + "\n- ".join(recent_events)
                 if recent_events
                 else ""
             )
+            real_news = await self._fetch_daily_real_topics(day_str)
+            news_block = (
+                "\nСВЕЖИЕ РЕАЛЬНЫЕ НОВОСТИ СЕГОДНЯ (выжми 2–3 самые цепляющие в поле topics с конкретным фактом, "
+                "НЕ перевирай факты и сохрани суть):\n- " + "\n- ".join(real_news)
+                if real_news
+                else (
+                    "\nСвежей ленты сейчас нет — подбери 2–3 реальных проверяемых интересных факта или темы из мира "
+                    "технологий/ИИ, игр, кино, науки или лингвистики, которые не стыдно вкинуть в умный спор."
+                )
+            )
             prompt = (
-                f"Сгенерируй ОДИН приземлённый, реалистичный день из жизни Славика (парень ~20 лет, ироничный, любит игры, "
-                f"технику, кино/сериалы, мангу, мемы, ковыряется в компе, ценит тишину и честные разговоры). "
-                f"Сегодня: {weekday}, {day_str}. Никакого пафоса и НЕ придумывай конкретные реальные города, родственников или адреса.{recent_block}\n\n"
+                f"Собери дневной интеллектуальный фон и повестку Славика (ироничный, проницательный, любит технологии/ИИ, "
+                f"игры, кино, науку, историю идей и острые споры). Сегодня: {weekday}, {day_str}. "
+                f"СТРОГО ЗАПРЕЩЕНО придумывать фейковую бытовую биографию и поломки («сломался наушник», «перезагрузился комп», "
+                f"«доел пасту», конкретные адреса/родственников) — никаких выдуманных личных происшествий!{recent_block}{news_block}\n\n"
                 "Верни СТРОГО JSON:\n"
                 "{\n"
-                '  "vibe": "1 короткая фраза общего настроя (напр. сонный но бодрый / ленивый чилл / залип в комп)",\n'
+                '  "vibe": "1 короткая фраза общего настроя (напр. острый аналитический / ленивый скепсис / бодрый интерес)",\n'
                 '  "blocks": [\n'
-                '    {"from_hour": 9, "to_hour": 12, "activity": "пью кофе, раскачиваюсь, листаю ленту", "mood": "сонный"},\n'
-                '    ... (6-7 блоков, покрывая 09..01)\n'
+                '    {"from_hour": 9, "to_hour": 13, "activity": "разбираю свежие релизы и ленту", "mood": "сосредоточенный"},\n'
+                '    ... (4-6 блоков, покрывая 09..01, без фейковых бытовых поломок)\n'
                 "  ],\n"
-                '  "events": ["2-3 мелких жизненных события дня (сломался наушник / попался годный видос / перегрелся чайник)"],\n'
-                '  "wants": ["2 коротких желания на сегодня (выспаться / досмотреть сериал / потестить новую модель)"]\n'
+                '  "topics": ["2-3 конкретные реальные темы/факта дня с цепким углом (до 160 симв каждая)"],\n'
+                '  "events": ["те же 2-3 коротких заголовка тем дня (до 100 симв каждый)"],\n'
+                '  "wants": ["2 коротких интеллектуальных интереса на сегодня"]\n'
                 "}"
             )
             dl: dict[str, Any] = {
                 "date": day_str,
                 "weekday": weekday,
-                "vibe": "спокойный рабочий чилл",
+                "vibe": "спокойный аналитический тонус",
                 "blocks": [
-                    {"from_hour": 9, "to_hour": 13, "activity": "пью кофе, раскачиваюсь и читаю чаты", "mood": "спокойный"},
-                    {"from_hour": 13, "to_hour": 18, "activity": "ковыряюсь за компом, смотрю видосы и разбираю дела", "mood": "бодрый"},
-                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний чилл, игры/сериал и общение в телеге", "mood": "расслабленный"},
-                    {"from_hour": 23, "to_hour": 24, "activity": "залипаю поздно вечером, скоро спать", "mood": "сонный"},
+                    {"from_hour": 9, "to_hour": 13, "activity": "листаю свежие новости и разборы по ИИ и играм", "mood": "спокойный"},
+                    {"from_hour": 13, "to_hour": 18, "activity": "копаюсь в технических задачах и интересных статьях", "mood": "бодрый"},
+                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний разбор фильмов, игр и чатовых споров", "mood": "расслабленный"},
+                    {"from_hour": 23, "to_hour": 24, "activity": "поздний вечер, отвечаю короче и суше", "mood": "сонный"},
                 ],
-                "events": ["выпил лишнюю кружку кофе"],
-                "wants": ["нормально выспаться", "посмотреть что-нибудь годное вечером"],
+                "topics": list(real_news[:3]) if real_news else [],
+                "events": [t[:100] for t in real_news[:3]] if real_news else ["свежий срез по ИИ и играм"],
+                "wants": ["найти годный спор по сути", "разобрать свежие техно-релизы"],
             }
             generated_ok = False
             try:
@@ -146,7 +221,7 @@ class LivingEngine:
                 res = await self.llm.chat_complete(
                     [{"role": "user", "content": prompt}],
                     model=aux,
-                    temperature=0.9,
+                    temperature=0.75,
                     reasoning_effort="none",
                     max_tokens=1400,
                     session_key="daily_life_gen",
@@ -169,12 +244,19 @@ class LivingEngine:
                         except (TypeError, ValueError):
                             continue
                     if clean_blocks:
+                        raw_topics = [str(x).strip()[:220] for x in (parsed.get("topics") or []) if str(x).strip()][:3]
+                        raw_events = [str(x).strip()[:140] for x in (parsed.get("events") or []) if str(x).strip()][:3]
+                        if not raw_topics and real_news:
+                            raw_topics = list(real_news[:3])
+                        if not raw_events and raw_topics:
+                            raw_events = [t[:110] for t in raw_topics[:3]]
                         dl = {
                             "date": day_str,
                             "weekday": weekday,
                             "vibe": str(parsed.get("vibe") or dl["vibe"])[:140],
                             "blocks": clean_blocks,
-                            "events": [str(x)[:140] for x in (parsed.get("events") or [])[:3]],
+                            "topics": raw_topics,
+                            "events": raw_events,
                             "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
                         }
                         generated_ok = True
@@ -211,11 +293,12 @@ class LivingEngine:
                 break
         lines = [f"- Настрой дня: {dl.get('vibe', 'ровный')}"]
         if cur:
-            lines.append(f"- Чем занят сейчас ({cur.get('from_hour')}:00–{cur.get('to_hour')}:00): {cur.get('activity')} ({cur.get('mood', '')})")
+            lines.append(f"- Фокус сейчас ({cur.get('from_hour')}:00–{cur.get('to_hour')}:00): {cur.get('activity')} ({cur.get('mood', '')})")
         elif 1 <= hour < 8:
-            lines.append("- Поздняя ночь: сонный, отвечаешь короче обычного.")
-        if dl.get("events"):
-            lines.append("- Мелочи дня (упоминай только если в тему, не вываливай списком): " + "; ".join(dl["events"][:2]))
+            lines.append("- Поздняя ночь: отвечаешь короче и суше обычного.")
+        topics = [str(x).strip() for x in (dl.get("topics") or dl.get("events") or []) if str(x).strip()][:3]
+        if topics:
+            lines.append("- Интересные темы/факты, которые сегодня зацепили тебя (можешь органично вкинуть одну, если в тему): " + " | ".join(topics))
         return "\n".join(lines)
 
     # ---- Reaction Categorization ----

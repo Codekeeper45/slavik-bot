@@ -3007,9 +3007,14 @@ class ToolExecutor:
         vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
             "aux_model", self.ctx.settings.default_aux_model
         )
-        q = question.strip() or (
-            "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст, "
-            "а если это график/диаграмма — обязательно перечисли заголовок, цвета и значения ключевых сегментов/легенды."
+        base_q = question.strip()
+        chart_precision = (
+            " Если на картинке есть график, радар-чарт, диаграмма, таблица или хитмап — "
+            "ОБЯЗАТЕЛЬНО сначала выпиши сырые числа/позиции для каждой модели/серии и каждой оси или столбца, "
+            "точно проверь привязку цветов легенды и явно укажи направление шкалы (больше = лучше или хуже), чтобы не перепутать местами."
+        )
+        q = (base_q + chart_precision) if base_q else (
+            "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст." + chart_precision
         )
         desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl)
         if desc and mid_inspected > 0 and self.ctx.db is not None:
@@ -6912,7 +6917,7 @@ class ToolExecutor:
                 for rc in norm_p:
                     if rc.get("msg_id"):
                         await self._record_bot_media(
-                            int(rc["msg_id"]), "", "", caption=str(rc.get("text") or p_txt), reply_to=rc.get("reply_to")
+                            int(rc["msg_id"]), "", "", caption=str(rc.get("clean_text") or rc.get("text") or p_txt), reply_to=rc.get("reply_to")
                         )
                 c.progress_sent_in_turn = True
                 c.progress_texts_in_turn.append(p_txt)

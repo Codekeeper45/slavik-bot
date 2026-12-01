@@ -87,6 +87,7 @@ def assemble_chat_messages(
     stable_world_block: str = "",
     window_meta: Optional[dict[str, Any]] = None,
     pure_dialogue_window: bool = False,
+    trigger_kind: str = "direct",
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -228,10 +229,20 @@ def assemble_chat_messages(
         volatile_parts.append(reply_block.strip())
     if skill_block and skill_block.strip():
         volatile_parts.append(skill_block.strip())
-    volatile_parts.append(
-        f"Сейчас к тебе обращается {sender_name} (сообщение #{msg_id}){trig_tail}. "
-        "Ответь живо в своём характере, не повторяя формулировки и метафоры из своих прошлых реплик."
-    )
+    if trigger_kind in ("context_ai", "spontaneous"):
+        volatile_parts.append(
+            f"ВАЖНО: к тебе напрямую НЕ обращались — ты сам решил вклиниться в разговор после реплики {sender_name} (сообщение #{msg_id}){trig_tail}. "
+            "НЕ поддакивай и НЕ пересказывай его фразу в своей манере! "
+            "Вклинивайся ТОЛЬКО если приносишь в диалог что-то новое: свежий факт, неожиданный угол, контрастную параллель, "
+            "личное мнение с развитием темы или точный вопрос. "
+            "Если реально добавить нечего — ответь ровно `[SILENT]` (сообщение не отправится в чат)."
+        )
+    else:
+        volatile_parts.append(
+            f"Сейчас к тебе обращается {sender_name} (сообщение #{msg_id}){trig_tail}. "
+            "Ответь живо в своём характере: не повторяй прошлые метафоры, не ограничивайся пустым пересказом чужой фразы — "
+            "принеси в разговор новую мысль, факт, угол или развитие."
+        )
     volatile_tail = "\n\n".join(volatile_parts)
 
     out_msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]
