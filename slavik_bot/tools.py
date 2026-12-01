@@ -7452,8 +7452,11 @@ class ToolExecutor:
                         actor_user_id=int(c.sender_id or 0),
                         authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
                         reason=str(args.get("reason") or ""),
+                        expected_chat_id=int(c.chat_id),
                     )
                     return json.dumps(res_c, ensure_ascii=False)
+                except PermissionError as pe:
+                    return json.dumps({"ok": False, "error": "forbidden", "detail": str(pe)}, ensure_ascii=False)
                 except VersionConflictError as vce:
                     return json.dumps({"ok": False, "error": "stale_ref", "detail": str(vce), "current": vce.current_item}, ensure_ascii=False)
                 except Exception as exc:

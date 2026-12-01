@@ -155,6 +155,20 @@ async def test_cross_chat_federation_end_to_end_and_security(tmp_path: Path):
         # Even if linked, setting `isolated` on either side vetoes everything!
         await eng.set_federation_link(chat_a, chat_b, "linked")
         assert len(await eng.get_federated_peers(chat_b)) == 1
+        # Resetting to `auto` MUST NOT deadlock on _write_lock!
+        res_auto = await eng.set_federation_link(chat_a, chat_b, "auto")
+        assert res_auto["ok"] is True and res_auto["status"] == "auto"
+
+        # Cross-chat & non-owner authority tampering via change_item MUST raise PermissionError!
+        with pytest.raises(PermissionError):
+            await eng.change_item(item_id=r_fed["id"], op="archive", expected_chat_id=chat_b)
+        with pytest.raises(PermissionError):
+            await eng.change_item(
+                item_id=r_fed["id"], op="archive",
+                actor_user_id=999, authority_tier=int(AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                expected_chat_id=chat_a,
+            )
+
         await eng.set_policy(chat_a, patch={"federation_mode": "isolated"})
         assert await eng.get_federated_peers(chat_b) == []
     finally:
