@@ -155,7 +155,7 @@ export async function renderGraph(root, state) {
       if (!p1 || !p2) continue;
       const line = svgEl("line", {
         x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
-        stroke: e.suppressed_by_admin ? "#ef4444" : "#4b628f",
+        stroke: e.suppressed_by_admin ? "var(--mem-danger)" : "var(--mem-edge)",
         "stroke-width": Math.max(1.5, Number(e.weight || 0.5) * 3.2),
         "stroke-dasharray": e.suppressed_by_admin ? "6,4" : "none",
         style: "cursor:pointer",
@@ -167,7 +167,7 @@ export async function renderGraph(root, state) {
       const my = (p1.y + p2.y) / 2;
       const lbl = svgEl("text", {
         x: mx, y: my - 4,
-        fill: e.suppressed_by_admin ? "#fca5a5" : "#9aa7c2",
+        fill: e.suppressed_by_admin ? "var(--mem-danger)" : "var(--mem-muted)",
         "font-size": "10", "text-anchor": "middle",
         style: "cursor:pointer; user-select:none",
       });
@@ -192,13 +192,13 @@ export async function renderGraph(root, state) {
         stroke: col, "stroke-width": isCenter ? 2.8 : 1.8,
       }));
       const idTxt = svgEl("text", {
-        x: p.x, y: p.y + 4, fill: "#ffffff", "font-size": "11", "font-weight": "700", "text-anchor": "middle",
+        x: p.x, y: p.y + 4, fill: "var(--mem-text)", "font-size": "11", "font-weight": "700", "text-anchor": "middle",
       });
       idTxt.textContent = `#${n.id}`;
       g.appendChild(idTxt);
 
       const cap = svgEl("text", {
-        x: p.x, y: p.y + 32, fill: "#cbd5e1", "font-size": "10.5", "text-anchor": "middle",
+        x: p.x, y: p.y + 32, fill: "var(--mem-muted)", "font-size": "10.5", "text-anchor": "middle",
       });
       cap.textContent = String(n.label || "").slice(0, 28);
       g.appendChild(cap);
@@ -221,16 +221,18 @@ export async function renderGraph(root, state) {
     }
     tableHost.appendChild(el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Рёбра окрестности (${edges.length})` }));
     tableHost.appendChild(
-      el("table", { class: "tbl" },
-        el("thead", {}, el("tr", {},
-          el("th", { text: "ID" }),
-          el("th", { text: "Связь" }),
-          el("th", { text: "Тип" }),
-          el("th", { text: "Вес" }),
-          el("th", { text: "Основание" }),
-          el("th", { text: "Статус" }),
-        )),
-        tbody,
+      el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Рёбра окрестности" },
+        el("table", { class: "tbl" },
+          el("thead", {}, el("tr", {},
+            el("th", { text: "ID" }),
+            el("th", { text: "Связь" }),
+            el("th", { text: "Тип" }),
+            el("th", { text: "Вес" }),
+            el("th", { text: "Основание" }),
+            el("th", { text: "Статус" }),
+          )),
+          tbody,
+        ),
       ),
     );
   }

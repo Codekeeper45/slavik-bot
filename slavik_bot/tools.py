@@ -3698,17 +3698,30 @@ class ToolExecutor:
         if best_score >= 0.72 and best_hit:
             return best_hit
 
-        # 3. Entity alias lookup strictly scoped to THIS chat
+        # 3. Entity alias lookup strictly scoped to THIS chat (normalized, LIKE-escaped, validity-checked)
         try:
-            ql = t_str.strip().lstrip("@").lower()
+            from .memory_engine.engine import _norm_alias
+            ql = _norm_alias(t_str)
             if ql and self.ctx.db.conn is not None:
+                esc_ql = ql.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 cur_a = await self.ctx.db.conn.execute(
-                    "SELECT user_id, display FROM entity_aliases WHERE chat_id = ? AND (alias_norm LIKE ? OR lower(display) LIKE ?) LIMIT 3",
-                    (int(self.ctx.chat_id), f"%{ql}%", f"%{ql}%"),
+                    """SELECT user_id, display, alias_norm FROM entity_aliases
+                       WHERE chat_id = ? AND (valid_to IS NULL OR valid_to > ?)
+                         AND alias_norm LIKE ? ESCAPE '\\'
+                       LIMIT 20""",
+                    (int(self.ctx.chat_id), time.time(), f"%{esc_ql}%"),
                 )
-                row_a = await cur_a.fetchone()
-                if row_a and int(row_a["user_id"] or 0) > 0:
-                    return int(row_a["user_id"]), str(row_a["display"] or t_str), ""
+                best_al: Optional[tuple[float, int, str]] = None
+                for row_a in await cur_a.fetchall():
+                    uid_a = int(row_a["user_id"] or 0)
+                    if uid_a <= 0:
+                        continue
+                    disp_a = str(row_a["display"] or row_a["alias_norm"] or t_str)
+                    sc_a = max(name_match_score(t_str, disp_a), name_match_score(t_str, str(row_a["alias_norm"] or "")))
+                    if sc_a >= 0.72 and (best_al is None or sc_a > best_al[0]):
+                        best_al = (sc_a, uid_a, disp_a)
+                if best_al is not None:
+                    return best_al[1], best_al[2], ""
         except Exception:
             pass
 
@@ -5364,9 +5377,11 @@ class ToolExecutor:
             sal = max(1, min(10, int(args.get("salience") or 6)))
             res_p = await c.memory_engine.upsert_memory_item(
                 chat_id=c.chat_id, family=fam, kind=kind, statement=quote, associative_cues=kws,
+                title=(quote[:64] if fam == "situation" else ""),
                 salience=sal, provenance="self_asserted" if c.is_owner else "peer_report",
                 authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.PEER_ASSERTION),
                 source_msg_id=int(c.msg_id or 0),
+                share_scope=("local" if kind == "open_loop" else "federated"),
             )
             return {"ok": bool(res_p.get("ok")), "id": res_p.get("id"), "family": fam, "kind": kind}
 
@@ -7199,6 +7214,11 @@ class ToolExecutor:
             if name == "cancel_reminder":
                 rid = int(args.get("reminder_id") or 0)
                 ok = await c.db.cancel_agenda_item(rid, chat_id=c.chat_id)
+                if ok and c.memory_engine is not None:
+                    try:
+                        await c.memory_engine.archive_slot(c.chat_id, f"agenda_{rid}")
+                    except Exception:
+                        pass
                 return f"Напоминание #{rid} отменено." if ok else f"Активное напоминание #{rid} в этом чате не найдено."
 
             if name == "hybrid_search":
@@ -7398,6 +7418,12 @@ class ToolExecutor:
                 elif lane == "open_loops":
                     d_s1["facts_situations"] = []
                     d_s1["portraits"] = []
+                d_s1["counts"] = {
+                    "facts_situations": len(d_s1["facts_situations"]),
+                    "portraits": len(d_s1["portraits"]),
+                    "open_loops": len(d_s1["open_loops"]),
+                    "graph_pointers": len(d_s1["graph_pointers"]),
+                }
                 return json.dumps(d_s1, ensure_ascii=False)
 
             if name == "memory_open":
@@ -7452,7 +7478,10 @@ class ToolExecutor:
                 )
                 if res_r.get("ok") and fam in ("culture", "situation", "experience"):
                     try:
-                        await c.memory_engine.publish_world_snapshot(c.chat_id, force=False)
+                        if target_cid == 0:
+                            await c.memory_engine.refresh_global_snapshots()
+                        else:
+                            await c.memory_engine.publish_world_snapshot(c.chat_id, force=False)
                     except Exception:
                         pass
                 return json.dumps(res_r, ensure_ascii=False)

@@ -359,7 +359,8 @@ class MemoryEngine:
             if not row:
                 continue
             if row["mode"]:
-                eff["mode"] = str(row["mode"])
+                raw_m = str(row["mode"]).strip().lower()
+                eff["mode"] = "lite" if raw_m == "legacy" else raw_m
                 sources["mode"] = lbl
             try:
                 cfg = json.loads(row["config_json"] or "{}")
@@ -375,7 +376,7 @@ class MemoryEngine:
                 eff["enable_graph"] = True
             if sources.get("enable_local_dense") == "default":
                 eff["enable_local_dense"] = True
-        elif eff["mode"] in ("lite", "legacy"):
+        elif eff["mode"] == "lite":
             eff["enable_graph"] = False
             eff["enable_local_dense"] = False
         return {"effective": eff, "sources": sources, "scope_chat_id": int(chat_id)}
@@ -393,8 +394,8 @@ class MemoryEngine:
             cur_cfg = json.loads(row["config_json"] or "{}") if row else {}
             ver = (int(row["policy_ver"]) + 1) if row else 1
             if mode is not None:
-                if mode not in ("legacy", "lite", "pro", "ultra"):
-                    raise ValueError(f"Invalid memory mode: {mode}")
+                if mode not in ("lite", "pro", "ultra"):
+                    raise ValueError(f"Invalid memory mode: {mode} (allowed: lite, pro, ultra)")
                 cur_mode = mode
             if patch:
                 for k, v in patch.items():
@@ -575,13 +576,13 @@ class MemoryEngine:
                     ver_num = 1
             else:
                 # Preserve original authored_at when refreshing an existing active open_loop with identical statement
-                if family == "open_loop":
+                if kind == "open_loop" or family == "open_loop":
                     norm_new = _norm_alias(statement)
                     if norm_new:
                         cur_ol = await self.conn.execute(
                             """SELECT id, series_id, version_num, salience, authored_at, statement
                                FROM memory_items
-                               WHERE scope_chat_id = ? AND family = 'open_loop'
+                               WHERE scope_chat_id = ? AND (kind = 'open_loop' OR family = 'open_loop')
                                  AND status = 'active' AND superseded_by_id IS NULL""",
                             (cid,),
                         )
@@ -829,23 +830,62 @@ class MemoryEngine:
         authority_tier: int = int(AuthorityTier.PEER_ASSERTION),
     ) -> dict[str, Any]:
         """Atomic delta update for relational portrait vector (`respect`/`trust`/`friction` + optional `dynamic_note`).
-        Serialized with `_portrait_nudge_lock` so concurrent reactions/reflections never lose updates."""
+        Serialized with `_portrait_nudge_lock` so concurrent reactions/reflections never lose updates.
+        Updates `portrait_details` in-place when an active portrait exists (preserving T4 admin edits
+        and avoiding redundant version churn & vector re-embedding when statement text is unchanged)."""
+        await self.ensure_schema()
+        cid = int(chat_id)
+        uid = int(user_id)
+        if uid <= 0:
+            return {"ok": False, "error": "invalid user_id"}
         async with self._portrait_nudge_lock:
-            cur_p = await self.get_user_portrait(int(chat_id), int(user_id))
+            cur_p = await self.get_user_portrait(cid, uid)
             if only_if_exists and not cur_p:
                 return {"ok": False, "skipped": True}
-            base = cur_p or {}
+            if cur_p:
+                item_id = int(cur_p["id"])
+                new_dn = (display_name or str(cur_p.get("display_name") or ""))[:80]
+                new_un = (username or str(cur_p.get("username") or "")).lstrip("@")[:64]
+                new_dyn = (dynamic_note or str(cur_p.get("dynamic_note") or ""))[:240]
+                new_r = max(-10, min(10, int(cur_p.get("respect") or 0) + int(respect_delta or 0)))
+                new_t = max(-10, min(10, int(cur_p.get("trust") or 0) + int(trust_delta or 0)))
+                new_f = max(0, min(10, int(cur_p.get("friction") or 0) + int(friction_delta or 0)))
+                now = time.time()
+                async with self.db._write_lock:
+                    await self.conn.execute(
+                        """INSERT INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(item_version_id) DO UPDATE SET
+                             display_name=excluded.display_name, username=excluded.username,
+                             respect=excluded.respect, trust=excluded.trust, friction=excluded.friction,
+                             dynamic_note=excluded.dynamic_note""",
+                        (item_id, new_dn, new_un, new_r, new_t, new_f, str(cur_p.get("debate_style") or "")[:200], new_dyn),
+                    )
+                    await self.conn.execute(
+                        "UPDATE memory_items SET modified_at = ?, version_num = version_num + 1 WHERE id = ?",
+                        (now, item_id),
+                    )
+                    await self.conn.commit()
+                return {
+                    "ok": True,
+                    "id": item_id,
+                    "in_place": True,
+                    "version_num": int(cur_p.get("version_num") or 1) + 1,
+                    "respect": new_r,
+                    "trust": new_t,
+                    "friction": new_f,
+                }
             return await self.upsert_portrait(
-                chat_id=int(chat_id),
-                user_id=int(user_id),
-                display_name=display_name or str(base.get("display_name") or ""),
-                username=username or str(base.get("username") or ""),
-                portrait=str(base.get("portrait") or ""),
-                debate_style=str(base.get("debate_style") or ""),
-                dynamic_note=dynamic_note or str(base.get("dynamic_note") or ""),
-                respect=int(base.get("respect") or 0) + int(respect_delta or 0),
-                trust=int(base.get("trust") or 0) + int(trust_delta or 0),
-                friction=int(base.get("friction") or 0) + int(friction_delta or 0),
+                chat_id=cid,
+                user_id=uid,
+                display_name=display_name,
+                username=username,
+                portrait="",
+                debate_style="",
+                dynamic_note=dynamic_note,
+                respect=int(respect_delta or 0),
+                trust=int(trust_delta or 0),
+                friction=int(friction_delta or 0),
                 authority_tier=authority_tier,
                 provenance="inferred",
             )
@@ -856,6 +896,7 @@ class MemoryEngine:
         cur = await self.conn.execute(
             """SELECT m.id, m.scope_chat_id AS chat_id, m.subject_user_id AS user_id,
                       m.statement AS portrait, m.modified_at AS updated_at, m.version_num,
+                      m.authority_tier, m.pinned,
                       COALESCE(pd.display_name, '') AS display_name,
                       COALESCE(pd.username, '') AS username,
                       COALESCE(pd.respect, 0) AS respect,
@@ -877,7 +918,7 @@ class MemoryEngine:
         """Return active canonical L1 atomic facts for a participant in chat_id."""
         await self.ensure_schema()
         cur = await self.conn.execute(
-            """SELECT id, statement, kind, salience, provenance, authority_tier, authored_at
+            """SELECT id, statement, kind, salience, pinned, provenance, authority_tier, authored_at
                FROM memory_items
                WHERE scope_chat_id = ? AND subject_user_id = ?
                  AND family = 'atomic' AND status = 'active' AND superseded_by_id IS NULL
@@ -885,6 +926,61 @@ class MemoryEngine:
             (int(chat_id), int(user_id), max(1, min(60, int(limit)))),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    async def archive_slot(self, chat_id: int, slot_key: str) -> int:
+        """Archive all active memory items matching `(chat_id, slot_key)` (e.g. completed/cancelled `agenda_{id}`)."""
+        await self.ensure_schema()
+        sk = str(slot_key or "").strip()
+        if not sk:
+            return 0
+        cid = int(chat_id)
+        now = time.time()
+        ids: list[int] = []
+        async with self.db._write_lock:
+            if cid != 0:
+                cur = await self.conn.execute(
+                    "SELECT id, scope_chat_id FROM memory_items WHERE scope_chat_id = ? AND slot_key = ? AND status IN ('active', 'cooling')",
+                    (cid, sk),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "SELECT id, scope_chat_id FROM memory_items WHERE slot_key = ? AND status IN ('active', 'cooling')",
+                    (sk,),
+                )
+            rows = await cur.fetchall()
+            touched_cids: set[int] = set()
+            for r in rows:
+                iid = int(r["id"])
+                ids.append(iid)
+                touched_cids.add(int(r["scope_chat_id"]))
+                await self.conn.execute(
+                    "UPDATE memory_items SET status = 'archived', modified_at = ? WHERE id = ?",
+                    (now, iid),
+                )
+                await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (iid,))
+            if ids:
+                await self.conn.commit()
+        if ids:
+            await self._delete_vec_items(ids)
+            for tc in touched_cids:
+                self._bump_corpus_rev(tc)
+        return len(ids)
+
+    async def refresh_global_snapshots(self) -> int:
+        """Republish world snapshots for all known chats after a scope_chat_id=0 (global) lesson/rule change."""
+        await self.ensure_schema()
+        cur = await self.conn.execute(
+            """SELECT chat_id FROM memory_snapshots
+               UNION
+               SELECT chat_id FROM chats WHERE chat_id != 0"""
+        )
+        cids = [int(r["chat_id"]) for r in await cur.fetchall()]
+        for tc in cids:
+            try:
+                await self.publish_world_snapshot(tc, force=False)
+            except Exception:
+                pass
+        return len(cids)
 
     async def list_active_lessons(
         self, chat_id: int, *, include_global: bool = True, limit: int = 8
@@ -1732,9 +1828,18 @@ class MemoryEngine:
             f"SELECT alias_norm, user_id FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND (valid_to IS NULL OR valid_to > ?)",
             (*allowed_scopes, time.time()),
         )
+        q_toks = set(_TOKEN_RE.findall(q_low))
         for ar in await cur_al.fetchall():
             an = str(ar["alias_norm"] or "")
-            if len(an) >= 2 and an in q_low:
+            if len(an) < 2:
+                continue
+            if " " in an:
+                if an in q_low and re.search(rf"(?<!\w){re.escape(an)}(?!\w)", q_low):
+                    mentioned_uids.add(int(ar["user_id"]))
+            elif len(an) >= 4:
+                if an in q_toks or any(tok.startswith(an) for tok in q_toks):
+                    mentioned_uids.add(int(ar["user_id"]))
+            elif an in q_toks:
                 mentioned_uids.add(int(ar["user_id"]))
 
         # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1) ---
@@ -2162,8 +2267,13 @@ class MemoryEngine:
                    WHERE e.chat_id = ? AND e.active = 1 AND e.suppressed_by_admin = 0
                      AND (e.src_version = ? OR e.dst_version = ?)
                      AND m.status IN ('active', 'cooling')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM memory_item_people p
+                         JOIN memory_erasure_fences f ON f.user_id = p.user_id AND f.chat_id IN (0, ?, m.scope_chat_id)
+                         WHERE p.item_version_id = m.id AND m.authored_at <= f.cutoff_ts
+                     )
                    LIMIT 16""",
-                (m_id, cid, m_id, m_id),
+                (m_id, cid, m_id, m_id, cid),
             )
             out["related"] = [dict(r) for r in await c_ed.fetchall()]
         return out
@@ -2393,6 +2503,7 @@ class MemoryEngine:
         now = time.time()
         now_days = now / 86400.0
 
+        archived_sit_ids: list[int] = []
         async with self.db._write_lock:
             # 1. Refresh Eq. 3 heat & hysteresis transitions on all situations in this chat
             cur_s = await self.conn.execute(
@@ -2423,6 +2534,8 @@ class MemoryEngine:
                         (new_st, int(r["id"])),
                     )
                     await self._sync_fts_row(int(r["id"]))
+                    if new_st == "archived":
+                        archived_sit_ids.append(int(r["id"]))
                 if new_st in ("active", "cooling"):
                     active_sits.append((h, int(r["id"]), str(r["title"]), str(r["statement"])))
 
@@ -2497,19 +2610,23 @@ class MemoryEngine:
             old = await cur_old.fetchone()
             if old and old["content_hash"] == new_hash and not force:
                 await self.conn.commit()
-                return {"ok": True, "changed": False, "snapshot_ver": int(old["snapshot_ver"]), "content_hash": new_hash}
-
-            ver = (int(old["snapshot_ver"]) + 1) if old else 1
-            await self.conn.execute(
-                """INSERT INTO memory_snapshots(chat_id, snapshot_ver, content_hash, world_text, included_ids, published_at)
-                   VALUES(?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(chat_id) DO UPDATE SET
-                     snapshot_ver=excluded.snapshot_ver, content_hash=excluded.content_hash,
-                     world_text=excluded.world_text, included_ids=excluded.included_ids, published_at=excluded.published_at""",
-                (cid, ver, new_hash, world_text, json.dumps(included_ids), now),
-            )
-            await self.conn.commit()
-        return {"ok": True, "changed": True, "snapshot_ver": ver, "content_hash": new_hash, "included_count": len(included_ids)}
+                snap_res = {"ok": True, "changed": False, "snapshot_ver": int(old["snapshot_ver"]), "content_hash": new_hash}
+            else:
+                ver = (int(old["snapshot_ver"]) + 1) if old else 1
+                await self.conn.execute(
+                    """INSERT INTO memory_snapshots(chat_id, snapshot_ver, content_hash, world_text, included_ids, published_at)
+                       VALUES(?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(chat_id) DO UPDATE SET
+                         snapshot_ver=excluded.snapshot_ver, content_hash=excluded.content_hash,
+                         world_text=excluded.world_text, included_ids=excluded.included_ids, published_at=excluded.published_at""",
+                    (cid, ver, new_hash, world_text, json.dumps(included_ids), now),
+                )
+                await self.conn.commit()
+                snap_res = {"ok": True, "changed": True, "snapshot_ver": ver, "content_hash": new_hash, "included_count": len(included_ids)}
+        if archived_sit_ids:
+            await self._delete_vec_items(archived_sit_ids)
+            self._bump_corpus_rev(cid)
+        return snap_res
 
     async def forget_user(self, *, chat_id: int, user_id: int, all_chats: bool = False) -> dict[str, Any]:
         """Full Unified Memory `forget_me` cascade (100% self-contained, zero legacy dependencies):
@@ -2583,15 +2700,23 @@ class MemoryEngine:
                 (cid, uid, g_ep, c_ep, now, json.dumps(receipt, ensure_ascii=False), now),
             )
             # Atomically invalidate cached world snapshots INSIDE the erasure transaction (crash-safe!)
-            inv_chats = sorted(touched_chats | ({int(chat_id)} if not all_chats else set()))
-            if inv_chats:
-                ph_inv = ",".join("?" for _ in inv_chats)
-                await self.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
+            # If global scope (0) was touched or all_chats=True, wipe ALL cached snapshots so global lessons never leak!
+            global_invalidated = bool(all_chats or (0 in touched_chats))
+            inv_chats: list[int] = []
+            if global_invalidated:
+                cur_sn_all = await self.conn.execute("SELECT chat_id FROM memory_snapshots")
+                inv_chats = sorted({int(r["chat_id"]) for r in await cur_sn_all.fetchall()} | touched_chats)
+                await self.conn.execute("DELETE FROM memory_snapshots")
+            else:
+                inv_chats = sorted(touched_chats | {int(chat_id)})
+                if inv_chats:
+                    ph_inv = ",".join("?" for _ in inv_chats)
+                    await self.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
             await self.conn.commit()
 
         if affected_ids:
             await self._delete_vec_items(affected_ids)
-        for tc in touched_chats | ({int(chat_id)} if not all_chats else set()):
+        for tc in inv_chats:
             self._bump_corpus_rev(tc)
             await self.publish_world_snapshot(tc, force=True)
         return receipt
@@ -2633,22 +2758,26 @@ class MemoryEngine:
         return {"ok": True, "dropped_legacy_tables": dropped, "wiped_memory_items": wipe_memory_items, "stale_vec_deleted": stale_vec_deleted}
 
     async def build_defrag_plan(self, chat_id: int) -> dict[str, Any]:
-        """Dry-run memory-defrag analyzer: finds duplicate statements, cooling/archivable situations & stale items."""
+        """Dry-run memory-defrag analyzer: finds duplicate statements (within same family & subject), cooling/archivable situations & stale items."""
         await self.ensure_schema()
         cid = int(chat_id)
         cur = await self.conn.execute(
-            "SELECT id, family, statement, status, authored_at FROM memory_items WHERE scope_chat_id = ? AND status IN ('active', 'cooling') ORDER BY id ASC",
+            """SELECT id, family, subject_user_id, statement, status, authored_at
+               FROM memory_items
+               WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
+               ORDER BY id ASC""",
             (cid,),
         )
         rows = [dict(r) for r in await cur.fetchall()]
-        seen_norm: dict[str, int] = {}
+        seen_norm: dict[tuple[str, int, str], int] = {}
         duplicates: list[dict[str, Any]] = []
         for r in rows:
             norm = re.sub(r"\W+", " ", str(r["statement"] or "").lower()).strip()
-            if norm in seen_norm:
-                duplicates.append({"keep_id": seen_norm[norm], "duplicate_id": r["id"], "statement": r["statement"][:100]})
-            else:
-                seen_norm[norm] = int(r["id"])
+            k_dup = (str(r["family"]), int(r["subject_user_id"] or 0), norm)
+            if norm and k_dup in seen_norm:
+                duplicates.append({"keep_id": seen_norm[k_dup], "duplicate_id": r["id"], "statement": r["statement"][:100]})
+            elif norm:
+                seen_norm[k_dup] = int(r["id"])
         return {
             "chat_id": cid,
             "total_active": len(rows),

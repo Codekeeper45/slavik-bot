@@ -114,10 +114,10 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 if ent and not ent["display_name"] and r["display"]:
                     ent["display_name"] = str(r["display"])
             cur_nm = await pctx.db.conn.execute(
-                f"""SELECT sender_id, sender_name, sender_username
+                f"""SELECT sender_id, sender_name, sender_username, MAX(ts) AS last_ts
                     FROM messages
                     WHERE chat_id = ? AND sender_id IN ({ph_m})
-                    ORDER BY msg_id DESC LIMIT 200""",
+                    GROUP BY sender_id""",
                 (cid, *missing_uids),
             )
             for r in await cur_nm.fetchall():
@@ -223,17 +223,21 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         if not req.statement.strip():
             raise HTTPException(status_code=400, detail="statement is required")
+        tier_req = max(0, min(4, int(req.authority_tier)))
+        # Preserve admin-chosen T2/T3 self-authority tiers without accidental downgrade to T1
+        spk_uid = int(user_id) if tier_req in (2, 3) else int(pctx.settings.owner_id or 0)
+        prov = "self_confirmed" if tier_req == 3 else ("self_asserted" if tier_req == 2 else "admin_policy")
         return await eng.upsert_memory_item(
             chat_id=int(chat_id),
             family="atomic",
             kind="fact",
             subject_user_id=int(user_id),
-            speaker_user_id=int(pctx.settings.owner_id or 0),
+            speaker_user_id=spk_uid,
             slot_key=req.slot_key.strip(),
             statement=req.statement.strip(),
             associative_cues=req.cues,
-            provenance="admin_policy",
-            authority_tier=int(req.authority_tier),
+            provenance=prov,
+            authority_tier=tier_req,
             pinned=bool(req.pinned),
             share_scope=req.share_scope,
         )
@@ -242,15 +246,23 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def add_alias(chat_id: int, user_id: int, req: AliasAddReq) -> dict[str, Any]:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
+        cid, uid = int(chat_id), int(user_id)
         an = _norm_alias(req.alias)
         if len(an) < 2:
             raise HTTPException(status_code=400, detail="Alias too short")
         async with pctx.db._write_lock:
             await pctx.db.conn.execute(
                 "INSERT OR IGNORE INTO entity_aliases(chat_id, alias_norm, display, user_id, valid_from, confidence) VALUES(?, ?, ?, ?, ?, 1.0)",
-                (int(chat_id), an, req.alias.strip()[:64], int(user_id), time.time()),
+                (cid, an, req.alias.strip()[:64], uid, time.time()),
             )
+            cur_it = await pctx.db.conn.execute(
+                "SELECT id FROM memory_items WHERE scope_chat_id = ? AND subject_user_id = ? AND status IN ('active', 'cooling')",
+                (cid, uid),
+            )
+            for ir in await cur_it.fetchall():
+                await eng._sync_fts_row(int(ir["id"]))
             await pctx.db.conn.commit()
+        eng._bump_corpus_rev(cid)
         return {"ok": True, "alias_norm": an}
 
     @router.post("/memory/{item_id}/changes")

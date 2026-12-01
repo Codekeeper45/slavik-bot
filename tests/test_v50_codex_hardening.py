@@ -386,24 +386,28 @@ async def test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops():
             await vec.index_items([item], compute_embeddings=True)
             assert llm.embed_calls == before_emb + 1, f"Redundant re-embedding happened! calls={llm.embed_calls}"
 
-            # 11: open_loops preserves original authored_at on duplicate refresh
+            # 11: open_loops preserves original authored_at on duplicate refresh (both family='open_loop' AND real production family='atomic', kind='open_loop')
             old_ts = time.time() - 10 * 86400
-            ol1 = await me.upsert_memory_item(
-                chat_id=-100555, family="open_loop", kind="open_loop",
-                statement="Обещал доделать релиз до пятницы", associative_cues=["релиз"],
-                salience=7, authored_at=old_ts,
-            )
-            did1 = int(ol1["id"])
-            ol2 = await me.upsert_memory_item(
-                chat_id=-100555, family="open_loop", kind="open_loop",
-                statement="Обещал доделать релиз до пятницы", associative_cues=["релиз"],
-                salience=8,
-            )
-            assert int(ol2["id"]) == did1 and ol2.get("deduped") is True
-            cur = await db.conn.execute("SELECT authored_at, salience FROM memory_items WHERE id = ?", (did1,))
-            row_ol = await cur.fetchone()
-            assert abs(float(row_ol["authored_at"]) - old_ts) < 1.0, f"open_loop authored_at was reset! {row_ol['authored_at']} vs {old_ts}"
-            assert int(row_ol["salience"]) == 8
+            for fam, stmt in (
+                ("open_loop", "Обещал доделать релиз до пятницы"),
+                ("atomic", "Обещал прислать новый скрипт до понедельника"),
+            ):
+                ol1 = await me.upsert_memory_item(
+                    chat_id=-100555, family=fam, kind="open_loop",
+                    statement=stmt, associative_cues=["релиз", "скрипт"],
+                    salience=7, authored_at=old_ts,
+                )
+                did1 = int(ol1["id"])
+                ol2 = await me.upsert_memory_item(
+                    chat_id=-100555, family=fam, kind="open_loop",
+                    statement=stmt, associative_cues=["релиз", "скрипт"],
+                    salience=8,
+                )
+                assert int(ol2["id"]) == did1 and ol2.get("deduped") is True, (fam, ol2)
+                cur = await db.conn.execute("SELECT authored_at, salience FROM memory_items WHERE id = ?", (did1,))
+                row_ol = await cur.fetchone()
+                assert abs(float(row_ol["authored_at"]) - old_ts) < 1.0, f"open_loop ({fam}) authored_at was reset! {row_ol['authored_at']} vs {old_ts}"
+                assert int(row_ol["salience"]) == 8
         finally:
             await db.close()
     print("PASS test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops")

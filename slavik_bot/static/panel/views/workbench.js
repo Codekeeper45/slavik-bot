@@ -156,7 +156,7 @@ export async function renderWorkbench(root, state) {
         tbody.appendChild(row);
       }
       tracesCard.appendChild(
-        el("div", { style: "overflow:auto" },
+        el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Последние ходы чата" },
           el("table", { class: "tbl" },
             el("thead", {},
               el("tr", {},
@@ -259,7 +259,7 @@ function renderPreviewResult(host, data) {
       );
     }
     admCard.appendChild(
-      el("div", { style: "overflow:auto" },
+      el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Прошедшие Eq. 1 Admission" },
         el("table", { class: "tbl" },
           el("thead", {},
             el("tr", {},
@@ -328,7 +328,7 @@ function renderPreviewResult(host, data) {
           el("h3", { class: "card-title", text: "Cache-Stable World Block (идёт в prefix)" }),
           el("span", { class: "badge ok mono", text: `${(rb.stable_world || "").length} chars` }),
         ),
-        el("div", { class: "code-box", text: rb.stable_world || "(пусто — опубликуй снапшот на экране 3)" }),
+        el("div", { class: "code-box", text: rb.stable_world || "(пусто — опубликуй снапшот во вкладке «Мир и Рефы»)" }),
       ),
       el("div", { class: "card" },
         el("div", { class: "card-head" },

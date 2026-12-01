@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -243,12 +243,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def index():
         return HTMLResponse(UI_PATH.read_text(encoding="utf-8"))
 
-    @app.get("/panel", response_class=HTMLResponse)
+    @app.get("/panel")
     async def panel_v2():
-        p_idx = Path(__file__).resolve().parent / "static" / "panel" / "index.html"
-        if not p_idx.is_file():
-            raise HTTPException(status_code=404, detail="Panel 2.0 assets not installed")
-        return HTMLResponse(p_idx.read_text(encoding="utf-8"))
+        # Unified single Admin Panel lives on `/` — redirect old `/panel` bookmarks cleanly!
+        return RedirectResponse(url="/#mem_workbench", status_code=302)
 
     # Mount modular /api/v2 routers (Single Authority via MemoryEngine & PanelContext)
     from .panel import register_panel_v2
@@ -298,7 +296,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def logout(request: Request, response: Response):
         cookie = request.cookies.get("slavik_token", "")
         if cookie:
-            _active_sessions.pop(cookie, None)
+            with _auth_lock:
+                _active_sessions.pop(cookie, None)
         response.delete_cookie("slavik_token")
         return {"ok": True}
 
@@ -373,6 +372,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.delete("/api/agenda/{item_id}", dependencies=[Depends(require_auth)])
     async def delete_agenda_item(item_id: int):
         ok = await db.cancel_agenda_item(item_id)
+        if ok:
+            eng = pctx.memory_engine or getattr(bot, "memory_engine", None)
+            if eng is not None:
+                try:
+                    await eng.archive_slot(0, f"agenda_{item_id}")
+                except Exception:
+                    pass
         return {"ok": ok}
 
     @app.get("/api/skills/drafts", dependencies=[Depends(require_auth)])

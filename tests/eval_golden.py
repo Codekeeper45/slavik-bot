@@ -52,7 +52,6 @@ async def run_case(
         sender_name=sender_name,
         sender_username="eval_user",
         summary_row={},
-        dossiers=[],
         matched_lore=[],
     )
     prompt_user = (

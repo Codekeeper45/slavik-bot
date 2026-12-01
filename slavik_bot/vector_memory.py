@@ -248,50 +248,6 @@ class HybridVectorMemory:
         ph = ",".join("?" for _ in ids)
         await self.db._delete_vec_by_query(f"kind = 'memory_item' AND ref_id IN ({ph})", ids, commit=True)
 
-    async def semantic_search_memory_items(
-        self,
-        scope_chat_ids: list[int],
-        query: str,
-        *,
-        eligible_ids: Optional[set[int]] = None,
-        limit: int = 16,
-    ) -> list[tuple[int, float]]:
-        """Fast multi-scope semantic vector similarity over canonical `memory_items` (0 LLM rerank)."""
-        q = (query or "").strip()
-        if not q or not scope_chat_ids or not self.llm.settings.opencode_go_api_key or self.db.conn is None:
-            return []
-        try:
-            q_vecs = await self.llm.embed_texts([q], dimensions=EMBED_DIM)
-            if not q_vecs or not q_vecs[0]:
-                return []
-            qv = np.asarray(q_vecs[0][:EMBED_DIM], dtype=np.float32)
-            qn = float(np.linalg.norm(qv))
-            if qn <= 1e-8:
-                return []
-            qv = qv / qn
-            ph = ",".join("?" for _ in scope_chat_ids)
-            cur = await self.db.conn.execute(
-                f"SELECT ref_id, vec FROM vec_index WHERE kind = 'memory_item' AND chat_id IN ({ph}) AND vec IS NOT NULL",
-                [int(x) for x in scope_chat_ids],
-            )
-            rows = await cur.fetchall()
-            valid = [
-                (int(r["ref_id"]), r["vec"])
-                for r in rows
-                if r["vec"] and len(r["vec"]) == EMBED_DIM * 2 and (eligible_ids is None or int(r["ref_id"]) in eligible_ids)
-            ]
-            if not valid:
-                return []
-            mat = np.frombuffer(b"".join(v for _, v in valid), dtype=np.float16).reshape(len(valid), EMBED_DIM).astype(np.float32)
-            sims = mat @ qv
-            top_k = min(limit, len(valid))
-            top_idx = np.argpartition(sims, -top_k)[-top_k:]
-            top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
-            return [(valid[int(i)][0], float(sims[int(i)])) for i in top_idx if float(sims[int(i)]) > 0.25]
-        except Exception as e:
-            log.debug("semantic_search_memory_items skipped: %s", e)
-            return []
-
     async def hybrid_search(
         self,
         chat_id: int,

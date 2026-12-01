@@ -1,6 +1,6 @@
-/** Single HTTP client for Slavik Admin Panel 2.0 (/api/v2 & /api) with AbortController. */
+/** Single HTTP client for Unified Slavik Admin Panel (/api/v2 & /api) with AbortController. */
 
-let activeControllers = new Map();
+const activeControllers = new Map();
 
 export async function apiFetch(path, { method = "GET", body = null, abortKey = "" } = {}) {
   let signal;
@@ -14,7 +14,7 @@ export async function apiFetch(path, { method = "GET", body = null, abortKey = "
   const opts = {
     method,
     credentials: "same-origin",
-    headers: { "Accept": "application/json" },
+    headers: { Accept: "application/json" },
     signal,
   };
   if (body !== null) {
@@ -54,6 +54,11 @@ export function el(tag, attrs = {}, ...children) {
 }
 
 export function toast(msg, kind = "ok") {
+  if (typeof window.toast === "function") {
+    const tone = kind === "danger" ? "error" : kind === "ok" ? "success" : "neutral";
+    window.toast(String(msg), tone);
+    return;
+  }
   const bar = document.getElementById("toastBar");
   if (!bar) return;
   bar.textContent = String(msg);

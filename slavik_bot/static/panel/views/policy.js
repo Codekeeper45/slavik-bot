@@ -44,12 +44,11 @@ export async function renderPolicy(root, state) {
   const src = polData.sources || {};
 
   const modeSel = el("select", { class: "sel" },
-    el("option", { value: "legacy", text: "legacy (откат на старую память)" }),
     el("option", { value: "lite", text: "lite (минимальная, FTS + портреты)" }),
     el("option", { value: "pro", text: "pro (полная L0-L3 + Eq.1/3/4, рекомендуемый)" }),
     el("option", { value: "ultra", text: "ultra (Eq.2 граф + Pure-NumPy local dense)" }),
   );
-  modeSel.value = eff.mode || "pro";
+  modeSel.value = (eff.mode && eff.mode !== "legacy") ? eff.mode : "pro";
 
   const fedModeSel = el("select", { class: "sel" },
     el("option", { value: "auto_overlap", text: "auto_overlap (автообъединение по общим участникам)" }),
@@ -253,7 +252,7 @@ export async function renderPolicy(root, state) {
         );
       }
       fedBody.appendChild(
-        el("div", { style: "overflow:auto" },
+        el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Межчатовая федерация" },
           el("table", { class: "tbl" },
             el("thead", {}, el("tr", {},
               el("th", { text: "Соседний чат" }),
@@ -322,15 +321,17 @@ export async function renderPolicy(root, state) {
         );
       }
       jobsTblHost.appendChild(
-        el("table", { class: "tbl" },
-          el("thead", {}, el("tr", {},
-            el("th", { text: "Job ID" }),
-            el("th", { text: "Тип" }),
-            el("th", { text: "Chat" }),
-            el("th", { text: "Статус" }),
-            el("th", { text: "Результат" }),
-          )),
-          tbody,
+        el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Задачи обслуживания" },
+          el("table", { class: "tbl" },
+            el("thead", {}, el("tr", {},
+              el("th", { text: "Job ID" }),
+              el("th", { text: "Тип" }),
+              el("th", { text: "Chat" }),
+              el("th", { text: "Статус" }),
+              el("th", { text: "Результат" }),
+            )),
+            tbody,
+          ),
         ),
       );
     } catch (e) {
@@ -429,14 +430,16 @@ export async function renderPolicy(root, state) {
           );
         }
         artCard.appendChild(
-          el("table", { class: "tbl" },
-            el("thead", {}, el("tr", {},
-              el("th", { text: "Key" }),
-              el("th", { text: "Msg" }),
-              el("th", { text: "Файл" }),
-              el("th", { text: "Код (превью)" }),
-            )),
-            tbody,
+          el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Сохранённые артефакты чата" },
+            el("table", { class: "tbl" },
+              el("thead", {}, el("tr", {},
+                el("th", { text: "Key" }),
+                el("th", { text: "Msg" }),
+                el("th", { text: "Файл" }),
+                el("th", { text: "Код (превью)" }),
+              )),
+              tbody,
+            ),
           ),
         );
       }

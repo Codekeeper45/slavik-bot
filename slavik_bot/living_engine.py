@@ -1,10 +1,8 @@
 """
-Living Agent Engine inspired by AnnenkovLabs/girl-agent, adapted 100% cleanly for Slavik:
+Living Agent Engine adapted cleanly for Slavik:
 1. Daily Life Simulation (grounded daily schedule + 5-day anti-repetition mini-events)
-2. Memory Palace Halls (facts, events, preferences, promises, open_loops, memes) with salience & keyword recall
-3. Per-user attitude tracking (rapport / banter / annoyance) + incoming emoji reaction awareness
-4. Deleted-message awareness ("поздно, я уже видел ахаха")
-5. Proactive Agenda follow-up scheduler (respecting quiet hours & per-chat allow_proactive)
+2. Incoming emoji reaction categorization (feeds unified MemoryEngine relational portraits)
+3. Deleted-message reaction cooldown ("поздно, я уже видел ахаха")
 """
 from __future__ import annotations
 
@@ -23,44 +21,9 @@ from .llm import LLMClient
 log = logging.getLogger("slavik.living")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
-PALACE_HALLS = ("facts", "events", "preferences", "promises", "open_loops", "memes")
-
 TOXIC_EMOJIS = {"👎", "🤡", "💩", "🤮", "🖕", "💀"}
 POSITIVE_EMOJIS = {"❤", "❤️", "🔥", "👏", "🤝", "⚡", "🤩", "💯"}
 FUNNY_EMOJIS = {"😂", "🤣", "😆", "😁"}
-
-STOP_WORDS = {
-    "это", "как", "что", "или", "если", "она", "они", "его", "ему", "тебя", "тебе", "меня", "мне",
-    "для", "про", "над", "под", "при", "без", "еще", "ещё", "уже", "там", "тут", "тоже", "после",
-    "сейчас", "щас", "когда", "почему", "потому", "очень", "просто", "вообще", "короче", "типа", "славик",
-}
-
-
-_PALACE_RU_SUFS = (
-    "ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими",
-    "ов", "ев", "ей", "ом", "ем", "ой", "ым", "им", "ам", "ям", "ах", "ях",
-    "ую", "юю", "а", "я", "у", "ю", "е", "и", "ы",
-)
-
-
-def _kw_stem(word: str) -> str:
-    w = (word or "").lower().replace("ё", "е")
-    if len(w) >= 5:
-        for suf in _PALACE_RU_SUFS:
-            if w.endswith(suf) and len(w) - len(suf) >= 4:
-                return w[: -len(suf)]
-    return w
-
-
-def extract_keywords(text: str, limit: int = 12) -> list[str]:
-    words = re.findall(r"[a-zа-яё0-9]{3,}", (text or "").lower().replace("ё", "е"))
-    out: list[str] = []
-    for w in words:
-        if w not in STOP_WORDS and w not in out:
-            out.append(w)
-            if len(out) >= limit:
-                break
-    return out
 
 
 class LivingEngine:

@@ -30,6 +30,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="/static/astryx/fonts.css">
 <link id="astryxThemeLink" rel="stylesheet" href="/static/astryx/theme-neutral.css">
+<link rel="stylesheet" href="/static/panel/panel.css">
 <script>
 (function(){
   try {
@@ -1163,12 +1164,6 @@
     </div>
 
     <nav class="ax-nav" id="sideNav">
-      <div class="ax-nav-group">Memory 3.0</div>
-      <a href="/panel" class="ax-nav-item" style="text-decoration:none;border:1px solid var(--color-info);background:color-mix(in srgb, var(--color-info) 12%, transparent)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8"/><path d="M8 12h8"/></svg>
-        <span>Панель 2.0 (Memory 3.0)</span>
-      </a>
-
       <div class="ax-nav-group">Мониторинг</div>
       <button type="button" class="ax-nav-item" data-tab="dash" aria-current="page" onclick="openTab('dash',this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
@@ -1178,6 +1173,28 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
         <span>Арт-задания</span>
         <span class="ax-nav-count" id="navJobsCount">0</span>
+      </button>
+
+      <div class="ax-nav-group">Память 3.0</div>
+      <button type="button" class="ax-nav-item" data-tab="mem_workbench" onclick="openTab('mem_workbench',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>Recall Workbench</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="mem_participants" onclick="openTab('mem_participants',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>Участники 360°</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="mem_world" onclick="openTab('mem_world',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span>Мир и Рефы</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="mem_graph" onclick="openTab('mem_graph',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="m7.3 11 9.4-4"/><path d="m7.3 13 9.4 4"/></svg>
+        <span>Граф связей</span>
+      </button>
+      <button type="button" class="ax-nav-item" data-tab="mem_policy" onclick="openTab('mem_policy',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Политика и Федерация</span>
       </button>
 
       <div class="ax-nav-group">Контент и чаты</div>
@@ -1191,8 +1208,8 @@
         <span>Песочница</span>
       </button>
       <button type="button" class="ax-nav-item" data-tab="dossiers" onclick="openTab('dossiers',this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-        <span>Игнор и Память</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>
+        <span>Чёрный список</span>
         <span class="ax-nav-count" id="navDossiersCount">0</span>
       </button>
       <button type="button" class="ax-nav-item" data-tab="stickers" onclick="openTab('stickers',this)">
@@ -1475,9 +1492,9 @@
         </div>
       </section>
 
-      <!-- 5. IGNORE & UNIFIED MEMORY LINK -->
+      <!-- 5. BLACKLIST (IGNORE) -->
       <section id="tab-dossiers" class="ax-tab-panel">
-        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
+        <div class="ax-surface">
           <div class="ax-surface-header">
             <div>
               <h3 class="ax-surface-title">Чёрный список (полный игнор)</h3>
@@ -1492,15 +1509,22 @@
           </div>
           <div id="ignoreList"></div>
         </div>
-        <div class="ax-surface">
-          <div class="ax-surface-header">
-            <div>
-              <h3 class="ax-surface-title">Единая память, портреты, уроки и федерация чатов</h3>
-              <p class="ax-surface-desc">Все портреты участников, факты, уроки, снимки мира, граф связей, межчатовая федерация и 50-сообщенное окно теперь управляются без дублей в единой <strong>Admin Panel 2.0</strong>.</p>
-            </div>
-            <a class="ax-btn primary" href="/panel">Открыть Панель Памяти 2.0 →</a>
+      </section>
+
+      <!-- UNIFIED MEMORY 3.0 WORKSPACE (Workbench / Participants 360° / World / Graph / Policy) -->
+      <section id="tab-memory" class="ax-tab-panel mem-surface">
+        <div class="mem-toolbar">
+          <div class="mem-toolbar-left">
+            <label for="memChatSelect" class="lbl" style="margin:0;white-space:nowrap">Чат памяти:</label>
+            <select id="memChatSelect" class="sel mem-chat-sel"></select>
+            <span id="memPolicyBadge" class="badge accent mono">mode: —</span>
+          </div>
+          <div class="row">
+            <span id="memViewSub" class="muted" style="max-width:460px"></span>
+            <button type="button" id="memRefreshBtn" class="btn sm">Обновить экран</button>
           </div>
         </div>
+        <div id="memViewRoot" class="view-root"></div>
       </section>
 
       <!-- 6. STICKERS & UNIVERSAL MEDIA VAULT -->
@@ -1926,9 +1950,14 @@ let SB_HIST = [];
 const TAB_TITLES = {
   dash: 'Обзор и диагностика кэша',
   jobs: 'Фоновые арт-задания',
+  mem_workbench: 'Память 3.0 · Recall Workbench',
+  mem_participants: 'Память 3.0 · Участники 360°',
+  mem_world: 'Память 3.0 · Мир чата и Рефы',
+  mem_graph: 'Память 3.0 · Граф связей (Eq. 2)',
+  mem_policy: 'Память 3.0 · Политика, Федерация и Бэкапы',
   chats: 'Чаты, лимиты и активность',
   sandbox: 'Песочница Славика',
-  dossiers: 'Игнор и Память',
+  dossiers: 'Чёрный список',
   stickers: 'Медиатека стикеров',
   lore: 'Фандом-БД',
   personas: 'Персоны и характер',
@@ -1936,6 +1965,7 @@ const TAB_TITLES = {
   subs: 'Подписки и тарифы',
   auth: 'Telegram вход',
 };
+let PENDING_MEM_VIEW = null;
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 // Safe JS string argument inside an inline on*="" handler. esc() alone is NOT enough there: the browser
@@ -2034,12 +2064,27 @@ function toggleMobileNav(open) {
 }
 
 function openTab(id, btn) {
+  const isMem = String(id || '').startsWith('mem_');
+  const panelEl = document.getElementById(isMem ? 'tab-memory' : ('tab-' + id));
+  if (!panelEl) return;
   document.querySelectorAll('.ax-tab-panel').forEach(x => x.classList.remove('active'));
-  document.getElementById('tab-' + id).classList.add('active');
+  panelEl.classList.add('active');
   document.querySelectorAll('#sideNav .ax-nav-item').forEach(x => x.removeAttribute('aria-current'));
-  if (btn) btn.setAttribute('aria-current', 'page');
+  const navBtn = btn || document.querySelector(`#sideNav .ax-nav-item[data-tab="${id}"]`);
+  if (navBtn) navBtn.setAttribute('aria-current', 'page');
   document.getElementById('topbarTitle').textContent = TAB_TITLES[id] || id;
   toggleMobileNav(false);
+  if (isMem) {
+    const viewKey = id.slice(4);
+    try { history.replaceState(null, '', '#' + id); } catch (e) {}
+    if (window.SlavikMemoryUI) {
+      window.SlavikMemoryUI.open(viewKey);
+    } else {
+      PENDING_MEM_VIEW = viewKey;
+    }
+  } else {
+    try { history.replaceState(null, '', '#' + id); } catch (e) {}
+  }
 }
 
 function openChatSubtab(chatId, sub, btn) {
@@ -2285,6 +2330,9 @@ async function loadAll(notify = false) {
   renderIgnored();
   renderStickers();
   renderVault();
+  if (window.SlavikMemoryUI) {
+    window.SlavikMemoryUI.syncChats(CHATS);
+  }
 
   // Personas list
   document.getElementById('personasList').innerHTML = PERSONAS.map(p => `
@@ -2928,7 +2976,7 @@ async function reindexChat(cid) {
   try {
     const r = await api(`/api/chats/${cid}/reindex`, { method: 'POST' });
     const ix = r.indexed || {};
-    toast(`Индекс обновлён: сообщ=${ix.messages || 0}, дворец=${ix.palace || 0}, сейф=${ix.vault || 0}, лор=${ix.lore || 0}`, 'success');
+    toast(`Индекс обновлён: сообщ=${ix.messages || 0}, память=${ix.memory_items || 0}, сейф=${ix.vault || 0}`, 'success');
     loadAll();
   } catch (e) { toast('Ошибка индексации: ' + e.message, 'error'); }
 }
@@ -2959,7 +3007,23 @@ async function rejectSkillDraft(did) {
 
 syncAppearanceUI();
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncAppearanceUI);
+window.addEventListener('slavik:memory_ui_ready', () => {
+  if (CHATS.length && window.SlavikMemoryUI) window.SlavikMemoryUI.syncChats(CHATS);
+  if (PENDING_MEM_VIEW && window.SlavikMemoryUI) {
+    const v = PENDING_MEM_VIEW;
+    PENDING_MEM_VIEW = null;
+    window.SlavikMemoryUI.open(v);
+  }
+});
+function openTabFromHash() {
+  const raw = String(location.hash || '').replace(/^#/, '');
+  const mapped = raw.startsWith('memory-') ? ('mem_' + raw.slice(7)) : raw;
+  if (mapped && TAB_TITLES[mapped]) openTab(mapped);
+}
+window.addEventListener('hashchange', openTabFromHash);
+openTabFromHash();
 loadAll().catch(() => {});
 </script>
+<script type="module" src="/static/panel/app.js"></script>
 </body>
 </html>

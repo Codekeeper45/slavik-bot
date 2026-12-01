@@ -1,4 +1,4 @@
-/** Slavik Control Panel 2.0 — ES Module Router & State Orchestrator. */
+/** Unified Memory 3.0 Orchestrator embedded natively inside the single Astryx Admin Panel (`/`). */
 import { apiFetch, el, toast } from "./api.js";
 import { renderWorkbench } from "./views/workbench.js";
 import { renderParticipants } from "./views/participants.js";
@@ -8,28 +8,28 @@ import { renderPolicy } from "./views/policy.js";
 
 const VIEWS = {
   workbench: {
-    title: "1. Recall Workbench",
-    sub: "Живой разбор System 1, Eq. 1/2/3/4, KV-кэша и отрендеренного промпта (0 побочных эффектов)",
+    title: "Recall Workbench (System 1 & KV-кэш)",
+    sub: "Живой разбор System 1, Eq. 1–4, 50-сообщенного окна и KV-кэша (0 побочных эффектов)",
     render: renderWorkbench,
   },
   participants: {
-    title: "2. Participants 360°",
-    sub: "Единая карточка каждого участника: псевдонимы, портрет, факты с #msg_id, версии и forget_me",
+    title: "Участники 360° (Портреты и факты)",
+    sub: "Единая карточка участника: псевдонимы, живой портрет, факты с #msg_id, версии и forget_me",
     render: renderParticipants,
   },
   world: {
-    title: "3. Chat World, L2 Situations & Visual Entities",
-    sub: "Культура чата (L3), развивающиеся ситуации с Eq. 3 heat, снимки кэша и эталоны персонажей (community_oc / public_canon)",
+    title: "Мир чата, Ситуации и Visual Entities",
+    sub: "Культура чата (L3), ситуации с Eq. 3 heat, снимки кэша и эталоны персонажей Ref Engine",
     render: renderWorld,
   },
   graph: {
-    title: "4. Associative Graph Explorer",
-    sub: "Интерактивная окрестность связей Eq. 2 с просмотром оснований и постоянным подавлением ложных рёбер",
+    title: "Граф связей памяти (Eq. 2)",
+    sub: "Интерактивная окрестность ассоциативных связей с просмотром оснований и подавлением шума",
     render: renderGraph,
   },
   policy: {
-    title: "5. Policy & Engine Controls",
-    sub: "Режимы lite / pro / ultra, наследование политик, бюджеты слоёв, джобы Reflect/Defrag/Migrate, экспорт и бэкап",
+    title: "Политика памяти, Федерация и Бэкапы",
+    sub: "Режимы lite / pro / ultra, межчатовая федерация Eq. 5, джобы обслуживания, экспорт и WAL-бэкапы",
     render: renderPolicy,
   },
 };
@@ -38,97 +38,126 @@ const state = {
   view: "workbench",
   chatId: 0,
   chats: [],
+  mounted: false,
 };
 
-const viewRoot = document.getElementById("viewRoot");
-const chatSel = document.getElementById("globalChatSelect");
-const policyBadge = document.getElementById("policyBadge");
-const loginOverlay = document.getElementById("loginOverlay");
+function _els() {
+  return {
+    root: document.getElementById("memViewRoot"),
+    chatSel: document.getElementById("memChatSelect"),
+    badge: document.getElementById("memPolicyBadge"),
+    sub: document.getElementById("memViewSub"),
+    refreshBtn: document.getElementById("memRefreshBtn"),
+  };
+}
 
-window.addEventListener("slavik:auth_required", () => {
-  loginOverlay.classList.remove("hidden");
-});
+function populateChatSelect(chats) {
+  const { chatSel } = _els();
+  if (!chatSel) return;
+  const list = Array.isArray(chats) ? chats : [];
+  state.chats = list;
+  const sorted = [...list].sort((a, b) => Number(b.enabled || 0) - Number(a.enabled || 0));
+  const prevId = Number(state.chatId || 0);
+  chatSel.innerHTML = "";
+  for (const c of sorted) {
+    const opt = document.createElement("option");
+    opt.value = String(c.chat_id);
+    opt.textContent = `${c.enabled ? "● " : "○ "}${c.title || c.chat_id} (${c.chat_id})`;
+    chatSel.appendChild(opt);
+  }
+  if (prevId && sorted.some((c) => Number(c.chat_id) === prevId)) {
+    state.chatId = prevId;
+  } else if (sorted.length) {
+    state.chatId = Number(sorted[0].chat_id);
+  } else {
+    state.chatId = 0;
+  }
+  if (state.chatId) chatSel.value = String(state.chatId);
+}
 
-document.getElementById("loginBtn").addEventListener("click", async () => {
-  const tok = document.getElementById("loginToken").value.trim();
-  const errEl = document.getElementById("loginErr");
-  errEl.textContent = "";
+async function ensureChatsLoaded() {
+  if (state.chats.length) return;
   try {
-    await apiFetch("/api/login", { method: "POST", body: { token: tok } });
-    loginOverlay.classList.add("hidden");
-    await bootstrap();
+    const res = await apiFetch("/api/chats", { abortKey: "mem_chats" });
+    populateChatSelect(res.chats || []);
   } catch (e) {
-    errEl.textContent = e.message;
+    if (e.name !== "AbortError") toast(e.message, "danger");
   }
-});
-
-document.getElementById("navMenu").addEventListener("click", (ev) => {
-  const btn = ev.target.closest("button[data-view]");
-  if (!btn) return;
-  state.view = btn.dataset.view;
-  for (const b of document.querySelectorAll(".nav-btn")) {
-    b.classList.toggle("active", b.dataset.view === state.view);
-  }
-  renderActiveView();
-});
-
-chatSel.addEventListener("change", () => {
-  state.chatId = Number(chatSel.value || 0);
-  renderActiveView();
-});
-
-document.getElementById("refreshViewBtn").addEventListener("click", () => renderActiveView());
+}
 
 async function updatePolicyBadge() {
+  const { badge } = _els();
+  if (!badge) return;
   if (!state.chatId) {
-    policyBadge.textContent = "mode: —";
+    badge.textContent = "mode: —";
     return;
   }
   try {
     const p = await apiFetch(`/api/v2/policy/${state.chatId}`, { abortKey: "pol_badge" });
     const eff = p.effective || {};
-    policyBadge.textContent = `mode: ${eff.mode || "pro"} · win:${eff.dialogue_window_size || 50} · fed:${eff.federation_mode || "auto_overlap"} · graph:${eff.enable_graph ? "ON" : "off"}`;
+    badge.textContent = `mode: ${eff.mode || "pro"} · win:${eff.dialogue_window_size || 50} · fed:${eff.federation_mode || "auto_overlap"} · graph:${eff.enable_graph ? "ON" : "off"}`;
   } catch {
-    policyBadge.textContent = "mode: —";
+    badge.textContent = "mode: —";
   }
 }
 
 async function renderActiveView() {
+  const { root, sub } = _els();
+  if (!root) return;
   const meta = VIEWS[state.view] || VIEWS.workbench;
-  document.getElementById("viewTitle").textContent = meta.title;
-  document.getElementById("viewSub").textContent = meta.sub;
-  viewRoot.innerHTML = "";
-  viewRoot.appendChild(el("div", { class: "muted", text: "Загрузка..." }));
+  if (sub) sub.textContent = meta.sub;
+  root.innerHTML = "";
+  root.appendChild(el("div", { class: "muted", text: "Загрузка..." }));
+  await ensureChatsLoaded();
   updatePolicyBadge();
   try {
-    await meta.render(viewRoot, state);
+    await meta.render(root, state);
   } catch (e) {
     if (e.name === "AbortError") return;
-    viewRoot.innerHTML = "";
-    viewRoot.appendChild(el("div", { class: "card err-text", text: `Ошибка загрузки экрана: ${e.message}` }));
+    root.innerHTML = "";
+    root.appendChild(el("div", { class: "card err-text", text: `Ошибка загрузки экрана: ${e.message}` }));
   }
 }
 
-async function bootstrap() {
-  try {
-    const res = await apiFetch("/api/chats");
-    state.chats = res.chats || [];
-    chatSel.innerHTML = "";
-    const sorted = [...state.chats].sort((a, b) => Number(b.enabled || 0) - Number(a.enabled || 0));
-    for (const c of sorted) {
-      const opt = document.createElement("option");
-      opt.value = String(c.chat_id);
-      opt.textContent = `${c.enabled ? "● " : "○ "}${c.title || c.chat_id} (${c.chat_id})`;
-      chatSel.appendChild(opt);
-    }
-    if (sorted.length) {
-      state.chatId = Number(sorted[0].chat_id);
-      chatSel.value = String(state.chatId);
-    }
+function bindOnce() {
+  if (state.mounted) return;
+  const { chatSel, refreshBtn } = _els();
+  if (chatSel) {
+    chatSel.addEventListener("change", () => {
+      state.chatId = Number(chatSel.value || 0);
+      renderActiveView();
+    });
+  }
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => renderActiveView());
+  }
+  window.addEventListener("slavik:auth_required", () => {
+    const dlg = document.getElementById("loginDialog");
+    if (dlg && !dlg.open) dlg.showModal();
+  });
+  state.mounted = true;
+}
+
+export const SlavikMemoryUI = {
+  views: VIEWS,
+  async open(viewKey) {
+    bindOnce();
+    state.view = VIEWS[viewKey] ? viewKey : "workbench";
     await renderActiveView();
-  } catch (e) {
-    toast(e.message, "danger");
-  }
-}
+  },
+  syncChats(chats) {
+    bindOnce();
+    populateChatSelect(chats);
+    const memTab = document.getElementById("tab-memory");
+    if (memTab && memTab.classList.contains("active")) {
+      renderActiveView();
+    }
+  },
+  refresh() {
+    bindOnce();
+    return renderActiveView();
+  },
+};
 
-bootstrap();
+window.SlavikMemoryUI = SlavikMemoryUI;
+window.dispatchEvent(new CustomEvent("slavik:memory_ui_ready"));

@@ -427,6 +427,9 @@ class Database:
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_thread_ts ON messages(chat_id, thread_id, ts DESC)"
         )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages(sender_id, ts DESC)"
+        )
 
     async def close(self) -> None:
         if self.conn:
@@ -952,8 +955,16 @@ class Database:
             cur = await self.conn.execute(
                 """
                 SELECT s.*,
-                       COALESCE((SELECT m.sender_name FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.id DESC LIMIT 1), '') as display_name,
-                       COALESCE((SELECT m.sender_username FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.id DESC LIMIT 1), '') as username
+                       COALESCE(
+                           (SELECT m.sender_name FROM messages m WHERE m.chat_id = s.chat_id AND m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1),
+                           (SELECT m.sender_name FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1),
+                           ''
+                       ) as display_name,
+                       COALESCE(
+                           (SELECT m.sender_username FROM messages m WHERE m.chat_id = s.chat_id AND m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1),
+                           (SELECT m.sender_username FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1),
+                           ''
+                       ) as username
                 FROM subscriptions s
                 WHERE s.chat_id = ?
                 ORDER BY s.updated_at DESC
@@ -964,8 +975,8 @@ class Database:
             cur = await self.conn.execute(
                 """
                 SELECT s.*,
-                       COALESCE((SELECT m.sender_name FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.id DESC LIMIT 1), '') as display_name,
-                       COALESCE((SELECT m.sender_username FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.id DESC LIMIT 1), '') as username
+                       COALESCE((SELECT m.sender_name FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1), '') as display_name,
+                       COALESCE((SELECT m.sender_username FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1), '') as username
                 FROM subscriptions s
                 ORDER BY s.updated_at DESC LIMIT 200
                 """
@@ -1109,12 +1120,8 @@ class Database:
                    COALESCE(s.tier, 'free') as tier,
                    COALESCE(s.bonus_msg, 0) as bonus_msg,
                    COALESCE(s.bonus_art, 0) as bonus_art,
-                   COALESCE(
-                       NULLIF((SELECT m.sender_name FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.id DESC LIMIT 1), ''),
-                       NULLIF((SELECT m.sender_username FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.id DESC LIMIT 1), ''),
-                       CAST(u.user_id AS TEXT)
-                   ) as name,
-                   COALESCE((SELECT m.sender_username FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.id DESC LIMIT 1), '') as username
+                   COALESCE((SELECT m.sender_name FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.ts DESC LIMIT 1), '') as _sn,
+                   COALESCE((SELECT m.sender_username FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.ts DESC LIMIT 1), '') as username
             FROM usage_daily u
             LEFT JOIN subscriptions s ON s.chat_id = u.chat_id AND s.user_id = u.user_id
             WHERE u.day = ? AND u.chat_id = ?
@@ -1122,7 +1129,14 @@ class Database:
             """,
             (day, chat_id, limit),
         )
-        return [dict(r) for r in await cur.fetchall()]
+        out = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            sn = str(d.pop("_sn", "") or "").strip()
+            un = str(d.get("username") or "").strip()
+            d["name"] = sn or un or str(d["user_id"])
+            out.append(d)
+        return out
 
     # ---- Stickers ----
     async def upsert_sticker(

@@ -1109,14 +1109,14 @@ class SlavikSandboxAPI:
             if not p.is_file():
                 continue
             try:
-                raw_im = Image.open(p)
-                if raw_im.mode in ("RGBA", "LA") or ("transparency" in getattr(raw_im, "info", {})):
-                    rgba = raw_im.convert("RGBA")
-                    bg = Image.new("RGBA", rgba.size, (235, 238, 244, 255))
-                    im = Image.alpha_composite(bg, rgba).convert("RGB")
-                else:
-                    im = raw_im.convert("RGB")
-                im = ImageOps.contain(im, (int(thumb_size), int(thumb_size)))
+                with Image.open(p) as raw_im:
+                    if raw_im.mode in ("RGBA", "LA") or ("transparency" in getattr(raw_im, "info", {})):
+                        rgba = raw_im.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, (235, 238, 244, 255))
+                        im = Image.alpha_composite(bg, rgba).convert("RGB")
+                    else:
+                        im = raw_im.convert("RGB")
+                    im = ImageOps.contain(im, (int(thumb_size), int(thumb_size)))
                 imgs.append((base_idx + offset, im, str(p)))
             except Exception:
                 continue
