@@ -6869,8 +6869,8 @@ class ToolExecutor:
             if name == "chat_update":
                 if not int(c.chat.get("allow_progress_updates", 1)):
                     return "В этом чате промежуточные статусы хода работы отключены — продолжай задачу и дай один итоговый ответ."
-                if len(c.progress_texts_in_turn) >= 1:
-                    return "Промежуточный статус в этом ходе уже отправлен (лимит: 1 за ход) — не спамь чат, доводи задачу до финала и дай итоговый ответ."
+                if len(c.progress_texts_in_turn) >= 3:
+                    return "Лимит промежуточных реплик за ход (3) исчерпан — доводи задачу до финала и дай итоговый ответ."
                 p_txt = normalize_owner_name(strip_quote_tags(str(args.get("text") or "").strip()))[:180]
                 if not p_txt:
                     return "Ошибка: пустой текст промежуточной реплики."
@@ -6923,7 +6923,7 @@ class ToolExecutor:
                     "chat_update", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
                     turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120], "count": len(c.progress_texts_in_turn)},
                 )
-                return "Промежуточная реплика (1/1) отправлена в чат. Больше статусов не шли — продолжай задачу и дай итоговый результат!"
+                return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/3 отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
 
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
