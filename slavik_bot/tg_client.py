@@ -2654,7 +2654,7 @@ class SlavikUserbot:
                         tool_msg_handles[msg_idx] = rk
                     _rem_turn = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
                     if fn == "python_repl" and _rem_turn > 0:
-                        out_s = out_s + f"\n[turn_meta: step={step + 1}/{max_steps}, remaining_sec={int(_rem_turn)}]"
+                        out_s = out_s + f"\n[turn_meta: step={step + 1}/{MAX_TOOL_STEPS}, remaining_sec={int(_rem_turn)}]"
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9: No robotic auto_heartbeat — Slavik decides naturally when to call chat_update.
             self.diag.record_ok()
