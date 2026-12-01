@@ -745,39 +745,90 @@ class RefEngine:
             except Exception as e:
                 log.debug("discover addstickers search skipped: %s", e)
 
-            # 3. Query-anchored Telegram history search + ±5 neighborhood stickers!
+            # 3. Multi-angle query-anchored Telegram history search + ±18 neighborhood stickers!
+            # Prioritizes distinctive 2-word phrases from `on_image_text` (e.g. "просто зайка") BEFORE broad single words,
+            # so older/original sticker packs buried 300K messages back surface immediately alongside recent packs!
+            _META_STOP = {
+                "стикер", "стикеры", "стикерпак", "найди", "картинка", "текст", "реф", "референс", "фото", "арт",
+            }
+            _GREET_STOP = {"привет", "всем", "хай", "здарова", "ку", "дратути"}
             search_seeds: list[str] = []
-            for cand_q in [query.strip(), *re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{3,}", f"{query} {on_image_text}")]:
-                cl = cand_q.strip()
-                if cl and cl.lower() not in {s.lower() for s in search_seeds} and cl.lower() not in (
-                    "привет", "можно", "просто", "стикер", "стикеры", "найди", "картинка", "текст", "реф",
-                ):
-                    search_seeds.append(cl)
-                if len(search_seeds) >= 3:
-                    break
+            seen_seeds: set[str] = set()
+
+            def _add_seed(s_raw: str) -> None:
+                s_c = re.sub(r"\s+", " ", (s_raw or "").strip())
+                if len(s_c) < 3:
+                    return
+                kl = s_c.lower()
+                if kl not in seen_seeds:
+                    seen_seeds.add(kl)
+                    search_seeds.append(s_c)
+
+            if on_image_text:
+                on_words = [
+                    w for w in re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{2,}", on_image_text)
+                    if w.lower() not in _META_STOP
+                ]
+                content_words = [w for w in on_words if w.lower() not in _GREET_STOP]
+                # Trailing & leading distinctive bigrams (e.g. "просто зайка" catches the exact historical thread!)
+                if len(content_words) >= 2:
+                    _add_seed(f"{content_words[-2]} {content_words[-1]}")
+                if len(content_words) >= 3:
+                    _add_seed(f"{content_words[0]} {content_words[1]}")
+                for w in sorted(content_words, key=lambda x: -len(x)):
+                    if len(w) >= 4 and w.lower() not in ("можно", "просто", "только", "очень", "когда"):
+                        _add_seed(w)
+                        if len(search_seeds) >= 4:
+                            break
+            if query:
+                q_words = [
+                    w for w in re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{3,}", query)
+                    if w.lower() not in _META_STOP and w.lower() not in _GREET_STOP
+                ]
+                for w in q_words:
+                    _add_seed(w)
+                    if len(search_seeds) >= 5:
+                        break
+                if len(search_seeds) < 5 and len(query.strip()) <= 28:
+                    _add_seed(query.strip())
+
             anchor_mids: list[int] = []
-            for sq in search_seeds:
+            seen_anchors: set[int] = set()
+            for sq in search_seeds[:5]:
+                per_seed_mids: list[int] = []
                 try:
                     async for m in client.iter_messages(cid, search=sq, limit=25):
                         await _extract_from_msg(m, query_near=True, src="query_search")
-                        if len(anchor_mids) < 10:
-                            anchor_mids.append(int(m.id))
+                        mid_i = int(m.id)
+                        if mid_i not in seen_anchors:
+                            seen_anchors.add(mid_i)
+                            per_seed_mids.append(mid_i)
                 except Exception:
                     continue
-            # Inspect ±5 neighborhood around top query anchor hits to catch stickers posted right next to them!
+                # Keep newest 3 + oldest 2 per seed so BOTH recent AND historical/original threads get inspected!
+                if len(per_seed_mids) <= 5:
+                    picked_a = per_seed_mids
+                else:
+                    picked_a = per_seed_mids[:3] + per_seed_mids[-2:]
+                anchor_mids.extend(picked_a)
+
+            # Inspect ±18 neighborhood around anchor hits (batched 100/call) to catch stickers posted in the same thread!
             if anchor_mids:
                 neigh_ids: set[int] = set()
-                for am in anchor_mids[:8]:
-                    for d in range(-5, 6):
+                for am in anchor_mids[:14]:
+                    for d in range(-18, 19):
                         if am + d > 0:
                             neigh_ids.add(am + d)
-                try:
-                    n_msgs = await client.get_messages(cid, ids=sorted(neigh_ids)[:80])
-                    for nm in (n_msgs or []):
-                        if nm is not None:
-                            await _extract_from_msg(nm, query_near=True, src="query_neighbor")
-                except Exception:
-                    pass
+                sorted_nids = sorted(neigh_ids)[:360]
+                for b_start in range(0, len(sorted_nids), 100):
+                    batch_ids = sorted_nids[b_start : b_start + 100]
+                    try:
+                        n_msgs = await client.get_messages(cid, ids=batch_ids)
+                        for nm in (n_msgs or []):
+                            if nm is not None:
+                                await _extract_from_msg(nm, query_near=True, src="query_neighbor")
+                    except Exception:
+                        pass
 
             # 4. Recent sticker messages in chat
             try:
@@ -973,8 +1024,8 @@ class RefEngine:
         workspace_dir: Optional[Path] = None,
         cache_root: Optional[Path] = None,
         vision_model: Optional[str] = None,
-        max_packs: int = 4,
-        max_total_stickers: int = 240,
+        max_packs: int = 5,
+        max_total_stickers: int = 420,
         art_pipeline: Any = None,
         local_pack_items: Optional[list[dict[str, Any]]] = None,
         extra_media_candidates: Optional[list[dict[str, Any]]] = None,
@@ -1076,17 +1127,29 @@ class RefEngine:
                             cand_msgs.append((mid_h, str(h.get("label") or "")))
                 except Exception:
                     pass
-            # Also search TG directly for `on_image_text` to explicitly catch caption-only traps or standalone stickers!
+            # Also search TG directly for distinctive bigrams of `on_image_text` to catch BOTH real photos AND caption-only traps!
             if on_txt:
                 try:
-                    search_phrase = " ".join(re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{2,}", on_txt)[:4])
-                    if search_phrase:
-                        async for m in client.iter_messages(cid, search=search_phrase, limit=12):
+                    on_w = [
+                        w for w in re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{2,}", on_txt)
+                        if w.lower() not in ("привет", "всем", "хай")
+                    ]
+                    phrases_to_try: list[str] = []
+                    if len(on_w) >= 2:
+                        phrases_to_try.append(f"{on_w[-2]} {on_w[-1]}")
+                    if len(on_w) >= 3:
+                        phrases_to_try.append(" ".join(on_w[:3]))
+                    elif on_w:
+                        phrases_to_try.append(" ".join(on_w))
+                    for sp in phrases_to_try:
+                        async for m in client.iter_messages(cid, search=sp, limit=12):
                             if m and m.media and int(m.id) not in seen_mids:
                                 seen_mids.add(int(m.id))
                                 cand_msgs.append((int(m.id), str(getattr(m, "raw_text", "") or "")[:200]))
                                 if len(cand_msgs) >= 6:
                                     break
+                        if len(cand_msgs) >= 6:
+                            break
                 except Exception:
                     pass
             if cand_msgs:
@@ -1110,7 +1173,7 @@ class RefEngine:
         # 3. Parallel Vision Contact-Sheet Sweep across ALL downloaded stickers (20 tiles/sheet, NEVER stop at first match!)
         sheet_hits: list[dict[str, Any]] = []
         if all_stickers and self.llm is not None and hasattr(self.llm, "vision_describe"):
-            sem_v = asyncio.Semaphore(5)
+            sem_v = asyncio.Semaphore(6)
             batch_size = 20
             batches = [all_stickers[i : i + batch_size] for i in range(0, len(all_stickers), batch_size)]
 

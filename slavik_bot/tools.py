@@ -6648,7 +6648,7 @@ class ToolExecutor:
                                 cache_root=(c.settings.db_path.parent / "sticker_packs"),
                                 vision_model=v_mdl,
                                 max_packs=5,
-                                max_total_stickers=300,
+                                max_total_stickers=420,
                                 art_pipeline=c.art,
                             )
                             d_lines = list(ent_lines)
