@@ -21,11 +21,11 @@ from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, re
 log = logging.getLogger("slavik.llm")
 
 FALLBACK_CHAT_MODELS = (
-    "gpt-6.2-sol",
-    "opencode-go/qwen4-max",
-    "gpt-5.6-sol",
-    "gpt-6-sol",
     "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/qwen4-max",
+    "gpt-6.2-sol",
+    "gpt-5.6-sol",
     "gpt-6-luna",
 )
 
