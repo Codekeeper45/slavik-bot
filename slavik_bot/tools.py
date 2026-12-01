@@ -4823,7 +4823,7 @@ class ToolExecutor:
             sname = str(args.get("short_name") or "").strip()
             if not sname or c.client is None:
                 return {"ok": False, "error": "Нужен short_name стикерпака"}
-            lim = max(1, min(120, int(args.get("limit") or 80)))
+            lim = max(1, min(200, int(args.get("limit") or 120)))
             out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
             if ws_dir is None:
@@ -6730,7 +6730,11 @@ class ToolExecutor:
                             if prec == "strict":
                                 ent_lines.append(
                                     f"⚠️ В локальном OCR-индексе пока нет точного совпадения текста «{on_img_txt}» на пикселях. "
-                                    "НЕ принимай посты, где фраза только в подписи Telegram! Для глубокого поиска по стикерам/фото чата используй python_repl (`list_chat_sticker_packs` / `download_sticker_pack` / `download_chat_media` + `ocr_boxes` + `make_contact_sheet` + `inspect_image`)."
+                                    "НЕ принимай посты, где фраза только в подписи Telegram! Для глубокого поиска по стикерам/фото чата используй python_repl: "
+                                    "`list_chat_sticker_packs()` -> `download_sticker_pack(short_name, limit=120)` (качай ВЕСЬ пак!). "
+                                    "ВНИМАНИЕ: Tesseract часто не читает стилизованный/рукописный шрифт на стикерах — самый быстрый и точный способ "
+                                    "склеить скачанные стикеры батчами по 16–20 шт. через `make_contact_sheet(batch, cols=4, thumb_size=280, start_index=...)` "
+                                    "и прогнать 4–6 контакт-листов через `inspect_image(sheet, ...)` (а найденный номер [N] перепроверить одиночным `inspect_image`!)."
                                 )
                     except Exception as re_e:
                         log.debug("RefEngine lookup skipped: %s", re_e)
