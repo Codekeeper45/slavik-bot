@@ -425,7 +425,8 @@ class RefEngine:
         rubric_lines = [
             "Ты — СТРОГИЙ визуальный судья-верификатор. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
             "Проверяй КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (НИКОГДА не додумывай то, чего нет на изображении!).",
-            "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал/упрощённая/рисованная, поза, детали)!",
+            "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал со стрима/колобок/рисованная/аниме-хуманизация, поза, детали)!",
+            "КРИТИЧЕСКОЕ ПРАВИЛО РАЗНЫХ СТИЛЕЙ: один и тот же персонаж сообщества часто существует в НЕСКОЛЬКИХ стилях одновременно (например, оригинальный кадр со стрима / колобок-маскот / скриншот с табличкой имени И аниме-хуманизация / чиби-арт). НИКОГДА не бракуй тайл как WRONG_CHARACTER только из-за другого стиля рисовки (колобок vs аниме), если на самих пикселях есть целевой текст и имя/табличка/персонаж подходит! Ставь WRONG_CHARACTER только если на картинке явно ДРУГОЙ посторонний персонаж.",
         ]
         if target_character:
             rubric_lines.append(f"ЦЕЛЕВОЙ ПЕРСОНАЖ / ОБЪЕКТ: {target_character} (namespace={namespace or 'any'}).")
@@ -805,21 +806,21 @@ class RefEngine:
                             per_seed_mids.append(mid_i)
                 except Exception:
                     continue
-                # Keep newest 3 + oldest 2 per seed so BOTH recent AND historical/original threads get inspected!
-                if len(per_seed_mids) <= 5:
+                # Keep up to 8 anchors per seed (newest 6 + oldest 2) so rare historical phrases never miss mid-history hits!
+                if len(per_seed_mids) <= 8:
                     picked_a = per_seed_mids
                 else:
-                    picked_a = per_seed_mids[:3] + per_seed_mids[-2:]
+                    picked_a = per_seed_mids[:6] + per_seed_mids[-2:]
                 anchor_mids.extend(picked_a)
 
             # Inspect ±18 neighborhood around anchor hits (batched 100/call) to catch stickers posted in the same thread!
             if anchor_mids:
                 neigh_ids: set[int] = set()
-                for am in anchor_mids[:14]:
+                for am in anchor_mids[:16]:
                     for d in range(-18, 19):
                         if am + d > 0:
                             neigh_ids.add(am + d)
-                sorted_nids = sorted(neigh_ids)[:360]
+                sorted_nids = sorted(neigh_ids)[:400]
                 for b_start in range(0, len(sorted_nids), 100):
                     batch_ids = sorted_nids[b_start : b_start + 100]
                     try:
@@ -1066,19 +1067,28 @@ class RefEngine:
                     sn = re.sub(r"[^a-zA-Z0-9_]", "", str(ep or "").strip())
                     if sn and sn not in chosen_names:
                         chosen_names.append(sn)
-                # Always pick ALL packs with direct name/title match (>= 100) or query_near (>= 45),
-                # PLUS linked group pack / top community packs so stickers in general chat packs are never missed!
+                # Always pick ALL packs with direct name/title match (>= 100).
+                # If we already found >= 2 direct title-matched character packs, add at most 1 fallback pack
+                # (avoid wasting 200 Vision tiles on unrelated packs that merely appeared near a chat mention!).
+                title_matched = [p for p in disc if int(p.get("relevance_score") or 0) >= 100]
+                fallback_added = 0
+                max_fallbacks = 1 if len(title_matched) >= 2 else 2
                 for p in disc:
                     if len(chosen_names) >= max_packs:
                         break
                     sn = str(p["short_name"])
-                    if sn not in chosen_names and (
-                        int(p.get("relevance_score") or 0) >= 40
-                        or bool(p.get("is_group_pack"))
-                        or (len(chosen_names) < 3 and int(p.get("count_in_chat") or 0) >= 3)
-                        or not chosen_names
+                    if sn in chosen_names:
+                        continue
+                    rel_sc = int(p.get("relevance_score") or 0)
+                    if rel_sc >= 100:
+                        chosen_names.append(sn)
+                    elif fallback_added < max_fallbacks and (
+                        bool(p.get("is_group_pack"))
+                        or rel_sc >= 40
+                        or (len(chosen_names) < 2 and int(p.get("count_in_chat") or 0) >= 3)
                     ):
                         chosen_names.append(sn)
+                        fallback_added += 1
                 if not chosen_names and disc:
                     chosen_names.append(str(disc[0]["short_name"]))
 
@@ -1308,9 +1318,11 @@ class RefEngine:
                 int(x.get("sticker_index") or 0),
             )
         )
+        if on_txt and photo_cands:
+            photo_cands.sort(key=lambda c: -_text_overlap_ratio(on_txt, str(c.get("caption_text") or "")))
         finalists: list[dict[str, Any]] = []
         seen_hashes: set[str] = set()
-        for cand in sheet_hits[:6] + photo_cands[:3]:
+        for cand in sheet_hits[:6] + photo_cands[:2]:
             raw = cand.get("bytes") or b""
             if not raw:
                 continue
@@ -1330,6 +1342,18 @@ class RefEngine:
         )
         exact_matches = list(judged.get("exact_matches") or [])
         rejected = list(judged.get("rejected") or [])
+        # Deterministic CAPTION_ONLY_TRAP upgrade: if a chat message's Telegram caption matched `on_image_text`
+        # but the pixel-only judge found NO matching text on the actual pixels, tag it as CAPTION_ONLY_TRAP!
+        if on_txt:
+            for r in rejected:
+                if (
+                    r.get("source_kind") == "msg"
+                    and r.get("verdict") != "CAPTION_ONLY_TRAP"
+                    and _text_overlap_ratio(on_txt, str(r.get("caption_text") or "")) >= 0.45
+                    and _text_overlap_ratio(on_txt, str(r.get("visible_text") or "")) < 0.45
+                ):
+                    r["verdict"] = "CAPTION_ONLY_TRAP"
+                    r["reason"] = "Текст есть только в подписи Telegram, а на самих пикселях картинки его нет (обманка)."
         sheet_bytes_final = judged.get("sheet_bytes") or b""
 
         # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/`!
