@@ -160,7 +160,7 @@ async def test_db_quotas_dynamic_cooldown_llm_tts_and_panel():
             r_set = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 4242, "action": "set", "value": 30})
             assert r_set.status_code == 200
             sub_after = await db.get_subscription(-1001, 4242)
-            cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], False)
+            cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], True)
             assert cap_after == 30, f"Expected cap 30 after set, got {cap_after}"
             r_rst = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 5001, "action": "reset", "value": 0})
             assert r_rst.status_code == 200

@@ -2,6 +2,15 @@
 
 const activeControllers = new Map();
 
+export function abortAllInFlight(exceptKeys = []) {
+  const skip = new Set(exceptKeys);
+  for (const [k, ctrl] of activeControllers.entries()) {
+    if (skip.has(k)) continue;
+    try { ctrl.abort(); } catch {}
+    activeControllers.delete(k);
+  }
+}
+
 export async function apiFetch(path, { method = "GET", body = null, abortKey = "" } = {}) {
   let signal;
   if (abortKey) {

@@ -1,5 +1,5 @@
 /** Unified Memory 3.0 Orchestrator embedded natively inside the single Astryx Admin Panel (`/`). */
-import { apiFetch, el, toast } from "./api.js";
+import { abortAllInFlight, apiFetch, el, toast } from "./api.js";
 import { renderWorkbench } from "./views/workbench.js";
 import { renderParticipants } from "./views/participants.js";
 import { renderWorld } from "./views/world.js";
@@ -101,21 +101,26 @@ async function updatePolicyBadge() {
   }
 }
 
+let renderGen = 0;
+
 async function renderActiveView() {
   const { root, sub } = _els();
   if (!root) return;
+  const gen = ++renderGen;
+  abortAllInFlight(["mem_chats"]);
   const meta = VIEWS[state.view] || VIEWS.workbench;
   if (sub) sub.textContent = meta.sub;
-  root.innerHTML = "";
-  root.appendChild(el("div", { class: "muted", text: "Загрузка..." }));
+  const stage = el("div", { class: "col", style: "gap:14px" });
+  stage.appendChild(el("div", { class: "muted", text: "Загрузка..." }));
+  root.replaceChildren(stage);
   await ensureChatsLoaded();
+  if (gen !== renderGen) return;
   updatePolicyBadge();
   try {
-    await meta.render(root, state);
+    await meta.render(stage, state);
   } catch (e) {
-    if (e.name === "AbortError") return;
-    root.innerHTML = "";
-    root.appendChild(el("div", { class: "card err-text", text: `Ошибка загрузки экрана: ${e.message}` }));
+    if (e.name === "AbortError" || gen !== renderGen) return;
+    stage.replaceChildren(el("div", { class: "card err-text", text: `Ошибка загрузки экрана: ${e.message}` }));
   }
 }
 
