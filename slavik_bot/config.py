@@ -61,10 +61,10 @@ class Settings:
 
     # Anti-ban safety limits
     global_max_msgs_per_min: int = 14
-    min_cross_chat_gap_sec: float = 2.5
+    min_cross_chat_gap_sec: float = 1.5
     max_burst_messages: int = 3
     live_context_char_budget: int = 28000
-    max_stored_msgs_per_chat: int = 4000
+    max_stored_msgs_per_chat: int = 25000
 
 
 settings = Settings()

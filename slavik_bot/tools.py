@@ -3066,7 +3066,7 @@ class ToolExecutor:
         c = self.ctx
         start_dt, end_dt, label = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         limit_int = int(limit) if limit is not None else 120
-        max_total = max(1, min(5000, limit_int or 120))
+        max_total = max(1, min(15000, limit_int or 120))
         if (start_dt is not None or end_dt is not None) and not reverse and max_total < 400 and limit_int >= 120:
             max_total = 1000
         sel_topics, topic_title_map = await self._resolve_topic_ids(topic_ids)
@@ -3079,6 +3079,77 @@ class ToolExecutor:
             fetch_tids = list(sel_topics[:6])
             t_names = ", ".join(topic_title_map.get(t, f"#{t}") for t in fetch_tids)
             label = f"{label}, разделы: {t_names}"
+
+        cur_offset_id = max(0, int(offset_id or 0))
+        mid_floor = max(0, int(min_id or 0))
+        end_utc = end_dt.astimezone(timezone.utc) if end_dt is not None else None
+        start_utc = start_dt.astimezone(timezone.utc) if start_dt is not None else None
+
+        # Local SQLite fast-path: if local DB already spans [<= start_utc, >= end_utc], serve in ~10-40ms
+        # instead of burning 30-150 sequential Telegram MTProto RPCs.
+        if (
+            c.db is not None
+            and hasattr(c.db, "get_local_messages_range")
+            and start_utc is not None
+            and not reverse
+            and not include_service
+            and not cur_offset_id
+            and not mid_floor
+            and not (sender or "").strip()
+            and len(fetch_tids) == 1
+        ):
+            try:
+                _s_ts = start_utc.timestamp()
+                _e_ts = end_utc.timestamp() if end_utc is not None else None
+                _min_ts, _max_ts, _db_rows = await c.db.get_local_messages_range(
+                    c.chat_id,
+                    start_ts=_s_ts,
+                    end_ts=_e_ts,
+                    limit=max_total,
+                    thread_id=fetch_tids[0],
+                )
+                _eff_end = min(_e_ts, time.time()) if _e_ts is not None else time.time()
+                if (
+                    _min_ts is not None
+                    and _max_ts is not None
+                    and _min_ts <= _s_ts
+                    and _max_ts >= (_eff_end - 600.0)
+                    and _db_rows
+                ):
+                    _fast_rows: list[dict[str, Any]] = []
+                    for _r in _db_rows:
+                        _rts = float(_r.get("ts") or 0.0)
+                        _dt_loc = datetime.fromtimestamp(_rts, TZ_LOCAL)
+                        _mk = str(_r.get("media_type") or "")
+                        _is_own = bool(_r.get("is_bot"))
+                        _mtid = int(_r.get("thread_id") or 0)
+                        _suname = str(_r.get("sender_username") or "")
+                        _fast_rows.append({
+                            "msg_id": int(_r["msg_id"]),
+                            "ts": _rts,
+                            "date": _dt_loc.isoformat(),
+                            "date_local": _dt_loc.strftime("%Y-%m-%d %H:%M"),
+                            "sender_id": int(_r.get("sender_id") or 0),
+                            "sender_name": str(_r.get("sender_name") or ""),
+                            "sender_username": _suname,
+                            "username": _suname,
+                            "text": str(_r.get("text") or "")[:900],
+                            "reply_to_msg_id": _r.get("reply_to_msg_id"),
+                            "media_type": _mk,
+                            "media_kind": _mk,
+                            "media_desc": str(_r.get("media_desc") or ""),
+                            "is_bot": _is_own,
+                            "is_self": _is_own,
+                            "is_tg_bot": bool(_suname.lower().endswith("bot")) and not _is_own,
+                            "reactions": [],
+                            "topic_id": _mtid,
+                            "topic_title": topic_title_map.get(_mtid, ""),
+                        })
+                    if len(_fast_rows) >= max_total:
+                        label = f"{label} [достигнут лимит {len(_fast_rows)} новейших]"
+                    return _fast_rows, label
+            except Exception as _fe:
+                log.debug("Local SQLite history fast-path skipped: %s", _fe)
 
         me_id = 0
         try:
@@ -3095,11 +3166,6 @@ class ToolExecutor:
                     from_user_id = int(uid_res)
             except Exception:
                 from_user_id = None
-
-        cur_offset_id = max(0, int(offset_id or 0))
-        mid_floor = max(0, int(min_id or 0))
-        end_utc = end_dt.astimezone(timezone.utc) if end_dt is not None else None
-        start_utc = start_dt.astimezone(timezone.utc) if start_dt is not None else None
 
         collected_map: dict[int, Any] = {}
         first_service_note = ""
@@ -3172,7 +3238,7 @@ class ToolExecutor:
                 cur_off_id_seq = cur_offset_id
                 cur_off_date_seq = end_utc if (end_utc is not None and not cur_off_id_seq) else None
                 added_t = 0
-                for _ in range(30):
+                for _ in range(160):
                     want = min(200, per_topic_cap - added_t)
                     if want <= 0:
                         break
@@ -3234,6 +3300,11 @@ class ToolExecutor:
         except Exception:
             media_descs = {}
         sender_cache: dict[int, tuple[str, str]] = {}
+        if c.db is not None and hasattr(c.db, "get_chat_senders_cache"):
+            try:
+                sender_cache = await c.db.get_chat_senders_cache(c.chat_id)
+            except Exception:
+                sender_cache = {}
         bot_cache: dict[int, bool] = {}
         rows: list[dict[str, Any]] = []
         need_local_sender_filter = bool((sender or "").strip() and not from_user_id)
@@ -4702,7 +4773,13 @@ class ToolExecutor:
                     img_mime = "image/jpeg"
                 elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
                     img_mime = "image/webp"
-            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime)
+            is_gif_video = (
+                method == "send_file"
+                and not is_voice
+                and bool(args.get("as_gif", False))
+                and ((len(data) >= 8 and data[4:8] == b"ftyp") or fp.suffix.lower() in (".mp4", ".mov", ".m4v"))
+            )
+            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime) and (not is_gif_video)
             if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
                 return {
                     "ok": False,
@@ -4717,13 +4794,20 @@ class ToolExecutor:
             bio = io.BytesIO(data)
             custom_fn = str(args.get("filename") or "").strip()
             bio.name = _safe_fname(custom_fn or fp.name, "file.bin")
-            act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
+            act = "record-audio" if is_voice else ("video" if is_gif_video else ("photo" if method == "send_photo" else "document"))
             try:
-                sent_id = await c.sender.send_file_safe(
-                    c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, voice_note=is_voice, action=act,
-                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                    thread_id=c.thread_id,
-                )
+                _send_kw: dict[str, Any] = {
+                    "caption": cap,
+                    "reply_to": c.msg_id,
+                    "voice_note": is_voice,
+                    "action": act,
+                    "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
+                    "thread_id": c.thread_id,
+                }
+                if is_gif_video:
+                    _send_kw["nosound_video"] = True
+                    _send_kw["supports_streaming"] = True
+                sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
             except Exception as send_err:
                 err_sig = f"{type(send_err).__name__}: {send_err}".lower()
                 if any(k in err_sig for k in ("chatsenddocsforbidden", "chat_send_docs_forbidden", "send_docs", "send documents")):
@@ -4744,7 +4828,7 @@ class ToolExecutor:
                     }
                 raise
             self._record_media_send()
-            mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
+            mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
             if img_mime and mtype == "document":
                 mtype = "photo"
             saved_desc = f"Создано в python_repl ({bio.name})"
@@ -5193,7 +5277,7 @@ class ToolExecutor:
             return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val}
 
         if method == "chat_recent":
-            lim = max(1, min(5000, int(args.get("limit") or 50)))
+            lim = max(1, min(15000, int(args.get("limit") or 50)))
             off = int(args.get("offset_id") or 0)
             mid_f = int(args.get("min_id") or 0)
             rev = bool(args.get("reverse", False))
@@ -5205,7 +5289,7 @@ class ToolExecutor:
                 period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
                 topic_ids=args.get("topic_ids"),
             )
-            if rows and len(c.tg_history_cache) < 6:
+            if rows and len(c.tg_history_cache) < 12:
                 c.tg_history_cache[ckey] = [dict(r) for r in rows]
             return rows
 
@@ -5226,7 +5310,7 @@ class ToolExecutor:
             dt_ = str(args.get("date_to") or "").strip()
             if not per and not df and not dt_:
                 per = "yesterday"
-            lim = max(10, min(5000, int(args.get("max_messages") or 2000)))
+            lim = max(10, min(15000, int(args.get("max_messages") or 2000)))
             off = int(args.get("offset_id") or 0)
             mid_f = int(args.get("min_id") or 0)
             rev = bool(args.get("reverse", False))
@@ -5239,7 +5323,7 @@ class ToolExecutor:
                 offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
                 topic_ids=args.get("topic_ids"),
             )
-            if rows and len(c.tg_history_cache) < 6:
+            if rows and len(c.tg_history_cache) < 12:
                 c.tg_history_cache[ckey] = [dict(r) for r in rows]
             return rows
 

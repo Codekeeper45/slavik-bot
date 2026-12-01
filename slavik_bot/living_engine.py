@@ -102,10 +102,12 @@ class LivingEngine:
             return []
 
     def get_cached_daily_life(self) -> dict[str, Any]:
-        """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status)."""
+        """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status and hot turn path)."""
         day_str, _, weekday = self._today_local()
         if self._cached_day == day_str and self._cached_daily:
             return self._cached_daily
+        if self._fallback_daily and self._fallback_daily.get("date") == day_str and time.time() < self._fallback_until:
+            return self._fallback_daily
         fp = self.daily_dir / f"{day_str}.json"
         if fp.is_file():
             try:

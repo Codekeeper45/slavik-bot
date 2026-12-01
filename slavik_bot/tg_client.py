@@ -84,7 +84,7 @@ log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
 MAX_TOOL_STEPS = 50
-MAX_TURN_WALL_SEC = 300.0
+MAX_TURN_WALL_SEC = 600.0
 MAX_AUDIO_BYTES = 4_000_000
 MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
@@ -717,7 +717,7 @@ class SlavikUserbot:
             return ""
         rules = (
             (r"\b(график\w*|диаграмм\w*|статистик\w*|стат[уы]|гонк\w*\s+лидеров|активност\w*|флудер\w*|облако\s+слов|чарт\w*|аналитик\w*\s+чат\w*|сколько\s+сообщений)\b",
-             "Справка: если пойдёшь в `python_repl`, там есть готовый рецепт `read_skill('chat_analytics')` (matplotlib + chat_recent)."),
+             "Справка: если пойдёшь в `python_repl`, там есть готовые рецепты `read_skill('chat_analytics')` (графики/таблицы) и `read_skill('chat_leader_race_gif')` (плавная анимированная гонка лидеров PIL+ffmpeg MP4/GIF)."),
             (r"\b(демотиватор\w*|коллаж\w*|подпись\s+на\s+(?:фот\w*|картинк\w*)|наложи\s+текст|мем\s+из\s+(?:фот\w*|ав\w*)|склей\s+ав\w*)\b",
              "Справка: если пойдёшь в `python_repl`, там есть рецепт `read_skill('memes_and_collages')` (Pillow + FONT_BOLD)."),
             (r"\b(кружок|кружоч\w*|видео-?стикер\w*|субтитр\w*|с\s+тем\s*,?\s*что\s+он\s+(?:там\s+)?сказал|гифк\w*\s+из\s+(?:кружк|видео)|стикер\w*\s+из\s+(?:кружк|видео))\b",
@@ -2186,18 +2186,26 @@ class SlavikUserbot:
             owner_id=self.settings.owner_id,
             extra_reply_targets=extra_reply_targets,
         )
-        lore_hits = await self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id)
-        stickers = await self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else []
         recall_query = " ".join(filter(None, [
             trigger_text,
             quote_text,
             (tgt_for_recall.get("text") or "")[:300] if tgt_for_recall else "",
             " ".join(hist_lines[-3:]),
         ]))
+        # Run independent read-only pre-turn DB queries together to cut round-trip overhead
+        async def _empty_list() -> list[Any]:
+            return []
+
+        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces = await asyncio.gather(
+            self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id),
+            self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
+            self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id) if recall_query.strip() else _empty_list(),
+            self.db.list_chat_media_only(chat_id, limit=10),
+            self.games.get_active(chat_id),
+            self.db.list_turn_traces(limit=25, chat_id=chat_id),
+        )
         # Per-chat visual gallery & topic-matched local memes (strictly THIS chat + admin-global!)
-        meme_hits_raw = await self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id) if recall_query.strip() else []
         meme_hits = [vi for vi in meme_hits_raw if int(vi.get("chat_id") or 0) in (int(chat_id), 0)][:3]
-        v_recent = await self.db.list_chat_media_only(chat_id, limit=10)
         seen_v: set[int] = set()
         vault_items: list[dict[str, Any]] = []
         for vi in meme_hits_raw + v_recent:
@@ -2207,13 +2215,20 @@ class SlavikUserbot:
                 vault_items.append(vi)
                 if len(vault_items) >= 12:
                     break
-        active_game = await self.games.get_active(chat_id)
-        dl = await self.living.get_or_generate_daily_life()
-        # Always provide compact daily-life context and let the LLM decide naturally when it fits (zero keyword regex!)
-        dl_hint = self.living.format_daily_life_hint(dl)
+        # Non-blocking daily life: NEVER freeze a live reply waiting 10-15s for Tavily + aux LLM!
+        _get_cached_dl = getattr(self.living, "get_cached_daily_life", None)
+        if callable(_get_cached_dl):
+            dl = _get_cached_dl()
+            if not (dl or {}).get("blocks"):
+                self._spawn_bg(self.living.get_or_generate_daily_life())
+                dl_hint = ""
+            else:
+                dl_hint = self.living.format_daily_life_hint(dl)
+        else:
+            dl = await self.living.get_or_generate_daily_life()
+            dl_hint = self.living.format_daily_life_hint(dl)
 
         active_art_jobs = self.art.get_active_jobs(chat_id)
-        raw_traces = await self.db.list_turn_traces(limit=25, chat_id=chat_id)
         recent_actions = [
             tr for tr in raw_traces
             if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
@@ -2658,7 +2673,7 @@ class SlavikUserbot:
                         "read_only": (not parse_err) and ToolExecutor.is_read_only_call(fn, parsed_args),
                     })
 
-                ro_sem = asyncio.Semaphore(4)
+                ro_sem = asyncio.Semaphore(6)
 
                 async def _run_one_tc(
                     item: dict[str, Any], *, parallel_batch: int = 1, sem: Optional[asyncio.Semaphore] = None
@@ -2666,7 +2681,7 @@ class SlavikUserbot:
                     if item["parse_err"]:
                         return item["parse_err"], item["parse_err"], 0, False
                     tc_t0 = time.monotonic()
-                    base_to = 150.0 if item["fn"] == "python_repl" else 120.0
+                    base_to = 420.0 if item["fn"] == "python_repl" else 150.0
                     rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
                     _tc_to = max(8.0, min(base_to, rem_wall + 12.0))
                     raw_val = ""
@@ -3222,7 +3237,7 @@ class SlavikUserbot:
             notes.append(
                 f"уже шаг {step + 1}/{MAX_TOOL_STEPS} — не мельчи, объединяй оставшееся в 1 скрипт и выходи на итоговый ответ"
             )
-        elif not budget_time_nudged and remaining_sec <= 75 and step >= 2:
+        elif not budget_time_nudged and remaining_sec <= 120 and step >= 2:
             budget_time_nudged = True
             notes.append(
                 f"осталось ~{int(max(1, remaining_sec))}с до лимита хода — сворачивай промежуточные пробы и выдавай результат"
