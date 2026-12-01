@@ -630,12 +630,23 @@ class ArtPipeline:
             "участников", "портрет", "картинку", "арты", "парни", "парней", "ребята", "ребят",
             "four", "three", "young", "guys", "comic", "manga", "style", "panel", "skateboard",
             "together", "with", "from", "into", "over", "under", "train", "sunset", "panic",
+            "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "his", "him", "she",
+            "one", "two", "out", "our", "who", "its", "man", "men", "boy", "girl", "red", "blue",
+            "dark", "light", "coat", "hat", "bag", "bank", "cat", "dog", "art", "photo", "scene",
+            "shot", "wide", "close", "soft", "warm", "cold", "film", "lens", "hand", "face", "eyes",
+            "hair", "left", "right", "back", "front", "side", "high", "low", "deep", "rich", "pure",
+            "true", "real", "like", "look", "make", "take", "hold", "stand", "wearing", "holding",
+            "standing", "looking", "vibrant", "anime", "heist", "money", "mask", "guard", "street",
+            "night", "city", "room", "door", "wall", "floor", "table", "chair", "window", "shadow",
+            "shadows", "lighting", "background", "foreground", "character", "characters", "female",
+            "male", "woman", "portrait", "detailed", "cinematic", "dramatic", "natural", "grain",
         }
         hits: list[tuple[int, str, str]] = []
         seen_uids: set[int] = set()
         for tok in req_tokens:
+            is_at = tok.startswith("@")
             tl = tok.lower().lstrip("@")
-            if len(tl) < 3 or tl in _stop:
+            if (len(tl) < 3 if is_at else len(tl) < 4) or tl in _stop:
                 continue
             best_sc = 0.0
             best_item: Optional[dict[str, Any]] = None
@@ -874,21 +885,27 @@ class ArtPipeline:
             if as_sticker else ""
         )
         sys_msg = (
-            "Ты — быстрый промпт-мастер для генерации иллюстраций в Telegram-чате.\n"
+            "Ты — креативный арт-директор и промпт-инженер уровня Pocket Bitik с сильным визуальным вкусом.\n"
+            "Преврати запрос пользователя в ОДИН самодостаточный, выразительный визуальный промпт на английском.\n"
             "Верни СТРОГО JSON-объект:\n"
-            '{"prompt": "vivid English image prompt (60-120 words)", '
+            '{"idea": "одна фраза на русском — суть кадра", '
+            '"aspect_ratio": "16:9|9:16|1:1", '
+            '"prompt": "vivid, concrete English art-directed prompt (100-170 words)", '
             '"include_sender_avatar": true/false, '
             '"participant_names": ["..."], '
             '"fandom_queries": ["..."], '
             '"web_ref_query": ""}\n'
-            "ПРАВИЛА:\n"
+            "ПРАВИЛА АРТ-ДИРЕКШНА И АНТИ-НЕЙРОСЛОПА:\n"
             + sticker_rules
-            + "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
-            "- Если упомянуты участники чата (даже кириллицей или в падеже, напр. «нурс» -> «Muuuuuuurs», «рофин» -> «Dofin 🫂», «назар» -> «Nestor») -> ОБЯЗАТЕЛЬНО сопоставь их со списком участников чата и добавь точные имена в participant_names! НИКОГДА не добавляй Славика или посторонних участников, которых не просили!\n"
-            "- Если просят мем/комикс с конкретными надписями, репликами, вопросами или диалогом — ОБЯЗАТЕЛЬНО включи этот текст/надписи прямо в prompt (в кавычках, чётким читаемым шрифтом на русском языке).\n"
-            "- Если будут переданы аватарки участников — явно укажи в prompt сохранить узнаваемую внешность/персонажа с приложенной референс-аватарки.\n"
+            + "- ОДНА ЯСНАЯ САМОДОСТАТОЧНАЯ ИДЕЯ: зритель увидит ТОЛЬКО картинку без чата и подписи. Причина и следствие должны читаться из мизансцены, поз, мимики и ракурса.\n"
+            "- ПИК СОБЫТИЯ: показывай кульминацию действия и живую реакцию персонажей в сам момент события, а НЕ скучное статичное позирование в камеру.\n"
+            "- АНТИ-НЕЙРОСЛОП (СТРОГО): НИКОГДА не используй дешёвые ИИ-клише вроде 'vibrant anime-comic', 'epic cinematic lighting', 'masterpiece, best quality, 8k', пластиковый 3D-глянец, бессмысленный teal-and-orange неон и случайные летающие искры. Выбери ОДИН убедительный физический медиум под идею (например: candid 35mm film photography with natural grain & practical lighting; или late-90s hand-inked cel-shaded anime frame with painted gouache background; или gritty editorial ink-and-wash graphic novel) и опиши конкретную камеру/ракурс, направление света, палитру и фактуру.\n"
+            "- НАДПИСИ В КАДРЕ: только если нужны по смыслу — коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке); длинные монологи в картинку не пихай.\n"
+            "- ТОЧНОСТЬ ПЕРСОНАЖЕЙ И РЕФЕРЕНСОВ: если упомянуты конкретные персонажи (из чата, фандома или аватарок), явно пропиши для КАЖДОГО пол, ключевые черты/одежду и привязку к референсу, чтобы генератор НЕ путал и НЕ смешивал персонажей.\n"
+            "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
+            "- Если упомянуты участники чата (даже кириллицей или в падеже) -> сопоставь их со списком участников и добавь точные имена в participant_names. НИКОГДА не добавляй Славика или посторонних, которых не просили!\n"
             "- Если упомянуты персонажи из фандома чата -> добавь в fandom_queries.\n"
-            "- Если нужен внешний каноничный персонаж (из аниме/игр/фильмов, НЕ из приватного чата) -> укажи короткий публичный запрос на английском в web_ref_query, иначе пустая строка.\n"
+            "- Если нужен внешний каноничный персонаж (из аниме/игр/фильмов, НЕ из приватного чата) -> короткий точный публичный запрос на английском в web_ref_query, иначе пустая строка.\n"
             + ("" if allow_nsfw else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести.\n")
             + (f"- Обязательный стиль-префикс: {style_prefix}\n" if style_prefix else "")
         )
@@ -934,10 +951,12 @@ class ArtPipeline:
     ) -> tuple[bool, str]:
         """Lightweight Visual QA inspired by Pocket_bitik gen_qa.py."""
         qa_prompt = (
-            "Inspect this generated image against the requested scene.\n"
-            f"Requested prompt: {prompt[:350]}\n"
+            "Inspect this generated image strictly against the requested scene.\n"
+            f"Requested prompt: {prompt[:450]}\n"
             "Return STRICT JSON: {\"ok\": true/false, \"reason\": \"short reason\", \"repair_hint\": \"specific fix if ok=false\"}.\n"
-            "Set ok=false ONLY for severe defects: blank/corrupted image, totally wrong subject, severe anatomical horror, unreadable garbled main text"
+            "Set ok=false for severe defects: blank/corrupted image, wrong character or wrong gender compared to prompt, "
+            "merged/confused characters from a multi-character sheet, severe anatomical horror, unreadable garbled main text, "
+            "or cheap plastic AI-slop artifacts"
             + ("" if allow_nsfw else ", or NSFW/sexualized content")
             + ". Otherwise set ok=true."
         )
@@ -1120,8 +1139,9 @@ class ArtPipeline:
             )
             all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
 
-            # Auto-detect mentioned roster members from raw_request if still under 5 participants
-            if len(all_pnames) < 5:
+            # Auto-detect mentioned roster members ONLY when agent didn't already supply explicit non-avatar visual refs
+            has_explicit_visual_refs = bool(ref_msg_ids or ref_media_ids or extra_ref_paths or ref_urls)
+            if len(all_pnames) < 5 and not has_explicit_visual_refs:
                 auto_p = await self.extract_requested_participants(client, job.chat_id, job.raw_request or "", exclude_bot_id=(0 if explicit_bot_cue else me_uid))
                 for _, nm_a, _ in auto_p:
                     if nm_a not in all_pnames:
@@ -1141,9 +1161,6 @@ class ArtPipeline:
                         ref_sources.append(f"аватар {name_r}")
                         seen_uids.add(uid_r)
 
-            if ref_labels:
-                prompt = "\n".join(ref_labels) + "\n\n" + prompt
-
             # 2b. Explicit chat message image refs (ref_msg_ids)
             for mid in (ref_msg_ids or [])[:3]:
                 if len(ref_images) >= 6:
@@ -1156,6 +1173,8 @@ class ArtPipeline:
                         if raw_m and sniffed and len(raw_m) < 16_000_000:
                             ref_images.append((raw_m, sniffed))
                             ref_sources.append(f"сообщ.#{int(mid)}")
+                            mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
+                            ref_labels.append(f"Reference image #{len(ref_images)} (chat msg #{int(mid)}{': ' + mcap if mcap else ''}) — preserve the exact character/visual identity shown here.")
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
 
@@ -1169,7 +1188,9 @@ class ArtPipeline:
                     mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
                     if mime_m.startswith("image/"):
                         ref_images.append((p.read_bytes(), mime_m))
-                        ref_sources.append(f"сейф#{int(mv_id)} ({str(item.get('title') or '')[:35]})")
+                        v_title = str(item.get("title") or p.name)[:60]
+                        ref_sources.append(f"сейф#{int(mv_id)} ({v_title[:35]})")
+                        ref_labels.append(f"Reference image #{len(ref_images)} (vault #{int(mv_id)}: {v_title}) — match this specific character/visual appearance.")
 
             for rurl in (ref_urls or [])[:2]:
                 if len(ref_images) >= 6:
@@ -1178,7 +1199,7 @@ class ArtPipeline:
                 if got_r:
                     ref_images.append(got_r)
                     ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
-                    prompt = f"Reference image #{len(ref_images)} is a user/Pinterest visual style reference — match its aesthetic/composition!\n" + prompt
+                    ref_labels.append(f"Reference image #{len(ref_images)} (verified web visual reference) — match its authentic character/style details.")
 
             for ep in (extra_ref_paths or [])[:3]:
                 if len(ref_images) >= 6:
@@ -1188,6 +1209,7 @@ class ArtPipeline:
                     mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
                     ref_images.append((p.read_bytes(), mime_e))
                     ref_sources.append(f"файл {p.name}")
+                    ref_labels.append(f"Reference image #{len(ref_images)} (curated image {p.name}) — follow this exact visual reference.")
 
             # 3. Fandom DB local character reference images
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
@@ -1200,10 +1222,15 @@ class ArtPipeline:
                     raw = Path(ip).read_bytes()
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
-                    ref_sources.append(f"лор ({str(lr.get('title') or '')[:35]})")
+                    l_title = str(lr.get("title") or "")[:45]
+                    ref_sources.append(f"лор ({l_title[:35]})")
+                    ref_labels.append(f"Reference image #{len(ref_images)} (canon lore sheet for {l_title}) — strictly preserve this character design.")
                 l_content = str(lr.get("content") or "").strip()
                 if l_content and (not use_prompt_master or lr.get("slug") not in pre_slugs):
                     lore_text_notes.append(f"{lr.get('title', '')}: {l_content[:200]}")
+
+            if ref_labels:
+                prompt = "ATTACHED REFERENCE MAP (bind each character strictly to their assigned reference):\n" + "\n".join(ref_labels) + "\n\n" + prompt
             if lore_text_notes:
                 prompt = "Canon lore context: " + " | ".join(lore_text_notes[:3]) + "\n" + prompt
 
