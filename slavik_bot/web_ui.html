@@ -969,10 +969,15 @@ code {
   padding: 0 14px;
   position: relative;
   z-index: 2;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.chat-folder-tabs::-webkit-scrollbar { display: none; }
 
 .folder-tab {
   position: relative;
+  flex-shrink: 0;
   border: none;
   background: var(--tile);
   color: var(--ink-2);
@@ -1496,6 +1501,9 @@ dialog.ax-dialog::backdrop {
   .ax-kpi-strip { grid-template-columns: 1fr; }
   .tiers-grid { grid-template-columns: 1fr; }
   .ax-page-title { font-size: 17.5px; }
+  .chat-folder-tabs { padding: 0 8px; gap: 2px; }
+  .folder-tab { font-size: 12.5px; padding-inline: 12px; }
+  .chat-folder-body { padding: 14px; }
   .chat-switch-grid { grid-template-columns: 1fr; }
   .reply-mode-pills { grid-template-columns: 1fr; }
   .ax-btn-label { display: none; }
