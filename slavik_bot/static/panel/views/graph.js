@@ -52,7 +52,7 @@ export async function renderGraph(root, state) {
 
   const svgHost = el("div");
   const inspectorHost = el("div", { class: "card col", style: "gap:8px" });
-  const tableHost = el("div", { class: "card" });
+  const tableHost = el("div", { class: "card hidden" });
 
   async function refresh() {
     refId = Number(refInp.value || 0);
@@ -130,9 +130,11 @@ export async function renderGraph(root, state) {
     showEdgeInspector(edges[0] || null);
 
     if (!nodes.length) {
+      tableHost.classList.add("hidden");
       svgHost.appendChild(el("div", { class: "card muted", text: "Связей в графе пока нет — создай верифицированное ребро ниже или включи режим ultra." }));
       return;
     }
+    tableHost.classList.remove("hidden");
 
     const W = 900;
     const H = 420;
