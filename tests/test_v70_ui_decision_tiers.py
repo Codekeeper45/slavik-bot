@@ -104,8 +104,10 @@ async def test_1_context_ai_decision1_reply_mode_and_random_chance(tmp_path: Pat
         # Mode 3: context_ai (Gemini Decision-1) -> triggers when score >= threshold, enforces cooldown
         chat_ctx = await db.update_chat(
             cid,
-            reply_mode="context_ai",
+            reply_mode="",
+            allow_mentions=1,
             allow_spontaneous=0,
+            allow_context_ai=1,
             context_reply_threshold=0.70,
             context_reply_cooldown_sec=30,
         )
@@ -118,6 +120,29 @@ async def test_1_context_ai_decision1_reply_mode_and_random_chance(tmp_path: Pat
         ev_plain2 = _fake_event(cid, 12, 102, "Ещё одно сообщение подряд через секунду")
         assert await bot._is_triggered(ev_plain2, ev_plain2.raw_text, chat_ctx, is_dm=False) is False
         assert len(llm.calls) == 1
+
+        # Combo mode: Random % (0% miss) + Decision-1 ON -> falls through to Decision-1 and replies!
+        bot._last_ctx_decision_ts.clear()
+        chat_combo = await db.update_chat(
+            cid,
+            allow_mentions=1,
+            allow_spontaneous=1,
+            spontaneous_chance=0.0,
+            allow_context_ai=1,
+            context_reply_threshold=0.70,
+        )
+        assert await bot._is_triggered(ev_plain2, ev_plain2.raw_text, chat_combo, is_dm=False) is True
+        assert len(llm.calls) == 2
+
+        # Disabling mentions (allow_mentions=0) + all others off -> even direct mention stays silent
+        chat_off = await db.update_chat(
+            cid,
+            reply_mode="",
+            allow_mentions=0,
+            allow_spontaneous=0,
+            allow_context_ai=0,
+        )
+        assert await bot._is_triggered(ev_mention, ev_mention.raw_text, chat_off, is_dm=False) is False
 
         # Below threshold -> stays silent
         bot._last_ctx_decision_ts.clear()
@@ -171,21 +196,30 @@ async def test_2_editable_persistent_tiers_and_panel_v70_contract(tmp_path: Path
             assert "theme-y2k.css" not in html
             assert "Марат" not in html
 
-            # 2. Verify PATCH /api/chats/{cid} for context_ai and random %
+            # 2. Verify PATCH /api/chats/{cid} for combinable reply flags + legacy reply_mode validation
             r_bad = await client.patch(f"/api/chats/{cid}", json={"reply_mode": "bogus"}, headers=headers)
             assert r_bad.status_code == 400
 
             r_ctx = await client.patch(
                 f"/api/chats/{cid}",
-                json={"reply_mode": "context_ai", "context_reply_threshold": 0.72, "context_reply_cooldown_sec": 45},
+                json={
+                    "allow_mentions": 1,
+                    "allow_spontaneous": 1,
+                    "allow_context_ai": 1,
+                    "spontaneous_chance": 0.15,
+                    "context_reply_threshold": 0.72,
+                    "context_reply_cooldown_sec": 45,
+                },
                 headers=headers,
             )
             assert r_ctx.status_code == 200
             c_upd = r_ctx.json()["chat"]
-            assert c_upd["reply_mode"] == "context_ai"
+            assert int(c_upd["allow_mentions"]) == 1
+            assert int(c_upd["allow_spontaneous"]) == 1
+            assert int(c_upd["allow_context_ai"]) == 1
+            assert abs(float(c_upd["spontaneous_chance"]) - 0.15) < 1e-6
             assert abs(float(c_upd["context_reply_threshold"]) - 0.72) < 1e-6
             assert int(c_upd["context_reply_cooldown_sec"]) == 45
-            assert int(c_upd["allow_spontaneous"]) == 0
 
             # 3. Verify GET / PUT / POST /api/tiers + persistence across fresh QuotaManager
             r_get = await client.get("/api/tiers", headers=headers)

@@ -1144,6 +1144,10 @@ code {
 }
 
 .reply-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: none;
   background: transparent;
   color: var(--ink-2);
@@ -1167,16 +1171,44 @@ code {
   box-shadow: var(--shadow-sq);
 }
 
+.rm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--switch-track);
+  flex-shrink: 0;
+  transition-property: background-color;
+  transition-duration: 140ms;
+}
+.reply-mode-btn.is-on .rm-dot {
+  background: var(--ok);
+}
+
 .reply-mode-params {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .reply-mode-desc {
   font-size: 13px;
   color: var(--ink-2);
   line-height: 1.45;
+}
+
+.reply-mode-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--divider);
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  user-select: none;
 }
 
 .range-slider {
@@ -2572,21 +2604,33 @@ function setChatFilter(f, btn) {
   renderChats();
 }
 
+function formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtx, ctxThrPct) {
+  const parts = [];
+  if (allowMentions) parts.push('Упоминания');
+  if (allowRandom) parts.push(`Случайно ${sponPct}%`);
+  if (allowCtx) parts.push(`Decision-1 (${ctxThrPct}%)`);
+  return parts.length ? parts.join(' + ') : 'Ответы выключены';
+}
+
 function setChatReplyMode(chatId, mode, btn) {
-  const hidden = document.getElementById('crm_' + chatId);
-  if (hidden) hidden.value = mode;
   if (btn && btn.parentElement) {
     btn.parentElement.querySelectorAll('.reply-mode-btn').forEach(b => {
       b.classList.toggle('active', b === btn);
-      b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+      b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
     });
   }
   ['mentions', 'random', 'context_ai'].forEach(m => {
     const pane = document.getElementById(`crm_pane_${chatId}_${m}`);
     if (pane) pane.style.display = (m === mode) ? '' : 'none';
   });
-  // If switching to random and chance is 0%, suggest sensible 8%
-  if (mode === 'random') {
+}
+
+function refreshReplyModeSummary(chatId, toggledMode) {
+  const men = Boolean(document.getElementById('cmen_' + chatId)?.checked);
+  const rnd = Boolean(document.getElementById('cspon_' + chatId)?.checked);
+  const ctx = Boolean(document.getElementById('cctx_' + chatId)?.checked);
+  // If user just turned Random ON while chance is 0%, suggest sensible 8%
+  if (toggledMode === 'random' && rnd) {
     const pctEl = document.getElementById('csppct_' + chatId);
     const rngEl = document.getElementById('csprng_' + chatId);
     if (pctEl && Number(pctEl.value || 0) <= 0) {
@@ -2595,21 +2639,37 @@ function setChatReplyMode(chatId, mode, btn) {
       fitNum(pctEl);
     }
   }
+  const bMen = document.getElementById(`crm_btn_${chatId}_mentions`);
+  const bRnd = document.getElementById(`crm_btn_${chatId}_random`);
+  const bCtx = document.getElementById(`crm_btn_${chatId}_context_ai`);
+  if (bMen) bMen.classList.toggle('is-on', men);
+  if (bRnd) bRnd.classList.toggle('is-on', rnd);
+  if (bCtx) bCtx.classList.toggle('is-on', ctx);
+
+  const sponPct = Math.round(Math.max(0, Math.min(100, Number(document.getElementById('csppct_' + chatId)?.value || 0))));
+  const ctxThrPct = Math.round(Math.max(40, Math.min(95, Number(document.getElementById('ccthr_' + chatId)?.value || 68))));
+  const summary = formatReplyComboLabel(men, rnd, sponPct, ctx, ctxThrPct);
+  const sumEl = document.getElementById('crm_sum_' + chatId);
+  if (sumEl) sumEl.textContent = summary;
+  const metaEl = document.getElementById('cmeta_mode_' + chatId);
+  if (metaEl) metaEl.textContent = summary;
 }
 
-function syncRangeFromNum(numId, rngId) {
+function syncRangeFromNum(numId, rngId, chatId) {
   const n = document.getElementById(numId);
   const r = document.getElementById(rngId);
   if (n && r) r.value = n.value;
+  if (chatId !== undefined) refreshReplyModeSummary(chatId);
 }
 
-function syncNumFromRange(rngId, numId) {
+function syncNumFromRange(rngId, numId, chatId) {
   const n = document.getElementById(numId);
   const r = document.getElementById(rngId);
   if (n && r) {
     n.value = r.value;
     fitNum(n);
   }
+  if (chatId !== undefined) refreshReplyModeSummary(chatId);
 }
 
 // ---- Editable Tiers Renderer ----
@@ -2976,13 +3036,14 @@ function renderChats() {
     const cid = c.chat_id;
     const act = c.activity || { users: [], chat_budget: { msg_used: 0, art_used: 0 }, dynamic_active: false, active_users_5h: 0, budget_pct: 0 };
     const rawMode = String(c.reply_mode || '').trim().toLowerCase();
-    const replyMode = (rawMode === 'mentions' || rawMode === 'random' || rawMode === 'context_ai')
-      ? rawMode
-      : (c.allow_spontaneous ? 'random' : 'mentions');
+    const allowMentions = c.allow_mentions === undefined ? true : Boolean(c.allow_mentions);
+    const allowRandom = Boolean(c.allow_spontaneous);
+    const allowCtxAi = Boolean(c.allow_context_ai) || rawMode === 'context_ai';
+    const initialPane = allowCtxAi ? 'context_ai' : (allowRandom ? 'random' : 'mentions');
     const sponPct = Math.round(Math.max(0, Math.min(1, Number(c.spontaneous_chance || 0))) * 100);
     const ctxThrPct = Math.round(Math.max(0.4, Math.min(0.95, Number(c.context_reply_threshold ?? 0.68))) * 100);
     const ctxCd = Math.max(5, Math.min(3600, Number(c.context_reply_cooldown_sec ?? 25)));
-    const modeLabel = replyMode === 'context_ai' ? `Decision-1 (${ctxThrPct}%)` : (replyMode === 'random' ? `Случайно ${sponPct}%` : 'Упоминания');
+    const modeLabel = formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtxAi, ctxThrPct);
 
     const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
 
@@ -3010,7 +3071,7 @@ function renderChats() {
           <div class="chat-folder-meta">
             <span class="mono">${cid}</span>
             <span>${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} сообщ · ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'} арт</span>
-            <span>${esc(modeLabel)}</span>
+            <span id="cmeta_mode_${cid}">${esc(modeLabel)}</span>
           </div>
         </div>
         <label class="chat-folder-status">
@@ -3065,35 +3126,46 @@ function renderChats() {
           </div>
         </div>
 
-        <!-- SUBTAB 2: REPLY MODE (DECISION-1 / RANDOM % / MENTIONS) & RIGHTS -->
+        <!-- SUBTAB 2: COMBINABLE REPLY MODES (MENTIONS + RANDOM % + DECISION-1) & RIGHTS -->
         <div id="cs_${cid}_rights" class="ax-subpanel">
           <div class="reply-mode-panel">
             <div class="reply-mode-head">
-              <span class="reply-mode-title">Режим ответов Славика</span>
-              <span style="font-size:12.5px;color:var(--ink-3)">Упоминания и реплаи работают всегда</span>
+              <span class="reply-mode-title">Режимы ответов</span>
+              <span id="crm_sum_${cid}" style="font-size:12.5px;color:var(--ink-2)">${esc(modeLabel)}</span>
             </div>
-            <input type="hidden" id="crm_${cid}" value="${replyMode}">
-            <div class="reply-mode-pills" role="group" aria-label="Режим ответов">
-              <button type="button" class="reply-mode-btn ${replyMode === 'mentions' ? 'active' : ''}" aria-pressed="${replyMode === 'mentions'}" onclick="setChatReplyMode(${cid},'mentions',this)">Упоминания</button>
-              <button type="button" class="reply-mode-btn ${replyMode === 'random' ? 'active' : ''}" aria-pressed="${replyMode === 'random'}" onclick="setChatReplyMode(${cid},'random',this)">Случайный %</button>
-              <button type="button" class="reply-mode-btn ${replyMode === 'context_ai' ? 'active' : ''}" aria-pressed="${replyMode === 'context_ai'}" onclick="setChatReplyMode(${cid},'context_ai',this)">Decision-1 (контекст)</button>
-            </div>
-
-            <div id="crm_pane_${cid}_mentions" class="reply-mode-params" style="${replyMode === 'mentions' ? '' : 'display:none'}">
-              <div class="reply-mode-desc">Славик отвечает только когда к нему обратились по имени, через @username или реплаем на его сообщение.</div>
+            <div class="reply-mode-pills" role="tablist" aria-label="Режимы ответов (можно комбинировать)">
+              <button type="button" id="crm_btn_${cid}_mentions" class="reply-mode-btn ${initialPane === 'mentions' ? 'active' : ''} ${allowMentions ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'mentions'}" onclick="setChatReplyMode(${cid},'mentions',this)"><span class="rm-dot" aria-hidden="true"></span><span>Упоминания</span></button>
+              <button type="button" id="crm_btn_${cid}_random" class="reply-mode-btn ${initialPane === 'random' ? 'active' : ''} ${allowRandom ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'random'}" onclick="setChatReplyMode(${cid},'random',this)"><span class="rm-dot" aria-hidden="true"></span><span>Случайный %</span></button>
+              <button type="button" id="crm_btn_${cid}_context_ai" class="reply-mode-btn ${initialPane === 'context_ai' ? 'active' : ''} ${allowCtxAi ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'context_ai'}" onclick="setChatReplyMode(${cid},'context_ai',this)"><span class="rm-dot" aria-hidden="true"></span><span>Decision-1</span></button>
             </div>
 
-            <div id="crm_pane_${cid}_random" class="reply-mode-params" style="${replyMode === 'random' ? '' : 'display:none'}">
-              ${numRowHtml(`csppct_${cid}`, 'Шанс влезть в чат', sponPct, { min: 0, max: 100, step: 1, unit: '%', onInput: `syncRangeFromNum('csppct_${cid}','csprng_${cid}')` })}
-              <input type="range" id="csprng_${cid}" class="range-slider" min="0" max="100" step="1" value="${sponPct}" aria-label="Шанс случайного ответа в процентах" oninput="syncNumFromRange('csprng_${cid}','csppct_${cid}')">
+            <div id="crm_pane_${cid}_mentions" class="reply-mode-params" style="${initialPane === 'mentions' ? '' : 'display:none'}">
+              <div class="reply-mode-desc">Славик отвечает, когда к нему обратились по имени, через @username или реплаем на его сообщение.</div>
+              <label class="reply-mode-toggle">
+                <span>Включить ответы на упоминания</span>
+                <input type="checkbox" role="switch" class="ax-switch" id="cmen_${cid}" ${allowMentions ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'mentions')">
+              </label>
             </div>
 
-            <div id="crm_pane_${cid}_context_ai" class="reply-mode-params" style="${replyMode === 'context_ai' ? '' : 'display:none'}">
+            <div id="crm_pane_${cid}_random" class="reply-mode-params" style="${initialPane === 'random' ? '' : 'display:none'}">
+              ${numRowHtml(`csppct_${cid}`, 'Шанс влезть в чат', sponPct, { min: 0, max: 100, step: 1, unit: '%', onInput: `syncRangeFromNum('csppct_${cid}','csprng_${cid}',${cid})` })}
+              <input type="range" id="csprng_${cid}" class="range-slider" min="0" max="100" step="1" value="${sponPct}" aria-label="Шанс случайного ответа в процентах" oninput="syncNumFromRange('csprng_${cid}','csppct_${cid}',${cid})">
+              <label class="reply-mode-toggle">
+                <span>Включить случайные ответы</span>
+                <input type="checkbox" role="switch" class="ax-switch" id="cspon_${cid}" ${allowRandom ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'random')">
+              </label>
+            </div>
+
+            <div id="crm_pane_${cid}_context_ai" class="reply-mode-params" style="${initialPane === 'context_ai' ? '' : 'display:none'}">
               <div class="ax-grid-2" style="gap:8px">
-                ${numRowHtml(`ccthr_${cid}`, 'Порог Decision-1', ctxThrPct, { min: 40, max: 95, step: 2, unit: '%' })}
+                ${numRowHtml(`ccthr_${cid}`, 'Порог Decision-1', ctxThrPct, { min: 40, max: 95, step: 2, unit: '%', onInput: `refreshReplyModeSummary(${cid})` })}
                 ${numRowHtml(`cccd_${cid}`, 'Кулдаун оценки', ctxCd, { min: 5, max: 3600, step: 5, unit: 'с' })}
               </div>
               <div class="reply-mode-desc">Gemini Decision-1 читает последние 10 реплик чата и сам оценивает, уместно ли Славику органично включиться в разговор.</div>
+              <label class="reply-mode-toggle">
+                <span>Включить ответы по контексту</span>
+                <input type="checkbox" role="switch" class="ax-switch" id="cctx_${cid}" ${allowCtxAi ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'context_ai')">
+              </label>
             </div>
           </div>
 
@@ -3323,7 +3395,9 @@ async function actUser(cid, uid, action) {
 }
 
 async function saveChat(id) {
-  const replyMode = document.getElementById('crm_' + id)?.value || 'mentions';
+  const allowMentions = document.getElementById('cmen_' + id)?.checked ? 1 : 0;
+  const allowSpontaneous = document.getElementById('cspon_' + id)?.checked ? 1 : 0;
+  const allowContextAi = document.getElementById('cctx_' + id)?.checked ? 1 : 0;
   const sponPct = Math.max(0, Math.min(100, Number(document.getElementById('csppct_' + id)?.value || 0)));
   const ctxThrPct = Math.max(40, Math.min(95, Number(document.getElementById('ccthr_' + id)?.value || 68)));
   const ctxCd = Math.max(5, Math.min(3600, Number(document.getElementById('cccd_' + id)?.value || 25)));
@@ -3341,8 +3415,9 @@ async function saveChat(id) {
       dynamic_chat_budget_pct: +document.getElementById('cdpct_' + id).value,
       active_hours: document.getElementById('chrs_' + id).value.trim(),
       limit_stub_text: document.getElementById('cstub_' + id).value.trim(),
-      reply_mode: replyMode,
-      allow_spontaneous: replyMode === 'random' ? 1 : 0,
+      allow_mentions: allowMentions,
+      allow_spontaneous: allowSpontaneous,
+      allow_context_ai: allowContextAi,
       spontaneous_chance: Number((sponPct / 100).toFixed(3)),
       context_reply_threshold: Number((ctxThrPct / 100).toFixed(3)),
       context_reply_cooldown_sec: Math.round(ctxCd),
@@ -3384,8 +3459,15 @@ function applyStrictPreset(id) {
   if (pct) pct.value = 0;
   const rng = document.getElementById('csprng_' + id);
   if (rng) rng.value = 0;
-  const modeBtn = document.querySelector(`#chatCard_${id} .reply-mode-btn`);
+  const cmen = document.getElementById('cmen_' + id);
+  if (cmen) cmen.checked = true;
+  const cspon = document.getElementById('cspon_' + id);
+  if (cspon) cspon.checked = false;
+  const cctx = document.getElementById('cctx_' + id);
+  if (cctx) cctx.checked = false;
+  const modeBtn = document.getElementById(`crm_btn_${id}_mentions`);
   setChatReplyMode(id, 'mentions', modeBtn);
+  refreshReplyModeSummary(id);
   document.getElementById('cdyn_' + id).checked = false;
   document.getElementById('cpro_' + id).checked = false;
   document.getElementById('cdel_' + id).checked = false;

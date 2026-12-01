@@ -1192,48 +1192,50 @@ class SlavikUserbot:
         if not _in_active_hours(chat.get("active_hours", "")):
             return False
 
-        if event.is_reply:
-            try:
-                rep = await event.get_reply_message()
-                if rep and self.me and rep.sender_id == self.me.id:
-                    return True
-            except Exception:
-                pass
-
         low = (text or "").lower()
-        if self.me and self.me.username and f"@{self.me.username.lower()}" in low:
-            return True
-
         # Do NOT butt in when someone explicitly addresses another bot (e.g. "Мурка, как тебе Славик?")
         if re.match(r"^\s*(?:мурк[аеиу]?|ня|@murka_hd)(?:[\s,:!?]|$)", low):
             return False
 
-        alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
-        aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
-        # Don't falsely trigger on common idioms with 'слава' ("слава богу", "дурная слава", etc.)
-        low_for_alias = re.sub(
-            r"(?<![а-яё])(?:слава\s+(?:богу|богам|тебе\s+господи|аллаху|небесам|кпсс|россии|украине|императору|труду|героям)|(?:дурная|добрая|вечная|мировая|былая|сомнительная)\s+слава)(?![а-яё])",
-            " ",
-            low,
-        )
-        for al in aliases:
-            if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
+        # Independent combinable reply triggers (all enabled modes work together)
+        allow_mentions = bool(chat.get("allow_mentions", 1))
+        raw_mode = str(chat.get("reply_mode") or "").strip().lower()
+        allow_random = bool(chat.get("allow_spontaneous"))
+        allow_ctx_ai = bool(chat.get("allow_context_ai")) or (raw_mode == "context_ai")
+
+        if allow_mentions:
+            if event.is_reply:
+                try:
+                    rep = await event.get_reply_message()
+                    if rep and self.me and rep.sender_id == self.me.id:
+                        return True
+                except Exception:
+                    pass
+
+            if self.me and self.me.username and f"@{self.me.username.lower()}" in low:
                 return True
 
-        raw_mode = str(chat.get("reply_mode") or "").strip().lower()
-        if raw_mode not in ("mentions", "random", "context_ai"):
-            raw_mode = "random" if chat.get("allow_spontaneous") else "mentions"
+            alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
+            aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
+            # Don't falsely trigger on common idioms with 'слава' ("слава богу", "дурная слава", etc.)
+            low_for_alias = re.sub(
+                r"(?<![а-яё])(?:слава\s+(?:богу|богам|тебе\s+господи|аллаху|небесам|кпсс|россии|украине|императору|труду|героям)|(?:дурная|добрая|вечная|мировая|былая|сомнительная)\s+слава)(?![а-яё])",
+                " ",
+                low,
+            )
+            for al in aliases:
+                if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
+                    return True
 
-        if raw_mode == "random" and len(low) >= 8:
+        if allow_random and len(low) >= 8:
             try:
                 chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
             except (TypeError, ValueError):
                 chance = 0.0
             if chance > 0 and random.random() < chance:
                 return True
-            return False
 
-        if raw_mode == "context_ai":
+        if allow_ctx_ai:
             return await self._decide_context_reply(event, text, chat)
 
         return False

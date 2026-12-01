@@ -69,6 +69,8 @@ class ChatUpdateReq(BaseModel):
     strict_hard_limits: Optional[int] = None
     limit_owner: Optional[int] = None
     reply_mode: Optional[str] = None
+    allow_mentions: Optional[int] = None
+    allow_context_ai: Optional[int] = None
     context_reply_threshold: Optional[float] = None
     context_reply_cooldown_sec: Optional[int] = None
 
@@ -448,15 +450,23 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def patch_chat(chat_id: int, req: ChatUpdateReq):
         prev = await db.get_chat(chat_id)
         fields = {k: v for k, v in req.model_dump().items() if v is not None}
+        explicit_flags = any(k in fields for k in ("allow_mentions", "allow_spontaneous", "allow_context_ai"))
         if "reply_mode" in fields:
             rm = str(fields["reply_mode"]).strip().lower()
-            if rm not in ("", "mentions", "random", "context_ai"):
+            if rm not in ("", "mentions", "random", "context_ai", "combo"):
                 raise HTTPException(status_code=400, detail=f"Некорректный reply_mode: {rm}")
             fields["reply_mode"] = rm
-            if rm == "random":
-                fields["allow_spontaneous"] = 1
-            elif rm in ("mentions", "context_ai"):
-                fields["allow_spontaneous"] = 0
+            # Legacy single-mode API caller compatibility (only when explicit combinable flags weren't sent)
+            if not explicit_flags and rm in ("mentions", "random", "context_ai"):
+                fields["allow_mentions"] = 1
+                fields["allow_spontaneous"] = 1 if rm == "random" else 0
+                fields["allow_context_ai"] = 1 if rm == "context_ai" else 0
+        elif explicit_flags:
+            # Clear legacy single-mode lock so independent flags are the single source of truth
+            fields["reply_mode"] = ""
+        for fk in ("allow_mentions", "allow_spontaneous", "allow_context_ai"):
+            if fk in fields:
+                fields[fk] = 1 if int(fields[fk]) else 0
         if "spontaneous_chance" in fields:
             fields["spontaneous_chance"] = max(0.0, min(1.0, float(fields["spontaneous_chance"])))
         if "context_reply_threshold" in fields:
