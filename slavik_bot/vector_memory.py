@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .db import Database, lore_vec_ref_id
+from .db import Database
 from .llm import LLMClient
 
 log = logging.getLogger("slavik.vector")
@@ -42,7 +42,7 @@ def _safe_fts_query(query: str) -> str:
 
 
 class HybridVectorMemory:
-    """Eternal per-chat hybrid search across messages, memory_palace, lore, and media_vault."""
+    """Unified per-chat hybrid search across chat messages, canonical MemoryEngine items, and media_vault."""
 
     def __init__(self, db: Database, llm: LLMClient):
         self.db = db
@@ -162,7 +162,7 @@ class HybridVectorMemory:
         }])
 
     async def sync_chat_index(self, chat_id: int, *, limit_msgs: int = 1500) -> dict[str, int]:
-        """Backfill-index any unindexed messages, palace drawers, lore, and media_vault for chat_id."""
+        """Backfill-index unindexed chat messages, active canonical memory_items, and media_vault for chat_id."""
         missing_msgs = await self.db.list_unindexed_messages(chat_id, limit=limit_msgs)
         n_msg = await self.index_items([
             {
@@ -177,20 +177,31 @@ class HybridVectorMemory:
             for m in missing_msgs
         ])
 
-        # Also index memory_palace, chat lore, and media_vault
-        palace = await self.db.list_palace_drawers(chat_id, limit=300)
-        n_pal = await self.index_items([
-            {
-                "chat_id": chat_id,
-                "thread_id": int(p.get("thread_id") or 0),
-                "kind": "palace",
-                "ref_id": int(p["id"]),
-                "ts": float(p.get("created_at") or 0),
-                "author": f"[{p.get('hall','')}/{p.get('room','')}]",
-                "text": f"{p.get('quote','')} {p.get('keywords','')}".strip(),
-            }
-            for p in palace
-        ])
+        n_mem = 0
+        if self.db.conn is not None:
+            try:
+                cur_m = await self.db.conn.execute(
+                    """SELECT id, scope_chat_id, family, kind, statement, associative_cues, authored_at
+                       FROM memory_items
+                       WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
+                       ORDER BY id DESC LIMIT 400""",
+                    (int(chat_id),),
+                )
+                m_rows = [dict(r) for r in await cur_m.fetchall()]
+                n_mem = await self.index_items([
+                    {
+                        "chat_id": int(r["scope_chat_id"]),
+                        "thread_id": 0,
+                        "kind": "memory_item",
+                        "ref_id": int(r["id"]),
+                        "ts": float(r.get("authored_at") or 0),
+                        "author": f"{r.get('family','')}/{r.get('kind','')}",
+                        "text": f"{r.get('statement','')} {r.get('associative_cues','')}".strip(),
+                    }
+                    for r in m_rows
+                ])
+            except Exception as me:
+                log.debug("memory_items vec sync skipped chat=%s: %s", chat_id, me)
 
         vault = await self.db.list_media_vault(limit=150, chat_id=chat_id)
         n_v = await self.index_items([
@@ -205,73 +216,80 @@ class HybridVectorMemory:
             }
             for v in vault if int(v.get("chat_id") or 0) == int(chat_id)
         ])
+        return {"messages": n_msg, "memory_items": n_mem, "vault": n_v}
 
-        lore = await self.db.list_lore_for_chat(chat_id)
-        n_l = await self.index_items([
-            {
-                "chat_id": chat_id,
-                "thread_id": 0,
-                "kind": "lore",
-                "ref_id": lore_vec_ref_id(l["slug"]),
-                "ts": float(l.get("updated_at") or 0),
-                "author": f"лор: {l.get('title','')}",
-                "text": f"{l.get('title','')} {l.get('aliases','')} {l.get('content','')}".strip(),
-            }
-            for l in lore
-        ])
-        exps = await self.db.list_active_experiences(chat_id=chat_id, include_global=False, limit=120)
-        n_e = await self.index_items([
-            {
-                "chat_id": chat_id,
-                "thread_id": 0,
-                "kind": "experience",
-                "ref_id": int(e["id"]),
-                "ts": float(e.get("created_at") or 0),
-                "author": f"опыт/{e.get('episode_type', 'social')}",
-                "text": f"{e.get('lesson', '')} {e.get('situation', '')} {' '.join(e.get('people') or [])}".strip(),
-            }
-            for e in exps if e.get("id")
-        ])
-        return {"messages": n_msg, "palace": n_pal, "vault": n_v, "lore": n_l, "experience": n_e}
-
-    async def index_experience(self, exp: dict[str, Any]) -> None:
-        if not exp or not exp.get("id"):
+    async def index_memory_item(
+        self,
+        *,
+        chat_id: int,
+        item_id: int,
+        family: str,
+        kind: str,
+        statement: str,
+        associative_cues: str = "",
+        authored_at: Optional[float] = None,
+    ) -> None:
+        if not item_id or not (statement or "").strip():
             return
         await self.index_items([{
-            "chat_id": int(exp.get("chat_id") or 0),
+            "chat_id": int(chat_id),
             "thread_id": 0,
-            "kind": "experience",
-            "ref_id": int(exp["id"]),
-            "ts": float(exp.get("created_at") or time.time()),
-            "author": f"опыт/{exp.get('episode_type', 'social')}",
-            "text": f"{exp.get('lesson', '')} {exp.get('situation', '')} {' '.join(exp.get('people') or [])}".strip(),
+            "kind": "memory_item",
+            "ref_id": int(item_id),
+            "ts": float(authored_at or time.time()),
+            "author": f"{family}/{kind}",
+            "text": f"{statement} {associative_cues}".strip(),
         }])
 
-    async def recall_experiences(
-        self, chat_id: int, query: str, *, limit: int = 2
-    ) -> list[dict[str, Any]]:
-        """Semantically retrieve up to `limit` chat-local past episodes/lessons relevant to query."""
+    async def delete_memory_items(self, item_ids: list[int]) -> None:
+        ids = [int(x) for x in item_ids if int(x) > 0]
+        if not ids or self.db.conn is None:
+            return
+        ph = ",".join("?" for _ in ids)
+        await self.db._delete_vec_by_query(f"kind = 'memory_item' AND ref_id IN ({ph})", ids, commit=True)
+
+    async def semantic_search_memory_items(
+        self,
+        scope_chat_ids: list[int],
+        query: str,
+        *,
+        eligible_ids: Optional[set[int]] = None,
+        limit: int = 16,
+    ) -> list[tuple[int, float]]:
+        """Fast multi-scope semantic vector similarity over canonical `memory_items` (0 LLM rerank)."""
         q = (query or "").strip()
-        if not q:
+        if not q or not scope_chat_ids or not self.llm.settings.opencode_go_api_key or self.db.conn is None:
             return []
         try:
-            res = await self.hybrid_search(
-                int(chat_id), q, kinds=["experience"], thread_id=None, limit=max(4, limit * 2), use_rerank=False
+            q_vecs = await self.llm.embed_texts([q], dimensions=EMBED_DIM)
+            if not q_vecs or not q_vecs[0]:
+                return []
+            qv = np.asarray(q_vecs[0][:EMBED_DIM], dtype=np.float32)
+            qn = float(np.linalg.norm(qv))
+            if qn <= 1e-8:
+                return []
+            qv = qv / qn
+            ph = ",".join("?" for _ in scope_chat_ids)
+            cur = await self.db.conn.execute(
+                f"SELECT ref_id, vec FROM vec_index WHERE kind = 'memory_item' AND chat_id IN ({ph}) AND vec IS NOT NULL",
+                [int(x) for x in scope_chat_ids],
             )
-            hits = res.get("hits") or []
-            out: list[dict[str, Any]] = []
-            for h in hits:
-                eid = int(h.get("ref_id") or 0)
-                if not eid:
-                    continue
-                row = await self.db.get_experience_by_id(eid)
-                if row and int(row.get("active") or 0) == 1:
-                    out.append(row)
-                    if len(out) >= limit:
-                        break
-            return out
+            rows = await cur.fetchall()
+            valid = [
+                (int(r["ref_id"]), r["vec"])
+                for r in rows
+                if r["vec"] and len(r["vec"]) == EMBED_DIM * 2 and (eligible_ids is None or int(r["ref_id"]) in eligible_ids)
+            ]
+            if not valid:
+                return []
+            mat = np.frombuffer(b"".join(v for _, v in valid), dtype=np.float16).reshape(len(valid), EMBED_DIM).astype(np.float32)
+            sims = mat @ qv
+            top_k = min(limit, len(valid))
+            top_idx = np.argpartition(sims, -top_k)[-top_k:]
+            top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
+            return [(valid[int(i)][0], float(sims[int(i)])) for i in top_idx if float(sims[int(i)]) > 0.25]
         except Exception as e:
-            log.debug("recall_experiences skipped: %s", e)
+            log.debug("semantic_search_memory_items skipped: %s", e)
             return []
 
     async def hybrid_search(

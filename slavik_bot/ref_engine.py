@@ -11,17 +11,20 @@ Eliminates the 4 blind spots of naive text-only reference search:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .memory import ru_to_lat
 from .memory_engine.engine import _fts_content_terms, _scope_token
 
 log = logging.getLogger("slavik.ref_engine")
@@ -80,48 +83,76 @@ async def extract_ocr_text_local(img_bytes: bytes, *, lang: str = "rus+eng", tim
         return ""
 
 
+def _load_badge_font(size: int = 18) -> Any:
+    for fp_f in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    ):
+        if Path(fp_f).is_file():
+            try:
+                return ImageFont.truetype(fp_f, size)
+            except Exception:
+                pass
+    return None
+
+
 def build_contact_sheet_bytes(
     images: Sequence[bytes],
     *,
-    cols: int = 3,
-    thumb_size: int = 380,
+    cols: int = 4,
+    thumb_size: int = 300,
+    max_tiles: int = 20,
+    start_index: int = 1,
+    quality: int = 90,
 ) -> tuple[bytes, list[int]]:
-    """Stitch up to 6 image byte blobs into a numbered [1..N] JPEG contact sheet (~5ms)."""
+    """Stitch up to `max_tiles` (default 20, max 24) image/sticker byte blobs into a crisp numbered
+    contact sheet on a light-neutral RGBA backdrop so both dark outlines & white speech bubbles are sharp."""
     loaded: list[tuple[int, Image.Image]] = []
     valid_indices: list[int] = []
-    for idx, raw in enumerate(list(images)[:6], 1):
+    cap = max(1, min(24, int(max_tiles)))
+    base = max(1, int(start_index))
+    for offset, raw in enumerate(list(images)[:cap]):
+        num = base + offset
         if not raw:
             continue
         try:
             with Image.open(io.BytesIO(raw)) as im:
-                if im.mode in ("RGBA", "LA"):
+                if im.mode in ("RGBA", "LA") or ("transparency" in getattr(im, "info", {})):
                     rgba = im.convert("RGBA")
-                    bg = Image.new("RGBA", rgba.size, (32, 34, 40, 255))
+                    bg = Image.new("RGBA", rgba.size, (236, 239, 245, 255))
                     rgb = Image.alpha_composite(bg, rgba).convert("RGB")
                 else:
                     rgb = im.convert("RGB")
-                rgb = ImageOps.contain(rgb, (thumb_size, thumb_size))
-                loaded.append((idx, rgb))
-                valid_indices.append(idx)
+                rgb = ImageOps.contain(rgb, (int(thumb_size), int(thumb_size)))
+                loaded.append((num, rgb))
+                valid_indices.append(num)
         except Exception:
             continue
     if not loaded:
         return b"", []
-    c = max(1, min(cols, len(loaded)))
+    c = max(1, min(int(cols), len(loaded)))
     r = (len(loaded) + c - 1) // c
-    cell = thumb_size + 28
-    sheet = Image.new("RGB", (c * cell, r * cell), (22, 24, 30))
+    cell = int(thumb_size) + 28
+    sheet = Image.new("RGB", (c * cell, r * cell), (34, 38, 46))
     draw = ImageDraw.Draw(sheet)
+    bfont = _load_badge_font(18 if thumb_size >= 240 else 14)
     for pos, (num, im) in enumerate(loaded):
-        ox = (pos % c) * cell
-        oy = (pos // c) * cell
-        gx = ox + (cell - im.width) // 2
-        gy = oy + (cell - im.height) // 2
+        cx0 = (pos % c) * cell + 4
+        cy0 = (pos // c) * cell + 4
+        cx1 = cx0 + cell - 8
+        cy1 = cy0 + cell - 8
+        draw.rectangle([(cx0, cy0), (cx1, cy1)], fill=(236, 239, 245), outline=(95, 105, 125), width=2)
+        gx = (pos % c) * cell + (cell - im.width) // 2
+        gy = (pos // c) * cell + (cell - im.height) // 2
         sheet.paste(im, (gx, gy))
-        draw.rectangle([(ox + 6, oy + 6), (ox + 54, oy + 32)], fill=(255, 215, 0))
-        draw.text((ox + 16, oy + 12), f"[{num}]", fill=(0, 0, 0))
+        bx, by = cx0 + 4, cy0 + 4
+        lbl = f"[{num}]"
+        bw = max(46, 13 * len(lbl) + 12)
+        draw.rectangle([(bx, by), (bx + bw, by + 26)], fill=(255, 215, 0), outline=(20, 20, 20), width=1)
+        draw.text((bx + 6, by + 3), lbl, fill=(0, 0, 0), font=bfont)
     buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=88)
+    sheet.save(buf, format="JPEG", quality=quality)
     return buf.getvalue(), valid_indices
 
 
@@ -376,18 +407,25 @@ class RefEngine:
         namespace: str = "",
         model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Stitch up to 6 candidates into a numbered contact sheet and verify REAL PIXELS in 1 Vision call."""
-        cands = list(candidates)[:6]
+        """Stitch up to 8 candidates into a high-res numbered contact sheet and verify REAL PIXELS in 1 Vision call."""
+        cands = list(candidates)[:8]
         if not cands:
-            return {"ok": True, "verdicts": [], "exact_matches": [], "rejected": []}
+            return {"ok": True, "verdicts": [], "exact_matches": [], "rejected": [], "sheet_bytes": b""}
 
-        sheet_bytes, valid_nums = build_contact_sheet_bytes([c.get("bytes") or b"" for c in cands])
+        sheet_bytes, valid_nums = build_contact_sheet_bytes(
+            [c.get("bytes") or b"" for c in cands],
+            cols=(4 if len(cands) > 6 else 3),
+            thumb_size=380,
+            max_tiles=8,
+            quality=92,
+        )
         if not sheet_bytes:
-            return {"ok": False, "error": "No valid image bytes to verify", "verdicts": [], "exact_matches": [], "rejected": []}
+            return {"ok": False, "error": "No valid image bytes to verify", "verdicts": [], "exact_matches": [], "rejected": [], "sheet_bytes": b""}
 
         rubric_lines = [
             "Ты — СТРОГИЙ визуальный судья-верификатор. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
             "Проверяй КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (НИКОГДА не додумывай то, чего нет на изображении!).",
+            "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал/упрощённая/рисованная, поза, детали)!",
         ]
         if target_character:
             rubric_lines.append(f"ЦЕЛЕВОЙ ПЕРСОНАЖ / ОБЪЕКТ: {target_character} (namespace={namespace or 'any'}).")
@@ -400,11 +438,14 @@ class RefEngine:
                 f"ОБЯЗАТЕЛЬНЫЙ ТЕКСТ, НАПИСАННЫЙ ПРЯМО НА САМОЙ КАРТИНКЕ (на пикселях, НЕ в подписи Telegram!): «{required_on_image_text}»."
             )
             rubric_lines.append(
-                "Если текста на самих пикселях тайла НЕТ (даже если в метаданных/подписи поста он был) — ставь CAPTION_ONLY_TRAP!"
+                "Допускаются мелкие отличия пунктуации или пропуск одного вводного слова вроде «привет», если ключевая фраза ДОСЛОВНО есть на пикселях (например «Я Зая, но можно просто Зайка» ≈ «привет я зая но можно просто зайка»)."
+            )
+            rubric_lines.append(
+                "Если текста на самих пикселях тайла НЕТ (даже если в метаданных/подписи поста он был) — ставь CAPTION_ONLY_TRAP! Если на картинке ДРУГАЯ фраза (напр. «Привет всем, я Зая!») — ставь WRONG_TEXT!"
             )
         rubric_lines.append(
-            'Верни СТРОГО валидный JSON-массив: [{"tile": 1, "verdict": "EXACT_MATCH"|"WRONG_CHARACTER"|"FANART_OR_GENDERBEND"|"CAPTION_ONLY_TRAP"|"NOT_FOUND", '
-            '"visible_text": "дословный текст на пикселях если есть", "reason": "коротко почему"}].'
+            'Верни СТРОГО валидный JSON-массив: [{"tile": 1, "verdict": "EXACT_MATCH"|"WRONG_TEXT"|"WRONG_CHARACTER"|"FANART_OR_GENDERBEND"|"CAPTION_ONLY_TRAP"|"NOT_FOUND", '
+            '"visible_text": "дословный текст на пикселях если есть", "style_note": "стиль/поза/детали/чем отличается от других вариантов", "reason": "коротко почему"}].'
         )
         prompt = "\n".join(rubric_lines)
 
@@ -432,13 +473,13 @@ class RefEngine:
                 cap = str(c.get("caption_text") or "")
                 if required_on_image_text:
                     if _text_overlap_ratio(required_on_image_text, ocr) >= 0.65:
-                        verdicts.append({"tile": num, "verdict": "EXACT_MATCH", "visible_text": ocr, "reason": "ocr_pixel_match"})
+                        verdicts.append({"tile": num, "verdict": "EXACT_MATCH", "visible_text": ocr, "style_note": "", "reason": "ocr_pixel_match"})
                     elif _text_overlap_ratio(required_on_image_text, cap) >= 0.5:
-                        verdicts.append({"tile": num, "verdict": "CAPTION_ONLY_TRAP", "visible_text": ocr, "reason": "text_only_in_caption"})
+                        verdicts.append({"tile": num, "verdict": "CAPTION_ONLY_TRAP", "visible_text": ocr, "style_note": "", "reason": "text_only_in_caption"})
                     else:
-                        verdicts.append({"tile": num, "verdict": "NOT_FOUND", "visible_text": ocr, "reason": "no_text_match"})
+                        verdicts.append({"tile": num, "verdict": "NOT_FOUND", "visible_text": ocr, "style_note": "", "reason": "no_text_match"})
                 else:
-                    verdicts.append({"tile": num, "verdict": "NOT_FOUND", "visible_text": ocr, "reason": "no_vision_llm"})
+                    verdicts.append({"tile": num, "verdict": "NOT_FOUND", "visible_text": ocr, "style_note": "", "reason": "no_vision_llm"})
 
         by_tile = {int(v.get("tile") or 0): v for v in verdicts}
         exact_matches: list[dict[str, Any]] = []
@@ -447,7 +488,14 @@ class RefEngine:
             cand = dict(cands[num - 1])
             cand.pop("bytes", None)
             v = by_tile.get(num, {"tile": num, "verdict": "NOT_FOUND", "reason": "unscored"})
-            entry = {**cand, "tile": num, "verdict": str(v.get("verdict") or "NOT_FOUND"), "visible_text": str(v.get("visible_text") or ""), "reason": str(v.get("reason") or "")}
+            entry = {
+                **cand,
+                "tile": num,
+                "verdict": str(v.get("verdict") or "NOT_FOUND"),
+                "visible_text": str(v.get("visible_text") or ""),
+                "style_note": str(v.get("style_note") or ""),
+                "reason": str(v.get("reason") or ""),
+            }
             if entry["verdict"] == "EXACT_MATCH":
                 exact_matches.append(entry)
             else:
@@ -458,6 +506,7 @@ class RefEngine:
             "exact_matches": exact_matches,
             "rejected": rejected,
             "verdicts": verdicts,
+            "sheet_bytes": sheet_bytes,
         }
 
     # ==========================================================================
@@ -513,4 +562,749 @@ class RefEngine:
             "entity": ent,
             "exact_matches": exact,
             "rejected": rej,
+        }
+
+    # ==========================================================================
+    # 5. Deep Multi-Pack Sticker Discovery, Persistent Cache & Parallel Vision Sweep
+    # ==========================================================================
+
+    @staticmethod
+    def _query_match_tokens(query: str, on_image_text: str = "") -> list[str]:
+        """Extract clean Russian + Latin translit keywords for pack/message relevance scoring."""
+        stop = {
+            "привет", "можно", "просто", "это", "как", "что", "где", "найди", "найти", "поищи",
+            "стикер", "стикеры", "стикерпак", "картинка", "картинку", "реф", "референс", "фото",
+            "текст", "тексту", "надпись", "надписи", "арт", "чата", "чате", "по", "на", "из", "но",
+        }
+        raw = f"{query or ''} {on_image_text or ''}"
+        toks: list[str] = []
+        for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", raw.lower().replace("ё", "е")):
+            if w in stop:
+                continue
+            if w not in toks:
+                toks.append(w)
+            st = _ru_stem(w)
+            if len(st) >= 3 and st not in toks:
+                toks.append(st)
+            lat = ru_to_lat(w)
+            if lat and len(lat) >= 3 and lat not in toks:
+                toks.append(lat)
+            lat_st = ru_to_lat(st) if len(st) >= 3 else ""
+            if lat_st and len(lat_st) >= 3 and lat_st not in toks:
+                toks.append(lat_st)
+        return toks[:16]
+
+    async def discover_chat_sticker_packs(
+        self,
+        client: Any,
+        chat_id: int,
+        *,
+        query: str = "",
+        on_image_text: str = "",
+        max_packs: int = 30,
+        scan_recent: int = 600,
+    ) -> list[dict[str, Any]]:
+        """Discover ALL relevant sticker packs in a chat across 5 sources:
+          1) Supergroup linked official pack
+          2) Full-history `t.me/addstickers/<short_name>` link search
+          3) Query-anchored Telegram history search + ±5 neighborhood stickers
+          4) Recent sticker messages in chat
+          5) Local `stickers` table
+        Ranks packs by query/translit relevance first so ALL character packs (new + original) surface!
+        """
+        packs: dict[str, dict[str, Any]] = {}
+        seen_sid_to_sname: dict[int, str] = {}
+        cid = int(chat_id)
+        q_tokens = self._query_match_tokens(query, on_image_text)
+
+        def _register(sname: str, *, title: str = "", pack_count: int = 0, sample_msg_id: int = 0,
+                      is_group: bool = False, query_near: bool = False, add_count: int = 0, source: str = "") -> None:
+            sn = re.sub(r"[^a-zA-Z0-9_]", "", (sname or "").strip())
+            if not sn:
+                return
+            ent = packs.setdefault(sn, {
+                "short_name": sn,
+                "title": title or sn,
+                "pack_count": int(pack_count or 0),
+                "count_in_chat": 0,
+                "is_group_pack": False,
+                "query_near": False,
+                "sample_msg_id": int(sample_msg_id or 0),
+                "sources": [],
+            })
+            if title and (ent["title"] == sn or len(title) > len(ent["title"])):
+                ent["title"] = title
+            if pack_count and int(pack_count) > int(ent["pack_count"]):
+                ent["pack_count"] = int(pack_count)
+            ent["count_in_chat"] += int(add_count)
+            if is_group:
+                ent["is_group_pack"] = True
+            if query_near:
+                ent["query_near"] = True
+            if sample_msg_id and not ent["sample_msg_id"]:
+                ent["sample_msg_id"] = int(sample_msg_id)
+            if source and source not in ent["sources"]:
+                ent["sources"].append(source)
+
+        if client is not None:
+            from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID, InputStickerSetShortName
+            from telethon.tl.functions.messages import GetStickerSetRequest
+            from telethon.tl.functions.channels import GetFullChannelRequest
+
+            sem_meta = asyncio.Semaphore(6)
+
+            async def _resolve_by_id(sid: int, shash: int, sample_mid: int, *, query_near: bool = False, src: str = "recent") -> None:
+                if sid in seen_sid_to_sname:
+                    sn_c = seen_sid_to_sname[sid]
+                    if not sn_c.startswith("id_"):
+                        _register(sn_c, sample_msg_id=sample_mid, query_near=query_near, add_count=1, source=src)
+                    return
+                if not sid or not shash:
+                    return
+                try:
+                    async with sem_meta:
+                        res_ss = await client(GetStickerSetRequest(stickerset=InputStickerSetID(id=sid, access_hash=shash), hash=0))
+                    sn_real = str(getattr(res_ss.set, "short_name", "") or "")
+                    st_title = str(getattr(res_ss.set, "title", "") or sn_real)
+                    st_cnt = int(getattr(res_ss.set, "count", 0) or 0)
+                    if sn_real:
+                        seen_sid_to_sname[sid] = sn_real
+                        _register(sn_real, title=st_title, pack_count=st_cnt, sample_msg_id=sample_mid,
+                                  query_near=query_near, add_count=1, source=src)
+                    else:
+                        seen_sid_to_sname[sid] = f"id_{sid}"
+                except Exception:
+                    seen_sid_to_sname[sid] = f"id_{sid}"
+
+            async def _resolve_by_short_name(sn_raw: str, sample_mid: int, *, query_near: bool = False, src: str = "link") -> None:
+                sn = re.sub(r"[^a-zA-Z0-9_]", "", (sn_raw or "").strip())
+                if not sn:
+                    return
+                if sn in packs and packs[sn].get("pack_count", 0) > 0:
+                    _register(sn, sample_msg_id=sample_mid, query_near=query_near, add_count=1, source=src)
+                    return
+                try:
+                    async with sem_meta:
+                        res_ss = await client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sn), hash=0))
+                    st_title = str(getattr(res_ss.set, "title", "") or sn)
+                    st_cnt = int(getattr(res_ss.set, "count", 0) or 0)
+                    _register(sn, title=st_title, pack_count=st_cnt, sample_msg_id=sample_mid,
+                              query_near=query_near, add_count=1, source=src)
+                except Exception:
+                    pass
+
+            async def _extract_from_msg(m: Any, *, query_near: bool = False, src: str = "recent") -> None:
+                if not m:
+                    return
+                txt = str(getattr(m, "raw_text", "") or getattr(m, "message", "") or "")
+                for lm in re.finditer(r"addstickers/([a-zA-Z0-9_]{3,64})", txt, re.I):
+                    await _resolve_by_short_name(lm.group(1), int(m.id), query_near=query_near, src="addstickers_link")
+                doc = getattr(getattr(m, "media", None), "document", None)
+                if not doc:
+                    return
+                st_attr = next((a for a in (doc.attributes or []) if isinstance(a, DocumentAttributeSticker)), None)
+                if not st_attr:
+                    return
+                ss = getattr(st_attr, "stickerset", None)
+                sid = int(getattr(ss, "id", 0) or 0)
+                shash = int(getattr(ss, "access_hash", 0) or 0)
+                sname = str(getattr(ss, "short_name", "") or "")
+                if sname:
+                    await _resolve_by_short_name(sname, int(m.id), query_near=query_near, src=src)
+                elif sid and shash:
+                    await _resolve_by_id(sid, shash, int(m.id), query_near=query_near, src=src)
+
+            # 1. Supergroup official linked pack
+            try:
+                full = await client(GetFullChannelRequest(channel=cid))
+                g_ss = getattr(getattr(full, "full_chat", None), "stickerset", None)
+                if g_ss and getattr(g_ss, "short_name", None):
+                    _register(
+                        str(g_ss.short_name),
+                        title=str(getattr(g_ss, "title", "") or g_ss.short_name),
+                        pack_count=int(getattr(g_ss, "count", 0) or 0),
+                        is_group=True, add_count=5, source="group_pack",
+                    )
+            except Exception:
+                pass
+
+            # 2. Full-history search for `t.me/addstickers/` links (catches older/original packs from months ago!)
+            try:
+                link_names: list[tuple[str, int]] = []
+                async for m in client.iter_messages(cid, search="addstickers", limit=100):
+                    txt = str(getattr(m, "raw_text", "") or getattr(m, "message", "") or "")
+                    for lm in re.finditer(r"addstickers/([a-zA-Z0-9_]{3,64})", txt, re.I):
+                        link_names.append((lm.group(1), int(m.id)))
+                uniq_links: dict[str, int] = {}
+                for sn_l, mid_l in link_names:
+                    uniq_links.setdefault(sn_l, mid_l)
+                await asyncio.gather(
+                    *(_resolve_by_short_name(sn_l, mid_l, src="addstickers_link") for sn_l, mid_l in list(uniq_links.items())[:35]),
+                    return_exceptions=True,
+                )
+            except Exception as e:
+                log.debug("discover addstickers search skipped: %s", e)
+
+            # 3. Query-anchored Telegram history search + ±5 neighborhood stickers!
+            search_seeds: list[str] = []
+            for cand_q in [query.strip(), *re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{3,}", f"{query} {on_image_text}")]:
+                cl = cand_q.strip()
+                if cl and cl.lower() not in {s.lower() for s in search_seeds} and cl.lower() not in (
+                    "привет", "можно", "просто", "стикер", "стикеры", "найди", "картинка", "текст", "реф",
+                ):
+                    search_seeds.append(cl)
+                if len(search_seeds) >= 3:
+                    break
+            anchor_mids: list[int] = []
+            for sq in search_seeds:
+                try:
+                    async for m in client.iter_messages(cid, search=sq, limit=25):
+                        await _extract_from_msg(m, query_near=True, src="query_search")
+                        if len(anchor_mids) < 10:
+                            anchor_mids.append(int(m.id))
+                except Exception:
+                    continue
+            # Inspect ±5 neighborhood around top query anchor hits to catch stickers posted right next to them!
+            if anchor_mids:
+                neigh_ids: set[int] = set()
+                for am in anchor_mids[:8]:
+                    for d in range(-5, 6):
+                        if am + d > 0:
+                            neigh_ids.add(am + d)
+                try:
+                    n_msgs = await client.get_messages(cid, ids=sorted(neigh_ids)[:80])
+                    for nm in (n_msgs or []):
+                        if nm is not None:
+                            await _extract_from_msg(nm, query_near=True, src="query_neighbor")
+                except Exception:
+                    pass
+
+            # 4. Recent sticker messages in chat
+            try:
+                pending_id_res: dict[int, tuple[int, int]] = {}
+                async for m in client.iter_messages(cid, limit=max(100, min(1500, int(scan_recent)))):
+                    doc = getattr(getattr(m, "media", None), "document", None)
+                    if not doc:
+                        continue
+                    st_attr = next((a for a in (doc.attributes or []) if isinstance(a, DocumentAttributeSticker)), None)
+                    if not st_attr:
+                        continue
+                    ss = getattr(st_attr, "stickerset", None)
+                    sid = int(getattr(ss, "id", 0) or 0)
+                    shash = int(getattr(ss, "access_hash", 0) or 0)
+                    sname = str(getattr(ss, "short_name", "") or "")
+                    if sname:
+                        _register(sname, sample_msg_id=int(m.id), add_count=1, source="recent")
+                    elif sid and shash:
+                        if sid in seen_sid_to_sname:
+                            sn_c = seen_sid_to_sname[sid]
+                            if not sn_c.startswith("id_"):
+                                _register(sn_c, sample_msg_id=int(m.id), add_count=1, source="recent")
+                        elif sid not in pending_id_res and len(pending_id_res) < 28:
+                            pending_id_res[sid] = (shash, int(m.id))
+                if pending_id_res:
+                    await asyncio.gather(
+                        *(_resolve_by_id(sid, shash, mid, src="recent") for sid, (shash, mid) in pending_id_res.items()),
+                        return_exceptions=True,
+                    )
+            except Exception as e:
+                log.debug("discover recent stickers skipped: %s", e)
+
+        # 5. Also include approved local stickers table packs matching query
+        try:
+            if self.db is not None and self.db.conn is not None:
+                cur_s = await self.db.conn.execute(
+                    "SELECT pack_short, pack_title, COUNT(*) AS cnt FROM stickers WHERE pack_short != '' GROUP BY pack_short"
+                )
+                for sr in await cur_s.fetchall():
+                    _register(str(sr["pack_short"]), title=str(sr["pack_title"] or sr["pack_short"]),
+                              pack_count=int(sr["cnt"] or 0), source="local_stickers")
+        except Exception:
+            pass
+
+        # Score relevance: direct query/translit match in short_name/title ALWAYS dominates!
+        for ent in packs.values():
+            hay = _norm_txt(f"{ent['short_name']} {ent['title']} {ru_to_lat(ent['title'])}")
+            rel = 0
+            matched_toks: list[str] = []
+            for t in q_tokens:
+                if len(t) >= 3 and t in hay:
+                    rel += 100
+                    matched_toks.append(t)
+            if ent.get("query_near"):
+                rel += 45
+            if ent.get("is_group_pack"):
+                rel += 20
+            rel += min(25, int(ent.get("count_in_chat") or 0) * 2)
+            ent["relevance_score"] = rel
+            ent["matched_tokens"] = matched_toks[:5]
+
+        ranked = sorted(
+            packs.values(),
+            key=lambda x: (-int(x["relevance_score"]), -int(x["count_in_chat"]), x["short_name"]),
+        )
+        return ranked[:max_packs]
+
+    async def download_sticker_pack_cached(
+        self,
+        client: Any,
+        short_name: str,
+        *,
+        cache_root: Path,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Download ALL stickers of a Telegram pack (up to `limit`, default 200) into a persistent
+        symlink-safe cache directory `<cache_root>/<safe_short_name>/` with deterministic `manifest.json`."""
+        sname = re.sub(r"[^a-zA-Z0-9_]", "", (short_name or "").strip())
+        if not sname or client is None:
+            return {"ok": False, "error": "Нужен short_name стикерпака"}
+        lim = max(1, min(200, int(limit or 200)))
+        cache_root.mkdir(parents=True, exist_ok=True)
+        root_real = cache_root.resolve()
+        dest_dir = root_real / sname[:64]
+        if dest_dir.is_symlink():
+            return {"ok": False, "error": "Refused symlink cache directory"}
+        dest_dir.mkdir(parents=False, exist_ok=True)
+        if dest_dir.resolve().parent != root_real:
+            return {"ok": False, "error": "Cache path escapes root"}
+
+        from telethon.tl.functions.messages import GetStickerSetRequest
+        from telethon.tl.types import DocumentAttributeSticker, InputStickerSetShortName
+
+        try:
+            res_ss = await client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sname), hash=0))
+        except Exception as e:
+            return {"ok": False, "error": f"Не удалось загрузить стикерпак '{sname}': {e}"}
+
+        dir_fd = os.open(str(dest_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        sem_dl = asyncio.Semaphore(10)
+
+        def _safe_write(rel_name: str, payload: bytes) -> bool:
+            try:
+                fd = os.open(
+                    rel_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o644,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                st_f = os.stat(rel_name, dir_fd=dir_fd, follow_symlinks=False)
+                return not (dest_dir / rel_name).is_symlink() and st_f.st_size > 0
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True
+
+        async def _dl_one(idx_d: int, doc: Any) -> Optional[dict[str, Any]]:
+            mime = str(getattr(doc, "mime_type", "") or "").lower()
+            alt = ""
+            for a in (getattr(doc, "attributes", None) or []):
+                if isinstance(a, DocumentAttributeSticker):
+                    alt = str(getattr(a, "alt", "") or "")
+            ext = "webp" if "webp" in mime else ("png" if "png" in mime else "webp")
+            fname = f"st_{idx_d:03d}_{doc.id}.{ext}"
+            fpath = dest_dir / fname
+            try:
+                already_ok = False
+                try:
+                    st_e = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
+                    if st_e.st_size > 0 and not fpath.is_symlink():
+                        already_ok = True
+                except FileNotFoundError:
+                    pass
+                if not already_ok:
+                    async with sem_dl:
+                        if "webp" in mime or "png" in mime or "jpeg" in mime:
+                            raw = await client.download_media(doc, file=bytes)
+                        else:
+                            thumbs = getattr(doc, "thumbs", None) or []
+                            raw = await client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
+                    if raw:
+                        already_ok = _safe_write(fname, raw)
+                if already_ok:
+                    return {
+                        "index": idx_d,
+                        "doc_id": int(doc.id),
+                        "emoji": alt,
+                        "mime": mime,
+                        "filename": fname,
+                        "abs_path": str(fpath),
+                    }
+            except Exception:
+                return None
+            return None
+
+        try:
+            docs = list(getattr(res_ss, "documents", None) or [])[:lim]
+            raw_items = await asyncio.gather(*(_dl_one(idx, doc) for idx, doc in enumerate(docs, 1)))
+        finally:
+            os.close(dir_fd)
+
+        items_out = sorted([x for x in raw_items if x is not None], key=lambda x: int(x["index"]))
+        title = str(getattr(res_ss.set, "title", "") or sname)
+        total = int(getattr(res_ss.set, "count", len(items_out)) or len(items_out))
+        try:
+            (dest_dir / "manifest.json").write_text(
+                json.dumps({"short_name": sname, "title": title, "total_in_pack": total, "stickers": items_out}, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "short_name": sname,
+            "title": title,
+            "total_in_pack": total,
+            "downloaded": len(items_out),
+            "cache_dir": str(dest_dir),
+            "stickers": items_out,
+        }
+
+    async def deep_visual_search(
+        self,
+        *,
+        client: Any,
+        chat_id: int,
+        query: str,
+        on_image_text: str = "",
+        media_kind: str = "all",
+        explicit_packs: Sequence[str] = (),
+        workspace_dir: Optional[Path] = None,
+        cache_root: Optional[Path] = None,
+        vision_model: Optional[str] = None,
+        max_packs: int = 4,
+        max_total_stickers: int = 240,
+        art_pipeline: Any = None,
+        local_pack_items: Optional[list[dict[str, Any]]] = None,
+        extra_media_candidates: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """One-call multi-pack + chat-photo parallel Vision contact-sheet search & multi-variant pixel judge!
+
+        Never stops at the first match: scans ALL sheets across ALL relevant packs (e.g. both newer and
+        more original sticker packs/variants), caches discovered bubble text in `media_ocr_index`,
+        rejects caption-only decoys as `CAPTION_ONLY_TRAP`, runs a final high-res comparison judge,
+        and copies all verified matches deterministically into `<workspace_dir>/found_refs/`.
+        """
+        t0 = time.monotonic()
+        await self._ensure_schema()
+        cid = int(chat_id)
+        q = (query or "").strip()
+        on_txt = (on_image_text or "").strip()
+        want_stickers = media_kind in ("all", "sticker")
+        want_photos = media_kind in ("all", "photo")
+
+        if cache_root is None:
+            db_p = getattr(self.db, "path", None)
+            cache_root = (Path(db_p).parent / "sticker_packs") if db_p else Path("/tmp/slavik_sticker_packs")
+
+        scanned_packs: list[dict[str, Any]] = []
+        all_stickers: list[dict[str, Any]] = []  # each: pack_short, pack_title, index, doc_id, abs_path, bytes?
+        photo_cands: list[dict[str, Any]] = list(extra_media_candidates or [])
+
+        # 1. Discover & download ALL relevant sticker packs (full 1..200 each!)
+        if want_stickers:
+            if local_pack_items is not None:
+                all_stickers.extend(local_pack_items)
+            elif client is not None:
+                disc = await self.discover_chat_sticker_packs(
+                    client, cid, query=q, on_image_text=on_txt, max_packs=24
+                )
+                chosen_names: list[str] = []
+                for ep in explicit_packs:
+                    sn = re.sub(r"[^a-zA-Z0-9_]", "", str(ep or "").strip())
+                    if sn and sn not in chosen_names:
+                        chosen_names.append(sn)
+                # Always pick ALL packs with direct name/title match (>= 100) or query_near (>= 45),
+                # PLUS linked group pack / top community packs so stickers in general chat packs are never missed!
+                for p in disc:
+                    if len(chosen_names) >= max_packs:
+                        break
+                    sn = str(p["short_name"])
+                    if sn not in chosen_names and (
+                        int(p.get("relevance_score") or 0) >= 40
+                        or bool(p.get("is_group_pack"))
+                        or (len(chosen_names) < 3 and int(p.get("count_in_chat") or 0) >= 3)
+                        or not chosen_names
+                    ):
+                        chosen_names.append(sn)
+                if not chosen_names and disc:
+                    chosen_names.append(str(disc[0]["short_name"]))
+
+                dl_res = await asyncio.gather(
+                    *(
+                        self.download_sticker_pack_cached(client, sn, cache_root=cache_root, limit=200)
+                        for sn in chosen_names[:max_packs]
+                    ),
+                    return_exceptions=True,
+                )
+                for dr in dl_res:
+                    if isinstance(dr, BaseException) or not isinstance(dr, dict) or not dr.get("ok"):
+                        continue
+                    scanned_packs.append({
+                        "short_name": dr["short_name"],
+                        "title": dr["title"],
+                        "total_in_pack": dr["total_in_pack"],
+                        "downloaded": dr["downloaded"],
+                    })
+                    for st in (dr.get("stickers") or []):
+                        if len(all_stickers) >= max_total_stickers:
+                            break
+                        all_stickers.append({
+                            "pack_short": dr["short_name"],
+                            "pack_title": dr["title"],
+                            "index": int(st["index"]),
+                            "doc_id": int(st["doc_id"]),
+                            "emoji": st.get("emoji", ""),
+                            "abs_path": st["abs_path"],
+                            "filename": st["filename"],
+                        })
+
+        # 2. Also collect top chat photo/standalone-sticker candidates (catches BOTH real photos AND caption-only decoys!)
+        if want_photos and client is not None and not extra_media_candidates:
+            seen_mids: set[int] = set()
+            cand_msgs: list[tuple[int, str]] = []
+            if art_pipeline is not None:
+                try:
+                    vhits = await art_pipeline.find_chat_visual_refs(
+                        client, cid, q or on_txt, media_kind="all", limit=4, download=False, min_prob=0.30
+                    )
+                    for h in vhits:
+                        mid_h = int(h.get("msg_id") or 0)
+                        if mid_h > 0 and mid_h not in seen_mids:
+                            seen_mids.add(mid_h)
+                            cand_msgs.append((mid_h, str(h.get("label") or "")))
+                except Exception:
+                    pass
+            # Also search TG directly for `on_image_text` to explicitly catch caption-only traps or standalone stickers!
+            if on_txt:
+                try:
+                    search_phrase = " ".join(re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{2,}", on_txt)[:4])
+                    if search_phrase:
+                        async for m in client.iter_messages(cid, search=search_phrase, limit=12):
+                            if m and m.media and int(m.id) not in seen_mids:
+                                seen_mids.add(int(m.id))
+                                cand_msgs.append((int(m.id), str(getattr(m, "raw_text", "") or "")[:200]))
+                                if len(cand_msgs) >= 6:
+                                    break
+                except Exception:
+                    pass
+            if cand_msgs:
+                try:
+                    tg_m = await client.get_messages(cid, ids=[mid for mid, _ in cand_msgs[:5]])
+                    for (mid_c, lbl_c), m_obj in zip(cand_msgs[:5], tg_m or []):
+                        if not m_obj or not getattr(m_obj, "media", None):
+                            continue
+                        raw_b = await client.download_media(m_obj, file=bytes)
+                        if raw_b and len(raw_b) >= 512:
+                            photo_cands.append({
+                                "source_kind": "msg",
+                                "msg_id": mid_c,
+                                "label": f"chat_msg #{mid_c}",
+                                "caption_text": str(getattr(m_obj, "raw_text", "") or lbl_c)[:300],
+                                "bytes": raw_b,
+                            })
+                except Exception:
+                    pass
+
+        # 3. Parallel Vision Contact-Sheet Sweep across ALL downloaded stickers (20 tiles/sheet, NEVER stop at first match!)
+        sheet_hits: list[dict[str, Any]] = []
+        if all_stickers and self.llm is not None and hasattr(self.llm, "vision_describe"):
+            sem_v = asyncio.Semaphore(5)
+            batch_size = 20
+            batches = [all_stickers[i : i + batch_size] for i in range(0, len(all_stickers), batch_size)]
+
+            async def _scan_sheet(batch_idx: int, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                blobs: list[bytes] = []
+                valid_batch: list[dict[str, Any]] = []
+                for st in batch:
+                    raw = st.get("bytes")
+                    if raw is None and st.get("abs_path") and Path(st["abs_path"]).is_file():
+                        try:
+                            raw = Path(st["abs_path"]).read_bytes()
+                        except Exception:
+                            raw = None
+                    if raw:
+                        blobs.append(raw)
+                        valid_batch.append({**st, "_bytes": raw})
+                if not blobs:
+                    return []
+                sheet_bytes, valid_nums = build_contact_sheet_bytes(
+                    blobs, cols=4, thumb_size=280, max_tiles=20, start_index=1, quality=88
+                )
+                if not sheet_bytes:
+                    return []
+                if on_txt:
+                    sprompt = (
+                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами [1]..[{len(valid_nums)}].\n"
+                        f"ЗАДАЧА: найди ВСЕ тайлы, у которых ПРЯМО НА КАРТИНКЕ (в облачке/надписи) есть текст, совпадающий, близкий или содержащий ключевые слова фразы: «{on_txt}»"
+                        + (f" (персонаж/тема: «{q}»)" if q else "")
+                        + ".\n"
+                        "КРИТИЧЕСКИ ВАЖНО:\n"
+                        "- НЕ останавливайся на первом совпадении! Если на листе 2 или больше похожих/одинаковых стикеров с этой фразой — верни ВСЕ!\n"
+                        "- Включай exact (точная/почти точная фраза) и close (очень близкое приветствие/вариант), НЕ включай совершенно посторонние фразы.\n"
+                        "- Верни СТРОГО валидный JSON-массив (или [] если на этом листе совпадений нет):\n"
+                        '[{"tile": 1, "match_strength": "exact"|"close", "visible_text": "дословный текст на стикере", "style_note": "стиль/поза/детали"}].'
+                    )
+                else:
+                    sprompt = (
+                        f"Перед тобой контакт-лист из {len(valid_nums)} стикеров с номерами [1]..[{len(valid_nums)}].\n"
+                        f"ЗАДАЧА: найди ВСЕ тайлы, которые лучше всего подходят под визуальный запрос: «{q}».\n"
+                        "НЕ останавливайся на первом совпадении — верни до 4 лучших вариантов!\n"
+                        'Верни СТРОГО валидный JSON-массив (или []): [{"tile": 1, "match_strength": "exact"|"close", "visible_text": "текст если есть", "style_note": "стиль/поза/детали"}].'
+                    )
+                async with sem_v:
+                    ans = await self.llm.vision_describe(
+                        sheet_bytes, mime_type="image/jpeg", prompt=sprompt, model=vision_model
+                    )
+                m = re.search(r"\[[\s\S]*\]", str(ans or ""))
+                if not m:
+                    return []
+                try:
+                    arr = json.loads(m.group(0))
+                except Exception:
+                    return []
+                out_b: list[dict[str, Any]] = []
+                if isinstance(arr, list):
+                    for item in arr:
+                        if not isinstance(item, dict):
+                            continue
+                        tnum = int(item.get("tile") or 0)
+                        if 1 <= tnum <= len(valid_batch):
+                            st_m = valid_batch[tnum - 1]
+                            vtxt = str(item.get("visible_text") or "").strip()
+                            snote = str(item.get("style_note") or "").strip()
+                            strength = str(item.get("match_strength") or "close").strip().lower()
+                            out_b.append({
+                                "source_kind": "sticker_pack",
+                                "pack_short": st_m["pack_short"],
+                                "pack_title": st_m.get("pack_title", st_m["pack_short"]),
+                                "sticker_index": int(st_m["index"]),
+                                "doc_id": int(st_m["doc_id"]),
+                                "abs_path": st_m.get("abs_path", ""),
+                                "filename": st_m.get("filename", ""),
+                                "label": f"pack:{st_m['pack_short']} #{st_m['index']} (doc_id={st_m['doc_id']})",
+                                "visible_text_hint": vtxt,
+                                "style_note_hint": snote,
+                                "match_strength": strength,
+                                "ocr_text": vtxt,
+                                "bytes": st_m["_bytes"],
+                            })
+                return out_b
+
+            sheet_results = await asyncio.gather(
+                *(_scan_sheet(i, b) for i, b in enumerate(batches)),
+                return_exceptions=True,
+            )
+            for sr in sheet_results:
+                if isinstance(sr, list):
+                    sheet_hits.extend(sr)
+        elif all_stickers:
+            # Offline/unit-test deterministic fallback when no Vision LLM attached
+            for st in all_stickers:
+                ocr_h = str(st.get("ocr_text") or "")
+                if on_txt and _text_overlap_ratio(on_txt, ocr_h) >= 0.5:
+                    raw = st.get("bytes") or (Path(st["abs_path"]).read_bytes() if st.get("abs_path") and Path(st["abs_path"]).is_file() else b"")
+                    if raw:
+                        sheet_hits.append({
+                            "source_kind": "sticker_pack",
+                            "pack_short": st["pack_short"],
+                            "pack_title": st.get("pack_title", st["pack_short"]),
+                            "sticker_index": int(st["index"]),
+                            "doc_id": int(st["doc_id"]),
+                            "abs_path": st.get("abs_path", ""),
+                            "filename": st.get("filename", ""),
+                            "label": f"pack:{st['pack_short']} #{st['index']} (doc_id={st['doc_id']})",
+                            "visible_text_hint": ocr_h,
+                            "match_strength": "exact",
+                            "ocr_text": ocr_h,
+                            "bytes": raw,
+                        })
+
+        # Index discovered sticker bubble texts into `media_ocr_index` for instant future lookups!
+        for sh in sheet_hits:
+            if sh.get("visible_text_hint") and sh.get("doc_id"):
+                try:
+                    await self.index_media_record(
+                        chat_id=cid,
+                        source_kind="sticker_pack",
+                        source_ref=f"{sh['pack_short']}:{sh['doc_id']}",
+                        media_kind="sticker",
+                        file_path=str(sh.get("abs_path") or ""),
+                        ocr_text=str(sh.get("visible_text_hint") or ""),
+                        visual_desc=str(sh.get("style_note_hint") or ""),
+                    )
+                except Exception:
+                    pass
+
+        # 4. Build deduplicated finalist list (ALL exact sticker hits + close hits + chat photos/decoys) for High-Res Judge!
+        sheet_hits.sort(
+            key=lambda x: (
+                0 if x.get("match_strength") == "exact" else 1,
+                -_text_overlap_ratio(on_txt or q, str(x.get("visible_text_hint") or "")),
+                int(x.get("sticker_index") or 0),
+            )
+        )
+        finalists: list[dict[str, Any]] = []
+        seen_hashes: set[str] = set()
+        for cand in sheet_hits[:6] + photo_cands[:3]:
+            raw = cand.get("bytes") or b""
+            if not raw:
+                continue
+            h_sha = hashlib.sha256(raw).hexdigest()[:16]
+            if h_sha in seen_hashes:
+                continue
+            seen_hashes.add(h_sha)
+            finalists.append({**cand, "sha256_16": h_sha})
+            if len(finalists) >= 8:
+                break
+
+        judged = await self.judge_candidates_pixels(
+            candidates=finalists,
+            target_character=q,
+            required_on_image_text=on_txt,
+            model=vision_model,
+        )
+        exact_matches = list(judged.get("exact_matches") or [])
+        rejected = list(judged.get("rejected") or [])
+        sheet_bytes_final = judged.get("sheet_bytes") or b""
+
+        # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/`!
+        comparison_ws_path = ""
+        if workspace_dir is not None:
+            ws_real = workspace_dir.resolve()
+            out_dir = ws_real / "found_refs"
+            if not out_dir.is_symlink():
+                out_dir.mkdir(parents=False, exist_ok=True)
+                if out_dir.resolve().parent == ws_real:
+                    if sheet_bytes_final:
+                        comp_f = out_dir / "_comparison_sheet.jpg"
+                        if not comp_f.is_symlink():
+                            comp_f.write_bytes(sheet_bytes_final)
+                            comparison_ws_path = "/workspace/found_refs/_comparison_sheet.jpg"
+                    by_sha = {f["sha256_16"]: f.get("bytes") for f in finalists}
+                    for rank_i, em in enumerate(exact_matches, 1):
+                        raw_m = by_sha.get(em.get("sha256_16"))
+                        if not raw_m:
+                            continue
+                        if em.get("source_kind") == "sticker_pack":
+                            safe_pk = re.sub(r"[^a-zA-Z0-9_-]", "_", str(em.get("pack_short") or "pack"))[:28]
+                            fname = f"ref_{rank_i:02d}_{safe_pk}_st{int(em.get('sticker_index') or 0):03d}_{int(em.get('doc_id') or 0)}.webp"
+                        else:
+                            fname = f"ref_{rank_i:02d}_msg_{int(em.get('msg_id') or 0)}.jpg"
+                        dst_f = out_dir / fname
+                        if not dst_f.is_symlink():
+                            dst_f.write_bytes(raw_m)
+                            em["workspace_path"] = f"/workspace/found_refs/{fname}"
+
+        return {
+            "ok": True,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "scanned_packs": scanned_packs,
+            "stickers_scanned": len(all_stickers),
+            "photos_checked": len(photo_cands),
+            "exact_matches": exact_matches,
+            "rejected": rejected,
+            "caption_traps_caught": [r for r in rejected if r.get("verdict") == "CAPTION_ONLY_TRAP"],
+            "comparison_sheet_path": comparison_ws_path,
         }

@@ -255,49 +255,6 @@ class LivingEngine:
             lines.append("- Мелочи дня (упоминай только если в тему, не вываливай списком): " + "; ".join(dl["events"][:2]))
         return "\n".join(lines)
 
-    OPEN_LOOP_AUTO_TTL_SEC = 72 * 3600  # Only auto-surface open_loops newer than 72h without keyword match
-
-    # ---- Memory Palace Retrieval ----
-    async def recall_palace(self, chat_id: int, incoming_text: str, limit: int = 5, thread_id: int = 0) -> list[dict[str, Any]]:
-        kws = extract_keywords(incoming_text, limit=10)
-        rows = await self.db.list_palace_drawers(chat_id=chat_id, limit=250, thread_id=thread_id)
-        if not rows:
-            return []
-        now_ts = time.time()
-        scored: list[tuple[float, dict[str, Any]]] = []
-        kw_pairs = [(k, _kw_stem(k)) for k in kws]
-        for r in rows:
-            hay = f"{r['hall']} {r['room']} {r['quote']} {r['keywords']}".lower().replace("ё", "е")
-            overlap = sum(1 for k, st in kw_pairs if (k in hay or (len(st) >= 4 and st in hay)))
-            sal = float(r.get("salience") or 5)
-            is_open_loop = (r.get("hall") == "open_loops")
-            created_at = float(r.get("created_at") or 0.0)
-            fresh_loop = is_open_loop and (created_at <= 0.0 or (now_ts - created_at) <= self.OPEN_LOOP_AUTO_TTL_SEC)
-            # Only fresh open_loops (<= 72h) get a gentle auto-surface boost; older ones surface only on keyword hit
-            loop_bonus = 2.0 if fresh_loop else 0.0
-            score = overlap * 3.5 + sal * 0.4 + loop_bonus
-            if overlap > 0 or fresh_loop:
-                scored.append((score, r))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        out: list[dict[str, Any]] = []
-        seen_quotes: set[str] = set()
-        unrelated_loops = 0
-        for _, r in scored:
-            qkey = re.sub(r"\W+", " ", str(r.get("quote") or "").lower()).strip()
-            if qkey in seen_quotes:
-                continue  # legacy duplicates in the DB must not eat the context budget
-            hay = f"{r['hall']} {r['room']} {r['quote']} {r['keywords']}".lower().replace("ё", "е")
-            if not any((k in hay or (len(st) >= 4 and st in hay)) for k, st in kw_pairs):
-                # Unrelated open loops are background only: cap them so they don't crowd out real recall
-                if unrelated_loops >= 2:
-                    continue
-                unrelated_loops += 1
-            seen_quotes.add(qkey)
-            out.append(r)
-            if len(out) >= limit:
-                break
-        return out
-
     # ---- Reaction Categorization ----
     def classify_reaction(self, emoji: str) -> tuple[str, int, int]:
         """Return (category, rapport_delta, annoyance_delta)."""

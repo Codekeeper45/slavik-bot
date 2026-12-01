@@ -226,17 +226,22 @@ async def test_c1_db_isolation_and_h4_budgets() -> None:
             c_b = await db.upsert_chat(-1002, title="Group B")
             assert int(c_a["cross_chat_visible"]) == 0 and int(c_b["cross_chat_visible"]) == 0
 
-            # C1: DM vs Group A vs Group B dossier facts isolation
+            # C1: DM vs Group A vs Group B unified memory isolation
+            from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
             await db.save_message(-1001, 1, 101, "Alice", "alice_u", None, "привет мафия")
             await db.save_message(-1002, 2, 202, "Bob", "bob_u", None, "секрет боба")
-            await db.save_dossier_facts(101, ["личный секрет из ЛС про Марс"], "Alice", "alice_u", chat_id=101)
-            await db.save_dossier_facts(101, ["любит мафию в группе А"], "Alice", "alice_u", chat_id=-1001)
-            await db.save_dossier_facts(202, ["тайна группы Б"], "Bob", "bob_u", chat_id=-1002)
+            await eng.upsert_memory_item(chat_id=101, family="atomic", kind="fact", subject_user_id=101, statement="личный секрет из ЛС про Марс", authority_tier=int(AuthorityTier.ADMIN_POLICY))
+            await eng.upsert_memory_item(chat_id=-1001, family="atomic", kind="fact", subject_user_id=101, statement="любит мафию в группе А", authority_tier=int(AuthorityTier.ADMIN_POLICY))
+            await eng.upsert_memory_item(chat_id=-1002, family="atomic", kind="fact", subject_user_id=202, statement="тайна группы Б", authority_tier=int(AuthorityTier.ADMIN_POLICY))
 
-            assert await db.search_dossiers("Марс", chat_id=-1001) == [], "DM fact leaked into Group A!"
-            assert await db.search_dossiers("тайна", chat_id=-1001) == [], "Group B fact leaked into Group A!"
-            hits_a = await db.search_dossiers("мафию", chat_id=-1001)
-            assert len(hits_a) == 1 and hits_a[0]["facts"] == ["любит мафию в группе А"]
+            s_mars = await eng.recall_system1(chat_id=-1001, query="Марс", sender_id=101)
+            assert s_mars.facts_situations == [], "DM fact leaked into Group A!"
+            s_bob = await eng.recall_system1(chat_id=-1001, query="тайна боба", sender_id=101)
+            assert s_bob.facts_situations == [], "Group B fact leaked into Group A!"
+            s_maf = await eng.recall_system1(chat_id=-1001, query="мафию", sender_id=101)
+            assert any("мафию" in x["statement"] for x in s_maf.facts_situations)
 
             # C1: list_lore_for_chat isolation
             await db.upsert_lore("g1", "Global Note", "", "global", "", "global")

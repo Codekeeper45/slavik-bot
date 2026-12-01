@@ -274,7 +274,7 @@ export async function renderPolicy(root, state) {
   // --- Jobs & Maintenance ---
   const jobsOut = el("div", { class: "code-box hidden" });
   const jobBtns = [
-    ["migrate_chat", "Migrate Legacy → Memory 3.0"],
+    ["consolidate_system2", "System 2 Consolidate & Dedup"],
     ["publish_snapshot", "Publish World Snapshot"],
     ["recompute_federation", "Recompute Cross-Chat Federation"],
     ["defrag_plan", "Defrag Plan (Dry-Run)"],
