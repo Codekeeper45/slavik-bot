@@ -309,6 +309,7 @@ class ArtPipeline:
         self.quotas = quotas
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
+        self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
         self.fandom_dir = settings.db_path.parent / "fandom"
         self.fandom_dir.mkdir(parents=True, exist_ok=True)
         self.vault_dir = settings.db_path.parent / "media_vault"
@@ -1057,7 +1058,36 @@ class ArtPipeline:
             )
         )
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._task_specs[task] = (
+            job,
+            {
+                "kind": "art",
+                "created_at": job.created_at,
+                "chat_id": int(chat_id),
+                "reply_to_msg_id": int(reply_to_msg_id or 0),
+                "user_id": int(user_id or 0),
+                "user_name": str(user_name or ""),
+                "raw_request": str(raw_request or ""),
+                "direct_prompt": str(direct_prompt or ""),
+                "participant_names": list(participant_names or []),
+                "include_sender_avatar": bool(include_sender_avatar),
+                "ref_msg_ids": list(ref_msg_ids or []),
+                "ref_media_ids": list(ref_media_ids or []),
+                "ref_urls": list(ref_urls or []),
+                "extra_ref_paths": [str(p) for p in (extra_ref_paths or [])],
+                "refs_planned": list(refs_planned or [])[:6],
+                "use_prompt_master": bool(use_prompt_master),
+                "as_sticker": bool(as_sticker),
+                "sticker_emoji": (sticker_emoji or "😎")[:4],
+                "thread_id": int(thread_id or 0),
+            },
+        )
+
+        def _cleanup_art_task(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            self._task_specs.pop(t, None)
+
+        task.add_done_callback(_cleanup_art_task)
         return job
 
     async def _run_job(
@@ -1400,6 +1430,10 @@ class ArtPipeline:
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 summary=f"[{job.job_id}] refs={job.refs_count} qa={job.qa_verdict or 'off'} | {job.raw_request[:110]}",
             )
+        except asyncio.CancelledError:
+            job.status = "interrupted"
+            job.finished_at = time.time()
+            raise
         except Exception as e:
             job.status = "failed"
             job.error = str(e)
@@ -1469,8 +1503,152 @@ class ArtPipeline:
             )
         )
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._task_specs[task] = (
+            job,
+            {
+                "kind": "sticker_sheet",
+                "created_at": job.created_at,
+                "chat_id": int(chat_id),
+                "reply_to_msg_id": int(reply_to_msg_id or 0),
+                "user_id": int(user_id or 0),
+                "user_name": str(user_name or ""),
+                "raw_request": str(raw_request or ""),
+                "count": int(n),
+                "emotions": list(emotions or []),
+                "participant_names": list(participant_names or []),
+                "include_sender_avatar": bool(include_sender_avatar),
+                "ref_msg_ids": list(ref_msg_ids or []),
+                "ref_media_ids": list(ref_media_ids or []),
+                "ref_urls": list(ref_urls or []),
+                "custom_pack_title": (custom_pack_title or "").strip()[:60],
+                "thread_id": int(thread_id or 0),
+            },
+        )
+
+        def _cleanup_sheet_task(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            self._task_specs.pop(t, None)
+
+        task.add_done_callback(_cleanup_sheet_task)
         return job
+
+    async def drain_active_jobs(self, timeout: float = 25.0) -> dict[str, int]:
+        """Gracefully wait for active art/sticker tasks before shutdown.
+        Any task still running after timeout is persisted to SQLite settings for clean auto-resume on next boot."""
+        active = [t for t in list(self._tasks) if not t.done()]
+        if not active:
+            return {"drained": 0, "persisted": 0}
+        log.info("Draining %d active art job(s) before shutdown (timeout=%.0fs)...", len(active), timeout)
+        done, pending = await asyncio.wait(active, timeout=max(0.0, float(timeout)))
+        persisted_specs: list[dict[str, Any]] = []
+        for t in pending:
+            entry = self._task_specs.get(t)
+            if entry:
+                job, spec = entry
+                job.status = "interrupted"
+                job.finished_at = time.time()
+                persisted_specs.append(spec)
+        if persisted_specs:
+            try:
+                await self.db.set_setting("pending_art_jobs", json.dumps(persisted_specs, ensure_ascii=False))
+                log.info("Persisted %d interrupted art job(s) for auto-resume on next start", len(persisted_specs))
+            except Exception as e:
+                log.warning("Failed to persist interrupted art jobs: %s", e)
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
+            except Exception:
+                pass
+        return {"drained": len(done), "persisted": len(persisted_specs)}
+
+    async def resume_interrupted_jobs(self, client: TelegramClient, max_age_sec: float = 600.0) -> int:
+        """Resume any art/sticker jobs that were interrupted by a service restart within max_age_sec."""
+        raw = ""
+        try:
+            raw = str(await self.db.get_setting("pending_art_jobs", "") or "").strip()
+        except Exception:
+            return 0
+        if not raw:
+            return 0
+        # Always clear immediately so a crash/bad payload can NEVER cause an infinite resume loop!
+        try:
+            await self.db.set_setting("pending_art_jobs", "")
+        except Exception:
+            pass
+        try:
+            specs = json.loads(raw)
+        except Exception:
+            return 0
+        if not isinstance(specs, list):
+            return 0
+        now = time.time()
+        resumed = 0
+        for sp in specs[:5]:
+            if not isinstance(sp, dict):
+                continue
+            created = float(sp.get("created_at") or 0.0)
+            if created and (now - created) > max_age_sec:
+                continue
+            cid = int(sp.get("chat_id") or 0)
+            if not cid:
+                continue
+            try:
+                chat = await self.db.get_chat(cid)
+            except Exception:
+                chat = None
+            if not chat or not chat.get("enabled") or not chat.get("allow_art", 1):
+                continue
+            try:
+                if sp.get("kind") == "sticker_sheet":
+                    self.spawn_sticker_pack_sheet(
+                        client=client,
+                        chat=chat,
+                        chat_id=cid,
+                        reply_to_msg_id=int(sp.get("reply_to_msg_id") or 0),
+                        user_id=int(sp.get("user_id") or 0),
+                        user_name=str(sp.get("user_name") or ""),
+                        raw_request=str(sp.get("raw_request") or ""),
+                        count=int(sp.get("count") or 4),
+                        emotions=list(sp.get("emotions") or []),
+                        participant_names=list(sp.get("participant_names") or []),
+                        include_sender_avatar=bool(sp.get("include_sender_avatar", False)),
+                        ref_msg_ids=[int(x) for x in (sp.get("ref_msg_ids") or []) if str(x).isdigit()],
+                        ref_media_ids=[int(x) for x in (sp.get("ref_media_ids") or []) if str(x).isdigit()],
+                        ref_urls=list(sp.get("ref_urls") or []),
+                        custom_pack_title=str(sp.get("custom_pack_title") or ""),
+                        thread_id=int(sp.get("thread_id") or 0),
+                    )
+                else:
+                    extra_paths = [Path(p) for p in (sp.get("extra_ref_paths") or []) if p and Path(p).is_file()]
+                    self.spawn_background_art(
+                        client=client,
+                        chat=chat,
+                        chat_id=cid,
+                        reply_to_msg_id=int(sp.get("reply_to_msg_id") or 0),
+                        user_id=int(sp.get("user_id") or 0),
+                        user_name=str(sp.get("user_name") or ""),
+                        raw_request=str(sp.get("raw_request") or ""),
+                        direct_prompt=str(sp.get("direct_prompt") or ""),
+                        participant_names=list(sp.get("participant_names") or []),
+                        include_sender_avatar=bool(sp.get("include_sender_avatar", False)),
+                        ref_msg_ids=[int(x) for x in (sp.get("ref_msg_ids") or []) if str(x).isdigit()],
+                        ref_media_ids=[int(x) for x in (sp.get("ref_media_ids") or []) if str(x).isdigit()],
+                        ref_urls=list(sp.get("ref_urls") or []),
+                        extra_ref_paths=extra_paths,
+                        refs_planned=list(sp.get("refs_planned") or []),
+                        use_prompt_master=bool(sp.get("use_prompt_master", True)),
+                        as_sticker=bool(sp.get("as_sticker", False)),
+                        sticker_emoji=str(sp.get("sticker_emoji") or "😎"),
+                        thread_id=int(sp.get("thread_id") or 0),
+                    )
+                resumed += 1
+            except Exception as e:
+                log.warning("Failed to resume interrupted art job chat=%s: %s", cid, e)
+        if resumed:
+            log.info("Resumed %d interrupted art job(s) after restart", resumed)
+        return resumed
 
     async def _run_sticker_sheet_job(
         self,
@@ -1755,6 +1933,10 @@ class ArtPipeline:
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 summary=f"[{job.job_id}] x{len(sliced_webps)} refs={job.refs_count} pack={pack_url or 'standalone'} | {raw_request[:90]}",
             )
+        except asyncio.CancelledError:
+            job.status = "interrupted"
+            job.finished_at = time.time()
+            raise
         except Exception as e:
             job.status = "failed"
             job.error = str(e)

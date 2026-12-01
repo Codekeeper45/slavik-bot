@@ -221,6 +221,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Объединяй многошаговые задачи в 1 скрипт Python: PIL/OpenCV(cv2.inpaint)/ImageMagick, OCR(tesseract-rus), PDF(fitz/reportlab), SVG/HTML->PNG(cairosvg/weasyprint), видео/GIF/аудио(ffmpeg/pydub), numpy/scipy/pandas/matplotlib/seaborn. "
                 "НИЧТО не шлётся в чат само (`show`/`save_image` — локально!); доставка — только явно через `send_photo`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
                 "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api('имя')`, `chat_*`, `download_chat_media`, `list_chat_sticker_packs`, `download_sticker_pack`, `generate_image`, `web_*`, `tavily.*`. "
+                "НЕ сканируй корень `/` через `glob('/**', recursive=True)` (90с таймаут!) — ищи только в `/workspace` и `/skills`. "
                 "НЕ для обычного текста! Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
             ),
             "parameters": {
@@ -313,6 +314,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
                     "pack_names": {"type": "array", "items": {"type": "string"}, "description": "Опционально short_name конкретных стикерпаков для скана."},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
+                    "prefer_canon": {"type": "boolean", "description": "true если просят официальный/каноничный вид персонажа, а не локальный чат-образ.", "default": False},
                     "limit": {"type": "integer", "default": 6},
                 },
                 "required": ["query"],
@@ -496,10 +498,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_update",
-            "description": "Кинуть короткую живую реплику в чат ПРЯМО ВО ВРЕМЯ долгой многошаговой задачи (до 3 раз за ход), чтобы люди видели прогресс: «ща пошарюсь по сети/разделам», «нашёл 1, 2, 3 — ща сравню», «погнали рисовать». НЕ заменяет финальный ответ!",
+            "description": (
+                "ОБЯЗАТЕЛЬНО вызывай на 1-м шаге (параллельно с первым инструментом!) на любой долгой/многошаговой задаче "
+                "(python_repl, глубокий поиск, рефы, ресёрч, обработка медиа, графики, код): кинь короткую, живую, прикольную "
+                "реплику в своём стиле — что именно ты сейчас пошёл делать (до 3 раз за ход). "
+                "НЕ роботское «Принял, работаю», а живо и с характером! НЕ заменяет финальный ответ."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"text": {"type": "string", "description": "Живая фраза ≤160 симв., напр. «Ща копну разделы и сеть, секунду»."}},
+                "properties": {"text": {"type": "string", "description": "Короткая живая фраза ≤160 симв. в стиле Славика: что пошёл делать."}},
                 "required": ["text"],
             },
         },
@@ -4701,7 +4708,8 @@ class ToolExecutor:
             # Check budget BEFORE sending, consume ONLY AFTER Telegram accepts the upload!
             self._check_media_send_budget()
             bio = io.BytesIO(data)
-            bio.name = _safe_fname(fp.name, "file.bin")
+            custom_fn = str(args.get("filename") or "").strip()
+            bio.name = _safe_fname(custom_fn or fp.name, "file.bin")
             act = "record-audio" if is_voice else ("photo" if method == "send_photo" else "document")
             try:
                 sent_id = await c.sender.send_file_safe(
@@ -6012,17 +6020,8 @@ class ToolExecutor:
         else:
             chat_v_name = chat_v
 
-        # Smart female voice fallback if user clearly asked for female/пикми voice and model omitted voice_id
-        _auto_fem = ""
-        _FEM_VOICES = {"kore", "aoede", "leda", "zephyr", "autonoe", "callirrhoe", "despina", "erinome", "gacrux", "laomedeia", "pulcherrima", "sulafat", "vindemiatrix"}
-        if not explicit_v and chat_v_name.lower() not in _FEM_VOICES:
-            _trig_style = f"{c.trigger_text or ''} {style or ''}".lower()
-            if re.search(r"(?:женск\w*|девушк\w*|девчонк\w*|девочк\w*|пикми|пикмух\w*|тянк\w*)", _trig_style):
-                _auto_fem = "Kore"
-                c.last_voice_id_in_turn = _auto_fem
-
         eff_style = (style or "").strip() or (saved_style if not explicit_v else "")
-        raw_voice = explicit_v or _auto_fem or chat_v_name or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
+        raw_voice = explicit_v or chat_v_name or p_voice or await c.db.get_setting("tts_voice", c.settings.default_tts_voice)
 
         if speakers and isinstance(speakers, list) and len(speakers) == 2 and c.llm.gemini_tts.available:
             prov = "gemini"
@@ -6588,10 +6587,6 @@ class ToolExecutor:
                 for ru in ref_urls:
                     refs_planned.append(f"веб-реф ({ru[:45]})")
                 as_sticker = bool(args.get("as_sticker", False))
-                if not as_sticker and c.chat.get("allow_stickers", 1):
-                    trig_low_st = (c.trigger_text or "").lower()
-                    if re.search(r"\b(?:стикер\w*|sticker\w*)\b", trig_low_st) and not re.search(r"\bне\s+стикер", trig_low_st):
-                        as_sticker = True
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 job = c.art.spawn_background_art(
                     client=c.client,
@@ -6702,7 +6697,7 @@ class ToolExecutor:
                 ent_lines: list[str] = []
                 if c.ref_engine is not None:
                     try:
-                        prefer_canon = bool(re.search(r"\b(?:канон|canon|официал)", q_ref, re.I))
+                        prefer_canon = bool(args.get("prefer_canon", False))
                         ent = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
                         if ent:
                             ent_lines.append(
@@ -6801,7 +6796,11 @@ class ToolExecutor:
                     return f"Визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = list(ent_lines)
                 for h in hits:
-                    id_tag = f"ref_media_ids=[{h['vault_id']}]" if h["source"] == "vault" else f"ref_msg_ids=[{h['msg_id']}]"
+                    id_tag = (
+                        f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!)"
+                        if h["source"] == "vault"
+                        else f"ref_msg_ids=[{h['msg_id']}]"
+                    )
                     lines.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
                 return wrap_untrusted("найденные визуальные референсы этого чата", "\n".join(lines))
 

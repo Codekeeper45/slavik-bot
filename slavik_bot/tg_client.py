@@ -329,6 +329,11 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("Startup cross-chat federation skipped: %s", e)
         await self._warm_active_channels()
+        try:
+            if self.client and self.authorized:
+                await self.art.resume_interrupted_jobs(self.client)
+        except Exception as e:
+            log.warning("Resume interrupted art jobs skipped: %s", e)
         if not getattr(self, "_pts_keepalive_started", False):
             self._pts_keepalive_started = True
             self._spawn_bg(self._channel_pts_keepalive())
@@ -370,7 +375,13 @@ class SlavikUserbot:
                 log.debug("pts keepalive error: %s", e)
 
     async def stop(self) -> None:
-        all_tasks = list(self._bg_tasks) + list(getattr(self.commands, "_auto_del_tasks", set())) + list(getattr(self.art, "_bg_tasks", set()))
+        # 1. Gracefully drain active art/sticker jobs while Telegram client & LLM are still live!
+        if hasattr(self.art, "drain_active_jobs"):
+            try:
+                await self.art.drain_active_jobs(timeout=25.0)
+            except Exception as e:
+                log.warning("Art drain on stop failed: %s", e)
+        all_tasks = list(self._bg_tasks) + list(getattr(self.commands, "_auto_del_tasks", set())) + list(getattr(self.art, "_tasks", set()))
         for t in all_tasks:
             t.cancel()
         if all_tasks:
@@ -1193,9 +1204,12 @@ class SlavikUserbot:
             return False
 
         low = (text or "").lower()
-        # Do NOT butt in when someone explicitly addresses another bot (e.g. "Мурка, как тебе Славик?")
-        if re.match(r"^\s*(?:мурк[аеиу]?|ня|@murka_hd)(?:[\s,:!?]|$)", low):
-            return False
+        # Do NOT butt in when someone explicitly starts a message with @mention of an ignored bot/user in DB
+        stripped = low.lstrip()
+        if stripped.startswith("@"):
+            first_tok = stripped.split(None, 1)[0].rstrip(",:!?.;")
+            if len(first_tok) >= 2 and await self.db.is_user_ignored(0, first_tok[1:]):
+                return False
 
         # Independent combinable reply triggers (all enabled modes work together)
         allow_mentions = bool(chat.get("allow_mentions", 1))
@@ -2161,14 +2175,8 @@ class SlavikUserbot:
                     break
         active_game = await self.games.get_active(chat_id)
         dl = await self.living.get_or_generate_daily_life()
-        raw_dl_hint = self.living.format_daily_life_hint(dl)
-        # Only inject daily_life_hint when user asks about life/mood OR Slavik hasn't already repeated it recently!
-        trig_low = (trigger_text or "").lower()
-        asks_life = bool(re.search(r"(как\s+(?:дела|сам|жизнь|день)|ч[её]\s+дела|чем\s+занят|живой|не\s+спишь|как\s+ты\b)", trig_low))
-        recent_bot_txt = " ".join((m.get("text") or "").lower() for m in recent[-18:] if m.get("is_bot"))
-        dl_words = [w for w in re.findall(r"[а-яё]{5,}", raw_dl_hint.lower()) if w not in ("сейчас", "настроение", "фоновые", "мелочи", "общий", "хочется")]
-        already_mentioned_life = bool(dl_words) and any(w[:5] in recent_bot_txt for w in dl_words[:10])
-        dl_hint = raw_dl_hint if (asks_life or not already_mentioned_life) else ""
+        # Always provide compact daily-life context and let the LLM decide naturally when it fits (zero keyword regex!)
+        dl_hint = self.living.format_daily_life_hint(dl)
 
         active_art_jobs = self.art.get_active_jobs(chat_id)
         raw_traces = await self.db.list_turn_traces(limit=25, chat_id=chat_id)
@@ -2437,6 +2445,8 @@ class SlavikUserbot:
 
         turn_t0 = time.monotonic()
         consec_dups = 0
+        progress_nudged = False
+        budget_time_nudged = False
         try:
             for step in range(MAX_TOOL_STEPS + 1):
                 last_step = (
@@ -2717,9 +2727,11 @@ class SlavikUserbot:
                         executed_results.append((prepared_calls[idx_p], out_s, raw_s, dur_ms, tc_ok))
                         idx_p += 1
 
-                for item, out_s, raw_s, dur_ms, tc_ok in executed_results:
+                step_tools_run: list[str] = []
+                for idx_res, (item, out_s, raw_s, dur_ms, tc_ok) in enumerate(executed_results):
                     tc = item["tc"]
                     fn = item["fn"]
+                    step_tools_run.append(fn)
                     raw_args = item["raw_args"]
                     if "уже выполнен в этом ходе" in out_s:
                         consec_dups += 1
@@ -2753,11 +2765,25 @@ class SlavikUserbot:
                         rk = f"res#{res_counter}"
                         tctx.tool_results[rk] = store_full
                         tool_msg_handles[msg_idx] = rk
-                    _rem_turn = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
-                    if fn == "python_repl" and _rem_turn > 0:
-                        out_s = out_s + f"\n[turn_meta: step={step + 1}/{MAX_TOOL_STEPS}, remaining_sec={int(_rem_turn)}]"
+                    if idx_res == len(executed_results) - 1:
+                        _elapsed_turn = time.monotonic() - turn_t0
+                        _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn
+                        _meta_suffix, progress_nudged, budget_time_nudged = self._build_step_turn_meta(
+                            step=step,
+                            step_tools=step_tools_run,
+                            elapsed_sec=_elapsed_turn,
+                            remaining_sec=_rem_turn,
+                            allow_progress_updates=bool(int(chat.get("allow_progress_updates", 1))),
+                            progress_sent=tctx.progress_sent_in_turn,
+                            sent_media=tctx.sent_media_in_turn,
+                            sent_texts=bool(tctx.sent_texts_in_turn),
+                            progress_nudged=progress_nudged,
+                            budget_time_nudged=budget_time_nudged,
+                        )
+                        if _meta_suffix:
+                            out_s = out_s + _meta_suffix
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
-                # v4.9: No robotic auto_heartbeat — Slavik decides naturally when to call chat_update.
+                # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
         except Exception as e:
             err_txt = str(e)[:300]
@@ -3105,6 +3131,63 @@ class SlavikUserbot:
                 p = p.replace(f"\x00Q{qi}\x00", qv)
             out_segs.append(p.strip())
         return " || ".join(out_segs) if out_segs else s
+
+    _HEAVY_PROGRESS_TOOLS = frozenset({
+        "python_repl", "web_research", "web_crawl", "web_map",
+        "find_chat_references", "video_to_meme", "generate_sticker_set",
+    })
+
+    @classmethod
+    def _build_step_turn_meta(
+        cls,
+        *,
+        step: int,
+        step_tools: list[str],
+        elapsed_sec: float,
+        remaining_sec: float,
+        allow_progress_updates: bool,
+        progress_sent: bool,
+        sent_media: bool,
+        sent_texts: bool,
+        progress_nudged: bool,
+        budget_time_nudged: bool,
+    ) -> tuple[str, bool, bool]:
+        """Return (meta_suffix, new_progress_nudged, new_budget_time_nudged) for the last tool output of a step."""
+        notes: list[str] = []
+        used_py = "python_repl" in step_tools
+        used_art = "generate_art" in step_tools
+        if used_py and remaining_sec > 0:
+            notes.append(f"step={step + 1}/{MAX_TOOL_STEPS}, remaining_sec={int(remaining_sec)}")
+
+        if step + 1 in (12, 18, 24):
+            notes.append(
+                f"уже шаг {step + 1}/{MAX_TOOL_STEPS} — не мельчи, объединяй оставшееся в 1 скрипт и выходи на итоговый ответ"
+            )
+        elif not budget_time_nudged and remaining_sec <= 75 and step >= 2:
+            budget_time_nudged = True
+            notes.append(
+                f"осталось ~{int(max(1, remaining_sec))}с до лимита хода — сворачивай промежуточные пробы и выдавай результат"
+            )
+
+        if (
+            allow_progress_updates
+            and not progress_sent
+            and not sent_media
+            and not sent_texts
+            and not used_art
+            and not progress_nudged
+        ):
+            used_heavy = bool(cls._HEAVY_PROGRESS_TOOLS.intersection(step_tools))
+            if (step == 0 and (used_heavy or elapsed_sec >= 5.0)) or step >= 1:
+                progress_nudged = True
+                notes.append(
+                    "ты уже ушёл в долгую задачу, но в чат ещё не отписал — прямо сейчас вызови chat_update "
+                    "с короткой живой прикольной фразой в своём стиле (что именно делаешь) и продолжай задачу"
+                )
+
+        if not notes:
+            return "", progress_nudged, budget_time_nudged
+        return "\n[turn_meta: " + " | ".join(notes) + "]", progress_nudged, budget_time_nudged
 
     @classmethod
     def _should_suppress_post_reply(
