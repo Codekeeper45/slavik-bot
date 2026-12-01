@@ -1,0 +1,60 @@
+FROM slavik-sandbox:latest
+USER root
+
+# Full general-purpose visual, OCR, typography, document, SVG, HTML->PNG & audio harness
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tesseract-ocr \
+        tesseract-ocr-rus \
+        tesseract-ocr-eng \
+        imagemagick \
+        poppler-utils \
+        librsvg2-bin \
+        gifsicle \
+        optipng \
+        pngquant \
+        fontconfig \
+        fonts-liberation \
+        fonts-dejavu-core \
+        fonts-noto-core \
+        fonts-crosextra-caladea \
+        fonts-crosextra-carlito \
+        fonts-paratype \
+        fonts-roboto \
+        libpango-1.0-0 \
+        libpangocairo-1.0-0 \
+        libcairo2 \
+        libgdk-pixbuf-2.0-0 \
+        libffi-dev \
+        shared-mime-info \
+        ca-certificates \
+        curl \
+    && (apt-get install -y --no-install-recommends fonts-inter || true) \
+    && mkdir -p /usr/share/fonts/truetype/custom \
+    && (curl -fsSL "https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf" -o /usr/share/fonts/truetype/custom/Anton-Regular.ttf || true) \
+    && (curl -fsSL "https://github.com/google/fonts/raw/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" -o /usr/share/fonts/truetype/custom/Montserrat-Variable.ttf || true) \
+    && fc-cache -fv \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ensure ImageMagick allows PDF/PNG/WEBP/SVG processing inside isolated --network none sandbox
+RUN if [ -f /etc/ImageMagick-7/policy.xml ]; then \
+      sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' /etc/ImageMagick-7/policy.xml || true; \
+    elif [ -f /etc/ImageMagick-6/policy.xml ]; then \
+      sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' /etc/ImageMagick-6/policy.xml || true; \
+    fi
+
+# Computer Vision, OCR, PDF, SVG, HTML->PNG, Audio & Science packages
+RUN pip install --no-cache-dir \
+        opencv-python-headless \
+        scipy \
+        scikit-image \
+        pytesseract \
+        pymupdf \
+        cairosvg \
+        reportlab \
+        weasyprint \
+        pydub \
+        soundfile \
+        seaborn
+
+USER sandbox
+WORKDIR /workspace

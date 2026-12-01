@@ -43,6 +43,17 @@ from .art_pipeline import ArtPipeline
 from .burst_sender import AntiBanSender, PartialSendError, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from .config import Settings
 from .db import Database
+from .harness import (
+    BeforeToolRegistry,
+    ToolOutcome,
+    TurnLedger,
+    begin_call_scratch,
+    default_before_tool_registry,
+    end_call_scratch,
+    record_call_effect,
+    set_call_ok,
+    set_call_raw_out,
+)
 from .media_utils import download_best_visual, is_animated_video_msg, sniff_image_mime
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
@@ -206,14 +217,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "Постоянная изолированная IPython-песочница (/workspace, переменные и файлы сохраняются между вызовами). "
-                "Используй для нестандартных, аналитических, графических (Pillow/matplotlib/qrcode/ffmpeg), математических (sympy/numpy) или многошаговых задач. "
-                "НЕ вызывай для обычного текстового ответа/приветствия! "
-                "Внутри доступны глобальные функции SDK для ЭТОГО чата: chat_topics/chat_oldest/chat_recent/chat_history_by_date/chat_search/chat_context/chat_members/chat_admins/find_chat_references (поддерживают topic_ids=[...]|'all' для разделов сверхгрупп!), "
-                "download_chat_media/download_avatar/fetch_file, generate_image/vision/llm/transcribe_audio, "
-                "make_sticker_webp/video_to_gif/show/send_photo/send_album/send_file/send_sticker_file/send_poll/send_dice/reply_to_message/send_voice, "
-                "web_search/web_extract/web_crawl/web_map/tavily_api/tavily.*/pinterest_search/pinterest_board/fetch_url, clean_plot_label/read_skill/list_skills/help_api. "
-                "Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE='/workspace', FONT_BOLD. Лимит: до 4 отправок медиа за ход."
+                "Постоянная изолированная IPython-песочница (/workspace, 1024 МБ RAM, 2 CPU, файлы/переменные сохраняются). "
+                "Объединяй многошаговые задачи в 1 скрипт Python: PIL/OpenCV(cv2.inpaint)/ImageMagick, OCR(tesseract-rus), PDF(fitz/reportlab), SVG/HTML->PNG(cairosvg/weasyprint), видео/GIF/аудио(ffmpeg/pydub), numpy/scipy/pandas/matplotlib/seaborn. "
+                "НИЧТО не шлётся в чат само (`show`/`save_image` — локально!); доставка — только явно через `send_photo`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
+                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api('имя')`, `chat_*`, `download_chat_media`, `list_chat_sticker_packs`, `download_sticker_pack`, `generate_image`, `web_*`, `tavily.*`. "
+                "НЕ для обычного текста! Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
             ),
             "parameters": {
                 "type": "object",
@@ -246,10 +254,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "Фоновая генерация арта/мема ИЛИ 1 стикера (as_sticker=true → 512x512 WebP + автозаливка в пак). "
-                "ДО вызова: бери ref_media_ids из МЕДИА-СЕЙФА чата, если персонаж уже сохранён; для локального стиля — find_chat_references; "
-                "для известных аниме/игр — 1 быстрый pinterest/web_image_search → ref_urls (не делай 4 долгих web_inspect_image). "
-                "Указывай participant_names для аватарок."
+                "Генерация арта/мема или 1 стикера (as_sticker=true → 512x512 WebP). "
+                "Для точности персонажей: сначала ref_media_ids из галереи / find_chat_references / проверенные ref_urls; participant_names — для аватарок."
             ),
             "parameters": {
                 "type": "object",
@@ -272,9 +278,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "Фоново сгенерировать сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле, нарезать в 512x512 WebP и залить в официальный пак Славика. "
-                "ДО вызова собери рефы: по чату — get_chat_digest + find_chat_references; по аниме/играм — web_search + pinterest → ref_urls! "
-                "Оставляй custom_pack_title='' (общий пак Славика), если не просят отдельный пак."
+                "Сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
+                "Собери рефы заранее (find_chat_references / web_search + pinterest → ref_urls); custom_pack_title='' по умолчанию."
             ),
             "parameters": {
                 "type": "object",
@@ -316,11 +321,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "Отправить голосовое на Gemini 3.8 Flash TTS (30 голосов + режиссура). "
-                "Мужские: Puck (дефолт), Fenrir (дерзкий), Charon (бас-диктор), Algenib (хриплый нуар), Orus (техлид), Enceladus (интимный), Iapetus (критик), Zephyr, Gacrux; "
-                "женские: Kore (уверенная), Leda (игривая), Aoede (воздушная), Vindemiatrix (нежная), Achernar (АСМР), Sulafat (тёплая) — либо русское описание тембра. "
-                "Инлайн-теги в text: [смеётся], [вздыхает], [кашляет], [ахает], [зевает], [пауза], [шёпотом], [асмр], [громко], [радостно], [грустно], [саркастично], [нежно], [драматично]. "
-                "Также поддерживает style, scene, pace, accent и 2-голосые сценки (speakers). После отправки НЕ пиши короткий текст-подтверждение!"
+                "Голосовое Gemini TTS (30 голосов + режиссура). Муж.: Puck(дефолт), Fenrir, Charon, Algenib, Orus, Enceladus, Iapetus, Zephyr; "
+                "жен.: Kore, Leda, Aoede, Vindemiatrix, Achernar, Sulafat — или описание тембра. "
+                "Теги в text: [смеётся], [вздыхает], [пауза], [шёпотом], [саркастично], [нежно], [драматично]. "
+                "Поддерживает style/scene/pace/accent и 2-голосые сценки (speakers). Не дублируй текстом."
             ),
             "parameters": {
                 "type": "object",
@@ -502,9 +506,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "delete_my_message",
             "description": (
-                "Удалить СВОИ собственные сообщения Славика в текущем чате (чужие не трогает). "
-                "ВАЖНО: если просят «удали последние N сообщений» (напр. 2 последних) — передавай ТОЛЬКО last_n=N (НЕ передавай msg_ids вручную, чтобы захватить все реальные пузыри в Telegram, включая реплаи!). "
-                "msg_ids передавай только если пользователь указал конкретные номера #id."
+                "Удалить СВОИ сообщения Славика в этом чате. Для «удали последние N» передавай ТОЛЬКО last_n=N; msg_ids — только при явных #id."
             ),
             "parameters": {
                 "type": "object",
@@ -832,10 +834,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "web_search",
             "description": (
-                "Ищет информацию в интернете (поисковик Tavily). Возвращает до 8 результатов: заголовок, URL, дату и подробную выдержку текста, "
-                "плюс краткий готовый ответ. Используй, когда вопрос требует актуальных или внешних знаний: новости, события, цены, версии, релизы, "
-                "факты о людях/компаниях/софте, всё чего нет в переписке. Для свежих новостей ставь topic='news' и time_range; "
-                "для сложных вопросов — search_depth='advanced'; можно ограничивать сайты через include_domains/exclude_domains."
+                "Поиск в интернете (Tavily, до 8 результатов с URL/датой/выдержкой). Для актуальных новостей, цен, релизов и внешних фактов. "
+                "Поддерживает topic='news', time_range, search_depth='advanced', include_domains/exclude_domains."
             ),
             "parameters": {
                 "type": "object",
@@ -1039,8 +1039,9 @@ class ToolContext:
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)
     sent_files_log_in_turn: list[str] = field(default_factory=list)
-    show_sends_in_turn: int = 0
     get_tool_result_reads: dict[str, list[int]] = field(default_factory=dict)
+    ledger: TurnLedger = field(default_factory=TurnLedger)
+    before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
     last_voice_id_in_turn: str = ""
     tg_history_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     web_searches_in_turn: int = 0
@@ -4571,15 +4572,6 @@ class ToolExecutor:
                     "already_sent": True,
                     "error": f"Файл '{fp.name}' с таким же содержимым УЖЕ отправлен в этом ходе! НЕ дублируй отправку.",
                 }
-            if fp.name.startswith("show_") and c.show_sends_in_turn >= 1:
-                return {
-                    "ok": False,
-                    "error": (
-                        "ОТКАЗ: ты уже отправил график через show(fig) в этом ходе! НЕ спамь повторными show(fig) в чат — "
-                        "сохрани в файл fig.savefig('/workspace/chart.png'), проверь через inspect_image(), при необходимости удали старый через delete_my_message(), "
-                        "и отправь ОДИН раз через send_photo('/workspace/chart.png')."
-                    ),
-                }
             if not is_voice and not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")
             self._consume_media_send()
@@ -4592,8 +4584,6 @@ class ToolExecutor:
                 thread_id=c.thread_id,
             )
             mtype = "voice" if is_voice else ("photo" if method == "send_photo" else "document")
-            # Auto-describe images/charts sent from python_repl via Vision so Slavik ALWAYS sees
-            # colors, legends & numbers on his own charts in follow-up replies!
             img_mime = ""
             if not is_voice:
                 if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -4605,38 +4595,44 @@ class ToolExecutor:
             if img_mime and mtype == "document":
                 mtype = "photo"
             saved_desc = f"Создано в python_repl ({bio.name})"
-            vis_summary = ""
-            if img_mime and c.llm is not None and len(data) <= 6_000_000:
-                try:
-                    vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
-                        "aux_model", c.settings.default_aux_model
-                    )
-                    vis_summary = (
-                        await asyncio.wait_for(
-                            c.llm.vision_describe(
-                                data,
-                                mime_type=img_mime,
-                                prompt=(
-                                    "Кратко и точно опиши картинку/график на русском (2–4 предложения): "
-                                    "заголовок, тип графика/сцены, цвета и значения всех ключевых сегментов/легенды."
-                                ),
-                                model=vis_mdl,
-                            ),
-                            timeout=12.0,
-                        )
-                        or ""
-                    ).strip()
-                    if vis_summary:
-                        saved_desc = f"Создано в python_repl ({bio.name}): {vis_summary[:650]}"
-                except Exception as ve:
-                    log.debug("Auto-vision for repl %s skipped: %s", bio.name, ve)
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+            # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
+            if img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
+                async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
+                    try:
+                        vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
+                            "aux_model", c.settings.default_aux_model
+                        )
+                        vis_s = (
+                            await asyncio.wait_for(
+                                c.llm.vision_describe(
+                                    _raw,
+                                    mime_type=_mime,
+                                    prompt=(
+                                        "Кратко и точно опиши картинку/график на русском (2–3 предложения): "
+                                        "заголовок, тип сцены/графика, текст на картинке и ключевые детали."
+                                    ),
+                                    model=vis_mdl,
+                                ),
+                                timeout=15.0,
+                            )
+                            or ""
+                        ).strip()
+                        if vis_s:
+                            await c.db.update_message_media_desc(c.chat_id, _sid, f"Создано в python_repl ({_bname}): {vis_s[:650]}")
+                    except Exception as ve:
+                        log.debug("Async auto-vision for repl %s skipped: %s", _bname, ve)
+
+                try:
+                    asyncio.create_task(_bg_describe_sent())
+                except Exception:
+                    pass
             already_sent_media = bool(c.sent_media_in_turn or c.replied_in_turn or c.sent_texts_in_turn)
             c.sent_media_in_turn = True
             c.sent_file_hashes_in_turn.add(f_sha)
             c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
-            if fp.name.startswith("show_"):
-                c.show_sends_in_turn += 1
+            if sent_id:
+                record_call_effect("sent_media_ids", [int(sent_id)])
             if cap:
                 c.sent_media_caption_in_turn = True
                 c.sent_texts_in_turn.append(cap)
@@ -4646,11 +4642,112 @@ class ToolExecutor:
                 except Exception:
                     pass
             ret_obj: dict[str, Any] = {"ok": True, "sent_msg_id": sent_id}
-            if vis_summary:
-                ret_obj["visual_summary"] = vis_summary[:360]
             if cap:
                 ret_obj["note"] = "Файл с подписью УЖЕ отправлен в чат — НЕ дублируй подпись вторым текстовым сообщением!"
             return ret_obj
+
+        if method == "list_chat_sticker_packs":
+            lim = max(1, min(80, int(args.get("limit") or 40)))
+            packs: dict[str, dict[str, Any]] = {}
+            # Scan recent Telegram sticker messages in THIS chat to discover active sticker sets
+            if c.client is not None:
+                from telethon.tl.types import DocumentAttributeSticker, InputMessagesFilterDocument
+                from telethon.tl.functions.messages import GetStickerSetRequest
+                from telethon.tl.types import InputStickerSetID
+                seen_set_ids: dict[int, int] = {}
+                try:
+                    async for m in c.client.iter_messages(c.chat_id, limit=min(400, lim * 10)):
+                        doc = getattr(getattr(m, "media", None), "document", None)
+                        if not doc:
+                            continue
+                        st_attr = next((a for a in (doc.attributes or []) if isinstance(a, DocumentAttributeSticker)), None)
+                        if not st_attr:
+                            continue
+                        ss = getattr(st_attr, "stickerset", None)
+                        sid = int(getattr(ss, "id", 0) or 0)
+                        shash = int(getattr(ss, "access_hash", 0) or 0)
+                        sname = str(getattr(ss, "short_name", "") or "")
+                        if sname:
+                            ent = packs.setdefault(sname, {"short_name": sname, "title": sname, "count_in_chat": 0, "sample_msg_id": int(m.id)})
+                            ent["count_in_chat"] += 1
+                        elif sid and shash:
+                            seen_set_ids[sid] = seen_set_ids.get(sid, 0) + 1
+                            if str(sid) not in packs and len(packs) < lim:
+                                try:
+                                    res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetID(id=sid, access_hash=shash), hash=0))
+                                    sn_real = getattr(res_ss.set, "short_name", "") or str(sid)
+                                    st_title = getattr(res_ss.set, "title", "") or sn_real
+                                    packs[sn_real] = {
+                                        "short_name": sn_real,
+                                        "title": st_title,
+                                        "pack_count": int(getattr(res_ss.set, "count", 0) or 0),
+                                        "count_in_chat": seen_set_ids[sid],
+                                        "sample_msg_id": int(m.id),
+                                    }
+                                except Exception:
+                                    pass
+                except Exception as e:
+                    log.debug("list_chat_sticker_packs iter failed: %s", e)
+            out_packs = sorted(packs.values(), key=lambda x: x.get("count_in_chat", 0), reverse=True)[:lim]
+            return out_packs
+
+        if method == "download_sticker_pack":
+            sname = str(args.get("short_name") or "").strip()
+            if not sname or c.client is None:
+                return {"ok": False, "error": "Нужен short_name стикерпака"}
+            lim = max(1, min(120, int(args.get("limit") or 60)))
+            out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
+            ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
+            if ws_dir is None:
+                return {"ok": False, "error": "Sandbox workspace unavailable"}
+            dest_dir = ws_dir / out_sub
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            from telethon.tl.functions.messages import GetStickerSetRequest
+            from telethon.tl.types import InputStickerSetShortName, DocumentAttributeSticker
+            try:
+                res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sname), hash=0))
+            except Exception as e:
+                return {"ok": False, "error": f"Не удалось загрузить стикерпак '{sname}': {e}"}
+            items_out: list[dict[str, Any]] = []
+            for idx, doc in enumerate((res_ss.documents or [])[:lim], 1):
+                mime = str(getattr(doc, "mime_type", "") or "").lower()
+                # Download static webp/png directly, or thumb for video/animated stickers
+                alt = ""
+                for a in (getattr(doc, "attributes", None) or []):
+                    if isinstance(a, DocumentAttributeSticker):
+                        alt = str(getattr(a, "alt", "") or "")
+                ext = "webp" if "webp" in mime else ("png" if "png" in mime else "webp")
+                fname = f"st_{idx:03d}_{doc.id}.{ext}"
+                fpath = dest_dir / fname
+                try:
+                    if not fpath.is_file():
+                        if "webp" in mime or "png" in mime or "jpeg" in mime:
+                            raw = await c.client.download_media(doc, file=bytes)
+                        else:
+                            # Animated/video sticker -> grab largest static thumbnail
+                            thumbs = getattr(doc, "thumbs", None) or []
+                            raw = await c.client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
+                        if raw:
+                            fpath.write_bytes(raw)
+                    if fpath.is_file():
+                        items_out.append({
+                            "index": idx,
+                            "doc_id": int(doc.id),
+                            "emoji": alt,
+                            "mime": mime,
+                            "path": f"/workspace/{out_sub}/{fname}",
+                        })
+                except Exception:
+                    continue
+            return {
+                "ok": True,
+                "short_name": sname,
+                "title": str(getattr(res_ss.set, "title", "") or sname),
+                "total_in_pack": int(getattr(res_ss.set, "count", len(items_out)) or len(items_out)),
+                "downloaded": len(items_out),
+                "dir": f"/workspace/{out_sub}",
+                "stickers": items_out,
+            }
 
         if method == "send_voice":
             return {
@@ -5932,9 +6029,23 @@ class ToolExecutor:
         display_out, _, _ = await self.execute_detailed(name, args)
         return display_out
 
-    async def execute_detailed(self, name: str, args: dict[str, Any]) -> tuple[str, str, bool]:
-        """Execute tool and return (display_out, uncut_raw_out, ok) without parallel state races."""
+    async def execute_outcome(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
+        """Execute tool with ContextVar-isolated scratch state (zero parallel race under asyncio.gather)."""
+        t0 = time.monotonic()
         args = args if isinstance(args, dict) else {}
+        refusal = self.ctx.before_hooks.check(name, args, self.ctx.ledger)
+        if refusal:
+            out_r = ToolOutcome(
+                tool=name,
+                call_id=call_id,
+                ok=False,
+                display_out=refusal,
+                raw_out=refusal,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+            )
+            self.ctx.ledger.record_outcome(out_r)
+            return out_r
+
         try:
             key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
         except Exception:
@@ -5944,16 +6055,29 @@ class ToolExecutor:
         if cached is not None:
             if side_effect_free:
                 raw_c = self.ctx.tool_cache.get(f"__raw__:{key}", cached)
-                return cached, raw_c, True
+                out_c = ToolOutcome(
+                    tool=name, call_id=call_id, ok=True, display_out=cached, raw_out=raw_c,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                )
+                self.ctx.ledger.record_outcome(out_c)
+                return out_c
             dup_msg = "Этот же вызов с теми же аргументами уже выполнен в этом ходе — результат выше, не повторяй его."
-            return dup_msg, dup_msg, True
+            out_d = ToolOutcome(
+                tool=name, call_id=call_id, ok=True, display_out=dup_msg, raw_out=dup_msg,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+            )
+            self.ctx.ledger.record_outcome(out_d)
+            return out_d
 
-        self.ctx.last_tool_ok = True
-        self.ctx.last_raw_tool_out = ""
-        out = await self._execute_inner(name, args)
-        # Capture uncut raw output (up to 250KB) BEFORE 18K truncation so res#N handles expose the real tail!
-        raw_out = (self.ctx.last_raw_tool_out or out)[:250000]
-        inner_ok = bool(self.ctx.last_tool_ok)
+        scratch, scratch_tok = begin_call_scratch()
+        try:
+            out = await self._execute_inner(name, args)
+            raw_out = (scratch.raw_out or out)[:250000]
+            inner_ok = bool(scratch.ok)
+            effects = dict(scratch.side_effects)
+        finally:
+            end_call_scratch(scratch_tok)
+
         if len(out) > MAX_TOOL_OUTPUT_CHARS:
             out = out[:MAX_TOOL_OUTPUT_CHARS] + "\n…[вывод обрезан]"
         is_failed = (
@@ -5968,6 +6092,7 @@ class ToolExecutor:
             or out.startswith("Не нашёл своих сообщений")
             or '"ok": false' in out[:320].lower()
         )
+        # Keep legacy ctx fields updated for sequential callers while parallel callers read ToolOutcome
         self.ctx.last_tool_ok = not is_failed
         self.ctx.last_raw_tool_out = raw_out
         _research_tools = {
@@ -5977,11 +6102,11 @@ class ToolExecutor:
             "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search",
             "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
             "web_research", "memory_store", "media_vault", "search_lore", "list_saved_media",
+            "recall", "memory_open",
         }
         if not is_failed and name in _research_tools:
             self.ctx.used_research_in_turn = True
         if not side_effect_free:
-            # Invalidate read-only cached entries after any mutating tool so follow-up reads see fresh state!
             for k_old in list(self.ctx.tool_cache.keys()):
                 if k_old.startswith("__ro__:"):
                     raw_k = k_old[len("__ro__:"):]
@@ -5996,7 +6121,22 @@ class ToolExecutor:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
         elif not side_effect_free and not out.startswith("СТОП —"):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
-        return out, raw_out, (not is_failed)
+        outcome = ToolOutcome(
+            tool=name,
+            call_id=call_id,
+            ok=(not is_failed),
+            display_out=out,
+            raw_out=raw_out,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            side_effects=effects,
+        )
+        self.ctx.ledger.record_outcome(outcome)
+        return outcome
+
+    async def execute_detailed(self, name: str, args: dict[str, Any]) -> tuple[str, str, bool]:
+        """Execute tool and return (display_out, uncut_raw_out, ok) without parallel state races."""
+        o = await self.execute_outcome(name, args)
+        return o.display_out, o.raw_out, o.ok
 
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -6142,7 +6282,7 @@ class ToolExecutor:
                     summary=code.replace("\n", " ")[:160],
                     error=(res.get("stderr") or "")[:200] if not res.get("ok") else "",
                 )
-                c.last_tool_ok = bool(res.get("ok", True))
+                set_call_ok(bool(res.get("ok", True)))
                 raw_parts = []
                 if res.get("stdout"):
                     raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")
@@ -6151,7 +6291,7 @@ class ToolExecutor:
                 if res.get("stderr"):
                     raw_parts.append(f"STDERR:\n{res['stderr'][:16000]}")
                 if raw_parts:
-                    c.last_raw_tool_out = "\n".join(raw_parts)
+                    set_call_raw_out("\n".join(raw_parts))
                 parts = []
                 if res.get("stdout"):
                     parts.append(f"STDOUT:\n{res['stdout'][:6000]}")
@@ -6461,7 +6601,12 @@ class ToolExecutor:
                 return await self._send_sticker_by_id(int(args.get("doc_id") or 0))
 
             if name == "react_to_message":
-                return await self._do_react(int(args.get("message_id") or c.msg_id), str(args.get("emoji") or "👍"))
+                _rmid = int(args.get("message_id") or c.msg_id)
+                _rem = str(args.get("emoji") or "👍")
+                _rres = await self._do_react(_rmid, _rem)
+                if not str(_rres).startswith(("Ошибка", "ОТКАЗ")):
+                    record_call_effect("reactions", [(_rmid, _rem)])
+                return _rres
 
             if name == "reply_to_message":
                 res = await self._do_reply_to_message(
@@ -7148,7 +7293,7 @@ class ToolExecutor:
                 pres = await c.sticker_pack.add_sticker(
                     c.client, raw_m, emoji=em, description=desc, convert_die_cut=(not is_webp)
                 )
-                if pres.get("input_doc") is not None:
+                if pres.get("input_doc") is not None and bool(args.get("send_to_chat", True)):
                     self._consume_media_send()
                     sent_id = await c.sender.send_file_safe(c.client, c.chat_id, pres["input_doc"], reply_to=c.msg_id, action="typing")
                     await self._record_bot_media(sent_id, "sticker", f"Добавлено в стикерпак Славика ({desc})")

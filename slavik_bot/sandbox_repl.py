@@ -21,15 +21,15 @@ from typing import Any, Awaitable, Callable, Optional
 
 log = logging.getLogger("slavik.sandbox")
 
-SANDBOX_IMAGE = "slavik-sandbox:latest"
+SANDBOX_IMAGE = "slavik-sandbox:v5"
 CONTAINER_PREFIX = "slavik-repl-"
 DEFAULT_EXEC_TIMEOUT_SEC = 90.0
 RPC_EXTRA_BUDGET_SEC = 240.0  # RPC time (art generation, web) is not "CPU time", but is capped too
 IDLE_TTL_SEC = 1800.0  # 30 minutes
 REAP_INTERVAL_SEC = 300.0
 MAX_RPC_PER_EXEC = 50
-WORKSPACE_MAX_BYTES = 200 * 1024 * 1024
-WORKSPACE_MAX_FILES = 400
+WORKSPACE_MAX_BYTES = 250 * 1024 * 1024
+WORKSPACE_MAX_FILES = 500
 MAX_FILE_BYTES = 100 * 1024 * 1024  # RLIMIT_FSIZE inside the container
 PROTOCOL_LINE_LIMIT = 8 * 1024 * 1024
 
@@ -250,17 +250,17 @@ class SandboxManager:
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
-                "--memory=512m",
-                "--memory-swap=512m",
-                "--cpus=1.0",
-                "--pids-limit=64",
+                "--memory=1024m",
+                "--memory-swap=1024m",
+                "--cpus=2.0",
+                "--pids-limit=96",
                 "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
-                "--ulimit", "nofile=256:256",
+                "--ulimit", "nofile=512:512",
                 "--ulimit", "core=0:0",
                 "-e", "PYTHONIOENCODING=utf-8",
                 "-e", "LANG=C.UTF-8",
                 "-e", "LC_ALL=C.UTF-8",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
                 "-v", f"{ws}:/workspace:rw",
                 *(["-v", f"{self.workspace_for(chat_id, is_owner=False)}:/chat_workspace:ro"] if is_owner else []),
                 "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",

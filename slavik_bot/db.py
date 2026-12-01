@@ -2462,14 +2462,22 @@ class Database:
         r["safety_cache"] = int((await cur_sc.fetchone())["cnt"])
         return r
 
-    # ---- v3: User Privacy Self-Service ("Славик, забудь меня") ----
-    async def get_memory_epoch(self, chat_id: int, user_id: int) -> int:
+    # ---- v3/v5.1: User Privacy Self-Service ("Славик, забудь меня") ----
+    async def get_memory_epoch(self, chat_id: int, user_id: int) -> tuple[int, int]:
+        """Return (global_epoch, chat_epoch) pair so a local forget_me is NEVER masked by a higher global_epoch."""
         cur = await self.conn.execute(
-            "SELECT COALESCE(MAX(epoch), 0) FROM memory_epochs WHERE user_id = ? AND chat_id IN (0, ?)",
+            "SELECT chat_id, epoch FROM memory_epochs WHERE user_id = ? AND chat_id IN (0, ?)",
             (int(user_id), int(chat_id)),
         )
-        row = await cur.fetchone()
-        return int(row[0] if row else 0)
+        g_ep, c_ep = 0, 0
+        for row in await cur.fetchall():
+            cid_r = int(row[0] or 0)
+            ep_r = int(row[1] or 0)
+            if cid_r == 0:
+                g_ep = ep_r
+            else:
+                c_ep = ep_r
+        return (g_ep, c_ep)
 
     async def forget_user_in_chat(self, chat_id: int, user_id: int, *, all_chats: bool = False) -> dict[str, int]:
         now = time.time()

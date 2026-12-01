@@ -110,8 +110,8 @@ def is_unsafe_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
     return False, ""
 
 
-def extract_cached_tokens(usage: dict[str, Any]) -> int:
-    """Cached prompt tokens across OpenAI / OpenCode Go / DeepSeek / Anthropic-via-proxy usage shapes."""
+def extract_cached_tokens_opt(usage: dict[str, Any]) -> Optional[int]:
+    """Return provider-reported cached tokens, or None if the provider omitted cache telemetry entirely."""
     usage = usage or {}
     pt_det = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     oc_tok = (usage.get("opencode") or {}).get("tokens") or {}
@@ -122,12 +122,19 @@ def extract_cached_tokens(usage: dict[str, Any]) -> int:
         usage.get("cache_read_input_tokens"),
         usage.get("cached_tokens"),
     ):
+        if v is None:
+            continue
         try:
-            if v:
-                return int(v)
+            return int(v)
         except (TypeError, ValueError):
             continue
-    return 0
+    return None
+
+
+def extract_cached_tokens(usage: dict[str, Any]) -> int:
+    """Cached prompt tokens across OpenAI / OpenCode Go / DeepSeek / Anthropic-via-proxy usage shapes."""
+    v = extract_cached_tokens_opt(usage)
+    return int(v) if v is not None else 0
 
 
 _DSML_BLOCK_RE = re.compile(
@@ -652,13 +659,16 @@ class LLMClient:
                         last_err = RuntimeError(f"empty answer from {mdl_spec}")
                         continue
                 usage = data.get("usage") or {}
+                _ct_opt = extract_cached_tokens_opt(usage)
                 return {
                     "content": content,
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
                     "prompt_tokens": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
-                    "cached_tokens": extract_cached_tokens(usage),
+                    "cached_tokens": int(_ct_opt) if _ct_opt is not None else 0,
+                    "cached_tokens_opt": _ct_opt,
+                    "cached_tokens_reported": _ct_opt is not None,
                     "completion_tokens": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
                     "latency_ms": latency_ms,
                     "finish_reason": choice.get("finish_reason") or "",
