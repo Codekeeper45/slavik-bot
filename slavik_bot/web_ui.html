@@ -636,6 +636,20 @@ code {
   transition-timing-function: var(--ease);
 }
 
+.ax-select {
+  cursor: pointer;
+  padding-right: 30px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+select option,
+select optgroup {
+  background: var(--surface);
+  color: var(--ink);
+}
+
 .ax-input.sm, .ax-select.sm {
   min-height: 36px;
   padding: 0 12px;
@@ -1098,6 +1112,10 @@ code {
 .chat-inline-field select {
   text-align: left;
   cursor: pointer;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 /* Reply Mode Box (Mentions / Random % / Gemini Decision-1) */
@@ -2082,6 +2100,22 @@ dialog.ax-dialog::backdrop {
               </span>
             </div>
           </div>
+          <div class="ax-grid-2" style="margin-top:14px">
+            <div class="ax-field">
+              <label class="ax-label" for="pTtsProv">TTS провайдер персоны</label>
+              <select id="pTtsProv" class="ax-select" onchange="refreshPersonaVoiceSelect()">
+                <option value="">По умолчанию (глобал)</option>
+                <option value="gemini">Gemini 3.8 Flash TTS</option>
+                <option value="edge">Edge TTS (резервный)</option>
+                <option value="fish">Fish Audio</option>
+                <option value="grok">Grok Voice TTS</option>
+              </select>
+            </div>
+            <div class="ax-field">
+              <label class="ax-label" for="pVoice">Голос персоны</label>
+              <select id="pVoice" class="ax-select"></select>
+            </div>
+          </div>
           <div class="ax-field" style="margin-top:14px">
             <label class="ax-label" for="pDesc">Описание</label>
             <input id="pDesc" class="ax-input">
@@ -2118,19 +2152,23 @@ dialog.ax-dialog::backdrop {
               <select id="setEffort" class="ax-select">
                 <option value="none">none (макс. скорость)</option>
                 <option value="low">low (быстро + умно)</option>
-                <option value="medium">medium</option>
+                <option value="medium">medium (баланс)</option>
+                <option value="high">high (глубокий анализ)</option>
               </select>
             </div>
             <div class="ax-field">
               <label class="ax-label" for="setTtsProv">TTS провайдер</label>
-              <select id="setTtsProv" class="ax-select">
+              <select id="setTtsProv" class="ax-select" onchange="refreshGlobalVoiceSelect()">
                 <option value="gemini">Gemini 3.8 Flash TTS</option>
                 <option value="edge">Edge TTS (резервный)</option>
                 <option value="fish">Fish Audio</option>
                 <option value="grok">Grok Voice TTS</option>
               </select>
             </div>
-            <div class="ax-field"><label class="ax-label" for="setTtsVoice">Голос TTS</label><input id="setTtsVoice" class="ax-input" placeholder="Puck / Charon / Kore"></div>
+            <div class="ax-field">
+              <label class="ax-label" for="setTtsVoice">Голос TTS</label>
+              <select id="setTtsVoice" class="ax-select"></select>
+            </div>
           </div>
           <div id="geminiTtsBadge" style="margin-top:10px;font-size:13px;color:var(--ink-2)"></div>
 
@@ -2190,8 +2228,8 @@ dialog.ax-dialog::backdrop {
           <div class="chat-cube">
             <div class="chat-cube-col">
               <div class="chat-inline-field">
-                <label for="subChat">Чат ID</label>
-                <input id="subChat" class="tabular" type="number" placeholder="-1001000001526">
+                <label for="subChat">Чат</label>
+                <select id="subChat"></select>
               </div>
               <div class="chat-inline-field">
                 <label for="subUser">User ID</label>
@@ -2434,6 +2472,7 @@ function numRowHtml(id, label, value, { min = 0, max = 999999, step = 1, unit = 
 
 // ---- State ----
 let MODELS = [];
+let VOICES = { gemini: [], edge: [], grok: [] };
 let PERSONAS = [];
 let CHATS = [];
 let STICKERS = [];
@@ -2672,6 +2711,139 @@ function syncNumFromRange(rngId, numId, chatId) {
   if (chatId !== undefined) refreshReplyModeSummary(chatId);
 }
 
+// ---- Categorized Model & Voice Dropdown Builders ----
+const IMAGE_MODEL_RE = /(?:image|imagine-image)/i;
+const NON_CHAT_MODEL_RE = /(?:image|imagine-video|\btts\b|-tts|auto-review|decision)/i;
+
+function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
+  const curStr = String(cur || '').trim();
+  const seen = new Set();
+  const groups = [];
+  const pushGroup = (label, list) => {
+    const items = list.filter(m => m && !seen.has(m));
+    items.forEach(m => seen.add(m));
+    if (items.length) groups.push({ label, items });
+  };
+
+  if (kind === 'image') {
+    const imgs = MODELS.filter(m => IMAGE_MODEL_RE.test(m));
+    pushGroup('Генераторы изображений', imgs);
+  } else if (kind === 'audio') {
+    const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
+    const gemAudio = chatAll.filter(m => /gemini/i.test(m));
+    const restOg = chatAll.filter(m => m.startsWith('opencode-go/') && !/gemini/i.test(m));
+    const restCp = chatAll.filter(m => !m.startsWith('opencode-go/') && !/gemini/i.test(m));
+    pushGroup('Аудио (рекомендуемые Gemini)', gemAudio);
+    pushGroup('OpenCode Go', restOg);
+    pushGroup('CLI Proxy', restCp);
+  } else {
+    const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
+    pushGroup('OpenCode Go', chatAll.filter(m => m.startsWith('opencode-go/')));
+    pushGroup('CLI Proxy', chatAll.filter(m => !m.startsWith('opencode-go/')));
+  }
+
+  let html = '';
+  if (emptyLabel) {
+    html += `<option value="" ${curStr === '' ? 'selected' : ''}>${esc(emptyLabel)}</option>`;
+  }
+  if (curStr && !seen.has(curStr)) {
+    html += `<optgroup label="Текущее значение"><option value="${esc(curStr)}" selected>${esc(curStr)}</option></optgroup>`;
+  }
+  for (const g of groups) {
+    html += `<optgroup label="${esc(g.label)}">` + g.items.map(m =>
+      `<option value="${esc(m)}" ${m === curStr ? 'selected' : ''}>${esc(m)}</option>`
+    ).join('') + '</optgroup>';
+  }
+  return html;
+}
+
+function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '' } = {}) {
+  const curStr = String(cur || '').trim();
+  const seen = new Set();
+  const groups = [];
+  const pushGroup = (label, list) => {
+    const items = (list || []).filter(v => v && v.id && !seen.has(v.id));
+    items.forEach(v => seen.add(v.id));
+    if (items.length) groups.push({ label, items });
+  };
+
+  const gem = VOICES.gemini || [];
+  const gemM = gem.filter(v => v.gender !== 'female');
+  const gemF = gem.filter(v => v.gender === 'female');
+  const edge = VOICES.edge || [];
+  const grok = VOICES.grok || [];
+
+  if (provider === 'gemini') {
+    pushGroup('Gemini TTS — Мужские', gemM);
+    pushGroup('Gemini TTS — Женские', gemF);
+  } else if (provider === 'edge') {
+    pushGroup('Edge Neural TTS', edge);
+  } else if (provider === 'grok') {
+    pushGroup('Grok Voice TTS', grok);
+  } else if (provider === 'fish') {
+    if (curStr) {
+      pushGroup('Выбранный Fish Audio', [{ id: curStr, label: `Fish Audio: ${curStr}` }]);
+    }
+    pushGroup('Gemini TTS (резерв)', gemM.slice(0, 6).concat(gemF.slice(0, 4)));
+  } else {
+    pushGroup('Gemini TTS — Мужские', gemM);
+    pushGroup('Gemini TTS — Женские', gemF);
+    pushGroup('Edge Neural TTS', edge);
+    pushGroup('Grok Voice TTS', grok);
+  }
+
+  let html = '';
+  if (emptyLabel) {
+    html += `<option value="" ${curStr === '' ? 'selected' : ''}>${esc(emptyLabel)}</option>`;
+  }
+  if (curStr && !seen.has(curStr)) {
+    html += `<optgroup label="Текущий / Fish Audio"><option value="${esc(curStr)}" selected>${esc(curStr)}</option></optgroup>`;
+  }
+  for (const g of groups) {
+    html += `<optgroup label="${esc(g.label)}">` + g.items.map(v =>
+      `<option value="${esc(v.id)}" ${v.id === curStr ? 'selected' : ''}>${esc(v.label || v.id)}</option>`
+    ).join('') + '</optgroup>';
+  }
+  return html;
+}
+
+function refreshGlobalVoiceSelect(preferVal) {
+  const prov = document.getElementById('setTtsProv')?.value || 'gemini';
+  const sel = document.getElementById('setTtsVoice');
+  if (!sel) return;
+  const cur = preferVal !== undefined ? preferVal : sel.value;
+  const fallback = prov === 'edge' ? 'kk-KZ-DauletNeural' : (prov === 'grok' ? 'leo' : (prov === 'fish' ? '' : 'Puck'));
+  sel.innerHTML = voiceOptionsHtml(cur || fallback, {
+    provider: prov,
+    emptyLabel: prov === 'fish' ? 'Выбери голос в каталоге Fish Audio ниже...' : '',
+  });
+}
+
+function refreshPersonaVoiceSelect(preferVal) {
+  const prov = document.getElementById('pTtsProv')?.value || '';
+  const sel = document.getElementById('pVoice');
+  if (!sel) return;
+  const cur = preferVal !== undefined ? preferVal : sel.value;
+  sel.innerHTML = voiceOptionsHtml(cur, {
+    provider: prov || 'all',
+    emptyLabel: 'По умолчанию (глобал)',
+  });
+}
+
+function renderSubChatSelect() {
+  const sel = document.getElementById('subChat');
+  if (!sel) return;
+  const cur = sel.value;
+  const sorted = CHATS.slice().sort((a, b) => (b.enabled - a.enabled) || String(a.title || '').localeCompare(String(b.title || '')));
+  if (!sorted.length) {
+    sel.innerHTML = '<option value="">Нет доступных чатов</option>';
+    return;
+  }
+  sel.innerHTML = sorted.map(c =>
+    `<option value="${c.chat_id}" ${String(c.chat_id) === String(cur) ? 'selected' : ''}>${esc(c.title || c.chat_id)} (${c.chat_id})</option>`
+  ).join('');
+}
+
 // ---- Editable Tiers Renderer ----
 function renderTiersEditor() {
   const grid = document.getElementById('tiersEditorGrid');
@@ -2761,6 +2933,7 @@ async function loadAll(notify = false) {
   const ig = val(8, { ignored: [] }), trc = val(9, { traces: [] }), skd = val(10, { drafts: [], published: [] });
   const tr = val(11, { tiers: sb.tiers || {} });
   MODELS = md.models || [];
+  VOICES = md.voices || { gemini: [], edge: [], grok: [] };
   PERSONAS = ps.personas || [];
   CHATS = ch.chats || [];
   STICKERS = sk.stickers || [];
@@ -2935,21 +3108,17 @@ async function loadAll(notify = false) {
     ? `<span class="ax-badge green">АВТОРИЗОВАН</span> <strong style="margin-left:10px">${esc(st.me.first_name)}</strong> <span style="color:var(--ink-2)">(@${esc(st.me.username || 'нет')}, ${st.me.id})</span>`
     : `<span class="ax-badge red">НЕ АВТОРИЗОВАН</span>`;
 
-  // Global Settings dropdowns
-  const fillSel = (id, cur, allowEmpty = false) => {
-    const el = document.getElementById(id);
-    const opts = (allowEmpty ? [''] : []).concat(MODELS);
-    if (cur && !opts.includes(cur)) opts.push(cur);
-    el.innerHTML = opts.map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(m || '(по умолчанию)')}</option>`).join('');
-  };
+  // Global Settings dropdowns (categorized by capability)
   const cfg = st.settings || {};
-  fillSel('setChatModel', cfg.chat_model || 'opencode-go/deepseek-v4.1-flash');
-  fillSel('setAuxModel', cfg.aux_model || 'opencode-go/deepseek-v4.1-flash');
-  fillSel('setImgModel', cfg.image_model || 'gpt-image-2.6');
-  fillSel('sbModel', '', true);
+  document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
+  document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
+  document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
+  document.getElementById('sbModel').innerHTML = modelOptionsHtml('', { kind: 'chat', emptyLabel: '(по умолчанию)' });
   document.getElementById('setEffort').value = cfg.reasoning_effort || 'low';
   document.getElementById('setTtsProv').value = cfg.tts_provider || 'gemini';
-  document.getElementById('setTtsVoice').value = cfg.tts_voice || 'Puck';
+  refreshGlobalVoiceSelect(cfg.tts_voice || 'Puck');
+  refreshPersonaVoiceSelect();
+  renderSubChatSelect();
   const ttsSt = st.tts_status || {};
   const gBadge = document.getElementById('geminiTtsBadge');
   if (gBadge) {
@@ -3189,20 +3358,20 @@ function renderChats() {
           </div>
         </div>
 
-        <!-- SUBTAB 3: MODELS & VOICE -->
+        <!-- SUBTAB 3: MODELS & VOICE (ALL DROPDOWNS) -->
         <div id="cs_${cid}_models" class="ax-subpanel">
           <div class="chat-cube">
             <div class="chat-cube-col">
               <div class="chat-inline-field"><label for="cp_${cid}">Персона</label><select id="cp_${cid}">${pOpts}</select></div>
-              <div class="chat-inline-field"><label for="cm_${cid}">Чат</label><input id="cm_${cid}" value="${esc(c.model_override || '')}" placeholder="глобал"></div>
-              <div class="chat-inline-field"><label for="caux_${cid}">Обвязка</label><input id="caux_${cid}" value="${esc(c.aux_model_override || '')}" placeholder="глобал"></div>
-              <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><input id="cvis_${cid}" value="${esc(c.vision_model_override || '')}" placeholder="глобал"></div>
+              <div class="chat-inline-field"><label for="cm_${cid}">Чат</label><select id="cm_${cid}">${modelOptionsHtml(c.model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="caux_${cid}">Обвязка</label><select id="caux_${cid}">${modelOptionsHtml(c.aux_model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><select id="cvis_${cid}">${modelOptionsHtml(c.vision_model_override || '', { kind: 'vision', emptyLabel: 'глобал' })}</select></div>
             </div>
             <div class="chat-cube-col">
-              <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><input id="caud_${cid}" value="${esc(c.audio_model_override || '')}" placeholder="глобал"></div>
-              <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><input id="csup_${cid}" value="${esc(c.supervisor_model_override || '')}" placeholder="глобал"></div>
-              <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><input id="cimg_${cid}" value="${esc(c.image_model_override || '')}" placeholder="глобал"></div>
-              <div class="chat-inline-field"><label for="cvov_${cid}">Голос</label><input id="cvov_${cid}" value="${esc(c.voice_override || '')}" placeholder="глобал"></div>
+              <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><select id="caud_${cid}">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><select id="csup_${cid}">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="cvov_${cid}">Голос</label><select id="cvov_${cid}">${voiceOptionsHtml(c.voice_override || '', { provider: 'all', emptyLabel: 'глобал' })}</select></div>
             </div>
           </div>
         </div>
@@ -3518,6 +3687,8 @@ function loadPersonaForm(p) {
   document.getElementById('pDesc').value = p.description;
   document.getElementById('pTemp').value = p.temperature;
   document.getElementById('pBurst').value = p.max_burst;
+  document.getElementById('pTtsProv').value = p.tts_provider || '';
+  refreshPersonaVoiceSelect(p.voice_id || '');
   document.getElementById('pPrompt').value = p.system_prompt;
   fitAllNums(document.getElementById('tab-personas'));
   document.getElementById('pPrompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -3532,6 +3703,8 @@ async function savePersona() {
       description: document.getElementById('pDesc').value.trim(),
       temperature: +document.getElementById('pTemp').value,
       max_burst: +document.getElementById('pBurst').value,
+      tts_provider: document.getElementById('pTtsProv').value,
+      voice_id: document.getElementById('pVoice').value,
       system_prompt: document.getElementById('pPrompt').value,
     }),
   });
@@ -3583,7 +3756,7 @@ async function searchFish() {
 
 function pickFishVoice(vid) {
   document.getElementById('setTtsProv').value = 'fish';
-  document.getElementById('setTtsVoice').value = vid;
+  refreshGlobalVoiceSelect(vid);
   toast('Voice ID подставлен — нажми «Сохранить настройки»');
 }
 

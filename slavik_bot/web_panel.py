@@ -414,7 +414,35 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.get("/api/models", dependencies=[Depends(require_auth)])
     async def models():
-        return {"models": await llm.list_models()}
+        from .gemini_tts import GEMINI_VOICES
+        return {
+            "models": await llm.list_models(),
+            "voices": {
+                "gemini": [
+                    {
+                        "id": v["name"],
+                        "label": f"{v['name']} — {v['personality']}",
+                        "gender": v.get("gender", "male"),
+                        "tone": v.get("tone", ""),
+                    }
+                    for v in GEMINI_VOICES
+                ],
+                "edge": [
+                    {"id": "kk-KZ-DauletNeural", "label": "Daulet (муж. KZ/RU)"},
+                    {"id": "en-US-AvaMultilingualNeural", "label": "Ava (жен. Multilingual)"},
+                    {"id": "kk-KZ-AigulNeural", "label": "Aigul (жен. KZ/RU)"},
+                    {"id": "ru-RU-DmitryNeural", "label": "Dmitry (муж. RU)"},
+                    {"id": "ru-RU-SvetlanaNeural", "label": "Svetlana (жен. RU)"},
+                ],
+                "grok": [
+                    {"id": "leo", "label": "leo (муж. уверенный)"},
+                    {"id": "ara", "label": "ara (жен. тёплый)"},
+                    {"id": "eve", "label": "eve (жен. энергичный)"},
+                    {"id": "rex", "label": "rex (муж. чёткий)"},
+                    {"id": "sal", "label": "sal (нейтральный)"},
+                ],
+            },
+        }
 
     @app.get("/api/fish/search", dependencies=[Depends(require_auth)])
     async def fish_search(q: str = "", lang: str = "ru"):

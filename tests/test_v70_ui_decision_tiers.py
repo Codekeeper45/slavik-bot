@@ -33,6 +33,9 @@ class _FakeDecisionLLM:
             "answers": {"should_reply": {"noul": self.score}},
         }
 
+    async def list_models(self):
+        return ["opencode-go/deepseek-v4.1-flash", "gemini-3.8-flash", "gpt-image-2.6"]
+
     async def close(self):
         pass
 
@@ -193,8 +196,21 @@ async def test_2_editable_persistent_tiers_and_panel_v70_contract(tmp_path: Path
             assert "field-sizing: content" in html
             assert "Decision-1" in html
             assert "tiersEditorGrid" in html
+            assert '<select id="setTtsVoice"' in html
+            assert '<select id="subChat"' in html
+            assert '<select id="pVoice"' in html
+            assert '<select id="cm_${cid}">' in html
+            assert '<select id="cvov_${cid}">' in html
             assert "theme-y2k.css" not in html
             assert "Марат" not in html
+
+            # 1b. Verify /api/models includes categorized voices catalog (30 Gemini + Edge + Grok)
+            r_mod = await client.get("/api/models", headers=headers)
+            assert r_mod.status_code == 200
+            voices = r_mod.json().get("voices") or {}
+            assert len(voices.get("gemini") or []) >= 30
+            assert len(voices.get("edge") or []) >= 5
+            assert len(voices.get("grok") or []) >= 5
 
             # 2. Verify PATCH /api/chats/{cid} for combinable reply flags + legacy reply_mode validation
             r_bad = await client.patch(f"/api/chats/{cid}", json={"reply_mode": "bogus"}, headers=headers)
