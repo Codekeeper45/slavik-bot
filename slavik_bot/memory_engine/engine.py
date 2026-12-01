@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+import aiosqlite
+
 from .equations import (
     AuthorityTier,
     EDGE_WEIGHTS,
@@ -209,6 +211,7 @@ class MemoryEngine:
         vec_mem: Any = None,
     ) -> None:
         self.db = db
+        self._own_conn: Optional[aiosqlite.Connection] = None
         self.local_dense = local_dense or LocalStaticDenseIndex()
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
@@ -309,12 +312,26 @@ class MemoryEngine:
 
     @property
     def conn(self):
-        return self.db.conn
+        return self._own_conn if self._own_conn is not None else self.db.conn
 
     async def ensure_schema(self) -> None:
         if self._schema_ready:
             return
         async with self.db._write_lock:
+            if self._schema_ready:
+                return
+            db_path = getattr(self.db, "path", None)
+            if self._own_conn is None and db_path is not None and str(db_path) != ":memory:":
+                own = await aiosqlite.connect(db_path)
+                own.row_factory = aiosqlite.Row
+                await own.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+                await own.execute("PRAGMA journal_mode = WAL")
+                await own.execute("PRAGMA synchronous = NORMAL")
+                await own.execute("PRAGMA foreign_keys = ON")
+                await own.execute("PRAGMA busy_timeout = 10000")
+                self._own_conn = own
+                if hasattr(self.db, "register_extra_conn"):
+                    self.db.register_extra_conn(own)
             await self.conn.executescript(MEMORY3_DDL)
             # Safe idempotent migration for pre-federation memory_items tables
             cur_cols = await self.conn.execute("PRAGMA table_info(memory_items)")
@@ -330,8 +347,12 @@ class MemoryEngine:
                 await self.conn.execute(
                     "ALTER TABLE memory_items ADD COLUMN share_scope TEXT NOT NULL DEFAULT 'federated'"
                 )
+            # Idempotent privacy fix: pre-migration open_loop rows must stay local to their chat
+            await self.conn.execute(
+                "UPDATE memory_items SET share_scope = 'local' WHERE kind = 'open_loop' AND share_scope = 'federated'"
+            )
             await self.conn.commit()
-        self._schema_ready = True
+            self._schema_ready = True
 
     def _bump_corpus_rev(self, chat_id: int) -> int:
         cid = int(chat_id)
@@ -700,10 +721,16 @@ class MemoryEngine:
                     ),
                 )
 
-            # Bidirectional derivations + zero-LLM explicit_reference edges
+            # Bidirectional derivations + zero-LLM explicit_reference edges (only within same/global chat scope!)
             for pid in parent_version_ids:
                 pid_i = int(pid)
                 if pid_i > 0 and pid_i != new_id:
+                    p_chk = await self.conn.execute(
+                        "SELECT 1 FROM memory_items WHERE id = ? AND scope_chat_id IN (0, ?) AND status NOT IN ('erased', 'quarantined') LIMIT 1",
+                        (pid_i, cid),
+                    )
+                    if (await p_chk.fetchone()) is None:
+                        continue
                     await self.conn.execute(
                         "INSERT OR IGNORE INTO memory_derivations(parent_version_id, derived_version_id, kind, created_at) VALUES(?, ?, 'derived_from', ?)",
                         (pid_i, new_id, now),
@@ -2260,20 +2287,29 @@ class MemoryEngine:
             out["versions"] = [dict(r) for r in await c_vs.fetchall()]
         if v == "related":
             c_ed = await self.conn.execute(
-                """SELECT e.id, e.src_version, e.dst_version, e.edge_type, e.weight, e.basis,
+                f"""SELECT e.id, e.src_version, e.dst_version, e.edge_type, e.weight, e.basis,
                           m.id AS target_id, m.family, m.statement
                    FROM memory_edges e
                    JOIN memory_items m ON m.id = CASE WHEN e.src_version = ? THEN e.dst_version ELSE e.src_version END
                    WHERE e.chat_id = ? AND e.active = 1 AND e.suppressed_by_admin = 0
                      AND (e.src_version = ? OR e.dst_version = ?)
                      AND m.status IN ('active', 'cooling')
+                     AND m.scope_chat_id IN ({ph_sc})
+                     AND (
+                         m.scope_chat_id IN (0, ?)
+                         OR (
+                             m.share_scope = 'federated'
+                             AND m.origin_chat_id = m.scope_chat_id
+                             AND m.family IN ('atomic', 'portrait', 'culture')
+                         )
+                     )
                      AND NOT EXISTS (
                          SELECT 1 FROM memory_item_people p
                          JOIN memory_erasure_fences f ON f.user_id = p.user_id AND f.chat_id IN (0, ?, m.scope_chat_id)
                          WHERE p.item_version_id = m.id AND m.authored_at <= f.cutoff_ts
                      )
                    LIMIT 16""",
-                (m_id, cid, m_id, m_id, cid),
+                (m_id, cid, m_id, m_id, *allowed_scopes, cid, cid),
             )
             out["related"] = [dict(r) for r in await c_ed.fetchall()]
         return out
@@ -2288,6 +2324,7 @@ class MemoryEngine:
                 (str(turn_id), int(item_version_id), str(use_kind), now),
             )
             if (cur.rowcount or 0) <= 0:
+                await self.conn.rollback()
                 return False
             await self.conn.execute(
                 "UPDATE memory_items SET verified_use_count = verified_use_count + 1, last_verified_use_at = ? WHERE id = ?",

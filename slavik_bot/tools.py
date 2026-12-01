@@ -1462,10 +1462,12 @@ class ToolExecutor:
         return verdict
 
     def _read_ws_file(self, sandbox_path: str, max_bytes: int = MAX_FILE_BYTES) -> tuple[Path, bytes]:
-        fp = self.ctx.sandbox.resolve_workspace_path(self.ctx.chat_id, str(sandbox_path or ""), is_owner=self.ctx.is_owner)
+        fp, allowed_root = self.ctx.sandbox.resolve_workspace_read(
+            self.ctx.chat_id, str(sandbox_path or ""), is_owner=self.ctx.is_owner
+        )
         if not fp.exists() and not fp.is_symlink():
             raise ValueError(f"Файл не найден в песочнице: {sandbox_path}")
-        return fp, safe_read_workspace(fp, root=self._ws_root(), max_bytes=max_bytes)
+        return fp, safe_read_workspace(fp, root=allowed_root, max_bytes=max_bytes)
 
     async def _download_msg_media(self, msg, max_bytes: int = MAX_FILE_BYTES, thumb: bool = False) -> bytes:
         size = _msg_file_size(msg)
@@ -4635,7 +4637,7 @@ class ToolExecutor:
                     p.unlink(missing_ok=True)
             ext = "png" if "png" in mime else "jpg"
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -4647,7 +4649,7 @@ class ToolExecutor:
             _, ext, _ = await self._detect_media_meta(msg)
             raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
             fname = _safe_fname(args.get("filename"), f"msg_{mid}.{_safe_fname(ext, 'bin')[:8]}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, raw, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -4659,7 +4661,7 @@ class ToolExecutor:
             if not res or not buf.getvalue():
                 raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
             fname = _safe_fname(args.get("filename"), f"avatar_{uid}.jpg")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -5388,7 +5390,7 @@ class ToolExecutor:
             if ir.content_type == "image/jpeg":
                 ext = ".jpg"
             fname = _safe_fname(args.get("filename"), f"web_{uuid.uuid4().hex[:8]}{ext}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner)
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ir.content, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -6722,6 +6724,7 @@ class ToolExecutor:
                                 max_packs=5,
                                 max_total_stickers=420,
                                 art_pipeline=c.art,
+                                run_id=f"s_{uuid.uuid4().hex[:8]}",
                             )
                             d_lines = list(ent_lines)
                             sp_desc = ", ".join(

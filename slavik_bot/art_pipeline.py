@@ -274,6 +274,7 @@ class ArtJob:
     refs_planned: list[str] = field(default_factory=list)
     qa_verdict: str = ""
     error: str = ""
+    delivered: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -1323,6 +1324,7 @@ class ArtPipeline:
                         pack_doc = pres.get("input_doc")
                     except Exception as pe:
                         log.warning("Auto-add generated sticker to Slavik pack failed (sending standalone webp): %s", pe)
+                job.delivered = True
                 if pack_doc is not None:
                     sent_id = await self.sender.send_file_safe(
                         client, job.chat_id, pack_doc, reply_to=reply_to_msg_id, action="typing",
@@ -1347,6 +1349,7 @@ class ArtPipeline:
                 ext = "png" if "png" in mime else "jpg"
                 bio = io.BytesIO(img_bytes)
                 bio.name = f"slavik_art_{job.job_id}.{ext}"
+                job.delivered = True
                 sent_id = await self.sender.send_file_safe(
                     client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
                 )
@@ -1534,34 +1537,39 @@ class ArtPipeline:
 
     async def drain_active_jobs(self, timeout: float = 25.0) -> dict[str, int]:
         """Gracefully wait for active art/sticker tasks before shutdown.
-        Any task still running after timeout is persisted to SQLite settings for clean auto-resume on next boot."""
+        Any undelivered task still running after timeout is cancelled and persisted to SQLite for clean auto-resume."""
         active = [t for t in list(self._tasks) if not t.done()]
         if not active:
             return {"drained": 0, "persisted": 0}
         log.info("Draining %d active art job(s) before shutdown (timeout=%.0fs)...", len(active), timeout)
         done, pending = await asyncio.wait(active, timeout=max(0.0, float(timeout)))
-        persisted_specs: list[dict[str, Any]] = []
+        pending_entries: list[tuple[ArtJob, dict[str, Any]]] = []
         for t in pending:
             entry = self._task_specs.get(t)
             if entry:
-                job, spec = entry
-                job.status = "interrupted"
-                job.finished_at = time.time()
-                persisted_specs.append(spec)
-        if persisted_specs:
-            try:
-                await self.db.set_setting("pending_art_jobs", json.dumps(persisted_specs, ensure_ascii=False))
-                log.info("Persisted %d interrupted art job(s) for auto-resume on next start", len(persisted_specs))
-            except Exception as e:
-                log.warning("Failed to persist interrupted art jobs: %s", e)
-        for t in pending:
+                pending_entries.append(entry)
             t.cancel()
         if pending:
             try:
                 await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
             except Exception:
                 pass
-        return {"drained": len(done), "persisted": len(persisted_specs)}
+        # Only persist jobs that have NOT already started/completed Telegram delivery (prevents duplicate posts!)
+        persisted_specs: list[dict[str, Any]] = []
+        for job, spec in pending_entries:
+            if not job.delivered:
+                job.status = "interrupted"
+                job.finished_at = time.time()
+                persisted_specs.append(spec)
+        persisted_count = 0
+        if persisted_specs:
+            try:
+                await self.db.set_setting("pending_art_jobs", json.dumps(persisted_specs, ensure_ascii=False))
+                persisted_count = len(persisted_specs)
+                log.info("Persisted %d interrupted art job(s) for auto-resume on next start", persisted_count)
+            except Exception as e:
+                log.warning("Failed to persist interrupted art jobs: %s", e)
+        return {"drained": len(done), "persisted": persisted_count}
 
     async def resume_interrupted_jobs(self, client: TelegramClient, max_age_sec: float = 600.0) -> int:
         """Resume any art/sticker jobs that were interrupted by a service restart within max_age_sec."""
@@ -1585,23 +1593,31 @@ class ArtPipeline:
             return 0
         now = time.time()
         resumed = 0
-        for sp in specs[:5]:
+        remaining_specs: list[dict[str, Any]] = []
+        for idx_sp, sp in enumerate(specs):
             if not isinstance(sp, dict):
                 continue
             created = float(sp.get("created_at") or 0.0)
             if created and (now - created) > max_age_sec:
+                continue
+            if resumed >= 5:
+                remaining_specs.append(sp)
                 continue
             cid = int(sp.get("chat_id") or 0)
             if not cid:
                 continue
             try:
                 chat = await self.db.get_chat(cid)
-            except Exception:
-                chat = None
+            except Exception as e:
+                log.warning("Transient DB error loading chat=%s for art resume: %s", cid, e)
+                remaining_specs.append(sp)
+                continue
             if not chat or not chat.get("enabled") or not chat.get("allow_art", 1):
                 continue
             try:
                 if sp.get("kind") == "sticker_sheet":
+                    if not chat.get("allow_stickers", 1):
+                        continue
                     self.spawn_sticker_pack_sheet(
                         client=client,
                         chat=chat,
@@ -1646,6 +1662,11 @@ class ArtPipeline:
                 resumed += 1
             except Exception as e:
                 log.warning("Failed to resume interrupted art job chat=%s: %s", cid, e)
+        if remaining_specs:
+            try:
+                await self.db.set_setting("pending_art_jobs", json.dumps(remaining_specs[:20], ensure_ascii=False))
+            except Exception:
+                pass
         if resumed:
             log.info("Resumed %d interrupted art job(s) after restart", resumed)
         return resumed
@@ -1823,6 +1844,7 @@ class ArtPipeline:
             # Send up to 3 preview stickers from the pack so the chat isn't flooded + truthful status!
             sent_ids: list[int] = []
             preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
+            job.delivered = True
             for i in range(preview_n):
                 if input_docs:
                     sid = await self.sender.send_file_safe(

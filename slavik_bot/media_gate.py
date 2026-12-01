@@ -99,6 +99,7 @@ async def extract_video_frames(video_bytes: bytes, max_frames: int = 4) -> list[
         inp.write_bytes(video_bytes)
         # First probe duration with ffprobe (fast, fallback to 1fps grab)
         dur = 0.0
+        pr = None
         try:
             pr = await asyncio.create_subprocess_exec(
                 "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -107,7 +108,15 @@ async def extract_video_frames(video_bytes: bytes, max_frames: int = 4) -> list[
             )
             out, _ = await asyncio.wait_for(pr.communicate(), timeout=8.0)
             dur = float((out or b"").decode("utf-8", errors="ignore").strip() or 0.0)
+        except asyncio.CancelledError:
+            if pr is not None and pr.returncode is None:
+                pr.kill()
+                await pr.wait()
+            raise
         except Exception:
+            if pr is not None and pr.returncode is None:
+                pr.kill()
+                await pr.wait()
             dur = 0.0
 
         frames: list[tuple[bytes, str]] = []
@@ -122,6 +131,11 @@ async def extract_video_frames(video_bytes: bytes, max_frames: int = 4) -> list[
                 )
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=12.0)
+                except asyncio.CancelledError:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
                 except asyncio.TimeoutError:
                     proc.kill()
                     await proc.wait()
@@ -140,6 +154,11 @@ async def extract_video_frames(video_bytes: bytes, max_frames: int = 4) -> list[
             )
             try:
                 await asyncio.wait_for(proc.wait(), timeout=15.0)
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -87,27 +88,29 @@ class CappedIO(io.TextIOBase):
 
 
 _CURRENT_EXEC_ID: str = ""
+_RPC_LOCK = threading.Lock()
 
 
 def _rpc_call(method: str, **kwargs: Any) -> Any:
-    """Invoke a host-side capability over the stdio JSON-RPC bridge, bound to the active exec_id."""
+    """Invoke a host-side capability over the stdio JSON-RPC bridge, serialized across threads via _RPC_LOCK."""
     req_id = uuid.uuid4().hex[:10]
-    _send({"type": "rpc", "exec_id": _CURRENT_EXEC_ID, "req_id": req_id, "method": method, "args": kwargs})
-    while True:
-        line = PROTO_IN.readline()
-        if not line:
-            raise RuntimeError("Host RPC channel closed")
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if msg.get("type") == "rpc_res" and msg.get("req_id") == req_id:
-            if not msg.get("ok"):
-                raise RuntimeError(msg.get("error") or f"RPC {method} failed")
-            return msg.get("result")
+    with _RPC_LOCK:
+        _send({"type": "rpc", "exec_id": _CURRENT_EXEC_ID, "req_id": req_id, "method": method, "args": kwargs})
+        while True:
+            line = PROTO_IN.readline()
+            if not line:
+                raise RuntimeError("Host RPC channel closed")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("type") == "rpc_res" and msg.get("req_id") == req_id:
+                if not msg.get("ok"):
+                    raise RuntimeError(msg.get("error") or f"RPC {method} failed")
+                return msg.get("result")
 
 
 class SlavikSandboxAPI:
