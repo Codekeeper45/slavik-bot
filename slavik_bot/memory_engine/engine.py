@@ -616,7 +616,18 @@ class MemoryEngine:
             row = await cur.fetchone()
             if not row:
                 raise KeyError(f"Memory item #{item_id} not found")
+            if str(row["status"]) in ("erased", "quarantined"):
+                raise KeyError(f"Memory item #{item_id} unavailable")
             cid = int(row["scope_chat_id"])
+            # Reject fenced/erased items BEFORE expected_version check so stale 409 never leaks erased text!
+            cur_f = await self.conn.execute(
+                """SELECT 1 FROM memory_item_people p
+                   JOIN memory_erasure_fences f ON f.user_id = p.user_id AND f.chat_id IN (0, ?)
+                   WHERE p.item_version_id = ? AND ? <= f.cutoff_ts LIMIT 1""",
+                (cid, int(item_id), float(row["authored_at"])),
+            )
+            if await cur_f.fetchone():
+                raise KeyError(f"Memory item #{item_id} unavailable (erased)")
             if expected_chat_id is not None and cid != int(expected_chat_id):
                 raise PermissionError(f"Cross-chat mutation blocked: item #{item_id} belongs to chat {cid}")
             sub_uid = int(row["subject_user_id"] or 0)
@@ -703,6 +714,11 @@ class MemoryEngine:
                 "SELECT ?, user_id, role FROM memory_item_people WHERE item_version_id = ?",
                 (new_id, int(item_id)),
             )
+            if int(actor_user_id or 0) > 0:
+                await self.conn.execute(
+                    "INSERT OR IGNORE INTO memory_item_people(item_version_id, user_id, role) VALUES(?, ?, 'speaker')",
+                    (new_id, int(actor_user_id)),
+                )
             cur_der = await self.conn.execute(
                 "SELECT derived_version_id FROM memory_derivations WHERE parent_version_id = ?",
                 (int(item_id),),
@@ -786,10 +802,12 @@ class MemoryEngine:
         chats_meta, active_by_chat = await self._get_active_human_sets(
             window_days=win_days, min_msgs=2, bot_self_id=bot_self_id
         )
-        # Load per-chat federation modes upfront
+        # Load per-chat effective federation policies upfront (bilateral strictest thresholds win!)
+        policies_by_chat: dict[int, dict[str, Any]] = {}
         modes: dict[int, str] = {}
         for cid in chats_meta:
             p_c = (await self.get_effective_policy(cid))["effective"]
+            policies_by_chat[cid] = p_c
             modes[cid] = str(p_c.get("federation_mode") or "auto_overlap")
 
         cids = sorted(chats_meta.keys())
@@ -807,12 +825,13 @@ class MemoryEngine:
                     ca, cb = self._canonical_pair(cids[i], cids[j])
                     seen_pairs.add((ca, cb))
                     ua, ub = active_by_chat.get(ca, set()), active_by_chat.get(cb, set())
+                    pa, pb = policies_by_chat.get(ca, pol), policies_by_chat.get(cb, pol)
                     m = compute_chat_overlap(
                         ua, ub,
-                        min_shared=min_sh,
-                        min_active_each=min_each,
-                        min_overlap=min_ov,
-                        min_jaccard=min_jac,
+                        min_shared=max(int(pa.get("federation_min_shared", min_sh)), int(pb.get("federation_min_shared", min_sh))),
+                        min_active_each=max(int(pa.get("federation_min_active_each", min_each)), int(pb.get("federation_min_active_each", min_each))),
+                        min_overlap=max(float(pa.get("federation_min_overlap", min_ov)), float(pb.get("federation_min_overlap", min_ov))),
+                        min_jaccard=max(float(pa.get("federation_min_jaccard", min_jac)), float(pb.get("federation_min_jaccard", min_jac))),
                     )
                     shared_ids = sorted(ua & ub)[:50]
                     ex = existing.get((ca, cb))
@@ -1709,10 +1728,23 @@ class MemoryEngine:
                 sources.append({**dict(er), "availability": avail})
             out["sources"] = sources
         if v == "versions":
+            fed_filter = (
+                "AND COALESCE(m.share_scope, 'federated') = 'federated' AND COALESCE(m.origin_chat_id, m.scope_chat_id) = m.scope_chat_id"
+                if item_cid not in (0, cid)
+                else ""
+            )
             c_vs = await self.conn.execute(
-                "SELECT id, version_num, status, authority_tier, provenance, statement, valid_from, valid_to, recorded_at "
-                "FROM memory_items WHERE series_id = ? ORDER BY version_num DESC LIMIT 20",
-                (d["series_id"],),
+                f"""SELECT m.id, m.version_num, m.status, m.authority_tier, m.provenance, m.statement, m.valid_from, m.valid_to, m.recorded_at
+                    FROM memory_items m
+                    WHERE m.series_id = ? AND m.scope_chat_id = ?
+                      AND m.status NOT IN ('erased', 'quarantined') {fed_filter}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_item_people p
+                          JOIN memory_erasure_fences f ON f.user_id = p.user_id AND f.chat_id IN (0, ?, ?)
+                          WHERE p.item_version_id = m.id AND m.authored_at <= f.cutoff_ts
+                      )
+                    ORDER BY m.version_num DESC LIMIT 20""",
+                (d["series_id"], item_cid, cid, item_cid),
             )
             out["versions"] = [dict(r) for r in await c_vs.fetchall()]
         if v == "related":
@@ -1795,7 +1827,9 @@ class MemoryEngine:
             aid = int(cur.lastrowid or 0)
         return {"ok": True, "id": aid, "artifact_key": key, "version_num": vnum, "file_path": str(file_path)}
 
-    async def list_artifact_versions(self, chat_id: int, *, artifact_key: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    async def list_artifact_versions(
+        self, chat_id: int, *, artifact_key: str = "", limit: int = 20, include_owner_only: bool = True
+    ) -> list[dict[str, Any]]:
         await self.ensure_schema()
         cid = int(chat_id)
         lim = max(1, min(100, int(limit)))
@@ -1803,13 +1837,13 @@ class MemoryEngine:
             cur = await self.conn.execute(
                 "SELECT id, chat_id, msg_id, artifact_key, version_num, file_path, meta_json, created_at "
                 "FROM artifact_versions WHERE chat_id = ? AND artifact_key = ? ORDER BY version_num DESC LIMIT ?",
-                (cid, artifact_key.strip(), lim),
+                (cid, artifact_key.strip(), lim * 2),
             )
         else:
             cur = await self.conn.execute(
                 "SELECT id, chat_id, msg_id, artifact_key, version_num, file_path, meta_json, created_at "
                 "FROM artifact_versions WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?",
-                (cid, lim),
+                (cid, lim * 2),
             )
         out = []
         for r in await cur.fetchall():
@@ -1818,10 +1852,16 @@ class MemoryEngine:
                 d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
             except Exception:
                 d["meta"] = {}
+            if not include_owner_only and bool(d["meta"].get("owner_only")):
+                continue
             out.append(d)
+            if len(out) >= lim:
+                break
         return out
 
-    async def get_artifact_version(self, chat_id: int, key_or_id: Any) -> Optional[dict[str, Any]]:
+    async def get_artifact_version(
+        self, chat_id: int, key_or_id: Any, *, include_owner_only: bool = True
+    ) -> Optional[dict[str, Any]]:
         await self.ensure_schema()
         cid = int(chat_id)
         raw = str(key_or_id or "").strip()
@@ -1830,20 +1870,24 @@ class MemoryEngine:
                 "SELECT * FROM artifact_versions WHERE chat_id = ? AND id = ?",
                 (cid, int(raw)),
             )
+            row = await cur.fetchone()
+            rows = [row] if row else []
         else:
             cur = await self.conn.execute(
-                "SELECT * FROM artifact_versions WHERE chat_id = ? AND artifact_key = ? ORDER BY version_num DESC LIMIT 1",
+                "SELECT * FROM artifact_versions WHERE chat_id = ? AND artifact_key = ? ORDER BY version_num DESC LIMIT 10",
                 (cid, raw),
             )
-        row = await cur.fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        try:
-            d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
-        except Exception:
-            d["meta"] = {}
-        return d
+            rows = list(await cur.fetchall())
+        for row in rows:
+            d = dict(row)
+            try:
+                d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+            except Exception:
+                d["meta"] = {}
+            if not include_owner_only and bool(d["meta"].get("owner_only")):
+                continue
+            return d
+        return None
 
     async def consolidate_chat_system2(self, chat_id: int) -> dict[str, Any]:
         """Zero-LLM System 2 consolidation:
@@ -2083,6 +2127,11 @@ class MemoryEngine:
                    VALUES(?, ?, ?, ?, ?, ?, ?)""",
                 (cid, uid, g_ep, c_ep, now, json.dumps(receipt, ensure_ascii=False), now),
             )
+            # Atomically invalidate cached world snapshots INSIDE the erasure transaction (crash-safe!)
+            inv_chats = sorted(touched_chats | ({int(chat_id)} if not all_chats else set()))
+            if inv_chats:
+                ph_inv = ",".join("?" for _ in inv_chats)
+                await self.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
             await self.conn.commit()
 
         for tc in touched_chats | ({int(chat_id)} if not all_chats else set()):
@@ -2281,7 +2330,7 @@ class MemoryEngine:
         await self.ensure_schema()
         cid = int(chat_id)
         cur_i = await self.conn.execute(
-            "SELECT * FROM memory_items WHERE scope_chat_id = ? AND status != 'erased' ORDER BY family, id ASC",
+            "SELECT * FROM memory_items WHERE scope_chat_id = ? AND status NOT IN ('erased', 'quarantined') ORDER BY family, id ASC",
             (cid,),
         )
         items = [dict(r) for r in await cur_i.fetchall()]

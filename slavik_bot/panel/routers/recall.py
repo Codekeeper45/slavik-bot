@@ -157,12 +157,18 @@ def build_router(pctx: PanelContext) -> APIRouter:
         lim = max(1, min(100, int(limit)))
         if chat_id is not None:
             cur = await pctx.db.conn.execute(
-                "SELECT * FROM turn_traces WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
+                   FROM turn_traces t
+                   LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
+                   WHERE t.chat_id = ? ORDER BY t.id DESC LIMIT ?""",
                 (int(chat_id), lim),
             )
         else:
             cur = await pctx.db.conn.execute(
-                "SELECT * FROM turn_traces ORDER BY id DESC LIMIT ?",
+                """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
+                   FROM turn_traces t
+                   LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
+                   ORDER BY t.id DESC LIMIT ?""",
                 (lim,),
             )
         rows = [dict(r) for r in await cur.fetchall()]
@@ -174,21 +180,27 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 "id": int(r["id"]),
                 "chat_id": int(r.get("chat_id") or 0),
                 "trigger_msg_id": int(r.get("trigger_msg_id") or 0),
-                "sender_name": r.get("sender_name") or "",
+                "sender_name": r.get("msg_sender") or (f"uid:{r.get('user_id')}" if r.get("user_id") else ""),
                 "model": r.get("model") or "",
-                "latency_ms": int(r.get("latency_ms") or 0),
+                "latency_ms": int(r.get("total_ms") or r.get("latency_ms") or 0),
                 "prompt_tokens": pt,
                 "cached_tokens": ct,
                 "cache_hit_pct": round((ct / pt) * 100.0, 1) if pt > 0 else None,
                 "completion_tokens": int(r.get("completion_tokens") or 0),
-                "created_at": r.get("created_at") or 0,
-                "trigger_preview": str(r.get("trigger_text") or "")[:140],
+                "created_at": r.get("ts") or r.get("created_at") or 0,
+                "trigger_preview": str(r.get("msg_text") or r.get("trigger_text") or "")[:140],
             })
         return {"turns": out}
 
     @router.get("/turns/{trace_id}/recall")
     async def turn_recall_detail(trace_id: int) -> dict[str, Any]:
-        cur = await pctx.db.conn.execute("SELECT * FROM turn_traces WHERE id = ?", (int(trace_id),))
+        cur = await pctx.db.conn.execute(
+            """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
+               FROM turn_traces t
+               LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
+               WHERE t.id = ?""",
+            (int(trace_id),),
+        )
         row = await cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Trace not found")
@@ -205,15 +217,15 @@ def build_router(pctx: PanelContext) -> APIRouter:
             "id": int(d["id"]),
             "chat_id": int(d.get("chat_id") or 0),
             "trigger_msg_id": int(d.get("trigger_msg_id") or 0),
-            "sender_name": d.get("sender_name") or "",
+            "sender_name": d.get("msg_sender") or (f"uid:{d.get('user_id')}" if d.get("user_id") else ""),
             "model": d.get("model") or "",
             "prompt_tokens": pt,
             "cached_tokens": ct,
             "cache_hit_pct": round((ct / pt) * 100.0, 1) if pt > 0 else None,
             "completion_tokens": int(d.get("completion_tokens") or 0),
-            "latency_ms": int(d.get("latency_ms") or 0),
-            "trigger_text": d.get("trigger_text") or "",
-            "final_preview": str(d.get("final_text") or "")[:600],
+            "latency_ms": int(d.get("total_ms") or d.get("latency_ms") or 0),
+            "trigger_text": d.get("msg_text") or d.get("trigger_text") or "",
+            "final_preview": str(d.get("error") or d.get("final_text") or "")[:600],
             "steps": steps,
             "note": "historical_text_unavailable: полные приватные промпты не хранятся на диске ради приватности; используй Preview для живого разбора текущего состояния.",
         }
