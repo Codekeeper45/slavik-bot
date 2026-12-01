@@ -1,7 +1,24 @@
-"""Canonical SQLite DDL for Slavik Cognitive Memory 3.0 + Ref Engine 2.0 + Graph + Policy."""
+"""Canonical SQLite DDL for Slavik Unified Cognitive Memory Engine + Ref Engine + Graph + Policy."""
 from __future__ import annotations
 
+LEGACY_MEMORY_TABLES: tuple[str, ...] = (
+    "user_dossiers",
+    "dossier_facts",
+    "person_portraits",
+    "memory_palace",
+    "experience_journal",
+)
+
 MEMORY3_DDL = """
+-- Durable monotonic pair-epochs per (chat_id, user_id) for erasure fencing (chat_id=0 => global)
+CREATE TABLE IF NOT EXISTS memory_epochs (
+    chat_id    INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    epoch      INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
 -- L0 source state tracking (detects edits, expiration, and erasures cleanly)
 CREATE TABLE IF NOT EXISTS memory_source_state (
     chat_id         INTEGER NOT NULL,

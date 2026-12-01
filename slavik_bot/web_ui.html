@@ -1192,7 +1192,7 @@
       </button>
       <button type="button" class="ax-nav-item" data-tab="dossiers" onclick="openTab('dossiers',this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-        <span>Люди чата</span>
+        <span>Игнор и Память</span>
         <span class="ax-nav-count" id="navDossiersCount">0</span>
       </button>
       <button type="button" class="ax-nav-item" data-tab="stickers" onclick="openTab('stickers',this)">
@@ -1475,7 +1475,7 @@
         </div>
       </section>
 
-      <!-- 5. DOSSIERS -->
+      <!-- 5. IGNORE & UNIFIED MEMORY LINK -->
       <section id="tab-dossiers" class="ax-tab-panel">
         <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
           <div class="ax-surface-header">
@@ -1492,39 +1492,15 @@
           </div>
           <div id="ignoreList"></div>
         </div>
-        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
+        <div class="ax-surface">
           <div class="ax-surface-header">
             <div>
-              <h3 class="ax-surface-title">Журнал опыта и уроков Славика (v5.0)</h3>
-              <p class="ax-surface-desc">Накопленные выводы из споров, правок Owner и ситуаций — влияют на ответы тихо, без цитирования.</p>
+              <h3 class="ax-surface-title">Единая память, портреты, уроки и федерация чатов</h3>
+              <p class="ax-surface-desc">Все портреты участников, факты, уроки, снимки мира, граф связей, межчатовая федерация и 50-сообщенное окно теперь управляются без дублей в единой <strong>Admin Panel 2.0</strong>.</p>
             </div>
-            <span class="ax-badge neutral tabular" id="expCountBadge">0</span>
-          </div>
-          <div class="ax-row" style="margin-bottom:var(--spacing-3);gap:var(--spacing-2);flex-wrap:wrap">
-            <input id="expSituation" class="ax-input" style="max-width:260px" placeholder="Ситуация (опционально)">
-            <input id="expLesson" class="ax-input" style="flex:1;min-width:220px" placeholder="Новый глобальный урок / вывод для Славика...">
-            <button type="button" class="ax-btn primary" onclick="addExperienceUI()">Записать урок</button>
-          </div>
-          <div id="experiencesList"></div>
-        </div>
-
-        <div class="ax-surface" style="margin-bottom:var(--spacing-4)">
-          <div class="ax-surface-header">
-            <div>
-              <h3 class="ax-surface-title">Субъективные портреты людей (мнение Славика)</h3>
-              <p class="ax-surface-desc">Живое описание каждого собеседника глазами Славика: характер, манера спора, динамика и вектор (уважение / свой / трение).</p>
-            </div>
-            <span class="ax-badge neutral tabular" id="portraitCountBadge">0</span>
-          </div>
-          <div id="portraitsList"></div>
-        </div>
-
-        <div class="ax-surface" style="padding:var(--spacing-4)">
-          <div class="ax-row">
-            <input type="search" class="ax-input" id="dossierFilterInput" placeholder="Поиск по имени, @username или факту..." style="max-width:360px" oninput="renderDossiers()">
+            <a class="ax-btn primary" href="/panel">Открыть Панель Памяти 2.0 →</a>
           </div>
         </div>
-        <div id="dossiersList"></div>
       </section>
 
       <!-- 6. STICKERS & UNIVERSAL MEDIA VAULT -->
@@ -1941,9 +1917,6 @@ window.addEventListener('storage', (e) => {
 let MODELS = [];
 let PERSONAS = [];
 let CHATS = [];
-let DOSSIERS = [];
-let PORTRAITS = [];
-let EXPERIENCES = [];
 let STICKERS = [];
 let VAULT = [];
 let IGNORED = [];
@@ -1955,7 +1928,7 @@ const TAB_TITLES = {
   jobs: 'Фоновые арт-задания',
   chats: 'Чаты, лимиты и активность',
   sandbox: 'Песочница Славика',
-  dossiers: 'Люди чата (досье)',
+  dossiers: 'Игнор и Память',
   stickers: 'Медиатека стикеров',
   lore: 'Фандом-БД',
   personas: 'Персоны и характер',
@@ -2096,27 +2069,22 @@ async function loadAll(notify = false) {
   const st = await api('/api/status');
   const settled = await Promise.allSettled([
     api('/api/models'), api('/api/chats'), api('/api/personas'),
-    api('/api/audit'), api('/api/subscriptions'), api('/api/dossiers'), api('/api/stickers'), api('/api/lore'),
+    api('/api/audit'), api('/api/subscriptions'), api('/api/stickers'), api('/api/lore'),
     api('/api/media_vault'), api('/api/ignore'),
     api('/api/traces?limit=30'),
     api('/api/skills/drafts'),
-    api('/api/portraits?limit=120'),
-    api('/api/experiences?limit=120'),
   ]);
   const val = (i, def) => (settled[i] && settled[i].status === 'fulfilled' && settled[i].value) ? settled[i].value : def;
   const md = val(0, { models: [] }), ch = val(1, { chats: [] }), ps = val(2, { personas: [] });
-  const au = val(3, { items: [] }), sb = val(4, { subscriptions: [] }), ds = val(5, { dossiers: [] });
-  const sk = val(6, { stickers: [] }), lr = val(7, { lore: [] }), mv = val(8, { items: [] });
-  const ig = val(9, { ignored: [] }), trc = val(10, { traces: [] }), skd = val(11, { drafts: [], published: [] });
+  const au = val(3, { items: [] }), sb = val(4, { subscriptions: [] });
+  const sk = val(5, { stickers: [] }), lr = val(6, { lore: [] }), mv = val(7, { items: [] });
+  const ig = val(8, { ignored: [] }), trc = val(9, { traces: [] }), skd = val(10, { drafts: [], published: [] });
   MODELS = md.models || [];
   PERSONAS = ps.personas || [];
   CHATS = ch.chats || [];
-  DOSSIERS = ds.dossiers || [];
   STICKERS = sk.stickers || [];
   VAULT = mv.items || [];
   IGNORED = ig.ignored || [];
-  PORTRAITS = Array.isArray(val(12, [])) ? val(12, []) : [];
-  EXPERIENCES = Array.isArray(val(13, [])) ? val(13, []) : [];
 
   // Account status in sidebar
   const dot = document.getElementById('statusDot');
@@ -2131,7 +2099,7 @@ async function loadAll(notify = false) {
   // Sidebar counters
   document.getElementById('navJobsCount').textContent = (st.art_jobs || []).length;
   document.getElementById('navChatsCount').textContent = CHATS.filter(c => c.enabled).length + '/' + CHATS.length;
-  document.getElementById('navDossiersCount').textContent = DOSSIERS.length;
+  document.getElementById('navDossiersCount').textContent = IGNORED.length;
   document.getElementById('navStickersCount').textContent = STICKERS.length;
   document.getElementById('navLoreCount').textContent = (lr.lore || []).length;
 
@@ -2163,7 +2131,7 @@ async function loadAll(notify = false) {
     <div class="ax-kpi-cell">
       <div class="ax-kpi-label">Медиа / Фандом</div>
       <div class="ax-kpi-value">${st.stats.stickers_count} / ${st.stats.lore_count}</div>
-      <div class="ax-kpi-sub">Досье людей: ${st.stats.dossiers_count}</div>
+      <div class="ax-kpi-sub">Записей памяти: ${st.stats.memory_items_count ?? st.stats.dossiers_count ?? 0}</div>
     </div>
     <div class="ax-kpi-cell">
       <div class="ax-kpi-label">Аптайм сервиса</div>
@@ -2177,7 +2145,7 @@ async function loadAll(notify = false) {
   const vs = st.vector_stats || {};
   const hl = st.health || { status: 'ok' };
   document.getElementById('livingVibe').textContent = dl.date ? `${dl.date} (${dl.weekday || ''}) · Настрой: ${dl.vibe || 'ровный'}` : 'Ожидание генерации дня...';
-  document.getElementById('palaceBadge').textContent = `Дворец: ${st.stats.palace_count || 0} · Векторы: ${vs.with_vec || 0}/${vs.total || 0} · Safety-кэш: ${vs.safety_cache || 0}`;
+  document.getElementById('palaceBadge').textContent = `Память: ${st.stats.memory_items_count ?? 0} · Векторы: ${vs.with_vec || 0}/${vs.total || 0} · Safety-кэш: ${vs.safety_cache || 0}`;
   const hb = document.getElementById('healthBadge');
   if (hb) {
     hb.className = 'ax-badge ' + (hl.status === 'ok' ? 'green' : 'red');
@@ -2315,9 +2283,6 @@ async function loadAll(notify = false) {
   // Render dynamic lists
   renderChats();
   renderIgnored();
-  renderExperiences();
-  renderPortraits();
-  renderDossiers();
   renderStickers();
   renderVault();
 
@@ -2538,108 +2503,6 @@ async function delIgnore(id) {
   await api('/api/ignore/' + Number(id), { method: 'DELETE' });
   toast('Убрано из чёрного списка', 'success');
   loadAll();
-}
-
-function renderExperiences() {
-  const box = document.getElementById('experiencesList');
-  const bdg = document.getElementById('expCountBadge');
-  if (!box) return;
-  if (bdg) bdg.textContent = String(EXPERIENCES.filter(e => e.active).length) + '/' + String(EXPERIENCES.length);
-  if (!EXPERIENCES.length) {
-    box.innerHTML = '<div style="font-size:0.85rem;color:var(--color-text-secondary)">Пока нет записей опыта.</div>';
-    return;
-  }
-  box.innerHTML = EXPERIENCES.slice(0, 30).map(e => `
-    <div style="border-top:1px solid var(--color-border-subtle);padding:var(--spacing-2) 0;opacity:${e.active ? 1 : 0.55}">
-      <div class="ax-row" style="justify-content:space-between;align-items:flex-start;gap:var(--spacing-2)">
-        <div style="flex:1">
-          <span class="ax-badge neutral">${Number(e.chat_id) === 0 ? '🌍 глоб' : '💬 ' + esc(e.chat_id)}</span>
-          <span class="ax-badge neutral">${esc(e.episode_type || 'insight')} ★${esc(e.salience || 5)}</span>
-          <strong style="margin-left:6px">${esc(e.lesson || '')}</strong>
-          ${e.situation ? `<div style="font-size:0.78rem;color:var(--color-text-secondary);margin-top:2px">Ситуация: ${esc(e.situation)}</div>` : ''}
-        </div>
-        <button type="button" class="ax-btn ghost sm" onclick="delExperienceUI(${Number(e.id)})">Удалить</button>
-      </div>
-    </div>
-  `).join('');
-}
-
-async function addExperienceUI() {
-  const lesson = (document.getElementById('expLesson')?.value || '').trim();
-  const situation = (document.getElementById('expSituation')?.value || '').trim();
-  if (!lesson) return toast('Напиши текст урока', 'error');
-  await api('/api/experiences', { method: 'POST', body: JSON.stringify({ chat_id: 0, episode_type: 'correction', situation, lesson, salience: 9 }) });
-  document.getElementById('expLesson').value = '';
-  document.getElementById('expSituation').value = '';
-  toast('Глобальный урок записан', 'success');
-  loadAll();
-}
-
-async function delExperienceUI(id) {
-  await api('/api/experiences/' + Number(id), { method: 'DELETE' });
-  toast('Запись опыта удалена', 'success');
-  loadAll();
-}
-
-function renderPortraits() {
-  const box = document.getElementById('portraitsList');
-  const bdg = document.getElementById('portraitCountBadge');
-  if (!box) return;
-  if (bdg) bdg.textContent = String(PORTRAITS.length);
-  if (!PORTRAITS.length) {
-    box.innerHTML = '<div style="font-size:0.85rem;color:var(--color-text-secondary)">Живых портретов пока нет.</div>';
-    return;
-  }
-  box.innerHTML = PORTRAITS.slice(0, 40).map(pt => `
-    <div style="border-top:1px solid var(--color-border-subtle);padding:var(--spacing-3) 0">
-      <div class="ax-row" style="justify-content:space-between;align-items:flex-start;gap:var(--spacing-2)">
-        <div style="flex:1">
-          <strong>${esc(pt.display_name || pt.user_id)}</strong>
-          ${pt.username ? `<span style="color:var(--color-text-secondary)"> @${esc(pt.username)}</span>` : ''}
-          <span class="ax-badge neutral" style="margin-left:6px">${Number(pt.chat_id) === 0 ? '🌍 общий' : 'чат ' + esc(pt.chat_id)}</span>
-          <span class="ax-badge neutral">уваж ${esc(pt.respect)} · свой ${esc(pt.trust)} · трение ${esc(pt.friction)}</span>
-          <div style="margin-top:4px;font-size:0.88rem">${esc(pt.portrait || '')}</div>
-          ${pt.debate_style ? `<div style="margin-top:2px;font-size:0.78rem;color:var(--color-text-secondary)"><b>Манера:</b> ${esc(pt.debate_style)}</div>` : ''}
-          ${pt.dynamic_note ? `<div style="margin-top:2px;font-size:0.78rem;color:var(--color-text-secondary)"><b>Динамика:</b> ${esc(pt.dynamic_note)}</div>` : ''}
-        </div>
-        <button type="button" class="ax-btn ghost sm" onclick="delPortraitUI(${Number(pt.chat_id)}, ${Number(pt.user_id)})">Удалить</button>
-      </div>
-    </div>
-  `).join('');
-}
-
-async function delPortraitUI(cid, uid) {
-  await api('/api/portraits/' + Number(cid) + '/' + Number(uid), { method: 'DELETE' });
-  toast('Портрет удалён', 'success');
-  loadAll();
-}
-
-function renderDossiers() {
-  const q = (document.getElementById('dossierFilterInput')?.value || '').trim().toLowerCase();
-  const list = DOSSIERS.filter(d => !q || `${d.display_name} ${d.username} ${(d.facts || []).join(' ')}`.toLowerCase().includes(q));
-  document.getElementById('dossiersList').innerHTML = list.map(d => {
-    const gFacts = Array.isArray(d.global_facts) ? d.global_facts : (d.facts || []);
-    const cFacts = Array.isArray(d.chat_facts) ? d.chat_facts : [];
-    const cBlock = cFacts.length
-      ? `<div style="margin-top:var(--spacing-2);font-size:0.75rem;color:var(--color-text-secondary)"><strong>Факты из конкретных чатов (только чтение, не промоутятся в глобальные):</strong><br>${cFacts.map(f => `• ${esc(f)}`).join('<br>')}</div>`
-      : '';
-    return `
-    <div class="ax-surface">
-      <div class="ax-row" style="justify-content:space-between;margin-bottom:var(--spacing-3)">
-        <div>
-          <strong>${esc(d.display_name || d.user_id)}</strong>
-          <span style="color:var(--color-text-secondary);margin-left:6px">@${esc(d.username || 'без_юзернейма')}</span>
-          <code class="tabular" style="margin-left:6px">${Number(d.user_id)}</code>
-        </div>
-        <div class="ax-row">
-          <button type="button" class="ax-btn primary sm" onclick="saveDossier(${Number(d.user_id)})">Сохранить глобальные</button>
-          <button type="button" class="ax-btn destructive sm" onclick="delDossier(${Number(d.user_id)})">Удалить</button>
-        </div>
-      </div>
-      <textarea id="df_${Number(d.user_id)}" class="ax-textarea" style="min-height:76px" placeholder="Глобальные факты (по одному на строку)">${esc(gFacts.join('\n'))}</textarea>
-      ${cBlock}
-    </div>`;
-  }).join('') || '<div class="ax-surface"><div class="ax-empty"><span>Досье наполняются автоматически по мере общения в чатах.</span></div></div>';
 }
 
 function renderStickers() {
@@ -2952,21 +2815,6 @@ async function saveSub() {
     }),
   });
   toast('Подписка сохранена', 'success');
-  loadAll();
-}
-
-async function saveDossier(uid) {
-  const d = DOSSIERS.find(x => Number(x.user_id) === Number(uid)) || {};
-  const facts = document.getElementById('df_' + uid).value.split('\n').map(x => x.trim()).filter(Boolean);
-  await api('/api/dossiers/' + uid, { method: 'POST', body: JSON.stringify({ display_name: d.display_name || '', username: d.username || '', facts }) });
-  toast('Досье сохранено', 'success');
-}
-
-async function delDossier(uid) {
-  const ok = await confirmAction('Удалить досье?', 'Все накопленные факты об этом участнике будут удалены.', 'Удалить');
-  if (!ok) return;
-  await api('/api/dossiers/' + uid, { method: 'DELETE' });
-  toast('Досье удалено', 'success');
   loadAll();
 }
 

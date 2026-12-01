@@ -154,18 +154,22 @@ def test_4_polish_voice_protects_quotes_and_honest_cache_telemetry():
 
 async def test_5_pair_memory_epochs_never_masked():
     """Local forget_me MUST change epoch pair even when global_epoch > chat_epoch."""
+    from slavik_bot.memory_engine import MemoryEngine
+
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "ep.db")
         await db.connect()
         try:
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
             # Bump global epoch twice -> (2, 0)
-            await db.forget_user_in_chat(-1001, 42, all_chats=True)
-            await db.forget_user_in_chat(-1001, 42, all_chats=True)
-            ep_before = await db.get_memory_epoch(-1001, 42)
+            await eng.forget_user(chat_id=-1001, user_id=42, all_chats=True)
+            await eng.forget_user(chat_id=-1001, user_id=42, all_chats=True)
+            ep_before = await eng.get_memory_epoch(-1001, 42)
             assert ep_before == (2, 0)
             # Local forget_me -> chat_epoch becomes 1 -> (2, 1) != (2, 0)! (Old MAX() stayed 2!)
-            await db.forget_user_in_chat(-1001, 42, all_chats=False)
-            ep_after = await db.get_memory_epoch(-1001, 42)
+            await eng.forget_user(chat_id=-1001, user_id=42, all_chats=False)
+            ep_after = await eng.get_memory_epoch(-1001, 42)
             assert ep_after == (2, 1)
             assert ep_after != ep_before
         finally:
@@ -190,27 +194,35 @@ def test_6_sandbox_show_is_strictly_local_no_autosend():
 
 async def test_7_workbench_v1_preview_zero_side_effects():
     """POST /api/v2/recall/preview must return prompt stats & rendered blocks with 0 DB mutations."""
+    from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
+
     with tempfile.TemporaryDirectory() as td:
         s = Settings(db_path=Path(td) / "wb.db", web_panel_token="secret123", owner_id=1, owner_username="owner")
         db = Database(s.db_path)
         await db.connect()
         try:
             await db.upsert_chat(-10077, "Test Chat", "group", "")
-            eid = await db.add_experience(chat_id=-10077, episode_type="insight", situation="S", lesson="L")
+            eng = MemoryEngine(db)
+            up = await eng.upsert_memory_item(
+                chat_id=-10077, family="experience", kind="lesson",
+                statement="Урок теста: проверять факты", authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            )
+            iid = int(up["id"])
             llm = LLMClient(s)
-            bot = SimpleNamespace(sandbox=SimpleNamespace(list_sessions=lambda: []))
+            bot = SimpleNamespace(sandbox=SimpleNamespace(list_sessions=lambda: []), memory_engine=eng)
             app = create_app(s, db, llm, bot)
             client = TestClient(app)
             hdr = {"Authorization": "Bearer secret123"}
-            r = client.post("/api/v2/recall/preview", json={"chat_id": -10077, "query": "тест"}, headers=hdr)
+            r = client.post("/api/v2/recall/preview", json={"chat_id": -10077, "query": "тест факты"}, headers=hdr)
             assert r.status_code == 200, r.text
             data = r.json()
             assert data["ok"] is True
             assert data["side_effects"] == 0
             assert data["prompt_stats"]["prefix_hash"]
-            # Experience recall counter MUST remain 0 after preview!
-            row = await db.get_experience_by_id(eid)
-            assert int(row.get("recalled_count") or 0) == 0
+            # Verified-use counter MUST remain 0 after preview!
+            cur = await db.conn.execute("SELECT verified_use_count FROM memory_items WHERE id = ?", (iid,))
+            row = await cur.fetchone()
+            assert int(row["verified_use_count"] or 0) == 0
             await llm.close()
         finally:
             await db.close()

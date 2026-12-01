@@ -50,7 +50,6 @@ def test_burst_nsfw_privacy_and_cache_split():
         sender_name="Вася",
         sender_username="vtaya",
         summary_row={"rolling_summary": "Обсуждали нейронки"},
-        dossiers=[],
         matched_lore=[],
     )
     assert "AI Lab" in dyn and "Вася" in dyn and "Обсуждали нейронки" in dyn

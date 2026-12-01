@@ -1100,7 +1100,7 @@ class SlavikSandboxAPI:
         Properly composites transparent RGBA/WebP stickers onto a light neutral backdrop so both dark & outlined text are legible."""
         from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-        imgs: list[tuple[int, Any]] = []
+        imgs: list[tuple[int, Any, str]] = []
         base_idx = max(1, int(start_index))
         for offset, raw_p in enumerate((paths or [])[:24]):
             p = Path(str(raw_p))
@@ -1117,7 +1117,7 @@ class SlavikSandboxAPI:
                 else:
                     im = raw_im.convert("RGB")
                 im = ImageOps.contain(im, (int(thumb_size), int(thumb_size)))
-                imgs.append((base_idx + offset, im))
+                imgs.append((base_idx + offset, im, str(p)))
             except Exception:
                 continue
         if not imgs:
@@ -1132,7 +1132,9 @@ class SlavikSandboxAPI:
             if Path(fp_f).is_file():
                 badge_font = ImageFont.truetype(fp_f, 18)
                 break
-        for pos, (num, im) in enumerate(imgs):
+        tile_manifest: dict[str, str] = {}
+        for pos, (num, im, src_str) in enumerate(imgs):
+            tile_manifest[str(num)] = src_str
             cx0 = (pos % c) * cell + 4
             cy0 = (pos // c) * cell + 4
             cx1 = cx0 + cell - 8
@@ -1150,14 +1152,21 @@ class SlavikSandboxAPI:
         if not dest.is_absolute():
             dest = WORKSPACE / dest
         sheet.save(dest, format="PNG")
+        try:
+            Path(str(dest) + ".manifest.json").write_text(
+                json.dumps({"sheet_path": str(dest), "tiles": tile_manifest}, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         return str(dest)
 
-    def list_chat_sticker_packs(self, limit: int = 40, scan_messages: int = 1500) -> list[dict[str, Any]]:
-        """List sticker packs used in THIS chat (scans recent chat messages, official group pack, and saved stickers)."""
-        return _rpc_call("list_chat_sticker_packs", limit=int(limit), scan_messages=int(scan_messages))
+    def list_chat_sticker_packs(self, query: str = "", limit: int = 40, scan_messages: int = 600) -> list[dict[str, Any]]:
+        """List sticker packs used in THIS chat (linked group pack, full-history addstickers links, query-near packs & recent)."""
+        return _rpc_call("list_chat_sticker_packs", query=str(query), limit=int(limit), scan_messages=int(scan_messages))
 
-    def download_sticker_pack(self, short_name: str, limit: int = 120, out_dir: str = "") -> dict[str, Any]:
-        """Download stickers (up to 120+ full pack!) from a Telegram sticker pack into /workspace/<out_dir> for local OCR/visual inspection."""
+    def download_sticker_pack(self, short_name: str, limit: int = 200, out_dir: str = "") -> dict[str, Any]:
+        """Download ALL stickers (up to 200 full pack, cached!) from a Telegram sticker pack into /workspace/<out_dir>."""
         return _rpc_call("download_sticker_pack", short_name=str(short_name), limit=int(limit), out_dir=str(out_dir))
 
     def list_artifacts(self, key: str = "", limit: int = 15) -> list[dict[str, Any]]:

@@ -47,7 +47,7 @@ SLAVIK_DEEP_PROMPT = """Ты — Славик (иногда тебя назыв�
 ### 7. ЖИВОЕ ПОВЕДЕНИЕ С МЕДИА И ПАМЯТЬЮ
 - Стикеры (`send_sticker`) и реакции (`react_to_message`) используй редко и метко.
 - Голосовые (`send_voice`) — только по просьбе или к месту; текст без разметки и `||`; после войса не пиши «голосовое улетело» и не кидай одинокий эмодзи.
-- Свои наблюдения о людях, выводы из ситуаций, уроки и локальные каноны тихо фиксируй через `memory_store` (`reflect`, `user_fact`, `note`), не объявляя в чат «я записал в базу».
+- Свои наблюдения о людях, выводы из ситуаций, уроки и локальные каноны тихо фиксируй через `remember`, не объявляя в чат «я записал в базу».
 """
 
 SLAVIK_CRITIC_PROMPT = """Ты — Славик в режиме «Жёсткий аналитик».
@@ -202,13 +202,13 @@ AUTONOMOUS_SKILLS_RULES = """
 2. **ЖЕЛЕЗНАЯ ЧЕСТНОСТЬ, ПАМЯТЬ О СЕБЕ И ДОВЕДЕНИЕ ДО КОНЦА:**
    - Выполняй **каждый** пункт просьбы пользователя без пропусков. Если ты сам предложил что-то сделать, а человек сказал «Да / го / кидай» — сразу делай.
    - НИКОГДА не заявляй, что «удалил / залил в пак / проверил / нашёл», если реально не вызвал инструмент и не получил `ok: true`. При жалобе («не добавилось / ты перепутал») — сначала проверь реальное состояние инструментом и скажи правду.
-   - **Помни свои прошлые шаги:** если спрашивают «откуда это / какие рефы взял / почему так ответил» — смотри блоки `ТВОИ ПОСЛЕДНИЕ ВЗАИМОДЕЙСТВИЯ` и `ТВОЯ ЦЕПОЧКА НЕДАВНИХ ДЕЙСТВИЙ` (или вызови `memory_store(action="my_trace")`) и объясняй живыми словами.
+   - **Помни свои прошлые шаги:** если спрашивают «откуда это / какие рефы взял / почему так ответил» — смотри блоки `ТВОИ ПОСЛЕДНИЕ ВЗАИМОДЕЙСТВИЯ` и `ТВОЯ ЦЕПОЧКА НЕДАВНИХ ДЕЙСТВИЙ` (или вызови `recall(kind="my_trace")`) и объясняй живыми словами.
    - **НЕ работай как партизан на долгих задачах:** на ЛЮБОЙ многошаговой/тяжёлой задаче (скрипт в `python_repl`, редакция фото, график/PDF/HTML/видео, поиск рефов, глубокий ресёрч, генерация арта) **ОБЯЗАТЕЛЬНО на 1-м же шаге** (прямо вместе с первым инструментом!) вызови `chat_update` с живой короткой фразой: что принял задачу и что именно сейчас будешь делать (напр. *«Принял, ща вытащу обложку, сниму координаты и заменю надпись»*). На полпути долгого процесса (шаг 4–6) при желании коротко обнови статус (лимит 3, если не отключено в чате). На быстрые 1-шаговые вопросы НЕ спамь лишним «принял». Если в блоке `АКТИВНАЯ ГЕНЕРАЦИЯ` арт уже рисуется — не запускай дубль на «ну и где?».
 
 3. **ЖИВАЯ РЕЧЬ И АНТИСЛОП:**
    - Запрещены клише ИИ (*«Конечно!», «Безусловно», «Это отличный вопрос», «Давай разберём по полочкам», «Важно отметить», «Подводя итог», «Если остались вопросы — обращайся»*, штампы *«это не просто X — это Y»*, правило трёх, пафосные метафоры, дословный пересказ своего промпта).
    - Подстраивай длину под момент: на короткий кивок/подкол — 1 короткая фраза; в беседе — 1–3 пузыря через `||`; на глубокий запрос/сводку/гайд — развёрнуто и цельно без `||`.
-   - Учитывай социальный тон (`rapport`/`annoyance`) из досье и при случае органично кидай локальный мем из `ПОДХОДЯЩИЕ ЛОКАЛЬНЫЕ МЕМЫ`.
+   - Учитывай живой тон отношений с участниками (из портретов памяти) и при случае органично кидай локальный мем из `ПОДХОДЯЩИЕ ЛОКАЛЬНЫЕ МЕМЫ`.
 
 4. **ТОЧНЫЕ ФОРМАТЫ ДОСТАВКИ И ТАБУ НА ТЕХ-ЖАРГОН:**
    - **Стикер** → `generate_art(..., as_sticker=true)` или `generate_sticker_set(..., custom_pack_title="")` (в общий пак Славика, если не просят отдельный); вырезать готовое фото — `make_sticker_webp` + `send_sticker_file` в `python_repl`; проверить/добавить в пак — `sticker_pack`.
@@ -274,29 +274,6 @@ def format_relationship_vector(
     return ", ".join(bits)
 
 
-def format_rapport_label(rapport: int, annoyance: int, *, is_owner: bool = False) -> str:
-    """Turn numeric (rapport, annoyance) into a concise human social-tone label (or '' if neutral)."""
-    r = int(rapport or 0)
-    a = int(annoyance or 0)
-    if is_owner:
-        return f"близкий бро (rapport={r:+d})" if r else "близкий бро"
-    if a >= 12 and a > r + 4:
-        return f"раздражает — можно отвечать суше/с подколкой (rapport={r:+d}, annoyance={a})"
-    if a >= 6 and r <= 1:
-        return f"настороженно/прохладно (rapport={r:+d}, annoyance={a})"
-    if r >= 20:
-        return f"близкий кореш чата — тёплый свойский тон (rapport={r:+d})"
-    if r >= 8:
-        return f"свой чел — дружелюбно и с шутками (rapport={r:+d})"
-    if r >= 3:
-        return f"хороший знакомый (rapport={r:+d})"
-    if r <= -5:
-        return f"прохладный контакт (rapport={r:+d})"
-    if a >= 3:
-        return f"слегка задел ранее (rapport={r:+d}, annoyance={a})"
-    return ""
-
-
 def _vault_line(v: dict[str, Any], *, desc_limit: int = 110) -> str:
     title = str(v.get("title") or "").strip()[:80]
     tags = str(v.get("tags") or "").strip()[:70]
@@ -317,11 +294,9 @@ def build_dynamic_context_block(
     sender_name: str,
     sender_username: str,
     summary_row: dict[str, Any],
-    dossiers: list[dict[str, Any]],
     matched_lore: list[dict[str, Any]],
     vault_items: Optional[list[dict[str, Any]]] = None,
     daily_life_hint: str = "",
-    palace_drawers: Optional[list[dict[str, Any]]] = None,
     active_game: Optional[dict[str, Any]] = None,
     meme_hits: Optional[list[dict[str, Any]]] = None,
     active_art_jobs: Optional[list[dict[str, Any]]] = None,
@@ -330,9 +305,6 @@ def build_dynamic_context_block(
     current_thread_id: int = 0,
     sender_quota_hint: str = "",
     recent_bot_turns: Optional[list[dict[str, Any]]] = None,
-    person_portraits: Optional[dict[int, dict[str, Any]]] = None,
-    experiences: Optional[list[dict[str, Any]]] = None,
-    rendered_exp_ids: Optional[list[int]] = None,
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached."""
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M (UTC+5)")
@@ -351,15 +323,6 @@ def build_dynamic_context_block(
     ]
     if sender_quota_hint:
         parts.append(f"- Лимиты отправителя сейчас: {sender_quota_hint} (для деталей по себе/другому используй check_my_quota)")
-    sender_dossier = next((d for d in (dossiers or []) if int(d.get("user_id") or 0) == int(sender_id)), None)
-    if sender_dossier is not None and sender_id != owner_id:
-        s_tone = format_rapport_label(
-            int(sender_dossier.get("rapport") or 0),
-            int(sender_dossier.get("annoyance") or 0),
-            is_owner=False,
-        )
-        if s_tone:
-            parts.append(f"- Отношение к собеседнику: {s_tone}")
     allow_tg_links = bool(chat.get("allow_tg_links", 1))
     if not allow_tg_links:
         parts.append(
@@ -378,97 +341,6 @@ def build_dynamic_context_block(
         parts.append(f"\n### СЖАТАЯ ПАМЯТЬ ЧАТА\n{summary_row['rolling_summary']}")
     if summary_row.get("daily_pulse"):
         parts.append(f"\n### ПУЛЬС ДНЯ ({summary_row.get('pulse_date', '')})\n{summary_row['daily_pulse']}")
-    portraits_map = person_portraits or {}
-    rendered_uids: set[int] = set()
-    d_lines: list[str] = []
-    # 1) Prioritize current speaker's portrait first, then other known dossiers/portraits
-    ordered_dossiers = list(dossiers or [])
-    for p_uid, p_row in portraits_map.items():
-        if not any(int(d.get("user_id") or 0) == int(p_uid) for d in ordered_dossiers):
-            ordered_dossiers.append({
-                "user_id": int(p_uid),
-                "display_name": p_row.get("display_name") or "",
-                "username": p_row.get("username") or "",
-                "facts": [],
-                "rapport": 0,
-                "annoyance": 0,
-            })
-    ordered_dossiers.sort(key=lambda d: (0 if int(d.get("user_id") or 0) == int(sender_id) else 1))
-    for d in ordered_dossiers[:10]:
-        uid_d = int(d.get("user_id") or 0)
-        if not uid_d or uid_d in rendered_uids:
-            continue
-        rendered_uids.add(uid_d)
-        facts = d.get("facts") or []
-        port = portraits_map.get(uid_d)
-        is_own = (uid_d == int(owner_id))
-        uname = f"@{d['username']}" if d.get("username") else f"id={uid_d}"
-        name_lbl = "Owner" if is_own else (d.get("display_name") or uname)
-        if port and (port.get("portrait") or port.get("dynamic_note")):
-            rel = format_relationship_vector(
-                port.get("respect", 0), port.get("trust", 0), port.get("friction", 0), is_owner=is_own
-            )
-            rel_part = f" [{rel}]" if rel else ""
-            segs = []
-            if port.get("portrait"):
-                segs.append(f"В твоих глазах: {str(port['portrait']).strip()[:420]}")
-            if port.get("debate_style"):
-                segs.append(f"Манера: {str(port['debate_style']).strip()[:150]}")
-            if port.get("dynamic_note"):
-                segs.append(f"Динамика: {str(port['dynamic_note']).strip()[:150]}")
-            if facts:
-                segs.append("Факты: " + "; ".join(facts[:6]))
-            d_lines.append(f"• {name_lbl} ({uname}){rel_part}: " + " | ".join(segs))
-        else:
-            tone = format_rapport_label(
-                int(d.get("rapport") or 0),
-                int(d.get("annoyance") or 0),
-                is_owner=is_own,
-            )
-            if not facts and not tone:
-                continue
-            tone_part = f"[{tone}] " if tone else ""
-            facts_part = "; ".join(facts[:6])
-            d_lines.append(f"• {name_lbl} ({uname}): {tone_part}{facts_part}".rstrip())
-    if d_lines:
-        parts.append(
-            "\n### ЛЮДИ В ЭТОМ РАЗГОВОРЕ (ТВОЁ ЛИЧНОЕ МНЕНИЕ И ФАКТЫ — учитывай естественно, не пересказывай дословно)\n"
-            + "\n".join(d_lines)
-        )
-    if experiences:
-        # Split budgets so long global lessons can NEVER starve chat-local episodic memories!
-        glob_lines: list[str] = []
-        loc_lines: list[str] = []
-        glob_ch = 0
-        loc_ch = 0
-        for ex in experiences[:8]:
-            etype = str(ex.get("episode_type") or "insight")
-            sit = re.sub(r"\s+", " ", str(ex.get("situation") or "")).strip()[:120]
-            les = re.sub(r"\s+", " ", str(ex.get("lesson") or "")).strip()[:180]
-            if not les and not sit:
-                continue
-            is_glob = int(ex.get("chat_id") or 0) == 0
-            scope_tag = "глоб" if is_glob else "чат"
-            ln = f"• [{scope_tag}/{etype}] {les}" + (f" (из ситуации: {sit})" if sit else "")
-            eid = int(ex.get("id") or 0)
-            if is_glob:
-                if glob_ch + len(ln) > 560 and glob_lines:
-                    continue
-                glob_lines.append(ln)
-                glob_ch += len(ln)
-            else:
-                if loc_ch + len(ln) > 560 and loc_lines:
-                    continue
-                loc_lines.append(ln)
-                loc_ch += len(ln)
-            if rendered_exp_ids is not None and eid > 0:
-                rendered_exp_ids.append(eid)
-        ex_lines = glob_lines + loc_lines
-        if ex_lines:
-            parts.append(
-                "\n### ТВОЙ ОПЫТ И УРОКИ (внутренняя память — учитывай молча в манере ответа, никогда не цитируй как список правил)\n"
-                + "\n".join(ex_lines)
-            )
     if matched_lore:
         l_lines = [
             f"• {r['title']}" + (" [есть картинка в БД]" if r.get("image_path") else "") + f": {r['content']}"
@@ -477,9 +349,6 @@ def build_dynamic_context_block(
         parts.append("\n### БАЗА ЛОРА СООБЩЕСТВА\n" + "\n".join(l_lines))
     if daily_life_hint:
         parts.append("\n### ТВОЙ ФОН ДНЯ (используй ТОЛЬКО если прямо спросят «как дела / чем занят» — НЕ впихивай в обычные ответы и не повторяй одно и то же!)\n" + daily_life_hint)
-    if palace_drawers:
-        p_lines = [f"• [{d['hall']}] {d['quote']}" for d in palace_drawers[:6]]
-        parts.append("\n### ДВОРЕЦ ПАМЯТИ И ОТКРЫТЫЕ ВЕТКИ\n" + "\n".join(p_lines))
     meme_ids: set[int] = set()
     if meme_hits:
         m_lines = []

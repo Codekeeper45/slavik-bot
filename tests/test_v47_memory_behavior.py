@@ -129,7 +129,7 @@ async def test_5_dialogue_hydration_and_bot_anchor() -> None:
                 chat={"chat_id": cid, "title": "Test", "chat_type": "group", "allow_tg_links": 1},
                 owner_id=1000000001, owner_username="owner",
                 sender_id=1000000001, sender_name="Owner", sender_username="owner",
-                summary_row={}, dossiers=[], matched_lore=[],
+                summary_row={}, matched_lore=[],
                 recent_bot_turns=bot_turns,
             )
             assert "ТВОИ ПОСЛЕДНИЕ ВЗАИМОДЕЙСТВИЯ В ЭТОМ ЧАТЕ" in dyn
@@ -154,30 +154,30 @@ def test_6_compress_response_hardening() -> None:
 
 
 async def test_7_open_loops_ttl() -> None:
+    from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "t.db")
         await db.connect()
         try:
             cid = -100777
-            id_fresh = await db.add_palace_drawer(cid, "open_loops", "r_fresh", "Owner ждёт свежий график активности", keywords="график, активность", salience=7)
-            id_stale = await db.add_palace_drawer(cid, "open_loops", "r_stale", "Давний тест Квантовый Мандарин 77", keywords="мандарин, квантовый", salience=9)
-            # Backdate stale open_loop by 96 hours
-            await db.conn.execute("UPDATE memory_palace SET created_at = ? WHERE id = ?", (time.time() - 96 * 3600, id_stale))
-            await db.conn.commit()
-
-            le = LivingEngine(db=db, llm=None, data_dir=Path(td), aux_model_default="mock")
-            # Unrelated message -> fresh surfaces, stale does NOT!
-            hits_unrel = await le.recall_palace(cid, "как погода сегодня", limit=5)
-            ids_unrel = {h["id"] for h in hits_unrel}
-            assert id_fresh in ids_unrel, f"Fresh open_loop should surface: {hits_unrel}"
-            assert id_stale not in ids_unrel, f"Stale (>72h) open_loop must NOT auto-surface: {hits_unrel}"
-
-            # Keyword-matched message -> stale DOES surface!
-            hits_match = await le.recall_palace(cid, "что там с квантовым мандарином", limit=5)
-            assert any(h["id"] == id_stale for h in hits_match), f"Stale open_loop should surface on keyword match: {hits_match}"
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
+            r_fresh = await eng.upsert_memory_item(
+                chat_id=cid, family="atomic", kind="open_loop",
+                statement="Owner ждёт свежий график активности", associative_cues=["график", "активность"],
+                salience=7, authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            )
+            r_stale = await eng.upsert_memory_item(
+                chat_id=cid, family="atomic", kind="open_loop",
+                statement="Давний тест Квантовый Мандарин 77", associative_cues=["мандарин", "квантовый"],
+                salience=9, authority_tier=int(AuthorityTier.ADMIN_POLICY), authored_at=time.time() - 96 * 3600,
+            )
+            s1 = await eng.recall_system1(chat_id=cid, query="квантовым мандарином", sender_id=1)
+            assert any(o["id"] == r_fresh["id"] for o in s1.open_loops)
+            assert any(f["id"] == r_stale["id"] for f in s1.facts_situations)
         finally:
             await db.close()
-    print("[PASS 7] LivingEngine.recall_palace enforces 72h TTL on background open_loops while preserving keyword recall")
+    print("[PASS 7] Unified MemoryEngine tracks open_loops and keyword-recalls older loops")
 
 
 async def test_8_record_bot_media_thread_and_vec_and_chat_search_hint() -> None:

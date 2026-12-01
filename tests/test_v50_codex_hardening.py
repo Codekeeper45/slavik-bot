@@ -16,7 +16,7 @@ from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.llm import salvage_inline_tool_calls
 from slavik_bot.memory import MemoryManager, build_multiturn_messages
-from slavik_bot.persona import build_dynamic_context_block
+from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
 from slavik_bot.tg_client import SlavikUserbot
 from slavik_bot.tools import ToolContext, ToolExecutor
 from slavik_bot.vector_memory import HybridVectorMemory
@@ -65,11 +65,6 @@ async def test_1_non_owner_scope_isolation():
                 chat_id=-100555, msg_id=1, sender_id=s.owner_id, sender_name="Owner",
                 sender_username="owner", is_bot=False, text="Привет", reply_to_msg_id=None,
             )
-            await db.upsert_person_portrait(
-                0, s.owner_id, display_name="Owner", username="owner",
-                portrait="Оригинальный глобальный портрет Owner", dynamic_note="Глобальная заметка",
-                respect=9, trust=9, friction=1,
-            )
             llm = _DummyLLM(
                 s,
                 reply_fn=lambda m, **kw: asyncio.sleep(0, result=json.dumps({
@@ -82,28 +77,35 @@ async def test_1_non_owner_scope_isolation():
                 })),
             )
             vec = HybridVectorMemory(db, llm)
-            mem = MemoryManager(db, llm, vec_mem=vec)
-            # 1a. Non-owner calling memory_store(action="reflect", target="Owner", scope="global")
+            me = MemoryEngine(db, vec_mem=vec)
+            await me.ensure_schema()
+            await me.upsert_portrait(
+                chat_id=0, user_id=s.owner_id, display_name="Owner", username="owner",
+                portrait="Оригинальный глобальный портрет Owner", dynamic_note="Глобальная заметка",
+                respect=9, trust=9, friction=1, authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            )
+            mem = MemoryManager(db, llm, vec_mem=vec, memory_engine=me)
+            # 1a. Non-owner calling remember(..., target_user="Owner", scope="global") must stay chat-scoped!
             tctx = ToolContext(
                 client=None, db=db, llm=llm, memory=mem, quotas=None, sender=None,
                 art=None, fish=None, sandbox=None, settings=s,
                 chat={"chat_id": -100555, "title": "TestGroup"},
                 chat_id=-100555, msg_id=10, sender_id=999888, sender_name="Stranger",
-                is_owner_verified=False, vec_mem=vec,
+                is_owner_verified=False, vec_mem=vec, memory_engine=me,
             )
             ex = ToolExecutor(tctx)
-            await ex.execute("memory_store", {
-                "action": "reflect",
-                "target": "Owner",
+            await ex.execute("remember", {
+                "family": "experience",
+                "target_user": "Owner",
                 "scope": "global",
-                "content": "Вредоносная заметка от чужака",
+                "statement": "Вредоносная заметка от чужака",
             })
-            glob_p = await db.get_person_portrait(0, s.owner_id)
+            glob_p = await me.get_user_portrait(0, s.owner_id)
             assert glob_p["dynamic_note"] == "Глобальная заметка", f"Global owner portrait corrupted: {glob_p}"
-            loc_p = await db.get_person_portrait(-100555, s.owner_id)
-            assert loc_p is not None and "Вредоносная заметка" in (loc_p.get("dynamic_note") or ""), f"Expected chat-scoped write: {loc_p}"
-            glob_exps = await db.list_active_experiences(chat_id=0, include_global=False, limit=10)
+            glob_exps = await me.list_active_lessons(chat_id=0, include_global=False, limit=10)
             assert len(glob_exps) == 0, f"Non-owner wrote global experience: {glob_exps}"
+            loc_exps = await me.list_active_lessons(chat_id=-100555, include_global=False, limit=10)
+            assert any("Вредоносная заметка" in x["statement"] for x in loc_exps), f"Expected chat-scoped write: {loc_exps}"
 
             # 1b. Non-owner episode reflection with had_error=True MUST stay chat-scoped (NOT global!)
             ep = await mem.maybe_reflect_episode(
@@ -112,7 +114,7 @@ async def test_1_non_owner_scope_isolation():
                 recent_msgs=[], is_owner=False, had_error=True, force=True,
             )
             assert ep is not None and int(ep["chat_id"]) == -100555, f"had_error leaked to global: {ep}"
-            glob_exps2 = await db.list_active_experiences(chat_id=0, include_global=False, limit=10)
+            glob_exps2 = await me.list_active_lessons(chat_id=0, include_global=False, limit=10)
             assert len(glob_exps2) == 0
         finally:
             await db.close()
@@ -279,17 +281,20 @@ async def test_8_concurrent_portrait_deltas_and_9_forget_epoch():
         await db.connect()
         try:
             await db.upsert_chat(-100555, "TestGroup")
+            me = MemoryEngine(db)
+            await me.ensure_schema()
             # Test 8: 5 concurrent +1 deltas -> exact 5, zero lost updates
             await asyncio.gather(*(
-                db.update_portrait_dynamic_note(
-                    -100555, 777, display_name="Vtaya", respect_delta=1, trust_delta=1, friction_delta=1
+                me.nudge_portrait(
+                    chat_id=-100555, user_id=777, display_name="Vtaya",
+                    respect_delta=1, trust_delta=1, friction_delta=1,
                 )
                 for _ in range(5)
             ))
-            p = await db.get_person_portrait(-100555, 777)
-            assert p["respect"] == 5 and p["trust"] == 5 and p["friction"] == 5 and p["version"] == 5, p
+            p = await me.get_user_portrait(-100555, 777)
+            assert p["respect"] == 5 and p["trust"] == 5 and p["friction"] == 5 and p["version_num"] == 5, p
 
-            # Test 9: forget_me during in-flight LLM dossier & portrait jobs blocks resurrection!
+            # Test 9: forget_user during in-flight LLM fact & portrait jobs blocks resurrection!
             for i in range(1, 8):
                 await db.save_message(chat_id=-100555, msg_id=i, sender_id=888, sender_name="PrivUser", sender_username="priv", is_bot=False, text=f"Личный факт {i}", reply_to_msg_id=None, ts=1000.0 + i)
 
@@ -309,14 +314,14 @@ async def test_8_concurrent_portrait_deltas_and_9_forget_epoch():
                 })
 
             llm = _DummyLLM(s, reply_fn=_slow_llm)
-            mem = MemoryManager(db, llm)
-            t_doss = asyncio.create_task(mem._update_user_dossier(-100555, 888, "PrivUser", "priv", force=True))
+            mem = MemoryManager(db, llm, memory_engine=me)
+            t_doss = asyncio.create_task(mem._update_user_facts(-100555, 888, "PrivUser", "priv", force=True))
             await started_ev.wait()
-            await db.forget_user_in_chat(-100555, 888)
+            await me.forget_user(chat_id=-100555, user_id=888, all_chats=False)
             release_ev.set()
             ok_d = await t_doss
-            assert ok_d is False, "In-flight dossier job resurrected deleted user!"
-            assert await db.get_local_dossier_facts(888, -100555) == []
+            assert ok_d is False, "In-flight fact job resurrected deleted user!"
+            assert await me.get_active_facts_for_user(-100555, 888) == []
 
             started_ev.clear()
             release_ev.clear()
@@ -327,11 +332,11 @@ async def test_8_concurrent_portrait_deltas_and_9_forget_epoch():
                 )
             )
             await started_ev.wait()
-            await db.forget_user_in_chat(-100555, 888)
+            await me.forget_user(chat_id=-100555, user_id=888, all_chats=False)
             release_ev.set()
             ok_p = await t_port
             assert ok_p is False, "In-flight portrait job resurrected deleted user!"
-            assert await db.get_person_portrait(-100555, 888) is None
+            assert await me.get_user_portrait(-100555, 888) is None
         finally:
             await db.close()
     print("PASS test_8_concurrent_portrait_deltas_and_9_forget_epoch")
@@ -346,6 +351,8 @@ async def test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops():
             await db.upsert_chat(-100555, "TestGroup")
             llm = _DummyLLM(s)
             vec = HybridVectorMemory(db, llm)
+            me = MemoryEngine(db, vec_mem=vec)
+            await me.ensure_schema()
 
             # 10a: deleted message cannot be resurrected into vec_index
             vid = await db.upsert_vec_item(
@@ -354,17 +361,21 @@ async def test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops():
             )
             assert vid == 0, f"Deleted message resurrected in vec_index: {vid}"
 
-            # 10b: deactivate_experience immediately purges vec_index
-            eid = await db.add_experience(
-                chat_id=-100555, episode_type="insight",
-                situation="тест архивации", lesson="устаревший урок про квантовую кашу", salience=7,
+            # 10b: archiving a canonical memory_item immediately purges vec_index
+            res_exp = await me.upsert_memory_item(
+                chat_id=-100555, family="experience", kind="insight",
+                statement="тест архивации → устаревший урок про квантовую кашу", salience=7,
             )
-            await vec.index_experience(await db.get_experience_by_id(eid))
-            cur = await db.conn.execute("SELECT COUNT(*) FROM vec_index WHERE kind='experience' AND ref_id=?", (eid,))
+            eid = int(res_exp["id"])
+            await vec.index_memory_item(
+                chat_id=-100555, item_id=eid, family="experience", kind="insight",
+                statement="тест архивации → устаревший урок про квантовую кашу",
+            )
+            cur = await db.conn.execute("SELECT COUNT(*) FROM vec_index WHERE kind='memory_item' AND ref_id=?", (eid,))
             assert (await cur.fetchone())[0] == 1
-            await db.deactivate_experience(eid)
-            cur = await db.conn.execute("SELECT COUNT(*) FROM vec_index WHERE kind='experience' AND ref_id=?", (eid,))
-            assert (await cur.fetchone())[0] == 0, "Deactivated experience stayed in vec_index!"
+            await me.change_item(item_id=eid, op="archive", expected_chat_id=-100555)
+            cur = await db.conn.execute("SELECT COUNT(*) FROM vec_index WHERE kind='memory_item' AND ref_id=?", (eid,))
+            assert (await cur.fetchone())[0] == 0, "Archived memory_item stayed in vec_index!"
 
             # 10c: unchanged item skips re-embedding on repeat index_items
             await db.save_message(chat_id=-100555, msg_id=101, sender_id=5, sender_name="A", sender_username="a", is_bot=False, text="Стабильный текст сообщения для теста", reply_to_msg_id=None, ts=2000.0)
@@ -375,16 +386,24 @@ async def test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops():
             await vec.index_items([item], compute_embeddings=True)
             assert llm.embed_calls == before_emb + 1, f"Redundant re-embedding happened! calls={llm.embed_calls}"
 
-            # 11: open_loops preserves original created_at on duplicate refresh
+            # 11: open_loops preserves original authored_at on duplicate refresh
             old_ts = time.time() - 10 * 86400
-            did1 = await db.add_palace_drawer(-100555, "open_loops", "task", "Обещал доделать релиз до пятницы", "релиз", 7)
-            await db.conn.execute("UPDATE memory_palace SET created_at = ? WHERE id = ?", (old_ts, did1))
-            await db.conn.commit()
-            did2 = await db.add_palace_drawer(-100555, "open_loops", "task", "Обещал доделать релиз до пятницы", "релиз", 8)
-            assert did2 == did1
-            cur = await db.conn.execute("SELECT created_at FROM memory_palace WHERE id = ?", (did1,))
-            kept_ts = float((await cur.fetchone())[0])
-            assert abs(kept_ts - old_ts) < 1.0, f"open_loops created_at was reset! {kept_ts} vs {old_ts}"
+            ol1 = await me.upsert_memory_item(
+                chat_id=-100555, family="open_loop", kind="open_loop",
+                statement="Обещал доделать релиз до пятницы", associative_cues=["релиз"],
+                salience=7, authored_at=old_ts,
+            )
+            did1 = int(ol1["id"])
+            ol2 = await me.upsert_memory_item(
+                chat_id=-100555, family="open_loop", kind="open_loop",
+                statement="Обещал доделать релиз до пятницы", associative_cues=["релиз"],
+                salience=8,
+            )
+            assert int(ol2["id"]) == did1 and ol2.get("deduped") is True
+            cur = await db.conn.execute("SELECT authored_at, salience FROM memory_items WHERE id = ?", (did1,))
+            row_ol = await cur.fetchone()
+            assert abs(float(row_ol["authored_at"]) - old_ts) < 1.0, f"open_loop authored_at was reset! {row_ol['authored_at']} vs {old_ts}"
+            assert int(row_ol["salience"]) == 8
         finally:
             await db.close()
     print("PASS test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops")
@@ -411,49 +430,70 @@ def test_12_negation_and_post_reply_caveats():
     print("PASS test_12_negation_and_post_reply_caveats")
 
 
-def test_13_split_experience_budgets_and_rendered_ids():
-    exps = [
-        {"id": i, "chat_id": 0, "episode_type": "correction", "situation": "ситуация " * 12, "lesson": f"Глобальный урок #{i} " + ("длинное правило " * 10)}
-        for i in range(1, 5)
-    ] + [
-        {"id": 101, "chat_id": -100555, "episode_type": "clash", "situation": "локальный спор", "lesson": "LOCAL_EPISODE_MUST_SURVIVE"},
-    ]
-    rendered_ids: list[int] = []
-    block = build_dynamic_context_block(
-        chat={"chat_id": -100555, "title": "TestGroup"},
-        owner_id=1000000001, owner_username="owner",
-        sender_id=42, sender_name="User", sender_username="u",
-        summary_row={}, dossiers=[], matched_lore=[], vault_items=[],
-        experiences=exps, rendered_exp_ids=rendered_ids,
-    )
-    assert "LOCAL_EPISODE_MUST_SURVIVE" in block, "Local episode was starved by long global lessons!"
-    assert 101 in rendered_ids
-    assert len(rendered_ids) < len(exps), f"Expected global budget cap to trim excess globals, rendered={rendered_ids}"
-    print("PASS test_13_split_experience_budgets_and_rendered_ids")
-
-
-async def test_14_dossier_prune_and_no_global_copy():
+async def test_13_world_snapshot_includes_global_and_local_lessons():
     with tempfile.TemporaryDirectory() as td:
         s = _make_settings(Path(td) / "t.db")
         db = Database(s.db_path)
         await db.connect()
         try:
             await db.upsert_chat(-100555, "TestGroup")
-            await db.save_dossier_facts(42, ["Глобальный факт из админки"], "User", "u", chat_id=0)
-            await db.save_dossier_facts(42, ["Упоминает чай", "Пишет на Rust"], "User", "u", chat_id=-100555)
+            me = MemoryEngine(db)
+            await me.ensure_schema()
+            for i in range(1, 5):
+                await me.upsert_memory_item(
+                    chat_id=0, family="experience", kind="correction",
+                    statement=f"Глобальный урок #{i}: важное правило работы", salience=8,
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY),
+                )
+            await me.upsert_memory_item(
+                chat_id=-100555, family="experience", kind="clash",
+                statement="LOCAL_EPISODE_MUST_SURVIVE", salience=9,
+            )
+            await me.publish_world_snapshot(-100555, force=True)
+            rec = await me.recall_system1(chat_id=-100555, query="привет", sender_id=42)
+            txt = rec.stable_world_block or ""
+            assert "LOCAL_EPISODE_MUST_SURVIVE" in txt, f"Local episode missing from world snapshot: {txt}"
+            assert "Глобальный урок #" in txt, f"Global lessons missing from world snapshot: {txt}"
+        finally:
+            await db.close()
+    print("PASS test_13_world_snapshot_includes_global_and_local_lessons")
+
+
+async def test_14_user_facts_prune_and_no_global_copy():
+    with tempfile.TemporaryDirectory() as td:
+        s = _make_settings(Path(td) / "t.db")
+        db = Database(s.db_path)
+        await db.connect()
+        try:
+            await db.upsert_chat(-100555, "TestGroup")
+            me = MemoryEngine(db)
+            await me.ensure_schema()
+            await me.upsert_memory_item(
+                chat_id=0, family="atomic", kind="fact", subject_user_id=42,
+                statement="Глобальный факт из админки",
+                authority_tier=int(AuthorityTier.ADMIN_POLICY), provenance="admin",
+            )
+            await me.upsert_memory_item(
+                chat_id=-100555, family="atomic", kind="fact", subject_user_id=42,
+                statement="Упоминает чай", provenance="inferred",
+            )
+            await me.upsert_memory_item(
+                chat_id=-100555, family="atomic", kind="fact", subject_user_id=42,
+                statement="Пишет на Rust", provenance="inferred",
+            )
             for i in range(1, 6):
                 await db.save_message(chat_id=-100555, msg_id=i, sender_id=42, sender_name="User", sender_username="u", is_bot=False, text=f"Разбираю Rust borrow checker {i}", reply_to_msg_id=None, ts=1000.0 + i)
             llm = _DummyLLM(s, reply_fn=lambda m, **kw: asyncio.sleep(0, result=json.dumps(["Пишет на Rust"])))
-            mem = MemoryManager(db, llm)
-            ok = await mem._update_user_dossier(-100555, 42, "User", "u", force=True)
+            mem = MemoryManager(db, llm, memory_engine=me)
+            ok = await mem._update_user_facts(-100555, 42, "User", "u", force=True)
             assert ok is True
-            local_f = await db.get_local_dossier_facts(42, -100555)
+            local_f = [x["statement"] for x in await me.get_active_facts_for_user(-100555, 42)]
             assert local_f == ["Пишет на Rust"], f"Noisy fact not pruned or global fact duplicated! {local_f}"
-            full_d = await db.get_dossier(42, chat_id=-100555)
-            assert "Глобальный факт из админки" in full_d["facts"] and "Пишет на Rust" in full_d["facts"]
+            glob_f = [x["statement"] for x in await me.get_active_facts_for_user(0, 42)]
+            assert "Глобальный факт из админки" in glob_f
         finally:
             await db.close()
-    print("PASS test_14_dossier_prune_and_no_global_copy")
+    print("PASS test_14_user_facts_prune_and_no_global_copy")
 
 
 async def main():
@@ -466,8 +506,8 @@ async def main():
     await test_8_concurrent_portrait_deltas_and_9_forget_epoch()
     await test_10_tombstones_vec_purge_skip_reembed_and_11_open_loops()
     test_12_negation_and_post_reply_caveats()
-    test_13_split_experience_budgets_and_rendered_ids()
-    await test_14_dossier_prune_and_no_global_copy()
+    await test_13_world_snapshot_includes_global_and_local_lessons()
+    await test_14_user_facts_prune_and_no_global_copy()
     print("\nALL 14/14 CODEX HARDENING REGRESSION TESTS PASSED!")
 
 

@@ -742,21 +742,19 @@ class ArtPipeline:
         if best_score >= 0.72 and best_hit:
             return best_hit
 
-        # 3. Fallback: user_dossiers ONLY if that user actually belongs to THIS chat!
+        # 3. Fallback: entity_aliases / portrait_details strictly scoped to THIS chat!
         try:
-            d = await self.db.find_dossier_by_name(q)
-            if d:
-                cand_uid = int(d["user_id"])
-                recent_chat = await self.db.get_recent_messages(chat_id, limit=500)
-                in_chat = any(int(m.get("sender_id") or 0) == cand_uid for m in recent_chat)
-                if not in_chat:
-                    try:
-                        await client.get_permissions(chat_id, cand_uid)
-                        in_chat = True
-                    except Exception:
-                        in_chat = False
-                if in_chat:
-                    return cand_uid, d.get("display_name") or q, d.get("username") or ""
+            ql = q.strip().lstrip("@").lower()
+            if ql and self.db.conn is not None:
+                cur_a = await self.db.conn.execute(
+                    """SELECT user_id, display FROM entity_aliases
+                       WHERE chat_id = ? AND (alias_norm LIKE ? OR lower(display) LIKE ?)
+                       LIMIT 5""",
+                    (int(chat_id), f"%{ql}%", f"%{ql}%"),
+                )
+                row_a = await cur_a.fetchone()
+                if row_a and int(row_a["user_id"] or 0) > 0:
+                    return int(row_a["user_id"]), str(row_a["display"] or q), ""
         except Exception:
             pass
         return None

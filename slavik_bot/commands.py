@@ -1727,27 +1727,32 @@ class CommandHandler:
             await reply_html("\n".join(lines), auto_delete_sec=45.0)
             return True
 
-        # ---- v3: User Privacy Self-Service (/слпамять, /слзабудь) ----
+        # ---- User Privacy Self-Service (/слпамять, /слзабудь) via Unified MemoryEngine ----
         if cmd in ("слпамять", "slmemory"):
-            d = await self.db.get_dossier(sender_id, chat_id=chat_id)
-            facts = list((d or {}).get("facts") or [])
-            if not facts:
-                await reply_html("В этом чате у меня нет сохранённых фактов о тебе.")
+            me = getattr(self.memory, "memory_engine", None)
+            facts_rows = await me.get_active_facts_for_user(chat_id, sender_id, limit=25) if me is not None else []
+            port = await me.get_user_portrait(chat_id, sender_id) if me is not None else None
+            if not facts_rows and not (port and port.get("portrait")):
+                await reply_html("В этом чате у меня нет сохранённых фактов или портрета о тебе.")
                 return True
-            lines = [f"<b>Что я помню о тебе ({esc_html(sender_name)}) в этом чате ({len(facts)}):</b>"]
-            for f in facts[:25]:
-                lines.append(f"• {esc_html(f)}")
-            lines.append("\nЧтобы стереть все эти факты в этом чате, напиши <code>/слзабудь</code>.")
+            lines = [f"<b>Что я помню о тебе ({esc_html(sender_name)}) в этом чате:</b>"]
+            if port and port.get("portrait"):
+                lines.append(f"• <i>Портрет:</i> {esc_html(str(port['portrait'])[:260])}")
+            for fr in facts_rows[:25]:
+                lines.append(f"• {esc_html(str(fr.get('statement') or ''))}")
+            lines.append("\nЧтобы полностью стереть всё о себе в этом чате, напиши <code>/слзабудь</code>.")
             await reply_html("\n".join(lines), auto_delete_sec=45.0)
             return True
 
         if cmd in ("слзабудь", "slforget"):
             toks_f = {a.strip().lower() for a in args if a.strip()}
             all_c = is_dm and bool(toks_f & {"все", "всё", "all"})
-            res = await self.db.forget_user_in_chat(chat_id, sender_id, all_chats=all_c)
+            me = getattr(self.memory, "memory_engine", None)
+            res = await me.forget_user(chat_id=chat_id, user_id=sender_id, all_chats=all_c) if me is not None else {"erased_items": 0}
             scope_lbl = "во всех чатах" if all_c else "в этом чате"
-            emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"forget_user": True, "all_chats": all_c, "facts_deleted": res["facts_deleted"]})
-            await reply_html(f"🧹 Готово: удалил твои сохранённые факты ({scope_lbl}): <b>{res['facts_deleted']}</b>.", auto_delete_sec=45.0)
+            erased_n = int(res.get("erased_items") or 0)
+            emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"forget_user": True, "all_chats": all_c, "erased_items": erased_n})
+            await reply_html(f"🧹 Готово: стёр твои записи памяти ({scope_lbl}): <b>{erased_n}</b> (+ поставил барьер забвения).", auto_delete_sec=45.0)
             return True
 
         # ---- v3.3: Fast parallel history collect & oldest-messages commands (/слсбор, /сласк, /слначало) ----
@@ -2204,26 +2209,43 @@ class CommandHandler:
                 await reply_html(f"Переключил характер чата на <b>{esc_html(p['name'])}</b> (<code>{esc_html(pid)}</code>)")
                 return True
             if sub in ("опыт", "уроки", "experience", "exp"):
-                exps = await self.db.list_active_experiences(chat_id=chat_id, include_global=True, limit=12)
+                me = getattr(self.memory, "memory_engine", None)
+                exps = await me.list_active_lessons(chat_id=chat_id, include_global=True, limit=12) if me is not None else []
                 if not exps:
-                    await reply_html("<b>Журнал опыта Славика пока пуст.</b> Он наполняется автоматически после споров, правок и ситуаций.")
+                    await reply_html("<b>Уроков и рефлексий Славика пока нет.</b> Они формируются автоматически после споров, правок и сложных задач.")
                     return True
                 lines_e = []
                 for ex in exps:
-                    sc = "🌍 глоб" if int(ex.get("chat_id") or 0) == 0 else "💬 чат"
-                    sit_part = f"\n  <i>Ситуация: {esc_html(ex.get('situation','')[:140])}</i>" if ex.get("situation") else ""
+                    sc = "🌍 глоб" if int(ex.get("scope_chat_id") or 0) == 0 else "💬 чат"
                     lines_e.append(
-                        f"• <b>#{ex['id']}</b> [{sc}/{esc_html(ex.get('episode_type',''))} ★{ex.get('salience',5)}] "
-                        f"{esc_html(ex.get('lesson',''))}{sit_part}"
+                        f"• <b>#{ex['id']}</b> [{sc}/{esc_html(ex.get('kind','lesson'))} ★{ex.get('salience',5)}] "
+                        f"{esc_html(str(ex.get('statement') or ''))}"
                     )
                 await reply_html("<b>Опыт и уроки Славика:</b>\n" + "\n".join(lines_e))
                 return True
             if sub in ("мнение", "портрет", "opinion", "portrait"):
                 q_who = rest.strip().lstrip("@").lower()
-                ports = await self.db.list_all_portraits(chat_id=chat_id, limit=60)
-                own_p = await self.db.get_person_portrait(0, self.settings.owner_id)
-                if own_p and (own_p.get("portrait") or own_p.get("dynamic_note")):
-                    ports = [own_p] + [p for p in ports if int(p.get("user_id") or 0) != int(self.settings.owner_id)]
+                me = getattr(self.memory, "memory_engine", None)
+                ports: list[dict[str, Any]] = []
+                if me is not None:
+                    await me.ensure_schema()
+                    cur_p = await self.db.conn.execute(
+                        """SELECT m.subject_user_id AS user_id, m.statement AS portrait,
+                                  COALESCE(pd.display_name, '') AS display_name,
+                                  COALESCE(pd.username, '') AS username,
+                                  COALESCE(pd.respect, 0) AS respect,
+                                  COALESCE(pd.trust, 0) AS trust,
+                                  COALESCE(pd.friction, 0) AS friction,
+                                  COALESCE(pd.debate_style, '') AS debate_style,
+                                  COALESCE(pd.dynamic_note, '') AS dynamic_note
+                           FROM memory_items m
+                           LEFT JOIN portrait_details pd ON pd.item_version_id = m.id
+                           WHERE m.scope_chat_id = ? AND m.family = 'portrait'
+                             AND m.status = 'active' AND m.superseded_by_id IS NULL
+                           ORDER BY m.modified_at DESC LIMIT 60""",
+                        (int(chat_id),),
+                    )
+                    ports = [dict(r) for r in await cur_p.fetchall()]
                 if not ports:
                     await reply_html("<b>Живых портретов в этом чате пока нет.</b> Они формируются автоматически по сообщениям участников.")
                     return True

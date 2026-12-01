@@ -302,17 +302,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": "Поиск визуальных рефов чата + Visual Entity Cards и пиксельная проверка (on_image_text — строго текст НА пикселях, не в подписи!; precision='strict' без подстав).",
+            "description": "Глубокий поиск визуальных рефов чата + ВСЕХ релевантных стикерпаков (параллельный Vision-скан + пиксельный судья; возвращает ВСЕ найденные варианты, отсеивает подписи-ловушки и кладёт файлы в /workspace/found_refs/).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "on_image_text": {"type": "string", "description": "Точный текст на самой картинке/стикере."},
+                    "on_image_text": {"type": "string", "description": "Точный текст на самой картинке/стикере (автоматически сканирует все релевантные стикерпаки и фото чата!)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
                     "sender": {"type": "string"},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
+                    "pack_names": {"type": "array", "items": {"type": "string"}, "description": "Опционально short_name конкретных стикерпаков для скана."},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
-                    "limit": {"type": "integer", "default": 5},
+                    "limit": {"type": "integer", "default": 6},
                 },
                 "required": ["query"],
             },
@@ -736,20 +737,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
-    # ---- 5. COGNITIVE MEMORY 3.0, REMINDERS, GAMES, PRIVACY & SKILLS ----
+    # ---- 5. UNIFIED COGNITIVE MEMORY, REMINDERS, GAMES, PRIVACY & SKILLS ----
     {
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Быстрый локальный Memory 3.0 поиск (L1 факты, L2 ситуации, L3 портреты, открытые ветки и ассоциации). Возвращает ref + источники или честный пустой результат.",
+            "description": "Единый быстрый поиск по памяти (L1 факты, L2 ситуации, L3 портреты, культура/мемы, уроки, открытые ветки, лор, my_trace своих прошлых шагов).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops"]},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "my_trace"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },
-                "required": ["query"],
             },
         },
     },
@@ -772,13 +772,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "Записать факт, ситуацию, обещание или урок в Memory 3.0 со ссылкой на source_msg_id и associative_cues.",
+            "description": "Записать факт о человеке/чате, ситуацию, мем/культуру, обещание или урок в единую память (с source_msg_id и cues).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "statement": {"type": "string"},
                     "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience"], "default": "atomic"},
                     "kind": {"type": "string", "default": "fact"},
+                    "target_user": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["chat", "global"], "default": "chat"},
                     "slot_key": {"type": "string"},
                     "title": {"type": "string"},
                     "cues": {"type": "array", "items": {"type": "string"}},
@@ -803,29 +805,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "reason": {"type": "string"},
                 },
                 "required": ["ref", "op"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "memory_store",
-            "description": "Legacy-память: user_fact, note, reflect (вывод/мнение), search, daily_pulse, my_trace.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["user_fact", "note", "reflect", "search", "daily_pulse", "my_trace"]},
-                    "target": {"type": "string"},
-                    "fact": {"type": "string"},
-                    "title": {"type": "string"},
-                    "content": {"type": "string"},
-                    "aliases": {"type": "string"},
-                    "scope": {"type": "string", "enum": ["chat", "global"]},
-                    "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"]},
-                    "salience": {"type": "integer"},
-                    "query": {"type": "string"},
-                },
-                "required": ["action"],
             },
         },
     },
@@ -3653,9 +3632,10 @@ class ToolExecutor:
             uid = int(t_str)
             if not await self._is_user_in_current_chat(uid):
                 raise PermissionError("Этот пользователь не найден в текущем чате")
-            d = await self.ctx.db.get_dossier(uid)
-            if d:
-                return uid, d.get("display_name") or str(uid), d.get("username") or ""
+            if self.ctx.memory_engine is not None:
+                p_u = await self.ctx.memory_engine.get_user_portrait(self.ctx.chat_id, uid)
+                if p_u and p_u.get("display_name"):
+                    return uid, str(p_u["display_name"]), str(p_u.get("username") or "")
             try:
                 u = await self.ctx.client.get_entity(uid)
                 nm = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip() or str(uid)
@@ -3718,26 +3698,43 @@ class ToolExecutor:
         if best_score >= 0.72 and best_hit:
             return best_hit
 
-        # 3. Dossier lookup only if the matched user belongs to THIS chat
-        d = await self.ctx.db.find_dossier_by_name(t_str)
-        if d and await self._is_user_in_current_chat(int(d["user_id"])):
-            return int(d["user_id"]), d.get("display_name") or t_str, d.get("username") or ""
+        # 3. Entity alias lookup strictly scoped to THIS chat
+        try:
+            ql = t_str.strip().lstrip("@").lower()
+            if ql and self.ctx.db.conn is not None:
+                cur_a = await self.ctx.db.conn.execute(
+                    "SELECT user_id, display FROM entity_aliases WHERE chat_id = ? AND (alias_norm LIKE ? OR lower(display) LIKE ?) LIMIT 3",
+                    (int(self.ctx.chat_id), f"%{ql}%", f"%{ql}%"),
+                )
+                row_a = await cur_a.fetchone()
+                if row_a and int(row_a["user_id"] or 0) > 0:
+                    return int(row_a["user_id"]), str(row_a["display"] or t_str), ""
+        except Exception:
+            pass
 
         raise ValueError(f"Участник '{target}' не найден в этом чате")
 
     async def _do_remember_user(self, target: str | int, fact: str) -> dict[str, Any]:
-        clean = (fact or "").strip()[:160]
+        clean = (fact or "").strip()[:240]
         if not clean:
             return {"ok": False, "error": "Пустой факт"}
         uid, dname, uname = await self._resolve_user(target)
-        d = await self.ctx.db.get_dossier(uid, chat_id=self.ctx.chat_id)
-        old = list((d or {}).get("facts") or [])
-        facts = merge_facts(old, [clean], limit=14)
-        if facts == old:
-            return {"ok": True, "user_id": uid, "name": dname, "facts_count": len(facts), "note": "такой факт уже есть"}
-        # Keep the dossier counter (don't reset auto-update cadence) while saving
-        await self.ctx.db.save_dossier_facts(uid, facts, dname, uname, reset_counter=False, chat_id=self.ctx.chat_id)
-        return {"ok": True, "user_id": uid, "name": dname, "facts_count": len(facts)}
+        if self.ctx.memory_engine is None:
+            return {"ok": False, "error": "MemoryEngine не инициализирован"}
+        from .memory_engine import AuthorityTier
+        res = await self.ctx.memory_engine.upsert_memory_item(
+            chat_id=self.ctx.chat_id,
+            family="atomic",
+            kind="fact",
+            subject_user_id=uid,
+            speaker_user_id=self.ctx.sender_id,
+            statement=clean,
+            associative_cues=[x for x in (dname, uname) if x and len(x) >= 2],
+            provenance="self_asserted" if (uid == self.ctx.sender_id or self.ctx.is_owner) else "peer_report",
+            authority_tier=int(AuthorityTier.ADMIN_POLICY if self.ctx.is_owner else AuthorityTier.PEER_ASSERTION),
+            source_msg_id=int(self.ctx.msg_id or 0),
+        )
+        return {"ok": bool(res.get("ok")), "id": res.get("id"), "user_id": uid, "name": dname}
 
     async def _detect_media_meta(self, msg) -> tuple[str, str, str]:
         """Return (media_kind, ext, mime_type) for a Telethon message."""
@@ -4755,75 +4752,19 @@ class ToolExecutor:
 
         if method == "list_chat_sticker_packs":
             lim = max(1, min(80, int(args.get("limit") or 40)))
-            scan_msgs = max(100, min(3000, int(args.get("scan_messages") or 1500)))
-            packs: dict[str, dict[str, Any]] = {}
-            seen_sid_to_sname: dict[int, str] = {}
-            # 1. Check supergroup's official linked sticker pack + scan recent Telegram sticker messages in THIS chat
-            if c.client is not None:
-                from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID
-                from telethon.tl.functions.messages import GetStickerSetRequest
-                from telethon.tl.functions.channels import GetFullChannelRequest
-                try:
-                    full = await c.client(GetFullChannelRequest(channel=c.chat_id))
-                    g_ss = getattr(getattr(full, "full_chat", None), "stickerset", None)
-                    if g_ss and getattr(g_ss, "short_name", None):
-                        sn_g = str(g_ss.short_name)
-                        packs[sn_g] = {
-                            "short_name": sn_g,
-                            "title": str(getattr(g_ss, "title", "") or sn_g),
-                            "pack_count": int(getattr(g_ss, "count", 0) or 0),
-                            "count_in_chat": 999,
-                            "is_group_pack": True,
-                            "sample_msg_id": 0,
-                        }
-                except Exception:
-                    pass
-                try:
-                    async for m in c.client.iter_messages(c.chat_id, limit=scan_msgs):
-                        doc = getattr(getattr(m, "media", None), "document", None)
-                        if not doc:
-                            continue
-                        st_attr = next((a for a in (doc.attributes or []) if isinstance(a, DocumentAttributeSticker)), None)
-                        if not st_attr:
-                            continue
-                        ss = getattr(st_attr, "stickerset", None)
-                        sid = int(getattr(ss, "id", 0) or 0)
-                        shash = int(getattr(ss, "access_hash", 0) or 0)
-                        sname = str(getattr(ss, "short_name", "") or "") or seen_sid_to_sname.get(sid, "")
-                        if sname:
-                            ent = packs.setdefault(sname, {"short_name": sname, "title": sname, "count_in_chat": 0, "sample_msg_id": int(m.id)})
-                            ent["count_in_chat"] += 1
-                            if not ent.get("sample_msg_id"):
-                                ent["sample_msg_id"] = int(m.id)
-                        elif sid and shash and len(packs) < lim:
-                            try:
-                                res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetID(id=sid, access_hash=shash), hash=0))
-                                sn_real = str(getattr(res_ss.set, "short_name", "") or str(sid))
-                                st_title = str(getattr(res_ss.set, "title", "") or sn_real)
-                                seen_sid_to_sname[sid] = sn_real
-                                ent = packs.setdefault(
-                                    sn_real,
-                                    {
-                                        "short_name": sn_real,
-                                        "title": st_title,
-                                        "pack_count": int(getattr(res_ss.set, "count", 0) or 0),
-                                        "count_in_chat": 0,
-                                        "sample_msg_id": int(m.id),
-                                    },
-                                )
-                                ent["count_in_chat"] += 1
-                            except Exception:
-                                seen_sid_to_sname[sid] = f"id_{sid}"
-                except Exception as e:
-                    log.debug("list_chat_sticker_packs iter failed: %s", e)
-            out_packs = sorted(packs.values(), key=lambda x: (1 if x.get("is_group_pack") else 0, x.get("count_in_chat", 0)), reverse=True)[:lim]
-            return out_packs
+            scan_msgs = max(100, min(1500, int(args.get("scan_messages") or 600)))
+            q_sp = str(args.get("query") or "").strip()
+            if c.ref_engine is not None:
+                return await c.ref_engine.discover_chat_sticker_packs(
+                    c.client, c.chat_id, query=q_sp, max_packs=lim, scan_recent=scan_msgs
+                )
+            return []
 
         if method == "download_sticker_pack":
             sname = str(args.get("short_name") or "").strip()
             if not sname or c.client is None:
                 return {"ok": False, "error": "Нужен short_name стикерпака"}
-            lim = max(1, min(200, int(args.get("limit") or 120)))
+            lim = max(1, min(200, int(args.get("limit") or 200)))
             out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
             if ws_dir is None:
@@ -4835,89 +4776,49 @@ class ToolExecutor:
             dest_dir.mkdir(parents=False, exist_ok=True)
             if dest_dir.resolve().parent != ws_real:
                 return {"ok": False, "error": "Destination escapes sandbox workspace"}
-            dir_fd = os.open(str(dest_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-            from telethon.tl.functions.messages import GetStickerSetRequest
-            from telethon.tl.types import InputStickerSetShortName, DocumentAttributeSticker
-            try:
-                res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sname), hash=0))
-            except Exception as e:
-                os.close(dir_fd)
-                return {"ok": False, "error": f"Не удалось загрузить стикерпак '{sname}': {e}"}
-            sem_dl = asyncio.Semaphore(6)
-
-            def _safe_write_rel(rel_name: str, payload: bytes) -> bool:
+            if c.ref_engine is not None:
+                cache_root = c.settings.db_path.parent / "sticker_packs"
+                dl = await c.ref_engine.download_sticker_pack_cached(c.client, sname, cache_root=cache_root, limit=lim)
+                if not dl.get("ok"):
+                    return dl
+                dir_fd = os.open(str(dest_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                items_ws: list[dict[str, Any]] = []
                 try:
-                    fd = os.open(
-                        rel_name,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                        0o644,
-                        dir_fd=dir_fd,
-                    )
-                except FileExistsError:
-                    # Only reuse if existing entry is a regular non-symlink file
-                    st_f = os.stat(rel_name, dir_fd=dir_fd, follow_symlinks=False)
-                    return os.path.isfile(dest_dir / rel_name) and not (dest_dir / rel_name).is_symlink() and st_f.st_size > 0
-                try:
-                    os.write(fd, payload)
+                    for st in (dl.get("stickers") or []):
+                        src_p = Path(str(st["abs_path"]))
+                        rel_fn = str(st["filename"])
+                        if not src_p.is_file() or (dest_dir / rel_fn).is_symlink():
+                            continue
+                        try:
+                            st_e = os.stat(rel_fn, dir_fd=dir_fd, follow_symlinks=False)
+                            exists_ok = st_e.st_size > 0
+                        except FileNotFoundError:
+                            exists_ok = False
+                        if not exists_ok:
+                            fd_w = os.open(rel_fn, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dir_fd)
+                            try:
+                                os.write(fd_w, src_p.read_bytes())
+                            finally:
+                                os.close(fd_w)
+                        items_ws.append({
+                            "index": int(st["index"]),
+                            "doc_id": int(st["doc_id"]),
+                            "emoji": st.get("emoji", ""),
+                            "mime": st.get("mime", ""),
+                            "path": f"/workspace/{out_sub}/{rel_fn}",
+                        })
                 finally:
-                    os.close(fd)
-                return True
-
-            async def _dl_one(idx_d: int, doc: Any) -> Optional[dict[str, Any]]:
-                mime = str(getattr(doc, "mime_type", "") or "").lower()
-                alt = ""
-                for a in (getattr(doc, "attributes", None) or []):
-                    if isinstance(a, DocumentAttributeSticker):
-                        alt = str(getattr(a, "alt", "") or "")
-                ext = "webp" if "webp" in mime else ("png" if "png" in mime else "webp")
-                fname = f"st_{idx_d:03d}_{doc.id}.{ext}"
-                fpath = dest_dir / fname
-                try:
-                    already_ok = False
-                    try:
-                        st_e = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
-                        if st_e.st_size > 0 and not fpath.is_symlink():
-                            already_ok = True
-                    except FileNotFoundError:
-                        pass
-                    if not already_ok:
-                        async with sem_dl:
-                            if "webp" in mime or "png" in mime or "jpeg" in mime:
-                                raw = await c.client.download_media(doc, file=bytes)
-                            else:
-                                thumbs = getattr(doc, "thumbs", None) or []
-                                raw = await c.client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
-                        if raw:
-                            already_ok = _safe_write_rel(fname, raw)
-                    if already_ok:
-                        return {
-                            "index": idx_d,
-                            "doc_id": int(doc.id),
-                            "emoji": alt,
-                            "mime": mime,
-                            "path": f"/workspace/{out_sub}/{fname}",
-                        }
-                except Exception:
-                    return None
-                return None
-
-            try:
-                raw_items = await asyncio.gather(
-                    *(_dl_one(idx, doc) for idx, doc in enumerate((res_ss.documents or [])[:lim], 1)),
-                    return_exceptions=False,
-                )
-            finally:
-                os.close(dir_fd)
-            items_out = [x for x in raw_items if x is not None]
-            return {
-                "ok": True,
-                "short_name": sname,
-                "title": str(getattr(res_ss.set, "title", "") or sname),
-                "total_in_pack": int(getattr(res_ss.set, "count", len(items_out)) or len(items_out)),
-                "downloaded": len(items_out),
-                "dir": f"/workspace/{out_sub}",
-                "stickers": items_out,
-            }
+                    os.close(dir_fd)
+                return {
+                    "ok": True,
+                    "short_name": dl["short_name"],
+                    "title": dl["title"],
+                    "total_in_pack": dl["total_in_pack"],
+                    "downloaded": len(items_ws),
+                    "dir": f"/workspace/{out_sub}",
+                    "stickers": items_ws,
+                }
+            return {"ok": False, "error": "RefEngine unavailable"}
 
         if method == "send_voice":
             return {
@@ -5374,7 +5275,8 @@ class ToolExecutor:
                         uname = u_obj.username
             except Exception:
                 pass
-            dos = await c.db.get_dossier(uid, chat_id=c.chat_id) or {}
+            facts_u = [r["statement"] for r in await c.memory_engine.get_active_facts_for_user(c.chat_id, uid, limit=12)] if c.memory_engine else []
+            port_u = await c.memory_engine.get_user_portrait(c.chat_id, uid) if c.memory_engine else None
             sub = await c.db.get_subscription(c.chat_id, uid) or {}
             return {
                 "user_id": uid,
@@ -5385,9 +5287,11 @@ class ToolExecutor:
                 "is_bot": is_bot,
                 "has_avatar": has_avatar,
                 "status": status_name,
-                "facts": dos.get("facts") or [],
-                "rapport": dos.get("rapport", 0),
-                "annoyance": dos.get("annoyance", 0),
+                "facts": facts_u,
+                "portrait": (port_u.get("portrait") if port_u else ""),
+                "respect": int(port_u.get("respect") or 0) if port_u else 0,
+                "trust": int(port_u.get("trust") or 0) if port_u else 0,
+                "friction": int(port_u.get("friction") or 0) if port_u else 0,
                 "tier": sub.get("tier", "free"),
             }
 
@@ -5441,25 +5345,30 @@ class ToolExecutor:
             ]
 
         if method == "search_palace":
-            q = str(args.get("query") or "").strip().lower()
+            q = str(args.get("query") or "").strip()
             lim = max(1, min(30, int(args.get("limit") or 10)))
-            rows = await c.db.list_palace_drawers(chat_id=c.chat_id, limit=120)
-            if q:
-                rows = [r for r in rows if q in f"{r.get('hall','')} {r.get('room','')} {r.get('quote','')} {r.get('keywords','')}".lower()]
-            return rows[:lim]
+            if c.memory_engine is None:
+                return []
+            s1 = await c.memory_engine.recall_system1(chat_id=c.chat_id, query=q or "память", sender_id=c.sender_id, thread_id=c.thread_id)
+            return [{"id": x["id"], "family": x["family"], "kind": x["kind"], "statement": x["statement"]} for x in s1.facts_situations[:lim]]
 
         if method == "save_palace":
             hall = str(args.get("hall") or "facts").strip().lower()
-            if hall not in ("facts", "events", "preferences", "promises", "open_loops", "memes"):
-                hall = "facts"
-            quote = str(args.get("quote") or "").strip()[:300]
-            if not quote:
-                raise ValueError("Пустой текст для Дворца Памяти")
-            room = str(args.get("room") or "general").strip()[:40]
-            kws = str(args.get("keywords") or "").strip()[:120]
+            quote = str(args.get("quote") or "").strip()[:400]
+            if not quote or c.memory_engine is None:
+                raise ValueError("Пустой текст для памяти")
+            from .memory_engine import AuthorityTier
+            fam = "culture" if hall == "memes" else ("situation" if hall == "events" else "atomic")
+            kind = "open_loop" if hall == "open_loops" else ("meme" if hall == "memes" else hall)
+            kws = [x.strip() for x in str(args.get("keywords") or "").split() if len(x.strip()) >= 2][:8]
             sal = max(1, min(10, int(args.get("salience") or 6)))
-            pid = await c.db.add_palace_drawer(c.chat_id, hall=hall, room=room, quote=quote, keywords=kws, salience=sal)
-            return {"ok": True, "id": pid, "hall": hall}
+            res_p = await c.memory_engine.upsert_memory_item(
+                chat_id=c.chat_id, family=fam, kind=kind, statement=quote, associative_cues=kws,
+                salience=sal, provenance="self_asserted" if c.is_owner else "peer_report",
+                authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.PEER_ASSERTION),
+                source_msg_id=int(c.msg_id or 0),
+            )
+            return {"ok": bool(res_p.get("ok")), "id": res_p.get("id"), "family": fam, "kind": kind}
 
         if method == "schedule_followup":
             return await self._do_schedule_followup(
@@ -5571,10 +5480,18 @@ class ToolExecutor:
 
         if method == "get_dossier":
             uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
-            d = await c.db.get_dossier(uid, chat_id=c.chat_id)
-            if not d:
-                return {"user_id": uid, "display_name": dname, "username": uname, "facts": []}
-            return {k: d.get(k) for k in ("user_id", "display_name", "username", "facts", "rapport", "annoyance")}
+            facts_u = [r["statement"] for r in await c.memory_engine.get_active_facts_for_user(c.chat_id, uid, limit=20)] if c.memory_engine else []
+            port_u = await c.memory_engine.get_user_portrait(c.chat_id, uid) if c.memory_engine else None
+            return {
+                "user_id": uid,
+                "display_name": dname,
+                "username": uname,
+                "facts": facts_u,
+                "portrait": (port_u.get("portrait") if port_u else ""),
+                "respect": int(port_u.get("respect") or 0) if port_u else 0,
+                "trust": int(port_u.get("trust") or 0) if port_u else 0,
+                "friction": int(port_u.get("friction") or 0) if port_u else 0,
+            }
 
         if method == "save_memory":
             title = str(args.get("title") or "").strip()[:160]
@@ -5603,13 +5520,14 @@ class ToolExecutor:
 
         if method == "search_memory":
             q = str(args.get("query") or "")
+            mem_hits: list[dict[str, Any]] = []
+            if c.memory_engine is not None and q.strip():
+                s1 = await c.memory_engine.recall_system1(chat_id=c.chat_id, query=q, sender_id=c.sender_id, thread_id=c.thread_id)
+                mem_hits = [{"id": x["id"], "family": x["family"], "kind": x["kind"], "statement": x["statement"]} for x in s1.facts_situations[:8]]
             return {
                 "lore": await c.db.search_lore(q, limit=6, chat_id=c.chat_id),
                 "media": await c.db.search_media_vault(q, limit=6, chat_id=c.chat_id),
-                "dossiers": [
-                    {k: d.get(k) for k in ("user_id", "display_name", "username", "facts")}
-                    for d in await c.db.search_dossiers(q, limit=5, chat_id=c.chat_id)
-                ],
+                "memory": mem_hits,
             }
 
         raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
@@ -5967,7 +5885,19 @@ class ToolExecutor:
             created_by=c.sender_id,
             thread_id=c.thread_id,
         )
-        await c.db.add_palace_drawer(c.chat_id, "open_loops", f"agenda_{aid}", f"{target}: {clean_about}", target, salience=8)
+        if c.memory_engine is not None:
+            try:
+                from .memory_engine import AuthorityTier
+                await c.memory_engine.upsert_memory_item(
+                    chat_id=c.chat_id, family="atomic", kind="open_loop",
+                    subject_user_id=c.sender_id, speaker_user_id=c.sender_id,
+                    slot_key=f"agenda_{aid}", statement=f"Напоминание ({target}): {clean_about}",
+                    associative_cues=[target, "напоминание"], provenance="self_asserted",
+                    authority_tier=int(AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                    salience=8, source_msg_id=int(c.msg_id or 0), share_scope="local",
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "id": aid,
@@ -6177,8 +6107,6 @@ class ToolExecutor:
             return act == "list"
         if name == "sticker_pack":
             return act == "info"
-        if name == "memory_store":
-            return act in ("search", "daily_pulse", "my_trace")
         if name == "reminders":
             return act == "list"
         if name == "chat_game":
@@ -6272,7 +6200,7 @@ class ToolExecutor:
             "web_inspect_image", "chat_inspect_image",
             "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search",
             "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
-            "web_research", "memory_store", "media_vault", "search_lore", "list_saved_media",
+            "web_research", "media_vault", "list_saved_media",
             "recall", "memory_open",
         }
         if not is_failed and name in _research_tools:
@@ -6369,19 +6297,6 @@ class ToolExecutor:
                     name = "add_to_sticker_pack"
                 else:
                     return "Неизвестное action для sticker_pack (используй 'info' или 'add')."
-            elif name == "memory_store":
-                act = str(args.get("action") or "").strip().lower()
-                _ms_map = {
-                    "user_fact": "update_user_fact",
-                    "note": "save_memory_note",
-                    "reflect": "reflect_memory",
-                    "search": "search_lore",
-                    "daily_pulse": "get_daily_pulse",
-                    "my_trace": "get_my_trace",
-                }
-                if act not in _ms_map:
-                    return "Неизвестное action для memory_store (user_fact|note|reflect|search|daily_pulse|my_trace)."
-                name = _ms_map[act]
             elif name == "reminders":
                 act = str(args.get("action") or "").strip().lower()
                 _rem_map = {"schedule": "schedule_followup", "list": "list_reminders", "cancel": "cancel_reminder"}
@@ -6703,9 +6618,10 @@ class ToolExecutor:
                 prec = str(args.get("precision") or "strict").strip().lower()
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
-                lim_f = max(1, min(8, int(args.get("limit") or 5)))
+                lim_f = max(1, min(8, int(args.get("limit") or 6)))
+                exp_packs = [str(p).strip() for p in (args.get("pack_names") or []) if str(p).strip()] if isinstance(args.get("pack_names"), list) else []
 
-                # 1. Ref Engine 2.0: Visual Entity Registry & separated on-image OCR index
+                # 1. Ref Engine: Visual Entity Registry + Deep One-Call Multi-Pack & Photo Pixel Search
                 ent_lines: list[str] = []
                 if c.ref_engine is not None:
                     try:
@@ -6717,27 +6633,73 @@ class ToolExecutor:
                                 f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "
                                 f"НЕ ПУТАТЬ: {ent['not_to_confuse_with'] or '—'}"
                             )
-                        if on_img_txt:
-                            ocr_hits = await c.ref_engine.search_media_by_field(
-                                chat_id=c.chat_id, query=on_img_txt, field="ocr_text", media_kind=mk_f, limit=lim_f
+                        need_deep_pixel_scan = bool(on_img_txt or exp_packs or mk_f == "sticker")
+                        if need_deep_pixel_scan:
+                            ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
+                            v_mdl = c.chat.get("vision_model_override") or await c.db.get_setting("vision_model", c.settings.default_chat_model)
+                            deep_res = await c.ref_engine.deep_visual_search(
+                                client=c.client,
+                                chat_id=c.chat_id,
+                                query=q_ref,
+                                on_image_text=on_img_txt,
+                                media_kind=mk_f,
+                                explicit_packs=exp_packs,
+                                workspace_dir=ws_dir,
+                                cache_root=(c.settings.db_path.parent / "sticker_packs"),
+                                vision_model=v_mdl,
+                                max_packs=5,
+                                max_total_stickers=300,
+                                art_pipeline=c.art,
                             )
-                            if ocr_hits:
-                                ocr_lines = [
-                                    f"• [OCR_PIXELS overlap={h['field_overlap']}] {h['source_kind']}:{h['source_ref']} ({h['media_kind']}) | текст на пикселях: «{h['ocr_text'][:120]}»"
-                                    for h in ocr_hits
-                                ]
-                                return wrap_untrusted("найденные медиа по тексту НА картинке (OCR)", "\n".join(ent_lines + ocr_lines))
-                            if prec == "strict":
-                                ent_lines.append(
-                                    f"⚠️ В локальном OCR-индексе пока нет точного совпадения текста «{on_img_txt}» на пикселях. "
-                                    "НЕ принимай посты, где фраза только в подписи Telegram! Для глубокого поиска по стикерам/фото чата используй python_repl: "
-                                    "`list_chat_sticker_packs()` -> `download_sticker_pack(short_name, limit=120)` (качай ВЕСЬ пак!). "
-                                    "ВНИМАНИЕ: Tesseract часто не читает стилизованный/рукописный шрифт на стикерах — самый быстрый и точный способ "
-                                    "склеить скачанные стикеры батчами по 16–20 шт. через `make_contact_sheet(batch, cols=4, thumb_size=280, start_index=...)` "
-                                    "и прогнать 4–6 контакт-листов через `inspect_image(sheet, ...)` (а найденный номер [N] перепроверить одиночным `inspect_image`!)."
+                            d_lines = list(ent_lines)
+                            sp_desc = ", ".join(
+                                f"{p['short_name']} («{p['title']}», {p['downloaded']}/{p['total_in_pack']} шт.)"
+                                for p in (deep_res.get("scanned_packs") or [])
+                            )
+                            d_lines.append(
+                                f"🔎 Глубокий пиксельный скан за {deep_res.get('elapsed_s', 0)}с: "
+                                f"проверено стикеров={deep_res.get('stickers_scanned', 0)}, фото={deep_res.get('photos_checked', 0)}"
+                                + (f" | паки: {sp_desc}" if sp_desc else "")
+                            )
+                            ex_m = deep_res.get("exact_matches") or []
+                            if ex_m:
+                                d_lines.append(f"✅ ТОЧНЫЕ ПИКСЕЛЬНЫЕ СОВПАДЕНИЯ ({len(ex_m)} шт. — проверь ВСЕ варианты и выбери лучший/оригинальный!):")
+                                for i_m, em in enumerate(ex_m, 1):
+                                    loc = (
+                                        f"pack={em.get('pack_short')} #{em.get('sticker_index')} doc_id={em.get('doc_id')}"
+                                        if em.get("source_kind") == "sticker_pack"
+                                        else f"msg_id=#{em.get('msg_id')}"
+                                    )
+                                    wsp = f" | файл: {em['workspace_path']}" if em.get("workspace_path") else ""
+                                    st_n = f" | стиль/детали: {em['style_note']}" if em.get("style_note") else ""
+                                    d_lines.append(
+                                        f"  {i_m}. [{loc}]{wsp}\n"
+                                        f"     Текст на пикселях: «{em.get('visible_text') or em.get('visible_text_hint') or ''}»{st_n}"
+                                    )
+                            else:
+                                d_lines.append("⚠️ Точных совпадений на пикселях среди просканированных стикеров/фото не найдено (тихой подставы не делаю).")
+                            traps = deep_res.get("caption_traps_caught") or []
+                            if traps:
+                                t_list = ", ".join(
+                                    f"#{t.get('msg_id')} (подпись: «{str(t.get('caption_text') or '')[:60]}»)"
+                                    for t in traps[:4]
                                 )
+                                d_lines.append(f"🚫 ОТСЕЯНЫ ЛОВУШКИ (текст только в подписи, НЕ на картинке): {t_list}")
+                            other_rej = [r for r in (deep_res.get("rejected") or []) if r.get("verdict") != "CAPTION_ONLY_TRAP"]
+                            if other_rej:
+                                r_list = "; ".join(
+                                    f"{r.get('label')} [{r.get('verdict')}: «{str(r.get('visible_text') or '')[:45]}»]"
+                                    for r in other_rej[:4]
+                                )
+                                d_lines.append(f"ℹ️ Похожие, но отклонённые кандидаты: {r_list}")
+                            if deep_res.get("comparison_sheet_path"):
+                                d_lines.append(
+                                    f"🖼️ Сравнительный лист всех финалистов сохранён: {deep_res['comparison_sheet_path']} "
+                                    "(если найдено 2+ варианта — можешь быстро глянуть через chat_inspect_image и выбрать более оригинальный!)."
+                                )
+                            return wrap_untrusted("глубокий пиксельный поиск рефов и стикеров чата", "\n".join(d_lines))
                     except Exception as re_e:
-                        log.debug("RefEngine lookup skipped: %s", re_e)
+                        log.warning("RefEngine deep_visual_search failed (fallback to visual refs): %s", re_e)
 
                 hits = await c.art.find_chat_visual_refs(
                     c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.35
@@ -7212,38 +7174,7 @@ class ToolExecutor:
                     ),
                 )
 
-            # 6. PROACTIVE LIVING MEMORY
-            if name == "update_user_fact":
-                res = await self._do_remember_user(args.get("target", "sender"), str(args.get("fact") or ""))
-                return json.dumps(res, ensure_ascii=False)
-
-            if name == "save_memory_note":
-                title = str(args.get("title") or "").strip()[:160]
-                content = str(args.get("content") or "").strip()[:2000]
-                if not title or not content:
-                    return "Нужны title и content."
-                aliases = str(args.get("aliases") or "").strip()[:300]
-                hall = str(args.get("hall") or "facts").strip()
-                if hall not in ("facts", "events", "preferences", "promises", "open_loops", "memes"):
-                    hall = "facts"
-                try:
-                    salience = int(args.get("salience") or 6)
-                except (TypeError, ValueError):
-                    salience = 6
-                scope = self._memory_scope(args.get("scope"))
-                existing = await c.db.find_lore_by_title(title, scope)
-                slug = existing["slug"] if existing else f"note_{uuid.uuid4().hex[:8]}"
-                await c.db.upsert_lore(slug, title, aliases, content, "", scope)
-                await c.db.add_palace_drawer(
-                    chat_id=(0 if scope == "global" else c.chat_id),
-                    hall=hall,
-                    room=slug,
-                    quote=f"{title}: {content}",
-                    keywords=aliases or title,
-                    salience=salience,
-                )
-                return f"Запомнил во Дворец Памяти [{hall}] ({slug}{', обновил' if existing else ''}): {title}"
-
+            # 6. REMINDERS & UNIFIED MEMORY
             if name == "schedule_followup":
                 res = await self._do_schedule_followup(
                     about=str(args.get("about") or ""),
@@ -7422,12 +7353,40 @@ class ToolExecutor:
 
             if name == "recall":
                 if c.memory_engine is None:
-                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                    return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
                 q_m = str(args.get("query") or "").strip()
-                lane = str(args.get("lane") or "all").strip().lower()
+                lane = str(args.get("lane") or args.get("kind") or "all").strip().lower()
                 mode_ov = str(args.get("mode") or "").strip().lower() or None
+                if lane == "my_trace":
+                    traces = await c.db.list_turn_traces(limit=15, chat_id=c.chat_id)
+                    lines_t: list[str] = []
+                    for tr in traces:
+                        t_steps = [s for s in (tr.get("steps") or []) if s.get("tool") not in ("final_answer", "")]
+                        if not t_steps:
+                            continue
+                        dt_s = datetime.fromtimestamp(float(tr.get("ts") or 0), TZ_LOCAL).strftime("%H:%M")
+                        step_txts = [
+                            f"{s.get('tool','')}({str(s.get('args','')).replace(chr(10),' ')[:160]})"
+                            + (f" → {str(s.get('out','')).replace(chr(10),' ')[:140]}" if s.get("out") else "")
+                            for s in t_steps[:6]
+                        ]
+                        lines_t.append(f"[{dt_s} на #{tr.get('trigger_msg_id', 0)}] " + " ; ".join(step_txts))
+                        if len(lines_t) >= 10:
+                            break
+                    return (
+                        "Твои последние цепочки действий в этом чате (пересказывай людям простыми словами без тех-названий!):\n"
+                        + "\n".join(lines_t)
+                    ) if lines_t else "В этом чате пока нет записанных цепочек действий."
+                if lane == "lessons":
+                    lessons = await c.memory_engine.list_active_lessons(c.chat_id, include_global=True, limit=12)
+                    return json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False)
+                if lane == "lore":
+                    lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id)
+                    media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id)
+                    return json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str)
                 s1 = await c.memory_engine.recall_system1(
-                    chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id, mode_override=mode_ov,
+                    chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id,
+                    mode_override=mode_ov, focused_user_ids=[c.sender_id], owner_id=int(c.settings.owner_id or 0),
                 )
                 d_s1 = s1.to_dict()
                 if lane == "facts":
@@ -7443,7 +7402,7 @@ class ToolExecutor:
 
             if name == "memory_open":
                 if c.memory_engine is None:
-                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                    return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
                 ref_s = str(args.get("ref") or "").strip()
                 view_s = str(args.get("view") or "summary").strip().lower()
                 res_o = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=ref_s, view=view_s)
@@ -7453,29 +7412,49 @@ class ToolExecutor:
 
             if name == "remember":
                 if c.memory_engine is None:
-                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                    return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
                 from .memory_engine import AuthorityTier
-                stmt = str(args.get("statement") or "").strip()
+                stmt = normalize_owner_name(str(args.get("statement") or "").strip())
                 if not stmt:
                     return "Ошибка: нужен непустой statement."
                 fam = str(args.get("family") or "atomic").strip().lower()
-                kind = str(args.get("kind") or ("situation" if fam == "situation" else "fact")).strip().lower()
-                cues = args.get("cues") if isinstance(args.get("cues"), list) else []
+                if fam not in ("atomic", "situation", "culture", "experience"):
+                    fam = "atomic"
+                kind = str(args.get("kind") or ("situation" if fam == "situation" else ("lesson" if fam == "experience" else "fact"))).strip().lower()
+                scope_raw = str(args.get("scope") or "chat").strip().lower()
+                target_cid = 0 if (scope_raw == "global" and c.is_owner) else int(c.chat_id)
+                sub_uid = c.sender_id if fam == "atomic" else 0
+                cues = [str(x) for x in (args.get("cues") if isinstance(args.get("cues"), list) else [])]
+                target_u = str(args.get("target_user") or "").strip()
+                if target_u:
+                    try:
+                        t_uid, t_name, t_uname = await self._resolve_user(target_u)
+                        sub_uid = int(t_uid)
+                        for x in (t_name, t_uname):
+                            if x and x not in cues:
+                                cues.append(x)
+                    except Exception:
+                        cues.append(target_u[:48])
                 res_r = await c.memory_engine.upsert_memory_item(
-                    chat_id=c.chat_id,
+                    chat_id=target_cid,
                     family=fam,
                     kind=kind,
-                    subject_user_id=c.sender_id if fam == "atomic" else 0,
+                    subject_user_id=sub_uid,
                     speaker_user_id=c.sender_id,
                     slot_key=str(args.get("slot_key") or "").strip(),
                     statement=stmt,
                     title=str(args.get("title") or "").strip(),
-                    associative_cues=[str(x) for x in cues],
-                    provenance="self_asserted" if c.is_owner else "peer_report",
-                    authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.PEER_ASSERTION),
+                    associative_cues=cues,
+                    provenance="self_asserted" if (c.is_owner or sub_uid == c.sender_id) else "peer_report",
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else (AuthorityTier.EXPLICIT_SELF_CONFIRMATION if sub_uid == c.sender_id else AuthorityTier.PEER_ASSERTION)),
                     source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
-                    share_scope=str(args.get("share_scope") or "federated").strip().lower(),
+                    share_scope=str(args.get("share_scope") or ("local" if kind == "open_loop" else "federated")).strip().lower(),
                 )
+                if res_r.get("ok") and fam in ("culture", "situation", "experience"):
+                    try:
+                        await c.memory_engine.publish_world_snapshot(c.chat_id, force=False)
+                    except Exception:
+                        pass
                 return json.dumps(res_r, ensure_ascii=False)
 
             if name == "memory_change":
@@ -7509,18 +7488,16 @@ class ToolExecutor:
                     return f"Ошибка memory_change: {exc}"
 
             if name == "forget_me":
+                if c.memory_engine is None:
+                    return "MemoryEngine не инициализирован."
                 scope = str(args.get("scope") or "chat").strip().lower()
                 all_c = (scope == "all") and bool(c.is_dm)
-                if c.memory_engine is not None:
-                    rcpt = await c.memory_engine.forget_user(chat_id=c.chat_id, user_id=c.sender_id, all_chats=all_c)
-                    scope_lbl = "во всех чатах" if all_c else "в этом чате"
-                    return (
-                        f"Готово ({scope_lbl}): стёрто записей Memory 3.0={rcpt['erased_items']}, "
-                        f"в карантине общих={rcpt['quarantined_shared_items']}, legacy-фактов={rcpt['legacy_facts_deleted']}."
-                    )
-                res = await c.db.forget_user_in_chat(c.chat_id, c.sender_id, all_chats=all_c)
+                rcpt = await c.memory_engine.forget_user(chat_id=c.chat_id, user_id=c.sender_id, all_chats=all_c)
                 scope_lbl = "во всех чатах" if all_c else "в этом чате"
-                return f"Готово: удалено фактов ({scope_lbl}): {res['facts_deleted']}."
+                return (
+                    f"Готово ({scope_lbl}): стёрто записей памяти={rcpt['erased_items']}, "
+                    f"общих в карантине={rcpt['quarantined_shared_items']} (+ поставлен барьер забвения)."
+                )
 
             if name == "get_sticker_pack":
                 if c.sticker_pack is None:
@@ -7617,91 +7594,6 @@ class ToolExecutor:
                     proposed_by=c.sender_id,
                 )
                 return f"Черновик скилла #{res['draft_id']} ({res['slug']}) сохранён и отправлен Owner в Meta Astryx UI на одобрение."
-
-            if name == "search_lore":
-                q = str(args.get("query") or "")
-                lore = await c.db.search_lore(q, limit=5, chat_id=c.chat_id)
-                media = await c.db.search_media_vault(q, limit=5, chat_id=c.chat_id)
-                doss = await c.db.search_dossiers(q, limit=5, chat_id=c.chat_id)
-                blocks = []
-                if lore:
-                    blocks.append("ЛОР / ЗАМЕТКИ:\n" + "\n".join(f"• {r['title']}: {r['content']}" for r in lore))
-                if doss:
-                    blocks.append("ДОСЬЕ:\n" + "\n".join(f"• {d['display_name']} (@{d['username']}): {'; '.join(d['facts'][:8])}" for d in doss))
-                if media:
-                    blocks.append("МЕДИА-СЕЙФ:\n" + "\n".join(f"• id={m['id']} [{m['media_kind']}] {m['title']} ({m['tags']})" for m in media))
-                return "\n\n".join(blocks) or "В памяти ничего не найдено."
-
-            if name == "reflect_memory":
-                lesson = normalize_owner_name(str(args.get("content") or args.get("fact") or "").strip())[:340]
-                situation = normalize_owner_name(str(args.get("title") or "").strip())[:280]
-                target = str(args.get("target") or "").strip()
-                if not lesson:
-                    return "Нужен текст вывода/урока в поле content."
-                scope_raw = str(args.get("scope") or "chat").strip().lower()
-                exp_cid = 0 if (scope_raw == "global" and c.is_owner) else int(c.chat_id)
-                sal = max(1, min(10, int(args.get("salience") or 7)))
-                people: list[str] = []
-                # Optionally nudge the target person's living portrait dynamic_note
-                if target:
-                    t_uid, t_name, t_uname = await self._resolve_user(target)
-                    if t_uid:
-                        is_t_own = (int(t_uid) == int(c.settings.owner_id))
-                        # SECURITY: Only owner turns may update global owner portrait (chat_id=0)!
-                        p_cid = 0 if (is_t_own and c.is_owner) else int(c.chat_id)
-                        await c.db.update_portrait_dynamic_note(
-                            p_cid,
-                            int(t_uid),
-                            display_name=("Owner" if is_t_own else (t_name or target)),
-                            username=t_uname or "",
-                            dynamic_note=lesson[:220],
-                        )
-                        people.append("Owner" if is_t_own else (t_name or target))
-                    else:
-                        people.append(target[:48])
-                eid = await c.db.add_experience(
-                    chat_id=exp_cid,
-                    episode_type="insight",
-                    situation=situation or "Собственное наблюдение в диалоге",
-                    lesson=lesson,
-                    people=people,
-                    salience=sal,
-                )
-                if c.vec_mem is not None and eid:
-                    try:
-                        await c.vec_mem.index_experience({
-                            "id": eid, "chat_id": exp_cid, "episode_type": "insight",
-                            "situation": situation or "Собственное наблюдение в диалоге",
-                            "lesson": lesson, "people": people, "created_at": time.time(),
-                        })
-                    except Exception:
-                        pass
-                return f"Зафиксировал в своей памяти опыта (#{eid})."
-
-            if name == "get_daily_pulse":
-                sm = await c.db.get_summary(c.chat_id)
-                return sm.get("daily_pulse") or await c.memory.build_daily_pulse(c.chat_id)
-
-            if name == "get_my_trace":
-                traces = await c.db.list_turn_traces(limit=15, chat_id=c.chat_id)
-                lines_t: list[str] = []
-                for tr in traces:
-                    t_steps = [s for s in (tr.get("steps") or []) if s.get("tool") not in ("final_answer", "")]
-                    if not t_steps:
-                        continue
-                    dt_s = datetime.fromtimestamp(float(tr.get("ts") or 0), TZ_LOCAL).strftime("%H:%M")
-                    step_txts = []
-                    for s in t_steps[:6]:
-                        tn = str(s.get("tool") or "")
-                        sa = str(s.get("args") or "").replace("\n", " ")[:180]
-                        so = str(s.get("out") or "").replace("\n", " ")[:160]
-                        step_txts.append(f"{tn}({sa})" + (f" → {so}" if so else ""))
-                    lines_t.append(f"[{dt_s} на #{tr.get('trigger_msg_id', 0)}] " + " ; ".join(step_txts))
-                    if len(lines_t) >= 10:
-                        break
-                if not lines_t:
-                    return "В этом чате пока нет записанных цепочек действий."
-                return "Твои последние цепочки действий в этом чате (пересказывай людям простыми словами без тех-названий!):\n" + "\n".join(lines_t)
 
             if name == "get_chat_digest":
                 period = str(args.get("period") or "recent").strip()

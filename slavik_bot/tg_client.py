@@ -131,9 +131,9 @@ class SlavikUserbot:
         self.db = db
         self.llm = llm
         self.vec_mem = HybridVectorMemory(db, llm)
-        self.memory_engine = MemoryEngine(db)
+        self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
-        self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem)
+        self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
         self.sender = AntiBanSender(
             max_msgs_per_min=settings.global_max_msgs_per_min,
@@ -750,7 +750,7 @@ class SlavikUserbot:
                 return "заявлена установка напоминания без вызова reminders"
         read_tools = {
             "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
-            "get_chat_digest", "hybrid_search", "find_chat_references", "memory_store",
+            "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
             "web_search", "web_image_search", "fetch_url", "web_research",
             "web_digest_link", "pinterest", "python_repl",
         }
@@ -768,7 +768,7 @@ class SlavikUserbot:
         about the chat or chatters when ZERO search/history/digest/python tools were called!"""
         read_tools = {
             "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
-            "get_chat_digest", "hybrid_search", "find_chat_references", "memory_store",
+            "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
             "web_search", "web_image_search", "fetch_url", "web_research",
             "web_digest_link", "pinterest", "python_repl",
         }
@@ -800,7 +800,7 @@ class SlavikUserbot:
         when ZERO chat/memory/web lookup tools were called yet."""
         read_tools = {
             "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
-            "get_chat_digest", "hybrid_search", "find_chat_references", "memory_store",
+            "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
             "web_search", "web_image_search", "web_extract", "fetch_url", "web_research",
             "web_digest_link", "pinterest", "python_repl", "count_mentions", "chat_topics",
             "chat_inspect_image", "media_vault", "check_my_quota", "sticker_pack",
@@ -1331,7 +1331,16 @@ class SlavikUserbot:
                 self._seen_reactions.popitem(last=False)
             _, r_delta, a_delta = self.living.classify_reaction(em)
             if r_delta or a_delta:
-                await self.db.adjust_user_attitude(int(uid), r_delta, a_delta)
+                try:
+                    await self.memory_engine.nudge_portrait(
+                        chat_id=chat_id,
+                        user_id=int(uid),
+                        trust_delta=(1 if r_delta > 0 else (-1 if r_delta < 0 else 0)),
+                        friction_delta=(1 if a_delta > 0 else (-1 if a_delta < 0 else 0)),
+                        only_if_exists=True,
+                    )
+                except Exception:
+                    pass
 
     async def _bg_post_turn_reflect(
         self,
@@ -1457,7 +1466,6 @@ class SlavikUserbot:
                             await self.db.reschedule_agenda(iid, nxt)
                         else:
                             await self.db.mark_agenda_status(iid, "expired")
-                            await self.db.close_palace_loop(cid, f"agenda_{iid}")
                         continue
                     if not is_explicit and (
                         not _in_active_hours(chat.get("active_hours", ""))
@@ -1494,7 +1502,6 @@ class SlavikUserbot:
                             await self.db.mark_agenda_status(iid, "pending")
                         else:
                             await self.db.mark_agenda_status(iid, "sent")
-                            await self.db.close_palace_loop(cid, f"agenda_{iid}")
                     except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                         await self._handle_chat_access_error(cid, str(chat.get("title") or ""), ae)
                         await self.db.mark_agenda_status(iid, "skipped")
@@ -1690,12 +1697,10 @@ class SlavikUserbot:
                     text=stored_text, media_desc=m_cheap, thread_id=thread_id,
                 )
             )
-        msg_cnt = await self.db.touch_user(sender_id, sender_name, sender_username)
-        p_storage_cid = 0 if int(sender_id) == int(self.settings.owner_id) else int(chat_id)
-        p_cnt = await self.db.bump_portrait_counter(p_storage_cid, sender_id, sender_name, sender_username)
+        msg_cnt, p_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
 
         if msg_cnt >= 15:
-            self._spawn_bg(self.memory.maybe_update_user_dossier(chat_id, sender_id, sender_name, sender_username))
+            self._spawn_bg(self.memory.maybe_update_user_facts(chat_id, sender_id, sender_name, sender_username))
         if p_cnt >= 14:
             self._spawn_bg(
                 self.memory.maybe_update_person_portrait(
@@ -2054,8 +2059,6 @@ class SlavikUserbot:
                 first_tok = sn_r.split()[0] if sn_r else ""
                 if (un_r and len(un_r) >= 3 and un_r in trig_low_d) or (len(first_tok) >= 4 and first_tok[:4] in trig_low_d):
                     focused_uids.append(uid_r)
-        dossiers = await self.db.get_dossiers_for_users(focused_uids, chat_id=chat_id)
-        person_portraits = await self.db.get_chat_portraits(chat_id, focused_uids, owner_id=self.settings.owner_id)
         # Hydrate out-of-window reply targets from the last 20 messages so old reply chains stay understandable
         recent_id_set = {int(m["msg_id"]) for m in recent if m.get("msg_id")}
         missing_rids: list[int] = []
@@ -2103,7 +2106,6 @@ class SlavikUserbot:
         dl_words = [w for w in re.findall(r"[а-яё]{5,}", raw_dl_hint.lower()) if w not in ("сейчас", "настроение", "фоновые", "мелочи", "общий", "хочется")]
         already_mentioned_life = bool(dl_words) and any(w[:5] in recent_bot_txt for w in dl_words[:10])
         dl_hint = raw_dl_hint if (asks_life or not already_mentioned_life) else ""
-        palace_hits = await self.living.recall_palace(chat_id, recall_query, limit=5, thread_id=thread_id)
 
         active_art_jobs = self.art.get_active_jobs(chat_id)
         raw_traces = await self.db.list_turn_traces(limit=25, chat_id=chat_id)
@@ -2121,34 +2123,7 @@ class SlavikUserbot:
             # Never double-inject Slavik turns that are ALREADY in the live multi-turn assistant tail!
             recent_bot_turns = [bt for bt in raw_bt if int(bt.get("msg_id") or 0) not in live_tail_ids][:6]
 
-        # v5.0 Experiential Memory: top-4 active global lessons + top-2 semantically relevant chat episodes
-        experiences: list[dict[str, Any]] = []
-        try:
-            glob_exps = await self.db.list_active_experiences(chat_id=0, include_global=False, limit=4)
-            sem_exps = (
-                await self.vec_mem.recall_experiences(chat_id, recall_query[:300], limit=2)
-                if (self.vec_mem is not None and recall_query.strip())
-                else []
-            )
-            seen_eids: set[int] = set()
-            for e in glob_exps + sem_exps:
-                eid = int(e.get("id") or 0)
-                if eid and eid not in seen_eids:
-                    seen_eids.add(eid)
-                    experiences.append(e)
-            if len(sem_exps) < 2:
-                chat_exps = await self.db.list_active_experiences(chat_id=chat_id, include_global=False, limit=3)
-                for e in chat_exps:
-                    eid = int(e.get("id") or 0)
-                    if eid and eid not in seen_eids:
-                        seen_eids.add(eid)
-                        experiences.append(e)
-                        if len(experiences) >= 6:
-                            break
-        except Exception as e:
-            log.debug("experience recall skipped: %s", e)
-
-        # Daily Sleep Cycle: per-scope durable check so EVERY active chat consolidates once per day (not only the first chat!)
+        # Daily Sleep Cycle: unified consolidation (experience lessons + System 2 graph + cross-chat federation)
         today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
         for _sc in (0, int(chat_id)):
             if self._sleep_days_mem.get(_sc) != today_s:
@@ -2202,11 +2177,9 @@ class SlavikUserbot:
             sender_name=sender_name,
             sender_username=sender_username,
             summary_row=summary_row,
-            dossiers=dossiers,
             matched_lore=lore_hits,
             vault_items=vault_items,
             daily_life_hint=dl_hint,
-            palace_drawers=palace_hits,
             active_game=active_game,
             meme_hits=meme_hits,
             active_art_jobs=active_art_jobs,
@@ -2215,12 +2188,7 @@ class SlavikUserbot:
             current_thread_id=thread_id,
             sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
             recent_bot_turns=recent_bot_turns,
-            person_portraits=person_portraits,
-            experiences=experiences,
-            rendered_exp_ids=(rendered_exp_ids := []),
         )
-        # v5.1: Do NOT credit experience recall counters merely on prompt injection (verified-use only!).
-        _ = rendered_exp_ids
 
         reply_block = ""
         if reply_to_id:
@@ -2299,6 +2267,8 @@ class SlavikUserbot:
                 query=recall_query,
                 sender_id=sender_id,
                 thread_id=thread_id,
+                focused_user_ids=focused_uids,
+                owner_id=int(self.settings.owner_id or 0),
             )
             stable_world_block = s1_res.stable_world_block or ""
             if s1_res.rendered_dynamic_block:
@@ -3229,7 +3199,6 @@ class SlavikUserbot:
             sender_name=sender_name,
             sender_username=sender_uname,
             summary_row={},
-            dossiers=[],
             matched_lore=await self.db.search_lore(prompt_text, limit=3),
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]

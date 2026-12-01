@@ -54,68 +54,30 @@ def build_router(pctx: PanelContext) -> APIRouter:
         sender_username = (req.sender_username or (pctx.settings.owner_username if sender_id == pctx.settings.owner_id else "")).strip()
 
         engine = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
-        s1_report: dict[str, Any] = {}
-        stable_world_block = ""
+        if engine is None:
+            from ...memory_engine import MemoryEngine
+            engine = MemoryEngine(pctx.db)
+            pctx.memory_engine = engine
+        s1 = await engine.recall_system1(
+            chat_id=int(req.chat_id),
+            query=req.query,
+            sender_id=sender_id,
+            thread_id=int(req.thread_id or 0),
+            mode_override=req.mode_override,
+            dry_run=True,
+            focused_user_ids=[sender_id],
+            owner_id=int(pctx.settings.owner_id or 0),
+        )
+        s1_report = s1.to_dict()
+        stable_world_block = s1.stable_world_block
+        dyn_ctx = s1.rendered_dynamic_block
 
-        if engine is not None:
-            s1 = await engine.recall_system1(
-                chat_id=int(req.chat_id),
-                query=req.query,
-                sender_id=sender_id,
-                thread_id=int(req.thread_id or 0),
-                mode_override=req.mode_override,
-                dry_run=True,
-            )
-            s1_report = s1.to_dict()
-            stable_world_block = s1.stable_world_block
-            dyn_ctx = s1.rendered_dynamic_block
-        else:
-            # v5.1 transitional preview over existing tables (strictly read-only!)
-            summary_row = await pctx.db.get_summary(int(req.chat_id)) or {}
-            recent_raw = await pctx.db.get_recent_messages(int(req.chat_id), limit=20)
-            uids = {sender_id} | {int(m.get("sender_id") or 0) for m in recent_raw if m.get("sender_id")}
-            uids.discard(0)
-            dossiers = await pctx.db.get_dossiers_for_users(sorted(uids)[:8], chat_id=int(req.chat_id))
-            portraits = await pctx.db.get_chat_portraits(int(req.chat_id), sorted(uids)[:8], owner_id=pctx.settings.owner_id)
-            exps = await pctx.db.list_active_experiences(chat_id=int(req.chat_id), include_global=True, limit=6)
-            palace = await pctx.db.search_palace(int(req.chat_id), req.query, limit=6) if hasattr(pctx.db, "search_palace") else []
-            lore = await pctx.db.match_lore(req.query, chat_id=int(req.chat_id)) if hasattr(pctx.db, "match_lore") else []
-            dyn_ctx = build_dynamic_context_block(
-                chat=chat,
-                owner_id=pctx.settings.owner_id,
-                owner_username=pctx.settings.owner_username,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                sender_username=sender_username,
-                summary_row=summary_row,
-                dossiers=dossiers,
-                matched_lore=lore,
-                palace_drawers=palace,
-                person_portraits=portraits,
-                experiences=exps,
-            )
-            s1_report = {
-                "engine": "legacy_v51_readonly",
-                "mode": req.mode_override or "legacy",
-                "channels": {
-                    "dossiers": len(dossiers),
-                    "portraits": len(portraits),
-                    "experiences": len(exps),
-                    "palace": len(palace),
-                    "lore": len(lore),
-                },
-            }
-
-        win_meta: Optional[dict[str, Any]] = None
-        if engine is not None:
-            win_meta = await engine.resolve_sliding_window(
-                chat_id=int(req.chat_id),
-                thread_id=int(req.thread_id or 0),
-                dry_run=True,
-            )
-            recent_msgs = list(win_meta.get("messages") or [])
-        else:
-            recent_msgs = await pctx.db.get_recent_messages(int(req.chat_id), limit=50)
+        win_meta = await engine.resolve_sliding_window(
+            chat_id=int(req.chat_id),
+            thread_id=int(req.thread_id or 0),
+            dry_run=True,
+        )
+        recent_msgs = list(win_meta.get("messages") or [])
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,

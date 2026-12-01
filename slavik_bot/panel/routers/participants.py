@@ -66,7 +66,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         cid = int(chat_id)
         people: dict[int, dict[str, Any]] = {}
 
-        # Merge from Memory 3.0 portraits/items + legacy person_portraits/dossiers
+        # Unified MemoryEngine participants (portraits + L1 facts + aliases — zero legacy tables!)
         cur_p = await pctx.db.conn.execute(
             """SELECT m.subject_user_id AS uid, m.statement, m.id AS item_id,
                       p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note
@@ -101,22 +101,31 @@ def build_router(pctx: PanelContext) -> APIRouter:
             ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "fact_count": 0})
             ent["fact_count"] = int(r["cnt"] or 0)
 
-        # Enrich names from legacy person_portraits & user_dossiers
-        cur_lp = await pctx.db.conn.execute(
-            "SELECT user_id, display_name, username, portrait, respect, trust, friction FROM person_portraits WHERE chat_id = ?",
-            (cid,),
-        )
-        for r in await cur_lp.fetchall():
-            uid = int(r["user_id"] or 0)
-            if not uid:
-                continue
-            ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "fact_count": 0})
-            if not ent["display_name"]:
-                ent["display_name"] = r["display_name"] or ""
-            if not ent["username"]:
-                ent["username"] = r["username"] or ""
-            if not ent["portrait"]:
-                ent["portrait"] = r["portrait"] or ""
+        # Enrich missing display names from entity_aliases and recent chat messages
+        missing_uids = [uid for uid, ent in people.items() if not ent["display_name"]]
+        if missing_uids:
+            ph_m = ",".join("?" for _ in missing_uids)
+            cur_al = await pctx.db.conn.execute(
+                f"SELECT user_id, display FROM entity_aliases WHERE chat_id = ? AND user_id IN ({ph_m})",
+                (cid, *missing_uids),
+            )
+            for r in await cur_al.fetchall():
+                ent = people.get(int(r["user_id"]))
+                if ent and not ent["display_name"] and r["display"]:
+                    ent["display_name"] = str(r["display"])
+            cur_nm = await pctx.db.conn.execute(
+                f"""SELECT sender_id, sender_name, sender_username
+                    FROM messages
+                    WHERE chat_id = ? AND sender_id IN ({ph_m})
+                    ORDER BY msg_id DESC LIMIT 200""",
+                (cid, *missing_uids),
+            )
+            for r in await cur_nm.fetchall():
+                ent = people.get(int(r["sender_id"] or 0))
+                if ent and not ent["display_name"] and r["sender_name"]:
+                    ent["display_name"] = str(r["sender_name"])
+                if ent and not ent["username"] and r["sender_username"]:
+                    ent["username"] = str(r["sender_username"])
 
         rows = list(people.values())
         ql = (q or "").strip().lower()
@@ -179,7 +188,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             (uid, cid),
         )
         situations = [dict(r) for r in await cur_sits.fetchall()]
-        g_ep, c_ep = await pctx.db.get_memory_epoch(cid, uid)
+        g_ep, c_ep = await eng.get_memory_epoch(cid, uid)
         return {
             "chat_id": cid,
             "user_id": uid,
@@ -193,20 +202,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     @router.patch("/chats/{chat_id}/people/{user_id}/portrait")
     async def patch_portrait(chat_id: int, user_id: int, req: PortraitPatchReq) -> dict[str, Any]:
         eng = _get_engine(pctx)
-        res = await eng.upsert_memory_item(
-            chat_id=int(chat_id),
-            family="portrait",
-            kind="portrait",
-            subject_user_id=int(user_id),
-            speaker_user_id=int(pctx.settings.owner_id or 0),
-            slot_key=f"portrait_{int(user_id)}",
-            statement=(req.portrait or req.dynamic_note or req.display_name or f"user_{user_id}").strip(),
-            provenance="admin_policy",
-            authority_tier=int(AuthorityTier.ADMIN_POLICY),
-            portrait_meta=req.model_dump(),
-        )
-        # Keep legacy portrait table synced for backward compatibility
-        await pctx.db.upsert_person_portrait(
+        res = await eng.upsert_portrait(
             chat_id=int(chat_id),
             user_id=int(user_id),
             display_name=req.display_name,
@@ -217,6 +213,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
             respect=req.respect,
             trust=req.trust,
             friction=req.friction,
+            authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            provenance="admin_policy",
         )
         return {"ok": True, **res}
 

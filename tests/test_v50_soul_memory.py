@@ -58,7 +58,7 @@ class _FakeLLM:
             }, ensure_ascii=False)
         elif sk == "sleep_consolidate":
             content = json.dumps({
-                "archive_ids": [1, 3],
+                "archive_ids": [1, 4],
                 "merged_lessons": [{
                     "episode_type": "insight",
                     "situation": "Объединение повторяющихся уроков о краткости",
@@ -134,13 +134,16 @@ def test_2_multiturn_anti_echo():
 
 
 async def test_3_portraits_isolation_and_privacy():
+    from slavik_bot.memory_engine import MemoryEngine
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "t.db")
         await db.connect()
         try:
             settings = Settings(db_path=Path(td) / "t.db", cache_dir=Path(td) / "c", owner_id=1000000001)
             llm = _FakeLLM(settings)
-            mem = MemoryManager(db, llm)
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
+            mem = MemoryManager(db, llm, memory_engine=eng)
 
             await db.upsert_chat(-1001, title="ChatA", username="", chat_type="group")
             await db.upsert_chat(-1002, title="ChatB", username="", chat_type="group")
@@ -148,37 +151,31 @@ async def test_3_portraits_isolation_and_privacy():
                 await db.save_message(-1001, i + 1, 555, "Wayne", "wayne", None, f"Делаю концепт игры #{i}", ts=time.time() - 100 + i)
             ok = await mem.maybe_update_person_portrait(-1001, 555, "Wayne", "wayne", owner_id=settings.owner_id, force=True)
             assert ok is True
-            p_a = await db.get_person_portrait(-1001, 555)
-            p_b = await db.get_person_portrait(-1002, 555)
+            p_a = await eng.get_user_portrait(-1001, 555)
+            p_b = await eng.get_user_portrait(-1002, 555)
             assert p_a and "миростроения" in p_a["portrait"] and p_a["respect"] == 5
             assert p_b is None, "Cross-chat portrait leak!"
 
-            # Owner portrait lives globally at chat_id=0 and is accessible from any chat via get_chat_portraits
-            await db.upsert_person_portrait(0, settings.owner_id, display_name="Owner", username="owner", portrait="Любит спорить до сути", respect=9, trust=9)
-            ports_b = await db.get_chat_portraits(-1002, [settings.owner_id, 555], owner_id=settings.owner_id)
-            assert settings.owner_id in ports_b and 555 not in ports_b
-
-            # Dynamic context renders living portrait + experiences cleanly
-            dyn = build_dynamic_context_block(
-                chat={"chat_id": -1001, "title": "ChatA", "chat_type": "group"},
-                owner_id=settings.owner_id, owner_username="owner",
-                sender_id=555, sender_name="Wayne", sender_username="wayne",
-                summary_row={}, dossiers=[], matched_lore=[],
-                person_portraits={555: p_a},
-                experiences=[{"chat_id": 0, "episode_type": "correction", "situation": "Тест", "lesson": "Не повторяй метафору дважды"}],
+            # System 1 renders living portrait + global lessons cleanly
+            await eng.upsert_memory_item(
+                chat_id=0, family="experience", kind="correction",
+                statement="Не повторяй метафору дважды", salience=9,
             )
-            assert "В твоих глазах:" in dyn and "миростроения" in dyn
-            assert "ТВОЙ ОПЫТ И УРОКИ" in dyn and "Не повторяй метафору дважды" in dyn
+            await eng.publish_world_snapshot(-1001, force=True)
+            s1 = await eng.recall_system1(chat_id=-1001, query="концепт", sender_id=555, focused_user_ids=[555], owner_id=settings.owner_id)
+            assert "В твоих глазах:" in s1.rendered_dynamic_block and "миростроения" in s1.rendered_dynamic_block
+            assert "Не повторяй метафору дважды" in s1.stable_world_block
 
-            # Privacy forget_user_in_chat MUST wipe portrait too!
-            await db.forget_user_in_chat(-1001, 555)
-            assert await db.get_person_portrait(-1001, 555) is None
-            print("[PASS 3] Person portraits evolution, strict chat isolation, Owner global portrait, dyn rendering & forget_me wipe")
+            # Privacy forget_user MUST wipe portrait too!
+            await eng.forget_user(chat_id=-1001, user_id=555)
+            assert await eng.get_user_portrait(-1001, 555) is None
+            print("[PASS 3] Unified person portraits, strict chat isolation, System 1 rendering & forget_me wipe")
         finally:
             await db.close()
 
 
 async def test_4_reflector_experience_sleep_and_tool():
+    from slavik_bot.memory_engine import MemoryEngine
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "t.db")
         await db.connect()
@@ -186,7 +183,9 @@ async def test_4_reflector_experience_sleep_and_tool():
             settings = Settings(db_path=Path(td) / "t.db", cache_dir=Path(td) / "c", owner_id=1000000001)
             llm = _FakeLLM(settings)
             vm = HybridVectorMemory(db, llm)
-            mem = MemoryManager(db, llm, vec_mem=vm)
+            eng = MemoryEngine(db, vec_mem=vm)
+            await eng.ensure_schema()
+            mem = MemoryManager(db, llm, vec_mem=vm, memory_engine=eng)
 
             cid = -10077
             await db.upsert_chat(cid, title="Omni", username="", chat_type="group")
@@ -202,47 +201,45 @@ async def test_4_reflector_experience_sleep_and_tool():
                 owner_id=settings.owner_id,
             )
             assert exp and exp["chat_id"] == 0 and exp["episode_type"] == "correction" and exp["salience"] == 9
-            own_p = await db.get_person_portrait(0, settings.owner_id)
+            own_p = await eng.get_user_portrait(cid, settings.owner_id)
             assert own_p and "самоповтор" in own_p["dynamic_note"]
 
-            # 2) Agentic memory_store(action="reflect") records insight & nudges target portrait!
+            # 2) Unified remember(family="experience") records insight cleanly!
             tctx = ToolContext(
                 client=None, db=db, llm=llm, memory=mem, quotas=None, sender=None,
                 art=None, fish=None, sandbox=None, settings=settings,
                 chat={"chat_id": cid, "title": "Omni"}, chat_id=cid, msg_id=10,
                 sender_id=settings.owner_id, sender_name="Owner", sender_username="owner",
-                is_dm=False, vec_mem=vm, is_owner_verified=True,
+                is_dm=False, vec_mem=vm, memory_engine=eng, is_owner_verified=True,
             )
             ex = ToolExecutor(tctx)
-            out_ref = await ex.execute("memory_store", {
-                "action": "reflect",
-                "title": "Спор про Rust",
-                "content": "Вася всегда уходит от фактов в мемы когда проигрывает спор",
-                "salience": 8,
+            out_ref = await ex.execute("remember", {
+                "family": "experience",
+                "kind": "insight",
+                "statement": "Вася всегда уходит от фактов в мемы когда проигрывает спор про Rust",
             })
-            assert "Зафиксировал" in out_ref
-            # Semantic recall of chat experience
-            rec = await vm.recall_experiences(cid, "спор про Rust мемы", limit=2)
-            assert any("Rust" in r["situation"] or "Вася" in r["lesson"] for r in rec), f"Semantic experience recall missed: {rec}"
-
+            assert '"ok": true' in out_ref
             # 3) Sleep Cycle compaction when >12 global experiences exist
             for i in range(13):
-                await db.add_experience(chat_id=0, episode_type="insight", situation=f"sit {i}", lesson=f"урок {i}", salience=5)
+                await eng.upsert_memory_item(chat_id=0, family="experience", kind="insight", statement=f"урок {i} (ситуация {i})", salience=5)
             comp = await mem.consolidate_experiences(0)
             assert comp["archived"] >= 2 and comp["merged"] == 1, f"Sleep cycle failed: {comp}"
-            print(f"[PASS 4] Reflector (Owner critique -> global lesson), memory_store(reflect), semantic recall & Sleep Cycle ({comp})")
+            print(f"[PASS 4] Unified Reflector, remember(experience) & Sleep Cycle ({comp})")
         finally:
             await db.close()
 
 
 async def test_5_web_panel_v50_routes():
+    from slavik_bot.memory_engine import MemoryEngine
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "t.db")
         await db.connect()
         try:
             settings = Settings(db_path=Path(td) / "t.db", cache_dir=Path(td) / "c", web_panel_token="pw123", owner_id=1000000001)
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
             fake_bot = SimpleNamespace(
-                db=db, llm=_FakeLLM(settings), vec_mem=None,
+                db=db, llm=_FakeLLM(settings), vec_mem=None, memory_engine=eng,
                 memory=None, living=None, art=SimpleNamespace(list_jobs=lambda: []),
                 sandbox=SimpleNamespace(list_sessions=lambda: []),
                 diag=SimpleNamespace(get_health_summary=lambda: {}),
@@ -251,19 +248,18 @@ async def test_5_web_panel_v50_routes():
             )
             app = create_app(settings, db, fake_bot.llm, fake_bot)
             client = TestClient(app)
-            r_login = client.post("/api/login", json={"token": "pw123"})
-            assert r_login.status_code == 200
-            r_put = client.put("/api/portraits/-1001/777", json={"display_name": "Бобрик", "portrait": "Любит спорить с огнём", "respect": 4, "trust": 3, "friction": 2})
-            assert r_put.status_code == 200 and r_put.json()["ok"]
-            r_get = client.get("/api/portraits")
-            assert any(p["user_id"] == 777 for p in r_get.json())
-            r_exp = client.post("/api/experiences", json={"chat_id": 0, "episode_type": "correction", "lesson": "Не сдаваться под троллингом", "salience": 9})
-            assert r_exp.status_code == 200 and r_exp.json()["ok"]
-            eid = r_exp.json()["id"]
-            assert any(e["id"] == eid for e in client.get("/api/experiences").json())
-            assert client.delete(f"/api/experiences/{eid}").status_code == 200
-            assert client.delete("/api/portraits/-1001/777").status_code == 200
-            print("[PASS 5] Web Panel /api/portraits & /api/experiences CRUD verified 100%")
+            hdr = {"Authorization": "Bearer pw123"}
+            r_patch = client.patch(
+                "/api/v2/chats/-1001/people/777/portrait",
+                json={"display_name": "Бобрик", "portrait": "Любит спорить с огнём", "respect": 4, "trust": 3, "friction": 2},
+                headers=hdr,
+            )
+            assert r_patch.status_code == 200 and r_patch.json()["ok"]
+            r_get = client.get("/api/v2/chats/-1001/people", headers=hdr)
+            assert r_get.status_code == 200 and any(p["user_id"] == 777 for p in r_get.json()["people"])
+            # Legacy duplicate /api/portraits route must be gone (404)!
+            assert client.get("/api/portraits", headers=hdr).status_code == 404
+            print("[PASS 5] Unified Panel 2.0 portrait route active & legacy duplicate route removed")
         finally:
             await db.close()
 

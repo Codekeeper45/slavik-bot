@@ -32,7 +32,7 @@ export async function renderParticipants(root, state) {
       const people = res.people || [];
       listHost.innerHTML = "";
       if (!people.length) {
-        listHost.appendChild(el("div", { class: "muted", text: "Участников в Memory 3.0 пока нет — запусти migrate_chat или введи user_id вручную." }));
+        listHost.appendChild(el("div", { class: "muted", text: "Участников в памяти этого чата пока нет — они появляются автоматически по ходу общения (или введи user_id вручную)." }));
         return;
       }
       if (!selectedUid && people.length) {
