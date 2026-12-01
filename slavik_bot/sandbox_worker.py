@@ -459,9 +459,15 @@ class SlavikSandboxAPI:
         """Send an image from /workspace to the current chat."""
         return _rpc_call("send_photo", path=str(path), caption=str(caption))
 
-    def send_file(self, path: str, caption: str = "", voice_note: bool = False) -> dict[str, Any]:
+    def send_file(self, path: str, caption: str = "", voice_note: bool = False, filename: str = "") -> dict[str, Any]:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat."""
-        return _rpc_call("send_file", path=str(path), caption=str(caption), voice_note=bool(voice_note))
+        return _rpc_call(
+            "send_file",
+            path=str(path),
+            caption=str(caption),
+            voice_note=bool(voice_note),
+            filename=str(filename or ""),
+        )
 
     def send_voice(
         self,
@@ -1486,7 +1492,7 @@ class SlavikSandboxAPI:
         methods = [
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
-            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='') / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
+            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='', filename='') / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
             "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",
@@ -1507,7 +1513,7 @@ class SlavikSandboxAPI:
             "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",
             "reply_to_message(...) / send_message(...) / edit_my_message(...) / delete_my_message(...) / react(msg_id, emoji) / send_poll(...) / send_dice(...)",
             "list_skills() / read_skill(name) / get_tool_result('res#N') / propose_skill(...) / help_api('имя_функции')",
-            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 50 RPC/запуск, до 4 отправок медиа за ход.",
+            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 50 RPC/запуск, до 4 отправок медиа за ход. НИКОГДА не делай glob('/**', recursive=True) по корню / (вешает контейнер на 90с!) — ищи только в /workspace и /skills.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 
