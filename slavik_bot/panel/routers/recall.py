@@ -106,7 +106,16 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 },
             }
 
-        recent_msgs = await pctx.db.get_recent_messages(int(req.chat_id), limit=28)
+        win_meta: Optional[dict[str, Any]] = None
+        if engine is not None:
+            win_meta = await engine.resolve_sliding_window(
+                chat_id=int(req.chat_id),
+                thread_id=int(req.thread_id or 0),
+                dry_run=True,
+            )
+            recent_msgs = list(win_meta.get("messages") or [])
+        else:
+            recent_msgs = await pctx.db.get_recent_messages(int(req.chat_id), limit=50)
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -115,11 +124,16 @@ def build_router(pctx: PanelContext) -> APIRouter:
             msg_id=0,
             trigger_text=req.query,
             owner_id=int(pctx.settings.owner_id or 0),
-            char_budget=int(getattr(pctx.settings, "live_context_char_budget", 24000)),
-            tail_count=28,
+            char_budget=int((win_meta or {}).get("char_budget") or getattr(pctx.settings, "live_context_char_budget", 42000)),
+            tail_count=len(recent_msgs) if win_meta else 50,
             stable_world_block=stable_world_block,
+            window_meta=win_meta,
+            pure_dialogue_window=bool(win_meta),
         )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        win_summary = {
+            k: v for k, v in (win_meta or {}).items() if k != "messages"
+        } if win_meta else None
         return {
             "ok": True,
             "side_effects": 0,
@@ -128,6 +142,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             "query": req.query,
             "sender_id": sender_id,
             "recall": s1_report,
+            "window": win_summary,
             "prompt_stats": assembled.stats(),
             "rendered_blocks": {
                 "stable_world": stable_world_block,

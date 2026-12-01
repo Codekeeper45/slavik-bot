@@ -1,0 +1,311 @@
+"""Canonical SQLite DDL for Slavik Cognitive Memory 3.0 + Ref Engine 2.0 + Graph + Policy."""
+from __future__ import annotations
+
+MEMORY3_DDL = """
+-- L0 source state tracking (detects edits, expiration, and erasures cleanly)
+CREATE TABLE IF NOT EXISTS memory_source_state (
+    chat_id         INTEGER NOT NULL,
+    msg_id          INTEGER NOT NULL,
+    content_rev     INTEGER NOT NULL DEFAULT 1,
+    content_hash    TEXT NOT NULL DEFAULT '',
+    speaker_user_id INTEGER NOT NULL DEFAULT 0,
+    thread_id       INTEGER NOT NULL DEFAULT 0,
+    availability    TEXT NOT NULL DEFAULT 'available', -- available | edited | expired | erased
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (chat_id, msg_id)
+);
+
+-- Unified versioned canonical memory items (L1 atomic, L2 situation, L3 portrait/culture, experience)
+CREATE TABLE IF NOT EXISTS memory_items (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    series_id           TEXT NOT NULL,
+    scope_chat_id       INTEGER NOT NULL DEFAULT 0,
+    origin_chat_id      INTEGER NOT NULL DEFAULT 0,   -- prevents 2-hop re-ingestion leakage across federated chats!
+    visibility_scope    TEXT NOT NULL DEFAULT 'chat', -- chat | global | private
+    share_scope         TEXT NOT NULL DEFAULT 'federated', -- federated | local
+    family              TEXT NOT NULL,                -- atomic | situation | portrait | culture | experience
+    kind                TEXT NOT NULL DEFAULT 'fact', -- fact | preference | open_loop | meme | event | situation | portrait | culture | insight
+    subject_user_id     INTEGER NOT NULL DEFAULT 0,
+    slot_key            TEXT NOT NULL DEFAULT '',
+    statement           TEXT NOT NULL,
+    associative_cues    TEXT NOT NULL DEFAULT '',     -- up to 8 Russian source-grounded cue phrases
+    provenance          TEXT NOT NULL DEFAULT 'inferred', -- admin_policy | self_confirmed | self_asserted | peer_report | inferred | joke | legacy_unknown
+    authority_tier      INTEGER NOT NULL DEFAULT 0,   -- 0..4 (Eq. 4)
+    status              TEXT NOT NULL DEFAULT 'active', -- active | shadow | cooling | archived | superseded | quarantined | erased
+    superseded_by_id    INTEGER,
+    confidence          REAL NOT NULL DEFAULT 0.5,
+    salience            INTEGER NOT NULL DEFAULT 5,
+    pinned              INTEGER NOT NULL DEFAULT 0,
+    authored_at         REAL NOT NULL,                -- effective real-world time (NEVER refreshed by panel edits!)
+    valid_from          REAL NOT NULL,
+    valid_to            REAL,
+    recorded_at         REAL NOT NULL,                -- transaction time
+    modified_at         REAL NOT NULL,
+    last_confirmed_at   REAL NOT NULL,
+    last_verified_use_at REAL NOT NULL,
+    verified_use_count  INTEGER NOT NULL DEFAULT 0,
+    version_num         INTEGER NOT NULL DEFAULT 1,
+    legacy_ref          TEXT,
+    UNIQUE(legacy_ref)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mem_items_scope_fam_status
+    ON memory_items(scope_chat_id, family, status, authored_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_items_subject
+    ON memory_items(scope_chat_id, subject_user_id, status);
+CREATE INDEX IF NOT EXISTS idx_mem_items_series
+    ON memory_items(series_id, version_num DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_items_active_slot
+    ON memory_items(scope_chat_id, subject_user_id, slot_key)
+    WHERE status = 'active' AND slot_key != '';
+
+-- Bidirectional evidence ledger (L0 msg <-> memory_item version)
+CREATE TABLE IF NOT EXISTS memory_evidence (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_version_id  INTEGER NOT NULL,
+    chat_id          INTEGER NOT NULL,
+    msg_id           INTEGER NOT NULL DEFAULT 0,
+    content_rev      INTEGER NOT NULL DEFAULT 1,
+    speaker_user_id  INTEGER NOT NULL DEFAULT 0,
+    polarity         INTEGER NOT NULL DEFAULT 1,     -- +1 corroborates | -1 contradicts
+    authority_tier   INTEGER NOT NULL DEFAULT 0,
+    source_event_key TEXT NOT NULL,
+    snippet          TEXT NOT NULL DEFAULT '',
+    created_at       REAL NOT NULL,
+    UNIQUE(item_version_id, source_event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_ev_item ON memory_evidence(item_version_id);
+CREATE INDEX IF NOT EXISTS idx_mem_ev_msg  ON memory_evidence(chat_id, msg_id);
+
+-- Bidirectional derivations (L1 <-> L2 <-> L3/Experience)
+CREATE TABLE IF NOT EXISTS memory_derivations (
+    parent_version_id  INTEGER NOT NULL,
+    derived_version_id INTEGER NOT NULL,
+    kind               TEXT NOT NULL DEFAULT 'derived_from',
+    created_at         REAL NOT NULL,
+    PRIMARY KEY (parent_version_id, derived_version_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_deriv_derived ON memory_derivations(derived_version_id);
+
+-- Multi-speaker privacy & role linkage (forget_me checks ALL people on an item, not just subject_user_id!)
+CREATE TABLE IF NOT EXISTS memory_item_people (
+    item_version_id INTEGER NOT NULL,
+    user_id         INTEGER NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'subject', -- speaker | subject | mentioned | participant
+    PRIMARY KEY (item_version_id, user_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_people_uid ON memory_item_people(user_id, item_version_id);
+
+-- Chat-scoped entity aliases
+CREATE TABLE IF NOT EXISTS entity_aliases (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     INTEGER NOT NULL,
+    alias_norm  TEXT NOT NULL,
+    display     TEXT NOT NULL DEFAULT '',
+    user_id     INTEGER NOT NULL,
+    valid_from  REAL NOT NULL,
+    valid_to    REAL,
+    confidence  REAL NOT NULL DEFAULT 0.8,
+    UNIQUE(chat_id, alias_norm, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_lookup ON entity_aliases(chat_id, alias_norm);
+
+-- Typed L2 Situation details (Eq. 3 heat & hysteresis)
+CREATE TABLE IF NOT EXISTS situation_details (
+    item_version_id INTEGER PRIMARY KEY,
+    title           TEXT NOT NULL,
+    stage           TEXT NOT NULL DEFAULT 'active', -- active | cooling | archived
+    heat            REAL NOT NULL DEFAULT 1.0,
+    last_obs_at     REAL NOT NULL,
+    last_use_at     REAL NOT NULL,
+    open_topic_key  TEXT NOT NULL DEFAULT ''
+);
+
+-- Typed L3 subjective portrait vector details
+CREATE TABLE IF NOT EXISTS portrait_details (
+    item_version_id INTEGER PRIMARY KEY,
+    display_name    TEXT NOT NULL DEFAULT '',
+    username        TEXT NOT NULL DEFAULT '',
+    respect         INTEGER NOT NULL DEFAULT 0,
+    trust           INTEGER NOT NULL DEFAULT 0,
+    friction        INTEGER NOT NULL DEFAULT 0,
+    debate_style    TEXT NOT NULL DEFAULT '',
+    dynamic_note    TEXT NOT NULL DEFAULT ''
+);
+
+-- Associative Graph edges (v6.0 Eq. 2 — zero-LLM creation + persistent admin suppression)
+CREATE TABLE IF NOT EXISTS memory_edges (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id             INTEGER NOT NULL,
+    src_version         INTEGER NOT NULL,
+    dst_version         INTEGER NOT NULL,
+    edge_type           TEXT NOT NULL, -- explicit_reference | verified_relation | shared_specific_entity | cooccurrence | causes | contrasts | elaborates | same_series | temporal_next
+    direction           TEXT NOT NULL DEFAULT 'directed', -- directed | symmetric
+    weight              REAL NOT NULL DEFAULT 0.5,
+    basis               TEXT NOT NULL DEFAULT '',
+    evidence_ref        TEXT NOT NULL DEFAULT '',
+    active              INTEGER NOT NULL DEFAULT 1,
+    suppressed_by_admin INTEGER NOT NULL DEFAULT 0,
+    suppress_reason     TEXT NOT NULL DEFAULT '',
+    created_at          REAL NOT NULL,
+    UNIQUE(chat_id, src_version, dst_version, edge_type)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_edges_out ON memory_edges(chat_id, src_version, active, suppressed_by_admin);
+CREATE INDEX IF NOT EXISTS idx_mem_edges_in  ON memory_edges(chat_id, dst_version, active, suppressed_by_admin);
+
+-- Durable erasure fences (survive backfill & backup restore!)
+CREATE TABLE IF NOT EXISTS memory_erasure_fences (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id       INTEGER NOT NULL, -- 0 = all chats
+    user_id       INTEGER NOT NULL,
+    global_epoch  INTEGER NOT NULL DEFAULT 0,
+    chat_epoch    INTEGER NOT NULL DEFAULT 0,
+    cutoff_ts     REAL NOT NULL,
+    receipt_json  TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_fences_uid ON memory_erasure_fences(user_id, chat_id, created_at DESC);
+
+-- Inheritable memory policy (global scope_chat_id=0 + per-chat override)
+CREATE TABLE IF NOT EXISTS memory_policy (
+    scope_chat_id INTEGER PRIMARY KEY,
+    mode          TEXT NOT NULL DEFAULT 'pro', -- legacy | lite | pro | ultra
+    config_json   TEXT NOT NULL DEFAULT '{}',
+    policy_ver    INTEGER NOT NULL DEFAULT 1,
+    updated_at    REAL NOT NULL
+);
+
+-- Cache-stable published L2/L3 world snapshots (NO volatile heat inside bytes!)
+CREATE TABLE IF NOT EXISTS memory_snapshots (
+    chat_id         INTEGER PRIMARY KEY,
+    snapshot_ver    INTEGER NOT NULL DEFAULT 1,
+    content_hash    TEXT NOT NULL DEFAULT '',
+    world_text      TEXT NOT NULL DEFAULT '',
+    included_ids    TEXT NOT NULL DEFAULT '[]',
+    published_at    REAL NOT NULL
+);
+
+-- Async System 2 jobs (Reflect / Defrag / Reindex / Migrate / Snapshot) with cancel & progress
+CREATE TABLE IF NOT EXISTS memory_jobs (
+    id           TEXT PRIMARY KEY,
+    chat_id      INTEGER NOT NULL DEFAULT 0,
+    job_type     TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'queued', -- queued | running | completed | failed | cancelled
+    progress_pct INTEGER NOT NULL DEFAULT 0,
+    detail       TEXT NOT NULL DEFAULT '',
+    result_json  TEXT NOT NULL DEFAULT '{}',
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_jobs_status ON memory_jobs(status, created_at DESC);
+
+-- Verified-use feedback ledger (NEVER incremented by prompt injection or preview!)
+CREATE TABLE IF NOT EXISTS memory_verified_uses (
+    turn_id         TEXT NOT NULL,
+    item_version_id INTEGER NOT NULL,
+    use_kind        TEXT NOT NULL DEFAULT 'delivered_reference',
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (turn_id, item_version_id, use_kind)
+);
+
+-- Conformal Eq. 1 null maxima calibration per (scope_key, lane)
+CREATE TABLE IF NOT EXISTS memory_null_calibrations (
+    scope_key    TEXT NOT NULL,
+    lane         TEXT NOT NULL, -- lexical | dense
+    corpus_rev   INTEGER NOT NULL DEFAULT 1,
+    encoder_id   TEXT NOT NULL DEFAULT '',
+    maxima_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at   REAL NOT NULL,
+    PRIMARY KEY (scope_key, lane)
+);
+
+-- Ref Engine 2.0: Visual Entity Registry (community_oc vs public_canon vs real_person)
+CREATE TABLE IF NOT EXISTS visual_entities (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id             INTEGER NOT NULL DEFAULT 0,
+    slug                TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    aliases             TEXT NOT NULL DEFAULT '',
+    namespace           TEXT NOT NULL DEFAULT 'community_oc', -- community_oc | public_canon | real_person
+    anchor_media_ids    TEXT NOT NULL DEFAULT '[]',
+    must_have           TEXT NOT NULL DEFAULT '',
+    not_to_confuse_with TEXT NOT NULL DEFAULT '',
+    canon_source_url    TEXT NOT NULL DEFAULT '',
+    updated_at          REAL NOT NULL,
+    UNIQUE(chat_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_vis_ent_chat ON visual_entities(chat_id, namespace);
+
+-- Ref Engine 2.0: Separated media index (caption_text vs ocr_text ON PIXELS vs visual_desc)
+CREATE TABLE IF NOT EXISTS media_ocr_index (
+    chat_id       INTEGER NOT NULL,
+    source_kind   TEXT NOT NULL, -- msg | vault | sticker_pack
+    source_ref    TEXT NOT NULL, -- msg_id | vault_id | pack:doc_id
+    media_kind    TEXT NOT NULL DEFAULT 'photo',
+    file_path     TEXT NOT NULL DEFAULT '',
+    caption_text  TEXT NOT NULL DEFAULT '',
+    ocr_text      TEXT NOT NULL DEFAULT '',
+    visual_desc   TEXT NOT NULL DEFAULT '',
+    updated_at    REAL NOT NULL,
+    PRIMARY KEY (chat_id, source_kind, source_ref)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS media_ocr_fts USING fts5(
+    scope,
+    caption_text,
+    ocr_text,
+    visual_desc,
+    source_kind UNINDEXED,
+    source_ref UNINDEXED,
+    tokenize = 'unicode61 remove_diacritics 0'
+);
+
+-- High-speed scope-indexed FTS5 for Memory 3.0 (11.3x faster via indexed scope token!)
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_v3 USING fts5(
+    scope,
+    entity_aliases,
+    body,
+    associative_cues,
+    item_id UNINDEXED,
+    tokenize = 'unicode61 remove_diacritics 0'
+);
+
+-- v6.0 Artifact versioning (exact chart/image/document provenance for surgical edits)
+CREATE TABLE IF NOT EXISTS artifact_versions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id       INTEGER NOT NULL,
+    msg_id        INTEGER NOT NULL DEFAULT 0,
+    artifact_key  TEXT NOT NULL,
+    version_num   INTEGER NOT NULL DEFAULT 1,
+    file_path     TEXT NOT NULL,
+    recipe_code   TEXT NOT NULL DEFAULT '',
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_art_ver_chat ON artifact_versions(chat_id, artifact_key, version_num DESC);
+
+-- Cross-Chat Federation links (canonical chat_a < chat_b; bilateral precedence: blocked/isolated veto everything)
+CREATE TABLE IF NOT EXISTS chat_federation_links (
+    chat_a               INTEGER NOT NULL,
+    chat_b               INTEGER NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'auto', -- auto | linked | blocked
+    overlap_ratio        REAL NOT NULL DEFAULT 0.0,
+    jaccard              REAL NOT NULL DEFAULT 0.0,
+    shared_users         INTEGER NOT NULL DEFAULT 0,
+    shared_user_ids_json TEXT NOT NULL DEFAULT '[]',
+    origin               TEXT NOT NULL DEFAULT 'auto_overlap', -- auto_overlap | admin
+    updated_at           REAL NOT NULL,
+    PRIMARY KEY (chat_a, chat_b)
+);
+CREATE INDEX IF NOT EXISTS idx_fed_links_status ON chat_federation_links(status, updated_at DESC);
+
+-- Cache-preserving strided dialogue sliding window state (persisted monotonic anchor per chat/thread)
+CREATE TABLE IF NOT EXISTS chat_window_state (
+    chat_id        INTEGER NOT NULL,
+    thread_id      INTEGER NOT NULL DEFAULT 0,
+    anchor_msg_id  INTEGER NOT NULL DEFAULT 0,
+    window_size    INTEGER NOT NULL DEFAULT 50,
+    updated_at     REAL NOT NULL,
+    PRIMARY KEY (chat_id, thread_id)
+);
+"""

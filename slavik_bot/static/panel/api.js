@@ -1,0 +1,63 @@
+/** Single HTTP client for Slavik Admin Panel 2.0 (/api/v2 & /api) with AbortController. */
+
+let activeControllers = new Map();
+
+export async function apiFetch(path, { method = "GET", body = null, abortKey = "" } = {}) {
+  let signal;
+  if (abortKey) {
+    const prev = activeControllers.get(abortKey);
+    if (prev) prev.abort();
+    const ctrl = new AbortController();
+    activeControllers.set(abortKey, ctrl);
+    signal = ctrl.signal;
+  }
+  const opts = {
+    method,
+    credentials: "same-origin",
+    headers: { "Accept": "application/json" },
+    signal,
+  };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent("slavik:auth_required"));
+    throw new Error("Требуется вход (401)");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
+    const err = new Error(detail || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+export function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = String(v);
+    else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const ch of children.flat()) {
+    if (ch === null || ch === undefined || ch === false) continue;
+    node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+  }
+  return node;
+}
+
+export function toast(msg, kind = "ok") {
+  const bar = document.getElementById("toastBar");
+  if (!bar) return;
+  bar.textContent = String(msg);
+  bar.className = `toast ${kind}`;
+  clearTimeout(bar._t);
+  bar._t = setTimeout(() => bar.classList.add("hidden"), 3400);
+}

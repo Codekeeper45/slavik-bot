@@ -302,14 +302,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": "Поиск визуальных референсов (стикеров, фото, мемов, стилей) по галерее и истории ТОЛЬКО этого чата (включая выборочные разделы форума через topic_ids). Возвращает ref_media_ids и ref_msg_ids.",
+            "description": "Поиск визуальных рефов чата + Visual Entity Cards и пиксельная проверка (on_image_text — строго текст НА пикселях, не в подписи!; precision='strict' без подстав).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Стиль, персонаж, стикерпак или сцена."},
-                    "sender": {"type": "string", "description": "Опционально: автор (имя/@username)."},
+                    "query": {"type": "string"},
+                    "on_image_text": {"type": "string", "description": "Точный текст на самой картинке/стикере."},
+                    "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
+                    "sender": {"type": "string"},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты']) или ['all']."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer", "default": 5},
                 },
                 "required": ["query"],
@@ -720,42 +722,108 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "Гибридный поиск по ВЕЧНОЙ памяти этого чата (FTS5 BM25 + векторы gemini-embedding-2 + реранк) по сообщениям, Дворцу Памяти, лору и сейфу (в форумах поддерживает topic_ids или ['all']).",
+            "description": "Глубокий гибридный поиск по архиву чата (FTS5 + embeddings + rerank).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "kinds": {"type": "string", "enum": ["all", "msg", "palace", "lore", "vault"]},
                     "period": {"type": "string"},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"},
                 },
                 "required": ["query"],
             },
         },
     },
-    # ---- 5. LIVING MEMORY, REMINDERS, GAMES, PRIVACY & SKILLS ----
+    # ---- 5. COGNITIVE MEMORY 3.0, REMINDERS, GAMES, PRIVACY & SKILLS ----
+    {
+        "type": "function",
+        "function": {
+            "name": "recall",
+            "description": "Быстрый локальный Memory 3.0 поиск (L1 факты, L2 ситуации, L3 портреты, открытые ветки и ассоциации). Возвращает ref + источники или честный пустой результат.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops"]},
+                    "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_open",
+            "description": "Раскрыть запись памяти по ref (#id): summary | sources (#msg_id и доступность) | versions (история правок) | related (ассоциации).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string"},
+                    "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"], "default": "summary"},
+                },
+                "required": ["ref"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "Записать факт, ситуацию, обещание или урок в Memory 3.0 со ссылкой на source_msg_id и associative_cues.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "statement": {"type": "string"},
+                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience"], "default": "atomic"},
+                    "kind": {"type": "string", "default": "fact"},
+                    "slot_key": {"type": "string"},
+                    "title": {"type": "string"},
+                    "cues": {"type": "array", "items": {"type": "string"}},
+                    "source_msg_id": {"type": "integer"},
+                },
+                "required": ["statement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_change",
+            "description": "Изменить запись памяти по точному ref: pin | unpin | supersede | archive (для supersede сначала memory_open или expected_version!).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string"},
+                    "op": {"type": "string", "enum": ["pin", "unpin", "supersede", "archive"]},
+                    "statement": {"type": "string"},
+                    "expected_version": {"type": "integer"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["ref", "op"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
             "name": "memory_store",
-            "description": (
-                "Память: user_fact (факт), note (Лор/Дворец), reflect (твой личный вывод/урок/мнение о человеке), "
-                "search (поиск), daily_pulse (пульс дня), my_trace (твои прошлые действия/рефы)."
-            ),
+            "description": "Legacy-память: user_fact, note, reflect (вывод/мнение), search, daily_pulse, my_trace.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["user_fact", "note", "reflect", "search", "daily_pulse", "my_trace"]},
-                    "target": {"type": "string", "description": "Для user_fact/reflect: 'sender', имя, @username или user_id."},
-                    "fact": {"type": "string", "description": "Для user_fact: короткий факт (до 140 симв)."},
-                    "title": {"type": "string", "description": "Для note/reflect: заголовок или ситуация."},
-                    "content": {"type": "string", "description": "Для note/reflect: суть или твой вывод/урок."},
-                    "aliases": {"type": "string", "description": "Для note: ключевые слова через запятую."},
+                    "target": {"type": "string"},
+                    "fact": {"type": "string"},
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
+                    "aliases": {"type": "string"},
                     "scope": {"type": "string", "enum": ["chat", "global"]},
                     "hall": {"type": "string", "enum": ["facts", "events", "preferences", "promises", "open_loops", "memes"]},
                     "salience": {"type": "integer"},
-                    "query": {"type": "string", "description": "Для search: запрос."},
+                    "query": {"type": "string"},
                 },
                 "required": ["action"],
             },
@@ -765,16 +833,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminders",
-            "description": "Напоминания чата (UTC+5): schedule (по natural when вроде 'завтра в 10:00'/'каждый день 09:00' или delay_minutes), list (активные), cancel (отменить по reminder_id).",
+            "description": "Напоминания чата (UTC+5): schedule, list, cancel.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["schedule", "list", "cancel"]},
-                    "about": {"type": "string", "description": "Для schedule: о чём напомнить."},
-                    "when": {"type": "string", "description": "Для schedule: дата/время по-русски или YYYY-MM-DD HH:MM (UTC+5)."},
+                    "about": {"type": "string"},
+                    "when": {"type": "string"},
                     "delay_minutes": {"type": "integer"},
                     "target_user": {"type": "string"},
-                    "reminder_id": {"type": "integer", "description": "Для cancel: ID напоминания."},
+                    "reminder_id": {"type": "integer"},
                 },
                 "required": ["action"],
             },
@@ -1052,6 +1120,8 @@ class ToolContext:
     tool_results: dict[str, str] = field(default_factory=dict)
     media_gate: Optional[MediaEgressGate] = None
     vec_mem: Optional[HybridVectorMemory] = None
+    memory_engine: Any = None
+    ref_engine: Any = None
     games: Any = None
     skills_forge: Any = None
     sticker_pack: Any = None
@@ -1063,6 +1133,7 @@ class ToolContext:
     is_owner_verified: Optional[bool] = None
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
+    last_repl_code: str = ""
 
     @property
     def is_owner(self) -> bool:
@@ -4633,6 +4704,19 @@ class ToolExecutor:
             c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
             if sent_id:
                 record_call_effect("sent_media_ids", [int(sent_id)])
+                # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
+                if c.memory_engine is not None:
+                    try:
+                        await c.memory_engine.record_artifact_version(
+                            chat_id=c.chat_id,
+                            artifact_key=fp.stem[:64] or "artifact",
+                            file_path=str(raw_path)[:300],
+                            recipe_code=c.last_repl_code,
+                            msg_id=int(sent_id),
+                            meta={"filename": bio.name, "media_type": mtype, "bytes": len(data)},
+                        )
+                    except Exception as ae:
+                        log.debug("record_artifact_version skipped: %s", ae)
             if cap:
                 c.sent_media_caption_in_turn = True
                 c.sent_texts_in_turn.append(cap)
@@ -4646,17 +4730,50 @@ class ToolExecutor:
                 ret_obj["note"] = "Файл с подписью УЖЕ отправлен в чат — НЕ дублируй подпись вторым текстовым сообщением!"
             return ret_obj
 
+        if method == "list_artifacts":
+            if c.memory_engine is None:
+                return []
+            return await c.memory_engine.list_artifact_versions(
+                c.chat_id,
+                artifact_key=str(args.get("key") or ""),
+                limit=max(1, min(50, int(args.get("limit") or 15))),
+            )
+
+        if method == "load_artifact_code":
+            if c.memory_engine is None:
+                return {"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}
+            art_row = await c.memory_engine.get_artifact_version(c.chat_id, args.get("key_or_id"))
+            if not art_row:
+                return {"ok": False, "error": f"Артефакт '{args.get('key_or_id')}' не найден"}
+            return {"ok": True, **art_row}
+
         if method == "list_chat_sticker_packs":
             lim = max(1, min(80, int(args.get("limit") or 40)))
+            scan_msgs = max(100, min(3000, int(args.get("scan_messages") or 1500)))
             packs: dict[str, dict[str, Any]] = {}
-            # Scan recent Telegram sticker messages in THIS chat to discover active sticker sets
+            seen_sid_to_sname: dict[int, str] = {}
+            # 1. Check supergroup's official linked sticker pack + scan recent Telegram sticker messages in THIS chat
             if c.client is not None:
-                from telethon.tl.types import DocumentAttributeSticker, InputMessagesFilterDocument
+                from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID
                 from telethon.tl.functions.messages import GetStickerSetRequest
-                from telethon.tl.types import InputStickerSetID
-                seen_set_ids: dict[int, int] = {}
+                from telethon.tl.functions.channels import GetFullChannelRequest
                 try:
-                    async for m in c.client.iter_messages(c.chat_id, limit=min(400, lim * 10)):
+                    full = await c.client(GetFullChannelRequest(channel=c.chat_id))
+                    g_ss = getattr(getattr(full, "full_chat", None), "stickerset", None)
+                    if g_ss and getattr(g_ss, "short_name", None):
+                        sn_g = str(g_ss.short_name)
+                        packs[sn_g] = {
+                            "short_name": sn_g,
+                            "title": str(getattr(g_ss, "title", "") or sn_g),
+                            "pack_count": int(getattr(g_ss, "count", 0) or 0),
+                            "count_in_chat": 999,
+                            "is_group_pack": True,
+                            "sample_msg_id": 0,
+                        }
+                except Exception:
+                    pass
+                try:
+                    async for m in c.client.iter_messages(c.chat_id, limit=scan_msgs):
                         doc = getattr(getattr(m, "media", None), "document", None)
                         if not doc:
                             continue
@@ -4666,36 +4783,41 @@ class ToolExecutor:
                         ss = getattr(st_attr, "stickerset", None)
                         sid = int(getattr(ss, "id", 0) or 0)
                         shash = int(getattr(ss, "access_hash", 0) or 0)
-                        sname = str(getattr(ss, "short_name", "") or "")
+                        sname = str(getattr(ss, "short_name", "") or "") or seen_sid_to_sname.get(sid, "")
                         if sname:
                             ent = packs.setdefault(sname, {"short_name": sname, "title": sname, "count_in_chat": 0, "sample_msg_id": int(m.id)})
                             ent["count_in_chat"] += 1
-                        elif sid and shash:
-                            seen_set_ids[sid] = seen_set_ids.get(sid, 0) + 1
-                            if str(sid) not in packs and len(packs) < lim:
-                                try:
-                                    res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetID(id=sid, access_hash=shash), hash=0))
-                                    sn_real = getattr(res_ss.set, "short_name", "") or str(sid)
-                                    st_title = getattr(res_ss.set, "title", "") or sn_real
-                                    packs[sn_real] = {
+                            if not ent.get("sample_msg_id"):
+                                ent["sample_msg_id"] = int(m.id)
+                        elif sid and shash and len(packs) < lim:
+                            try:
+                                res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetID(id=sid, access_hash=shash), hash=0))
+                                sn_real = str(getattr(res_ss.set, "short_name", "") or str(sid))
+                                st_title = str(getattr(res_ss.set, "title", "") or sn_real)
+                                seen_sid_to_sname[sid] = sn_real
+                                ent = packs.setdefault(
+                                    sn_real,
+                                    {
                                         "short_name": sn_real,
                                         "title": st_title,
                                         "pack_count": int(getattr(res_ss.set, "count", 0) or 0),
-                                        "count_in_chat": seen_set_ids[sid],
+                                        "count_in_chat": 0,
                                         "sample_msg_id": int(m.id),
-                                    }
-                                except Exception:
-                                    pass
+                                    },
+                                )
+                                ent["count_in_chat"] += 1
+                            except Exception:
+                                seen_sid_to_sname[sid] = f"id_{sid}"
                 except Exception as e:
                     log.debug("list_chat_sticker_packs iter failed: %s", e)
-            out_packs = sorted(packs.values(), key=lambda x: x.get("count_in_chat", 0), reverse=True)[:lim]
+            out_packs = sorted(packs.values(), key=lambda x: (1 if x.get("is_group_pack") else 0, x.get("count_in_chat", 0)), reverse=True)[:lim]
             return out_packs
 
         if method == "download_sticker_pack":
             sname = str(args.get("short_name") or "").strip()
             if not sname or c.client is None:
                 return {"ok": False, "error": "Нужен short_name стикерпака"}
-            lim = max(1, min(120, int(args.get("limit") or 60)))
+            lim = max(1, min(120, int(args.get("limit") or 80)))
             out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
             if ws_dir is None:
@@ -4708,37 +4830,44 @@ class ToolExecutor:
                 res_ss = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=sname), hash=0))
             except Exception as e:
                 return {"ok": False, "error": f"Не удалось загрузить стикерпак '{sname}': {e}"}
-            items_out: list[dict[str, Any]] = []
-            for idx, doc in enumerate((res_ss.documents or [])[:lim], 1):
+            sem_dl = asyncio.Semaphore(6)
+
+            async def _dl_one(idx_d: int, doc: Any) -> Optional[dict[str, Any]]:
                 mime = str(getattr(doc, "mime_type", "") or "").lower()
-                # Download static webp/png directly, or thumb for video/animated stickers
                 alt = ""
                 for a in (getattr(doc, "attributes", None) or []):
                     if isinstance(a, DocumentAttributeSticker):
                         alt = str(getattr(a, "alt", "") or "")
                 ext = "webp" if "webp" in mime else ("png" if "png" in mime else "webp")
-                fname = f"st_{idx:03d}_{doc.id}.{ext}"
+                fname = f"st_{idx_d:03d}_{doc.id}.{ext}"
                 fpath = dest_dir / fname
                 try:
                     if not fpath.is_file():
-                        if "webp" in mime or "png" in mime or "jpeg" in mime:
-                            raw = await c.client.download_media(doc, file=bytes)
-                        else:
-                            # Animated/video sticker -> grab largest static thumbnail
-                            thumbs = getattr(doc, "thumbs", None) or []
-                            raw = await c.client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
+                        async with sem_dl:
+                            if "webp" in mime or "png" in mime or "jpeg" in mime:
+                                raw = await c.client.download_media(doc, file=bytes)
+                            else:
+                                thumbs = getattr(doc, "thumbs", None) or []
+                                raw = await c.client.download_media(doc, file=bytes, thumb=-1) if thumbs else None
                         if raw:
                             fpath.write_bytes(raw)
                     if fpath.is_file():
-                        items_out.append({
-                            "index": idx,
+                        return {
+                            "index": idx_d,
                             "doc_id": int(doc.id),
                             "emoji": alt,
                             "mime": mime,
                             "path": f"/workspace/{out_sub}/{fname}",
-                        })
+                        }
                 except Exception:
-                    continue
+                    return None
+                return None
+
+            raw_items = await asyncio.gather(
+                *(_dl_one(idx, doc) for idx, doc in enumerate((res_ss.documents or [])[:lim], 1)),
+                return_exceptions=False,
+            )
+            items_out = [x for x in raw_items if x is not None]
             return {
                 "ok": True,
                 "short_name": sname,
@@ -5993,6 +6122,7 @@ class ToolExecutor:
         act = str(a.get("action") or "").strip().lower()
         if name in (
             "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
+            "recall", "memory_open",
             "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
             "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
@@ -6258,6 +6388,7 @@ class ToolExecutor:
                 if len(code) > 60_000:
                     return "Слишком длинный код (лимит 60 000 символов) — разбей на части."
                 t0 = time.monotonic()
+                c.last_repl_code = code[:24000]
                 _sent_before = len(c.sent_files_log_in_turn)
                 res = await c.sandbox.execute(
                     chat_id=c.chat_id,
@@ -6526,11 +6657,44 @@ class ToolExecutor:
 
             if name == "find_chat_references":
                 q_ref = str(args.get("query") or "").strip()
+                on_img_txt = str(args.get("on_image_text") or "").strip()
+                prec = str(args.get("precision") or "strict").strip().lower()
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
                 lim_f = max(1, min(8, int(args.get("limit") or 5)))
+
+                # 1. Ref Engine 2.0: Visual Entity Registry & separated on-image OCR index
+                ent_lines: list[str] = []
+                if c.ref_engine is not None:
+                    try:
+                        prefer_canon = bool(re.search(r"\b(?:канон|canon|официал)", q_ref, re.I))
+                        ent = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
+                        if ent:
+                            ent_lines.append(
+                                f"★ VISUAL ENTITY [{ent['namespace']}] «{ent['name']}»: "
+                                f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "
+                                f"НЕ ПУТАТЬ: {ent['not_to_confuse_with'] or '—'}"
+                            )
+                        if on_img_txt:
+                            ocr_hits = await c.ref_engine.search_media_by_field(
+                                chat_id=c.chat_id, query=on_img_txt, field="ocr_text", media_kind=mk_f, limit=lim_f
+                            )
+                            if ocr_hits:
+                                ocr_lines = [
+                                    f"• [OCR_PIXELS overlap={h['field_overlap']}] {h['source_kind']}:{h['source_ref']} ({h['media_kind']}) | текст на пикселях: «{h['ocr_text'][:120]}»"
+                                    for h in ocr_hits
+                                ]
+                                return wrap_untrusted("найденные медиа по тексту НА картинке (OCR)", "\n".join(ent_lines + ocr_lines))
+                            if prec == "strict":
+                                ent_lines.append(
+                                    f"⚠️ В локальном OCR-индексе пока нет точного совпадения текста «{on_img_txt}» на пикселях. "
+                                    "НЕ принимай посты, где фраза только в подписи Telegram! Для глубокого поиска по стикерам/фото чата используй python_repl (`list_chat_sticker_packs` / `download_sticker_pack` / `download_chat_media` + `ocr_boxes` + `make_contact_sheet` + `inspect_image`)."
+                                )
+                    except Exception as re_e:
+                        log.debug("RefEngine lookup skipped: %s", re_e)
+
                 hits = await c.art.find_chat_visual_refs(
-                    c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.30
+                    c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.35
                 )
                 if args.get("topic_ids"):
                     thits = await self._do_chat_search(
@@ -6548,9 +6712,9 @@ class ToolExecutor:
                                 "label": f"[{th.get('topic_title') or 'раздел'}] {th.get('sender')}: {(th.get('text') or '')[:90]}",
                                 "prob": 0.75,
                             })
-                if not hits:
+                if not hits and not ent_lines:
                     return f"Визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
-                lines = []
+                lines = list(ent_lines)
                 for h in hits:
                     id_tag = f"ref_media_ids=[{h['vault_id']}]" if h["source"] == "vault" else f"ref_msg_ids=[{h['msg_id']}]"
                     lines.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
@@ -7210,9 +7374,101 @@ class ToolExecutor:
                 lines = [f"{i}. {r['display_name'] or r['user_id']} — {r['points']} очк. (побед: {r['wins']})" for i, r in enumerate(lb, 1)]
                 return "Топ игроков этого чата:\n" + "\n".join(lines)
 
+            if name == "recall":
+                if c.memory_engine is None:
+                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                q_m = str(args.get("query") or "").strip()
+                lane = str(args.get("lane") or "all").strip().lower()
+                mode_ov = str(args.get("mode") or "").strip().lower() or None
+                s1 = await c.memory_engine.recall_system1(
+                    chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id, mode_override=mode_ov,
+                )
+                d_s1 = s1.to_dict()
+                if lane == "facts":
+                    d_s1["facts_situations"] = [x for x in d_s1["facts_situations"] if x["family"] == "atomic"]
+                elif lane == "situations":
+                    d_s1["facts_situations"] = [x for x in d_s1["facts_situations"] if x["family"] == "situation"]
+                elif lane == "portraits":
+                    d_s1["facts_situations"] = []
+                elif lane == "open_loops":
+                    d_s1["facts_situations"] = []
+                    d_s1["portraits"] = []
+                return json.dumps(d_s1, ensure_ascii=False)
+
+            if name == "memory_open":
+                if c.memory_engine is None:
+                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                ref_s = str(args.get("ref") or "").strip()
+                view_s = str(args.get("view") or "summary").strip().lower()
+                res_o = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=ref_s, view=view_s)
+                if res_o.get("ok"):
+                    record_call_effect("read_refs", [ref_s, str(res_o.get("id") or "")])
+                return json.dumps(res_o, ensure_ascii=False)
+
+            if name == "remember":
+                if c.memory_engine is None:
+                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                from .memory_engine import AuthorityTier
+                stmt = str(args.get("statement") or "").strip()
+                if not stmt:
+                    return "Ошибка: нужен непустой statement."
+                fam = str(args.get("family") or "atomic").strip().lower()
+                kind = str(args.get("kind") or ("situation" if fam == "situation" else "fact")).strip().lower()
+                cues = args.get("cues") if isinstance(args.get("cues"), list) else []
+                res_r = await c.memory_engine.upsert_memory_item(
+                    chat_id=c.chat_id,
+                    family=fam,
+                    kind=kind,
+                    subject_user_id=c.sender_id if fam == "atomic" else 0,
+                    speaker_user_id=c.sender_id,
+                    slot_key=str(args.get("slot_key") or "").strip(),
+                    statement=stmt,
+                    title=str(args.get("title") or "").strip(),
+                    associative_cues=[str(x) for x in cues],
+                    provenance="self_asserted" if c.is_owner else "peer_report",
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.PEER_ASSERTION),
+                    source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
+                    share_scope=str(args.get("share_scope") or "federated").strip().lower(),
+                )
+                return json.dumps(res_r, ensure_ascii=False)
+
+            if name == "memory_change":
+                if c.memory_engine is None:
+                    return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
+                from .memory_engine import AuthorityTier, VersionConflictError
+                ref_s = str(args.get("ref") or "").strip()
+                iid = int(re.sub(r"[^0-9]", "", ref_s) or 0)
+                if not iid:
+                    return "Ошибка: нужен корректный ref (#id)."
+                op_s = str(args.get("op") or "").strip().lower()
+                exp_v = int(args["expected_version"]) if args.get("expected_version") is not None else None
+                try:
+                    res_c = await c.memory_engine.change_item(
+                        item_id=iid,
+                        op=op_s,
+                        expected_version=exp_v,
+                        statement=str(args.get("statement") or ""),
+                        source_msg_id=int(c.msg_id or 0),
+                        actor_user_id=int(c.sender_id or 0),
+                        authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                        reason=str(args.get("reason") or ""),
+                    )
+                    return json.dumps(res_c, ensure_ascii=False)
+                except VersionConflictError as vce:
+                    return json.dumps({"ok": False, "error": "stale_ref", "detail": str(vce), "current": vce.current_item}, ensure_ascii=False)
+                except Exception as exc:
+                    return f"Ошибка memory_change: {exc}"
+
             if name == "forget_me":
                 scope = str(args.get("scope") or "chat").strip().lower()
                 all_c = (scope == "all") and bool(c.is_dm)
+                if c.memory_engine is not None:
+                    rcpt = await c.memory_engine.forget_user(chat_id=c.chat_id, user_id=c.sender_id, all_chats=all_c)
+                    scope_lbl = "во всех чатах" if all_c else "в этом чате"
+                    return (
+                        f"Готово ({scope_lbl}): стёрто записей Memory 3.0={rcpt['erased_items']}, "
+                        f"в карантине общих={rcpt['quarantined_shared_items']}, legacy-фактов={rcpt['legacy_facts_deleted']}."
+                    )
                 res = await c.db.forget_user_in_chat(c.chat_id, c.sender_id, all_chats=all_c)
                 scope_lbl = "во всех чатах" if all_c else "в этом чате"
                 return f"Готово: удалено фактов ({scope_lbl}): {res['facts_deleted']}."

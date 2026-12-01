@@ -62,7 +62,9 @@ from .games import ChatGameManager
 from .llm import LLMClient
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines
+from .memory_engine import MemoryEngine
 from .prompt_assembler import assemble_chat_messages
+from .ref_engine import RefEngine
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
@@ -129,6 +131,8 @@ class SlavikUserbot:
         self.db = db
         self.llm = llm
         self.vec_mem = HybridVectorMemory(db, llm)
+        self.memory_engine = MemoryEngine(db)
+        self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem)
         self.quotas = QuotaManager(db, settings.owner_id)
         self.sender = AntiBanSender(
@@ -268,6 +272,10 @@ class SlavikUserbot:
     async def start(self) -> None:
         await self.bootstrap_defaults()
         try:
+            await self.memory_engine.ensure_schema()
+        except Exception as e:
+            log.warning("Memory 3.0 ensure_schema failed: %s", e)
+        try:
             pruned = await self.db.prune_old_records()
             if any(pruned.values()):
                 log.info("Startup DB prune: %s", pruned)
@@ -312,6 +320,11 @@ class SlavikUserbot:
             await self.sync_dialogs()
         except Exception as e:
             log.warning("Initial sync_dialogs failed: %s", e)
+        try:
+            fed_res = await self.memory_engine.recompute_chat_federation(bot_self_id=int(getattr(self.me, "id", 0) or 0))
+            log.info("Startup cross-chat federation scan: %s", fed_res)
+        except Exception as e:
+            log.debug("Startup cross-chat federation skipped: %s", e)
         await self._warm_active_channels()
         if not getattr(self, "_pts_keepalive_started", False):
             self._pts_keepalive_started = True
@@ -1052,6 +1065,19 @@ class SlavikUserbot:
                     "author": f"галерея #{vid} [{media_label} от {sender_name}]",
                     "text": f"{title} {tags_str} {desc} {caption}".strip(),
                 }])
+                # Ref Engine 2.0: separate caption_text, local Tesseract ocr_text (pixels!) & visual_desc
+                try:
+                    await self.ref_engine.index_media_record(
+                        chat_id=chat_id,
+                        source_kind="vault",
+                        source_ref=str(vid),
+                        media_kind=media_label,
+                        file_path=str(fp),
+                        caption_text=str(caption or ""),
+                        visual_desc=str(desc or ""),
+                    )
+                except Exception as ocr_e:
+                    log.debug("RefEngine OCR index skipped: %s", ocr_e)
                 await self.db.rotate_chat_auto_gallery(chat_id, max_auto=160)
         except Exception as e:
             log.debug("auto_archive_chat_media skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
@@ -1918,9 +1944,17 @@ class SlavikUserbot:
         turn_id = uuid.uuid4().hex[:10]
         eff_is_owner = (int(sender_id) == int(self.settings.owner_id)) if is_owner is None else bool(is_owner)
         persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        recent = await self.db.get_recent_messages(chat_id, limit=160, thread_id=(thread_id or None))
-        if thread_id and len(recent) < 10:
-            recent = await self.db.get_recent_messages(chat_id, limit=160)
+        win_meta: Optional[dict[str, Any]] = None
+        try:
+            win_meta = await self.memory_engine.resolve_sliding_window(chat_id=chat_id, thread_id=thread_id)
+            if thread_id and int(win_meta.get("window_count") or 0) < 10:
+                win_meta = await self.memory_engine.resolve_sliding_window(chat_id=chat_id, thread_id=0)
+            recent = list(win_meta.get("messages") or [])
+        except Exception as w_e:
+            log.debug("Sliding window fallback to legacy recent: %s", w_e)
+            recent = await self.db.get_recent_messages(chat_id, limit=66, thread_id=(thread_id or None))
+            if thread_id and len(recent) < 10:
+                recent = await self.db.get_recent_messages(chat_id, limit=66)
         summary_row = await self.db.get_summary(chat_id)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         # Focused dossier selection: current sender + reply target + up to 5 active recent participants + mentioned users
@@ -2056,6 +2090,10 @@ class SlavikUserbot:
                 if _persisted != today_s:
                     await self.db.set_setting(_db_key, today_s)
                     self._spawn_bg(self.memory.consolidate_experiences(_sc))
+                    if _sc != 0:
+                        self._spawn_bg(self.memory_engine.consolidate_chat_system2(_sc))
+                    else:
+                        self._spawn_bg(self.memory_engine.recompute_chat_federation(bot_self_id=int(getattr(self.me, "id", 0) or 0)))
         # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
         forum_topics: list[dict[str, Any]] = []
         if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
@@ -2186,6 +2224,20 @@ class SlavikUserbot:
             pass
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
+        stable_world_block = ""
+        try:
+            s1_res = await self.memory_engine.recall_system1(
+                chat_id=chat_id,
+                query=recall_query,
+                sender_id=sender_id,
+                thread_id=thread_id,
+            )
+            stable_world_block = s1_res.stable_world_block or ""
+            if s1_res.rendered_dynamic_block:
+                dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
+        except Exception as m3_e:
+            log.debug("Memory3 System 1 recall skipped: %s", m3_e)
+
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -2197,9 +2249,11 @@ class SlavikUserbot:
             skill_block=skill_block,
             owner_id=int(self.settings.owner_id or 0),
             extra_reply_targets=extra_reply_targets,
-            char_budget=self.settings.live_context_char_budget,
-            tail_count=28,
-            stable_world_block="",
+            char_budget=int((win_meta or {}).get("char_budget") or self.settings.live_context_char_budget),
+            tail_count=len(recent) if win_meta else 50,
+            stable_world_block=stable_world_block,
+            window_meta=win_meta,
+            pure_dialogue_window=bool(win_meta),
         )
         messages = assembled.messages
         tctx.ledger.turn_id = turn_id
@@ -2252,6 +2306,8 @@ class SlavikUserbot:
             is_dm=is_dm,
             media_gate=self.media_gate,
             vec_mem=self.vec_mem,
+            memory_engine=self.memory_engine,
+            ref_engine=self.ref_engine,
             games=self.games,
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
@@ -2807,6 +2863,22 @@ class SlavikUserbot:
                     rc.get("reply_to"),
                     thread_id=thread_id,
                 )
+
+        # v6.0 Verified-Use Feedback (strictly AFTER delivery; NEVER incremented by raw prompt injection!)
+        if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
+            verified_ids: set[int] = set()
+            for rref in getattr(tctx.ledger, "read_refs", ()) or ():
+                rid_s = re.sub(r"[^0-9]", "", str(rref or ""))
+                if rid_s.isdigit() and int(rid_s) > 0:
+                    verified_ids.add(int(rid_s))
+            if verified_ids:
+                for vid in sorted(verified_ids)[:12]:
+                    try:
+                        await self.memory_engine.record_verified_use(
+                            turn_id=turn_id, item_version_id=vid, use_kind="opened_and_delivered"
+                        )
+                    except Exception:
+                        pass
 
         total_wall_ms = int((time.monotonic() - turn_t0) * 1000)
         emit_event(

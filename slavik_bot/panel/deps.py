@@ -27,8 +27,10 @@ def verify_same_origin(request: Request) -> None:
     if auth_hdr.lower().startswith("bearer "):
         return
     origin = (request.headers.get("origin") or "").strip()
-    if origin:
+    referer = (request.headers.get("referer") or "").strip()
+    check_url = origin or referer
+    if check_url:
         req_host = (request.headers.get("host") or "").strip().lower()
-        orig_host = (urlparse(origin).netloc or "").strip().lower()
+        orig_host = (urlparse(check_url).netloc or "").strip().lower()
         if req_host and orig_host and orig_host != req_host:
             raise HTTPException(status_code=403, detail="Cross-origin mutation blocked")

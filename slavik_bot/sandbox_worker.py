@@ -857,8 +857,10 @@ class SlavikSandboxAPI:
         lang: str = "rus+eng",
         min_conf: int = 25,
         psm: int = 6,
+        bg: str = "white",
     ) -> dict[str, Any]:
-        """Run local Tesseract OCR on an image (PIL.Image, ndarray, or /workspace path) and return exact word bounding boxes."""
+        """Run local Tesseract OCR on an image (PIL.Image, ndarray, or /workspace path) and return exact word bounding boxes.
+        Properly composites transparent RGBA/WebP stickers onto white (or dark) background and upscales small images."""
         from PIL import Image
         import pytesseract
 
@@ -871,8 +873,18 @@ class SlavikSandboxAPI:
             if not p.is_absolute():
                 p = WORKSPACE / p
             im = Image.open(p)
-        if im.mode not in ("RGB", "L"):
+        orig_w, orig_h = im.size
+        if im.mode in ("RGBA", "LA") or ("transparency" in getattr(im, "info", {})):
+            rgba = im.convert("RGBA")
+            fill_rgba = (20, 22, 28, 255) if str(bg).lower() == "dark" else (255, 255, 255, 255)
+            canvas = Image.new("RGBA", rgba.size, fill_rgba)
+            im = Image.alpha_composite(canvas, rgba).convert("RGB")
+        elif im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
+        scale = 1
+        if max(orig_w, orig_h) < 640:
+            scale = 2
+            im = im.resize((orig_w * scale, orig_h * scale), Image.Resampling.LANCZOS)
         cfg = f"--psm {int(psm)}"
         data = pytesseract.image_to_data(im, lang=str(lang), config=cfg, output_type=pytesseract.Output.DICT)
         words: list[dict[str, Any]] = []
@@ -887,15 +899,90 @@ class SlavikSandboxAPI:
                 continue
             words.append({
                 "text": txt,
-                "x": int(data["left"][i]),
-                "y": int(data["top"][i]),
-                "w": int(data["width"][i]),
-                "h": int(data["height"][i]),
+                "x": int(round(int(data["left"][i]) / scale)),
+                "y": int(round(int(data["top"][i]) / scale)),
+                "w": int(round(int(data["width"][i]) / scale)),
+                "h": int(round(int(data["height"][i]) / scale)),
                 "conf": round(conf, 1),
                 "line": (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i])),
             })
         full_text = " ".join(w["text"] for w in words)
-        return {"ok": True, "size": [im.width, im.height], "word_count": len(words), "text": full_text, "words": words}
+        return {"ok": True, "size": [orig_w, orig_h], "word_count": len(words), "text": full_text, "words": words}
+
+    def scan_images_ocr(
+        self,
+        paths_or_dir: Any,
+        query: str = "",
+        lang: str = "rus+eng",
+        top_k: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Batch-OCR a directory or list of image/sticker paths (handles transparent WebP/PNG with white+dark bg passes)
+        and rank matches against `query` by normalized token & fuzzy overlap."""
+        import re as _re
+        from difflib import SequenceMatcher as _SM
+
+        if isinstance(paths_or_dir, (str, Path)):
+            p = Path(str(paths_or_dir))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            if p.is_dir():
+                exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+                files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in exts)
+            else:
+                files = [p] if p.is_file() else []
+        else:
+            files = []
+            for item in (paths_or_dir or []):
+                p = Path(str(item))
+                if not p.is_absolute():
+                    p = WORKSPACE / p
+                if p.is_file():
+                    files.append(p)
+
+        def _norm(s: str) -> str:
+            return _re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9]+", " ", (s or "").lower().replace("ё", "е")).strip()
+
+        qnorm = _norm(query)
+        qtoks = [t for t in qnorm.split() if len(t) >= 2]
+        results: list[dict[str, Any]] = []
+        for fp in files[:150]:
+            try:
+                r1 = self.ocr_boxes(str(fp), lang=lang, min_conf=15, psm=6, bg="white")
+                txt = str(r1.get("text") or "").strip()
+                if len(txt) < 6:
+                    r2 = self.ocr_boxes(str(fp), lang=lang, min_conf=15, psm=6, bg="dark")
+                    txt2 = str(r2.get("text") or "").strip()
+                    if len(txt2) > len(txt):
+                        txt = txt2
+                if len(txt) < 4:
+                    r3 = self.ocr_boxes(str(fp), lang=lang, min_conf=10, psm=11, bg="white")
+                    txt3 = str(r3.get("text") or "").strip()
+                    if len(txt3) > len(txt):
+                        txt = txt3
+            except Exception:
+                txt = ""
+            hnorm = _norm(txt)
+            score = 0.0
+            if qnorm and hnorm:
+                if qnorm in hnorm:
+                    score = 1.0
+                elif qtoks:
+                    htoks = hnorm.split()
+                    matched = 0.0
+                    for qt in qtoks:
+                        if qt in hnorm:
+                            matched += 1.0
+                        else:
+                            best_f = max((_SM(None, qt, ht).ratio() for ht in htoks), default=0.0)
+                            if best_f >= 0.72:
+                                matched += best_f * 0.85
+                    score = round(matched / float(len(qtoks)), 3)
+            elif hnorm:
+                score = 0.1
+            results.append({"path": str(fp), "name": fp.name, "score": score, "ocr_text": txt[:400]})
+
+        results.sort(key=lambda x: (-x["score"], -len(x["ocr_text"]), x["name"]))
+        return results[: max(1, min(60, int(top_k)))]
 
     def draw_grid(self, img_or_path: Any, step: int = 50, out_path: str = "") -> str:
         """Draw a labeled pixel coordinate grid on a copy of an image for exact visual inspection (local-only)."""
@@ -1045,13 +1132,21 @@ class SlavikSandboxAPI:
         sheet.save(dest, format="PNG")
         return str(dest)
 
-    def list_chat_sticker_packs(self, limit: int = 40) -> list[dict[str, Any]]:
-        """List sticker packs used in THIS chat (from recent messages & media vault) with short_names and counts."""
-        return _rpc_call("list_chat_sticker_packs", limit=int(limit))
+    def list_chat_sticker_packs(self, limit: int = 40, scan_messages: int = 1500) -> list[dict[str, Any]]:
+        """List sticker packs used in THIS chat (scans recent chat messages, official group pack, and saved stickers)."""
+        return _rpc_call("list_chat_sticker_packs", limit=int(limit), scan_messages=int(scan_messages))
 
-    def download_sticker_pack(self, short_name: str, limit: int = 60, out_dir: str = "") -> dict[str, Any]:
+    def download_sticker_pack(self, short_name: str, limit: int = 80, out_dir: str = "") -> dict[str, Any]:
         """Download stickers from a Telegram sticker pack into /workspace/<out_dir> as PNG/WebP for local OCR/visual inspection."""
         return _rpc_call("download_sticker_pack", short_name=str(short_name), limit=int(limit), out_dir=str(out_dir))
+
+    def list_artifacts(self, key: str = "", limit: int = 15) -> list[dict[str, Any]]:
+        """List previously created & sent sandbox artifacts (charts, edited images, PDFs, HTML cards, videos) for this chat."""
+        return _rpc_call("list_artifacts", key=str(key), limit=int(limit))
+
+    def load_artifact_code(self, key_or_id: Any) -> dict[str, Any]:
+        """Load the exact saved recipe_code and metadata of a prior artifact version for surgical revisions."""
+        return _rpc_call("load_artifact_code", key_or_id=str(key_or_id))
 
     def env_info(self) -> dict[str, Any]:
         """Inspect installed Python libraries, CLI tools, Cyrillic fonts, and workspace files in one call."""
@@ -1579,9 +1674,9 @@ def main() -> None:
         for k in (
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "send_file", "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "draw_grid",
-            "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
-            "download_sticker_pack",
+            "send_file", "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
+            "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
+            "download_sticker_pack", "list_artifacts", "load_artifact_code",
         )
         if k in ns
     }

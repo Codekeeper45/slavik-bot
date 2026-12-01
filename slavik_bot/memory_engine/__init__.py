@@ -1,0 +1,40 @@
+"""Slavik Cognitive Memory 3.0 — Single-Authority Engine (L0–L3 + Eq. 1–4 + Graph + Policy)."""
+from .equations import (
+    AuthorityTier,
+    EDGE_WEIGHTS,
+    HALF_LIFE_DEFAULTS,
+    OverlapMetrics,
+    admit_candidate,
+    assign_tier,
+    beta_evidence_score,
+    bounded_max_path_beam,
+    compute_chat_overlap,
+    compute_heat,
+    conformal_p_value,
+    effective_half_life,
+    next_situation_stage,
+    rrf_rank_key,
+    select_slot_winner,
+)
+from .engine import MemoryEngine, System1Result, VersionConflictError
+
+__all__ = [
+    "AuthorityTier",
+    "EDGE_WEIGHTS",
+    "HALF_LIFE_DEFAULTS",
+    "MemoryEngine",
+    "OverlapMetrics",
+    "System1Result",
+    "VersionConflictError",
+    "admit_candidate",
+    "assign_tier",
+    "beta_evidence_score",
+    "bounded_max_path_beam",
+    "compute_chat_overlap",
+    "compute_heat",
+    "conformal_p_value",
+    "effective_half_life",
+    "next_situation_stage",
+    "rrf_rank_key",
+    "select_slot_winner",
+]

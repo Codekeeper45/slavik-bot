@@ -85,14 +85,21 @@ def assemble_chat_messages(
     char_budget: int = 24000,
     tail_count: int = 28,
     stable_world_block: str = "",
+    window_meta: Optional[dict[str, Any]] = None,
+    pure_dialogue_window: bool = False,
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
 
     n = len(recent_msgs)
-    split_idx = max(0, n - max(8, tail_count))
-    older = recent_msgs[:split_idx]
-    tail = recent_msgs[split_idx:]
+    is_pure_win = bool(pure_dialogue_window or window_meta)
+    if is_pure_win:
+        older: list[dict[str, Any]] = []
+        tail = list(recent_msgs)
+    else:
+        split_idx = max(0, n - max(8, tail_count))
+        older = recent_msgs[:split_idx]
+        tail = recent_msgs[split_idx:]
 
     tail_ids: set[int] = {int(m.get("msg_id") or 0) for m in tail if m.get("msg_id")}
     by_id: dict[int, dict[str, Any]] = {int(m["msg_id"]): m for m in recent_msgs if m.get("msg_id")}
@@ -148,10 +155,14 @@ def assemble_chat_messages(
         elif mtype:
             media_part = f" [{mtype}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
+        if is_pure_win and len(txt) > 1200:
+            txt = txt[:1190] + "…"
         return f"[#{m['msg_id']} {dt}] {who}{re_part}:{media_part} {txt}".strip()
 
     def _fmt_one_bot_msg(m: dict[str, Any]) -> str:
         txt = (m.get("text") or "").strip()
+        if is_pure_win and len(txt) > 1200:
+            txt = txt[:1190] + "…"
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
         mdesc = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()[:320]
         if txt and mdesc:
@@ -196,6 +207,21 @@ def assemble_chat_messages(
 
     # Volatile turn-tail block (placed ONLY at the final user message so prefix KV-cache stays intact!)
     volatile_parts: list[str] = []
+    if window_meta and int(window_meta.get("window_count") or 0) > 0:
+        w_cnt = int(window_meta["window_count"])
+        f_id = int(window_meta.get("first_msg_id") or 0)
+        l_id = int(window_meta.get("last_msg_id") or 0)
+        earlier = int(window_meta.get("earlier_count") or 0)
+        if earlier > 0:
+            volatile_parts.append(
+                f"[Окно диалога: последние {w_cnt} сообщ. (#{f_id}..#{l_id}); "
+                f"раньше в архиве чата ещё {earlier} сообщ. — если нужен контекст глубже или точнее, "
+                "вызови chat_read_history / chat_search / hybrid_search / recall]"
+            )
+        else:
+            volatile_parts.append(
+                f"[Окно диалога: все {w_cnt} сообщ. чата (#{f_id}..#{l_id}) уже перед тобой]"
+            )
     if dyn_ctx and dyn_ctx.strip():
         volatile_parts.append(dyn_ctx.strip())
     if reply_block and reply_block.strip():
@@ -228,25 +254,27 @@ def assemble_chat_messages(
             },
         )
 
-    tail_budget = max(6000, int(char_budget * 0.65))
+    tail_budget = max(36000, int(char_budget)) if is_pure_win else max(6000, int(char_budget * 0.65))
+    per_turn_user_cap = 14000 if is_pure_win else 4500
+    per_turn_bot_cap = 4000 if is_pure_win else 1800
     used_tail_chars = 0
     rendered_turns: list[dict[str, Any]] = []
     trig_marker = f"#{msg_id}"
     for role, pieces in grouped:
         if role == "assistant":
             content = " || ".join(pieces)
-            if len(content) > 1800:
-                content = content[:1790] + "…"
+            if len(content) > per_turn_bot_cap:
+                content = content[: per_turn_bot_cap - 10] + "…"
         else:
             kept_pieces = list(pieces)
-            while len("\n".join(kept_pieces)) > 4500 and len(kept_pieces) > 1:
+            while len("\n".join(kept_pieces)) > per_turn_user_cap and len(kept_pieces) > 1:
                 if trig_marker in kept_pieces[0] and trig_marker not in kept_pieces[-1]:
                     kept_pieces.pop()
                 else:
                     kept_pieces.pop(0)
             content = "\n".join(kept_pieces)
-            if len(content) > 4500 and trig_marker not in content:
-                content = content[-4500:]
+            if len(content) > per_turn_user_cap and trig_marker not in content:
+                content = content[-per_turn_user_cap:]
         turn_ids = {int(x) for x in re.findall(r"\[#(\d+)", content)}
         used_tail_chars += len(content)
         rendered_turns.append({"role": role, "content": content, "ids": turn_ids})
@@ -316,5 +344,13 @@ def assemble_chat_messages(
             "stable_world": {"chars": len(stable_world_block or ""), "est_tokens": estimate_tokens(stable_world_block or "")},
             "history": {"chars": hist_chars, "est_tokens": estimate_tokens("x" * hist_chars)},
             "dynamic_ctx": {"chars": len(dyn_ctx or ""), "est_tokens": estimate_tokens(dyn_ctx or "")},
+            "window": {
+                "pure_dialogue": is_pure_win,
+                "count": int((window_meta or {}).get("window_count", len(tail))),
+                "first_msg_id": int((window_meta or {}).get("first_msg_id", 0)),
+                "last_msg_id": int((window_meta or {}).get("last_msg_id", 0)),
+                "anchor_msg_id": int((window_meta or {}).get("anchor_msg_id", 0)),
+                "earlier_count": int((window_meta or {}).get("earlier_count", len(older))),
+            },
         },
     )
