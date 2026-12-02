@@ -340,6 +340,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
+                "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
+                "fish_model": settings.fish_audio_model,
                 "gemini_available": bool(llm.gemini_tts.available),
                 "gemini_keys": len(llm.gemini_tts.keys),
                 "gemini_models": list(llm.gemini_tts.models),
@@ -352,6 +354,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
+                "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
+                "fish_model": settings.fish_audio_model,
                 "gemini_available": bool(llm.gemini_tts.available),
                 "gemini_keys": len(llm.gemini_tts.keys),
                 "gemini_models": list(llm.gemini_tts.models),

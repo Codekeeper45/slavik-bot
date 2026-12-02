@@ -1362,14 +1362,27 @@ class CommandHandler:
                     req_voice = hdr_v
             voice = req_voice or (chat.get("voice_override") or "").strip() or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
             v_base = voice.split("|", 1)[0].strip() if "|" in voice else voice
+            global_tts_prov = (await self.db.get_setting("tts_provider", self.settings.default_tts_provider) or "fish").strip().lower()
             if re.fullmatch(r"[a-f0-9]{24,40}", v_base):
                 prov = "fish"
             elif v_base.startswith(("ru-", "kk-", "uk-", "en-")):
                 prov = "edge"
+            elif req_voice and self.fish.available and not any(v["name"].lower() == v_base.lower() for v in GEMINI_VOICES):
+                # Auto-lookup requested character/artist voice in Fish Audio catalog!
+                f_hits = await self.fish.search(query=v_base, language="ru", limit=1)
+                if f_hits:
+                    voice = f_hits[0]["voice_id"]
+                    prov = "fish"
+                elif self.llm.gemini_tts.available:
+                    prov = "gemini"
+                else:
+                    prov = global_tts_prov
+            elif global_tts_prov == "fish" and self.fish.available and not any(v["name"].lower() == v_base.lower() for v in GEMINI_VOICES):
+                prov = "fish"
             elif self.llm.gemini_tts.available:
                 prov = "gemini"
             else:
-                prov = await self.db.get_setting("tts_provider", self.settings.default_tts_provider)
+                prov = global_tts_prov
             try:
                 ogg = await self.llm.synthesize_voice_ogg(say_text, provider=prov, voice=voice, style=req_style)
                 bio = io.BytesIO(ogg)
@@ -1412,47 +1425,70 @@ class CommandHandler:
             if not is_owner and not is_dm:
                 await reply_html("Настраивать постоянный голос чата может только Owner (разово можно просить любой голос прямо в речи или <code>/слскажи [Голос] текст</code>)")
                 return True
+            from .fish_voice import CURATED_FISH_VOICES, DEFAULT_FISH_VOICE_ID, fish_voice_label, is_fish_voice_id
             q_voice = body[len(parts[0]):].strip()
             if not q_voice or q_voice.lower() in ("список", "list", "all", "все"):
                 c = await self.db.get_chat(chat_id) or {}
                 cur_v = c.get("voice_override") or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
-                males = [v for v in GEMINI_VOICES if v["gender"] == "male"]
-                females = [v for v in GEMINI_VOICES if v["gender"] == "female"]
-                body_lines = ["<b>👨 Мужские голоса (16):</b>"]
-                for v in males:
-                    body_lines.append(f"• {v['emoji']} <code>{v['name']}</code> ({v['pitch']}) — {esc_html(v['personality'])}")
-                body_lines.append("\n<b>👩 Женские голоса (14):</b>")
-                for v in females:
-                    body_lines.append(f"• {v['emoji']} <code>{v['name']}</code> ({v['pitch']}) — {esc_html(v['personality'])}")
+                body_lines = [f"<b>🐟 Подборка Fish Audio ({esc_html(self.settings.fish_audio_model)}):</b>"]
+                for fv in CURATED_FISH_VOICES:
+                    body_lines.append(f"• <code>{fv['id']}</code> — {esc_html(fv['label'])}")
                 body_lines.append(
-                    "\n<b>🎬 Управление стилем:</b> <code>/слголос Algenib | хриплый нуар</code> · <code>/слголос сброс</code>\n"
-                    "В речи работают теги: <code>[смеётся]</code> <code>[вздыхает]</code> <code>[шёпотом]</code> <code>[саркастично]</code> <code>[радостно]</code> <code>[пауза]</code>"
+                    "\n<b>🔍 Живой поиск по каталогу Fish Audio:</b> <code>/слголос поиск Шаман</code> · <code>/слголос поиск диктор</code>\n"
+                    "<b>🎙 Выбрать голос:</b> <code>/слголос &lt;id или имя&gt;</code> · <code>/слголос сброс</code>\n"
+                    "<b>🎭 Теги эмоций S2.1 Pro:</b> <code>[chuckle]</code> <code>[laugh]</code> <code>[whisper]</code> <code>[sigh]</code> <code>[excited]</code> <code>[singing]</code>\n"
+                    f"<i>Резерв: 30 голосов Gemini TTS (ключей: {len(self.llm.gemini_tts.keys)}) — можно указать имя вроде Puck/Charon/Kore.</i>"
                 )
                 hdr_v = (
-                    f"<b>🎙 Голоса Gemini 3.8 Flash TTS</b> (пул: <b>{len(self.llm.gemini_tts.keys)}</b> живых ключей)\n"
-                    f"Текущий голос чата: <code>{esc_html(cur_v)}</code>"
+                    f"<b>🎙 Голоса Славика — Fish Audio ({esc_html(self.settings.fish_audio_model)})</b>\n"
+                    f"Текущий голос чата: <code>{esc_html(fish_voice_label(cur_v))}</code>"
                 )
                 await reply_html(f"{hdr_v}\n<blockquote expandable>{chr(10).join(body_lines)}</blockquote>", auto_delete_sec=0.0)
                 return True
+            if q_voice.lower().startswith(("поиск ", "search ", "найти ")):
+                q_s = q_voice.split(None, 1)[1].strip()
+                hits = await self.fish.search(query=q_s, language="ru", limit=10)
+                if not hits:
+                    await reply_html(f"В каталоге Fish Audio по запросу <code>{esc_html(q_s)}</code> ничего не нашлось.")
+                    return True
+                lines_s = [f"<b>🐟 Fish Audio по запросу «{esc_html(q_s)}»:</b>"]
+                for it in hits:
+                    lines_s.append(f"• <code>{it['voice_id']}</code> — <b>{esc_html(it['title'])}</b> ({it['uses']:,} исп.)")
+                lines_s.append("\nПоставить: <code>/слголос &lt;voice_id&gt;</code>")
+                await reply_html("\n".join(lines_s), auto_delete_sec=0.0)
+                return True
             if q_voice.lower() in ("сброс", "default", "reset", "обычный"):
                 await self.db.update_chat(chat_id, voice_override="")
-                await reply_html("Сбросил голос чата на дефолтный <code>Puck</code> (или голос активного режима).")
+                await reply_html(f"Сбросил голос чата на дефолтный Fish Audio: <b>{esc_html(fish_voice_label(DEFAULT_FISH_VOICE_ID))}</b>.")
                 return True
             if q_voice.lower() == "edge":
                 await self.db.update_chat(chat_id, voice_override="kk-KZ-DauletNeural")
                 await reply_html("Переключил голос чата на <code>kk-KZ-DauletNeural</code> (Edge TTS)")
                 return True
-            if re.fullmatch(r"[a-f0-9]{24,40}", q_voice):
-                await self.db.update_chat(chat_id, voice_override=q_voice)
-                await reply_html(f"Поставил Fish Audio голос <code>{q_voice}</code> для этого чата")
-                return True
             v_part, st_part = (q_voice.split("|", 1) if "|" in q_voice else (q_voice, ""))
-            prof = resolve_gemini_voice(v_part.strip(), default="Puck")
+            v_clean = v_part.strip()
+            if is_fish_voice_id(v_clean):
+                stored = f"{v_clean} | {st_part.strip()}" if st_part.strip() else v_clean
+                await self.db.update_chat(chat_id, voice_override=stored)
+                await reply_html(f"🐟 Поставил Fish Audio голос <b>{esc_html(fish_voice_label(v_clean))}</b> (<code>{v_clean}</code>) для этого чата")
+                return True
+            if self.fish.available and not any(v["name"].lower() == v_clean.lower() for v in GEMINI_VOICES):
+                f_hits = await self.fish.search(query=v_clean, language="ru", limit=1)
+                if f_hits:
+                    picked = f_hits[0]
+                    stored = f"{picked['voice_id']} | {st_part.strip()}" if st_part.strip() else picked["voice_id"]
+                    await self.db.update_chat(chat_id, voice_override=stored)
+                    await reply_html(
+                        f"🐟 Нашёл и поставил Fish Audio голос: <b>{esc_html(picked['title'])}</b> (<code>{picked['voice_id']}</code>)",
+                        auto_delete_sec=0.0,
+                    )
+                    return True
+            prof = resolve_gemini_voice(v_clean, default="Puck")
             stored = f"{prof['name']} | {st_part.strip()}" if st_part.strip() else prof["name"]
             await self.db.update_chat(chat_id, voice_override=stored)
             st_lbl = f"\nПостоянный стиль: <i>{esc_html(st_part.strip())}</i>" if st_part.strip() else ""
             await reply_html(
-                f"🎙 Переключил голос чата на {prof['emoji']} <b>{prof['name']}</b> ({prof['pitch']}) — {esc_html(prof['personality'])}{st_lbl}",
+                f"🎙 Переключил голос чата на Gemini {prof['emoji']} <b>{prof['name']}</b> ({prof['pitch']}) — {esc_html(prof['personality'])}{st_lbl}",
                 auto_delete_sec=0.0,
             )
             return True
