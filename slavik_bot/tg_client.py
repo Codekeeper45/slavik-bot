@@ -2289,6 +2289,17 @@ class SlavikUserbot:
                 forum_topics = []
         # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
+        sandbox_allowed = bool(chat.get("allow_sandbox", 1)) and (
+            eff_is_owner or not bool(chat.get("sandbox_owner_only", 0))
+        )
+        sbx_status = ""
+        if sandbox_allowed:
+            _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
+            if callable(_get_env_st):
+                try:
+                    sbx_status = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                except Exception:
+                    sbx_status = ""
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -2308,6 +2319,7 @@ class SlavikUserbot:
             current_thread_id=thread_id,
             sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
             recent_bot_turns=recent_bot_turns,
+            sandbox_status=sbx_status,
         )
 
         reply_block = ""
@@ -2494,6 +2506,13 @@ class SlavikUserbot:
         grounding_retries = 0
 
         turn_t0 = time.monotonic()
+        tctx.turn_t0 = turn_t0
+        tctx.max_turn_wall_sec = MAX_TURN_WALL_SEC
+        turn_tools = (
+            TOOL_SCHEMAS
+            if sandbox_allowed
+            else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") != "python_repl"]
+        )
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False
@@ -2537,7 +2556,7 @@ class SlavikUserbot:
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
-                    tools=None if last_step else TOOL_SCHEMAS,
+                    tools=None if last_step else turn_tools,
                     tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=effort,
@@ -2700,6 +2719,14 @@ class SlavikUserbot:
                         raw_val = str(raw_val or out_val)
                     except asyncio.TimeoutError:
                         out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения ({int(_tc_to)}с)."
+                        if item["fn"] == "python_repl":
+                            _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
+                            if callable(_get_env_st):
+                                try:
+                                    _env_after = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                                    out_val += f"\n[СРЕДА КОНТЕЙНЕРА: ⚠️ контейнер перезапущен (переменные RAM сброшены, файлы /workspace сохранены) | {_env_after}]"
+                                except Exception:
+                                    pass
                         raw_val = out_val
                         tc_ok = False
                     except Exception as te:

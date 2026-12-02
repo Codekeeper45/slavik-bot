@@ -311,6 +311,7 @@ def build_dynamic_context_block(
     current_thread_id: int = 0,
     sender_quota_hint: str = "",
     recent_bot_turns: Optional[list[dict[str, Any]]] = None,
+    sandbox_status: str = "",
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached."""
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M (UTC+5)")
@@ -403,6 +404,13 @@ def build_dynamic_context_block(
         parts.append(
             "\n### АКТИВНАЯ ГЕНЕРАЦИЯ В ЭТОМ ЧАТЕ (НЕ запускай generate_art повторно на вопросы «ну и где? / скоро?» — если спросят кого/что ты добавил, отвечай ЧЕСТНО по списку реальных рефов выше!)\n"
             + "\n".join(aj_lines)
+        )
+    if sandbox_status and sandbox_status.strip():
+        parts.append(
+            "\n### СРЕДА ПЕСОЧНИЦЫ (python_repl — реальные квоты и текущий статус твоего контейнера; "
+            "после каждого запуска python_repl система обновляет RAM/диск/PIDs/RPC/время — ориентируйся на них, "
+            "скидывай большие массивы чанками в /workspace и чисти лишние переменные через del + gc.collect())\n"
+            + sandbox_status.strip()
         )
     if int(chat.get("max_burst_override") or 0) == 1 or not int(chat.get("allow_progress_updates", 1)):
         strict_bits = []

@@ -1824,6 +1824,7 @@ def main() -> None:
                     pass
 
         user_vars = sorted(k for k in shell.user_ns.keys() if not k.startswith("_") and k not in reserved)[:30]
+        resources = _collect_container_resources(shell.user_ns, reserved)
         _send(
             {
                 "type": "result",
@@ -1834,8 +1835,89 @@ def main() -> None:
                 "repr": result_repr,
                 "files": _workspace_listing(),
                 "vars": user_vars,
+                "resources": resources,
             }
         )
+
+
+def _read_int_file(path: str) -> Optional[int]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw or raw == "max":
+            return None
+        return int(raw)
+    except Exception:
+        return None
+
+
+def _collect_container_resources(user_ns: dict[str, Any], reserved: set[str]) -> dict[str, Any]:
+    """Sub-millisecond live container telemetry (cgroup v2/v1 RAM, PIDs, /tmp usage, heavy IPython vars)."""
+    mem_used_b = _read_int_file("/sys/fs/cgroup/memory.current")
+    mem_limit_b = _read_int_file("/sys/fs/cgroup/memory.max")
+    if mem_used_b is None:
+        mem_used_b = _read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if mem_limit_b is None:
+        _v1_lim = _read_int_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if _v1_lim is not None and _v1_lim < (1 << 50):
+            mem_limit_b = _v1_lim
+    if mem_used_b is None:
+        try:
+            for ln in Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("VmRSS:"):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        mem_used_b = int(parts[1]) * 1024
+                    break
+        except Exception:
+            mem_used_b = 0
+
+    mem_used_mb = round((mem_used_b or 0) / 1_048_576.0, 1)
+    mem_limit_mb = round((mem_limit_b / 1_048_576.0), 1) if (mem_limit_b and mem_limit_b > 0) else 1024.0
+    mem_pct = round((mem_used_mb / mem_limit_mb) * 100.0, 1) if mem_limit_mb > 0 else 0.0
+
+    pids_cur = _read_int_file("/sys/fs/cgroup/pids.current")
+    pids_limit = _read_int_file("/sys/fs/cgroup/pids.max")
+
+    tmp_used_mb = 0.0
+    tmp_limit_mb = 256.0
+    try:
+        du = shutil.disk_usage("/tmp")
+        tmp_used_mb = round(du.used / 1_048_576.0, 1)
+        tmp_limit_mb = round(du.total / 1_048_576.0, 1)
+    except Exception:
+        pass
+
+    heavy: list[tuple[int, str]] = []
+    for k, v in list(user_ns.items()):
+        if k.startswith("_") or k in reserved:
+            continue
+        tname = type(v).__name__
+        try:
+            if tname == "DataFrame" and hasattr(v, "shape"):
+                r_cnt, c_cnt = int(v.shape[0]), int(v.shape[1])
+                heavy.append((r_cnt * max(1, c_cnt), f"{k}(DF:{r_cnt}x{c_cnt})"))
+            elif tname == "ndarray" and hasattr(v, "nbytes") and hasattr(v, "shape"):
+                nb = int(v.nbytes)
+                if nb >= 65536:
+                    heavy.append((nb, f"{k}(arr:{'x'.join(str(x) for x in v.shape)},{nb / 1_048_576:.1f}MB)"))
+            elif isinstance(v, (bytes, bytearray)) and len(v) >= 131072:
+                heavy.append((len(v), f"{k}(bytes:{len(v) / 1_048_576:.1f}MB)"))
+            elif isinstance(v, (list, dict, set, tuple)) and len(v) >= 100:
+                heavy.append((len(v) * 64, f"{k}({tname}:{len(v)})"))
+        except Exception:
+            continue
+    heavy.sort(key=lambda x: x[0], reverse=True)
+
+    return {
+        "mem_used_mb": mem_used_mb,
+        "mem_limit_mb": mem_limit_mb,
+        "mem_pct": mem_pct,
+        "pids_cur": pids_cur if pids_cur is not None else 1,
+        "pids_limit": pids_limit if pids_limit is not None else 96,
+        "tmp_used_mb": tmp_used_mb,
+        "tmp_limit_mb": tmp_limit_mb,
+        "heavy_vars": [lbl for _, lbl in heavy[:5]],
+    }
 
 
 if __name__ == "__main__":
