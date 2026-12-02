@@ -140,10 +140,8 @@ def test_3_cache_preserving_prompt_layout():
 
 
 def test_4_polish_voice_protects_quotes_and_honest_cache_telemetry():
-    """_polish_slavik_voice must never alter quoted strings; extract_cached_tokens_opt distinguishes None vs 0."""
-    q = 'Он написал «Привет — это — цитата)))» и ушёл'
-    res = SlavikUserbot._polish_slavik_voice(q)
-    assert "«Привет — это — цитата)))»" in res
+    """v8.6 Agent Freedom: live regex voice rewriter removed; extract_cached_tokens_opt distinguishes None vs 0."""
+    assert not hasattr(SlavikUserbot, "_polish_slavik_voice")
 
     assert extract_cached_tokens_opt({}) is None
     assert extract_cached_tokens_opt({"prompt_tokens_details": {"cached_tokens": 0}}) == 0

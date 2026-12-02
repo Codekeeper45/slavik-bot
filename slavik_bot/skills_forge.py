@@ -77,6 +77,7 @@ class SkillsForge:
         self._reflect_inflight: set[int] = set()
         self._last_reflect_ts: dict[int, float] = {}
         self._custom_skill_cache: dict[str, tuple[float, str, set[str]]] = {}
+        self._custom_skill_files_cache: tuple[float, list[Path]] = (0.0, [])
 
     async def create_draft(
         self,
@@ -136,6 +137,7 @@ class SkillsForge:
         dest.write_text(md + "\n", encoding="utf-8")
         dest.chmod(0o644)
         self._custom_skill_cache.pop(slug, None)
+        self._custom_skill_files_cache = (0.0, [])
         await self.db.set_skill_draft_status(int(draft_id), "approved", markdown=md)
         log.info("Approved skill draft #%s -> %s", draft_id, dest)
         return {"ok": True, "draft_id": draft_id, "slug": slug, "path": str(dest)}
@@ -159,7 +161,18 @@ class SkillsForge:
         best_slug = ""
         best_title = ""
         best_score = 0
-        for fp in sorted(self.skills_dir.glob("*.md")):
+        now_m = time.monotonic()
+        cached_ts, cached_fps = self._custom_skill_files_cache
+        if cached_ts <= 0.0 or (now_m - cached_ts) >= 30.0:
+            try:
+                cached_fps = [
+                    fp for fp in sorted(self.skills_dir.glob("*.md"))
+                    if fp.stem not in _BUILTIN_SKILL_SLUGS
+                ]
+            except OSError:
+                cached_fps = []
+            self._custom_skill_files_cache = (now_m, cached_fps)
+        for fp in cached_fps:
             slug = fp.stem
             if slug in _BUILTIN_SKILL_SLUGS:
                 continue

@@ -44,7 +44,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         sup_sql = "" if include_suppressed else "AND suppressed_by_admin = 0"
 
         if ref > 0:
-            cur_ref = await pctx.db.conn.execute(
+            cur_ref = await eng.conn.execute(
                 """SELECT 1 FROM memory_items
                    WHERE id = ? AND scope_chat_id IN (0, ?) AND status NOT IN ('erased', 'quarantined')
                    LIMIT 1""",
@@ -60,7 +60,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                     break
                 ph = ",".join("?" for _ in frontier)
                 vals = list(frontier)
-                cur = await pctx.db.conn.execute(
+                cur = await eng.conn.execute(
                     f"""SELECT * FROM memory_edges
                         WHERE chat_id = ? AND active = 1 {sup_sql}
                           AND (src_version IN ({ph}) OR dst_version IN ({ph}))
@@ -77,9 +77,10 @@ def build_router(pctx: PanelContext) -> APIRouter:
                             nxt.add(nid)
                 frontier = nxt
             edges = list(edges_out.values())
-            node_ids = sorted(visited)[:45]
+            others = sorted(nid for nid in visited if nid != int(ref))
+            node_ids = [int(ref)] + others[:44]
         else:
-            cur = await pctx.db.conn.execute(
+            cur = await eng.conn.execute(
                 f"SELECT * FROM memory_edges WHERE chat_id = ? AND active = 1 {sup_sql} ORDER BY id DESC LIMIT 60",
                 (cid,),
             )
@@ -94,7 +95,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         allowed_node_ids: set[int] = set()
         if node_ids:
             ph = ",".join("?" for _ in node_ids)
-            cur_n = await pctx.db.conn.execute(
+            cur_n = await eng.conn.execute(
                 f"""SELECT id, family, kind, status, statement, subject_user_id, pinned
                     FROM memory_items
                     WHERE id IN ({ph})
@@ -119,7 +120,15 @@ def build_router(pctx: PanelContext) -> APIRouter:
         await eng.ensure_schema()
         cid = int(req.chat_id)
         src_v, dst_v = int(req.src_version), int(req.dst_version)
-        cur_chk = await pctx.db.conn.execute(
+        if src_v <= 0 or dst_v <= 0 or src_v == dst_v:
+            raise HTTPException(status_code=400, detail="src_version и dst_version должны быть разными положительными ID")
+        et = str(req.edge_type or "").strip()
+        if et not in EDGE_WEIGHTS:
+            raise HTTPException(status_code=400, detail=f"Неизвестный edge_type: {et}")
+        direction = str(req.direction or "directed").strip().lower()
+        if direction not in ("directed", "symmetric"):
+            raise HTTPException(status_code=400, detail=f"Некорректный direction: {direction}")
+        cur_chk = await eng.conn.execute(
             """SELECT id FROM memory_items
                WHERE id IN (?, ?)
                  AND scope_chat_id IN (0, ?)
@@ -129,19 +138,19 @@ def build_router(pctx: PanelContext) -> APIRouter:
         found_ids = {int(r["id"]) for r in await cur_chk.fetchall()}
         if src_v not in found_ids or dst_v not in found_ids:
             raise HTTPException(status_code=404, detail="Узлы ребра не найдены в этом чате или находятся в карантине")
-        w = EDGE_WEIGHTS.get(req.edge_type, 0.6)
+        w = EDGE_WEIGHTS[et]
         now = time.time()
         async with pctx.db._write_lock:
-            cur = await pctx.db.conn.execute(
+            cur = await eng.conn.execute(
                 """INSERT INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at)
                    VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
                    ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
-                     active=1, suppressed_by_admin=0, weight=excluded.weight, basis=excluded.basis
+                     active=1, suppressed_by_admin=0, direction=excluded.direction, weight=excluded.weight, basis=excluded.basis
                    RETURNING id""",
-                (cid, src_v, dst_v, req.edge_type, req.direction, w, req.basis[:120], now),
+                (cid, src_v, dst_v, et, direction, w, req.basis[:120], now),
             )
             row_e = await cur.fetchone()
-            await pctx.db.conn.commit()
+            await eng.conn.commit()
             eid = int(row_e["id"]) if row_e else int(cur.lastrowid or 0)
         return {"ok": True, "edge_id": eid, "weight": w}
 
@@ -150,11 +159,11 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
         async with pctx.db._write_lock:
-            cur = await pctx.db.conn.execute(
+            cur = await eng.conn.execute(
                 "UPDATE memory_edges SET suppressed_by_admin = 1, suppress_reason = ? WHERE id = ?",
                 (req.reason[:200], int(edge_id)),
             )
-            await pctx.db.conn.commit()
+            await eng.conn.commit()
             if (cur.rowcount or 0) == 0:
                 raise HTTPException(status_code=404, detail="Edge not found")
         return {"ok": True, "edge_id": int(edge_id), "suppressed": True}
@@ -164,11 +173,13 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
         async with pctx.db._write_lock:
-            await pctx.db.conn.execute(
+            cur = await eng.conn.execute(
                 "UPDATE memory_edges SET suppressed_by_admin = 0, suppress_reason = '' WHERE id = ?",
                 (int(edge_id),),
             )
-            await pctx.db.conn.commit()
+            await eng.conn.commit()
+            if (cur.rowcount or 0) == 0:
+                raise HTTPException(status_code=404, detail="Edge not found")
         return {"ok": True, "edge_id": int(edge_id), "suppressed": False}
 
     return router

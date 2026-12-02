@@ -444,7 +444,14 @@ class RefEngine:
             )
             await self.db.conn.execute(
                 "INSERT INTO media_ocr_fts(scope, caption_text, ocr_text, visual_desc, source_kind, source_ref) VALUES(?,?,?,?,?,?)",
-                (_scope_token(cid), caption_text[:800], (ocr_text or "")[:1200], visual_desc[:800], sk, sr),
+                (
+                    _scope_token(cid),
+                    caption_text[:800].replace("ё", "е").replace("Ё", "Е"),
+                    (ocr_text or "")[:1200].replace("ё", "е").replace("Ё", "Е"),
+                    visual_desc[:800].replace("ё", "е").replace("Ё", "Е"),
+                    sk,
+                    sr,
+                ),
             )
             await self.db.conn.commit()
         return {"ok": True, "source_kind": sk, "source_ref": sr, "ocr_text": ocr_text or ""}

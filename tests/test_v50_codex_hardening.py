@@ -325,6 +325,14 @@ async def test_8_concurrent_portrait_deltas_and_9_forget_epoch():
 
             started_ev.clear()
             release_ev.clear()
+            # Post-erasure fresh messages arrive (ts > cutoff_ts) -> portrait job runs, then a second forget_user races in-flight!
+            now_post = time.time() + 10.0
+            for i in range(1, 8):
+                await db.save_message(
+                    chat_id=-100555, msg_id=100 + i, sender_id=888, sender_name="PrivUser",
+                    sender_username="priv", is_bot=False, text=f"Новое сообщение {i}",
+                    reply_to_msg_id=None, ts=now_post + i,
+                )
             t_port = asyncio.create_task(
                 mem._update_person_portrait(
                     chat_id=-100555, storage_chat_id=-100555, user_id=888,

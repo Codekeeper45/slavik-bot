@@ -99,6 +99,7 @@ EDGE_WEIGHTS: dict[str, float] = {
     "elaborates": 0.85,
     "same_series": 0.85,
     "causes": 0.85,
+    "supports": 0.80,
     "contrasts": 0.80,
     "shared_specific_entity": 0.60,
     "temporal_next": 0.60,
@@ -402,5 +403,11 @@ def compute_chat_overlap(
     if ov < float(min_overlap):
         return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_overlap")
     if jac < float(min_jaccard):
+        # Allow genuine satellite subchats inside a much larger main chat (e.g. 8/10 shared in a 115-user main chat),
+        # while still blocking small 3-person spam cliques (n_sh < 5 or jac < 0.05).
+        sat_min_shared = max(5, int(min_shared) + 2)
+        sat_min_ov = max(0.70, float(min_overlap))
+        if n_sh >= sat_min_shared and ov >= sat_min_ov and jac >= 0.05:
+            return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), True, "qualified_satellite")
         return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), False, "below_min_jaccard")
     return OverlapMetrics(n_sh, na, nb, round(ov, 4), round(jac, 4), True, "qualified")

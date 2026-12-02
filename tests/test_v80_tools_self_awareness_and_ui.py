@@ -123,10 +123,7 @@ def test_3_turn_meta_no_forced_chat_update_and_voice_polish():
     )
     assert pn is True and "chat_update" in meta
     assert "БЕЗ chat_update" in meta
-
-    assert SlavikUserbot._polish_slavik_voice("Да — это база") == "Да, это база"
-    assert SlavikUserbot._polish_slavik_voice("В целом — норм идея") == "В целом, норм идея"
-    assert "«Привет — это — цитата)))»" in SlavikUserbot._polish_slavik_voice("Ну — вот «Привет — это — цитата)))»")
+    assert not hasattr(SlavikUserbot, "_polish_slavik_voice")
 
 
 @pytest.mark.asyncio

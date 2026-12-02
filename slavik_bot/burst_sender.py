@@ -250,6 +250,79 @@ _TG_MSG_URL_ID_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/\d+|[A-Za-z0-9_]{4,64})/(\d+)(?:\?[^\s<>\"')]*)?$",
     re.I,
 )
+_TG_CHAT_MSG_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/(\d+)|([A-Za-z0-9_]{4,64}))/(\d+)(?:\?[^\s<>\"')]*)?$",
+    re.I,
+)
+
+
+def _match_current_chat_tg_msg_url(
+    raw_url: str, chat_id: Optional[int], chat_username: str = ""
+) -> Optional[int]:
+    """If `raw_url` is a Telegram message link pointing to THIS chat, return its integer msg_id; else None."""
+    cleaned_u = (raw_url or "").strip().rstrip(".,;:!?)>]»\"'")
+    m = _TG_CHAT_MSG_URL_RE.match(cleaned_u)
+    if not m:
+        return None
+    url_cid, url_uname, mid_s = m.group(1), m.group(2), m.group(3)
+    try:
+        mid = int(mid_s)
+    except (TypeError, ValueError):
+        return None
+    if mid <= 0:
+        return None
+    if url_cid and chat_id is not None:
+        s_cid = str(int(chat_id))
+        if s_cid.startswith("-100") and s_cid[4:] == url_cid:
+            return mid
+    if url_uname and chat_username:
+        if url_uname.lower() == chat_username.strip().lstrip("@").lower():
+            return mid
+    return None
+
+
+def extract_candidate_msg_ids(
+    text: str, chat_id: Optional[int] = None, chat_username: str = ""
+) -> set[int]:
+    """Extract all candidate Telegram msg_ids referenced in `text` (outside code spans) for THIS chat."""
+    raw = text or ""
+    if not raw.strip():
+        return set()
+    work = strip_quote_tags(raw)
+    work = re.sub(r"```.*?```", " ", work, flags=re.S)
+    work = re.sub(r"`[^`\n]+`", " ", work)
+    out: set[int] = set()
+    for m in _MD_LINK_RE.finditer(work):
+        cur_mid = _match_current_chat_tg_msg_url(m.group(2), chat_id, chat_username)
+        if cur_mid:
+            out.add(cur_mid)
+    work_no_md_links = _MD_LINK_RE.sub(" ", work)
+    for m in _MD_MSG_LINK_RE.finditer(work_no_md_links):
+        try:
+            mid = int(m.group(2))
+            if mid > 0:
+                out.add(mid)
+        except (TypeError, ValueError):
+            pass
+    work_no_msg_links = _MD_MSG_LINK_RE.sub(" ", work_no_md_links)
+    for m in _BARE_URL_RE.finditer(work_no_msg_links):
+        cur_mid = _match_current_chat_tg_msg_url(m.group(1), chat_id, chat_username)
+        if cur_mid:
+            out.add(cur_mid)
+    work_no_urls = _BARE_URL_RE.sub(" ", work_no_msg_links)
+    for m in _TG_SCHEMELESS_URL_RE.finditer(work_no_urls):
+        cur_mid = _match_current_chat_tg_msg_url(m.group(0), chat_id, chat_username)
+        if cur_mid:
+            out.add(cur_mid)
+    work_no_urls = _TG_SCHEMELESS_URL_RE.sub(" ", work_no_urls)
+    for m in _BARE_MSG_ID_RE.finditer(work_no_urls):
+        try:
+            mid = int(m.group(1))
+            if mid > 0:
+                out.add(mid)
+        except (TypeError, ValueError):
+            pass
+    return out
 _HTML_TG_ANCHOR_RE = re.compile(
     r'<a\s+href="(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^"]+|tg://[^"]+)"[^>]*>(.*?)</a>',
     re.I | re.S,
@@ -367,6 +440,7 @@ def render_telegram_html(
     collapse_min_chars: int = 520,
     collapse_min_lines: int = 8,
     allow_tg_links: bool = True,
+    valid_msg_ids: Optional[set[int]] = None,
 ) -> tuple[str, Optional[str]]:
     """Convert Markdown (headers, **bold**, *italic*, ~~strike~~, `code`, ```code```, > quotes, lists,
     [label](url), [label](#msg_id), bare #msg_id chat links, [expand]...[/expand], and auto-collapsed long replies)
@@ -406,6 +480,10 @@ def render_telegram_html(
     def _stash_md_link(m: re.Match) -> str:
         lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
         raw_url = m.group(2)
+        if valid_msg_ids is not None:
+            cur_mid = _match_current_chat_tg_msg_url(raw_url, chat_id, chat_username)
+            if cur_mid is not None and cur_mid not in valid_msg_ids:
+                return _stash(lbl)
         if not allow_tg_links and _TG_URL_RE.match(raw_url):
             mm = _TG_MSG_URL_ID_RE.match(raw_url)
             if mm and f"#{mm.group(1)}" not in lbl:
@@ -420,6 +498,8 @@ def render_telegram_html(
     def _stash_msg_link(m: re.Match) -> str:
         lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
         mid = int(m.group(2))
+        if valid_msg_ids is not None and mid not in valid_msg_ids:
+            return _stash(lbl)
         if not allow_tg_links:
             if f"#{mid}" in lbl:
                 return _stash(lbl)
@@ -434,6 +514,12 @@ def render_telegram_html(
     # 4. Protect bare URLs so * / _ / ~ / #anchors inside URLs are never mangled!
     def _stash_bare_url(m: re.Match) -> str:
         u = m.group(1)
+        if valid_msg_ids is not None:
+            cur_mid = _match_current_chat_tg_msg_url(u, chat_id, chat_username)
+            if cur_mid is not None and cur_mid not in valid_msg_ids:
+                u_core = u.rstrip(".,;:!?)>]»\"'")
+                trail = u[len(u_core):]
+                return _stash(f"(#{cur_mid}){_html.escape(trail, quote=False)}")
         if not allow_tg_links and _TG_URL_RE.match(u):
             mm = _TG_MSG_URL_ID_RE.match(u)
             if mm:
@@ -443,10 +529,23 @@ def render_telegram_html(
 
     work = _BARE_URL_RE.sub(_stash_bare_url, work)
 
+    if valid_msg_ids is not None and (chat_id is not None or chat_username):
+        def _stash_schemeless_tg(m: re.Match) -> str:
+            u = m.group(0)
+            cur_mid = _match_current_chat_tg_msg_url(u, chat_id, chat_username)
+            if cur_mid is not None and cur_mid not in valid_msg_ids:
+                u_core = u.rstrip(".,;:!?)>]»\"'")
+                trail = u[len(u_core):]
+                return _stash(f"(#{cur_mid}){_html.escape(trail, quote=False)}")
+            return u
+        work = _TG_SCHEMELESS_URL_RE.sub(_stash_schemeless_tg, work)
+
     # 4b. Auto-link bare #msg_id references (e.g. #691906, #733025) into clickable Telegram chat message URLs!
     if allow_tg_links and (chat_id is not None or chat_username):
         def _stash_bare_mid(m: re.Match) -> str:
             mid = int(m.group(1))
+            if valid_msg_ids is not None and mid not in valid_msg_ids:
+                return m.group(0)
             url = build_tg_msg_url(chat_id, mid, chat_username)
             if url:
                 return _stash(f'<a href="{_html.escape(url, quote=True)}">#{mid}</a>')
@@ -713,6 +812,7 @@ class AntiBanSender:
         allow_tg_links: bool = True,
         thread_id: int = 0,
         return_receipts: bool = False,
+        valid_msg_ids: Optional[set[int]] = None,
     ) -> list:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
@@ -742,6 +842,7 @@ class AntiBanSender:
                         chat_username=chat_username,
                         auto_collapse=auto_collapse,
                         allow_tg_links=allow_tg_links,
+                        valid_msg_ids=valid_msg_ids,
                     )
                     if typo_injected:
                         clean_html, clean_pm = render_telegram_html(
@@ -750,6 +851,7 @@ class AntiBanSender:
                             chat_username=chat_username,
                             auto_collapse=auto_collapse,
                             allow_tg_links=allow_tg_links,
+                            valid_msg_ids=valid_msg_ids,
                         )
                         clean_plain_chunk = strip_html_tags(clean_html) if clean_pm == "html" else clean_html
                     else:

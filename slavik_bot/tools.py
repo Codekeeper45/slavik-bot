@@ -67,7 +67,13 @@ from .diagnostics import parse_natural_when
 from .fish_voice import DEFAULT_FISH_VOICE_ID, FishVoiceCatalog, fish_voice_label, is_fish_voice_id
 from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, search_gemini_voices
 from .link_digest import digest_link
-from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_query_or_url
+from .llm import (
+    LLMClient,
+    UNSAFE_IMAGE_DOMAINS,
+    is_hard_banned_web_query_or_url,
+    is_nsfw_prompt,
+    is_unsafe_web_query_or_url,
+)
 from .media_gate import MediaEgressGate
 from .memory import MemoryManager, format_history_lines, merge_facts, name_match_score, normalize_owner_name, ru_to_lat
 from .netguard import SSRFError, assert_public_url, html_to_text, is_ssrf_blocked, safe_get
@@ -88,6 +94,62 @@ log = logging.getLogger("slavik.tools")
 
 # Backward-compatible name (tests import it): now a real ipaddress/DNS-aware guard, see netguard.py
 _is_ssrf_blocked = is_ssrf_blocked
+
+_AUX_MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#(?:msg[_:]?)?|msg[_:]|tg://msg/)(\d{1,12})\)")
+_AUX_BRACKET_MSG_ID_RE = re.compile(r"\[#(\d{1,12})(\s+[^\]]{1,48})?\]")
+_AUX_PAREN_MSG_ID_RE = re.compile(r"\(\s*#(\d{3,10})\s*\)")
+_AUX_BARE_MSG_ID_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9_/&])#(\d{3,10})(?![A-Za-z0-9_])")
+
+
+def _sanitize_llm_msg_ids(text: str, valid_ids: set[int]) -> tuple[str, list[int]]:
+    """Strip/unlink any `#msg_id` hallucinated by an auxiliary summarizer/extractor LLM
+    that was NOT actually present in the input chunk (`valid_ids`). Keeps prose intact."""
+    s = text or ""
+    if not s or "#" not in s and "msg:" not in s and "tg://msg/" not in s:
+        return s, []
+    dropped: list[int] = []
+
+    def _rec(mid: int) -> None:
+        if mid not in dropped:
+            dropped.append(mid)
+
+    def _repl_md(m: re.Match) -> str:
+        mid = int(m.group(2))
+        if mid in valid_ids:
+            return m.group(0)
+        _rec(mid)
+        return m.group(1)
+
+    def _repl_bracket(m: re.Match) -> str:
+        mid = int(m.group(1))
+        if mid in valid_ids:
+            return m.group(0)
+        _rec(mid)
+        rest = (m.group(2) or "").strip()
+        return f"[{rest}]" if rest else ""
+
+    def _repl_paren(m: re.Match) -> str:
+        mid = int(m.group(1))
+        if mid in valid_ids:
+            return m.group(0)
+        _rec(mid)
+        return ""
+
+    def _repl_bare(m: re.Match) -> str:
+        mid = int(m.group(1))
+        if mid in valid_ids:
+            return m.group(0)
+        _rec(mid)
+        return ""
+
+    s = _AUX_MD_MSG_LINK_RE.sub(_repl_md, s)
+    s = _AUX_BRACKET_MSG_ID_RE.sub(_repl_bracket, s)
+    s = _AUX_PAREN_MSG_ID_RE.sub(_repl_paren, s)
+    s = _AUX_BARE_MSG_ID_RE.sub(_repl_bare, s)
+    if dropped:
+        s = re.sub(r"[ \t]{2,}", " ", s)
+        s = re.sub(r" +([,.;:!?])", r"\1", s)
+    return s.strip(), dropped
 
 MAX_FILE_BYTES = 25_000_000
 MAX_MEDIA_SENDS_PER_TURN = 4  # direct tools + sandbox RPC combined (anti-flood in public chats)
@@ -747,7 +809,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "kinds": {"type": "string", "enum": ["all", "msg", "palace", "lore", "vault"]},
+                    "kinds": {"type": "string", "enum": ["all", "msg", "memory_item", "vault"]},
                     "period": {"type": "string"},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"},
@@ -1105,6 +1167,7 @@ class ToolContext:
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)
     sent_files_log_in_turn: list[str] = field(default_factory=list)
+    verified_msg_ids: set[int] = field(default_factory=set)
     get_tool_result_reads: dict[str, list[int]] = field(default_factory=dict)
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
@@ -1130,6 +1193,7 @@ class ToolContext:
     trigger_text: str = ""
     persona: Optional[dict[str, Any]] = None
     turn_id: str = ""
+    trigger_kind: str = "direct"
     is_owner_verified: Optional[bool] = None
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
@@ -1141,6 +1205,13 @@ class ToolContext:
         if self.is_owner_verified is not None:
             return bool(self.is_owner_verified)
         return self.sender_id == self.settings.owner_id
+
+    @property
+    def quota_user_id(self) -> int:
+        """Bill autonomous triggers (`context_ai` / `spontaneous`) to the owner instead of the triggering user."""
+        if self.trigger_kind in ("context_ai", "spontaneous") and int(self.settings.owner_id or 0) > 0:
+            return int(self.settings.owner_id)
+        return int(self.sender_id)
 
 
 class ToolExecutor:
@@ -1577,8 +1648,9 @@ class ToolExecutor:
             return {"error": "Пустой поисковый запрос"}
         if not self.ctx.settings.tavily_api_key:
             return {"error": "TAVILY_API_KEY не настроен"}
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         if include_images:
-            bad, reason = is_unsafe_web_query_or_url(q)
+            bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
             if bad:
                 return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
         n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
@@ -1596,9 +1668,10 @@ class ToolExecutor:
         if include_images:
             payload["include_images"] = True
             payload["include_image_descriptions"] = True
-            for ad in _ADULT_EXCLUDE_DOMAINS:
-                if ad not in exc_d:
-                    exc_d.append(ad)
+            if not allow_nsfw:
+                for ad in _ADULT_EXCLUDE_DOMAINS:
+                    if ad not in exc_d:
+                        exc_d.append(ad)
         if exc_d:
             payload["exclude_domains"] = exc_d
         if include_raw_content:
@@ -1622,7 +1695,7 @@ class ToolExecutor:
                 u_low = u.lower()
                 if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
                     continue
-                bad_i, _ = is_unsafe_web_query_or_url(f"{u} {t} {desc}")
+                bad_i, _ = is_hard_banned_web_query_or_url(f"{u} {t} {desc}") if allow_nsfw else is_unsafe_web_query_or_url(f"{u} {t} {desc}")
                 if bad_i:
                     continue
                 images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
@@ -1652,7 +1725,8 @@ class ToolExecutor:
         q = (query or "").strip()
         if not q:
             return {"error": "Пустой запрос для поиска картинок."}
-        bad, reason = is_unsafe_web_query_or_url(q)
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
         if bad:
             try:
                 await self.ctx.db.log_audit(
@@ -1790,8 +1864,13 @@ class ToolExecutor:
         u = str(url or "").strip()
         if not u.startswith(("http://", "https://")):
             raise ValueError("Нужен прямой http/https URL изображения")
-        # Layer 1: URL & hint blocklist
-        bad, reason = is_unsafe_web_query_or_url(f"{u} {context_hint}")
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        # Layer 1: URL & hint blocklist (SFW strict when allow_nsfw=0; universal red-lines always enforced!)
+        bad, reason = (
+            is_hard_banned_web_query_or_url(f"{u} {context_hint}")
+            if allow_nsfw else
+            is_unsafe_web_query_or_url(f"{u} {context_hint}")
+        )
         if bad:
             try:
                 await self.ctx.db.log_audit(
@@ -1821,7 +1900,12 @@ class ToolExecutor:
             "aux_model", self.ctx.settings.default_aux_model
         )
         verdict = await self.ctx.llm.check_image_safety(
-            raw, mime_type=mime, context_hint=context_hint, vision_model=vis_mdl, fallback_models=await self._search_fallback_models()
+            raw,
+            mime_type=mime,
+            context_hint=context_hint,
+            vision_model=vis_mdl,
+            fallback_models=await self._search_fallback_models(),
+            allow_nsfw=allow_nsfw,
         )
         try:
             await self.ctx.db.log_audit(
@@ -1847,10 +1931,12 @@ class ToolExecutor:
         q = (question or "").strip() or (
             "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
         )
-        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl)
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
         return f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n" + (desc or "Не удалось описать картинку.")
 
     async def _do_save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{title} {tags} {note}")
         await self._check_vault_quota(len(raw))
         uid_hex = uuid.uuid4().hex[:10]
@@ -1867,6 +1953,7 @@ class ToolExecutor:
                 raw, mime_type=mime,
                 prompt="Кратко (1-2 предложения на русском) опиши, что изображено на картинке/меме.",
                 model=vis_mdl,
+                allow_nsfw=allow_nsfw,
             )
         except Exception as e:
             log.debug("save_web_image vision_desc skipped: %s", e)
@@ -1883,7 +1970,7 @@ class ToolExecutor:
                     "aux_model", self.ctx.settings.default_aux_model
                 )
                 verdict = await self.ctx.llm.check_image_safety(
-                    chk_bytes, mime_type=chk_mime, context_hint=f"{title} {tags} {note}", vision_model=vis_mdl
+                    chk_bytes, mime_type=chk_mime, context_hint=f"{title} {tags} {note}", vision_model=vis_mdl, allow_nsfw=allow_nsfw
                 )
                 try:
                     await self.ctx.db.log_audit(
@@ -2855,6 +2942,7 @@ class ToolExecutor:
                             if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
                                 continue
                             seen_ids.add(m.id)
+                            self.ctx.verified_msg_ids.add(int(m.id))
                             dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
                             mtid = _tid_hint or self._msg_topic_id(m)
                             results.append(
@@ -3075,6 +3163,7 @@ class ToolExecutor:
                                     continue
                             txt_m = (getattr(m, "raw_text", None) or "").strip()
                             seen_ids.add(int(m.id))
+                            c.verified_msg_ids.add(int(m.id))
                             mtid = self._msg_topic_id(m) or (target_tid if target_tid > 0 else 0)
                             ts_m = m.date.timestamp() if getattr(m, "date", None) else 0.0
                             dt_m = m.date.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if getattr(m, "date", None) else ""
@@ -3214,6 +3303,7 @@ class ToolExecutor:
             for m in all_msgs:
                 if not m:
                     continue
+                self.ctx.verified_msg_ids.add(int(m.id))
                 sid = int(getattr(m, "sender_id", None) or 0)
                 if sid and sid in sender_cache:
                     sname, suname = sender_cache[sid]
@@ -3369,7 +3459,13 @@ class ToolExecutor:
         q = (base_q + anim_note + chart_precision) if base_q else (
             "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст." + anim_note + chart_precision
         )
-        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl)
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        vis_kw: dict[str, Any] = {"mime_type": mime, "prompt": q, "model": vis_mdl}
+        if allow_nsfw:
+            vis_kw["allow_nsfw"] = True
+        if isinstance(self.ctx.llm, LLMClient):
+            vis_kw["fallback_models"] = await self._search_fallback_models()
+        desc = await self.ctx.llm.vision_describe(raw, **vis_kw)
         meta_hdr = format_video_meta_header(anim_meta) if anim_meta else ""
         full_desc = f"{meta_hdr}\n{desc}".strip() if (meta_hdr and desc) else (desc or meta_hdr)
         if full_desc and mid_inspected > 0 and self.ctx.db is not None:
@@ -3772,6 +3868,7 @@ class ToolExecutor:
                 "topic_id": mtid,
                 "topic_title": topic_title_map.get(mtid, ""),
             })
+            c.verified_msg_ids.add(int(m.id))
         return rows, label
 
     async def _do_chat_digest(
@@ -3856,10 +3953,11 @@ class ToolExecutor:
 
         async def _summarize_chunk(idx_c: int, ch_txt: str) -> str:
             focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
+            chunk_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", ch_txt)}
             p_prompt = (
                 f"Сделай подробную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}».{focus_clause}\n"
                 "Укажи: ключевые темы/события по хронологии, кто участвовал (точные имена), мемы, споры, арты, договорённости, интересные цитаты и #msg_id. "
-                "Ничего не выдумывай, опирайся строго на лог.\n\n"
+                "Используй ТОЛЬКО реальные #msg_id из лога ниже — НИКОГДА не выдумывай и не угадывай номера сообщений! Ничего не выдумывай, опирайся строго на лог.\n\n"
                 + ch_txt
             )
             try:
@@ -3873,6 +3971,15 @@ class ToolExecutor:
                 )
                 body = (res.get("content") or "").strip()
                 if body:
+                    body, dropped_ids = _sanitize_llm_msg_ids(body, chunk_valid_ids)
+                    if dropped_ids:
+                        emit_event(
+                            "aux_hallucinated_msg_ids",
+                            chat_id=self.ctx.chat_id,
+                            turn_id=self.ctx.turn_id,
+                            ok=False,
+                            data={"tool": "get_chat_digest", "chunk": idx_c, "dropped_ids": dropped_ids[:12]},
+                        )
                     return f"--- Часть {idx_c}/{n_ch} ---\n" + body
             except Exception as e:
                 log.warning("Digest chunk %d/%d failed: %s", idx_c, n_ch, e)
@@ -4079,12 +4186,15 @@ class ToolExecutor:
         aux_mdl = self.ctx.chat.get("aux_model_override") or await self.ctx.db.get_setting(
             "aux_model", self.ctx.settings.default_aux_model
         )
+        blocks_payload = "\n\n".join(selected_blocks)[:34000]
+        ant_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", blocks_payload)}
         prompt = (
             f"Перед тобой отобранные фрагменты реального Telegram-чата за «{label}».\n"
             f"Задача: найди и точно выпиши ВСЕ релевантные сообщения по запросу: «{query}».\n"
             "Для каждого пункта укажи: [#msg_id YYYY-MM-DD HH:MM], точного автора и точную суть/цитату (до 12 пунктов, строго по фактам из текста). "
+            "Используй ТОЛЬКО реальные #msg_id из фрагментов ниже — НИКОГДА не выдумывай номера сообщений! "
             "Если в фрагментах реально нет ответа на запрос — честно напиши «Ничего не найдено».\n\n"
-            + "\n\n".join(selected_blocks)[:34000]
+            + blocks_payload
         )
         from .llm import is_policy_refusal
         fb_chain = [aux_mdl]
@@ -4116,6 +4226,15 @@ class ToolExecutor:
             if last_ext_err is not None:
                 return scout_header + "Поиск по этим фрагментам отклонён фильтром моделей (включая основную) — значит не судьба."
             return scout_header + "Ничего не найдено"
+        ext_txt, dropped_ant = _sanitize_llm_msg_ids(ext_txt, ant_valid_ids)
+        if dropped_ant:
+            emit_event(
+                "aux_hallucinated_msg_ids",
+                chat_id=self.ctx.chat_id,
+                turn_id=self.ctx.turn_id,
+                ok=False,
+                data={"tool": "chat_ant_search", "dropped_ids": dropped_ant[:12]},
+            )
         return scout_header + ext_txt
 
     async def _is_user_in_current_chat(self, uid: int) -> bool:
@@ -5090,7 +5209,7 @@ class ToolExecutor:
             if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
                 raise RuntimeError("Запрос заблокирован NSFW-фильтром")
             # Validate cheap things BEFORE consuming the art quota
-            q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+            q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
             if not q.allowed:
                 raise RuntimeError(q.warning_text or "Лимит картинок исчерпан")
             ref_paths: list[Path] = []
@@ -5285,6 +5404,7 @@ class ToolExecutor:
             c.sent_file_hashes_in_turn.add(f_sha)
             c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
             if sent_id:
+                c.verified_msg_ids.add(int(sent_id))
                 record_call_effect("sent_media_ids", [int(sent_id)])
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
                 if c.memory_engine is not None:
@@ -5886,7 +6006,8 @@ class ToolExecutor:
         if method == "fetch_file":
             self._consume_rpc_budget("web", non_owner_max=6)
             url = str(args.get("url") or "").strip()
-            bad_u, reason_u = is_unsafe_web_query_or_url(url)
+            allow_nsfw_f = bool(c.chat.get("allow_nsfw", 0))
+            bad_u, reason_u = is_hard_banned_web_query_or_url(url) if allow_nsfw_f else is_unsafe_web_query_or_url(url)
             if bad_u:
                 raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_u}).")
             ir = await safe_get(url, max_bytes=15 * 1024 * 1024, timeout=22.0)
@@ -5995,7 +6116,13 @@ class ToolExecutor:
                             if hk not in seen_k:
                                 seen_k.add(hk)
                                 merged_h.append(hh)
-                merged_h.sort(key=lambda x: float(x.get("decision_p") or x.get("score") or 0.0), reverse=True)
+                merged_h.sort(
+                    key=lambda x: (
+                        float(x["decision_p"]) if x.get("decision_p") is not None else -1.0,
+                        float(x.get("cosine") or 0.0),
+                    ),
+                    reverse=True,
+                )
                 return {"hits": merged_h[:lim], "meta": {"multi_topic": True, "topics": sel_t[:5]}}
             return await c.vec_mem.hybrid_search(
                 c.chat_id, q, kinds=kinds, thread_id=eff_tid, limit=lim
@@ -7116,7 +7243,7 @@ class ToolExecutor:
                             "2) Если это аниме/игра/фандом/известный персонаж — вызови параллельно `pinterest(action='search')` + `web_image_search` (+ `web_search` для деталей внешности), "
                             "осмотри 1–2 лучших кандидата через `web_inspect_image`, выбери самый точный URL в `ref_urls` — и только потом вызывай `generate_art`!"
                         )
-                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 resolved_names: list[str] = []
@@ -7215,7 +7342,7 @@ class ToolExecutor:
                         "Сначала в ОДНОМ параллельном шаге собери рефы и детали: для чата — `get_chat_digest` + `find_chat_references`; "
                         "для аниме/игр/персонажей — `pinterest(action='search')` + `web_search` (+ 1–2 `web_inspect_image`), выбери лучшие `ref_urls`/`ref_msg_ids`/`ref_media_ids`, и только потом запускай `generate_sticker_set`!"
                     )
-                q = await c.quotas.check_and_consume(c.chat_id, c.sender_id, kind="art", is_dm=c.is_dm)
+                q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 cnt = 6 if int(args.get("count") or 4) >= 5 else 4
@@ -7336,6 +7463,8 @@ class ToolExecutor:
                         if sub_hits:
                             total_hits += len(sub_hits)
                             for h in sub_hits:
+                                if h.get("source") != "vault" and int(h.get("msg_id") or 0) > 0:
+                                    c.verified_msg_ids.add(int(h["msg_id"]))
                                 _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
                                 id_tag = (
                                     f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
@@ -7467,6 +7596,8 @@ class ToolExecutor:
                     return f"Чистых визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = list(ent_lines)
                 for h in hits:
+                    if h.get("source") != "vault" and int(h.get("msg_id") or 0) > 0:
+                        c.verified_msg_ids.add(int(h["msg_id"]))
                     _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
                     id_tag = (
                         f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
@@ -7496,11 +7627,14 @@ class ToolExecutor:
                 )
                 if not items:
                     return "Медиа-сейф пока пуст или по запросу ничего не найдено."
-                return "\n".join(
-                    f"• id={x['id']} [{x['media_kind']}"
-                    + (" | ⚠️ СВОЯ ГЕНЕРАЦИЯ — только для правки" if is_bot_generated_media_item(x, bot_name=c.settings.bot_name) else "")
-                    + f"] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
-                    for x in items
+                return wrap_untrusted(
+                    "медиа-сейф чата",
+                    "\n".join(
+                        f"• V-{x['id']} (id={x['id']}) [{x['media_kind']}"
+                        + (" | 🖌️ свой прошлый арт" if is_bot_generated_media_item(x, bot_name=c.settings.bot_name) else "")
+                        + f"] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
+                        for x in items
+                    ),
                 )
 
             if name == "send_saved_media":
@@ -8007,6 +8141,8 @@ class ToolExecutor:
                     return "Векторная память ещё не инициализирована."
                 q = str(args.get("query") or "").strip()
                 k_raw = str(args.get("kinds") or "all").strip().lower()
+                if k_raw in ("palace", "lore"):
+                    k_raw = "memory_item"
                 kinds = None if k_raw in ("", "all") else [k_raw]
                 period = str(args.get("period") or "").strip()
                 start_ts = end_ts = None
@@ -8040,6 +8176,7 @@ class ToolExecutor:
                         hh["topic_title"] = t_map.get(sel_t[0], "")
                     meta = res.get("meta") or {}
                 else:
+                    t_mt0 = time.monotonic()
                     sub_res = await asyncio.gather(
                         *(
                             c.vec_mem.hybrid_search(
@@ -8052,18 +8189,36 @@ class ToolExecutor:
                     )
                     merged: list[dict[str, Any]] = []
                     seen_hk: set[tuple[str, int]] = set()
+                    bm25_tot = 0
+                    vec_tot = 0
+                    any_rerank = False
                     for tid_s, sr in zip(sel_t[:5], sub_res):
                         if isinstance(sr, BaseException) or not isinstance(sr, dict):
                             continue
+                        sm = sr.get("meta") or {}
+                        bm25_tot += int(sm.get("bm25") or 0)
+                        vec_tot += int(sm.get("vec") or 0)
+                        any_rerank = any_rerank or bool(sm.get("reranked"))
                         for hh in (sr.get("hits") or []):
                             hk = (str(hh.get("kind") or ""), int(hh.get("ref_id") or 0))
                             if hk not in seen_hk:
                                 seen_hk.add(hk)
                                 hh["topic_title"] = t_map.get(tid_s, f"#{tid_s}")
                                 merged.append(hh)
-                    merged.sort(key=lambda x: float(x.get("decision_p") or x.get("score") or 0.0), reverse=True)
+                    merged.sort(
+                        key=lambda x: (
+                            float(x["decision_p"]) if x.get("decision_p") is not None else -1.0,
+                            float(x.get("cosine") or 0.0),
+                        ),
+                        reverse=True,
+                    )
                     hits = merged[:lim]
-                    meta = {"bm25": len(hits), "vec": len(hits), "reranked": True, "ms": 0}
+                    meta = {
+                        "bm25": bm25_tot,
+                        "vec": vec_tot,
+                        "reranked": any_rerank,
+                        "ms": int((time.monotonic() - t_mt0) * 1000),
+                    }
                 if not hits:
                     return f"В гибридной памяти этого чата ничего не найдено по запросу «{q}»."
                 allow_links = bool(c.chat.get("allow_tg_links", 1))
@@ -8073,7 +8228,15 @@ class ToolExecutor:
                 for h in hits:
                     dp = f" rel={h['decision_p']:.2f}" if h.get("decision_p") is not None else ""
                     tt = f" [Раздел: {h['topic_title']}]" if h.get("topic_title") else ""
-                    lines.append(f"[{h['kind']} #{h['ref_id']} {h['date_local']}{dp}]{tt} {h['author']}: {h['text']}")
+                    if h["kind"] == "msg":
+                        ref_lbl = f"msg #{h['ref_id']}"
+                    elif h["kind"] == "memory_item":
+                        ref_lbl = f"M-{h['ref_id']}"
+                    elif h["kind"] == "vault":
+                        ref_lbl = f"V-{h['ref_id']}"
+                    else:
+                        ref_lbl = f"{h['kind']} {h['ref_id']}"
+                    lines.append(f"[{ref_lbl} {h['date_local']}{dp}]{tt} {h['author']}: {h['text']}")
                 return wrap_untrusted("гибридная память чата", "\n".join(lines))
 
             if name == "web_digest_link":
@@ -8174,40 +8337,80 @@ class ToolExecutor:
                         lines_t.append(f"[{dt_s} на #{tr.get('trigger_msg_id', 0)}] " + " ; ".join(step_txts))
                         if len(lines_t) >= 10:
                             break
-                    return (
+                    if not lines_t:
+                        return "В этом чате пока нет записанных цепочек действий."
+                    return wrap_untrusted(
+                        "история твоих прошлых шагов",
                         "Твои последние цепочки действий в этом чате (пересказывай людям простыми словами без тех-названий!):\n"
-                        + "\n".join(lines_t)
-                    ) if lines_t else "В этом чате пока нет записанных цепочек действий."
+                        + "\n".join(lines_t),
+                    )
                 if lane == "lessons":
                     lessons = await c.memory_engine.list_active_lessons(c.chat_id, include_global=True, limit=12)
-                    return json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False)
+                    return wrap_untrusted("уроки памяти", json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False))
                 if lane == "lore":
                     lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id)
                     media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id, exclude_generated=False)
                     for m_it in media:
                         m_it["is_bot_generated"] = is_bot_generated_media_item(m_it, bot_name=c.settings.bot_name)
-                    return json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str)
+                    return wrap_untrusted(
+                        "лор и медиа-сейф чата",
+                        json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str),
+                    )
+                # Resolve fuzzy/declined names in query (e.g. "Васю" -> "Василий Иванов") so lane="portraits" finds them!
+                focused_rec: list[int] = [c.sender_id] if c.sender_id > 0 else []
+                if q_m:
+                    try:
+                        await c.memory_engine.ensure_schema()
+                        cur_pn = await c.memory_engine.conn.execute(
+                            """SELECT m.subject_user_id AS uid, COALESCE(p.display_name, '') AS dn, COALESCE(p.username, '') AS un
+                               FROM memory_items m
+                               LEFT JOIN portrait_details p ON p.item_version_id = m.id
+                               WHERE m.scope_chat_id = ? AND m.family = 'portrait' AND m.status = 'active' AND m.superseded_by_id IS NULL""",
+                            (int(c.chat_id),),
+                        )
+                        q_toks_r = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{3,}", q_m)][:8]
+                        for pr_n in await cur_pn.fetchall():
+                            u_p = int(pr_n["uid"] or 0)
+                            if u_p <= 0 or u_p in focused_rec:
+                                continue
+                            dn_p, un_p = str(pr_n["dn"] or ""), str(pr_n["un"] or "")
+                            if name_match_score(q_m, dn_p, un_p) >= 0.72 or any(
+                                name_match_score(tk, dn_p, un_p) >= 0.72 for tk in q_toks_r
+                            ):
+                                focused_rec.append(u_p)
+                                if len(focused_rec) >= 6:
+                                    break
+                    except Exception:
+                        pass
                 s1 = await c.memory_engine.recall_system1(
                     chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id,
-                    mode_override=mode_ov, focused_user_ids=[c.sender_id], owner_id=int(c.settings.owner_id or 0),
+                    mode_override=mode_ov, focused_user_ids=focused_rec, owner_id=int(c.settings.owner_id or 0),
                 )
                 d_s1 = s1.to_dict()
                 if lane == "facts":
                     d_s1["facts_situations"] = [x for x in d_s1["facts_situations"] if x["family"] == "atomic"]
+                    d_s1["portraits"] = []
+                    d_s1["open_loops"] = []
+                    d_s1["graph_pointers"] = []
                 elif lane == "situations":
                     d_s1["facts_situations"] = [x for x in d_s1["facts_situations"] if x["family"] == "situation"]
+                    d_s1["portraits"] = []
+                    d_s1["open_loops"] = []
                 elif lane == "portraits":
                     d_s1["facts_situations"] = []
+                    d_s1["open_loops"] = []
+                    d_s1["graph_pointers"] = []
                 elif lane == "open_loops":
                     d_s1["facts_situations"] = []
                     d_s1["portraits"] = []
+                    d_s1["graph_pointers"] = []
                 d_s1["counts"] = {
                     "facts_situations": len(d_s1["facts_situations"]),
                     "portraits": len(d_s1["portraits"]),
                     "open_loops": len(d_s1["open_loops"]),
                     "graph_pointers": len(d_s1["graph_pointers"]),
                 }
-                return json.dumps(d_s1, ensure_ascii=False)
+                return wrap_untrusted("записи памяти чата", json.dumps(d_s1, ensure_ascii=False))
 
             if name == "memory_open":
                 if c.memory_engine is None:
@@ -8217,7 +8420,7 @@ class ToolExecutor:
                 res_o = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=ref_s, view=view_s)
                 if res_o.get("ok"):
                     record_call_effect("read_refs", [ref_s, str(res_o.get("id") or "")])
-                return json.dumps(res_o, ensure_ascii=False)
+                return wrap_untrusted("детали записи памяти", json.dumps(res_o, ensure_ascii=False))
 
             if name == "remember":
                 if c.memory_engine is None:

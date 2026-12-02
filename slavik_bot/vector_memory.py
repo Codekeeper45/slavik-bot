@@ -25,17 +25,23 @@ EMBED_DIM = 768
 MAX_VEC_CANDIDATES_SCAN = 15000
 
 
-def _vec_to_blob(vec: list[float], dim: int = EMBED_DIM) -> bytes:
+def _vec_to_blob(vec: list[float], dim: int = EMBED_DIM) -> Optional[bytes]:
+    if not vec or len(vec) < dim:
+        return None
     arr = np.asarray(vec[:dim], dtype=np.float32)
+    if arr.shape != (dim,) or not np.all(np.isfinite(arr)):
+        return None
     norm = float(np.linalg.norm(arr))
-    if norm > 1e-8:
-        arr = arr / norm
+    if not np.isfinite(norm) or norm <= 1e-8:
+        return None
+    arr = arr / norm
     return arr.astype(np.float16).tobytes()
 
 
 def _safe_fts_query(query: str) -> str:
-    """Convert arbitrary user query into safe FTS5 OR prefix query (never throws syntax errors)."""
-    toks = [t for t in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", (query or "").lower())][:12]
+    """Convert arbitrary user query into safe FTS5 OR prefix query with ё->е normalization."""
+    low = (query or "").lower().replace("ё", "е")
+    toks = [t for t in re.findall(r"[a-zA-Zа-яА-Я0-9]{2,}", low)][:12]
     if not toks:
         return ""
     return " OR ".join(f'"{t}"*' for t in toks)
@@ -85,7 +91,8 @@ class HybridVectorMemory:
                 (it["chat_id"], it["kind"], it["ref_id"]),
             )
             ex = await cur.fetchone()
-            if ex is not None and str(ex["text"] or "") == it["text"] and ex["vec"] is not None:
+            has_valid_vec = bool(ex is not None and ex["vec"] is not None and len(ex["vec"]) == EMBED_DIM * 2)
+            if ex is not None and str(ex["text"] or "") == it["text"] and has_valid_vec:
                 if str(ex["author"] or "") == it["author"] and int(ex["thread_id"] or 0) == it["thread_id"]:
                     skip_upsert.add(idx)
                 continue
@@ -112,25 +119,28 @@ class HybridVectorMemory:
         async with self._index_lock:
             if self.db.conn is None:
                 return 0
-            for idx, (it, blob) in enumerate(zip(clean, blobs)):
-                if idx in skip_upsert:
-                    continue
-                vid = await self.db.upsert_vec_item(
-                    chat_id=it["chat_id"],
-                    thread_id=it["thread_id"],
-                    kind=it["kind"],
-                    ref_id=it["ref_id"],
-                    ts=it["ts"],
-                    author=it["author"],
-                    text=it["text"],
-                    vec_blob=blob,
-                    dim=EMBED_DIM if blob else 0,
-                    commit=False,
-                )
-                if vid:
-                    saved += 1
-            if self.db.conn is not None:
-                await self.db.conn.commit()
+            async with self.db._vec_lock:
+                async with self.db._write_lock:
+                    if self.db.conn is None:
+                        return 0
+                    for idx, (it, blob) in enumerate(zip(clean, blobs)):
+                        if idx in skip_upsert:
+                            continue
+                        vid = await self.db._upsert_vec_item_locked(
+                            chat_id=it["chat_id"],
+                            thread_id=it["thread_id"],
+                            kind=it["kind"],
+                            ref_id=it["ref_id"],
+                            ts=it["ts"],
+                            author=it["author"],
+                            text=it["text"],
+                            vec_blob=blob,
+                            dim=EMBED_DIM if blob else 0,
+                            commit=False,
+                        )
+                        if vid:
+                            saved += 1
+                    await self.db.conn.commit()
         return saved
 
     async def index_single_message(
@@ -276,29 +286,42 @@ class HybridVectorMemory:
             if fts_q else []
         )
 
-        # 2. Dense vector leg via gemini-embedding-2 (strictly chat_id scoped)
+        # 2. Dense vector leg via gemini-embedding-2 (strictly chat_id scoped; offloaded off event loop!)
         vec_rows: list[tuple[dict[str, Any], float]] = []
         if self.llm.settings.opencode_go_api_key:
             try:
                 q_vecs = await self.llm.embed_texts([q], dimensions=EMBED_DIM)
-                if q_vecs and q_vecs[0]:
+                if q_vecs and q_vecs[0] and len(q_vecs[0]) >= EMBED_DIM:
                     qv = np.asarray(q_vecs[0][:EMBED_DIM], dtype=np.float32)
-                    qn = float(np.linalg.norm(qv))
-                    if qn > 1e-8:
+                    qn = float(np.linalg.norm(qv)) if np.all(np.isfinite(qv)) else 0.0
+                    if np.isfinite(qn) and qn > 1e-8:
                         qv = qv / qn
-                        cand_rows = await self.db.load_vec_candidates(
+                        raw_vecs = await self.db.load_vec_vectors_only(
                             chat_id, kinds=kinds, thread_id=thread_id,
                             start_ts=start_ts, end_ts=end_ts, limit=MAX_VEC_CANDIDATES_SCAN,
                         )
-                        valid_rows = [r for r in cand_rows if r.get("vec") and len(r["vec"]) == EMBED_DIM * 2]
-                        if valid_rows:
-                            mat = np.frombuffer(b"".join(r["vec"] for r in valid_rows), dtype=np.float16).reshape(len(valid_rows), EMBED_DIM).astype(np.float32)
+
+                        def _topk_cosine() -> list[tuple[int, float]]:
+                            valid = [(vid, vb) for vid, vb in raw_vecs if vb and len(vb) == EMBED_DIM * 2]
+                            if not valid:
+                                return []
+                            mat = np.frombuffer(
+                                b"".join(vb for _, vb in valid), dtype=np.float16
+                            ).reshape(len(valid), EMBED_DIM).astype(np.float32)
                             sims = mat @ qv
-                            top_k = min(40, len(valid_rows))
+                            sims = np.where(np.isfinite(sims), sims, -1.0)
+                            top_k = min(40, len(valid))
                             top_idx = np.argpartition(sims, -top_k)[-top_k:]
                             top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
-                            for idx in top_idx:
-                                vec_rows.append((valid_rows[int(idx)], float(sims[int(idx)])))
+                            return [(valid[int(idx)][0], float(sims[int(idx)])) for idx in top_idx]
+
+                        top_pairs = await asyncio.to_thread(_topk_cosine)
+                        if top_pairs:
+                            hydrated = await self.db.get_vec_items_by_ids([vid for vid, _ in top_pairs])
+                            for vid, sim in top_pairs:
+                                row_h = hydrated.get(vid)
+                                if row_h is not None:
+                                    vec_rows.append((row_h, sim))
             except Exception as e:
                 log.debug("Vector leg skipped (BM25 still active): %s", e)
 

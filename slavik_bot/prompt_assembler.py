@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 TZ_LOCAL = timezone(timedelta(hours=5))
+
+_SPOOF_NAME_RE = re.compile(r"(славик\s*\(ты\)|\(ты\)|владелец|\bowner\b|\[|\])", re.I)
 
 _MEDIA_LABELS = {
     "photo": "фото",
@@ -35,8 +38,12 @@ _MEDIA_LABELS = {
 
 
 def _safe_display_name(raw: str) -> str:
-    s = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
-    return s[:48] if s else "участник"
+    """Canonical anti-spoofing display-name sanitizer (NFKC + control-char + [владелец]/owner strip)."""
+    norm = unicodedata.normalize("NFKC", str(raw or ""))
+    norm = re.sub(r"[\r\n\t\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060\ufeff]+", " ", norm)
+    clean = _SPOOF_NAME_RE.sub("", norm).strip()
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:48] if clean else "участник"
 
 
 def _sha256_short(text: str) -> str:
@@ -105,7 +112,7 @@ def assemble_chat_messages(
     tail_ids: set[int] = {int(m.get("msg_id") or 0) for m in tail if m.get("msg_id")}
     by_id: dict[int, dict[str, Any]] = {int(m["msg_id"]): m for m in recent_msgs if m.get("msg_id")}
 
-    older_budget = max(4000, int(char_budget * 0.45)) if older else 0
+    older_budget = max(3000, int(char_budget * 0.40)) if older else 0
     older_lines = (
         format_history_lines(
             older,
@@ -176,18 +183,20 @@ def assemble_chat_messages(
             return f"[отправил {mtype}]"
         return ""
 
-    # Group tail chronologically into alternating user / assistant turns
-    grouped: list[tuple[str, list[str]]] = []
+    # Group tail chronologically into alternating user / assistant turns with exact original msg_id provenance
+    grouped: list[tuple[str, list[str], list[int]]] = []
     for m in tail:
         is_b = bool(m.get("is_bot"))
         role = "assistant" if is_b else "user"
         piece = _fmt_one_bot_msg(m) if is_b else _fmt_one_user_msg(m)
         if not piece:
             continue
+        mid_m = int(m.get("msg_id") or 0)
         if grouped and grouped[-1][0] == role:
             grouped[-1][1].append(piece)
+            grouped[-1][2].append(mid_m)
         else:
-            grouped.append((role, [piece]))
+            grouped.append((role, [piece], [mid_m]))
 
     # Stable history preamble (ONLY older_lines + stable_world_block — ZERO volatile dyn_ctx!)
     stable_preamble_parts: list[str] = []
@@ -229,16 +238,17 @@ def assemble_chat_messages(
         volatile_parts.append(reply_block.strip())
     if skill_block and skill_block.strip():
         volatile_parts.append(skill_block.strip())
+    safe_sender = _safe_display_name(sender_name)
     if trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
-            f"ВАЖНО: к тебе напрямую НЕ обращались — ты сам решил вклиниться в разговор после реплики {sender_name} (сообщение #{msg_id}){trig_tail}. "
+            f"ВАЖНО: к тебе напрямую НЕ обращались — ты сам решил вклиниться в разговор после реплики {safe_sender} (сообщение #{msg_id}){trig_tail}. "
             "НЕ поддакивай и НЕ пересказывай его фразу в своей манере, и НЕ пиши книжных афоризмов! "
             "Вклинивайся коротко и просто ТОЛЬКО если приносишь в диалог что-то живое и новое: свой взгляд, факт, практическую механику, "
             "пример или точный вопрос. Если реально добавить нечего — ответь ровно `[SILENT]` (сообщение не отправится в чат)."
         )
     else:
         volatile_parts.append(
-            f"Сейчас к тебе обращается {sender_name} (сообщение #{msg_id}){trig_tail}. "
+            f"Сейчас к тебе обращается {safe_sender} (сообщение #{msg_id}){trig_tail}. "
             "Если это прикладная задача — выполни чётко и без лишних лекций. "
             "Если это живая беседа — пиши просто и разговорно (1–3 коротких пузыря без книжных афоризмов и двоеточий-приговоров), "
             "не повторяй прошлые метафоры, не пересказывай чужую фразу и принеси от себя что-то живое: свой взгляд, факт, механику или вопрос."
@@ -252,6 +262,7 @@ def assemble_chat_messages(
         out_msgs.append({"role": "user", "content": first_body})
         p_hash = _sha256_short(static_sys + "\n---\n" + stable_preamble)
         d_hash = _sha256_short(volatile_tail)
+        hist_only_chars = max(0, len(stable_preamble) - len(stable_world_block or ""))
         return AssembledPrompt(
             messages=out_msgs,
             tail_ids=tail_ids,
@@ -260,33 +271,36 @@ def assemble_chat_messages(
             blocks={
                 "static_sys": {"chars": len(static_sys), "est_tokens": estimate_tokens(static_sys)},
                 "stable_world": {"chars": len(stable_world_block or ""), "est_tokens": estimate_tokens(stable_world_block or "")},
-                "history": {"chars": len(stable_preamble), "est_tokens": estimate_tokens(stable_preamble)},
+                "history": {"chars": hist_only_chars, "est_tokens": estimate_tokens("x" * hist_only_chars)},
                 "dynamic_ctx": {"chars": len(dyn_ctx or ""), "est_tokens": estimate_tokens(dyn_ctx or "")},
             },
         )
 
-    tail_budget = max(36000, int(char_budget)) if is_pure_win else max(6000, int(char_budget * 0.65))
+    tail_budget = max(12000, int(char_budget)) if is_pure_win else max(6000, int(char_budget * 0.58))
     per_turn_user_cap = 14000 if is_pure_win else 4500
     per_turn_bot_cap = 4000 if is_pure_win else 1800
     used_tail_chars = 0
     rendered_turns: list[dict[str, Any]] = []
-    trig_marker = f"#{msg_id}"
-    for role, pieces in grouped:
+    trig_marker = f"[#{msg_id} "
+    for role, pieces, piece_ids in grouped:
         if role == "assistant":
             content = " || ".join(pieces)
             if len(content) > per_turn_bot_cap:
                 content = content[: per_turn_bot_cap - 10] + "…"
+            turn_ids = set(piece_ids)
         else:
-            kept_pieces = list(pieces)
-            while len("\n".join(kept_pieces)) > per_turn_user_cap and len(kept_pieces) > 1:
-                if trig_marker in kept_pieces[0] and trig_marker not in kept_pieces[-1]:
-                    kept_pieces.pop()
+            kept_pairs = list(zip(pieces, piece_ids + [0] * max(0, len(pieces) - len(piece_ids))))
+            while len("\n".join(p for p, _ in kept_pairs)) > per_turn_user_cap and len(kept_pairs) > 1:
+                if (trig_marker in kept_pairs[0][0] or kept_pairs[0][1] == int(msg_id)) and not (
+                    trig_marker in kept_pairs[-1][0] or kept_pairs[-1][1] == int(msg_id)
+                ):
+                    kept_pairs.pop()
                 else:
-                    kept_pieces.pop(0)
-            content = "\n".join(kept_pieces)
+                    kept_pairs.pop(0)
+            content = "\n".join(p for p, _ in kept_pairs)
             if len(content) > per_turn_user_cap and trig_marker not in content:
                 content = content[-per_turn_user_cap:]
-        turn_ids = {int(x) for x in re.findall(r"\[#(\d+)", content)}
+            turn_ids = {mid for _, mid in kept_pairs if mid}
         used_tail_chars += len(content)
         rendered_turns.append({"role": role, "content": content, "ids": turn_ids})
 
@@ -296,12 +310,11 @@ def assemble_chat_messages(
         dropped = rendered_turns.pop(0)
         used_tail_chars -= len(dropped["content"])
 
-    surviving_user_ids: set[int] = set()
+    surviving_ids: set[int] = set()
     for rt in rendered_turns:
-        surviving_user_ids.update(rt.get("ids") or set())
-    if surviving_user_ids:
-        bot_tail_ids = {int(m.get("msg_id") or 0) for m in tail if m.get("is_bot") and m.get("msg_id")}
-        tail_ids = surviving_user_ids | bot_tail_ids
+        surviving_ids.update(rt.get("ids") or set())
+    if surviving_ids:
+        tail_ids = surviving_ids
 
     # Attach stable_preamble to the first user message (never volatile dyn_ctx!)
     preamble_attached = False
@@ -344,7 +357,8 @@ def assemble_chat_messages(
         out_msgs.append({"role": "user", "content": volatile_tail})
 
     dynamic_hash = _sha256_short(volatile_tail)
-    hist_chars = sum(len(t["content"]) for t in rendered_turns) + len(stable_preamble)
+    hist_only_preamble = max(0, len(stable_preamble) - len(stable_world_block or ""))
+    hist_chars = sum(len(t["content"]) for t in rendered_turns) + hist_only_preamble
     return AssembledPrompt(
         messages=out_msgs,
         tail_ids=tail_ids,
