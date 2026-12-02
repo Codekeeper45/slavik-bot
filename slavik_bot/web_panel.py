@@ -450,7 +450,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.get("/api/fish/search", dependencies=[Depends(require_auth)])
     async def fish_search(q: str = "", lang: str = "ru"):
-        return {"items": await bot.fish.search(query=q, language=lang, limit=12)}
+        fish_cat = getattr(bot, "fish", None)
+        avail = bool(fish_cat and getattr(fish_cat, "available", False))
+        if not avail:
+            return {"items": [], "available": False}
+        return {"items": await fish_cat.search(query=(q or "")[:120], language=(lang or "ru")[:16], limit=12), "available": True}
 
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
@@ -460,8 +464,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "visual_qa_enabled", "web_refs_enabled",
         }
         for k, v in req.values.items():
-            if k in allowed:
-                await db.set_setting(k, str(v))
+            if k not in allowed:
+                continue
+            sv = str(v).strip()
+            if k == "tts_provider" and sv and sv.lower() not in ("fish", "gemini", "edge", "grok"):
+                raise HTTPException(status_code=400, detail=f"Некорректный tts_provider: {sv}")
+            if k == "reasoning_effort" and sv and sv.lower() not in ("none", "minimal", "low", "medium", "high"):
+                raise HTTPException(status_code=400, detail=f"Некорректный reasoning_effort: {sv}")
+            await db.set_setting(k, str(v))
         return {"ok": True, "settings": await db.get_all_settings()}
 
     # ---- Chats & Today Activity Table ----
@@ -505,6 +515,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             fields["context_reply_threshold"] = max(0.40, min(0.95, float(fields["context_reply_threshold"])))
         if "context_reply_cooldown_sec" in fields:
             fields["context_reply_cooldown_sec"] = max(5, min(3600, int(fields["context_reply_cooldown_sec"])))
+        if "max_burst_override" in fields:
+            fields["max_burst_override"] = max(0, min(5, int(fields["max_burst_override"])))
+        if "active_hours" in fields:
+            ah_s = str(fields["active_hours"] or "").strip()
+            if ah_s and not re.fullmatch(r"\d{1,2}(?::\d{2})?-\d{1,2}(?::\d{2})?", ah_s):
+                raise HTTPException(status_code=400, detail=f"Некорректный формат active_hours (ожидается HH-HH или HH:MM-HH:MM): {ah_s}")
+            fields["active_hours"] = ah_s
         updated = await db.update_chat(chat_id, **fields)
         if fields.get("enabled") == 1 and not (prev and prev.get("enabled")):
             bot._spawn_bg(bot.backfill_chat_history(chat_id, limit=150))
@@ -566,10 +583,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/personas", dependencies=[Depends(require_auth)])
     async def save_persona(req: PersonaUpsertReq):
+        pid = req.id.strip()
+        pname = req.name.strip()
+        if not pid or not pname:
+            raise HTTPException(status_code=400, detail="ID и имя персоны не могут быть пустыми")
+        p_prov = req.tts_provider.strip().lower()
+        if p_prov and p_prov not in ("fish", "gemini", "edge", "grok"):
+            raise HTTPException(status_code=400, detail=f"Некорректный tts_provider персоны: {p_prov}")
         await db.upsert_persona(
-            req.id.strip(), req.name.strip(), req.description.strip(), req.system_prompt,
+            pid, pname, req.description.strip(), req.system_prompt,
             req.burst_enabled, req.max_burst, req.temperature, req.is_default,
-            voice_id=req.voice_id.strip(), tts_provider=req.tts_provider.strip(),
+            voice_id=req.voice_id.strip(), tts_provider=p_prov, overwrite_voice=True,
         )
         return {"ok": True}
 

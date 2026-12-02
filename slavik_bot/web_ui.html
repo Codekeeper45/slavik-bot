@@ -2782,15 +2782,15 @@ function syncNumFromRange(rngId, numId, chatId) {
 }
 
 // ---- Categorized Model & Voice Dropdown Builders ----
-const IMAGE_MODEL_RE = /(?:image|imagine-image)/i;
+const IMAGE_MODEL_RE = /(?:image|imagine-image|flux|imagen|dall-e|seedream|gpt-image)/i;
 const NON_CHAT_MODEL_RE = /(?:image|imagine-video|\btts\b|-tts|auto-review|decision)/i;
-const VISION_MODEL_RE = /(?:gemini|gpt-5|gpt-6|claude|qwen|grok|kimi|deepseek-v4)/i;
+const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kimi|glm-5|deepseek-v4|vision|vl\b)/i;
 const CHAT_HOURS_PRESETS = [
   { v: '', lbl: 'Круглосуточно' },
-  { v: '09-23', lbl: '09–23 (день/вечер)' },
-  { v: '08-22', lbl: '08–22' },
-  { v: '10-00', lbl: '10–00' },
-  { v: '12-02', lbl: '12–02 (сова)' },
+  { v: '09:00-23:00', lbl: '09:00–23:00 (день/вечер)' },
+  { v: '08:00-22:00', lbl: '08:00–22:00' },
+  { v: '10:00-00:00', lbl: '10:00–00:00' },
+  { v: '12:00-02:00', lbl: '12:00–02:00 (сова)' },
 ];
 const CHAT_HOURS_PRESET_SET = new Set(CHAT_HOURS_PRESETS.map(p => p.v));
 
@@ -2829,7 +2829,7 @@ function onChatHoursSelect(cid) {
   if (!sel || !inp) return;
   if (sel.value === '__custom__') {
     inp.style.display = '';
-    if (!inp.value.trim()) inp.value = '09-23';
+    if (!inp.value.trim()) inp.value = '09:00-23:00';
     inp.focus();
   } else {
     inp.value = sel.value;
@@ -2954,7 +2954,10 @@ function refreshGlobalVoiceSelect(preferVal) {
   if (prov === 'fish') {
     sel.style.display = 'none';
     if (fishWrap) fishWrap.style.display = 'flex';
-    if (fishInp && preferVal !== undefined) fishInp.value = String(preferVal || '').trim();
+    if (fishInp) {
+      if (preferVal !== undefined) fishInp.value = String(preferVal || '').trim();
+      else if (!isFishVoiceId(fishInp.value)) fishInp.value = '';
+    }
     return;
   }
   sel.style.display = '';
@@ -2973,23 +2976,40 @@ function refreshPersonaVoiceSelect(preferVal) {
   const fishWrap = document.getElementById('pVoiceFishWrap');
   const fishInp = document.getElementById('pVoiceFish');
   if (!sel) return;
-  const effVal = preferVal !== undefined ? String(preferVal || '').trim() : (sel.style.display === 'none' ? (fishInp?.value || '') : sel.value);
-  const useFishInput = prov === 'fish' || (prov === '' && isFishVoiceId(effVal));
+  const isManualChange = preferVal === undefined;
+  const effVal = !isManualChange ? String(preferVal || '').trim() : (sel.style.display === 'none' ? (fishInp?.value || '') : sel.value);
+  // On manual switch to "" (global default), reset Fish input so the dropdown cleanly reappears!
+  if (isManualChange && prov === '') {
+    if (fishInp) fishInp.value = '';
+    sel.style.display = '';
+    if (fishWrap) fishWrap.style.display = 'none';
+    sel.innerHTML = voiceOptionsHtml('', {
+      provider: 'all',
+      emptyLabel: 'По умолчанию (глобал)',
+      includeFishOption: true,
+    });
+    return;
+  }
+  const useFishInput = prov === 'fish' || (!isManualChange && prov === '' && isFishVoiceId(effVal));
   if (useFishInput) {
     sel.style.display = 'none';
     if (fishWrap) fishWrap.style.display = 'flex';
-    if (fishInp && preferVal !== undefined) fishInp.value = effVal;
+    if (fishInp) {
+      if (!isManualChange) fishInp.value = effVal;
+      else if (!isFishVoiceId(fishInp.value)) fishInp.value = '';
+    }
     return;
   }
   sel.style.display = '';
   if (fishWrap) fishWrap.style.display = 'none';
   let cur = effVal;
-  if (preferVal === undefined && prov && cur && !providerVoiceIds(prov).has(cur)) {
+  if (isManualChange && prov && cur && !providerVoiceIds(prov).has(cur)) {
     cur = '';
   }
   sel.innerHTML = voiceOptionsHtml(cur, {
     provider: prov || 'all',
     emptyLabel: 'По умолчанию (глобал)',
+    includeFishOption: !prov,
   });
 }
 
@@ -3008,17 +3028,19 @@ function onChatVoiceSelect(cid) {
 }
 
 let _fishPickerTargetId = '';
+let _fishModalReqSeq = 0;
+let _fishPageReqSeq = 0;
 function openFishPicker(targetInputId) {
   _fishPickerTargetId = targetInputId;
   const dlg = document.getElementById('fishPickerDialog');
   const qInp = document.getElementById('fishModalQ');
+  const resBox = document.getElementById('fishModalRes');
   if (!dlg) return;
+  if (resBox) resBox.innerHTML = '';
   dlg.showModal();
   if (qInp) {
     qInp.focus();
-    if (!document.getElementById('fishModalRes').innerHTML.trim()) {
-      runFishModalSearch();
-    }
+    runFishModalSearch();
   }
 }
 
@@ -3026,9 +3048,15 @@ async function runFishModalSearch() {
   const q = document.getElementById('fishModalQ')?.value.trim() || '';
   const box = document.getElementById('fishModalRes');
   if (!box) return;
+  const seq = ++_fishModalReqSeq;
   box.innerHTML = '<div style="color:var(--ink-2);padding:8px 0">Поиск в каталоге Fish Audio...</div>';
   try {
     const r = await api('/api/fish/search?q=' + encodeURIComponent(q));
+    if (seq !== _fishModalReqSeq) return;
+    if (r.available === false) {
+      box.innerHTML = '<div style="color:var(--danger);padding:8px 0">Ключ FISH_AUDIO_API_KEY не настроен на сервере.</div>';
+      return;
+    }
     box.innerHTML = (r.items || []).map(it => `
       <div style="padding:10px 0;border-bottom:1px solid var(--divider);display:flex;justify-content:space-between;align-items:center;gap:12px">
         <div style="min-width:0">
@@ -3039,6 +3067,7 @@ async function runFishModalSearch() {
         <button type="button" class="ax-btn secondary sm" onclick="pickFishModalVoice(${jsArg(it.voice_id)})">Выбрать</button>
       </div>`).join('') || '<div style="color:var(--ink-2);padding:8px 0">Голосов по этому запросу не найдено.</div>';
   } catch (e) {
+    if (seq !== _fishModalReqSeq) return;
     box.innerHTML = `<div style="color:var(--danger)">Ошибка поиска: ${esc(e.message)}</div>`;
   }
 }
@@ -3046,7 +3075,11 @@ async function runFishModalSearch() {
 function pickFishModalVoice(vid) {
   if (_fishPickerTargetId) {
     const inp = document.getElementById(_fishPickerTargetId);
-    if (inp) inp.value = vid;
+    if (inp) {
+      const prev = String(inp.value || '');
+      const stylePart = prev.includes('|') ? prev.split('|').slice(1).join('|').trim() : '';
+      inp.value = stylePart ? `${vid} | ${stylePart}` : vid;
+    }
   }
   document.getElementById('fishPickerDialog')?.close();
   toast('Fish Audio Voice ID подставлен — не забудь сохранить');
@@ -3995,9 +4028,15 @@ async function saveSettings() {
 async function searchFish() {
   const q = document.getElementById('fishQ').value.trim();
   const box = document.getElementById('fishRes');
+  const seq = ++_fishPageReqSeq;
   box.innerHTML = '<div style="color:var(--ink-2);padding:8px 0">Поиск в каталоге Fish Audio...</div>';
   try {
     const r = await api('/api/fish/search?q=' + encodeURIComponent(q));
+    if (seq !== _fishPageReqSeq) return;
+    if (r.available === false) {
+      box.innerHTML = '<div style="color:var(--danger)">Ключ FISH_AUDIO_API_KEY не настроен на сервере.</div>';
+      return;
+    }
     box.innerHTML = (r.items || []).map(it => `
       <div style="padding:12px 0;border-bottom:1px solid var(--divider);display:flex;justify-content:space-between;align-items:center;gap:14px">
         <div style="min-width:0">
@@ -4008,6 +4047,7 @@ async function searchFish() {
         <button type="button" class="ax-btn secondary sm" onclick="pickFishVoice(${jsArg(it.voice_id)})">Выбрать</button>
       </div>`).join('') || '<div style="color:var(--ink-2)">Голосов по этому запросу не найдено.</div>';
   } catch (e) {
+    if (seq !== _fishPageReqSeq) return;
     box.innerHTML = `<div style="color:var(--danger)">Ошибка поиска: ${esc(e.message)}</div>`;
   }
 }

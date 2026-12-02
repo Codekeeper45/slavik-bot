@@ -1257,25 +1257,37 @@ class LLMClient:
         txt = re.sub(r"[*_`~]+", "", txt)
         txt = re.sub(r"\[([^\]]{1,48})\]", _norm_tag, txt).strip()
         st = (style or "").strip()
-        if st and not txt.startswith("["):
+        _has_emotion_tag = bool(
+            re.search(
+                r"\[(?:laugh|chuckle|sigh|whisper|singing|excited|sad|angry|sarcastically|shouting)\]",
+                txt,
+                re.I,
+            )
+        )
+        if st and not _has_emotion_tag:
             st_low = st.lower()
-            if any(k in st_low for k in ("напев", "поёт", "поет", "песн", "рок", "sing")):
+            # Strictly word-bounded patterns so "урок"/"широкий"/"teasing"/"breakfast" NEVER false-trigger tags!
+            if re.search(r"(?<![а-яёa-z])(?:напев\w*|по[ёе]т|песн\w*|рок|sing(?:ing)?)(?![а-яёa-z])", st_low):
                 txt = f"[singing] {txt}"
-            elif any(k in st_low for k in ("шёпот", "шепот", "тихо", "whisper", "асмр")):
+            elif re.search(r"(?<![а-яёa-z])(?:ш[ёе]пот\w*|тихо|whisper\w*|асмр|asmr)(?![а-яёa-z])", st_low):
                 txt = f"[whisper] {txt}"
-            elif any(k in st_low for k in ("ирони", "сарка", "едк")):
-                txt = f"[chuckle] {txt}"
-            elif any(k in st_low for k in ("груст", "печал", "драм")):
+            elif re.search(r"(?<![а-яёa-z])(?:ирони\w*|сарка\w*|едк\w*|sarcast\w*)(?![а-яёa-z])", st_low):
+                txt = f"[sarcastically] {txt}"
+            elif re.search(r"(?<![а-яёa-z])(?:груст\w*|печал\w*|драм\w*|sad)(?![а-яёa-z])", st_low):
                 txt = f"[sad] {txt}"
-            elif any(k in st_low for k in ("бодр", "энерг", "весел", "радост")):
+            elif re.search(r"(?<![а-яёa-z])(?:бодр\w*|энерг\w*|весел\w*|радост\w*|excited)(?![а-яёa-z])", st_low):
                 txt = f"[excited] {txt}"
         speed = 1.0
         p_low = (pace or "").lower()
-        if any(k in p_low for k in ("медлен", "спокой", "тягуч", "slow")):
+        if re.search(r"(?<![а-яёa-z])(?:медлен\w*|спокой\w*|тягуч\w*|slow)(?![а-яёa-z])", p_low):
             speed = 0.90
-        elif any(k in p_low for k in ("быстр", "бодр", "динамич", "fast")):
+        elif re.search(r"(?<![а-яёa-z])(?:быстр\w*|бодр\w*|динамич\w*|fast)(?![а-яёa-z])", p_low):
             speed = 1.10
-        return (txt[:1400] or raw_txt[:1400]), speed
+        out_txt = (txt[:1400] or raw_txt[:1400])
+        # Strip any unclosed trailing "[tag" caused by 1400-char slicing so Fish Audio never reads broken brackets aloud!
+        if "[" in out_txt and out_txt.rfind("[") > out_txt.rfind("]"):
+            out_txt = out_txt[: out_txt.rfind("[")].rstrip()
+        return (out_txt or raw_txt[:1400]), speed
 
     async def synthesize_voice_ogg(
         self,
@@ -1294,8 +1306,12 @@ class LLMClient:
         raw_txt = (text or "").strip()
         if not raw_txt:
             raise ValueError("Пустой текст для озвучки")
-        prov = (provider or self.settings.default_tts_provider or "fish").lower()
-        vc_raw = (voice or self.settings.default_tts_voice or "").strip()
+        explicit_prov = (provider or "").strip().lower()
+        explicit_voice = (voice or "").strip()
+        prov = explicit_prov or (self.settings.default_tts_provider or "fish").lower()
+        # Only inherit default_tts_voice (a Fish hex ID) when using Fish or default provider — never hijack explicit provider="gemini"|"grok"|"edge"!
+        vc_raw = explicit_voice or (self.settings.default_tts_voice if prov == "fish" else "") or ""
+        vc_raw = vc_raw.strip()
         # Allow stored "VoiceName | default style" syntax in voice_override
         eff_style = (style or "").strip()
         if "|" in vc_raw:
@@ -1307,10 +1323,10 @@ class LLMClient:
             vc = vc_raw
 
         # Smart provider routing: explicit Fish hex ID -> fish; Edge neural ID -> edge;
-        # 2-speaker script or explicit Gemini name -> gemini; otherwise honor prov (fish primary!)
+        # 2-speaker script or explicit Gemini name -> gemini; otherwise honor prov!
         if speakers and self.gemini_tts.available:
             prov = "gemini"
-        elif is_fish_voice_id(vc) and self.settings.fish_audio_api_key:
+        elif explicit_voice and is_fish_voice_id(vc) and self.settings.fish_audio_api_key:
             prov = "fish"
         elif vc.startswith(("ru-", "kk-", "uk-", "en-")):
             prov = "edge"
@@ -1319,6 +1335,7 @@ class LLMClient:
 
         raw_audio: Optional[bytes] = None
         ext = "mp3"
+        tried_gemini = False
 
         # 1. Primary: Fish Audio S2.1 Pro Free (native 48kHz OGG Opus + S2.1 emotion tags + community voices!)
         if prov == "fish" and self.settings.fish_audio_api_key:
@@ -1347,26 +1364,19 @@ class LLMClient:
                     timeout=45.0,
                 )
                 r.raise_for_status()
-                if r.content and r.content[:4] == b"OggS":
+                if not r.content or len(r.content) < 64:
+                    raise RuntimeError(f"Fish Audio returned empty/too-short body ({len(r.content or b'')} bytes)")
+                if r.content[:4] == b"OggS":
                     log.info("Fish Audio TTS OK: model=%s voice=%s bytes=%d (native opus)", fish_model, vc or "default", len(r.content))
                     return r.content
                 raw_audio = r.content
                 ext = "ogg"
             except Exception as e:
-                log.warning("Fish Audio TTS (%s) failed, trying Gemini/Edge fallback: %s", fish_model, e)
-                if self.gemini_tts.available:
-                    try:
-                        ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
-                            raw_txt, voice=resolve_gemini_voice(vc)["name"],
-                            style=eff_style, scene=scene, pace=pace, accent=accent,
-                        )
-                        log.info("Fish->Gemini TTS fallback OK: model=%s voice=%s", mdl, v_lbl)
-                        return ogg
-                    except Exception as ge:
-                        log.warning("Fish->Gemini fallback also failed: %s", ge)
+                log.warning("Fish Audio TTS (%s) failed, falling back to Gemini/Edge: %s", fish_model, e)
 
         # 2. Gemini 3.8 / 3.1 Flash TTS (multi-key rotation + 30 voices + 2-speaker scripts)
         if raw_audio is None and prov == "gemini" and self.gemini_tts.available:
+            tried_gemini = True
             try:
                 ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
                     raw_txt,
@@ -1394,16 +1404,20 @@ class LLMClient:
                     timeout=45.0,
                 )
                 r.raise_for_status()
+                if not r.content or len(r.content) < 64:
+                    raise RuntimeError("Grok TTS returned empty audio")
                 raw_audio = r.content
                 ext = "mp3"
             except Exception as e:
                 log.warning("Grok TTS failed, falling back: %s", e)
 
-        # Before brittle unauthenticated edge-tts, try Gemini 5-key TTS if not already tried!
-        if raw_audio is None and prov != "gemini" and self.gemini_tts.available:
+        # Single unified Gemini TTS fallback before unauthenticated edge-tts (NEVER called twice!)
+        if raw_audio is None and not tried_gemini and self.gemini_tts.available:
+            tried_gemini = True
             try:
                 ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
-                    clean, voice=resolve_gemini_voice(vc or "Puck")["name"],
+                    raw_txt if prov == "fish" else clean,
+                    voice=resolve_gemini_voice(vc or "Puck")["name"],
                     style=eff_style, scene=scene, pace=pace, accent=accent, speakers=speakers,
                 )
                 log.info("%s->Gemini TTS fallback OK: model=%s voice=%s", prov, mdl, v_lbl)

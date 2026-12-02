@@ -107,17 +107,33 @@ SLAVIK_CLEAN_STICKER_PACKS: list[tuple[str, str, int]] = [
 
 
 def _in_active_hours(spec: str) -> bool:
+    """Return True if local time (UTC+5) is inside 'HH-HH' or 'HH:MM-HH:MM' window (supports overnight like 12-02)."""
     s = (spec or "").strip()
     if not s or "-" not in s:
         return True
     try:
         a, b = s.split("-", 1)
-        ah, am = map(int, a.strip().split(":"))
-        bh, bm = map(int, b.strip().split(":"))
+
+        def _parse_hm(tok: str) -> tuple[int, int]:
+            parts = tok.strip().split(":")
+            if len(parts) == 1:
+                h, m = int(parts[0]), 0
+            elif len(parts) == 2:
+                h, m = int(parts[0]), int(parts[1])
+            else:
+                raise ValueError("bad time token")
+            if not (0 <= h <= 24 and 0 <= m <= 59) or (h == 24 and m != 0):
+                raise ValueError("time out of range")
+            return h, m
+
+        ah, am = _parse_hm(a)
+        bh, bm = _parse_hm(b)
         now = datetime.now(TZ_LOCAL)
         cur = now.hour * 60 + now.minute
         start = ah * 60 + am
         end = bh * 60 + bm
+        if end == 0 and start > 0:
+            end = 24 * 60
         if start <= end:
             return start <= cur <= end
         return cur >= start or cur <= end
@@ -395,6 +411,11 @@ class SlavikUserbot:
             except Exception:
                 pass
         await self.sandbox.stop_all()
+        if getattr(self, "fish", None) and hasattr(self.fish, "aclose"):
+            try:
+                await self.fish.aclose()
+            except Exception:
+                pass
         if self.client and self.connected:
             await self.client.disconnect()
             self.connected = False
@@ -2199,22 +2220,33 @@ class SlavikUserbot:
         lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces = await asyncio.gather(
             self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
-            self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id, exclude_generated=True) if recall_query.strip() else _empty_list(),
-            self.db.list_chat_media_only(chat_id, limit=10, exclude_generated=True),
+            self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
+            self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
             self.games.get_active(chat_id),
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
         )
-        # Per-chat visual gallery & topic-matched local memes (strictly THIS chat + admin-global!)
-        meme_hits = [vi for vi in meme_hits_raw if int(vi.get("chat_id") or 0) in (int(chat_id), 0)][:3]
+        # Per-chat visual gallery & topic-matched local memes: keep originals prioritized AND preserve recent bot-generated items
+        # (labeled clearly as [твой прошлый арт] in persona._vault_line) so Slavik is never blind to his own arts!
+        from .db import is_bot_generated_media_item
+
+        meme_hits = [
+            vi for vi in meme_hits_raw
+            if int(vi.get("chat_id") or 0) in (int(chat_id), 0) and not is_bot_generated_media_item(vi)
+        ][:3]
         seen_v: set[int] = set()
-        vault_items: list[dict[str, Any]] = []
+        orig_vault: list[dict[str, Any]] = []
+        gen_vault: list[dict[str, Any]] = []
         for vi in meme_hits_raw + v_recent:
             vid = int(vi["id"])
             if vid not in seen_v and int(vi.get("chat_id") or 0) in (int(chat_id), 0):
                 seen_v.add(vid)
-                vault_items.append(vi)
-                if len(vault_items) >= 12:
-                    break
+                if is_bot_generated_media_item(vi):
+                    if len(gen_vault) < 3:
+                        gen_vault.append(vi)
+                else:
+                    if len(orig_vault) < 9:
+                        orig_vault.append(vi)
+        vault_items: list[dict[str, Any]] = (orig_vault + gen_vault)[:12]
         # Non-blocking daily life: NEVER freeze a live reply waiting 10-15s for Tavily + aux LLM!
         _get_cached_dl = getattr(self.living, "get_cached_daily_life", None)
         if callable(_get_cached_dl):
@@ -2761,23 +2793,19 @@ class SlavikUserbot:
                     )
                     return out_val, raw_val, dur_ms, tc_ok
 
-                # Priority-execute chat_update FIRST so the user sees immediate feedback before slow tools block!
+                # Priority-execute Slavik's explicit chat_update FIRST so the user sees immediate feedback before slow tools block!
                 # Preserve exact tool_call_id response order in executed_results.
+                # Pure AI agency: Slavik decides himself via chat_update when to narrate progress vs stay quiet (no blind watchdog).
                 _result_by_idx: dict[int, tuple[dict[str, Any], str, str, int, bool]] = {}
-                _step_fns = {it["fn"] for it in prepared_calls}
-                _has_explicit_cu = "chat_update" in _step_fns
-                _has_direct_delivery = bool(_step_fns.intersection({"send_voice", "generate_art", "reply_to_message", "send_sticker", "react_to_message", "delete_my_message", "forget_me"}))
-                _has_work_tool = bool(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS))
 
                 for _ci, _cit in enumerate(prepared_calls):
                     if _cit["fn"] == "chat_update":
                         out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(_cit, parallel_batch=1)
                         _result_by_idx[_ci] = (_cit, out_s, raw_s, dur_ms, tc_ok)
 
-                # Arm continuous typing pulse + live contextual AI-written progress ack watchdog while slow work tools execute!
+                # Continuous Telegram typing pulse while remaining tools execute (started AFTER priority chat_update).
+                _has_remaining_work = len(_result_by_idx) < len(prepared_calls)
                 _stop_step_bg = asyncio.Event()
-                _live_ack_sent_text = ""
-                _ack_sending = False
 
                 async def _typing_pulse() -> None:
                     while not _stop_step_bg.is_set():
@@ -2793,132 +2821,11 @@ class SlavikUserbot:
                         except Exception:
                             break
 
-                async def _live_ack_watchdog() -> None:
-                    nonlocal _live_ack_sent_text, _ack_sending
-                    if (
-                        not int(chat.get("allow_progress_updates", 1))
-                        or trigger_kind in ("context_ai", "spontaneous")
-                        or _has_explicit_cu
-                        or _has_direct_delivery
-                        or not _has_work_tool
-                        or tctx.progress_sent_in_turn
-                        or tctx.sent_media_in_turn
-                        or tctx.sent_texts_in_turn
-                        or tctx.sent_voice_in_turn
-                        or tctx.replied_in_turn
-                        or tctx.art_jobs_spawned_in_turn > 0
-                    ):
-                        return
-                    elapsed_now = time.monotonic() - turn_t0
-                    _is_heavy_now = bool(_step_fns.intersection(self._HEAVY_PROGRESS_TOOLS))
-                    _target_s = self._WATCHDOG_HEAVY_DELAY_SEC if _is_heavy_now else self._WATCHDOG_WORK_DELAY_SEC
-                    _min_step1 = min(0.5, _target_s)
-                    wait_s = max(_min_step1, _target_s - elapsed_now) if step >= 1 else _target_s
-                    try:
-                        await asyncio.wait_for(_stop_step_bg.wait(), timeout=wait_s)
-                        return  # Tool batch finished quickly — no ack needed!
-                    except asyncio.TimeoutError:
-                        pass
-                    if (
-                        _stop_step_bg.is_set()
-                        or tctx.progress_sent_in_turn
-                        or tctx.sent_media_in_turn
-                        or tctx.sent_texts_in_turn
-                        or tctx.sent_voice_in_turn
-                        or tctx.replied_in_turn
-                        or tctx.art_jobs_spawned_in_turn > 0
-                    ):
-                        return
-                    # Claim progress slot synchronously before awaiting Slavik's LLM so nothing else double-sends
-                    tctx.progress_sent_in_turn = True
-                    try:
-                        _recent_snip = "\n".join(
-                            f"{m.get('sender_name', '?')}: {(m.get('text') or '')[:100]}"
-                            for m in (recent[-4:] if isinstance(recent, list) else [])
-                            if (m.get("text") or "").strip()
-                        )
-                        _p_id = str(persona.get("id") or "slavik")
-                        ack_txt = await self._generate_live_progress_ack(
-                            trigger_text=trigger_text,
-                            sender_name=sender_name,
-                            recent_snip=_recent_snip,
-                            tools_running=sorted(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS)),
-                            chat_model=model,
-                            persona_name=str(persona.get("name") or self.settings.bot_name),
-                            persona_style=(str(persona.get("system_prompt") or "")[:260] if _p_id != "slavik" else ""),
-                        )
-                        if not ack_txt or _stop_step_bg.is_set():
-                            return
-                        _ack_sending = True
-                        sent_ack = await self.sender.send_burst(
-                            self.client,
-                            chat_id,
-                            ack_txt,
-                            reply_to=msg_id,
-                            burst_enabled=False,
-                            max_burst=1,
-                            human_typos=bool(chat.get("human_typos", 0)),
-                            chat_username=str(chat.get("username") or ""),
-                            auto_collapse=False,
-                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                            thread_id=thread_id,
-                            return_receipts=True,
-                        )
-                        norm_ack = [
-                            rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": ack_txt}
-                            for rc in (sent_ack or [])
-                        ]
-                        if norm_ack:
-                            _live_ack_sent_text = ack_txt
-                            tctx.progress_texts_in_turn.append(ack_txt)
-                            for sr in norm_ack:
-                                if sr.get("msg_id"):
-                                    await self.db.save_message(
-                                        chat_id=chat_id,
-                                        msg_id=int(sr["msg_id"]),
-                                        sender_id=self.me.id if self.me else 0,
-                                        sender_name=self.settings.bot_name,
-                                        sender_username=(getattr(self.me, "username", "") or "") if self.me else "",
-                                        reply_to_msg_id=msg_id,
-                                        text=str(sr.get("clean_text") or sr.get("text") or ack_txt),
-                                        is_bot=True,
-                                        thread_id=thread_id,
-                                        max_keep=self.settings.max_stored_msgs_per_chat,
-                                    )
-                            if self.quotas is not None and hasattr(self.quotas, "record_extra_outgoing"):
-                                try:
-                                    await self.quotas.record_extra_outgoing(chat_id, delta_msg=1)
-                                except Exception:
-                                    pass
-                            emit_event(
-                                "chat_update",
-                                chat_id=chat_id,
-                                user_id=sender_id,
-                                msg_id=msg_id,
-                                turn_id=turn_id,
-                                ok=True,
-                                data={"preview": ack_txt[:120], "count": len(tctx.progress_texts_in_turn), "source": "live_progress_ack"},
-                            )
-                            trace_steps.append({
-                                "step": step + 1,
-                                "tool": "live_progress_ack",
-                                "args": ",".join(sorted(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS))),
-                                "out": ack_txt[:120],
-                                "ms": int((time.monotonic() - turn_t0) * 1000),
-                                "ok": True,
-                                "out_len": len(ack_txt),
-                            })
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as ae:
-                        log.debug("Live progress ack send failed: %s", ae)
-                    finally:
-                        _ack_sending = False
-                        if not _live_ack_sent_text:
-                            tctx.progress_sent_in_turn = False
-
-                _bg_typing_task = asyncio.create_task(_typing_pulse()) if (self.client and self.connected) else None
-                _bg_ack_task = asyncio.create_task(_live_ack_watchdog()) if (self.client and self.connected and _has_work_tool) else None
+                _bg_typing_task = (
+                    asyncio.create_task(_typing_pulse())
+                    if (self.client and self.connected and _has_remaining_work)
+                    else None
+                )
 
                 try:
                     idx_p = 0
@@ -2927,10 +2834,18 @@ class SlavikUserbot:
                             idx_p += 1
                             continue
                         if prepared_calls[idx_p]["read_only"]:
+                            # Gather contiguous read-only calls, skipping already-executed priority chat_update slots!
+                            batch_idxs: list[int] = []
                             j = idx_p
-                            while j < len(prepared_calls) and (j not in _result_by_idx) and prepared_calls[j]["read_only"]:
-                                j += 1
-                            batch_idxs = list(range(idx_p, j))
+                            while j < len(prepared_calls):
+                                if j in _result_by_idx:
+                                    j += 1
+                                    continue
+                                if prepared_calls[j]["read_only"]:
+                                    batch_idxs.append(j)
+                                    j += 1
+                                else:
+                                    break
                             batch = [prepared_calls[k] for k in batch_idxs]
                             if len(batch) >= 2:
                                 uniq_items: list[dict[str, Any]] = []
@@ -2973,22 +2888,6 @@ class SlavikUserbot:
                             await _bg_typing_task
                         except (asyncio.CancelledError, Exception):
                             pass
-                    if _bg_ack_task is not None:
-                        if _ack_sending:
-                            try:
-                                await asyncio.wait_for(_bg_ack_task, timeout=2.0)
-                            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                                _bg_ack_task.cancel()
-                                try:
-                                    await _bg_ack_task
-                                except (asyncio.CancelledError, Exception):
-                                    pass
-                        else:
-                            _bg_ack_task.cancel()
-                            try:
-                                await _bg_ack_task
-                            except (asyncio.CancelledError, Exception):
-                                pass
 
                 executed_results: list[tuple[dict[str, Any], str, str, int, bool]] = [
                     _result_by_idx[k] for k in range(len(prepared_calls))
@@ -3049,8 +2948,6 @@ class SlavikUserbot:
                         )
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
-                        if _live_ack_sent_text:
-                            out_s = out_s + f"\n[статус: ты уже коротко отписал в чат «{_live_ack_sent_text}» — chat_update больше не дублируй, доделай задачу и дай итог]"
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -3429,111 +3326,12 @@ class SlavikUserbot:
             out_segs.append(p.strip())
         return " || ".join(out_segs) if out_segs else s
 
-    _WATCHDOG_HEAVY_DELAY_SEC = 2.5
-    _WATCHDOG_WORK_DELAY_SEC = 4.5
-
+    # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).
     _HEAVY_PROGRESS_TOOLS = frozenset({
-        "python_repl", "web_research", "web_crawl", "web_map",
+        "python_repl", "web_crawl", "web_map",
         "find_chat_references", "video_to_meme", "generate_sticker_set",
         "get_chat_digest", "chat_ant_search", "chat_inspect_image", "web_inspect_image",
     })
-
-    _WATCHDOG_WORK_TOOLS = frozenset({
-        "python_repl", "get_chat_digest", "chat_ant_search", "find_chat_references",
-        "video_to_meme", "web_crawl", "web_map", "generate_sticker_set",
-        "chat_inspect_image", "web_inspect_image", "web_search", "web_extract",
-        "web_digest_link", "pinterest", "web_image_search", "chat_search",
-        "count_mentions", "hybrid_search",
-    })
-
-    _TOOL_ACTIVITY_HINTS = {
-        "python_repl": "считаешь/собираешь графику или код",
-        "get_chat_digest": "собираешь сводку по истории чата",
-        "chat_ant_search": "ищешь эпизод по смыслу в истории чата",
-        "chat_search": "прочёсываешь архив чата",
-        "count_mentions": "подсчитываешь упоминания по истории чата",
-        "hybrid_search": "ищешь по архиву и памяти чата",
-        "find_chat_references": "ищешь нужный референс в чате и стикерпаках",
-        "chat_inspect_image": "рассматриваешь картинку или анимацию глазами",
-        "web_inspect_image": "проверяешь найденную картинку глазами",
-        "video_to_meme": "нарезаешь видео в мем/гифку",
-        "generate_sticker_set": "собираешь сет стикеров",
-        "web_search": "ищешь свежие факты в интернете",
-        "web_extract": "читаешь источник по ссылке",
-        "web_crawl": "изучаешь страницы сайта",
-        "web_map": "разбираешь структуру сайта",
-        "web_digest_link": "разбираешь ссылку",
-        "pinterest": "подбираешь референсы в Pinterest",
-        "web_image_search": "ищешь картинку в интернете",
-    }
-
-    async def _generate_live_progress_ack(
-        self,
-        *,
-        trigger_text: str,
-        sender_name: str = "",
-        recent_snip: str = "",
-        tools_running: list[str],
-        chat_model: str,
-        persona_name: str = "Славик",
-        persona_style: str = "",
-    ) -> str:
-        """Generate ONE short, 100% live contextual heads-up written by Slavik's own AI model
-        (4–9 words, zero scripted templates, zero jargon) when a long task is running and Slavik
-        hasn't posted a chat_update yet."""
-        act_hints = [self._TOOL_ACTIVITY_HINTS[t] for t in tools_running if t in self._TOOL_ACTIVITY_HINTS]
-        act_str = ", ".join(act_hints[:2]) or "разбираешь задачу"
-        ctx_block = f"Последние реплики чата:\n{recent_snip}\n\n" if recent_snip else ""
-        who = f" ({sender_name})" if sender_name else ""
-        style_line = (
-            f"Ты — {persona_name}. Стиль: {persona_style.strip()}"
-            if persona_style.strip()
-            else "Ты — Славик, живой парень-практик в Telegram-чате (свой, прямой, с лёгкой иронией, без канцелярита и ассистентских штампов)."
-        )
-        prompt = (
-            f"{style_line}\n"
-            f"{ctx_block}"
-            f"Сейчас тебе{who} написали: «{(trigger_text or '')[:220]}»\n"
-            f"Ты уже ушёл делать задачу: {act_str}.\n"
-            "Напиши ОДНУ короткую естественную реплику (4–9 слов) прямо в чат, чтобы человек видел, что ты в деле.\n"
-            "Строго: с Заглавной буквы, БЕЗ точки в конце, БЕЗ `!`, БЕЗ `...`, БЕЗ кавычек, БЕЗ эмодзи, "
-            "БЕЗ «Принял / Выполняю», БЕЗ тех-слов (python, tool, api, скрипт, база, код). Выдай только саму фразу."
-        )
-        try:
-            r = await asyncio.wait_for(
-                self.llm.chat_complete(
-                    [{"role": "user", "content": prompt}],
-                    model=chat_model,
-                    temperature=0.9,
-                    reasoning_effort="none",
-                    max_tokens=160,
-                    session_key="live_ack",
-                    allow_fallback=True,
-                ),
-                timeout=6.5,
-            )
-            raw_content = (r.get("content") or "").strip()
-            lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
-            txt = lines[0] if lines else ""
-            txt = normalize_owner_name(strip_quote_tags(txt))
-            txt = txt.strip("«»\"'`").rstrip(".!…").strip()
-            txt = self._polish_slavik_voice(txt)
-            # Reject empty, overly long, or leaked tool names (never fall back to a hardcoded script string!)
-            if not txt or len(txt) < 6 or len(txt) > 130:
-                return ""
-            low = txt.lower()
-            if any(
-                bad in low
-                for bad in (
-                    "python_repl", "chat_update", "web_search", "chat_search",
-                    "get_chat_digest", "chat_ant_search", "find_chat_references",
-                )
-            ) or re.search(r"\b(?:tool|api)\b", low):
-                return ""
-            return txt
-        except Exception as e:
-            log.debug("Live progress ack LLM skipped: %s", e)
-            return ""
 
     @classmethod
     def _build_step_turn_meta(

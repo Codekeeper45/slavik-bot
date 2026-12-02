@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -43,9 +44,26 @@ def fish_voice_label(voice_id: str) -> str:
 class FishVoiceCatalog:
     """Async Fish Audio voice discovery & selection (s2.1-pro-free)."""
 
+    _MAX_CACHE = 256
+    _TTL_SEC = 180.0
+
     def __init__(self, api_key: str):
         self.api_key = (api_key or "").strip()
-        self._cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._cache: OrderedDict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._http: Optional[httpx.AsyncClient] = None
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=15.0)
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+        self._http = None
 
     @property
     def available(self) -> bool:
@@ -61,14 +79,13 @@ class FishVoiceCatalog:
             params["title"] = query
         if language:
             params["language"] = language
-        async with httpx.AsyncClient(timeout=15.0) as hc:
-            r = await hc.get(
-                "https://api.fish.audio/model",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                params=params,
-            )
-            r.raise_for_status()
-            items = r.json().get("items") or []
+        r = await self._client().get(
+            "https://api.fish.audio/model",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            params=params,
+        )
+        r.raise_for_status()
+        items = r.json().get("items") or []
         out: list[dict[str, Any]] = []
         for it in items[:limit]:
             vid = str(it.get("_id") or it.get("id") or "").strip()
@@ -87,7 +104,7 @@ class FishVoiceCatalog:
     async def search(self, query: str = "", language: str = "ru", limit: int = 8) -> list[dict[str, Any]]:
         if not self.api_key:
             return []
-        q_raw = (query or "").strip()
+        q_raw = (query or "").strip()[:120]
         if q_raw.lower() in ("все", "all", "список", "list", "топ", "top", "популярные"):
             q_raw = ""
         lang_clean = (language or "").strip().lower()
@@ -97,11 +114,13 @@ class FishVoiceCatalog:
         cache_key = (q_raw.lower(), lang_clean, lim)
         now = time.monotonic()
         cached = self._cache.get(cache_key)
-        if cached and (now - cached[0]) < 180.0:
+        if cached and (now - cached[0]) < self._TTL_SEC:
+            self._cache.move_to_end(cache_key)
             return list(cached[1])
 
         hits: list[dict[str, Any]] = []
         seen: set[str] = set()
+        had_error = False
         try:
             primary = await self._fetch(q_raw, lang_clean, lim)
             for h in primary:
@@ -109,9 +128,12 @@ class FishVoiceCatalog:
                     seen.add(h["voice_id"])
                     hits.append(h)
         except Exception as e:
+            had_error = True
             log.warning("Fish Audio search primary error (q=%r, lang=%r): %s", q_raw, lang_clean, e)
 
-        # If a specific character/artist/voice query returned few Russian hits, automatically widen to global catalog!
+        # If a specific character/artist/voice query returned few language-filtered hits, widen to global catalog
+        # and re-rank merged hits by popularity (with a mild preference for the requested language, never letting
+        # a 5-use clone outrank a 50k-use voice!).
         if q_raw and lang_clean and len(hits) < min(3, lim):
             try:
                 wider = await self._fetch(q_raw, "", lim)
@@ -120,8 +142,19 @@ class FishVoiceCatalog:
                         seen.add(h["voice_id"])
                         hits.append(h)
             except Exception as e:
+                had_error = True
                 log.debug("Fish Audio search global fallback error (q=%r): %s", q_raw, e)
+            if len(hits) > 1:
+                hits.sort(
+                    key=lambda h: float(h.get("uses") or 0) * (1.5 if lang_clean in [str(x).lower() for x in (h.get("languages") or [])] else 1.0),
+                    reverse=True,
+                )
 
         result = hits[:lim]
-        self._cache[cache_key] = (now, result)
+        # NEVER poison the cache with an empty list caused by a transient network/API error!
+        if result or not had_error:
+            self._cache[cache_key] = (now, result)
+            self._cache.move_to_end(cache_key)
+            while len(self._cache) > self._MAX_CACHE:
+                self._cache.popitem(last=False)
         return result
