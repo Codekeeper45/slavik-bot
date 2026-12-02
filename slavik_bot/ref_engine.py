@@ -218,17 +218,48 @@ def _ru_stem(word: str) -> str:
     return w
 
 
+def _extract_json_array(raw_text: Any) -> list[dict[str, Any]]:
+    """Robustly extract the last valid JSON list of dicts from Vision output (immune to '[1]..[N]' tile prose!)."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return []
+    # Strip markdown code fences if present
+    s = re.sub(r"```(?:json)?\s*([\s\S]*?)```", r"\1", s, flags=re.I)
+    dec = json.JSONDecoder()
+    best: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        pos = s.find("[", idx)
+        if pos < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(s, pos)
+            if isinstance(obj, list):
+                dicts = [x for x in obj if isinstance(x, dict)]
+                if dicts or not best:
+                    best = dicts
+            idx = end
+        except Exception:
+            idx = pos + 1
+    return best
+
+
 def _entity_name_matches_query(name: str, q_words: list[str], qnorm: str) -> bool:
     nn = _norm_txt(name)
     if not nn:
         return False
-    if nn in qnorm:
+    # Exact token / phrase match with word boundaries (never substring-collide "кот" in "который"!)
+    if re.search(rf"(?<![a-zа-яё0-9]){re.escape(nn)}(?![a-zа-яё0-9])", qnorm):
         return True
     parts = nn.split()
     if len(parts) == 1:
-        st = _ru_stem(parts[0])
-        if len(st) >= 2:
-            return any(qw.startswith(st) and abs(len(qw) - len(parts[0])) <= 3 for qw in q_words)
+        p0 = parts[0]
+        if len(p0) <= 3:
+            # For very short names (<=3 chars), only match exact token or 1-letter inflection on >=3-char root
+            return any(qw == p0 for qw in q_words)
+        st = _ru_stem(p0)
+        if len(st) >= 3:
+            return any(qw.startswith(st) and abs(len(qw) - len(p0)) <= 3 for qw in q_words)
     return False
 
 
@@ -479,22 +510,23 @@ class RefEngine:
 
         if namespace == "canon_vs_fanart" and not required_on_image_text:
             rubric_lines = [
-                "Ты — СТРОГИЙ визуальный эксперт-классификатор КАНОН vs ФАНАРТ/ПАРОДИЯ. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
-                "Оценивай КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (одежда, волосы, форма тела, цвета, стиль, фон) — НИКОГДА не верь подписям вслепую!",
-                "- Ставь EXACT_MATCH ТОЛЬКО если на картинке чистый КАНОНИЧНЫЙ / ОРИГИНАЛЬНЫЙ образ целевого персонажа (портрет, стикер, спрайт, кадр с каноничной внешностью и узнаваемыми чертами).",
-                "- Ставь FANART_OR_GENDERBEND если это ФАНАРТ, пародия, AU-переодевание, мем-переделка (напр. Among Us, Countryballs, другой пол/вид/костюм), шумный сюжетный комикс или посторонняя стилизация, искажающая каноничную внешность.",
+                "Ты — объективный визуальный эксперт-инспектор референсов. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
+                "Оценивай КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (одежда, волосы, форма тела, цвета, стиль, фон) — НИКОГДА не верь подписям вслепую и не выдумывай неизвестный тебе канон!",
+                "- Ставь EXACT_MATCH если это чистый самостоятельный образ/портрет/стикер/спрайт целевого персонажа, совпадающий с указанными визуальными признаками (если они заданы).",
+                "- Ставь FANART_OR_GENDERBEND если это очевидный фанарт, пародия, AU-переодевание, мем-переделка/костюм другого фандома, кроссовер или шумная сюжетная сцена/комикс, искажающая базовый облик персонажа.",
                 "- Ставь WRONG_CHARACTER если на картинке вообще другой персонаж, скриншот текста/кода, случайный смайл или предмет не по теме.",
-                "В поле style_note кратко и конкретно опиши ВНЕШНОСТЬ на пикселях (что реально нарисовано: одежда, цвета, вид, и почему это канон или фанарт/мем).",
+                "В поле style_note кратко и конкретно опиши ФАКТИЧЕСКУЮ ВНЕШНОСТЬ на пикселях (что реально нарисовано: одежда, цвета, вид, формат, почему это чистый образ или фанарт/мем).",
             ]
         else:
             rubric_lines = [
                 "Ты — СТРОГИЙ визуальный судья-верификатор. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
                 "Проверяй КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (НИКОГДА не додумывай то, чего нет на изображении!).",
-                "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал со стрима/колобок/рисованная/аниме-хуманизация, поза, детали)!",
-                "КРИТИЧЕСКОЕ ПРАВИЛО РАЗНЫХ СТИЛЕЙ: один и тот же персонаж сообщества часто существует в НЕСКОЛЬКИХ стилях одновременно (например, оригинальный кадр со стрима / колобок-маскот / скриншот с табличкой имени И аниме-хуманизация / чиби-арт). НИКОГДА не бракуй тайл как WRONG_CHARACTER только из-за другого стиля рисовки (колобок vs аниме), если на самих пикселях есть целевой текст и имя/табличка/персонаж подходит! Ставь WRONG_CHARACTER только если на картинке явно ДРУГОЙ посторонний персонаж.",
+                "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал/маскот/рисованная версия/хуманизация, поза, детали)!",
+                "КРИТИЧЕСКОЕ ПРАВИЛО РАЗНЫХ СТИЛЕЙ: один и тот же персонаж часто существует в НЕСКОЛЬКИХ стилях одновременно (оригинальный спрайт/маскот/кадр И хуманизация/чиби-арт). НИКОГДА не бракуй тайл как WRONG_CHARACTER только из-за другого стиля рисовки, если на пикселях есть целевой текст и персонаж/признаки подходят! Ставь WRONG_CHARACTER только если на картинке явно ДРУГОЙ посторонний персонаж.",
             ]
         if target_character:
-            rubric_lines.append(f"ЦЕЛЕВОЙ ПЕРСОНАЖ / ОБЪЕКТ: {target_character} (namespace={namespace or 'any'}).")
+            ns_sfx = f" (namespace={namespace})" if namespace and namespace != "canon_vs_fanart" else ""
+            rubric_lines.append(f"ЦЕЛЕВОЙ ПЕРСОНАЖ / ОБЪЕКТ: {target_character}{ns_sfx}.")
         if must_have:
             rubric_lines.append(f"ОБЯЗАТЕЛЬНЫЕ ВИЗУАЛЬНЫЕ ПРИЗНАКИ (must_have): {must_have}")
         if not_to_confuse_with:
@@ -504,10 +536,10 @@ class RefEngine:
                 f"ОБЯЗАТЕЛЬНЫЙ ТЕКСТ, НАПИСАННЫЙ ПРЯМО НА САМОЙ КАРТИНКЕ (на пикселях, НЕ в подписи Telegram!): «{required_on_image_text}»."
             )
             rubric_lines.append(
-                "Допускаются мелкие отличия пунктуации или пропуск одного вводного слова вроде «привет», если ключевая фраза ДОСЛОВНО есть на пикселях (например «Я Зая, но можно просто Зайка» ≈ «привет я зая но можно просто зайка»)."
+                "Допускаются мелкие отличия пунктуации или пропуск вводного приветствия, если ключевая фраза ДОСЛОВНО присутствует на пикселях."
             )
             rubric_lines.append(
-                "Если текста на самих пикселях тайла НЕТ (даже если в метаданных/подписи поста он был) — ставь CAPTION_ONLY_TRAP! Если на картинке ДРУГАЯ фраза (напр. «Привет всем, я Зая!») — ставь WRONG_TEXT!"
+                "Если текста на самих пикселях тайла НЕТ (даже если он был в подписи поста) — ставь CAPTION_ONLY_TRAP! Если на картинке ДРУГАЯ фраза — ставь WRONG_TEXT!"
             )
         rubric_lines.append(
             'Верни СТРОГО валидный JSON-массив: [{"tile": 1, "verdict": "EXACT_MATCH"|"WRONG_TEXT"|"WRONG_CHARACTER"|"FANART_OR_GENDERBEND"|"CAPTION_ONLY_TRAP"|"NOT_FOUND", '
@@ -523,14 +555,7 @@ class RefEngine:
                 prompt=prompt,
                 model=model,
             )
-            m = re.search(r"\[[\s\S]*\]", str(raw_ans or ""))
-            if m:
-                try:
-                    parsed = json.loads(m.group(0))
-                    if isinstance(parsed, list):
-                        verdicts = [v for v in parsed if isinstance(v, dict)]
-                except Exception:
-                    verdicts = []
+            verdicts = _extract_json_array(raw_ans)
         else:
             # Offline/unit-test deterministic OCR fallback when no LLM attached
             for num in valid_nums:
@@ -931,7 +956,7 @@ class RefEngine:
         try:
             if self.db is not None and self.db.conn is not None:
                 cur_s = await self.db.conn.execute(
-                    "SELECT pack_short, pack_title, COUNT(*) AS cnt FROM stickers WHERE pack_short != '' GROUP BY pack_short"
+                    "SELECT pack_short, pack_title, COUNT(*) AS cnt FROM stickers WHERE approved = 1 AND pack_short != '' GROUP BY pack_short"
                 )
                 for sr in await cur_s.fetchall():
                     _register(str(sr["pack_short"]), title=str(sr["pack_title"] or sr["pack_short"]),
@@ -1196,7 +1221,8 @@ class RefEngine:
             if art_pipeline is not None:
                 try:
                     vhits = await art_pipeline.find_chat_visual_refs(
-                        client, cid, q or on_txt, media_kind="all", limit=4, download=False, min_prob=0.30
+                        client, cid, q or on_txt, media_kind="all", limit=4, download=False, min_prob=0.30,
+                        include_self_generated=True, ref_type="any",
                     )
                     for h in vhits:
                         mid_h = int(h.get("msg_id") or 0)
@@ -1221,7 +1247,7 @@ class RefEngine:
                         phrases_to_try.append(" ".join(on_w))
                     for sp in phrases_to_try:
                         async for m in client.iter_messages(cid, search=sp, limit=12):
-                            if m and m.media and not getattr(m, "out", False) and int(m.id) not in seen_mids:
+                            if m and m.media and int(m.id) not in seen_mids:
                                 seen_mids.add(int(m.id))
                                 cand_msgs.append((int(m.id), str(getattr(m, "raw_text", "") or "")[:200]))
                                 if len(cand_msgs) >= 6:
@@ -1322,39 +1348,35 @@ class RefEngine:
                     ans = await self.llm.vision_describe(
                         sheet_bytes, mime_type="image/jpeg", prompt=sprompt, model=vision_model
                     )
-                m = re.search(r"\[[\s\S]*\]", str(ans or ""))
-                if not m:
+                arr = _extract_json_array(ans)
+                if not arr:
                     return []
-                try:
-                    arr = json.loads(m.group(0))
-                except Exception:
-                    return []
+                valid_set = set(valid_nums)
                 out_b: list[dict[str, Any]] = []
-                if isinstance(arr, list):
-                    for item in arr:
-                        if not isinstance(item, dict):
-                            continue
-                        tnum = _parse_tile_num(item.get("tile"))
-                        if 1 <= tnum <= len(valid_batch):
-                            st_m = valid_batch[tnum - 1]
-                            vtxt = str(item.get("visible_text") or "").strip()
-                            snote = str(item.get("style_note") or "").strip()
-                            strength = str(item.get("match_strength") or "close").strip().lower()
-                            out_b.append({
-                                "source_kind": "sticker_pack",
-                                "pack_short": st_m["pack_short"],
-                                "pack_title": st_m.get("pack_title", st_m["pack_short"]),
-                                "sticker_index": int(st_m["index"]),
-                                "doc_id": int(st_m["doc_id"]),
-                                "abs_path": st_m.get("abs_path", ""),
-                                "filename": st_m.get("filename", ""),
-                                "label": f"pack:{st_m['pack_short']} #{st_m['index']} (doc_id={st_m['doc_id']})",
-                                "visible_text_hint": vtxt,
-                                "style_note_hint": snote,
-                                "match_strength": strength,
-                                "ocr_text": vtxt,
-                                "bytes": st_m["_bytes"],
-                            })
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    tnum = _parse_tile_num(item.get("tile"))
+                    if tnum in valid_set and 1 <= tnum <= len(valid_batch):
+                        st_m = valid_batch[tnum - 1]
+                        vtxt = str(item.get("visible_text") or "").strip()
+                        snote = str(item.get("style_note") or "").strip()
+                        strength = str(item.get("match_strength") or "close").strip().lower()
+                        out_b.append({
+                            "source_kind": "sticker_pack",
+                            "pack_short": st_m["pack_short"],
+                            "pack_title": st_m.get("pack_title", st_m["pack_short"]),
+                            "sticker_index": int(st_m["index"]),
+                            "doc_id": int(st_m["doc_id"]),
+                            "abs_path": st_m.get("abs_path", ""),
+                            "filename": st_m.get("filename", ""),
+                            "label": f"pack:{st_m['pack_short']} #{st_m['index']} (doc_id={st_m['doc_id']})",
+                            "visible_text_hint": vtxt,
+                            "style_note_hint": snote,
+                            "match_strength": strength,
+                            "ocr_text": vtxt,
+                            "bytes": st_m["_bytes"],
+                        })
                 return out_b
 
             sheet_results = await asyncio.gather(
@@ -1416,7 +1438,9 @@ class RefEngine:
             photo_cands.sort(key=lambda c: -_text_overlap_ratio(on_txt, str(c.get("caption_text") or "")))
         finalists: list[dict[str, Any]] = []
         seen_hashes: set[str] = set()
-        for cand in sheet_hits[:6] + photo_cands[:2]:
+        # Dynamically fill all 8 tile slots: prioritize up to 6 stickers + 2 photos, then backfill from remaining pool!
+        pool_ordered = sheet_hits[:6] + photo_cands[:2] + sheet_hits[6:8] + photo_cands[2:8]
+        for cand in pool_ordered:
             raw = cand.get("bytes") or b""
             if not raw:
                 continue

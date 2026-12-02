@@ -64,7 +64,7 @@ from .media_utils import (
     sniff_image_mime,
 )
 from .diagnostics import parse_natural_when
-from .fish_voice import CURATED_FISH_VOICES, DEFAULT_FISH_VOICE_ID, FishVoiceCatalog, fish_voice_label, is_fish_voice_id
+from .fish_voice import DEFAULT_FISH_VOICE_ID, FishVoiceCatalog, fish_voice_label, is_fish_voice_id
 from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, search_gemini_voices
 from .link_digest import digest_link
 from .llm import LLMClient, UNSAFE_IMAGE_DOMAINS, is_nsfw_prompt, is_unsafe_web_query_or_url
@@ -262,24 +262,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: нарисовать/отредактировать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP). Фон (1/ход). "
-                "РЕФЫ: для новой сцены ищи ЧИСТЫЕ оригиналы/каноны (2+ персонажа → find_chat_references(queries=['Имя1','Имя2']) или web_search+pinterest по отдельности), "
-                "НЕ бери свой прошлый сюжетный арт как реф новой сцены (свой арт бери ТОЛЬКО при edit_mode=true для его правки!). "
-                "Всегда читай, что на рефе (при сомнении — chat_inspect_image/web_inspect_image), и в ref_notes чётко пиши, что брать с рефа, а какой фон/сюжет игнорировать."
+                "КОГДА: нарисовать или отредактировать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP). Фон (1/ход). "
+                "Передавай рефы (ref_media_ids/ref_msg_ids/ref_urls/participant_names) и ref_notes (что брать с каждого рефа, а что игнорировать); "
+                "для правки существующей картинки ставь edit_mode=true."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Детальный визуальный промпт: новая уникальная сцена, персонажи, стиль, композиция."},
-                    "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, если просят СТИКЕР.", "default": False},
+                    "prompt": {"type": "string", "description": "Визуальный промпт: сцена, персонажи, стиль, композиция."},
+                    "as_sticker": {"type": "boolean", "description": "true для стикера 512x512 WebP.", "default": False},
                     "sticker_emoji": {"type": "string", "description": "Эмодзи стикера ('😎')."},
-                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для реальных аватарок."},
-                    "include_sender_avatar": {"type": "boolean", "description": "Взять аватар автора запроса."},
-                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id с фото/стикерами-рефами (или базовой картинкой при edit_mode=true)."},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id оригинала из Медиа-сейфа (НЕ путать с #msg_id!)."},
-                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 проверенных URL картинок (напр. i.pinimg.com)."},
-                    "ref_notes": {"type": "string", "description": "Точная инструкция: какого персонажа и какие детали брать с каждого рефа, а что игнорировать (или что править)."},
-                    "edit_mode": {"type": "boolean", "description": "true = правка/доработка существующей картинки (вкл. свой арт по реплаю); false = новая сцена.", "default": False},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для аватарок."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Взять аватар автора."},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id с фото/стикерами-рефами."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id из Медиа-сейфа (НЕ #msg_id)."},
+                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "Проверенные URL картинок-рефов."},
+                    "ref_notes": {"type": "string", "description": "Что именно брать с каждого рефа, а что отбросить (или что править)."},
+                    "edit_mode": {"type": "boolean", "description": "true = правка базовой картинки; false = новая сцена.", "default": False},
                 },
                 "required": ["prompt"],
             },
@@ -290,21 +289,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "КОГДА: просят набор/сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
-                "Собери чистые оригинальные рефы заранее (find_chat_references / web_search + pinterest → ref_urls), без прошлых сюжетных артов. custom_pack_title='' по умолчанию."
+                "КОГДА: просят набор из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
+                "Передавай рефы заранее; custom_pack_title='' по умолчанию."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Внешность персонажей, мемы, единый стиль и тема сета."},
+                    "prompt": {"type": "string", "description": "Персонажи, стиль и тема сета."},
                     "count": {"type": "integer", "enum": [4, 6], "default": 4},
-                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Эмоции/сцены для каждого стикера."},
+                    "emotions": {"type": "array", "items": {"type": "string"}},
                     "participant_names": {"type": "array", "items": {"type": "string"}},
                     "include_sender_avatar": {"type": "boolean", "default": False},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "custom_pack_title": {"type": "string", "description": "Пусто = в основной пак Славика. Задавать ТОЛЬКО если явно просят новый отдельный пак."},
+                    "custom_pack_title": {"type": "string", "description": "Пусто = основной пак Славика; имя — только если просят новый пак."},
                 },
                 "required": ["prompt"],
             },
@@ -315,29 +314,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "find_chat_references",
             "description": (
-                "КОГДА: нужны чистые визуальные рефы ИЗ ЭТОГО ЧАТА и стикерпаков по имени И по внешности (вся история + транслит). "
-                "Для 2+ персонажей ищи каждого отдельно через queries=['Имя1','Имя2']; передай appearance (внешность с вики/чата) и verify_canon=true, "
-                "чтобы глазами отличить КАНОН от фанарта/пародии/AU. По умолчанию исключает свои старые генерации Славика."
+                "КОГДА: найти визуальные рефы ИЗ ЭТОГО ЧАТА и стикерпаков по имени и/или внешности (вся история + транслит). "
+                "Для нескольких персонажей передавай queries=['Имя1','Имя2'] (или отдельные вызовы с appearance); verify_canon=true осматривает кандидатов глазами на контакт-листе."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Имя одного персонажа/мема или описание рефа."},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 отдельных запросов (по 1 на персонажа) в параллель."},
-                    "appearance": {"type": "string", "description": "Ключевая внешность персонажа (одежда, волосы, цвета, вид) — ищет по внешности и отличает канон от фанарта."},
-                    "verify_canon": {"type": "boolean", "description": "true = проверить топ-кандидатов глазами на контакт-листе и пометить КАНОН vs ФАНАРТ/ПАРОДИЯ.", "default": False},
-                    "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск по фото и пакам)."},
+                    "query": {"type": "string", "description": "Имя персонажа/мема или описание рефа."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 отдельных запросов в параллель."},
+                    "appearance": {"type": "string", "description": "Ключевая внешность одного персонажа (одежда, волосы, цвета, вид)."},
+                    "verify_canon": {"type": "boolean", "description": "true = осмотреть топ-кандидатов глазами на контакт-листе.", "default": False},
+                    "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
-                    "ref_type": {"type": "string", "enum": ["canon", "fanart", "any"], "description": "canon (по умолч.), fanart (фанарты/пародии/мемы), any.", "default": "canon"},
+                    "ref_type": {"type": "string", "enum": ["any", "canon", "fanart"], "description": "any (по умолч.), canon или fanart.", "default": "any"},
                     "sender": {"type": "string"},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
-                    "pack_names": {"type": "array", "items": {"type": "string"}, "description": "short_name стикерпаков (опц.)."},
+                    "pack_names": {"type": "array", "items": {"type": "string"}},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
-                    "prefer_canon": {"type": "boolean", "description": "true = официальный канон вместо локального чат-образа.", "default": False},
-                    "include_self_generated": {"type": "boolean", "description": "true ТОЛЬКО если нужно найти свой прошлый арт для правки.", "default": False},
+                    "prefer_canon": {"type": "boolean", "default": False},
+                    "include_self_generated": {"type": "boolean", "description": "true (по умолч., помечает прошлые арты); false = только не-сгенерированные.", "default": True},
                     "limit": {"type": "integer", "default": 6},
                 },
-                "required": ["query"],
             },
         },
     },
@@ -346,23 +343,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "КОГДА: просят ГС/войс, озвучить текст, спеть песню или говорить конкретным голосом/персонажем. "
-                "КАК УСТРОЕН: основной движок — Fish Audio (s2.1-pro-free, бесплатно, тысячи голосов персонажей/артистов/дикторов; резерв — Gemini TTS). "
-                "Если просят конкретный голос («голосом Шамана / Жириновского / Миты / женским / басом») — СНАЧАЛА найди его 32-hex voice_id через voice_settings(action='search', query=...) и передай сюда (или передай имя — автопоиск найдёт). "
-                "Перед пением реальной песни найди текст через web_search. Теги в text: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]. Не дублируй текстом."
+                "КОГДА: просят ГС/войс, озвучить текст, спеть или говорить конкретным голосом. "
+                "Движок: Fish Audio (s2.1-pro-free; резерв — Gemini TTS). Для нужного голоса найди 32-hex voice_id через voice_settings(action='search') (или передай имя). "
+                "Перед пением реальной песни найди текст через web_search. Теги в text: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Живая речь/строки песни без markdown и ||; инлайн-теги [chuckle], [laugh], [whisper], [singing] работают нативно."},
-                    "voice_id": {"type": "string", "description": "32-hex ID голоса Fish Audio из voice_settings(action='search'), либо имя/описание ('Шаман', 'женский') для автопоиска. Пусто = дефолт чата."},
+                    "text": {"type": "string", "description": "Живая речь/строки песни без markdown и ||; поддерживаются теги [chuckle], [whisper], [singing] и др."},
+                    "voice_id": {"type": "string", "description": "32-hex ID Fish Audio (или имя для автопоиска). Пусто = дефолт чата."},
                     "style": {"type": "string", "description": "Подача ('напевно', 'шёпот', 'иронично', 'бодро')."},
-                    "scene": {"type": "string", "description": "Акустика/сцена (опц.)."},
-                    "pace": {"type": "string", "description": "Темп ('медленный', 'бодрый')."},
-                    "accent": {"type": "string", "description": "Акцент/манера речи (опц.)."},
+                    "scene": {"type": "string"},
+                    "pace": {"type": "string", "description": "'медленный' / 'бодрый'."},
+                    "accent": {"type": "string"},
                     "speakers": {
                         "type": "array",
-                        "description": "2-голосая сценка (через Gemini резерв): ровно 2 [{name, voice}], text = 'Имя1: ...\\nИмя2: ...'.",
+                        "description": "2-голосая сценка (Gemini резерв): ровно 2 [{name, voice}].",
                         "items": {
                             "type": "object",
                             "properties": {"name": {"type": "string"}, "voice": {"type": "string"}},
@@ -379,15 +375,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "voice_settings",
             "description": (
-                "КОГДА: найти голос в живом каталоге Fish Audio (action='search' — любые персонажи, артисты, дикторы, тембры; отдаёт 32-hex voice_id для send_voice!) "
-                "или навсегда сменить дефолтный голос чата (action='select', только Owner или ЛС)."
+                "КОГДА: найти голос в живом каталоге Fish Audio (action='search') или сменить постоянный голос чата (action='select', только Owner или ЛС)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["search", "select"]},
-                    "query": {"type": "string", "description": "Для search: имя/персонаж/тембр ('Шаман', 'Жириновский', 'Мита', 'парень', 'женский', 'все', 'gemini')."},
-                    "language": {"type": "string", "description": "Язык поиска Fish Audio ('ru' по умолчанию, 'en' или 'all')."},
+                    "query": {"type": "string", "description": "Запрос поиска (имя/персонаж/тембр/'все')."},
+                    "provider": {"type": "string", "enum": ["fish", "gemini"], "description": "Провайдер поиска ('fish' по умолч.; 'gemini' для резервных голосов)."},
+                    "language": {"type": "string", "description": "Язык Fish Audio ('ru', 'en', 'all')."},
                     "voice_id": {"type": "string", "description": "Для select: 32-hex Fish Audio ID, имя для автопоиска или 'default'."},
                     "style": {"type": "string", "description": "Для select: постоянный стиль (опц.)."},
                 },
@@ -1104,7 +1100,6 @@ class ToolContext:
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
-    self_art_ref_nudged: bool = False
     art_jobs_spawned_in_turn: int = 0
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
@@ -1670,7 +1665,9 @@ class ToolExecutor:
             return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason}). Откажи коротко в своём стиле."}
         lim = max(1, min(8, int(max_results or 6)))
         q_low = q.lower()
-        want_wiki = bool(prefer_canon or any(k in q_low for k in ("fandom", "wiki", "вики", "фандом", "канон", "canon")))
+        # Only launch an extra "fandom wiki" query when explicitly requested via prefer_canon=True
+        # (never sniff "canon" substring in "Canon EOS R5"!); still extract MediaWiki URLs opportunistically from any Tavily hit.
+        want_wiki = bool(prefer_canon)
 
         if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
             data, wiki_data = await asyncio.gather(
@@ -1689,7 +1686,7 @@ class ToolExecutor:
         if isinstance(data, dict) and data.get("error") and not (isinstance(wiki_data, dict) and wiki_data.get("results")):
             return data
 
-        # Extract official Fandom / Wiki.gg / Wikipedia canon infobox portraits & gallery URLs from any matched wiki page!
+        # Extract official Fandom / Wiki.gg / Wikipedia / Miraheze canon infobox portraits & gallery URLs from any matched wiki page!
         wiki_urls: list[tuple[str, str]] = []
         seen_wu: set[str] = set()
         wiki_bases_seen: list[str] = []
@@ -1706,55 +1703,69 @@ class ToolExecutor:
                         seen_wu.add(ru)
                         wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
 
-        # Universal MediaWiki in-site character search: if Tavily landed on a hub/overview wiki page
-        # (e.g. "Нейромафия") while the character page has a transliterated/English title ("Gemma"),
-        # ask that wiki's own api.php?action=query&list=search for the exact character article!
-        if wiki_bases_seen and want_wiki:
+        # Universal MediaWiki in-site search: if Tavily landed on a hub/overview wiki page,
+        # ask that wiki's own api.php?action=query&list=search with the cleaned query phrase and APPEND as extra candidate (never evict real Tavily hits!).
+        if wiki_bases_seen and (want_wiki or any(k in q_low for k in ("fandom", "wiki", "вики", "фандом"))):
             from urllib.parse import quote, urlencode
             _mw_stop = {
                 "site", "inurl", "intitle", "http", "https", "www", "com", "org", "net",
-                "fandom", "wiki", "вики", "фандом", "канон", "canon", "арт", "персонаж",
-                "нейромафия", "тостер", "toster", "мафия", "аниме", "игра",
+                "fandom", "wiki", "вики", "фандом", "канон", "canon",
             }
             q_clean_mw = re.sub(r"\b(?:site|inurl|intitle):\S+", " ", q, flags=re.I)
             q_clean_mw = re.sub(r"https?://\S+", " ", q_clean_mw, flags=re.I)
-            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q_clean_mw) if w.lower() not in _mw_stop]
-            lead_tok = char_toks[0] if char_toks else ""
-            if lead_tok:
-                lead_low = lead_tok.lower()
-                already_has_char_page = any(
-                    lead_low in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
-                    or ru_to_lat(lead_low) in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
+            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", q_clean_mw) if w.lower() not in _mw_stop]
+            sr_phrase = " ".join(char_toks[:4]).strip()
+            if sr_phrase:
+                # Prefer a non-Wikipedia fandom/wiki.gg/miraheze base if present, else first seen
+                base0 = next((b for b in wiki_bases_seen if "wikipedia.org" not in b), wiki_bases_seen[0])
+                already_has_exact = any(
+                    all(
+                        (tk.lower() in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
+                         or ru_to_lat(tk.lower()) in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower())
+                        for tk in char_toks[:2]
+                    )
                     for wu, _ in wiki_urls
                 )
-                if not already_has_char_page:
+                if not already_has_exact:
                     try:
-                        base0 = wiki_bases_seen[0]
-                        sr_url = f"{base0}/api.php?" + urlencode({
-                            "action": "query", "list": "search", "srsearch": lead_tok, "srlimit": 2, "format": "json"
-                        })
-                        rs = await safe_get(sr_url, max_bytes=400_000, timeout=8.0)
-                        if rs.status_code == 200:
+                        # Try full phrase first; if 0 hits and >1 word, try the last word (often character name after franchise title!)
+                        search_attempts = [sr_phrase]
+                        if len(char_toks) >= 2:
+                            search_attempts.append(char_toks[-1])
+                            if char_toks[0] != char_toks[-1]:
+                                search_attempts.append(char_toks[0])
+                        for sr_q in search_attempts:
+                            sr_url = f"{base0}/api.php?" + urlencode({
+                                "action": "query", "list": "search", "srsearch": sr_q, "srlimit": 2, "format": "json"
+                            })
+                            rs = await safe_get(sr_url, max_bytes=400_000, timeout=8.0)
+                            if rs.status_code != 200:
+                                continue
                             sj = json.loads(rs.text())
-                            for sh in (((sj.get("query") or {}).get("search") or []) if isinstance(sj, dict) else [])[:1]:
+                            hits_sr = (((sj.get("query") or {}).get("search") or []) if isinstance(sj, dict) else [])
+                            added_any = False
+                            for sh in hits_sr[:1]:
                                 stitle = str((sh or {}).get("title") or "").strip()
                                 if stitle:
                                     page_base = base0[:-2] if base0.endswith("/w") else base0
-                                    char_url = f"{page_base}/wiki/{quote(stitle.replace(' ', '_'), safe='')}"
-                                    if char_url not in seen_wu:
+                                    char_url = f"{page_base}/wiki/{quote(stitle.replace(' ', '_'), safe='/:()')}"
+                                    snip_sr = html_to_text(str((sh or {}).get("snippet") or ""), limit=320)
+                                    if char_url not in seen_wu and self._parse_mediawiki_url(char_url):
                                         seen_wu.add(char_url)
-                                        wiki_urls.insert(0, (char_url, ""))
-                                        wiki_urls = wiki_urls[:2]
+                                        wiki_urls.append((char_url, snip_sr))
+                                        added_any = True
+                            if added_any:
+                                break
                     except Exception:
                         pass
 
         canon_wiki_pages: list[dict[str, Any]] = []
         if wiki_urls:
             mw_res = await asyncio.gather(
-                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls),
+                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls[:3]),
                 return_exceptions=True,
             )
-            for (wu, snip), mr in zip(wiki_urls, mw_res):
+            for (wu, snip), mr in zip(wiki_urls[:3], mw_res):
                 if isinstance(mr, dict) and (mr.get("main_image") or mr.get("gallery_images")):
                     if not mr.get("appearance_hint") and snip:
                         mr["appearance_hint"] = snip
@@ -1984,23 +1995,31 @@ class ToolExecutor:
             "saved": saved_info,
         }
 
-    _WIKI_SKIP_IMG_RE = re.compile(
-        r"(?:пиктограмм|pictogram|icon|logo|wordmark|badge|arrow|stub|flag|commons|edit|pencil|button|placeholder|avatar_default|discord|youtube|telegram|vk_|twitter)",
+    # Token-bounded demotion regex for generic wiki UI chrome (NEVER hard-deletes "Unicorn", "Jack_Sparrow", "Meredith"!)
+    _WIKI_DEMOTE_IMG_RE = re.compile(
+        r"(?<![a-zа-яё0-9])(?:пиктограмм\w*|pictogram|icon|logo|wordmark|badge|arrow|stub|flag|commons|edit|pencil|button|placeholder|avatar_default|discord|youtube|telegram|vk|twitter)(?![a-zа-яё0-9])",
         re.I,
     )
+    # Strictly universal character/infobox portrait hints (zero single-fandom/community hardcodes!)
     _WIKI_BOOST_IMG_RE = re.compile(
-        r"(?:portrait|infobox|мирн|kolobok|колобок|render|full|canon|канон|sprite|stand|main|character|mailwoman|profile|model)",
+        r"(?<![a-zа-яё0-9])(?:portrait|infobox|render|full|canon|канон|sprite|stand|main|character|profile|model|artwork|official)(?![a-zа-яё0-9])",
         re.I,
+    )
+    _WIKI_SKIP_NS_PREFIXES = (
+        "special:", "category:", "file:", "talk:", "user:", "template:", "help:", "mediawiki:", "module:",
+        "служебная:", "категория:", "файл:", "обсуждение:", "участник:", "шаблон:", "справка:",
     )
 
-    @staticmethod
-    def _parse_mediawiki_url(url: str) -> Optional[tuple[str, str]]:
+    @classmethod
+    def _parse_mediawiki_url(cls, url: str) -> Optional[tuple[str, str]]:
         """Parse *.fandom.com, *.wiki.gg, *.wikipedia.org, *.miraheze.org /wiki/<Page> -> (api_base, page_title)."""
         from urllib.parse import unquote, urlparse
 
         try:
             pu = urlparse(str(url or "").strip())
         except Exception:
+            return None
+        if pu.scheme not in ("http", "https"):
             return None
         host = (pu.hostname or "").lower()
         is_mw = (
@@ -2013,29 +2032,29 @@ class ToolExecutor:
             return None
         prefix, page_raw = pu.path.split("/wiki/", 1)
         page = unquote(page_raw).split("#", 1)[0].strip("/")
-        if not page:
+        if not page or page.lower().startswith(cls._WIKI_SKIP_NS_PREFIXES):
             return None
-        if host.endswith(".wikipedia.org"):
-            api_base = f"{pu.scheme or 'https'}://{host}/w"
+        if host.endswith(".wikipedia.org") or host.endswith(".miraheze.org"):
+            api_base = f"{pu.scheme}://{host}/w"
         else:
-            api_base = f"{pu.scheme or 'https'}://{host}{prefix.rstrip('/')}"
+            api_base = f"{pu.scheme}://{host}{prefix.rstrip('/')}"
         return api_base, page
 
     @classmethod
     def _build_fandom_api_url(cls, url: str) -> Optional[str]:
-        """Rewrite *.fandom.com / *.wiki.gg / *.wikipedia.org /wiki/<Page> to MediaWiki api.php?action=parse."""
+        """Rewrite *.fandom.com / *.wiki.gg / *.wikipedia.org / *.miraheze.org /wiki/<Page> to MediaWiki api.php?action=parse."""
         from urllib.parse import quote
 
         parsed = cls._parse_mediawiki_url(url)
         if not parsed:
             return None
         api_base, page = parsed
-        return f"{api_base}/api.php?action=parse&page={quote(page, safe='')}&prop=text|images&format=json&redirects=1"
+        return f"{api_base}/api.php?action=parse&page={quote(page, safe='/:()')}&prop=text|images&format=json&redirects=1"
 
     async def _fetch_mediawiki_canon_images(
         self, url: str, *, max_images: int = 8, include_extract: bool = False
     ) -> dict[str, Any]:
-        """Extract direct downloadable canon infobox portrait + gallery image URLs from ANY Fandom/Wiki.gg/Wikipedia page."""
+        """Extract direct downloadable canon infobox portrait + gallery image URLs from ANY Fandom/Wiki.gg/Wikipedia/Miraheze page."""
         from urllib.parse import urlencode
 
         parsed = self._parse_mediawiki_url(url)
@@ -2057,7 +2076,7 @@ class ToolExecutor:
                 "prop": props,
                 "piprop": "original|thumbnail",
                 "pithumbsize": 1024,
-                "imlimit": 24,
+                "imlimit": 200,
                 "redirects": 1,
                 "format": "json",
             }
@@ -2098,14 +2117,18 @@ class ToolExecutor:
                 if not ft:
                     continue
                 low_ft = ft.lower()
-                if low_ft.endswith((".svg", ".ogg", ".mp3", ".mp4", ".webm", ".pdf", ".gif")):
-                    continue
-                if self._WIKI_SKIP_IMG_RE.search(low_ft):
+                # Skip strictly non-raster-image attachments (SVGs, audio, video, PDFs); keep GIFs & all PNG/JPG/WEBP!
+                if low_ft.endswith((".svg", ".ogg", ".mp3", ".mp4", ".webm", ".pdf")):
                     continue
                 cand_files.append(ft)
-            # Put portrait/canon-named files first before batch-resolving imageinfo!
-            cand_files.sort(key=lambda s: (0 if self._WIKI_BOOST_IMG_RE.search(s) else 1, len(s)))
-            cand_files = cand_files[:12]
+            # Sort: portrait/canon-named files first, neutral next, likely UI chrome demoted last (NEVER silently deleted!)
+            cand_files.sort(
+                key=lambda s: (
+                    2 if self._WIKI_DEMOTE_IMG_RE.search(s) else (0 if self._WIKI_BOOST_IMG_RE.search(s) else 1),
+                    len(s),
+                )
+            )
+            cand_files = cand_files[:20]
 
             if cand_files:
                 ii_url = f"{api_base}/api.php?" + urlencode({
@@ -2144,7 +2167,7 @@ class ToolExecutor:
                         g_items.append({"name": fname, "url": iu, "width": iw, "height": ih})
                     g_items.sort(
                         key=lambda x: (
-                            0 if self._WIKI_BOOST_IMG_RE.search(x["name"]) else 1,
+                            2 if self._WIKI_DEMOTE_IMG_RE.search(x["name"]) else (0 if self._WIKI_BOOST_IMG_RE.search(x["name"]) else 1),
                             -(int(x["width"]) * int(x["height"])),
                         )
                     )
@@ -2200,7 +2223,11 @@ class ToolExecutor:
                         if body_txt or img_lines:
                             hdr = f"[Wiki API: {title}]\n" if title else "[Wiki API]\n"
                             tail = ("\n\nКАНОНИЧНЫЕ ИЗОБРАЖЕНИЯ СО СТРАНИЦЫ (прямые URL для web_inspect_image / generate_art(ref_urls)):\n" + "\n".join(img_lines)) if img_lines else ""
-                            return (hdr + body_txt + tail)[:6500]
+                            # Budget body text FIRST so direct image URLs in `tail` are NEVER truncated mid-URL!
+                            body_budget = max(1200, 6500 - len(hdr) - len(tail) - 16)
+                            if len(body_txt) > body_budget:
+                                body_txt = body_txt[:body_budget].rstrip() + "…"
+                            return hdr + body_txt + tail
             except SSRFError:
                 raise
             except Exception as e:
@@ -3542,6 +3569,8 @@ class ToolExecutor:
                 if from_user_id:
                     iter_kw["from_user"] = from_user_id
                 added_t = 0
+                _primary_fw = False
+                fb_truncated = False
                 try:
                     async for m in c.client.iter_messages(c.chat_id, **iter_kw):
                         if not m:
@@ -3566,10 +3595,11 @@ class ToolExecutor:
                         if added_t >= per_topic_cap:
                             break
                 except FloodWaitError as fw:
+                    _primary_fw = True
                     log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
                 # Fallback: on some large supergroups Telegram SearchRequest ignores negative add_offset for reverse=True+from_user.
                 # Pull ONLY that user's messages newest->oldest (fast server-side filter) and pick the earliest per_topic_cap!
-                if added_t == 0 and from_user_id:
+                if added_t == 0 and from_user_id and not _primary_fw:
                     fb_kw: dict[str, Any] = {"from_user": from_user_id, "limit": max(per_topic_cap, 2000)}
                     if target_tid > 0:
                         fb_kw["reply_to"] = int(target_tid)
@@ -3598,16 +3628,19 @@ class ToolExecutor:
                             fb_list.append(m)
                     except FloodWaitError as fw:
                         log.warning("Reverse from_user fallback FloodWait %ss, keeping %d msgs", fw.seconds, len(fb_list))
+                    if len(fb_list) >= int(fb_kw["limit"]):
+                        fb_truncated = True
                     fb_list.sort(key=lambda x: int(x.id))
                     for m in fb_list[:per_topic_cap]:
                         collected_map[int(m.id)] = m
                         if target_tid > 0:
                             msg_topic_hint[int(m.id)] = int(target_tid)
                         added_t += 1
+            trunc_note = f"; обрезок на {max(per_topic_cap, 2000)} последних сообщений автора — истинно первое может быть старше" if fb_truncated else ""
             if first_service_note:
-                label = f"{label} (с самого начала; {first_service_note})"
+                label = f"{label} (с самого начала; {first_service_note}{trunc_note})"
             else:
-                label = f"{label} (хронологически с ранних)"
+                label = f"{label} (хронологически с ранних{trunc_note})"
         else:
             # Stable cursor-based sequential paginated pull (per selected forum topic when multi-topic!)
             for target_tid in fetch_tids:
@@ -4910,7 +4943,11 @@ class ToolExecutor:
         if method == "web_image_search":
             self._consume_rpc_budget("web", non_owner_max=10)
             c.used_research_in_turn = True
-            return await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
+            return await self._do_web_image_search(
+                str(args.get("query") or ""),
+                max_results=int(args.get("max_results") or 6),
+                prefer_canon=bool(args.get("prefer_canon", False)),
+            )
         if method == "web_inspect_image":
             c.used_research_in_turn = True
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
@@ -5511,6 +5548,10 @@ class ToolExecutor:
             lim_r = max(1, min(8, int(args.get("limit") or 5)))
             hits_r = await c.art.find_chat_visual_refs(
                 c.client, c.chat_id, q_r, sender_hint=snd_r, media_kind=mk_r, limit=lim_r, download=False, min_prob=0.30,
+                include_self_generated=bool(args.get("include_self_generated", True)),
+                appearance=str(args.get("appearance") or "").strip(),
+                verify_canon=bool(args.get("verify_canon", False)),
+                ref_type=str(args.get("ref_type") or "any").strip().lower(),
             )
             if args.get("topic_ids"):
                 thits = await self._do_chat_search(
@@ -6473,7 +6514,6 @@ class ToolExecutor:
         txt = normalize_owner_name((text or "").strip())
         if not txt:
             raise ValueError("Пустой текст для голосового")
-        self._consume_media_send()
         p_voice = str((c.persona or {}).get("voice_id") or "").strip()
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
         explicit_v = (voice_id or "").strip()
@@ -6507,14 +6547,15 @@ class ToolExecutor:
         elif raw_voice and raw_voice.startswith(("ru-", "kk-", "uk-", "en-")):
             prov = "edge"
             voice = raw_voice
-        elif explicit_v and is_gemini_voice(explicit_v) and c.llm.gemini_tts.available:
+        elif is_gemini_voice(raw_voice) and c.llm.gemini_tts.available:
+            # Respect explicit Gemini voice OR permanent chat/persona Gemini voice_override even when Fish Audio is active!
             prov = "gemini"
-            voice = resolve_gemini_voice(explicit_v, default="Puck")["name"]
+            voice = resolve_gemini_voice(raw_voice, default="Puck")["name"]
             voice_display = voice
-        elif fish_ok and (global_prov == "fish" or p_prov == "fish" or (explicit_v and not is_gemini_voice(explicit_v))):
+        elif fish_ok and (global_prov == "fish" or p_prov == "fish" or bool(explicit_v)):
             prov = "fish"
             if explicit_v and not is_fish_voice_id(explicit_v):
-                # Smart half-word auto-lookup in Fish Audio catalog when a character/voice name is passed directly!
+                # Smart auto-lookup in Fish Audio catalog when a character/voice name is passed directly
                 try:
                     auto_hits = await c.fish.search(query=explicit_v, language="ru", limit=3)
                 except Exception:
@@ -6524,8 +6565,13 @@ class ToolExecutor:
                     voice_display = f"{auto_hits[0]['title']} ({voice[:8]}…)"
                     c.last_voice_id_in_turn = voice
                 else:
-                    voice = global_voice if is_fish_voice_id(global_voice) else DEFAULT_FISH_VOICE_ID
-                    voice_display = f"{fish_voice_label(voice)} (по запросу «{explicit_v}» в Fish Audio не нашлось)"
+                    # Do NOT silently send the wrong voice! Let Slavik search another phrasing or explicitly send default + tell the chat honestly.
+                    c.last_voice_id_in_turn = ""
+                    return (
+                        f"Голос «{explicit_v}» не найден в каталоге Fish Audio (голосовое НЕ отправлено). "
+                        "Попробуй поискать через voice_settings(action='search', query=..., language='all') другим запросом "
+                        "либо вызови send_voice без voice_id (своим голосом) и честно скажи об этом в чате."
+                    )
             elif is_fish_voice_id(raw_voice):
                 voice = raw_voice
                 voice_display = fish_voice_label(voice)
@@ -6550,6 +6596,7 @@ class ToolExecutor:
             accent=accent,
             speakers=speakers,
         )
+        self._consume_media_send()
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
         sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
@@ -7006,74 +7053,27 @@ class ToolExecutor:
                             "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
                         )
                 media_ids: list[int] = []
-                media_items_by_id: dict[int, dict[str, Any]] = {}
-                for x in (args.get("ref_media_ids") or [])[:3]:
+                for x in (args.get("ref_media_ids") or [])[:6]:
                     if str(x).isdigit():
                         m_it = await self._get_visible_media(int(x))
                         if m_it:
                             media_ids.append(int(x))
-                            media_items_by_id[int(x)] = m_it
-                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
+                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
-                ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3]
+                ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
                 ref_notes = str(args.get("ref_notes") or "").strip()[:500]
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
-                # v4.1+: Auto-carry replied photo/sticker on edit/addition requests ("добавь еще рофина и нурса", "используй авы")
-                trig_low = (c.trigger_text or "").lower()
-                is_edit_reply = bool(
-                    c.reply_to_id
-                    and not ref_msg_ids_clean
-                    and re.search(r"(?:добав|убер|передел|перерис|измен|дорис|поменя|поправ|исправ|ав[ыуой]|реф|сюда|туда|ещ[её]|с\s+ним|с\s+ней|к\s+ним)", trig_low)
-                )
-                if is_edit_reply:
+                # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
+                # If edit_mode=True and no ref_msg_ids were supplied while replying to visual media, auto-carry that replied image.
+                if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean:
                     try:
                         r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
                         if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
                             ref_msg_ids_clean.append(int(c.reply_to_id))
                     except Exception:
                         pass
-
-                eff_edit_mode = bool(
-                    edit_mode_arg
-                    or is_edit_reply
-                    or (c.reply_to_id and int(c.reply_to_id) in ref_msg_ids_clean)
-                )
-
-                # Smart self-art ref guard (NEVER blocks real editing!):
-                # If this is a NEW scene (not edit_mode and not replying to that art) and Slavik grabbed one of his
-                # own past generated scenes as a reference, nudge ONCE (0 quota spent) showing WHAT is actually on that
-                # old image so he picks clean original character canons (or explicitly confirms with edit_mode/ref_notes).
-                if not eff_edit_mode and not c.self_art_ref_nudged and (media_ids or ref_msg_ids_clean):
-                    self_gen_hits: list[str] = []
-                    for mid_v in media_ids:
-                        it_v = media_items_by_id.get(mid_v)
-                        if it_v and is_bot_generated_media_item(it_v, bot_name=c.settings.bot_name):
-                            v_desc = re.sub(r"\s+", " ", str(it_v.get("vision_desc") or it_v.get("title") or "")).strip()[:160]
-                            self_gen_hits.append(f"сейф#{mid_v} («{v_desc}»)")
-                    for rmid in ref_msg_ids_clean:
-                        try:
-                            mr_c = await c.db.get_message_by_id(c.chat_id, int(rmid))
-                            if mr_c and is_bot_generated_message(mr_c):
-                                m_desc = re.sub(r"\s+", " ", str(mr_c.get("media_desc") or mr_c.get("text") or "")).strip()[:160]
-                                self_gen_hits.append(f"сообщ.#{rmid} («{m_desc}»)")
-                        except Exception:
-                            pass
-                    if self_gen_hits:
-                        c.self_art_ref_nudged = True
-                        emit_event(
-                            "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
-                            turn_id=c.turn_id, ok=False,
-                            data={"gate": "self_art_ref_check", "tool": "generate_art", "refs": self_gen_hits[:3]},
-                        )
-                        return (
-                            "СТОП — ПРОВЕРКА РЕФЕРЕНСОВ (квота НЕ списана): ты передал СВОЮ ЖЕ прошлую генерацию как реф для новой сцены: "
-                            + "; ".join(self_gen_hits[:3]) + "!\n"
-                            "Если взять свой прошлый сюжетный арт рефом в новую сцену, генератор скопирует старый фон/композицию и исказит персонажей.\n"
-                            "• Для НОВОЙ сцены: найди ЧИСТЫЕ оригинальные образы/каноны КАЖДОГО персонажа отдельно через `find_chat_references(queries=['Персонаж1', 'Персонаж2'])` "
-                            "или `pinterest`/`web_image_search` (+ проверь описание/глазами), и передай их + явный `ref_notes` (что именно брать с каждого рефа, а какой фон отбросить)!\n"
-                            "• Если же ты ОСОЗНАННО хочешь отредактировать именно тот прошлый арт — вызови `generate_art` повторно с `edit_mode=true` и точным `ref_notes`."
-                        )
+                eff_edit_mode = edit_mode_arg
 
                 # v4.1+: Auto-extract explicitly named chat members from user's original trigger_text + prompt
                 # (catches stretched nicks like Muuuuuuurs, Unicode fonts like 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, even if LLM forgot participant_names!)
@@ -7237,46 +7237,53 @@ class ToolExecutor:
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                     thread_id=int(c.thread_id or 0),
                 )
+                c.art_jobs_spawned_in_turn += 1
                 return (
                     f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
-                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ, что сет уже варится."
+                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу."
                 )
 
             if name == "find_chat_references":
                 q_ref = str(args.get("query") or "").strip()
                 raw_qs = args.get("queries") if isinstance(args.get("queries"), list) else []
-                q_list: list[str] = []
+                extra_qs_dropped = max(0, len(raw_qs) - 4)
+                # Each entry in queries may be a string or {"query": ..., "appearance": ...}
+                q_items: list[tuple[str, str]] = []
+                seen_q_low: set[str] = set()
                 for rq in raw_qs[:4]:
-                    qs_i = str(rq or "").strip()
-                    if qs_i and qs_i not in q_list:
-                        q_list.append(qs_i)
-                if q_ref and not q_list:
-                    q_list = [q_ref]
-                if not q_ref and q_list:
-                    q_ref = q_list[0]
+                    if isinstance(rq, dict):
+                        qs_i = str(rq.get("query") or "").strip()
+                        ap_i = str(rq.get("appearance") or "").strip()
+                    else:
+                        qs_i = str(rq or "").strip()
+                        ap_i = ""
+                    if qs_i and qs_i.lower() not in seen_q_low:
+                        seen_q_low.add(qs_i.lower())
+                        q_items.append((qs_i, ap_i))
+                if q_ref and not q_items:
+                    q_items = [(q_ref, str(args.get("appearance") or "").strip())]
+                if not q_ref and q_items:
+                    q_ref = q_items[0][0]
                 on_img_txt = str(args.get("on_image_text") or "").strip()
                 app_ref = str(args.get("appearance") or "").strip()
                 v_canon = bool(args.get("verify_canon", False))
                 prec = str(args.get("precision") or "strict").strip().lower()
-                ref_type_arg = str(args.get("ref_type") or "").strip().lower()
-                if not ref_type_arg:
-                    _q_all_low = (" ".join(q_list) + " " + q_ref).lower()
-                    if prec == "creative" or any(w in _q_all_low for w in ("фанарт", "fanart", "парод", "мем", "au ")):
-                        ref_type_arg = "fanart"
-                    else:
-                        ref_type_arg = "canon"
+                # AI decides ref_type explicitly (default "any" — zero substring keyword sniffing!)
+                ref_type_arg = str(args.get("ref_type") or "any").strip().lower()
+                if ref_type_arg not in ("any", "canon", "fanart"):
+                    ref_type_arg = "any"
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
                 lim_f = max(1, min(8, int(args.get("limit") or 6)))
-                inc_self = bool(args.get("include_self_generated", False))
+                inc_self = bool(args.get("include_self_generated", True))
                 exp_packs = [str(p).strip() for p in (args.get("pack_names") or []) if str(p).strip()] if isinstance(args.get("pack_names"), list) else []
 
-                # Multi-entity parallel path: when 2+ separate character queries are given (e.g. queries=["Мистраль", "Гемма"]),
-                # run independent high-precision searches in parallel so characters never drown each other out!
-                if len(q_list) >= 2 and not (on_img_txt or exp_packs or mk_f == "sticker"):
+                # Multi-entity parallel path: when 2+ separate queries are given (e.g. queries=["Мистраль", "Гемма"]),
+                # run independent searches in parallel (never poison all entities with one shared appearance string!).
+                if len(q_items) >= 2 and not (on_img_txt or exp_packs or mk_f == "sticker"):
                     per_lim = max(2, min(5, lim_f))
 
-                    async def _search_one_entity(sub_q: str) -> tuple[str, list[str], list[dict[str, Any]]]:
+                    async def _search_one_entity(sub_q: str, sub_app: str) -> tuple[str, list[str], list[dict[str, Any]]]:
                         e_lines: list[str] = []
                         if c.ref_engine is not None:
                             try:
@@ -7295,11 +7302,29 @@ class ToolExecutor:
                             c.client, c.chat_id, sub_q,
                             sender_hint=snd_f, media_kind=mk_f, limit=per_lim, download=False,
                             min_prob=0.35, include_self_generated=inc_self,
-                            appearance=app_ref, verify_canon=v_canon, ref_type=ref_type_arg,
+                            appearance=sub_app, verify_canon=v_canon, ref_type=ref_type_arg,
                         )
+                        if args.get("topic_ids"):
+                            thits_s = await self._do_chat_search(
+                                query=sub_q, sender=snd_f, media_filter=("photo" if mk_f == "photo" else "all"),
+                                limit=15, topic_ids=args.get("topic_ids"),
+                            )
+                            seen_ms = {int(h.get("msg_id") or 0) for h in sub_hits if h.get("source") != "vault"}
+                            for th in thits_s:
+                                if not inc_self and is_bot_generated_message(th):
+                                    continue
+                                if th.get("media_type") and int(th["msg_id"]) not in seen_ms:
+                                    seen_ms.add(int(th["msg_id"]))
+                                    sub_hits.append({
+                                        "source": "chat_topic",
+                                        "msg_id": int(th["msg_id"]),
+                                        "kind": th["media_type"],
+                                        "label": f"[{th.get('topic_title') or 'раздел'}] от {th.get('sender')}: {(th.get('text') or '')[:120]}",
+                                        "prob": 0.75,
+                                    })
                         return sub_q, e_lines, sub_hits
 
-                    multi_res = await asyncio.gather(*(_search_one_entity(sq) for sq in q_list), return_exceptions=True)
+                    multi_res = await asyncio.gather(*(_search_one_entity(sq, sa) for sq, sa in q_items), return_exceptions=True)
                     sections: list[str] = []
                     total_hits = 0
                     for r_item in multi_res:
@@ -7319,15 +7344,19 @@ class ToolExecutor:
                                 )
                                 sec.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
                         else:
-                            sec.append("  (Чистых оригинальных рефов в чате не найдено — проверь chat_search или web_image_search/pinterest!)")
+                            sec.append("  (Рефов в чате не найдено — попробуй chat_search или web_image_search/pinterest!)")
                         sections.append("\n".join(sec))
+                    if extra_qs_dropped:
+                        sections.append(f"⚠️ За раз обрабатывается до 4 запросов (пропущено: {extra_qs_dropped}) — для остальных сделай отдельный вызов.")
+                    if app_ref:
+                        sections.append("ℹ️ Общая строка appearance не применялась сразу ко всем персонажам из queries — для фильтра по внешности вызывай по одному персонажу.")
                     if not total_hits and not any("VISUAL ENTITY" in s for s in sections):
-                        return f"Чистых оригинальных референсов в этом чате по запросам {q_list} не найдено — попробуй chat_search или pinterest/web_image_search."
+                        return f"Визуальных референсов в этом чате по запросам {[sq for sq, _ in q_items]} не найдено — попробуй chat_search или pinterest/web_image_search."
                     sections.append(
-                        "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» у каждого рефа с задачей (если описание пустое/сомнительное — осмотри chat_inspect_image). "
-                        "В generate_art обязательно укажи в ref_notes, какого персонажа и какие детали брать с каждого рефа, а какой фон/сюжет отбросить."
+                        "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» и пометку источника у каждого рефа (при сомнении — осмотри через chat_inspect_image). "
+                        "В generate_art укажи в ref_notes, что брать с каждого рефа, а что игнорировать."
                     )
-                    return wrap_untrusted("найденные оригинальные визуальные референсы этого чата (по каждому персонажу)", "\n\n".join(sections))
+                    return wrap_untrusted("найденные визуальные референсы этого чата (по каждому запросу)", "\n\n".join(sections))
 
                 # 1. Ref Engine: Visual Entity Registry + Deep One-Call Multi-Pack & Photo Pixel Search
                 ent_lines: list[str] = []
@@ -7351,6 +7380,7 @@ class ToolExecutor:
                                 query=q_ref,
                                 on_image_text=on_img_txt,
                                 media_kind=mk_f,
+                                precision=prec,
                                 explicit_packs=exp_packs,
                                 workspace_dir=ws_dir,
                                 cache_root=(c.settings.db_path.parent / "sticker_packs"),
@@ -7422,7 +7452,7 @@ class ToolExecutor:
                     )
                     seen_m = {int(h.get("msg_id") or 0) for h in hits if h.get("source") != "vault"}
                     for th in thits:
-                        if not inc_self and (th.get("is_bot") or str(th.get("sender") or "").strip().lower() in ("славик", "slavik")):
+                        if not inc_self and is_bot_generated_message(th):
                             continue
                         if th.get("media_type") and int(th["msg_id"]) not in seen_m:
                             seen_m.add(int(th["msg_id"]))
@@ -7617,7 +7647,14 @@ class ToolExecutor:
             if name == "fish_voice_search":
                 q_v = str(args.get("query") or "").strip()
                 lang_v = str(args.get("language") or "ru").strip()
-                want_gemini = "gemini" in q_v.lower()
+                prov_v = str(args.get("provider") or "").strip().lower()
+                q_low_v = q_v.lower()
+                # Never hijack a character search like "Gemini" (NeuroMafia character!) to Google Gemini TTS unless explicitly requested!
+                want_gemini = (
+                    prov_v == "gemini"
+                    or "gemini tts" in q_low_v
+                    or "резерв" in q_low_v
+                )
                 if c.fish and getattr(c.fish, "available", False) and not want_gemini:
                     f_hits = await c.fish.search(query=q_v, language=lang_v, limit=12)
                     if f_hits:
@@ -7632,9 +7669,10 @@ class ToolExecutor:
                         return "\n".join(lines)
                     return (
                         f"В каталоге Fish Audio по запросу «{q_v}» голосов не нашлось. "
-                        "Попробуй другой запрос (напр. по-английски или описание тембра) либо озвучь стандартным голосом чата."
+                        "Попробуй другой запрос (напр. по-английски, language='all' или описание тембра) либо озвучь стандартным голосом чата."
                     )
-                g_hits = search_gemini_voices(q_v.replace("gemini", "").strip(), limit=15)
+                g_q = re.sub(r"\b(?:gemini(?:\s+tts)?|резерв\w*)\b", "", q_v, flags=re.I).strip()
+                g_hits = search_gemini_voices(g_q, limit=15)
                 lines = [f"Доступные голоса Gemini TTS (резерв, пул ключей: {len(c.llm.gemini_tts.keys)}):"]
                 for v in g_hits:
                     g_lbl = "муж" if v["gender"] == "male" else "жен"
@@ -7649,7 +7687,9 @@ class ToolExecutor:
                 if vid.lower() in ("default", "reset", "сброс", "обычный", ""):
                     await c.db.update_chat(c.chat_id, voice_override="")
                     c.chat["voice_override"] = ""
-                    return f"Голос чата сброшен на стандартный Fish Audio ({fish_voice_label(DEFAULT_FISH_VOICE_ID)})."
+                    g_prov = (await c.db.get_setting("tts_provider", c.settings.default_tts_provider) or "fish").strip()
+                    g_vc = (await c.db.get_setting("tts_voice", c.settings.default_tts_voice) or DEFAULT_FISH_VOICE_ID).strip()
+                    return f"Голос чата сброшен на глобальный по умолчанию ({g_prov}: {fish_voice_label(g_vc)})."
                 if vid.lower() == "edge":
                     await c.db.update_chat(c.chat_id, voice_override="kk-KZ-DauletNeural")
                     c.chat["voice_override"] = "kk-KZ-DauletNeural"
@@ -7659,7 +7699,14 @@ class ToolExecutor:
                     await c.db.update_chat(c.chat_id, voice_override=stored)
                     c.chat["voice_override"] = stored
                     return f"Голос чата обновлён на Fish Audio ({c.settings.fish_audio_model}): {fish_voice_label(vid)} ({vid})"
-                if c.fish and getattr(c.fish, "available", False) and not is_gemini_voice(vid):
+                if is_gemini_voice(vid) or vid.lower() == "gemini":
+                    prof = resolve_gemini_voice(vid, default="Puck")
+                    stored = f"{prof['name']} | {v_style}" if v_style else prof["name"]
+                    await c.db.update_chat(c.chat_id, voice_override=stored)
+                    c.chat["voice_override"] = stored
+                    st_info = f" со стилем «{v_style}»" if v_style else ""
+                    return f"Голос чата переключён на Gemini {prof['emoji']} {prof['name']} ({prof['personality']}){st_info}."
+                if c.fish and getattr(c.fish, "available", False):
                     f_hits = await c.fish.search(query=vid, language="ru", limit=1)
                     if f_hits:
                         picked = f_hits[0]
@@ -7667,12 +7714,10 @@ class ToolExecutor:
                         await c.db.update_chat(c.chat_id, voice_override=stored)
                         c.chat["voice_override"] = stored
                         return f"Голос чата переключён на Fish Audio: {picked['title']} ({picked['voice_id']})."
-                prof = resolve_gemini_voice(vid, default="Puck")
-                stored = f"{prof['name']} | {v_style}" if v_style else prof["name"]
-                await c.db.update_chat(c.chat_id, voice_override=stored)
-                c.chat["voice_override"] = stored
-                st_info = f" со стилем «{v_style}»" if v_style else ""
-                return f"Голос чата переключён на Gemini {prof['emoji']} {prof['name']} ({prof['personality']}){st_info}."
+                return (
+                    f"Ошибка: голос «{vid}» не найден в Fish Audio и не является голосом Gemini TTS — настройки чата НЕ изменены. "
+                    "Сначала найди точный 32-hex ID через voice_settings(action='search', query=...) или укажи имя голоса Gemini."
+                )
 
             # 5. DEEP CHAT SEARCH, FORUM TOPICS & INSPECTION (chat content = untrusted third-party text)
             if name == "chat_topics":
@@ -8138,7 +8183,9 @@ class ToolExecutor:
                     return json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False)
                 if lane == "lore":
                     lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id)
-                    media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id, exclude_generated=True)
+                    media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id, exclude_generated=False)
+                    for m_it in media:
+                        m_it["is_bot_generated"] = is_bot_generated_media_item(m_it, bot_name=c.settings.bot_name)
                     return json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str)
                 s1 = await c.memory_engine.recall_system1(
                     chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id,
@@ -8420,6 +8467,9 @@ class ToolExecutor:
                 return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено (осталось поисков в ходе: {rem_ws})."
 
             if name == "web_image_search":
+                if c.web_searches_in_turn >= 8:
+                    return "СТОП — достигнут лимит веб-поисков за один ход (8). Используй уже найденные результаты."
+                c.web_searches_in_turn += 1
                 data = await self._do_web_image_search(
                     str(args.get("query") or ""),
                     max_results=int(args.get("max_results") or 6),

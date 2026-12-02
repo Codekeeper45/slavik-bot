@@ -1350,10 +1350,18 @@ class CommandHandler:
                 if q.should_warn:
                     await reply_html(esc_html(q.warning_text))
                 return True
+            from .fish_voice import is_fish_voice_id
+
             req_voice = ""
             req_style = ""
             m_vs = re.match(r"^\s*\[([^\]]{2,80})\]\s+(.+)$", say_text, re.S)
-            if m_vs and not re.match(r"^(?:сме[ёе]тся|вздыхает|ш[ёе]потом|асмр|громко|кричит|радостно|грустно|саркастично|нежно|серь[ёе]зно|пауза|laughs?|sighs?|whispers?)", m_vs.group(1).strip(), re.I):
+            _EMOTION_TAG_RE = re.compile(
+                r"^(?:сме[ёе]тся|смех|усмехается|хихикает|вздыхает|вздох|ш[ёе]потом|ш[ёе]пот|асмр|громко|кричит|"
+                r"радостно|восторженно|грустно|печально|злобно|яростно|саркастично|иронично|нежно|серь[ёе]зно|"
+                r"пауза|напевает|по[ёе]т|laughs?|chuckles?|sighs?|whispers?|excited|singing|sad|angry|sarcastically|pause|shouting)$",
+                re.I,
+            )
+            if m_vs and not _EMOTION_TAG_RE.match(m_vs.group(1).strip()):
                 hdr_v = m_vs.group(1).strip()
                 say_text = m_vs.group(2).strip()
                 if "|" in hdr_v:
@@ -1363,21 +1371,26 @@ class CommandHandler:
             voice = req_voice or (chat.get("voice_override") or "").strip() or await self.db.get_setting("tts_voice", self.settings.default_tts_voice)
             v_base = voice.split("|", 1)[0].strip() if "|" in voice else voice
             global_tts_prov = (await self.db.get_setting("tts_provider", self.settings.default_tts_provider) or "fish").strip().lower()
-            if re.fullmatch(r"[a-f0-9]{24,40}", v_base):
+            is_gem = any(v["name"].lower() == v_base.lower() for v in GEMINI_VOICES)
+            if is_fish_voice_id(v_base) and self.fish.available:
                 prov = "fish"
             elif v_base.startswith(("ru-", "kk-", "uk-", "en-")):
                 prov = "edge"
-            elif req_voice and self.fish.available and not any(v["name"].lower() == v_base.lower() for v in GEMINI_VOICES):
+            elif is_gem and self.llm.gemini_tts.available:
+                prov = "gemini"
+            elif req_voice and self.fish.available:
                 # Auto-lookup requested character/artist voice in Fish Audio catalog!
                 f_hits = await self.fish.search(query=v_base, language="ru", limit=1)
                 if f_hits:
                     voice = f_hits[0]["voice_id"]
                     prov = "fish"
-                elif self.llm.gemini_tts.available:
-                    prov = "gemini"
                 else:
-                    prov = global_tts_prov
-            elif global_tts_prov == "fish" and self.fish.available and not any(v["name"].lower() == v_base.lower() for v in GEMINI_VOICES):
+                    await reply_html(
+                        f"Голос <code>{esc_html(v_base)}</code> не нашёлся в каталоге Fish Audio. "
+                        "Попробуй <code>/слголос поиск &lt;запрос&gt;</code> или укажи точный 32-hex ID / голос Gemini."
+                    )
+                    return True
+            elif global_tts_prov == "fish" and self.fish.available:
                 prov = "fish"
             elif self.llm.gemini_tts.available:
                 prov = "gemini"
@@ -1445,8 +1458,15 @@ class CommandHandler:
                 )
                 await reply_html(f"{hdr_v}\n<blockquote expandable>{chr(10).join(body_lines)}</blockquote>", auto_delete_sec=0.0)
                 return True
-            if q_voice.lower().startswith(("поиск ", "search ", "найти ")):
-                q_s = q_voice.split(None, 1)[1].strip()
+            q_v_low = q_voice.lower()
+            if q_v_low in ("поиск", "search", "найти") or q_v_low.startswith(("поиск ", "search ", "найти ")):
+                if not self.fish.available:
+                    await reply_html("Ключ <code>FISH_AUDIO_API_KEY</code> не настроен — живой поиск Fish Audio недоступен.")
+                    return True
+                q_s = q_voice.split(None, 1)[1].strip() if " " in q_voice else ""
+                if not q_s:
+                    await reply_html("Укажи запрос для поиска, например: <code>/слголос поиск Шаман</code> или <code>/слголос поиск диктор</code>.")
+                    return True
                 hits = await self.fish.search(query=q_s, language="ru", limit=10)
                 if not hits:
                     await reply_html(f"В каталоге Fish Audio по запросу <code>{esc_html(q_s)}</code> ничего не нашлось.")
@@ -1457,11 +1477,13 @@ class CommandHandler:
                 lines_s.append("\nПоставить: <code>/слголос &lt;voice_id&gt;</code>")
                 await reply_html("\n".join(lines_s), auto_delete_sec=0.0)
                 return True
-            if q_voice.lower() in ("сброс", "default", "reset", "обычный"):
+            if q_v_low in ("сброс", "default", "reset", "обычный"):
                 await self.db.update_chat(chat_id, voice_override="")
-                await reply_html(f"Сбросил голос чата на дефолтный Fish Audio: <b>{esc_html(fish_voice_label(DEFAULT_FISH_VOICE_ID))}</b>.")
+                g_prov = (await self.db.get_setting("tts_provider", self.settings.default_tts_provider) or "fish").strip()
+                g_vc = (await self.db.get_setting("tts_voice", self.settings.default_tts_voice) or DEFAULT_FISH_VOICE_ID).strip()
+                await reply_html(f"Сбросил голос чата на глобальный по умолчанию (<code>{esc_html(g_prov)}</code>: <b>{esc_html(fish_voice_label(g_vc))}</b>).")
                 return True
-            if q_voice.lower() == "edge":
+            if q_v_low == "edge":
                 await self.db.update_chat(chat_id, voice_override="kk-KZ-DauletNeural")
                 await reply_html("Переключил голос чата на <code>kk-KZ-DauletNeural</code> (Edge TTS)")
                 return True
@@ -1472,7 +1494,17 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, voice_override=stored)
                 await reply_html(f"🐟 Поставил Fish Audio голос <b>{esc_html(fish_voice_label(v_clean))}</b> (<code>{v_clean}</code>) для этого чата")
                 return True
-            if self.fish.available and not any(v["name"].lower() == v_clean.lower() for v in GEMINI_VOICES):
+            if any(v["name"].lower() == v_clean.lower() for v in GEMINI_VOICES):
+                prof = resolve_gemini_voice(v_clean, default="Puck")
+                stored = f"{prof['name']} | {st_part.strip()}" if st_part.strip() else prof["name"]
+                await self.db.update_chat(chat_id, voice_override=stored)
+                st_lbl = f"\nПостоянный стиль: <i>{esc_html(st_part.strip())}</i>" if st_part.strip() else ""
+                await reply_html(
+                    f"🎙 Переключил голос чата на Gemini {prof['emoji']} <b>{prof['name']}</b> ({prof['pitch']}) — {esc_html(prof['personality'])}{st_lbl}",
+                    auto_delete_sec=0.0,
+                )
+                return True
+            if self.fish.available:
                 f_hits = await self.fish.search(query=v_clean, language="ru", limit=1)
                 if f_hits:
                     picked = f_hits[0]
@@ -1483,13 +1515,9 @@ class CommandHandler:
                         auto_delete_sec=0.0,
                     )
                     return True
-            prof = resolve_gemini_voice(v_clean, default="Puck")
-            stored = f"{prof['name']} | {st_part.strip()}" if st_part.strip() else prof["name"]
-            await self.db.update_chat(chat_id, voice_override=stored)
-            st_lbl = f"\nПостоянный стиль: <i>{esc_html(st_part.strip())}</i>" if st_part.strip() else ""
             await reply_html(
-                f"🎙 Переключил голос чата на Gemini {prof['emoji']} <b>{prof['name']}</b> ({prof['pitch']}) — {esc_html(prof['personality'])}{st_lbl}",
-                auto_delete_sec=0.0,
+                f"Голос <code>{esc_html(v_clean)}</code> не найден в Fish Audio и не совпадает с голосами Gemini — настройки чата не изменены.\n"
+                "Используй <code>/слголос поиск &lt;запрос&gt;</code>, чтобы найти точный 32-hex ID."
             )
             return True
 

@@ -333,21 +333,21 @@ class ArtPipeline:
     ) -> None:
         """Save generated art/sticker into THIS chat's isolated visual gallery (with dHash dedup + vector indexing)."""
         try:
-            dh = compute_dhash(img_bytes)
+            dh = await asyncio.to_thread(compute_dhash, img_bytes)
             if dh and await self.db.find_media_by_dhash(chat_id, dh):
                 return
             cdir = self.vault_dir / f"chat_{int(chat_id)}"
             cdir.mkdir(parents=True, exist_ok=True)
             ext = "webp" if "webp" in mime else ("png" if "png" in mime else "jpg")
             fp = cdir / f"gen_{int(time.time())}_{uuid.uuid4().hex[:6]}.{ext}"
-            fp.write_bytes(img_bytes)
+            await asyncio.to_thread(fp.write_bytes, img_bytes)
             vid = await self.db.save_media_item(
                 chat_id=chat_id,
                 source_msg_id=int(sent_msg_id or 0),
                 media_kind=kind,
                 title=title[:140],
                 tags=tags[:240],
-                note=f"Создано Славиком по запросу",
+                note="Создано Славиком по запросу",
                 vision_desc=desc[:500],
                 file_path=str(fp),
                 mime_type=mime,
@@ -380,36 +380,39 @@ class ArtPipeline:
         limit: int = 3,
         download: bool = True,
         min_prob: float = 0.42,
-        include_self_generated: bool = False,
+        include_self_generated: bool = True,
         appearance: str = "",
         verify_canon: bool = False,
-        ref_type: str = "canon",
+        ref_type: str = "any",
     ) -> list[dict[str, Any]]:
-        """Gemini Decision 1 Visual Reference Hunter (strictly scoped to THIS chat_id!):
-        Searches across the ENTIRE chat history by BOTH name AND visual appearance (no 120-item recency cutoff,
-        Cyrillic->Latin translit & vector recall), excludes Slavik's own past generated arts by default, and
-        optionally verifies top candidates on real pixels (CANON vs FANART/PARODY/AU)."""
+        """Visual Reference Hunter (strictly scoped to THIS chat_id!):
+        Searches across the ENTIRE chat history by name AND/OR appearance (Cyrillic->Latin translit + vector recall).
+        Labels provenance transparently (original human upload vs bot-generated past art) without silently hiding data
+        by default, so the AI decides based on conversational context. Optionally inspects top candidates on real pixels."""
         q = (query or "").strip()
         app_s = (appearance or "").strip()
-        rt = str(ref_type or "canon").strip().lower()
+        rt = str(ref_type or "any").strip().lower()
         if rt not in ("canon", "fanart", "any"):
-            rt = "canon"
+            rt = "any"
         if not q and not app_s:
             return []
         if not q:
             q = app_s
         search_combo = f"{q} {app_s}".strip() if app_s else q
-        candidates: list[dict[str, Any]] = []
+        orig_candidates: list[dict[str, Any]] = []
+        gen_candidates: list[dict[str, Any]] = []
         seen_vault_ids: set[int] = set()
         seen_msg_ids: set[int] = set()
         sh_low = (sender_hint or "").strip().lstrip("@").lower()
-        me_uid = 0
-        if client is not None:
-            try:
-                me_o = await client.get_me()
-                me_uid = int(getattr(me_o, "id", 0) or 0)
-            except Exception:
-                me_uid = 0
+
+        def _total_cands() -> int:
+            return len(orig_candidates) + len(gen_candidates)
+
+        def _push_cand(cand: dict[str, Any]) -> None:
+            if cand.get("is_self_generated"):
+                gen_candidates.append(cand)
+            else:
+                orig_candidates.append(cand)
 
         def _add_vault_row(v: dict[str, Any]) -> None:
             vid = int(v.get("id") or 0)
@@ -431,14 +434,14 @@ class ArtPipeline:
             if src_mid > 0:
                 seen_msg_ids.add(src_mid)
             src_tag = (
-                f"⚠️ СВОЯ ПРОШЛАЯ ГЕНЕРАЦИЯ Славика (НЕ исходный канон — только для правки!)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки/продолжения, не исходный канон)"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mk} | от: {v.get('sender_name') or '?'}"
             )
             vis_clean = _clean_ref_desc(v.get("vision_desc") or "", max_len=300)
-            note_s = str(v.get("note") or "").strip()[:100]
-            title_s = str(v.get("title") or "").strip()[:90]
-            tags_s = str(v.get("tags") or "").strip()[:80]
+            note_s = re.sub(r"\s+", " ", str(v.get("note") or "")).strip()[:100]
+            title_s = re.sub(r"\s+", " ", str(v.get("title") or "")).strip()[:90]
+            tags_s = re.sub(r"\s+", " ", str(v.get("tags") or "")).strip()[:80]
             desc = (
                 f"[ГАЛЕРЕЯ #{vid} | {src_tag}] "
                 f"{title_s}"
@@ -446,7 +449,8 @@ class ArtPipeline:
                 + (f" | ЧТО НА КАРТИНКЕ: {vis_clean}" if vis_clean else "")
                 + (f" | заметка: {note_s}" if note_s and note_s not in title_s else "")
             ).strip()
-            candidates.append({
+            search_text = f"{title_s} {tags_s} {vis_clean} {note_s} {v.get('sender_name') or ''}".strip()
+            _push_cand({
                 "source": "vault",
                 "vault_id": vid,
                 "msg_id": src_mid,
@@ -454,13 +458,14 @@ class ArtPipeline:
                 "mime_type": v.get("mime_type") or "image/jpeg",
                 "is_self_generated": is_self_gen,
                 "label": desc[:480],
+                "search_text": search_text,
             })
 
         def _add_db_msg_row(m: dict[str, Any]) -> None:
             mid = int(m.get("msg_id") or 0)
             if mid <= 0 or mid in seen_msg_ids:
                 return
-            is_self_gen = is_bot_generated_message(m, bot_id=me_uid)
+            is_self_gen = is_bot_generated_message(m)
             if is_self_gen and not include_self_generated:
                 return
             mt = (m.get("media_type") or "").lower()
@@ -472,46 +477,48 @@ class ArtPipeline:
                 return
             seen_msg_ids.add(mid)
             src_tag = (
-                "⚠️ СВОЯ ПРОШЛАЯ ГЕНЕРАЦИЯ Славика (только для правки)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки/продолжения)"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mt} | от: {m.get('sender_name') or '?'} (@{m.get('sender_username') or ''})"
             )
             md_clean = _clean_ref_desc(m.get("media_desc") or "", max_len=280)
-            txt_s = str(m.get("text") or "").strip()[:140]
+            txt_s = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()[:140]
             desc = (
                 f"[ЧАТ #{mid} | {src_tag}] "
                 + (f"подпись: {txt_s} | " if txt_s else "")
                 + (f"ЧТО НА КАРТИНКЕ: {md_clean}" if md_clean else "(описания нет — при сомнении осмотри через chat_inspect_image)")
             ).strip()
-            candidates.append({
+            search_text = f"{txt_s} {md_clean} {m.get('sender_name') or ''} {m.get('sender_username') or ''}".strip()
+            _push_cand({
                 "source": "msg",
                 "msg_id": mid,
                 "is_self_generated": is_self_gen,
                 "label": desc[:480],
+                "search_text": search_text,
             })
 
-        # 1a. PRIORITY: Query + appearance matched Media Vault across FULL chat history (no 120-row cutoff!)
+        # 1a. PRIORITY: Query + appearance matched Media Vault strictly for THIS chat (no 120-row cutoff!)
         try:
             q_vault = await self.db.search_media_vault(
-                search_combo, limit=40, chat_id=chat_id, exclude_generated=(not include_self_generated)
+                search_combo, limit=30, chat_id=chat_id,
+                exclude_generated=(not include_self_generated), strict_chat_id=True,
             )
             for v in q_vault:
-                if int(v.get("chat_id") or 0) in (int(chat_id), 0):
-                    _add_vault_row(v)
+                _add_vault_row(v)
             if app_s and app_s.lower() != q.lower():
                 a_vault = await self.db.search_media_vault(
-                    app_s, limit=25, chat_id=chat_id, exclude_generated=(not include_self_generated)
+                    app_s, limit=20, chat_id=chat_id,
+                    exclude_generated=(not include_self_generated), strict_chat_id=True,
                 )
                 for v in a_vault:
-                    if int(v.get("chat_id") or 0) in (int(chat_id), 0):
-                        _add_vault_row(v)
+                    _add_vault_row(v)
         except Exception as e:
             log.debug("Ref hunter query vault scan skipped: %s", e)
 
-        # 1b. PRIORITY: Semantic vector hits across ALL historical vault items in this chat (catches appearance even without character name!)
+        # 1b. PRIORITY: Semantic vector hits across historical vault items in this chat
         if self.vec_mem is not None and hasattr(self.vec_mem, "hybrid_search"):
             try:
-                vh_res = await self.vec_mem.hybrid_search(chat_id, search_combo, kinds=["vault"], limit=25, use_rerank=False)
+                vh_res = await self.vec_mem.hybrid_search(chat_id, search_combo, kinds=["vault"], limit=15, use_rerank=False)
                 for hit in (vh_res.get("hits") or [] if isinstance(vh_res, dict) else []):
                     rid = int(hit.get("ref_id") or 0)
                     if rid > 0 and rid not in seen_vault_ids:
@@ -521,16 +528,16 @@ class ArtPipeline:
             except Exception as e:
                 log.debug("Ref hunter vec vault scan skipped: %s", e)
 
-        # 1c. PRIORITY: Query + appearance matched historical DB visual messages (finds older photos/stickers!)
+        # 1c. PRIORITY: Query + appearance matched historical DB visual messages
         try:
             q_msgs = await self.db.search_media_messages_for_chat(
-                chat_id, search_combo, limit=30, exclude_bot=(not include_self_generated)
+                chat_id, search_combo, limit=25, exclude_bot=(not include_self_generated)
             )
             for m in q_msgs:
                 _add_db_msg_row(m)
             if app_s and app_s.lower() != q.lower():
                 a_msgs = await self.db.search_media_messages_for_chat(
-                    chat_id, app_s, limit=20, exclude_bot=(not include_self_generated)
+                    chat_id, app_s, limit=15, exclude_bot=(not include_self_generated)
                 )
                 for m in a_msgs:
                     _add_db_msg_row(m)
@@ -538,15 +545,21 @@ class ArtPipeline:
             log.debug("Ref hunter query DB media scan skipped: %s", e)
 
         # 1d. PRIORITY: Live Telegram historical search for query tokens (catches older photos not yet in DB!)
-        if client is not None and len(candidates) < 80:
+        if client is not None and _total_cands() < 84:
             try:
-                _tg_stop = {"славик", "нарисуй", "сделай", "стикер", "фото", "картинка", "нейромафия", "образ", "персонаж"}
-                q_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{4,}", q) if w.lower() not in _tg_stop][:2]
-                for tok in q_toks:
-                    async for m in client.iter_messages(chat_id, search=tok, limit=15):
+                _tg_stop = {"нарисуй", "сделай", "стикер", "фото", "картинка", "образ", "персонаж"}
+                raw_tg = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q) if w.lower() not in _tg_stop]
+                q_toks: list[str] = []
+                for w in raw_tg[:2]:
+                    q_toks.append(w)
+                    wl = ru_to_lat(w)
+                    if wl and wl.lower() != w.lower() and len(wl) >= 3 and len(q_toks) < 3:
+                        q_toks.append(wl)
+                for tok in q_toks[:3]:
+                    async for m in client.iter_messages(chat_id, search=tok, limit=12):
                         if not m or not m.media or int(m.id) in seen_msg_ids:
                             continue
-                        is_self_tg = is_bot_generated_message(m, bot_id=me_uid)
+                        is_self_tg = is_bot_generated_message(m)
                         if is_self_tg and not include_self_generated:
                             continue
                         is_ph = isinstance(m.media, MessageMediaPhoto)
@@ -573,46 +586,52 @@ class ArtPipeline:
                             continue
                         seen_msg_ids.add(int(m.id))
                         kind_s = "стикер" if is_st else "фото"
-                        src_tag = "⚠️ СВОЯ ГЕНЕРАЦИЯ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
-                        desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {(m.raw_text or '')[:160]}".strip()
-                        candidates.append({
+                        src_tag = "🖌️ СВОЙ ПРОШЛЫЙ АРТ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
+                        raw_t = re.sub(r"\s+", " ", str(m.raw_text or "")).strip()[:160]
+                        desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {raw_t}".strip()
+                        _push_cand({
                             "source": "msg",
                             "msg_id": int(m.id),
                             "tg_msg": m,
                             "is_self_generated": is_self_tg,
                             "label": desc[:480],
+                            "search_text": f"{st_info} {raw_t} {sn} {su}".strip(),
                         })
             except Exception as e:
                 log.debug("Ref hunter live TG search skipped: %s", e)
 
-        # 2. Recent per-chat Visual Gallery (fills remaining candidate budget up to 96)
-        try:
-            v_rows = await self.db.list_chat_media_only(
-                chat_id, limit=60, exclude_generated=(not include_self_generated)
-            )
-            for v in v_rows:
-                _add_vault_row(v)
-        except Exception as e:
-            log.debug("Ref hunter vault scan skipped: %s", e)
+        # 2. Recent per-chat Visual Gallery (only fill remaining budget up to 96)
+        if len(orig_candidates) < 76:
+            try:
+                v_rows = await self.db.list_chat_media_only(
+                    chat_id, limit=50, exclude_generated=(not include_self_generated)
+                )
+                for v in v_rows:
+                    _add_vault_row(v)
+            except Exception as e:
+                log.debug("Ref hunter vault scan skipped: %s", e)
 
         # 3. Recent stored visual messages in DB strictly for THIS chat_id
-        try:
-            m_rows = await self.db.list_media_messages_for_chat(
-                chat_id, limit=60, exclude_bot=(not include_self_generated)
-            )
-            for m in m_rows:
-                _add_db_msg_row(m)
-        except Exception as e:
-            log.debug("Ref hunter DB media scan skipped: %s", e)
-
-        # 4. Live Telegram recent stickers & photos in THIS chat (catches fresh sticker packs!)
-        if client is not None and len(candidates) < 120:
+        if len(orig_candidates) < 84:
             try:
-                tg_msgs = await client.get_messages(chat_id, limit=80)
+                m_rows = await self.db.list_media_messages_for_chat(
+                    chat_id, limit=50, exclude_bot=(not include_self_generated)
+                )
+                for m in m_rows:
+                    _add_db_msg_row(m)
+            except Exception as e:
+                log.debug("Ref hunter DB media scan skipped: %s", e)
+
+        # 4. Live Telegram recent stickers & photos ONLY if candidate budget still has room (<92)
+        if client is not None and _total_cands() < 92:
+            try:
+                tg_msgs = await client.get_messages(chat_id, limit=60)
                 for m in (tg_msgs or []):
+                    if _total_cands() >= 96:
+                        break
                     if not m or not m.media or int(m.id) in seen_msg_ids:
                         continue
-                    is_self_tg = is_bot_generated_message(m, bot_id=me_uid)
+                    is_self_tg = is_bot_generated_message(m)
                     if is_self_tg and not include_self_generated:
                         continue
                     is_ph = isinstance(m.media, MessageMediaPhoto)
@@ -639,49 +658,61 @@ class ArtPipeline:
                         continue
                     seen_msg_ids.add(int(m.id))
                     kind_s = "стикер" if is_st else "фото"
-                    src_tag = "⚠️ СВОЯ ГЕНЕРАЦИЯ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
-                    desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {(m.raw_text or '')[:160]}".strip()
-                    candidates.append({
+                    src_tag = "🖌️ СВОЙ ПРОШЛЫЙ АРТ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
+                    raw_t = re.sub(r"\s+", " ", str(m.raw_text or "")).strip()[:160]
+                    desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {raw_t}".strip()
+                    _push_cand({
                         "source": "msg",
                         "msg_id": int(m.id),
                         "tg_msg": m,
                         "is_self_generated": is_self_tg,
                         "label": desc[:480],
+                        "search_text": f"{st_info} {raw_t} {sn} {su}".strip(),
                     })
             except Exception as e:
                 log.debug("Ref hunter live TG scan skipped: %s", e)
 
+        # Originals first (up to 76 slots reserved so bot-generated arts never crowd out historical originals!)
+        orig_slice = orig_candidates[:76]
+        gen_slice = gen_candidates[: max(0, 96 - len(orig_slice))]
+        candidates = orig_slice + gen_slice
+        if len(candidates) < 96 and len(orig_candidates) > 76:
+            candidates.extend(orig_candidates[76 : 96 - len(gen_slice)])
+        candidates = candidates[:96]
         if not candidates:
             return []
 
-        # Score ALL visual candidates via opencode-go/gemini-decision-1!
+        # Score visual candidates via opencode-go/gemini-decision-1!
         ranked: list[tuple[dict[str, Any], float]] = []
         decision_succeeded = False
         if self.llm.settings.opencode_go_api_key:
             try:
-                labels = [c["label"] for c in candidates[:96]]
+                labels = [c["label"] for c in candidates]
                 if rt == "fanart":
                     score_q = (
-                        f"Ищем ФАНАРТЫ, ПАРОДИИ, AU-переодевания, шуточные мемы или фанатские перерисовки для «{q}»"
+                        f"Ищем ФАНАРТЫ, ПАРОДИИ, AU-переодевания, мемы или фанатские перерисовки для «{q}»"
                         + (f" (внешность/детали: «{app_s}»)" if app_s else "")
                         + (f" (от участника {sender_hint})" if sender_hint else "")
-                        + ". Ставь высокий балл (0.75–1.0) именно ФАНАРТАМ, ПАРОДИЯМ, мемам (Among Us, Countryballs, костюмы горничной/качка/анонимуса, комиксы, хуманизации); "
-                        "ЗАНИЖАЙ (<0.35) стандартные чистые каноничные портреты/колобки и посторонние скриншоты интерфейса."
+                        + ". Ставь высокий балл (0.75–1.0) именно фанатским перерисовкам, пародиям, AU-костюмам, комиксам и мемам по этому персонажу; "
+                        "занижай (<0.35) стандартные чистые базовые портреты и посторонние скриншоты."
                     )
-                elif app_s:
+                elif rt == "canon":
                     score_q = (
-                        f"Ищем ЧИСТЫЙ КАНОНИЧНЫЙ визуальный референс для «{q}» с внешностью: «{app_s}»"
+                        f"Ищем чистый ОРИГИНАЛЬНЫЙ/КАНОНИЧНЫЙ визуальный образ для «{q}»"
+                        + (f" с внешностью: «{app_s}»" if app_s else "")
                         + (f" (от участника {sender_hint})" if sender_hint else "")
-                        + ". Ставь высокий балл (0.75–1.0) ТОЛЬКО чистым каноничным портретам/стикерам/оригиналам, "
-                        "чья внешность реально совпадает с описанием; сильно занижай (<0.35) фанарты, пародии, "
-                        "AU-костюмы, мемы (напр. Among Us/Countryballs) и посторонние сюжетные сцены, даже если имя упомянуто в подписи."
+                        + ". Отдавай приоритет (0.75–1.0) чистым оригинальным портретам, стикерам и спрайтам самого персонажа; "
+                        "занижай (<0.35) очевидные пародии, AU-переодевания, шумные посторонние сюжетные сцены и прошлые сгенерированные арты."
                     )
                 else:
+                    # rt == "any": NEUTRAL relevance scoring (never suppresses fanarts OR canons — AI decides!)
                     score_q = (
-                        f"Подходит ли этот элемент как ЧИСТЫЙ КАНОНИЧНЫЙ визуальный референс для персонажа/объекта/стиля "
-                        f"из запроса: «{q}»" + (f" (от участника {sender_hint})" if sender_hint else "")
-                        + "? Отдавай приоритет оригинальным каноничным портретам/стикерам/спрайтам самого персонажа; "
-                        "сильно занижай фанарты, пародии, мемы-переделки (Among Us и т.п.), случайные сюжетные коллажи и старые генерации."
+                        f"Оцени визуальную релевантность этой картинки для запроса: «{q}»"
+                        + (f" (внешность/детали: «{app_s}»)" if app_s else "")
+                        + (f" (от участника {sender_hint})" if sender_hint else "")
+                        + ". Ставь высокий балл (0.70–1.0) ВСЕМ картинкам, реально изображающим целевого персонажа/объект/сцену "
+                        "(как чистым оригиналам/канонам, так и фанатартам, пародиям, мемам и прошлым артам с этим персонажем); "
+                        "занижай (<0.35) только посторонние изображения и скриншоты не по теме."
                     )
                 _fb_ap: list[str] = []
                 try:
@@ -703,13 +734,15 @@ class ArtPipeline:
             except Exception as e:
                 log.debug("Gemini Decision ref scoring fallback: %s", e)
 
-        # Lexical fallback ONLY if Decision scoring failed or is not configured (supports appearance + Cyrillic->Latin translit!)
+        # Lexical fallback ONLY if Decision scoring failed or is not configured (matches clean search_text, no boilerplate!)
         if not ranked and not decision_succeeded:
             raw_toks = [t for t in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", search_combo.lower().replace("ё", "е")) if t not in ("стикер", "арт", "сделай", "нарисуй", "стиле", "для")]
             tok_sets: list[list[str]] = []
             for t in raw_toks:
                 vs = [t]
                 if len(t) >= 6:
+                    vs.append(t[:-1])
+                elif len(t) == 5 and t[-1] in "аяеиоуыюь":
                     vs.append(t[:-1])
                 lt = ru_to_lat(t)
                 if lt and lt != t and len(lt) >= 3:
@@ -718,28 +751,32 @@ class ArtPipeline:
                         vs.append(lt[:-1])
                 tok_sets.append(vs)
             for c in candidates:
-                low_l = c["label"].lower().replace("ё", "е")
+                low_l = str(c.get("search_text") or c["label"]).lower().replace("ё", "е")
                 hits = sum(1 for vs in tok_sets if any(v in low_l for v in vs))
                 if hits > 0:
-                    ranked.append((c, min(0.85, 0.35 + 0.2 * hits)))
-            ranked.sort(key=lambda x: x[1], reverse=True)
+                    ranked.append((c, min(0.95, 0.30 + 0.12 * hits)))
+            ranked.sort(key=lambda x: (x[1], 0 if x[0].get("is_self_generated") else 1), reverse=True)
 
+        lim_n = max(1, min(8, int(limit)))
+        # When verify_canon=True, inspect a wider pool (up to 8 tiles) BEFORE slicing to lim_n so text-rank #4 canon isn't missed!
+        pool_n = max(lim_n, min(8, lim_n * 2)) if verify_canon else lim_n
         need_bytes = bool(download or verify_canon)
         results: list[dict[str, Any]] = []
         judge_blobs: list[tuple[int, bytes]] = []
-        for cand, prob in ranked[: max(1, min(6, int(limit)))]:
+        for cand, prob in ranked[:pool_n]:
             item = {
                 "source": cand["source"],
                 "vault_id": cand.get("vault_id", 0),
                 "msg_id": cand.get("msg_id", 0),
                 "prob": round(prob, 4),
                 "label": cand["label"],
+                "is_self_generated": bool(cand.get("is_self_generated", False)),
             }
             raw_b = b""
             mime_b = "image/jpeg"
             if need_bytes:
                 if cand["source"] == "vault" and cand.get("file_path") and Path(cand["file_path"]).is_file():
-                    raw_b = Path(cand["file_path"]).read_bytes()
+                    raw_b = await asyncio.to_thread(Path(cand["file_path"]).read_bytes)
                     mime_b = cand.get("mime_type") or _sniff_image_mime(raw_b) or "image/jpeg"
                 elif cand["source"] == "msg" and client is not None and cand.get("msg_id"):
                     try:
@@ -757,7 +794,7 @@ class ArtPipeline:
                         judge_blobs.append((len(results), raw_b))
             results.append(item)
 
-        # Optional 1-call Vision Contact-Sheet Judge: distinguishes CANON vs FANART/AU/PARODY on real pixels!
+        # Optional 1-call Vision Contact-Sheet Inspector: reports factual pixel observations & canon vs fanart tags!
         if verify_canon and judge_blobs and hasattr(self.llm, "vision_describe"):
             try:
                 from .ref_engine import RefEngine
@@ -768,10 +805,21 @@ class ArtPipeline:
                     or await self.db.get_setting("vision_model", self.settings.default_chat_model)
                 )
                 reng = RefEngine(self.db, self.llm)
+                ent_must = app_s
+                ent_not = ""
+                try:
+                    ent_row = await reng.resolve_visual_entity(chat_id, q)
+                    if ent_row:
+                        if ent_row.get("must_have"):
+                            ent_must = f"{app_s}; {ent_row['must_have']}".strip("; ") if app_s else str(ent_row["must_have"])
+                        ent_not = str(ent_row.get("not_to_confuse_with") or "")
+                except Exception:
+                    pass
                 judged = await reng.judge_candidates_pixels(
                     candidates=[{"idx": r_idx, "bytes": blob, "label": results[r_idx]["label"][:120]} for r_idx, blob in judge_blobs],
                     target_character=q,
-                    must_have=app_s,
+                    must_have=ent_must,
+                    not_to_confuse_with=ent_not,
                     namespace="canon_vs_fanart",
                     model=_v_mdl,
                 )
@@ -779,11 +827,13 @@ class ArtPipeline:
                 for grp in (judged.get("exact_matches") or []) + (judged.get("rejected") or []):
                     if "idx" in grp:
                         v_map[int(grp["idx"])] = grp
-                _rank_ord = (
-                    {"FANART_OR_GENDERBEND": 0, "EXACT_MATCH": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4}
-                    if rt == "fanart"
-                    else {"EXACT_MATCH": 0, "FANART_OR_GENDERBEND": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4}
-                )
+                if rt == "fanart":
+                    _rank_ord = {"FANART_OR_GENDERBEND": 0, "EXACT_MATCH": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4, "CAPTION_ONLY_TRAP": 4}
+                elif rt == "canon":
+                    _rank_ord = {"EXACT_MATCH": 0, "FANART_OR_GENDERBEND": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4, "CAPTION_ONLY_TRAP": 4}
+                else:
+                    # rt == "any": keep BOTH clean originals and fanarts at top tier (0), only demote off-topic/wrong character!
+                    _rank_ord = {"EXACT_MATCH": 0, "FANART_OR_GENDERBEND": 0, "NOT_FOUND": 1, "WRONG_TEXT": 2, "WRONG_CHARACTER": 3, "CAPTION_ONLY_TRAP": 3}
                 for r_idx, item in enumerate(results):
                     vj = v_map.get(r_idx)
                     if not vj:
@@ -794,7 +844,9 @@ class ArtPipeline:
                     if vd == "EXACT_MATCH":
                         badge = "[✅ КАНОН/ОРИГИНАЛ]"
                     elif vd == "FANART_OR_GENDERBEND":
-                        badge = "[🎨 ФАНАРТ/AU/ПАРОДИЯ — НЕ канон!]"
+                        badge = "[🎨 ФАНАРТ/AU/ПАРОДИЯ]" if rt in ("fanart", "any") else "[🎨 ФАНАРТ/AU/ПАРОДИЯ — НЕ канон!]"
+                    elif vd == "CAPTION_ONLY_TRAP":
+                        badge = "[⚠️ ТЕКСТ ТОЛЬКО В ПОДПИСИ]"
                     elif vd in ("WRONG_CHARACTER", "WRONG_TEXT"):
                         badge = "[❌ ДРУГОЙ ПЕРСОНАЖ/НЕ ПО ТЕМЕ]"
                     else:
@@ -810,7 +862,7 @@ class ArtPipeline:
             except Exception as je:
                 log.debug("find_chat_visual_refs verify_canon skipped: %s", je)
 
-        return results
+        return results[:lim_n]
 
     def list_jobs(self, limit: int = 25) -> list[dict[str, Any]]:
         return [j.to_dict() for j in reversed(self.jobs[-limit:])]
@@ -1071,73 +1123,6 @@ class ArtPipeline:
                 return None
         return ir.content, ct
 
-    async def _fetch_web_ref_images(self, public_subject: str, limit: int = 2) -> list[tuple[bytes, str]]:
-        """Privacy-sanitized public visual reference search: tries Pinterest first, falls back to Tavily."""
-        q = re.sub(r"@[A-Za-z0-9_]+", "", public_subject or "").strip()
-        if not q or len(q) < 3:
-            return []
-        cand_urls: list[str] = []
-        # 1. Public Pinterest visual references (best for art styles, aesthetics, character design)
-        try:
-            p_res = await get_pinterest_client().search_pins(f"{q} art reference", max_results=5)
-            for pin in (p_res.get("pins") or []):
-                u = str(pin.get("image_url") or "").strip()
-                if u:
-                    cand_urls.append(u)
-        except Exception as e:
-            log.debug("Pinterest web ref skipped: %s", e)
-
-        # 2. Fallback: Tavily web image search
-        if len(cand_urls) < limit and self.settings.tavily_api_key:
-            try:
-                async with httpx.AsyncClient(timeout=15.0) as hc:
-                    r = await hc.post(
-                        "https://api.tavily.com/search",
-                        json={
-                            "api_key": self.settings.tavily_api_key,
-                            "query": f"{q} character official art reference",
-                            "include_images": True,
-                            "max_results": 3,
-                        },
-                    )
-                    r.raise_for_status()
-                    for u in (r.json().get("images") or [])[:5]:
-                        url = str(u.get("url") if isinstance(u, dict) else u or "").strip()
-                        if url and url not in cand_urls:
-                            cand_urls.append(url)
-            except Exception as e:
-                log.debug("Tavily web ref search skipped: %s", e)
-
-        raw_downloaded: list[tuple[bytes, str]] = []
-        for url in cand_urls[:6]:
-            got = await self._download_safe_ref_url(url, allow_nsfw=False, label="web_ref")
-            if got:
-                raw_downloaded.append(got)
-                if len(raw_downloaded) >= max(limit * 2, 4):
-                    break
-        if not raw_downloaded:
-            return []
-        # Ref Engine 2.0 Contact-Sheet Pixel Judge: verify web refs actually match the target canon/character!
-        try:
-            from .ref_engine import RefEngine
-
-            reng = RefEngine(self.db, self.llm)
-            judged = await reng.judge_candidates_pixels(
-                candidates=[{"idx": i, "bytes": b, "mime": m} for i, (b, m) in enumerate(raw_downloaded)],
-                target_character=q,
-                namespace="public_canon",
-            )
-            verified_idxs = [int(x["idx"]) for x in (judged.get("exact_matches") or []) if "idx" in x]
-            if verified_idxs:
-                return [raw_downloaded[i] for i in verified_idxs[:limit]]
-            # If judge ran and rejected every candidate as WRONG_CHARACTER / FANART_OR_GENDERBEND -> return [] (no blind substitution!)
-            if judged.get("rejected"):
-                log.info("Web ref pixel judge rejected all %d candidates for %r", len(raw_downloaded), q[:60])
-                return []
-        except Exception as pe:
-            log.debug("Web ref pixel judge fallback: %s", pe)
-        return raw_downloaded[:limit]
-
     async def run_prompt_master(
         self,
         raw_request: str,
@@ -1216,7 +1201,8 @@ class ArtPipeline:
             + "\n"
             if ref_context else ""
         )
-        notes_block = f"УКАЗАНИЯ ПО РЕФЕРЕНСАМ (что именно брать / что игнорировать): {ref_notes[:420]}\n" if (ref_notes or "").strip() else ""
+        notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:420]
+        notes_block = f"УКАЗАНИЯ ПО РЕФЕРЕНСАМ (что именно брать / что игнорировать): {notes_clean}\n" if notes_clean else ""
         user_msg = (
             f"Автор запроса: {sender_name}\n"
             f"Активные участники этого чата: {', '.join((roster_lines or [])[:25]) or 'неизвестно'}\n"
@@ -1224,7 +1210,7 @@ class ArtPipeline:
             f"{canon_block}"
             f"{refs_block}"
             f"{notes_block}"
-            f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (с рефов брать только внешность персонажей)'}\n"
+            f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
             f"Запрос: {raw_request}"
         )
         try:
@@ -1245,7 +1231,9 @@ class ArtPipeline:
             log.warning("Prompt master fallback: %s", e)
         return {
             "prompt": f"{style_prefix} {raw_request}".strip(),
-            "include_sender_avatar": any(w in raw_request.lower() for w in ("меня", "со мной", "мою аву", "себя")),
+            "include_sender_avatar": bool(
+                re.search(r"(?<![а-яёa-z])(?:меня|со\s+мной|мою\s+ав\w*|себя)(?![а-яёa-z])", raw_request.lower())
+            ),
             "participant_names": [],
             "fandom_queries": [],
             "web_ref_query": "",
@@ -1426,13 +1414,16 @@ class ArtPipeline:
                 for r in roster
             ]
             # Collect exact visual context of every explicit reference BEFORE Prompt Master runs,
-            # so Prompt Master knows WHAT is depicted on each reference and tells the generator what to extract vs ignore!
+            # caching DB rows so we never query them twice!
             pre_ref_context: list[str] = []
+            cached_msg_rows: dict[int, Optional[dict[str, Any]]] = {}
+            cached_vault_rows: dict[int, Optional[dict[str, Any]]] = {}
             for pn in (participant_names or [])[:5]:
-                pre_ref_context.append(f"Аватар участника чата «{pn}»")
-            for mid in (ref_msg_ids or [])[:3]:
+                pre_ref_context.append(f"Аватар участника чата «{re.sub(r'\\s+', ' ', str(pn)).strip()}»")
+            for mid in (ref_msg_ids or [])[:6]:
                 try:
                     mr = await self.db.get_message_by_id(job.chat_id, int(mid))
+                    cached_msg_rows[int(mid)] = mr
                     if mr:
                         md_c = _clean_ref_desc(mr.get("media_desc") or "", max_len=240)
                         txt_c = re.sub(r"\s+", " ", str(mr.get("text") or "")).strip()[:100]
@@ -1444,20 +1435,23 @@ class ArtPipeline:
                         pre_ref_context.append(f"сообщ.#{int(mid)} (картинка из чата)")
                 except Exception:
                     pass
-            for mv_id in (ref_media_ids or [])[:3]:
+            for mv_id in (ref_media_ids or [])[:6]:
                 try:
                     it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                    cached_vault_rows[int(mv_id)] = it
                     if it:
                         vd_c = _clean_ref_desc(it.get("vision_desc") or "", max_len=260)
-                        vt_c = str(it.get("title") or "")[:90]
+                        vt_c = re.sub(r"\s+", " ", str(it.get("title") or "")).strip()[:90]
                         src_s = "прошлый арт Славика" if is_bot_generated_media_item(it, bot_name=self.settings.bot_name) else f"оригинал от {it.get('sender_name') or '?'}"
                         pre_ref_context.append(
                             f"сейф#{int(mv_id)} ({src_s}, {vt_c})" + (f" | на картинке: {vd_c}" if vd_c else "")
                         )
                 except Exception:
                     pass
-            for rurl in (ref_urls or [])[:2]:
+            for rurl in (ref_urls or [])[:4]:
                 pre_ref_context.append(f"веб-реф ({str(rurl)[:80]})")
+            for ep in (extra_ref_paths or [])[:4]:
+                pre_ref_context.append(f"локальный файл ({Path(ep).name[:60]})")
 
             plan: dict[str, Any]
             pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id)
@@ -1488,63 +1482,17 @@ class ArtPipeline:
             ref_labels: list[str] = []
             ref_sources: list[str] = []
             seen_uids: set[int] = set()
+            ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
 
-            # 1. Sender avatar (ONLY if explicitly requested — never hijack group scenes with requester's avatar!)
-            req_low = (job.raw_request or "").lower()
-            explicit_self_cue = bool(
-                re.search(r"(?<![а-яёa-z])(?:меня|со\s+мной|мою\s+ав\w*|себя|мне\s+ав\w*)(?![а-яёa-z])", req_low)
-                or (job.user_name and name_match_score(job.user_name, job.raw_request, "") >= 0.85)
-            )
-            if include_sender_avatar or (plan.get("include_sender_avatar") and explicit_self_cue):
-                av = await self._fetch_avatar(client, job.user_id)
-                if av:
-                    ref_images.append(av)
-                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
-                    ref_sources.append(f"аватар {job.user_name}")
-                    seen_uids.add(job.user_id)
+            # 1. Explicit agent-selected visual refs FIRST (NEVER evicted by auto-avatars out of the 6-image cap!)
+            if edit_mode:
+                _ref_directive = "BASE IMAGE TO EDIT — keep its overall layout/characters and apply ONLY the requested edits."
+            elif ref_notes_clean:
+                _ref_directive = "REFERENCE IMAGE — follow EXPLICIT REFERENCE USAGE DIRECTIVES below for exactly what to keep vs ignore (by default preserve character identity/design in a fresh scene)."
+            else:
+                _ref_directive = "CHARACTER/STYLE REFERENCE ONLY — extract ONLY the target character's recognizable face, hair, outfit and design; COMPLETELY IGNORE the old background, action, pose, props, and unrelated scene from this image!"
 
-            # 2. Mentioned chat participants' avatars (supports Cyrillic translit, stretched nicks, Unicode fonts & live Telegram roster!)
-            me_uid = 0
-            try:
-                me_o = await client.get_me() if client else None
-                me_uid = int(getattr(me_o, "id", 0) or 0)
-            except Exception:
-                me_uid = 0
-            explicit_bot_cue = bool(
-                any(str(x).strip().lower().lstrip("@") in ("славик", "slavik", "slavik_userbot", "тебя", "твою аву", "себя") for x in participant_names)
-                or re.search(r"(?:со\s+славиком|славика\s+в\s+кадр|с\s+тобой|твою\s+ав\w*|аву\s+славика)", req_low)
-            )
-            all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
-
-            # Auto-detect mentioned roster members ONLY when agent didn't already supply explicit non-avatar visual refs
-            has_explicit_visual_refs = bool(ref_msg_ids or ref_media_ids or extra_ref_paths or ref_urls)
-            if len(all_pnames) < 5 and not has_explicit_visual_refs:
-                auto_p = await self.extract_requested_participants(client, job.chat_id, job.raw_request or "", exclude_bot_id=(0 if explicit_bot_cue else me_uid))
-                for _, nm_a, _ in auto_p:
-                    if nm_a not in all_pnames:
-                        all_pnames.append(nm_a)
-
-            for pname in all_pnames[:5]:
-                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
-                if resolved and int(resolved[0]) not in seen_uids:
-                    uid_r, name_r, _ = resolved
-                    # Never silently inject Slavik's own avatar unless user explicitly asked for Slavik in the art!
-                    if me_uid and uid_r == me_uid and not explicit_bot_cue:
-                        continue
-                    av = await self._fetch_avatar(client, uid_r)
-                    if av:
-                        ref_images.append(av)
-                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
-                        ref_sources.append(f"аватар {name_r}")
-                        seen_uids.add(uid_r)
-
-            # 2b. Explicit chat message image refs (ref_msg_ids)
-            _ref_directive = (
-                "BASE IMAGE TO EDIT — keep its overall layout/characters and apply ONLY the requested edits."
-                if edit_mode
-                else "CHARACTER/STYLE REFERENCE ONLY — extract ONLY the target character's recognizable face, hair, outfit and design; COMPLETELY IGNORE the old background, action, pose, props, and unrelated scene from this image!"
-            )
-            for mid in (ref_msg_ids or [])[:3]:
+            for mid in (ref_msg_ids or [])[:6]:
                 if len(ref_images) >= 6:
                     break
                 try:
@@ -1556,30 +1504,33 @@ class ArtPipeline:
                             ref_images.append((raw_m, sniffed))
                             ref_sources.append(f"сообщ.#{int(mid)}")
                             mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
-                            mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
+                            mr_db = cached_msg_rows.get(int(mid))
+                            if mr_db is None and int(mid) not in cached_msg_rows:
+                                mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
                             md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=200)
                             desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
                             ref_labels.append(f"Reference image #{len(ref_images)} (chat msg #{int(mid)}{desc_part}) — {_ref_directive}")
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
 
-            # 2c. Explicit Media Vault refs (ref_media_ids), explicit ref_urls (e.g. Pinterest pins) & extra local paths
-            for mv_id in (ref_media_ids or [])[:3]:
+            for mv_id in (ref_media_ids or [])[:6]:
                 if len(ref_images) >= 6:
                     break
-                item = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                item = cached_vault_rows.get(int(mv_id))
+                if item is None and int(mv_id) not in cached_vault_rows:
+                    item = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
                 if item and item.get("file_path") and Path(item["file_path"]).is_file():
                     p = Path(item["file_path"])
                     mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
                     if mime_m.startswith("image/"):
-                        ref_images.append((p.read_bytes(), mime_m))
-                        v_title = str(item.get("title") or p.name)[:60]
+                        ref_images.append((await asyncio.to_thread(p.read_bytes), mime_m))
+                        v_title = re.sub(r"\s+", " ", str(item.get("title") or p.name)).strip()[:60]
                         v_vis = _clean_ref_desc(item.get("vision_desc") or "", max_len=220)
                         ref_sources.append(f"сейф#{int(mv_id)} ({v_title[:35]})")
                         desc_part = f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]"
                         ref_labels.append(f"Reference image #{len(ref_images)} (vault #{int(mv_id)}{desc_part}) — {_ref_directive}")
 
-            for rurl in (ref_urls or [])[:2]:
+            for rurl in (ref_urls or [])[:4]:
                 if len(ref_images) >= 6:
                     break
                 got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="explicit_ref_url")
@@ -1588,28 +1539,68 @@ class ArtPipeline:
                     ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
                     ref_labels.append(f"Reference image #{len(ref_images)} (verified web visual reference) — {_ref_directive}")
 
-            for ep in (extra_ref_paths or [])[:3]:
+            for ep in (extra_ref_paths or [])[:4]:
                 if len(ref_images) >= 6:
                     break
                 if Path(ep).is_file():
                     p = Path(ep)
                     mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
-                    ref_images.append((p.read_bytes(), mime_e))
+                    ref_images.append((await asyncio.to_thread(p.read_bytes), mime_e))
                     ref_sources.append(f"файл {p.name}")
                     ref_labels.append(f"Reference image #{len(ref_images)} (curated image {p.name}) — {_ref_directive}")
 
-            # 3. Fandom DB local character reference images
+            has_explicit_visual_refs = bool(ref_images)
+
+            # 2. Sender avatar (trust agent + Prompt Master structured decision — no regex override!)
+            if (include_sender_avatar or bool(plan.get("include_sender_avatar"))) and len(ref_images) < 6:
+                av = await self._fetch_avatar(client, job.user_id)
+                if av:
+                    ref_images.append(av)
+                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
+                    ref_sources.append(f"аватар {job.user_name}")
+                    seen_uids.add(job.user_id)
+
+            # 3. Mentioned chat participants' avatars (trust explicit participant_names + Prompt Master;
+            # only exclude bot from unrequested auto-scan!)
+            me_uid = 0
+            try:
+                me_o = await client.get_me() if client else None
+                me_uid = int(getattr(me_o, "id", 0) or 0)
+            except Exception:
+                me_uid = 0
+            all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
+
+            if len(all_pnames) < 5 and not has_explicit_visual_refs and not edit_mode:
+                auto_p = await self.extract_requested_participants(client, job.chat_id, job.raw_request or "", exclude_bot_id=me_uid)
+                for _, nm_a, _ in auto_p:
+                    if nm_a not in all_pnames:
+                        all_pnames.append(nm_a)
+
+            for pname in all_pnames[:5]:
+                if len(ref_images) >= 6:
+                    break
+                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
+                if resolved and int(resolved[0]) not in seen_uids:
+                    uid_r, name_r, _ = resolved
+                    av = await self._fetch_avatar(client, uid_r)
+                    if av:
+                        ref_images.append(av)
+                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
+                        ref_sources.append(f"аватар {name_r}")
+                        seen_uids.add(uid_r)
+
+            # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
             matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id)
             pre_slugs = {lr.get("slug") for lr in pre_lore}
             lore_text_notes: list[str] = []
             for lr in matched_lore:
                 ip = (lr.get("image_path") or "").strip()
-                if ip and Path(ip).is_file() and len(ref_images) < 6:
-                    raw = Path(ip).read_bytes()
+                if not edit_mode and not has_explicit_visual_refs and ip and Path(ip).is_file() and len(ref_images) < 6:
+                    raw = await asyncio.to_thread(Path(ip).read_bytes)
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
-                    l_title = str(lr.get("title") or "")[:45]
+                    l_title = re.sub(r"\s+", " ", str(lr.get("title") or "")).strip()[:45]
                     ref_sources.append(f"лор ({l_title[:35]})")
                     ref_labels.append(f"Reference image #{len(ref_images)} (canon lore sheet for {l_title}) — strictly preserve this character design in the brand new scene.")
                 l_content = str(lr.get("content") or "").strip()
@@ -1620,9 +1611,9 @@ class ArtPipeline:
                 _map_hdr = (
                     "ATTACHED REFERENCE MAP (EDIT MODE — preserve base image composition and apply requested edits):"
                     if edit_mode
-                    else "ATTACHED REFERENCE MAP (NEW SCENE — take ONLY character identity/design from refs; NEVER copy old backgrounds/plots/poses from refs):"
+                    else "ATTACHED REFERENCE MAP (NEW SCENE — take ONLY character identity/design from refs unless EXPLICIT REFERENCE USAGE DIRECTIVES specify otherwise; NEVER copy old backgrounds/plots/poses from refs):"
                 )
-                _notes_line = f"EXPLICIT REFERENCE USAGE DIRECTIVES: {ref_notes.strip()}\n" if (ref_notes or "").strip() else ""
+                _notes_line = f"EXPLICIT REFERENCE USAGE DIRECTIVES: {ref_notes_clean}\n" if ref_notes_clean else ""
                 prompt = f"{_map_hdr}\n{_notes_line}" + "\n".join(ref_labels) + "\n\n" + prompt
             if lore_text_notes:
                 prompt = "Canon lore context: " + " | ".join(lore_text_notes[:3]) + "\n" + prompt
@@ -1640,7 +1631,11 @@ class ArtPipeline:
             # 5. Optional Visual QA + 1 auto-repair
             qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
             if qa_on:
-                vis_model = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                vis_model = (
+                    chat.get("vision_model_override")
+                    or await self.db.get_setting("vision_model", "")
+                    or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                )
                 ok, hint = await self.visual_qa_check(img_bytes, mime, prompt, vis_model, allow_nsfw)
                 job.qa_verdict = "OK" if ok else f"REPAIR: {hint[:80]}"
                 if not ok and hint:
@@ -2355,7 +2350,7 @@ class ArtPipeline:
             p = Path(ep)
             if p.is_file():
                 mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
-                ref_images.append((p.read_bytes(), mime_e))
+                ref_images.append((await asyncio.to_thread(p.read_bytes), mime_e))
         if plan.get("include_sender_avatar") and len(ref_images) < 4:
             av = await self._fetch_avatar(client, user_id)
             if av:
@@ -2363,7 +2358,11 @@ class ArtPipeline:
         img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
         img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model)
         if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
-            vis_model = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+            vis_model = (
+                chat.get("vision_model_override")
+                or await self.db.get_setting("vision_model", "")
+                or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+            )
             ok, hint = await self.visual_qa_check(img_bytes, mime, prompt, vis_model, allow_nsfw)
             if not ok and hint:
                 try:

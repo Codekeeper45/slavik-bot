@@ -168,18 +168,20 @@ async def test_2_find_chat_visual_refs_originals_first_and_rich_context(tmp_path
             llm=SimpleNamespace(settings=settings),
             sender=SimpleNamespace(),
         )
-        # Default: finds old canonical Gemma sticker #gemma_vid despite 130 newer items, excludes bank heist #gen_vid!
+        # Default (AI-first): finds old canonical Gemma #gemma_vid FIRST despite 130 newer items,
+        # and transparently tags Slavik's own past art instead of hiding it from the AI!
         res_g = await art.find_chat_visual_refs(None, cid, "Гемма", limit=4, download=False)
-        assert any(r.get("vault_id") == gemma_vid for r in res_g), f"Missed Gemma #1: {res_g}"
-        assert all(r.get("vault_id") != gen_vid for r in res_g), f"Leaked self-generated heist: {res_g}"
+        assert res_g and res_g[0].get("vault_id") == gemma_vid, f"Original Gemma not #1: {res_g}"
         assert any("ЧТО НА КАРТИНКЕ:" in r["label"] and "почтальона" in r["label"] for r in res_g)
+        gen_hit = next((r for r in res_g if r.get("vault_id") == gen_vid), None)
+        assert gen_hit is not None and "СВОЙ ПРОШЛЫЙ АРТ" in gen_hit["label"]
 
-        # Explicit include_self_generated=True: surfaces past art clearly tagged for editing!
-        res_edit = await art.find_chat_visual_refs(
-            None, cid, "bank heist Gemma", limit=4, download=False, include_self_generated=True
+        # Explicit include_self_generated=False: excludes Slavik's own past generated art when caller asks!
+        res_orig_only = await art.find_chat_visual_refs(
+            None, cid, "Гемма", limit=4, download=False, include_self_generated=False
         )
-        gen_hit = next((r for r in res_edit if r.get("vault_id") == gen_vid), None)
-        assert gen_hit is not None and "СВОЯ ПРОШЛАЯ ГЕНЕРАЦИЯ" in gen_hit["label"]
+        assert any(r.get("vault_id") == gemma_vid for r in res_orig_only)
+        assert all(r.get("vault_id") != gen_vid for r in res_orig_only)
     finally:
         await db.close()
 
@@ -203,18 +205,23 @@ async def test_3_find_chat_references_parallel_multi_queries(tmp_path: Path):
             is_owner_verified=False, trigger_text="нарисуй как Мистраль и Гемма едят бургеры",
         )
         ex = ToolExecutor(ctx)
-        out = await ex.execute("find_chat_references", {"query": "Мистраль", "queries": ["Мистраль", "Гемма"]})
+        # Works WITHOUT redundant `query` param (`required: []`), transparently tagging own past arts!
+        out = await ex.execute("find_chat_references", {"queries": ["Мистраль", "Гемма"]})
         assert "=== Рефы для «Мистраль» ===" in out
         assert "=== Рефы для «Гемма» ===" in out
         assert f"ref_media_ids=[{gemma_vid}]" in out
         assert f"ref_media_ids=[{mistral_vid}]" in out or "ref_msg_ids=[740918]" in out
-        assert f"ref_media_ids=[{gen_vid}]" not in out
+        assert "СВОЙ ПРОШЛЫЙ АРТ" in out
+
+        # Explicit include_self_generated=False hides generated items cleanly
+        out_clean = await ex.execute("find_chat_references", {"queries": ["Мистраль", "Гемма"], "include_self_generated": False})
+        assert f"ref_media_ids=[{gen_vid}]" not in out_clean
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_4_generate_art_soft_self_ref_nudge_preserves_real_editing(tmp_path: Path):
+async def test_4_generate_art_no_programmatic_self_ref_block_and_respects_edit_mode(tmp_path: Path):
     db, settings, cid, gemma_vid, mistral_vid, gen_vid = await _setup_db_with_refs(tmp_path)
     try:
         chat = await db.get_chat(cid)
@@ -222,7 +229,7 @@ async def test_4_generate_art_soft_self_ref_nudge_preserves_real_editing(tmp_pat
 
         def _fake_spawn(**kw):
             spawned_calls.append(kw)
-            return SimpleNamespace(job_id="j_ok")
+            return SimpleNamespace(job_id=f"j_{len(spawned_calls)}")
 
         art_stub = SimpleNamespace(
             get_active_jobs=lambda c: [],
@@ -232,26 +239,31 @@ async def test_4_generate_art_soft_self_ref_nudge_preserves_real_editing(tmp_pat
         )
         quota_mock = AsyncMock(return_value=SimpleNamespace(allowed=True, warning_text=""))
 
-        # Case A: NEW scene accidentally passes Slavik's own bank heist #gen_vid -> nudges ONCE with 0 quota spent!
+        # Case A (Pure AI freedom): Slavik consciously uses own OC art in a NEW scene (edit_mode=False) -> NEVER blocked!
         ctx_new = ToolContext(
             client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
             quotas=SimpleNamespace(check_and_consume=quota_mock),
             sender=SimpleNamespace(), art=art_stub, fish=SimpleNamespace(),
             sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
             msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
-            is_owner_verified=False, trigger_text="Славик нарисуй как Мистраль и Гемма едят бургеры",
+            reply_to_id=740918,
+            is_owner_verified=False, trigger_text="вот реф, добавь его в новую сцену на Марсе",
             used_research_in_turn=True,
         )
         ex_new = ToolExecutor(ctx_new)
-        out_nudge = await ex_new.execute("generate_art", {
-            "prompt": "Мистраль и Гемма едят бургеры",
+        out_new = await ex_new.execute("generate_art", {
+            "prompt": "Мистраль на Марсе в совершенно новой сцене",
+            "ref_msg_ids": [740918],
             "ref_media_ids": [gen_vid],
+            "ref_notes": "Взять только образ OC, фон полностью новый (Марс)",
+            "edit_mode": False,
         })
-        assert "ПРОВЕРКА РЕФЕРЕНСОВ" in out_nudge and "bank heist" in out_nudge
-        assert quota_mock.call_count == 0
-        assert len(spawned_calls) == 0
+        assert "Фоновое задание #j_1 запущено" in out_new
+        assert quota_mock.call_count == 1
+        # Explicit edit_mode=False MUST NEVER be silently overridden to True by reply regex!
+        assert spawned_calls[0]["edit_mode"] is False
 
-        # Case B: REAL EDIT of Slavik's own art (reply_to_id=740799 OR edit_mode=True) -> IMMEDIATELY ALLOWED!
+        # Case B: REAL EDIT of Slavik's own art (edit_mode=True) -> auto-carries replied media when ref_msg_ids omitted!
         ctx_edit = ToolContext(
             client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
             quotas=SimpleNamespace(check_and_consume=quota_mock),
@@ -265,15 +277,13 @@ async def test_4_generate_art_soft_self_ref_nudge_preserves_real_editing(tmp_pat
         ex_edit = ToolExecutor(ctx_edit)
         out_edit = await ex_edit.execute("generate_art", {
             "prompt": "Поправь руку у Геммы и сделай тёплый свет",
-            "ref_msg_ids": [740799],
             "ref_notes": "Сохранить композицию #740799, поправить только руку и освещение",
             "edit_mode": True,
         })
-        assert "Фоновое задание #j_ok запущено" in out_edit
-        assert quota_mock.call_count == 1
-        assert len(spawned_calls) == 1
-        assert spawned_calls[0]["edit_mode"] is True
-        assert "Сохранить композицию" in spawned_calls[0]["ref_notes"]
+        assert "Фоновое задание #j_2 запущено" in out_edit
+        assert spawned_calls[1]["edit_mode"] is True
+        assert spawned_calls[1]["ref_msg_ids"] == [740799]
+        assert "Сохранить композицию" in spawned_calls[1]["ref_notes"]
     finally:
         await db.close()
 
@@ -489,39 +499,60 @@ async def test_7_web_image_search_prefer_canon_returns_fandom_wiki_block(tmp_pat
 
 @pytest.mark.asyncio
 async def test_8_find_chat_visual_refs_appearance_search_and_canon_vs_fanart_judge(tmp_path: Path):
+    """Real non-inverted tile test: parody outranks canon in text score, Vision inspects real tile RGB pixels,
+    and ref_type='canon' re-ranks the real postwoman canon (#gemma_vid) ABOVE the parody (#au_vid)!"""
+    import json as _json
+
     db, settings, cid, gemma_vid, _, _ = await _setup_db_with_refs(tmp_path)
     try:
-        # Add an Among Us parody photo mentioning Gemma AND an unlabeled canon portrait with NO name in title!
         vdir = tmp_path / "vault"
+        # Parody explicitly matches query + several appearance keywords so it beats canon in lexical score
         au_p = vdir / "gemma_au.png"
-        au_p.write_bytes(_tiny_png_bytes((220, 30, 30)))
+        au_p.write_bytes(_tiny_png_bytes((220, 30, 30)))  # RED tile = parody
         au_vid = await db.save_media_item(
             chat_id=cid, source_msg_id=741500, media_kind="photo",
-            title="Гемма в Among Us", tags="фото, мем", note="",
-            vision_desc="Красный космонавт Among Us с подписью Гемма",
+            title="Гемма почтальон в фуражке мем-пародия", tags="фото, мем, Гемма", note="",
+            vision_desc="Красный космонавт в форме почтальона с фуражкой и подписью Гемма",
             file_path=str(au_p), mime_type="image/png", added_by=555,
             source_kind="auto_photo", sender_name="Мемер",
         )
 
-        # Fake Vision judge: classifies tile matching Gemma postwoman as EXACT_MATCH (CANON) and Among Us as FANART_OR_GENDERBEND!
+        # Fake Vision judge inspects REAL pixel color of each tile on the stitched contact sheet!
         async def _fake_vision(img_bytes, **kw):
-            return (
-                '[{"tile": 1, "verdict": "FANART_OR_GENDERBEND", "visible_text": "", "style_note": "Among Us мем-пародия, не канон", "reason": "parody"}, '
-                '{"tile": 2, "verdict": "EXACT_MATCH", "visible_text": "Gemma", "style_note": "Чистый канон: девушка-почтальон в темно-синем кителе и фуражке", "reason": "canon"}]'
-            )
+            im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            # Tiles are laid out in a 3-col grid with thumb_size=380; check center pixel of tile 1 and tile 2!
+            w, h = im.size
+            c1 = im.getpixel((min(w - 1, 190), min(h - 1, 210)))
+            c2 = im.getpixel((min(w - 1, 570), min(h - 1, 210)))
+            verdicts = []
+            for idx_t, rgb in ((1, c1), (2, c2)):
+                is_red_parody = rgb[0] > 150 and rgb[2] < 80
+                if is_red_parody:
+                    verdicts.append({
+                        "tile": idx_t, "verdict": "FANART_OR_GENDERBEND",
+                        "visible_text": "", "style_note": "Красный космонавт мем-пародия", "reason": "parody",
+                    })
+                else:
+                    verdicts.append({
+                        "tile": idx_t, "verdict": "EXACT_MATCH",
+                        "visible_text": "Gemma", "style_note": "Чистый канон: девушка-почтальон в синей форме", "reason": "canon",
+                    })
+            return f"Тайлы [1]-[2]:\n{_json.dumps(verdicts, ensure_ascii=False)}"
 
         llm_stub = SimpleNamespace(settings=settings, vision_describe=_fake_vision)
         art = ArtPipeline(settings=settings, db=db, llm=llm_stub, sender=SimpleNamespace())
 
-        # Search by APPEARANCE + verify_canon=True -> canon postwoman MUST be ranked #1 ABOVE parody!
+        # Search by APPEARANCE + verify_canon=True + ref_type='canon' -> REAL postwoman (#gemma_vid) MUST be #1 ABOVE parody (#au_vid)!
         res = await art.find_chat_visual_refs(
             None, cid, "Гемма",
             appearance="девушка в темно-синей форме почтальона с фуражкой",
-            limit=4, download=False, verify_canon=True,
+            limit=4, download=False, verify_canon=True, ref_type="canon", include_self_generated=False,
         )
         assert len(res) >= 2
+        assert res[0]["vault_id"] == gemma_vid, f"Expected real canon #{gemma_vid} at #1, got {res[0]}"
         assert res[0]["canon_verdict"] == "EXACT_MATCH"
         assert "[✅ КАНОН/ОРИГИНАЛ]" in res[0]["label"]
-        assert any(r.get("canon_verdict") == "FANART_OR_GENDERBEND" and "ФАНАРТ/AU/ПАРОДИЯ" in r["label"] for r in res)
+        au_row = next((r for r in res if r.get("vault_id") == au_vid), None)
+        assert au_row is not None and au_row.get("canon_verdict") == "FANART_OR_GENDERBEND"
     finally:
         await db.close()

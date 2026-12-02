@@ -1,12 +1,10 @@
-"""v8.2 Live AI-written progress feedback regression tests:
-1. _generate_live_progress_ack uses Slavik's active chat model (zero hardcoded script templates),
-   normalizes owner name, rejects leaked tool jargon, and returns "" on LLM failure.
-2. Priority execution: [python_repl, chat_update] runs chat_update FIRST before python_repl blocks,
-   preserves exact tool_call_id response order, and never double-fires the watchdog.
-3. Live-ack watchdog fires Slavik's AI-written heads-up when a slow work tool runs without chat_update,
-   sends via send_burst(return_receipts=True), saves to DB, and notifies Slavik in tool output.
-4. Silence guarantees: never fires on allow_progress_updates=0, fast tools, direct delivery tools
-   (send_voice / generate_art), spontaneous triggers, or when tool finishes mid-LLM-ack.
+"""v8.2 / v8.5 Pure AI-first progress feedback tests:
+1. Priority execution: [python_repl, chat_update] runs Slavik's explicit chat_update FIRST before python_repl blocks,
+   preserves exact tool_call_id response order.
+2. Parallel read-only batching is preserved across priority chat_update:
+   [web_search(A), chat_update, web_search(B)] runs chat_update FIRST and then web_search(A) & web_search(B) IN PARALLEL!
+3. Pure AI agency / silence guarantees: NO blind secondary LLM watchdog fires unsolicited messages when Slavik
+   chooses not to call chat_update (fast or slow, direct or spontaneous).
 """
 from __future__ import annotations
 
@@ -83,10 +81,16 @@ def _make_light_bot(db: Database, *, llm: object, sender: object, client: object
     return bot
 
 
-def _fake_client():
+def _fake_client(typing_events: list[str] | None = None):
     @asynccontextmanager
     async def _action(chat_id, act):
-        yield
+        if typing_events is not None:
+            typing_events.append(f"enter:{act}")
+        try:
+            yield
+        finally:
+            if typing_events is not None:
+                typing_events.append(f"exit:{act}")
 
     return SimpleNamespace(action=_action)
 
@@ -110,65 +114,16 @@ async def _init_db(tmp_path: Path, *, allow_progress_updates: int = 1) -> tuple[
 
 
 @pytest.mark.asyncio
-async def test_1_generate_live_progress_ack_ai_only_no_templates(tmp_path: Path):
-    db, settings, _ = await _init_db(tmp_path)
-    try:
-        calls = []
-
-        async def _chat_complete(messages, **kw):
-            calls.append((messages, kw))
-            return {"content": "«Ща перерою историю чата для владельца, скоро вернусь!»"}
-
-        bot = _make_light_bot(
-            db,
-            llm=SimpleNamespace(chat_complete=_chat_complete),
-            sender=SimpleNamespace(),
-            client=_fake_client(),
-            settings=settings,
-        )
-        ack = await bot._generate_live_progress_ack(
-            trigger_text="сделай разбор чата за неделю",
-            sender_name="Owner",
-            recent_snip="Owner: сделай разбор чата за неделю",
-            tools_running=["get_chat_digest"],
-            chat_model="google/gemini-3.1-pro",
-        )
-        assert ack == "Ща перерою историю чата для Owner, скоро вернусь"
-        assert calls[0][1]["model"] == "google/gemini-3.1-pro"
-        assert calls[0][1]["reasoning_effort"] == "none"
-        assert calls[0][1]["session_key"] == "live_ack"
-
-        # Leaked tool names MUST be rejected (return "", never a canned fallback!)
-        bot.llm = SimpleNamespace(
-            chat_complete=AsyncMock(return_value={"content": "Запускаю python_repl, сейчас посчитаю"})
-        )
-        assert await bot._generate_live_progress_ack(
-            trigger_text="посчитай", tools_running=["python_repl"], chat_model="m1"
-        ) == ""
-
-        # LLM error/timeout MUST return "" (ZERO hardcoded script fallback!)
-        bot.llm = SimpleNamespace(chat_complete=AsyncMock(side_effect=RuntimeError("upstream 503")))
-        assert await bot._generate_live_progress_ack(
-            trigger_text="посчитай", tools_running=["python_repl"], chat_model="m1"
-        ) == ""
-    finally:
-        await db.close()
-
-
-@pytest.mark.asyncio
-async def test_2_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_path: Path, monkeypatch):
+async def test_1_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_path: Path, monkeypatch):
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=1)
     try:
         exec_order: list[str] = []
         seen_step1_tool_ids: list[str] = []
-        live_ack_calls = 0
+        typing_events: list[str] = []
         step_idx = 0
 
         async def _chat_complete(messages, **kw):
-            nonlocal step_idx, live_ack_calls
-            if kw.get("session_key") == "live_ack":
-                live_ack_calls += 1
-                return {"content": "Не должен был вызваться"}
+            nonlocal step_idx
             step_idx += 1
             if step_idx == 1:
                 tcs = [
@@ -200,7 +155,7 @@ async def test_2_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_pat
                 self_ex.ctx.progress_sent_in_turn = True
                 self_ex.ctx.progress_texts_in_turn.append(args["text"])
                 return "Промежуточная реплика #1/3 отправлена", "Промежуточная реплика #1/3 отправлена", True
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.08)
             exec_order.append(f"end:{name}")
             return "42", "42", True
 
@@ -218,11 +173,9 @@ async def test_2_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_pat
             db,
             llm=SimpleNamespace(chat_complete=_chat_complete),
             sender=SimpleNamespace(send_burst=_send_burst),
-            client=_fake_client(),
+            client=_fake_client(typing_events),
             settings=settings,
         )
-        bot._WATCHDOG_HEAVY_DELAY_SEC = 0.04
-        bot._WATCHDOG_WORK_DELAY_SEC = 0.04
 
         await bot._generate_and_send_reply(
             chat=chat,
@@ -236,70 +189,61 @@ async def test_2_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_pat
             is_dm=False,
         )
 
-        # chat_update MUST execute BEFORE python_repl starts!
         assert exec_order == ["start:chat_update", "start:python_repl", "end:python_repl"]
-        # tool_call_id order in messages MUST match original assistant tool_calls order!
         assert seen_step1_tool_ids == ["tc_py_1", "tc_cu_2"]
-        # Watchdog MUST NOT double-send when chat_update was explicitly called!
-        assert live_ack_calls == 0
         assert sent_bursts == ["Готово, вышло 42"]
+        assert "enter:typing" in typing_events and "exit:typing" in typing_events
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_3_watchdog_sends_ai_ack_for_slow_work_tool_and_notifies_slavik(tmp_path: Path, monkeypatch):
+async def test_2_priority_chat_update_preserves_parallel_readonly_batch(tmp_path: Path, monkeypatch):
+    """[web_search(A), chat_update, web_search(B)] must run chat_update FIRST and web_search(A)+web_search(B) IN PARALLEL!"""
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=1)
     try:
-        timeline: list[str] = []
-        tool_out_seen_by_step2: list[str] = []
+        active_searches = 0
+        max_concurrent_searches = 0
+        seen_ids: list[str] = []
         step_idx = 0
 
         async def _chat_complete(messages, **kw):
             nonlocal step_idx
-            if kw.get("session_key") == "live_ack":
-                assert kw["model"] == settings.default_chat_model
-                return {"content": "Ща прочешу архив за неделю, не пропадай"}
             step_idx += 1
             if step_idx == 1:
                 tcs = [
-                    {"id": "tc_dig_1", "type": "function", "function": {"name": "get_chat_digest", "arguments": '{"days": 7}'}},
+                    {"id": "tc_ws_a", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "alpha"}'}},
+                    {"id": "tc_cu_mid", "type": "function", "function": {"name": "chat_update", "arguments": '{"text": "Ща сверю два источника"}'}},
+                    {"id": "tc_ws_b", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "beta"}'}},
                 ]
                 return {
-                    "content": "",
-                    "model": settings.default_chat_model,
-                    "prompt_tokens": 100,
-                    "completion_tokens": 15,
-                    "latency_ms": 30,
-                    "tool_calls": tcs,
-                    "raw_message": {"role": "assistant", "content": "", "tool_calls": tcs},
+                    "content": "", "model": "test/slavik", "prompt_tokens": 80, "completion_tokens": 15, "latency_ms": 20,
+                    "tool_calls": tcs, "raw_message": {"role": "assistant", "content": "", "tool_calls": tcs},
                 }
-            tool_out_seen_by_step2.extend(m["content"] for m in messages if m.get("role") == "tool")
+            seen_ids.extend(m["tool_call_id"] for m in messages if m.get("role") == "tool")
             return {
-                "content": "Вот разбор тем за неделю",
-                "model": settings.default_chat_model,
-                "prompt_tokens": 140,
-                "completion_tokens": 20,
-                "latency_ms": 35,
-                "tool_calls": [],
+                "content": "Оба источника проверены", "model": "test/slavik",
+                "prompt_tokens": 90, "completion_tokens": 10, "latency_ms": 20, "tool_calls": [],
             }
 
         async def _fake_execute_detailed(self_ex, name, args):
-            timeline.append(f"tool_start:{name}")
-            await asyncio.sleep(0.22)
-            timeline.append(f"tool_end:{name}")
-            return "digest_ok: 3 темы", "digest_ok: 3 темы", True
+            nonlocal active_searches, max_concurrent_searches
+            if name == "chat_update":
+                self_ex.ctx.progress_sent_in_turn = True
+                return "ok", "ok", True
+            active_searches += 1
+            max_concurrent_searches = max(max_concurrent_searches, active_searches)
+            await asyncio.sleep(0.08)
+            active_searches -= 1
+            return f"res:{args['query']}", f"res:{args['query']}", True
 
         monkeypatch.setattr(ToolExecutor, "execute_detailed", _fake_execute_detailed)
 
-        burst_calls: list[tuple[str, dict]] = []
+        sent_bursts: list[str] = []
 
         async def _send_burst(client, chat_id, text, **kw):
-            burst_calls.append((text, kw))
-            timeline.append(f"send:{text}")
-            if kw.get("return_receipts"):
-                return [{"msg_id": 700 + len(burst_calls), "text": text, "clean_text": text}]
-            return [700 + len(burst_calls)]
+            sent_bursts.append(text)
+            return [{"msg_id": 600 + len(sent_bursts), "text": text, "clean_text": text}]
 
         bot = _make_light_bot(
             db,
@@ -308,97 +252,60 @@ async def test_3_watchdog_sends_ai_ack_for_slow_work_tool_and_notifies_slavik(tm
             client=_fake_client(),
             settings=settings,
         )
-        bot._WATCHDOG_HEAVY_DELAY_SEC = 0.05
-        bot._WATCHDOG_WORK_DELAY_SEC = 0.08
-
         await bot._generate_and_send_reply(
-            chat=chat,
-            chat_id=-1009982,
-            msg_id=202,
-            sender_id=1000000001,
-            sender_name="Owner",
-            sender_username="owner",
-            trigger_text="сделай разбор тем за неделю",
-            reply_to_id=None,
-            is_dm=False,
+            chat=chat, chat_id=-1009982, msg_id=102, sender_id=1000000001,
+            sender_name="Owner", sender_username="owner",
+            trigger_text="сравни alpha и beta", reply_to_id=None, is_dm=False,
         )
-
-        # AI-written ack MUST be sent WHILE get_chat_digest is still running!
-        assert timeline == [
-            "tool_start:get_chat_digest",
-            "send:Ща прочешу архив за неделю, не пропадай",
-            "tool_end:get_chat_digest",
-            "send:Вот разбор тем за неделю",
-        ]
-        # Watchdog send_burst MUST request receipts so DB persistence works!
-        assert burst_calls[0][1].get("return_receipts") is True
-        # Ack message MUST be saved in DB!
-        saved_ack = await db.get_message_by_id(-1009982, 701)
-        assert saved_ack is not None and "прочешу архив" in (saved_ack.get("text") or "")
-        # Step 2 MUST know ack was already sent so it won't duplicate chat_update!
-        assert any("ты уже коротко отписал в чат" in s for s in tool_out_seen_by_step2)
+        assert max_concurrent_searches == 2, "Priority chat_update broke parallel read-only batching!"
+        assert seen_ids == ["tc_ws_a", "tc_cu_mid", "tc_ws_b"]
+        assert sent_bursts == ["Оба источника проверены"]
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case_name,allow_prog,tool_name,tool_sleep,ack_sleep,trigger_kind",
+    "case_name,allow_prog,tool_name,trigger_kind",
     [
-        ("disabled_in_chat", 0, "python_repl", 0.18, 0.0, "direct"),
-        ("fast_tool_no_spam", 1, "get_chat_digest", 0.01, 0.0, "direct"),
-        ("direct_delivery_voice", 1, "send_voice", 0.18, 0.0, "direct"),
-        ("spontaneous_turn", 1, "get_chat_digest", 0.18, 0.0, "spontaneous"),
-        ("tool_finishes_during_ack_llm", 1, "python_repl", 0.10, 0.25, "direct"),
+        ("disabled_in_chat", 0, "python_repl", "direct"),
+        ("slow_digest_ai_chose_silence", 1, "get_chat_digest", "direct"),
+        ("direct_delivery_voice", 1, "send_voice", "direct"),
+        ("spontaneous_turn", 1, "get_chat_digest", "spontaneous"),
     ],
 )
-async def test_4_watchdog_silence_guarantees(
+async def test_3_no_unsolicited_watchdog_when_ai_does_not_call_chat_update(
     tmp_path: Path,
     monkeypatch,
     case_name: str,
     allow_prog: int,
     tool_name: str,
-    tool_sleep: float,
-    ack_sleep: float,
     trigger_kind: str,
 ):
+    """Pure AI agency: when Slavik doesn't call chat_update himself, ZERO unsolicited secondary LLM messages are sent."""
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=allow_prog)
     try:
         step_idx = 0
-        tctx_captured = []
+        llm_calls: list[dict] = []
 
         async def _chat_complete(messages, **kw):
             nonlocal step_idx
-            if kw.get("session_key") == "live_ack":
-                if ack_sleep:
-                    await asyncio.sleep(ack_sleep)
-                return {"content": "Ща быстро гляну по делу"}
+            llm_calls.append(dict(kw))
             step_idx += 1
             if step_idx == 1:
-                tcs = [
-                    {"id": "tc_1", "type": "function", "function": {"name": tool_name, "arguments": "{}"}},
-                ]
+                tcs = [{"id": "tc_1", "type": "function", "function": {"name": tool_name, "arguments": "{}"}}]
                 return {
-                    "content": "",
-                    "model": settings.default_chat_model,
-                    "prompt_tokens": 80,
-                    "completion_tokens": 10,
-                    "latency_ms": 20,
-                    "tool_calls": tcs,
-                    "raw_message": {"role": "assistant", "content": "", "tool_calls": tcs},
+                    "content": "", "model": settings.default_chat_model,
+                    "prompt_tokens": 80, "completion_tokens": 10, "latency_ms": 20,
+                    "tool_calls": tcs, "raw_message": {"role": "assistant", "content": "", "tool_calls": tcs},
                 }
             return {
-                "content": "Итоговый ответ готов",
-                "model": settings.default_chat_model,
-                "prompt_tokens": 90,
-                "completion_tokens": 12,
-                "latency_ms": 20,
-                "tool_calls": [],
+                "content": "Итоговый ответ готов", "model": settings.default_chat_model,
+                "prompt_tokens": 90, "completion_tokens": 12, "latency_ms": 20, "tool_calls": [],
             }
 
         async def _fake_execute_detailed(self_ex, name, args):
-            tctx_captured.append(self_ex.ctx)
-            await asyncio.sleep(tool_sleep)
+            await asyncio.sleep(0.06)
             return "ok", "ok", True
 
         monkeypatch.setattr(ToolExecutor, "execute_detailed", _fake_execute_detailed)
@@ -407,9 +314,7 @@ async def test_4_watchdog_silence_guarantees(
 
         async def _send_burst(client, chat_id, text, **kw):
             sent_texts.append(text)
-            if kw.get("return_receipts"):
-                return [{"msg_id": 800 + len(sent_texts), "text": text, "clean_text": text}]
-            return [800 + len(sent_texts)]
+            return [{"msg_id": 800 + len(sent_texts), "text": text, "clean_text": text}]
 
         bot = _make_light_bot(
             db,
@@ -418,25 +323,16 @@ async def test_4_watchdog_silence_guarantees(
             client=_fake_client(),
             settings=settings,
         )
-        bot._WATCHDOG_HEAVY_DELAY_SEC = 0.05
-        bot._WATCHDOG_WORK_DELAY_SEC = 0.05
 
         await bot._generate_and_send_reply(
-            chat=chat,
-            chat_id=-1009982,
-            msg_id=303,
-            sender_id=1000000001,
-            sender_name="Owner",
-            sender_username="owner",
-            trigger_text="тестовый запрос",
-            reply_to_id=None,
-            is_dm=False,
+            chat=chat, chat_id=-1009982, msg_id=303, sender_id=1000000001,
+            sender_name="Owner", sender_username="owner",
+            trigger_text="тестовый запрос", reply_to_id=None, is_dm=False,
             trigger_kind=trigger_kind,
         )
 
-        # In ALL silence cases, ONLY the final answer is sent — ZERO premature ack!
         assert sent_texts == ["Итоговый ответ готов"], f"case={case_name} sent={sent_texts}"
-        # Even if cancelled mid-LLM-ack, progress_sent_in_turn MUST be cleanly reset to False!
-        assert tctx_captured and tctx_captured[0].progress_sent_in_turn is False
+        assert not any(c.get("session_key") == "live_ack" for c in llm_calls)
+        assert not hasattr(SlavikUserbot, "_generate_live_progress_ack")
     finally:
         await db.close()
