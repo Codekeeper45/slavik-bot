@@ -199,8 +199,8 @@ async def test_2_editable_persistent_tiers_and_panel_v70_contract(tmp_path: Path
             assert '<select id="setTtsVoice"' in html
             assert '<select id="subChat"' in html
             assert '<select id="pVoice"' in html
-            assert '<select id="cm_${cid}">' in html
-            assert '<select id="cvov_${cid}">' in html
+            assert '<select id="cm_${cid}"' in html
+            assert '<select id="cvov_${cid}"' in html
             assert "theme-y2k.css" not in html
             assert "Марат" not in html
 

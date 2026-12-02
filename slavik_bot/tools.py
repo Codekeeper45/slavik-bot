@@ -225,16 +225,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "Изолированный IPython (/workspace 250МБ, 1024МБ RAM, 2 CPU, 96 PIDs, шаг 150с CPU+360с RPC, ход 600с; vars/файлы сохраняются). "
-                "Сливай шаги в 1 скрипт: PIL/OpenCV/OCR/PDF(fitz/reportlab)/SVG/ffmpeg/pydub/numpy/pandas/matplotlib. "
-                "`show`/`save_image` — локально; отправка только через `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `clean_plot_label`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api`, `chat_*`, `download_chat_media`, `generate_image`, `web_*`, `tavily.*`. "
-                "НЕ зови `glob('/**', recursive=True)` — только `/workspace` и `/skills`. В ответе всегда `[СРЕДА КОНТЕЙНЕРА]`. Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
+                "КОГДА: графики/гифки-гонки, точная стата, PDF/Excel/Word, монтаж фото/видео, OCR, математика, сложный код. НЕ для обычного текста! "
+                "СРЕДА: Docker IPython (1024МБ RAM, 2 CPU, 96 PIDs, /workspace 250МБ, 150с CPU+360с RPC, ход 600с, сеть=none; vars/файлы сохраняются, в ответе всегда [СРЕДА КОНТЕЙНЕРА]). "
+                "`show`/`save_image` — локально; отправка только `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
+                "Хелперы: `read_skill`, `clean_plot_label`, `ocr_boxes`, `inpaint_region`, `find_fonts`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api`, `chat_*`, `download_chat_media`, `generate_image`, `web_*`, `tavily.*`. "
+                "НЕ зови `glob('/**', recursive=True)` — только `/workspace` и `/skills`. Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Python-код для выполнения в постоянной IPython-среде этого чата."},
+                    "code": {"type": "string", "description": "Python-код (объединяй шаги в 1 скрипт; тяжёлые данные кэшируй в /workspace)."},
                 },
                 "required": ["code"],
             },
@@ -244,13 +244,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_tool_result",
-            "description": "Прочитать полный (или срез offset/limit) ранее сжатый вывод инструмента по его хэндлу (например 'res#1').",
+            "description": "КОГДА: в истории виден сжатый хэндл 'res#N' и нужно дочитать полный вывод прошлого инструмента по offset/limit.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "handle": {"type": "string", "description": "Хэндл результата, напр. 'res#1'."},
-                    "offset": {"type": "integer", "description": "Смещение в символах (по умолчанию 0).", "default": 0},
-                    "limit": {"type": "integer", "description": "Сколько символов вернуть (по умолчанию 4500, макс 10000).", "default": 4500},
+                    "handle": {"type": "string", "description": "Хэндл, напр. 'res#1'."},
+                    "offset": {"type": "integer", "description": "Смещение в символах (0).", "default": 0},
+                    "limit": {"type": "integer", "description": "Длина среза (4500, макс 10000).", "default": 4500},
                 },
                 "required": ["handle"],
             },
@@ -262,20 +262,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "Генерация арта/мема или 1 стикера (as_sticker=true → 512x512 WebP). "
-                "Для точности персонажей: сначала ref_media_ids из галереи / find_chat_references / проверенные ref_urls; participant_names — для аватарок."
+                "КОГДА: нарисовать/перерисовать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP). Запускается в фоне (1 за ход). "
+                "ПЕРЕД вызовом проверь незнакомых персонажей через find_chat_references / web_search + pinterest и передай ref_media_ids/ref_msg_ids/ref_urls; для участников чата — participant_names."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Детальное описание сцены/персонажа/стиля."},
-                    "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, когда просят СТИКЕР.", "default": False},
-                    "sticker_emoji": {"type": "string", "description": "Эмодзи стикера (по умолчанию '😎')."},
-                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для аватарок."},
-                    "include_sender_avatar": {"type": "boolean", "description": "Взять аватарку автора просьбы."},
-                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id сообщений с фото/стикерами-референсами."},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "ID картинок из Медиа-сейфа."},
-                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 публичных URL картинок (напр. i.pinimg.com) как визуальный референс."},
+                    "prompt": {"type": "string", "description": "Детальный визуальный промпт: сцена, персонажи, стиль, композиция."},
+                    "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, если просят СТИКЕР.", "default": False},
+                    "sticker_emoji": {"type": "string", "description": "Эмодзи стикера ('😎')."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для реальных аватарок."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Взять аватар автора запроса."},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id с фото/стикерами-рефами (или правка картинки)."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id из Медиа-сейфа (НЕ путать с #msg_id!)."},
+                    "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 проверенных URL картинок (напр. i.pinimg.com)."},
                 },
                 "required": ["prompt"],
             },
@@ -286,21 +286,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_sticker_set",
             "description": (
-                "Сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
-                "Собери рефы заранее (find_chat_references / web_search + pinterest → ref_urls); custom_pack_title='' по умолчанию."
+                "КОГДА: просят набор/сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
+                "Собери рефы заранее (find_chat_references / web_search + pinterest → ref_urls). custom_pack_title='' по умолчанию."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Персонажи, детали внешности, мемы, стиль и тема сета (на основе собранных фактов!)."},
+                    "prompt": {"type": "string", "description": "Внешность персонажей, мемы, единый стиль и тема сета."},
                     "count": {"type": "integer", "enum": [4, 6], "default": 4},
-                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Список эмоций/сцен для каждого стикера."},
+                    "emotions": {"type": "array", "items": {"type": "string"}, "description": "Эмоции/сцены для каждого стикера."},
                     "participant_names": {"type": "array", "items": {"type": "string"}},
                     "include_sender_avatar": {"type": "boolean", "default": False},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "custom_pack_title": {"type": "string", "description": "Пусто = добавить в основной официальный пак Славика (рекомендуется!). Задавать ТОЛЬКО если явно просят создать отдельный новый пак."},
+                    "custom_pack_title": {"type": "string", "description": "Пусто = в основной пак Славика. Задавать ТОЛЬКО если явно просят новый отдельный пак."},
                 },
                 "required": ["prompt"],
             },
@@ -310,18 +310,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": "Глубокий поиск визуальных рефов чата + ВСЕХ релевантных стикерпаков (параллельный Vision-скан + пиксельный судья; возвращает ВСЕ найденные варианты, отсеивает подписи-ловушки и кладёт файлы в /workspace/found_refs/).",
+            "description": (
+                "КОГДА: нужен визуальный реф персонажа/мема/стикера ИЗ ЭТОГО ЧАТА и его стикерпаков перед артом или ответом (особенно по локальным именам или надписи на картинке on_image_text). "
+                "Возвращает ref_media_ids / ref_msg_ids и сохраняет файлы в /workspace/found_refs/."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
-                    "on_image_text": {"type": "string", "description": "Точный текст на самой картинке/стикере (автоматически сканирует все релевантные стикерпаки и фото чата!)."},
+                    "query": {"type": "string", "description": "Имя персонажа/мема или описание рефа."},
+                    "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск по фото и пакам)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
                     "sender": {"type": "string"},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
-                    "pack_names": {"type": "array", "items": {"type": "string"}, "description": "Опционально short_name конкретных стикерпаков для скана."},
+                    "pack_names": {"type": "array", "items": {"type": "string"}, "description": "short_name стикерпаков (опц.)."},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
-                    "prefer_canon": {"type": "boolean", "description": "true если просят официальный/каноничный вид персонажа, а не локальный чат-образ.", "default": False},
+                    "prefer_canon": {"type": "boolean", "description": "true = официальный канон вместо локального чат-образа.", "default": False},
                     "limit": {"type": "integer", "default": 6},
                 },
                 "required": ["query"],
@@ -333,23 +336,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "Голосовое Gemini TTS (30 голосов + режиссура). Муж.: Puck(дефолт), Fenrir, Charon, Algenib, Orus, Enceladus, Iapetus, Zephyr; "
-                "жен.: Kore, Leda, Aoede, Vindemiatrix, Achernar, Sulafat — или описание тембра. "
-                "Теги в text: [смеётся], [вздыхает], [пауза], [шёпотом], [саркастично], [нежно], [драматично]. "
-                "Поддерживает style/scene/pace/accent и 2-голосые сценки (speakers). Не дублируй текстом."
+                "КОГДА: просят ГС/войс, озвучить текст, спеть песню или разыграть диалог. "
+                "КАК УСТРОЕН: 30 готовых голосов Gemini TTS (муж.: Puck, Fenrir, Charon, Algenib, Orus, Enceladus, Iapetus, Zephyr; жен.: Kore, Leda, Aoede, Vindemiatrix, Achernar, Sulafat). "
+                "Клонировать голоса реальных людей НЕ умеет — честно скажи, что клона нет, и спой/озвучь своим тембром/акцентом! "
+                "Перед пением реальной песни найди её текст через web_search. Теги в text: [напевает], [смеётся], [вздыхает], [пауза], [шёпотом], [саркастично]. Не дублируй текстом."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Живой разговорный текст без markdown и ||; можно вставлять инлайн-теги эмоций/звуков."},
-                    "voice_id": {"type": "string", "description": "Имя голоса Gemini TTS или русское описание ('женский нежный', 'хриплый бас'). Пусто = текущий голос чата."},
-                    "style": {"type": "string", "description": "Подача/эмоция (напр. 'тихий нуарный шёпот', 'АСМР', 'саркастично')."},
-                    "scene": {"type": "string", "description": "Обстановка/акустика (напр. 'студия ночного радио')."},
-                    "pace": {"type": "string", "description": "Темп речи ('медленный', 'быстрый энергичный')."},
+                    "text": {"type": "string", "description": "Живая речь/строки песни без markdown и ||; допускаются инлайн-теги эмоций."},
+                    "voice_id": {"type": "string", "description": "Имя голоса Gemini или описание тембра ('бас', 'женский'). Пусто = дефолт чата."},
+                    "style": {"type": "string", "description": "Подача ('напевно с иронией', 'шёпот', 'диктор')."},
+                    "scene": {"type": "string", "description": "Акустика ('ночное радио', 'эхо зала')."},
+                    "pace": {"type": "string", "description": "Темп ('медленный', 'бодрый')."},
                     "accent": {"type": "string", "description": "Акцент/манера речи."},
                     "speakers": {
                         "type": "array",
-                        "description": "Для 2-голосой сценки: ровно 2 спикера [{name, voice}], а text — 'Имя1: реплика\\nИмя2: реплика'.",
+                        "description": "2-голосая сценка: ровно 2 [{name, voice}], text = 'Имя1: ...\\nИмя2: ...'.",
                         "items": {
                             "type": "object",
                             "properties": {"name": {"type": "string"}, "voice": {"type": "string"}},
@@ -365,14 +368,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "voice_settings",
-            "description": "Подбор и смена голоса Gemini 3.8 TTS: action='search' (поиск из 30 голосов по полу/тембру) или action='select' (навсегда сменить голос/стиль чата; только Owner или ЛС).",
+            "description": "КОГДА: подобрать голос из 30 доступных Gemini TTS (action='search') или навсегда сменить дефолтный голос/стиль чата (action='select', только Owner или ЛС).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["search", "select"]},
-                    "query": {"type": "string", "description": "Для search: запрос ('все', 'женский', 'бас', 'хриплый')."},
-                    "voice_id": {"type": "string", "description": "Для select: имя голоса ('Charon', 'Kore'), русское описание или 'default'."},
-                    "style": {"type": "string", "description": "Для select: постоянный стиль речи для чата (опционально)."},
+                    "query": {"type": "string", "description": "Для search: 'все', 'женский', 'бас', 'хриплый'."},
+                    "voice_id": {"type": "string", "description": "Для select: имя ('Charon','Kore'), описание или 'default'."},
+                    "style": {"type": "string", "description": "Для select: постоянный стиль (опц.)."},
                 },
                 "required": ["action"],
             },
@@ -384,22 +387,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "media_vault",
             "description": (
-                "Управление Медиа-сейфом и Фандом-картинками этого чата: "
-                "save_chat (сохранить медиа из #message_id), save_web (безопасно сохранить веб-картинку по url), "
-                "list (найти в сейфе), send (отправить элемент по media_id), fandom (скинуть картинку персонажа из Фандом-БД по query)."
+                "КОГДА: сохранить/найти/отправить локальный мем или картинку чата в Медиа-сейфе или скинуть арт из Фандом-БД. "
+                "Actions: save_chat (#msg_id), save_web (url), list (поиск по сейфу), send (отправить по media_id), fandom (картинка персонажа из Фандом-БД)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom"]},
                     "message_id": {"type": "integer", "description": "Для save_chat: #msg_id."},
-                    "url": {"type": "string", "description": "Для save_web: прямой http/https URL."},
+                    "url": {"type": "string", "description": "Для save_web: http/https URL."},
                     "media_id": {"type": "integer", "description": "Для send: ID из Медиа-сейфа."},
-                    "query": {"type": "string", "description": "Для list / fandom: поисковый запрос."},
-                    "title": {"type": "string", "description": "Для save_chat / save_web: короткое название."},
+                    "query": {"type": "string", "description": "Для list/fandom: запрос."},
+                    "title": {"type": "string", "description": "Название для save_*."},
                     "tags": {"type": "string", "description": "Теги через запятую."},
-                    "note": {"type": "string", "description": "Заметка (опционально)."},
-                    "caption": {"type": "string", "description": "Для send / fandom: подпись в чат."},
+                    "note": {"type": "string", "description": "Заметка (опц.)."},
+                    "caption": {"type": "string", "description": "Подпись для send/fandom."},
                     "limit": {"type": "integer", "default": 15},
                 },
                 "required": ["action"],
@@ -410,7 +412,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "Отправить стикер из утверждённой медиатеки Славика по числовому doc_id. Умеренно и точно в эмоцию.",
+            "description": "КОГДА: уместно ответить стикером из своей медиатеки (только doc_id из списка в промпте; редко и в эмоцию).",
             "parameters": {
                 "type": "object",
                 "properties": {"doc_id": {"type": "integer"}},
@@ -423,18 +425,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "sticker_pack",
             "description": (
-                "Официальный публичный стикерпак Славика: "
-                "action='info' (проверить реальную ссылку t.me/addstickers/... и точное число стикеров в Telegram!), "
-                "action='add' (взять ГОТОВОЕ фото/стикер из #message_id, сконвертировать и добавить в пак). "
-                "Для рисования новых стикеров используй generate_art(as_sticker=true) или generate_sticker_set."
+                "КОГДА: просят ссылку/число стикеров пака Славика (action='info') ИЛИ добавить ГОТОВОЕ фото/стикер из #message_id в пак (action='add'). "
+                "Для рисования новых стикеров зови generate_art(as_sticker=true) или generate_sticker_set!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["info", "add"]},
-                    "message_id": {"type": "integer", "description": "Для add: #msg_id с фото/стикером."},
-                    "emoji": {"type": "string", "description": "Для add: эмодзи (по умолчанию '😎')."},
-                    "description": {"type": "string", "description": "Для add: краткое описание."},
+                    "message_id": {"type": "integer", "description": "Для add: #msg_id с готовым фото/стикером."},
+                    "emoji": {"type": "string", "description": "Эмодзи ('😎')."},
+                    "description": {"type": "string", "description": "Краткое описание."},
                 },
                 "required": ["action"],
             },
@@ -445,22 +445,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "video_to_meme",
             "description": (
-                "Кружок (video_note)/видео/GIF → анимированная GIF или видео-стикер (.webm VP9 512px ≤3с ≤256КБ) с субтитрами. "
-                "При subtitle_text='auto' сам расшифровывает речь из кружка/видео; без message_id берёт реплай или последний кружок/видео."
+                "КОГДА: превратить кружок (video_note)/видео/GIF в мем-гифку или видео-стикер (.webm VP9 512px ≤3с) с субтитрами. "
+                "subtitle_text='auto' сам расшифровывает речь; без message_id берёт реплай или последний кружок/видео. Не лезь за этим в python_repl!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer", "description": "#msg_id кружка/видео (опц.)."},
                     "output_format": {"type": "string", "enum": ["gif", "video_sticker"], "default": "gif"},
-                    "subtitle_text": {"type": "string", "default": "auto", "description": "'auto' (речь из видео), своя фраза или 'none'."},
+                    "subtitle_text": {"type": "string", "default": "auto", "description": "'auto' (речь), свой текст или 'none'."},
                     "top_text": {"type": "string", "description": "Верхняя подпись (опц.)."},
                     "start_sec": {"type": "number", "default": 0},
-                    "duration_sec": {"type": "number", "description": "Длительность в сек (GIF ≤10с, sticker авто ≤2.95с)."},
-                    "add_to_pack": {"type": "boolean", "default": True, "description": "Для video_sticker: залить в видео-стикерпак."},
+                    "duration_sec": {"type": "number", "description": "Сек (GIF ≤10с, sticker ≤2.95с)."},
+                    "add_to_pack": {"type": "boolean", "default": True},
                     "emoji": {"type": "string", "default": "😂"},
-                    "circle_mask": {"type": "boolean", "description": "Круглая маска (авто True для кружков в video_sticker)."},
-                    "caption": {"type": "string", "description": "Подпись в чат для GIF."},
+                    "circle_mask": {"type": "boolean"},
+                    "caption": {"type": "string"},
                 },
                 "required": [],
             },
@@ -470,7 +470,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "Поставить короткую эмодзи-реакцию на сообщение в чате.",
+            "description": "КОГДА: поставить короткую эмодзи-реакцию на #message_id (редко и по делу).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -486,16 +486,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "reply_to_message",
             "description": (
-                "ТОЛЬКО для реплая ДРУГОМУ участнику, админу чата или на СТАРОЕ #msg_id! НИКОГДА не реплай на своё же сообщение Славика "
-                "и не вызывай ради ответа текущему собеседнику. Укажи message_id (число/'replied') или target_user (в т.ч. 'админ')."
+                "КОГДА: ТОЛЬКО чтобы ответить ДРУГОМУ участнику, админу (target_user='админ') или на СТАРОЕ #msg_id. "
+                "НИКОГДА не зови для ответа текущему собеседнику (обычный ответ и так уйдёт ему реплаем) и не реплай сам себе!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {"type": ["integer", "string"], "description": "#msg_id ИЛИ 'replied'."},
-                    "target_user": {"type": "string", "description": "Имя/@username или 'админ' (находит даже анонимных админов от имени чата!)."},
+                    "message_id": {"type": ["integer", "string"], "description": "#msg_id или 'replied'."},
+                    "target_user": {"type": "string", "description": "Имя/@username или 'админ'."},
                     "text": {"type": "string", "description": "Текст ответа (поддерживает || и [текст](#msg_id))."},
-                    "quote_text": {"type": "string", "description": "Точная короткая цитата (3–12 слов) для выделения."},
+                    "quote_text": {"type": "string", "description": "Точная цитата 3–12 слов (опц.)."},
                 },
                 "required": ["text"],
             },
@@ -506,14 +506,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_update",
             "description": (
-                "ОБЯЗАТЕЛЬНО вызывай на 1-м шаге (параллельно с первым инструментом!) на любой долгой/многошаговой задаче "
-                "(python_repl, глубокий поиск, рефы, ресёрч, обработка медиа, графики, код): кинь короткую, живую, прикольную "
-                "реплику в своём стиле — что именно ты сейчас пошёл делать (до 3 раз за ход). "
-                "НЕ роботское «Принял, работаю», а живо и с характером! НЕ заменяет финальный ответ."
+                "КОГДА: ТОЛЬКО в НАЧАЛЕ (шаг 1, параллельно с тяжёлым тулом!) или в СЕРЕДИНЕ долгой многошаговой задачи "
+                "(python_repl, глубокий поиск, рефы, видео), чтобы чат видел, что ты в деле (живая короткая фраза ≤160 симв., макс 3/ход). "
+                "НИКОГДА не вызывай перед финальным ответом, когда все инструменты уже отработали, и НЕ на быстрых 1-шаговых ответах!"
             ),
             "parameters": {
                 "type": "object",
-                "properties": {"text": {"type": "string", "description": "Короткая живая фраза ≤160 симв. в стиле Славика: что пошёл делать."}},
+                "properties": {"text": {"type": "string", "description": "Короткая живая фраза ≤160 симв. в стиле Славика."}},
                 "required": ["text"],
             },
         },
@@ -522,15 +521,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": (
-                "Удалить СВОИ сообщения Славика в этом чате. Для «удали последние N» передавай ТОЛЬКО last_n=N; msg_ids — только при явных #id."
-            ),
+            "description": "КОГДА: просят удалить СВОИ сообщения Славика. Для «удали последние N» передавай ТОЛЬКО last_n=N; msg_ids — при явных #id.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "Только конкретные #id, если названы явно."},
-                    "last_n": {"type": "integer", "default": 1, "description": "Сколько последних своих реальных сообщений удалить (1..10)."},
-                    "query": {"type": "string", "description": "Поиск среди недавних своих сообщений по теме/тексту."},
+                    "msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "Конкретные #id (опц.)."},
+                    "last_n": {"type": "integer", "default": 1, "description": "Сколько последних своих удалить (1..10)."},
+                    "query": {"type": "string", "description": "Фильтр по тексту среди недавних своих."},
                 },
             },
         },
@@ -539,11 +536,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_my_quota",
-            "description": "Read-only проверка лимитов сообщений/артов участника и бюджета чата (доступна ВСЕМ).",
+            "description": "КОГДА: спрашивают про лимит сообщений/артов участника или дневной бюджет чата (read-only, доступна всем).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_user": {"type": "string", "description": "'sender' (по умолчанию), @username или имя."},
+                    "target_user": {"type": "string", "description": "'sender' (дефолт), @username или имя."},
                 },
             },
         },
@@ -552,7 +549,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_self_settings",
-            "description": "ЧС и настройки Славика (СТРОГО только для владельца Owner, проверка user_id в коде).",
+            "description": "КОГДА: Owner [владелец] просит изменить ЧС, лимиты, режимы или настройки чата/бота (строго owner-only в коде).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -564,12 +561,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "reason": {"type": "string"},
                     "settings": {
                         "type": "object",
-                        "description": (
-                            "update_chat: allow_tg_links, allow_spontaneous, spontaneous_chance, human_typos, allow_deletion_react, allow_proactive, "
-                            "allow_sandbox, sandbox_owner_only, allow_art, allow_voice, allow_stickers, allow_reactions, persona_id, model_override, voice_override, "
-                            "user_daily_msg_limit, user_daily_art_limit, daily_msg_limit, daily_art_limit, active_hours, custom_note. "
-                            "update_global: reasoning_effort, chat_model, aux_model, visual_qa_enabled, web_refs_enabled, trigger_aliases."
-                        ),
+                        "description": "Ключи update_chat (allow_*, sandbox_owner_only, persona_id, model_override, voice_override, *_limit, active_hours, custom_note) или update_global (chat_model, aux_model, reasoning_effort, trigger_aliases).",
                     },
                 },
                 "required": ["action"],
@@ -581,7 +573,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_topics",
-            "description": "Список разделов (топиков) сверхгруппы-форума (topic_id + названия), чтобы выборочно читать и искать сразу в нескольких нужных разделах через topic_ids.",
+            "description": "КОГДА: в супергруппе-форуме нужно узнать список разделов (topic_id + названия), чтобы потом читать/искать в нужных topic_ids.",
             "parameters": {
                 "type": "object",
                 "properties": {"limit": {"type": "integer", "default": 40}},
@@ -593,8 +585,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_read_history",
             "description": (
-                "Прямое чтение любого участка реальной истории Telegram этого чата (от #1 до сейчас, включая выборочные разделы сверхгруппы через topic_ids!). "
-                "mode='oldest' (самые первые с #1), 'latest' (последние N), 'range' (даты/ID, order='oldest'|'newest'), 'message' (одно #message_id)."
+                "КОГДА: прочитать хронологию чата напрямую (от #1 до сейчас): первое сообщение чата или участника (mode='oldest', sender=...), "
+                "последние N (mode='latest'), срез по датам/ID (mode='range') или 1 сообщение (mode='message'). Поддерживает topic_ids в форумах."
             ),
             "parameters": {
                 "type": "object",
@@ -608,8 +600,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string", "description": "UTC+5: 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' или 'DD.MM.YYYY'."},
                     "date_to": {"type": "string"},
                     "period": {"type": "string", "description": "'today', 'yesterday', 'last_24h', 'last_7d'."},
-                    "sender": {"type": "string"},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты','Новости']) или ['all']."},
+                    "sender": {"type": "string", "description": "Имя/@username участника (напр. его 1-е сообщение с mode='oldest')."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Разделы форума (['Арты'] или ['all'])."},
                     "include_service": {"type": "boolean", "default": False},
                 },
             },
@@ -620,16 +612,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_search",
             "description": (
-                "Точный и глубокий серверный поиск по ВСЕЙ реальной истории Telegram этого чата (до #1, включая выборочный поиск сразу в нескольких разделах форума через topic_ids!). "
-                "Поддерживает queries=[...] (синонимы), deep=true (до 1500 + статистика), reverse=true, before_id/min_id, даты, exact, regex, sender, media_filter."
+                "КОГДА: найти упоминания, цитаты, мемы, ники или медиа по словам/синонимам во ВСЕЙ истории Telegram (до #1). "
+                "НЕ гадай, что говорили в чате — ищи здесь (queries=[...] до 5 синонимов за раз, deep=true для 'за всё время', sender, даты, topic_ids)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Слово, фраза ('a|b' для ИЛИ) или regex."},
                     "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 словоформ/синонимов за 1 вызов."},
-                    "deep": {"type": "boolean", "default": False, "description": "true для 'за всё время / сколько всего / все угадайки'."},
-                    "reverse": {"type": "boolean", "default": False},
+                    "deep": {"type": "boolean", "default": False, "description": "true для глубокого среза (до 1500 + статистика)."},
+                    "reverse": {"type": "boolean", "default": False, "description": "true = от старых к новым."},
                     "before_id": {"type": "integer"},
                     "min_id": {"type": "integer"},
                     "sender": {"type": "string"},
@@ -640,7 +632,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
                     "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video"]},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов (напр. ['Арты','Умамусуме']) или ['all']."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"},
                 },
             },
@@ -650,7 +642,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "count_mentions",
-            "description": "Точный подсчёт упоминаний слова/темы по всей истории чата/форума: точное число, топ авторов и разделов за 1 вызов.",
+            "description": "КОГДА: спрашивают «сколько раз / кто чаще всего упоминал X» по всей истории чата/форума — точное число + топ авторов и топиков за 1 вызов.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -667,7 +659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "Прочитать сообщения ДО и ПОСЛЕ #message_id (устойчиво к удалениям + подтягивает родителя реплая).",
+            "description": "КОГДА: нашли важное #message_id (через поиск/ссылку) и нужно прочитать переписку ДО и ПОСЛЕ него + родителя реплая.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -684,15 +676,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_inspect_image",
             "description": (
-                "Рассмотреть фото/график/стикер ИЛИ видео/GIF из #message_id чата либо `/workspace` (напр. 'donut.png', 'chat_race.mp4') через Vision. "
-                "Для видео/GIF вытаскивает 3 кадра (начало/середина/финал) + метаданные (разрешение, fps, длительность, звук)."
+                "КОГДА: нужно глазами рассмотреть фото, мем, стикер, график, видео ИЛИ GIF из #message_id чата либо `/workspace` (напр. 'chart.png', 'race.mp4'). "
+                "Для видео/GIF режет 3 кадра (начало/середина/финал) + метаданные (разрешение, fps, длительность, звук). НЕ гадай по деталям — посмотри!"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {"type": "integer", "description": "ID сообщения в чате с фото/графиком"},
-                    "file_path": {"type": "string", "description": "Имя/путь картинки в /workspace (напр. 'donut.png')"},
-                    "question": {"type": "string", "description": "Конкретный вопрос (напр. 'какого цвета сектор Остальные и сколько там?')"},
+                    "message_id": {"type": "integer", "description": "#msg_id в чате с фото/стикером/видео/GIF."},
+                    "file_path": {"type": "string", "description": "Файл в /workspace (напр. 'donut.png', 'chat_race.mp4')."},
+                    "question": {"type": "string", "description": "Конкретный вопрос к изображению/кадрам."},
                 },
                 "required": [],
             },
@@ -702,7 +694,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "Смысловой разведчик (Gemini Decision 1 Scout + вся история): пробегает до 1500 сообщений + давние совпадения (в т.ч. по выбранным topic_ids в форумах), находит релевантные эпизоды и #msg_id.",
+            "description": "КОГДА: нужно найти эпизод/тему в чате ПО СМЫСЛУ без точных ключевых слов (агент-разведчик пробегает до 1500 сообщений + старые следы и отдаёт #msg_id).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -711,7 +703,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "sender": {"type": "string"},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"},
                 },
                 "required": ["query"],
@@ -722,15 +714,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "Собрать и сжать реальную историю этого чата за любой период/даты (до 3000 сообщений, с focus и выборочными topic_ids для разделов сверхгрупп).",
+            "description": "КОГДА: просят «что было за вчера / за неделю / дайджест / что я пропустил» — сжимает реальную историю чата (до 3000 сообщений, с focus и topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "period": {"type": "string", "default": "recent"},
+                    "period": {"type": "string", "default": "recent", "description": "'recent', 'today', 'yesterday', 'last_24h', 'last_7d'."},
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
-                    "focus": {"type": "string"},
-                    "topic_ids": {"type": "array", "items": {"type": "string"}, "description": "Для форумов: ID/названия разделов или ['all']."},
+                    "focus": {"type": "string", "description": "Опц. тема/фокус сводки."},
+                    "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer", "default": 200},
                 },
             },
@@ -740,7 +732,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "Глубокий гибридный поиск по архиву чата (FTS5 + embeddings + rerank).",
+            "description": "КОГДА: глубокий семантический + FTS5 поиск по всему локальному архиву чата, памяти, лору и медиа-сейфу (когда обычный chat_search промахивается).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -759,7 +751,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Единый быстрый поиск по памяти (L1 факты, L2 ситуации, L3 портреты, культура/мемы, уроки, открытые ветки, лор, my_trace своих прошлых шагов).",
+            "description": (
+                "КОГДА: вспомнить факты о человеке, прошлые ситуации, портреты, локальные мемы/лор, открытые обещания ИЛИ свои недавние шаги (lane='my_trace'). "
+                "Проверяй перед тем, как говорить «не помню»!"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -774,7 +769,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "Раскрыть запись памяти по ref (#id): summary | sources (#msg_id и доступность) | versions (история правок) | related (ассоциации).",
+            "description": "КОГДА: нужно раскрыть детали записи памяти по ref (#id): текст (summary), #msg_id источники (sources), историю версий (versions) или связи (related).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -789,7 +784,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "Записать факт о человеке/чате, ситуацию, мем/культуру, обещание или урок в единую память (с source_msg_id и cues).",
+            "description": "КОГДА: тихо зафиксировать важный новый факт о человеке/чате, ситуацию, мем/канон, обещание или урок (не объявляй в чат «я записал в базу»!).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -811,7 +806,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_change",
-            "description": "Изменить запись памяти по точному ref: pin | unpin | supersede | archive (для supersede сначала memory_open или expected_version!).",
+            "description": "КОГДА: обновить/закрепить/архивировать конкретную запись памяти по ref (pin/unpin/supersede/archive; перед supersede проверь версию через memory_open).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -829,7 +824,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminders",
-            "description": "Напоминания чата (UTC+5): schedule, list, cancel.",
+            "description": "КОГДА: просят «напомни через X / завтра в HH:MM», показать или отменить напоминания (UTC+5): schedule, list, cancel.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -848,7 +843,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_game",
-            "description": "Чат-игры с сохранением счёта: start (danetki/spy/quiz/crop_guess), action (hint/next_crop/award/next_question/finish), status (текущая игра), leaderboard (топ очков).",
+            "description": "КОГДА: хотят сыграть или продолжить чат-игру со счётом (danetki/spy/quiz/crop_guess): start, action (hint/next_crop/award/next_question/finish), status, leaderboard.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -856,7 +851,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess"]},
                     "topic": {"type": "string"},
                     "players": {"type": "array", "items": {"type": "string"}},
-                    "move": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"], "description": "Для action='action': игровое действие."},
+                    "move": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"]},
                     "user": {"type": "string", "description": "Победитель для award."},
                     "points": {"type": "integer"},
                 },
@@ -868,7 +863,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "forget_me",
-            "description": "Приватность: немедленно удалить факты о текущем собеседнике в этом чате (или 'all' в ЛС). Вызывай напрямую!",
+            "description": "КОГДА: участник просит «забудь меня / удали всё обо мне» — вызывай напрямую, немедленно чистит факты о нём (scope='chat' или 'all' в ЛС).",
             "parameters": {
                 "type": "object",
                 "properties": {"scope": {"type": "string", "enum": ["chat", "all"], "default": "chat"}},
@@ -879,7 +874,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "propose_skill",
-            "description": "Сохранить удачный переиспользуемый Python-рецепт для песочницы как черновик скилла на одобрение Owner.",
+            "description": "КОГДА: после удачного сложного скрипта в python_repl стоит сохранить переиспользуемый рецепт как черновик скилла на одобрение Owner.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -898,19 +893,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "web_search",
             "description": (
-                "Поиск в интернете (Tavily, до 8 результатов с URL/датой/выдержкой). Для актуальных новостей, цен, релизов и внешних фактов. "
-                "Поддерживает topic='news', time_range, search_depth='advanced', include_domains/exclude_domains."
+                "КОГДА: ВСЕГДА при любом незнакомом или спорном внешнем факте — НИКОГДА не гадай с потолка! "
+                "Новости, тексты песен (перед пением!), персонажи/игры/аниме, версии софта/ИИ, цены, биографии, термины. "
+                "Возвращает до 8 результатов с URL/датой (topic='news', time_range, search_depth='advanced')."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Поисковый запрос. Формулируй конкретно, как для Google."},
-                    "topic": {"type": "string", "enum": ["general", "news", "finance"], "description": "news — новости с датами; finance — рынки/финансы; general — обычный веб-поиск (по умолчанию)."},
-                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "Опционально: свежесть (day — сутки, week — неделя, month — месяц, year — год)."},
-                    "max_results": {"type": "integer", "description": "Сколько результатов вернуть, 1–8 (по умолчанию 5)."},
-                    "search_depth": {"type": "string", "enum": ["basic", "advanced"], "description": "advanced — глубже и точнее для сложных вопросов; по умолчанию basic."},
-                    "include_domains": {"type": "array", "items": {"type": "string"}, "description": "Опционально: искать только на этих доменах (напр. ['github.com', 'reddit.com'])."},
-                    "exclude_domains": {"type": "array", "items": {"type": "string"}, "description": "Опционально: исключить домены."},
+                    "query": {"type": "string", "description": "Конкретный поисковый запрос, как в Google."},
+                    "topic": {"type": "string", "enum": ["general", "news", "finance"], "description": "news — новости; finance — рынки; general — обычный поиск."},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                    "max_results": {"type": "integer", "description": "1–8 (по умолчанию 5)."},
+                    "search_depth": {"type": "string", "enum": ["basic", "advanced"]},
+                    "include_domains": {"type": "array", "items": {"type": "string"}},
+                    "exclude_domains": {"type": "array", "items": {"type": "string"}},
                     "include_images": {"type": "boolean", "default": False},
                 },
                 "required": ["query"],
@@ -921,15 +917,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": (
-                "Скачивает и извлекает полный текст веб-страниц по URL в markdown (до 5 за раз, до 8000 символов/стр, обходит JS/Cloudflare). "
-                "Используй, чтобы прочитать конкретную страницу целиком: статью из результатов web_search, ссылку из переписки, документацию, код, инструкции."
-            ),
+            "description": "КОГДА: нужно прочитать полный текст 1–5 веб-страниц в markdown (статья из web_search, текст песни, документация, ссылка из чата; обходит JS/Cloudflare).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Список URL для извлечения (1–5)."},
-                    "extract_depth": {"type": "string", "enum": ["basic", "advanced"], "description": "advanced — для сложных JS-страниц/таблиц; basic по умолчанию."},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "1–5 URL."},
+                    "extract_depth": {"type": "string", "enum": ["basic", "advanced"]},
                 },
                 "required": ["urls"],
             },
@@ -939,17 +932,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_crawl",
-            "description": (
-                "Обходит сайт по ссылкам начиная с url и возвращает тексты найденных страниц (до 8 страниц). "
-                "Используй, когда нужно изучить РАЗДЕЛ сайта целиком (документацию, блог, каталог), а не одну страницу. Дорогая операция — не вызывай без необходимости."
-            ),
+            "description": "КОГДА: нужно обойти целый раздел сайта по ссылкам (до 8 стр.: доки, каталог, блог). Дорогая операция — для 1–5 страниц лучше web_extract.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Стартовый URL обхода."},
-                    "instructions": {"type": "string", "description": "Опционально: что именно искать при обходе на естественном языке (напр. «страницы с ценами»)."},
-                    "max_depth": {"type": "integer", "description": "Глубина обхода 1–3 (по умолчанию 2)."},
-                    "limit": {"type": "integer", "description": "Макс. страниц 1–8 (по умолчанию 8)."},
+                    "url": {"type": "string"},
+                    "instructions": {"type": "string"},
+                    "max_depth": {"type": "integer"},
+                    "limit": {"type": "integer"},
                 },
                 "required": ["url"],
             },
@@ -959,16 +949,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_map",
-            "description": (
-                "Возвращает карту сайта — список URL страниц, найденных по ссылкам с указанного адреса (до 40). "
-                "Используй, чтобы понять структуру сайта и выбрать нужные страницы для web_extract. Быстрее и дешевле, чем web_crawl."
-            ),
+            "description": "КОГДА: быстро получить карту до 40 URL сайта, чтобы выбрать нужные страницы для web_extract (быстрее и дешевле web_crawl).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "URL сайта для построения карты."},
-                    "instructions": {"type": "string", "description": "Опционально: какие разделы/ссылки искать в приоритете."},
-                    "max_depth": {"type": "integer", "description": "Глубина 1–3 (по умолчанию 2)."},
+                    "url": {"type": "string"},
+                    "instructions": {"type": "string"},
+                    "max_depth": {"type": "integer"},
                 },
                 "required": ["url"],
             },
@@ -978,7 +965,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "Безопасный поиск картинок/мемов/фото в интернете (NSFW/жесть отфильтрованы). Возвращает прямые URL для web_inspect_image / send_web_image / generate_art(ref_urls).",
+            "description": "КОГДА: найти безопасные картинки/мемы/фото/рефы в интернете (прямые URL для web_inspect_image / send_web_image / generate_art(ref_urls)).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -993,12 +980,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pinterest",
-            "description": "Публичный Pinterest (прямые оригиналы i.pinimg.com): action='search' (поиск эстетики/артов/референсов по query) или action='board' (прочитать доску user/board или пин pin.it по board_or_url). URL можно передать в send_web_image или ref_urls в generate_art!",
+            "description": "КОГДА: искать эстетику/арты/рефы персонажей (action='search') или прочитать доску/пин Pinterest (action='board'). Отдаёт прямые i.pinimg.com URL.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["search", "board"]},
-                    "query": {"type": "string", "description": "Для search: запрос."},
+                    "query": {"type": "string", "description": "Для search."},
                     "board_or_url": {"type": "string", "description": "Для board: URL доски/пина или 'user/board'."},
                     "max_results": {"type": "integer", "default": 6},
                 },
@@ -1010,7 +997,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "Скачать, проверить фильтром безопасности и рассмотреть картинку из веба по URL через Vision.",
+            "description": "КОГДА: проверить и глазами рассмотреть найденную веб-картинку по URL через Vision (напр. проверить кандидата-рефа перед артом или отправкой).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1025,7 +1012,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "Проверить веб-картинку строгим фильтром безопасности и отправить в этот чат (опционально сохранить в сейф при save_to_vault=true).",
+            "description": "КОГДА: отправить проверенную веб-картинку в чат по URL (с SFW-фильтром; save_to_vault=true сохранит её в Медиа-сейф).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1043,7 +1030,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_digest_link",
-            "description": "Умный разбор ссылки: YouTube (субтитры), GitHub (README+мета), PDF или статья -> 5 тезисов без воды + вердикт.",
+            "description": "КОГДА: кинули ссылку на YouTube (субтитры), GitHub (README), PDF или длинную статью и просят «кратко о чём / разбери» -> 5 тезисов + вердикт.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1058,7 +1045,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Умное чтение одного URL напрямую (авто-обход *.fandom.com через MediaWiki API + авто-фолбэк на Tavily Extract при 403/Cloudflare). Для чтения 1–5 статей/документации целиком в markdown предпочитай web_extract.",
+            "description": "КОГДА: прочитать 1 вики-страницу (*.fandom.com через MediaWiki API) или прямой URL с авто-фолбэком на Tavily; для обычных статей предпочитай web_extract.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -2489,8 +2476,9 @@ class ToolExecutor:
                     }
                     if target_tid > 0:
                         iter_kwargs["reply_to"] = int(target_tid)
-                    # Native reverse=True works cleanly in Telethon when there is NO text `search` query
-                    use_native_rev = bool(reverse and not q_term)
+                    # Native reverse=True works cleanly in Telethon ONLY on GetHistory (NO text search AND NO from_user,
+                    # since Telethon maps from_user -> SearchRequest(max_date=offset_date) which inverts start_dt!)
+                    use_native_rev = bool(reverse and not q_term and not from_user_id)
                     if use_native_rev:
                         iter_kwargs["reverse"] = True
                         if mid_floor:
@@ -3242,12 +3230,23 @@ class ToolExecutor:
                 iter_kw: dict[str, Any] = {"reverse": True, "limit": per_topic_cap + (15 if not include_service else 0)}
                 if target_tid > 0:
                     iter_kw["reply_to"] = int(target_tid)
-                if mid_floor:
-                    iter_kw["min_id"] = mid_floor
+                eff_min_id = mid_floor
+                if start_utc is not None and not eff_min_id:
+                    if from_user_id:
+                        # Telethon SearchRequest maps offset_date -> max_date (NOT min_date!), so convert start_utc
+                        # into a message-ID floor via 1 lightweight GetHistory lookup instead of passing offset_date!
+                        try:
+                            _anch = await c.client.get_messages(c.chat_id, limit=1, offset_date=start_utc)
+                            if _anch and getattr(_anch[0], "id", 0):
+                                eff_min_id = int(_anch[0].id)
+                        except Exception:
+                            eff_min_id = 0
+                    else:
+                        iter_kw["offset_date"] = start_utc
+                if eff_min_id:
+                    iter_kw["min_id"] = eff_min_id
                 if cur_offset_id:
                     iter_kw["max_id"] = cur_offset_id
-                if start_utc is not None and not mid_floor:
-                    iter_kw["offset_date"] = start_utc
                 if from_user_id:
                     iter_kw["from_user"] = from_user_id
                 added_t = 0
@@ -3255,7 +3254,7 @@ class ToolExecutor:
                     async for m in c.client.iter_messages(c.chat_id, **iter_kw):
                         if not m:
                             continue
-                        if mid_floor and m.id <= mid_floor:
+                        if eff_min_id and m.id <= eff_min_id:
                             continue
                         if cur_offset_id and m.id >= cur_offset_id:
                             break
@@ -3276,6 +3275,43 @@ class ToolExecutor:
                             break
                 except FloodWaitError as fw:
                     log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
+                # Fallback: on some large supergroups Telegram SearchRequest ignores negative add_offset for reverse=True+from_user.
+                # Pull ONLY that user's messages newest->oldest (fast server-side filter) and pick the earliest per_topic_cap!
+                if added_t == 0 and from_user_id:
+                    fb_kw: dict[str, Any] = {"from_user": from_user_id, "limit": max(per_topic_cap, 2000)}
+                    if target_tid > 0:
+                        fb_kw["reply_to"] = int(target_tid)
+                    if cur_offset_id:
+                        fb_kw["offset_id"] = cur_offset_id
+                    elif end_utc is not None:
+                        fb_kw["offset_date"] = end_utc
+                    fb_list: list[Any] = []
+                    try:
+                        async for m in c.client.iter_messages(c.chat_id, **fb_kw):
+                            if not m:
+                                continue
+                            if eff_min_id and m.id <= eff_min_id:
+                                break
+                            if cur_offset_id and m.id >= cur_offset_id:
+                                continue
+                            m_dt = m.date
+                            if m_dt is not None and m_dt.tzinfo is None:
+                                m_dt = m_dt.replace(tzinfo=timezone.utc)
+                            if start_utc is not None and m_dt is not None and m_dt < start_utc:
+                                break
+                            if end_utc is not None and m_dt is not None and m_dt >= end_utc:
+                                continue
+                            if _is_skipped_service(m):
+                                continue
+                            fb_list.append(m)
+                    except FloodWaitError as fw:
+                        log.warning("Reverse from_user fallback FloodWait %ss, keeping %d msgs", fw.seconds, len(fb_list))
+                    fb_list.sort(key=lambda x: int(x.id))
+                    for m in fb_list[:per_topic_cap]:
+                        collected_map[int(m.id)] = m
+                        if target_tid > 0:
+                            msg_topic_hint[int(m.id)] = int(target_tid)
+                        added_t += 1
             if first_service_note:
                 label = f"{label} (с самого начала; {first_service_note})"
             else:
