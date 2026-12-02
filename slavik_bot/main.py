@@ -8,7 +8,8 @@ import uvicorn
 from .config import settings
 from .db import Database
 from .llm import LLMClient
-from .telemetry import emit_event, init_telemetry
+from .telemetry import emit_event, get_bot_version, init_telemetry
+from .telemetry_analytics import take_benchmark_snapshot
 from .tg_client import SlavikUserbot
 from .web_panel import create_app
 
@@ -23,13 +24,31 @@ log = logging.getLogger("slavik.main")
 
 
 async def maintenance_loop(bot: SlavikUserbot) -> None:
+    tick = 0
+    # Startup snapshot if none recorded in last 30 min or version changed
+    try:
+        recent_snaps = await bot.db.list_benchmark_snapshots(chat_id=0, hours=2.0, limit=5)
+        cur_ver = get_bot_version()
+        last_snap = recent_snaps[-1] if recent_snaps else None
+        if last_snap is None or (last_snap.get("bot_version") != cur_ver) or (
+            __import__("time").time() - float(last_snap.get("ts") or 0) >= 1800.0
+        ):
+            await take_benchmark_snapshot(bot.db, chat_id=0, window_hours=24.0, note=f"boot:{cur_ver}")
+    except Exception as e:
+        log.debug("Initial benchmark snapshot skipped: %s", e)
+
     while True:
         await asyncio.sleep(900)  # every 15 min
+        tick += 1
         try:
             chats = await bot.db.list_chats()
             for c in chats:
                 if c.get("enabled"):
                     await bot.memory.maybe_compress_history(c["chat_id"])
+            # Hourly Slavik Index + Usage snapshot for historical trend chart
+            if tick % 4 == 0:
+                await take_benchmark_snapshot(bot.db, chat_id=0, window_hours=24.0, note="hourly")
+                await bot.db.prune_old_records()
         except asyncio.CancelledError:
             break
         except Exception as e:

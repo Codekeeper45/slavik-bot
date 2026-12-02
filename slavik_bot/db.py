@@ -426,6 +426,106 @@ CREATE TABLE IF NOT EXISTS chat_feedback (
 CREATE INDEX IF NOT EXISTS idx_chat_feedback_chat_id ON chat_feedback(chat_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_feedback_turn_id ON chat_feedback(turn_id);
 CREATE INDEX IF NOT EXISTS idx_chat_feedback_bot_msg ON chat_feedback(chat_id, bot_msg_id);
+
+CREATE TABLE IF NOT EXISTS model_usage_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT NOT NULL DEFAULT '',
+    subsystem TEXT NOT NULL DEFAULT 'main_llm',
+    model TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    images_count INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    error TEXT NOT NULL DEFAULT '',
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    cost_rub REAL NOT NULL DEFAULT 0.0,
+    bot_version TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_model_usage_ts ON model_usage_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_model_usage_chat_ts ON model_usage_log(chat_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_model_usage_turn ON model_usage_log(turn_id);
+
+CREATE TABLE IF NOT EXISTS benchmark_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    window_hours REAL NOT NULL DEFAULT 24.0,
+    bot_version TEXT NOT NULL DEFAULT '',
+    overall_index REAL,
+    grade TEXT NOT NULL DEFAULT '—',
+    subsystems_json TEXT NOT NULL DEFAULT '{}',
+    turns_count INTEGER NOT NULL DEFAULT 0,
+    anomalies_count INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_rub REAL NOT NULL DEFAULT 0.0,
+    ai_review_score REAL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bench_snap_chat_ts ON benchmark_snapshots(chat_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    bot_version TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'deterministic',
+    status TEXT NOT NULL DEFAULT 'done',
+    total_cases INTEGER NOT NULL DEFAULT 0,
+    passed_cases INTEGER NOT NULL DEFAULT 0,
+    overall_score REAL NOT NULL DEFAULT 0.0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_rub REAL NOT NULL DEFAULT 0.0,
+    category_scores_json TEXT NOT NULL DEFAULT '{}',
+    summary TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_ts ON eval_runs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS eval_case_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    case_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    passed INTEGER NOT NULL DEFAULT 0,
+    score REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    llm_rounds INTEGER NOT NULL DEFAULT 0,
+    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    detail TEXT NOT NULL DEFAULT '',
+    output_preview TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_eval_cases_run ON eval_case_results(run_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS ai_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    reviewer TEXT NOT NULL DEFAULT 'antigravity',
+    bot_version TEXT NOT NULL DEFAULT '',
+    from_trace_id INTEGER NOT NULL DEFAULT 0,
+    to_trace_id INTEGER NOT NULL DEFAULT 0,
+    turns_reviewed INTEGER NOT NULL DEFAULT 0,
+    anomalies_reviewed INTEGER NOT NULL DEFAULT 0,
+    overall_score REAL NOT NULL DEFAULT 0.0,
+    auto_index_at_review REAL,
+    scores_json TEXT NOT NULL DEFAULT '{}',
+    summary TEXT NOT NULL DEFAULT '',
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    action_items_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'completed'
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reviews_chat_ts ON ai_reviews(chat_id, ts DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -481,6 +581,20 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("turn_traces", "decision_score", "REAL"),
     ("turn_traces", "reasoning_preview", "TEXT NOT NULL DEFAULT ''"),
     ("turn_traces", "suppressed_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "llm_rounds", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "tool_calls_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "tool_errors_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "duplicate_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "recall_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "llm_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "tools_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("turn_traces", "cost_rub", "REAL NOT NULL DEFAULT 0.0"),
+    ("turn_traces", "bot_version", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "flags_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("turn_traces", "anomaly_score", "INTEGER NOT NULL DEFAULT 0"),
+    ("turn_traces", "efficiency_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
 ]
 
@@ -1948,6 +2062,18 @@ class Database:
             c5 = await self.conn.execute(
                 "DELETE FROM chat_feedback WHERE id NOT IN (SELECT id FROM chat_feedback ORDER BY id DESC LIMIT 20000)"
             )
+            c6 = await self.conn.execute(
+                "DELETE FROM model_usage_log WHERE id NOT IN (SELECT id FROM model_usage_log ORDER BY id DESC LIMIT 50000)"
+            )
+            await self.conn.execute(
+                "DELETE FROM benchmark_snapshots WHERE id NOT IN (SELECT id FROM benchmark_snapshots ORDER BY id DESC LIMIT 3000)"
+            )
+            await self.conn.execute(
+                "DELETE FROM eval_case_results WHERE run_id NOT IN (SELECT id FROM eval_runs ORDER BY id DESC LIMIT 200)"
+            )
+            await self.conn.execute(
+                "DELETE FROM eval_runs WHERE id NOT IN (SELECT id FROM eval_runs ORDER BY id DESC LIMIT 200)"
+            )
             await self.conn.commit()
         return {
             "usage_window": int(c1.rowcount or 0),
@@ -1955,6 +2081,7 @@ class Database:
             "agenda_items": int(c3.rowcount or 0),
             "decision_log": int(c4.rowcount or 0),
             "chat_feedback": int(c5.rowcount or 0),
+            "model_usage_log": int(c6.rowcount or 0),
         }
 
     # ---- Ignored Users (Blacklist) ----
@@ -2602,7 +2729,7 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
-    # ---- v3/v8.7: Enriched Turn Traces, Decision Log & Chat Feedback Correlation ----
+    # ---- v3/v8.7/v8.8: Enriched Turn Traces, Usage Metering, Snapshots, Evals & AI Reviews ----
     async def save_turn_trace(
         self,
         *,
@@ -2625,6 +2752,20 @@ class Database:
         decision_score: Optional[float] = None,
         reasoning_preview: str = "",
         suppressed_reason: str = "",
+        llm_rounds: int = 0,
+        tool_calls_count: int = 0,
+        tool_errors_count: int = 0,
+        duplicate_tool_calls: int = 0,
+        reasoning_tokens: int = 0,
+        recall_ms: int = 0,
+        llm_ms: int = 0,
+        tools_ms: int = 0,
+        cost_usd: float = 0.0,
+        cost_rub: float = 0.0,
+        bot_version: str = "",
+        flags: Optional[list[str]] = None,
+        anomaly_score: int = 0,
+        efficiency: Optional[dict[str, Any]] = None,
     ) -> int:
         async with self._write_lock:
             cur = await self.conn.execute(
@@ -2633,23 +2774,40 @@ class Database:
                     ts, chat_id, user_id, trigger_msg_id, model, steps_json,
                     prompt_tokens, cached_tokens, completion_tokens, total_ms, error,
                     turn_id, trigger_kind, trigger_text, final_text, sent_msg_ids_json,
-                    recall_json, decision_score, reasoning_preview, suppressed_reason
+                    recall_json, decision_score, reasoning_preview, suppressed_reason,
+                    llm_rounds, tool_calls_count, tool_errors_count, duplicate_tool_calls,
+                    reasoning_tokens, recall_ms, llm_ms, tools_ms, cost_usd, cost_rub,
+                    bot_version, flags_json, anomaly_score, efficiency_json
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
-                    json.dumps(steps[:60], ensure_ascii=False, default=str),
+                    json.dumps(steps[:60], ensure_ascii=False, default=str)[:24000],
                     int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
                     str(turn_id or "")[:40],
                     str(trigger_kind or "direct")[:32],
                     str(trigger_text or "")[:600],
                     str(final_text or "")[:1200],
                     json.dumps([int(x) for x in (sent_msg_ids or ())[:20]]),
-                    json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:4000],
+                    json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:6000],
                     (float(decision_score) if decision_score is not None else None),
                     str(reasoning_preview or "")[:1500],
                     str(suppressed_reason or "")[:64],
+                    int(llm_rounds or 0),
+                    int(tool_calls_count or 0),
+                    int(tool_errors_count or 0),
+                    int(duplicate_tool_calls or 0),
+                    int(reasoning_tokens or 0),
+                    int(recall_ms or 0),
+                    int(llm_ms or 0),
+                    int(tools_ms or 0),
+                    round(float(cost_usd or 0.0), 6),
+                    round(float(cost_rub or 0.0), 4),
+                    str(bot_version or "")[:24],
+                    json.dumps(list(flags or ()), ensure_ascii=False)[:600],
+                    int(anomaly_score or 0),
+                    json.dumps(efficiency or {}, ensure_ascii=False, default=str)[:1200],
                 ),
             )
             await self.conn.commit()
@@ -2662,6 +2820,8 @@ class Database:
             ("steps_json", "steps", []),
             ("sent_msg_ids_json", "sent_msg_ids", []),
             ("recall_json", "recall", {}),
+            ("flags_json", "flags", []),
+            ("efficiency_json", "efficiency", {}),
         ):
             try:
                 d[key] = json.loads(d.get(jcol) or json.dumps(fallback))
@@ -2674,6 +2834,8 @@ class Database:
         limit: int = 40,
         chat_id: Optional[int] = None,
         trigger_kind: str = "",
+        only_anomalies: bool = False,
+        since_id: int = 0,
     ) -> list[dict[str, Any]]:
         where: list[str] = []
         params: list[Any] = []
@@ -2683,8 +2845,13 @@ class Database:
         if (trigger_kind or "").strip():
             where.append("trigger_kind = ?")
             params.append(trigger_kind.strip()[:32])
+        if only_anomalies:
+            where.append("(anomaly_score >= 20 OR error != '')")
+        if int(since_id or 0) > 0:
+            where.append("id > ?")
+            params.append(int(since_id))
         w_sql = ("WHERE " + " AND ".join(where)) if where else ""
-        params.append(max(1, min(200, int(limit or 40))))
+        params.append(max(1, min(300, int(limit or 40))))
         cur = await self.conn.execute(
             f"SELECT * FROM turn_traces {w_sql} ORDER BY id DESC LIMIT ?",
             params,
@@ -3069,3 +3236,680 @@ class Database:
         rows = [dict(r) for r in await cur.fetchall()]
         rows.reverse()
         return rows
+
+    # ---- v8.8: Universal Model Usage, Cost Analytics, Benchmark Snapshots, Evals & Antigravity AI Reviews ----
+
+    async def get_pricing_config(self) -> dict[str, Any]:
+        from .pricing import merge_pricing_config
+        raw = await self.get_setting("pricing_config_json", "")
+        return merge_pricing_config(raw)
+
+    async def set_pricing_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        from .pricing import merge_pricing_config
+        merged = merge_pricing_config(cfg)
+        await self.set_setting("pricing_config_json", json.dumps(merged, ensure_ascii=False))
+        return merged
+
+    async def log_model_usage(
+        self,
+        *,
+        subsystem: str,
+        model: str,
+        chat_id: int = 0,
+        user_id: int = 0,
+        turn_id: str = "",
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        images_count: int = 0,
+        latency_ms: int = 0,
+        ok: bool = True,
+        error: str = "",
+        cost_usd: Optional[float] = None,
+        cost_rub: Optional[float] = None,
+        bot_version: str = "",
+    ) -> int:
+        if self.conn is None:
+            return 0
+        if cost_usd is None or cost_rub is None:
+            from .pricing import estimate_usage_cost
+            pcfg = await self.get_pricing_config()
+            c_usd, c_rub = estimate_usage_cost(
+                model=model,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                images=images_count,
+                pricing_cfg=pcfg,
+            )
+            if cost_usd is None:
+                cost_usd = c_usd
+            if cost_rub is None:
+                cost_rub = c_rub
+        if not bot_version:
+            from .telemetry import get_bot_version
+            bot_version = get_bot_version()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO model_usage_log(
+                    ts, chat_id, user_id, turn_id, subsystem, model,
+                    input_tokens, cached_tokens, output_tokens, reasoning_tokens,
+                    images_count, latency_ms, ok, error, cost_usd, cost_rub, bot_version
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), int(chat_id or 0), int(user_id or 0), str(turn_id or "")[:40],
+                    str(subsystem or "main_llm")[:32], str(model or "")[:96],
+                    max(0, int(input_tokens or 0)), max(0, int(cached_tokens or 0)),
+                    max(0, int(output_tokens or 0)), max(0, int(reasoning_tokens or 0)),
+                    max(0, int(images_count or 0)), max(0, int(latency_ms or 0)),
+                    1 if ok else 0, str(error or "")[:240],
+                    round(float(cost_usd or 0.0), 6), round(float(cost_rub or 0.0), 4),
+                    str(bot_version or "")[:24],
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def get_model_usage_analytics(
+        self,
+        *,
+        chat_id: Optional[int] = None,
+        hours: float = 24.0,
+    ) -> dict[str, Any]:
+        """Orbitum-style multi-model/subsystem usage, token, RPM/TPM & cost (RUB/USD) histogram."""
+        from datetime import datetime, timedelta, timezone
+        from .pricing import estimate_usage_cost
+
+        tz_loc = timezone(timedelta(hours=5))
+        h = max(0.5, min(24.0 * 30.0, float(hours or 24.0)))
+        now = time.time()
+        since_ts = now - h * 3600.0
+        pcfg = await self.get_pricing_config()
+
+        where = ["ts >= ?"]
+        params: list[Any] = [since_ts]
+        if chat_id is not None:
+            where.append("chat_id = ?")
+            params.append(int(chat_id))
+        w_sql = " AND ".join(where)
+
+        cur = await self.conn.execute(
+            f"SELECT * FROM model_usage_log WHERE {w_sql} ORDER BY ts ASC LIMIT 12000",
+            params,
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        source = "model_usage_log"
+
+        if not rows:
+            source = "backfill_traces"
+            cur_t = await self.conn.execute(
+                f"SELECT ts, chat_id, model, prompt_tokens, cached_tokens, completion_tokens, total_ms, error FROM turn_traces WHERE {w_sql} ORDER BY ts ASC LIMIT 3000",
+                params,
+            )
+            for r in await cur_t.fetchall():
+                m = str(r["model"] or "unknown")
+                pt = int(r["prompt_tokens"] or 0)
+                cat = int(r["cached_tokens"] or 0)
+                ct = int(r["completion_tokens"] or 0)
+                cu, cr = estimate_usage_cost(model=m, input_tokens=pt, cached_tokens=cat, output_tokens=ct, pricing_cfg=pcfg)
+                rows.append({
+                    "ts": float(r["ts"] or 0),
+                    "chat_id": int(r["chat_id"] or 0),
+                    "subsystem": "main_llm",
+                    "model": m,
+                    "input_tokens": pt,
+                    "cached_tokens": cat,
+                    "output_tokens": ct,
+                    "reasoning_tokens": 0,
+                    "images_count": 0,
+                    "latency_ms": int(r["total_ms"] or 0),
+                    "ok": 0 if (r["error"] or "").strip() else 1,
+                    "cost_usd": cu,
+                    "cost_rub": cr,
+                })
+            cur_d = await self.conn.execute(
+                f"SELECT ts, chat_id, subsystem, model, latency_ms, decision, input_state FROM decision_log WHERE {w_sql} ORDER BY ts ASC LIMIT 3000",
+                params,
+            )
+            for r in await cur_d.fetchall():
+                m = str(r["model"] or "gemini-decision-1")
+                est_in = max(200, len(str(r["input_state"] or "")) // 3)
+                cu, cr = estimate_usage_cost(model=m, input_tokens=est_in, output_tokens=12, pricing_cfg=pcfg)
+                rows.append({
+                    "ts": float(r["ts"] or 0),
+                    "chat_id": int(r["chat_id"] or 0),
+                    "subsystem": "decision_1" if str(r["subsystem"] or "") == "context_ai" else str(r["subsystem"] or "decision_1"),
+                    "model": m,
+                    "input_tokens": est_in,
+                    "cached_tokens": 0,
+                    "output_tokens": 12,
+                    "reasoning_tokens": 0,
+                    "images_count": 0,
+                    "latency_ms": int(r["latency_ms"] or 0),
+                    "ok": 0 if str(r["decision"] or "") == "error" else 1,
+                    "cost_usd": cu,
+                    "cost_rub": cr,
+                })
+
+        n_buckets = 12 if h <= 12 else (24 if h <= 48 else (14 if h <= 168 else 15))
+        span = max(60.0, h * 3600.0)
+        b_size = span / n_buckets
+        buckets: list[dict[str, Any]] = []
+        for bi in range(n_buckets):
+            b_mid = since_ts + (bi + 0.5) * b_size
+            lbl = datetime.fromtimestamp(b_mid, tz_loc).strftime("%H:%M" if h <= 48 else "%d.%m")
+            buckets.append({
+                "label": lbl,
+                "ts": round(since_ts + bi * b_size, 1),
+                "requests": 0,
+                "errors": 0,
+                "tokens": 0,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "cost_usd": 0.0,
+                "cost_rub": 0.0,
+                "by_model_rub": {},
+                "by_model_tokens": {},
+                "by_model_reqs": {},
+                "by_sub_rub": {},
+                "by_sub_tokens": {},
+                "by_sub_reqs": {},
+            })
+
+        by_model: dict[str, dict[str, Any]] = {}
+        by_sub: dict[str, dict[str, Any]] = {}
+        tot_reqs = tot_errs = tot_in = tot_cat = tot_out = tot_reas = tot_imgs = 0
+        tot_usd = tot_rub = 0.0
+
+        for r in rows:
+            m = str(r.get("model") or "unknown").strip() or "unknown"
+            sub = str(r.get("subsystem") or "main_llm").strip() or "main_llm"
+            in_t = int(r.get("input_tokens") or 0)
+            cat_t = int(r.get("cached_tokens") or 0)
+            out_t = int(r.get("output_tokens") or 0)
+            reas_t = int(r.get("reasoning_tokens") or 0)
+            imgs = int(r.get("images_count") or 0)
+            toks = in_t + out_t
+            ok = int(r.get("ok") if r.get("ok") is not None else 1)
+            cu = float(r.get("cost_usd") or 0.0)
+            cr = float(r.get("cost_rub") or 0.0)
+            if cu == 0.0 and (toks > 0 or imgs > 0):
+                cu, cr = estimate_usage_cost(
+                    model=m, input_tokens=in_t, cached_tokens=cat_t, output_tokens=out_t, images=imgs, pricing_cfg=pcfg
+                )
+
+            tot_reqs += 1
+            if not ok:
+                tot_errs += 1
+            tot_in += in_t
+            tot_cat += cat_t
+            tot_out += out_t
+            tot_reas += reas_t
+            tot_imgs += imgs
+            tot_usd += cu
+            tot_rub += cr
+
+            for agg_map, key in ((by_model, m), (by_sub, sub)):
+                st = agg_map.setdefault(key, {
+                    "name": key, "requests": 0, "errors": 0,
+                    "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
+                    "reasoning_tokens": 0, "total_tokens": 0, "images": 0,
+                    "cost_usd": 0.0, "cost_rub": 0.0, "_lat_sum": 0,
+                })
+                st["requests"] += 1
+                if not ok:
+                    st["errors"] += 1
+                st["input_tokens"] += in_t
+                st["cached_tokens"] += cat_t
+                st["output_tokens"] += out_t
+                st["reasoning_tokens"] += reas_t
+                st["total_tokens"] += toks
+                st["images"] += imgs
+                st["cost_usd"] += cu
+                st["cost_rub"] += cr
+                st["_lat_sum"] += int(r.get("latency_ms") or 0)
+
+            ts_v = float(r.get("ts") or since_ts)
+            bi = min(n_buckets - 1, max(0, int((ts_v - since_ts) / b_size)))
+            bk = buckets[bi]
+            bk["requests"] += 1
+            if not ok:
+                bk["errors"] += 1
+            bk["tokens"] += toks
+            bk["input_tokens"] += in_t
+            bk["cached_tokens"] += cat_t
+            bk["output_tokens"] += out_t
+            bk["reasoning_tokens"] += reas_t
+            bk["cost_usd"] += cu
+            bk["cost_rub"] += cr
+            bk["by_model_rub"][m] = round(bk["by_model_rub"].get(m, 0.0) + cr, 4)
+            bk["by_model_tokens"][m] = bk["by_model_tokens"].get(m, 0) + toks
+            bk["by_model_reqs"][m] = bk["by_model_reqs"].get(m, 0) + 1
+            bk["by_sub_rub"][sub] = round(bk["by_sub_rub"].get(sub, 0.0) + cr, 4)
+            bk["by_sub_tokens"][sub] = bk["by_sub_tokens"].get(sub, 0) + toks
+            bk["by_sub_reqs"][sub] = bk["by_sub_reqs"].get(sub, 0) + 1
+
+        for bk in buckets:
+            bk["cost_usd"] = round(bk["cost_usd"], 5)
+            bk["cost_rub"] = round(bk["cost_rub"], 3)
+
+        def _finalize_agg(agg_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+            out_l = []
+            for item in sorted(agg_map.values(), key=lambda x: (-x["cost_rub"], -x["total_tokens"])):
+                reqs = max(1, item["requests"])
+                item["avg_ms"] = int(item.pop("_lat_sum", 0) / reqs)
+                item["cost_usd"] = round(item["cost_usd"], 5)
+                item["cost_rub"] = round(item["cost_rub"], 3)
+                item["avg_rub_per_req"] = round(item["cost_rub"] / reqs, 4)
+                item["cache_pct"] = round(100.0 * item["cached_tokens"] / max(1, item["input_tokens"]), 1) if item["input_tokens"] else 0.0
+                out_l.append(item)
+            return out_l
+
+        models_list = _finalize_agg(by_model)
+        subs_list = _finalize_agg(by_sub)
+        minutes = max(1.0, h * 60.0)
+        tot_toks = tot_in + tot_out
+        main_sub = next((s for s in subs_list if s["name"] == "main_llm"), None)
+
+        return {
+            "source": source,
+            "hours": h,
+            "chat_id": chat_id,
+            "summary": {
+                "total_requests": tot_reqs,
+                "total_errors": tot_errs,
+                "total_tokens": tot_toks,
+                "input_tokens": tot_in,
+                "cached_tokens": tot_cat,
+                "output_tokens": tot_out,
+                "reasoning_tokens": tot_reas,
+                "images_count": tot_imgs,
+                "cache_hit_pct": round(100.0 * tot_cat / max(1, tot_in), 1) if tot_in else 0.0,
+                "total_cost_usd": round(tot_usd, 4),
+                "total_cost_rub": round(tot_rub, 2),
+                "rpm": round(tot_reqs / minutes, 2),
+                "tpm": round(tot_toks / minutes, 1),
+                "avg_rub_per_main_call": round(main_sub["avg_rub_per_req"], 3) if main_sub else 0.0,
+                "usd_to_rub": float(pcfg.get("usd_to_rub") or 95.0),
+            },
+            "by_model": models_list,
+            "by_subsystem": subs_list,
+            "buckets": buckets,
+            "pricing": pcfg,
+        }
+
+    async def save_benchmark_snapshot(
+        self,
+        *,
+        chat_id: int = 0,
+        window_hours: float = 24.0,
+        bot_version: str = "",
+        overall_index: Optional[float] = None,
+        grade: str = "—",
+        subsystems: Optional[dict[str, Optional[float]]] = None,
+        turns_count: int = 0,
+        anomalies_count: int = 0,
+        total_tokens: int = 0,
+        total_cost_rub: float = 0.0,
+        ai_review_score: Optional[float] = None,
+        note: str = "",
+    ) -> int:
+        if self.conn is None:
+            return 0
+        if not bot_version:
+            from .telemetry import get_bot_version
+            bot_version = get_bot_version()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO benchmark_snapshots(
+                    ts, chat_id, window_hours, bot_version, overall_index, grade,
+                    subsystems_json, turns_count, anomalies_count, total_tokens,
+                    total_cost_rub, ai_review_score, note
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), int(chat_id or 0), float(window_hours or 24.0),
+                    str(bot_version or "")[:24],
+                    (float(overall_index) if overall_index is not None else None),
+                    str(grade or "—")[:4],
+                    json.dumps(subsystems or {}, ensure_ascii=False),
+                    int(turns_count or 0), int(anomalies_count or 0),
+                    int(total_tokens or 0), round(float(total_cost_rub or 0.0), 3),
+                    (float(ai_review_score) if ai_review_score is not None else None),
+                    str(note or "")[:200],
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def list_benchmark_snapshots(
+        self,
+        *,
+        chat_id: int = 0,
+        hours: float = 168.0,
+        limit: int = 240,
+    ) -> list[dict[str, Any]]:
+        since_ts = time.time() - max(1.0, float(hours or 168.0)) * 3600.0
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM benchmark_snapshots
+            WHERE chat_id = ? AND ts >= ?
+            ORDER BY ts ASC LIMIT ?
+            """,
+            (int(chat_id or 0), since_ts, max(1, min(500, int(limit or 240)))),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["subsystems"] = json.loads(d.get("subsystems_json") or "{}")
+            except Exception:
+                d["subsystems"] = {}
+            out.append(d)
+        return out
+
+    async def save_eval_run(
+        self,
+        *,
+        bot_version: str,
+        mode: str,
+        status: str,
+        total_cases: int,
+        passed_cases: int,
+        overall_score: float,
+        total_ms: int,
+        total_tokens: int = 0,
+        total_cost_rub: float = 0.0,
+        category_scores: Optional[dict[str, Any]] = None,
+        summary: str = "",
+        meta: Optional[dict[str, Any]] = None,
+        cases: Optional[list[dict[str, Any]]] = None,
+    ) -> int:
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO eval_runs(
+                    ts, bot_version, mode, status, total_cases, passed_cases,
+                    overall_score, total_ms, total_tokens, total_cost_rub,
+                    category_scores_json, summary, meta_json
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), str(bot_version or "")[:24], str(mode or "deterministic")[:24],
+                    str(status or "done")[:24], int(total_cases), int(passed_cases),
+                    round(float(overall_score or 0.0), 1), int(total_ms or 0),
+                    int(total_tokens or 0), round(float(total_cost_rub or 0.0), 4),
+                    json.dumps(category_scores or {}, ensure_ascii=False),
+                    str(summary or "")[:600],
+                    json.dumps(meta or {}, ensure_ascii=False, default=str)[:3000],
+                ),
+            )
+            run_id = int(cur.lastrowid or 0)
+            for c in (cases or ()):
+                await self.conn.execute(
+                    """
+                    INSERT INTO eval_case_results(
+                        run_id, case_id, category, title, passed, score, latency_ms,
+                        prompt_tokens, completion_tokens, llm_rounds, tool_calls_count,
+                        tools_json, detail, output_preview, error
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id, str(c.get("case_id") or "")[:64], str(c.get("category") or "")[:40],
+                        str(c.get("title") or "")[:160], 1 if c.get("passed") else 0,
+                        round(float(c.get("score") or 0.0), 1), int(c.get("latency_ms") or 0),
+                        int(c.get("prompt_tokens") or 0), int(c.get("completion_tokens") or 0),
+                        int(c.get("llm_rounds") or 0), int(c.get("tool_calls_count") or 0),
+                        json.dumps(c.get("tools") or [], ensure_ascii=False)[:1000],
+                        str(c.get("detail") or "")[:600],
+                        str(c.get("output_preview") or "")[:1200],
+                        str(c.get("error") or "")[:300],
+                    ),
+                )
+            await self.conn.commit()
+            return run_id
+
+    async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM eval_runs ORDER BY id DESC LIMIT ?",
+            (max(1, min(100, int(limit or 20))),),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            for jc, k in (("category_scores_json", "category_scores"), ("meta_json", "meta")):
+                try:
+                    d[k] = json.loads(d.get(jc) or "{}")
+                except Exception:
+                    d[k] = {}
+            out.append(d)
+        return out
+
+    async def get_eval_run(self, run_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM eval_runs WHERE id = ?", (int(run_id),))
+        r = await cur.fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        for jc, k in (("category_scores_json", "category_scores"), ("meta_json", "meta")):
+            try:
+                d[k] = json.loads(d.get(jc) or "{}")
+            except Exception:
+                d[k] = {}
+        cur_c = await self.conn.execute(
+            "SELECT * FROM eval_case_results WHERE run_id = ? ORDER BY id ASC",
+            (int(run_id),),
+        )
+        cases = []
+        for cr in await cur_c.fetchall():
+            cd = dict(cr)
+            cd["passed"] = bool(cd.get("passed"))
+            try:
+                cd["tools"] = json.loads(cd.get("tools_json") or "[]")
+            except Exception:
+                cd["tools"] = []
+            cases.append(cd)
+        d["cases"] = cases
+        return d
+
+    async def save_ai_review(
+        self,
+        *,
+        chat_id: int = 0,
+        reviewer: str = "antigravity",
+        bot_version: str = "",
+        from_trace_id: int = 0,
+        to_trace_id: int = 0,
+        turns_reviewed: int = 0,
+        anomalies_reviewed: int = 0,
+        overall_score: float = 0.0,
+        auto_index_at_review: Optional[float] = None,
+        scores: Optional[dict[str, float]] = None,
+        summary: str = "",
+        findings: Optional[list[dict[str, Any]]] = None,
+        action_items: Optional[list[dict[str, Any]]] = None,
+    ) -> int:
+        if not bot_version:
+            from .telemetry import get_bot_version
+            bot_version = get_bot_version()
+        norm_actions: list[dict[str, Any]] = []
+        for idx, it in enumerate(action_items or (), 1):
+            if not isinstance(it, dict):
+                continue
+            norm_actions.append({
+                "id": str(it.get("id") or f"act_{idx}"),
+                "priority": str(it.get("priority") or "P1").upper()[:4],
+                "title": str(it.get("title") or "")[:180],
+                "detail": str(it.get("detail") or "")[:600],
+                "status": str(it.get("status") or "open")[:16],
+            })
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO ai_reviews(
+                    ts, chat_id, reviewer, bot_version, from_trace_id, to_trace_id,
+                    turns_reviewed, anomalies_reviewed, overall_score, auto_index_at_review,
+                    scores_json, summary, findings_json, action_items_json, status
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
+                """,
+                (
+                    time.time(), int(chat_id or 0), str(reviewer or "antigravity")[:32],
+                    str(bot_version or "")[:24], int(from_trace_id or 0), int(to_trace_id or 0),
+                    int(turns_reviewed or 0), int(anomalies_reviewed or 0),
+                    round(float(overall_score or 0.0), 1),
+                    (float(auto_index_at_review) if auto_index_at_review is not None else None),
+                    json.dumps(scores or {}, ensure_ascii=False),
+                    str(summary or "")[:3000],
+                    json.dumps(findings or [], ensure_ascii=False, default=str)[:16000],
+                    json.dumps(norm_actions, ensure_ascii=False)[:8000],
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def _hydrate_ai_review(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        for jc, k, fb in (
+            ("scores_json", "scores", {}),
+            ("findings_json", "findings", []),
+            ("action_items_json", "action_items", []),
+        ):
+            try:
+                d[k] = json.loads(d.get(jc) or json.dumps(fb))
+            except Exception:
+                d[k] = fb
+        return d
+
+    async def list_ai_reviews(self, *, chat_id: Optional[int] = None, limit: int = 20) -> list[dict[str, Any]]:
+        if chat_id is not None and int(chat_id) != 0:
+            cur = await self.conn.execute(
+                "SELECT * FROM ai_reviews WHERE chat_id IN (?, 0) ORDER BY id DESC LIMIT ?",
+                (int(chat_id), max(1, min(100, int(limit or 20)))),
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM ai_reviews ORDER BY id DESC LIMIT ?",
+                (max(1, min(100, int(limit or 20))),),
+            )
+        return [self._hydrate_ai_review(r) for r in await cur.fetchall()]
+
+    async def get_ai_review(self, review_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM ai_reviews WHERE id = ?", (int(review_id),))
+        r = await cur.fetchone()
+        return self._hydrate_ai_review(r) if r else None
+
+    async def update_ai_review_action_status(self, review_id: int, item_id: str, status: str) -> Optional[dict[str, Any]]:
+        rev = await self.get_ai_review(review_id)
+        if not rev:
+            return None
+        st_norm = status if status in ("open", "done", "ignored") else "open"
+        items = list(rev.get("action_items") or [])
+        found = False
+        for it in items:
+            if str(it.get("id")) == str(item_id):
+                it["status"] = st_norm
+                found = True
+                break
+        if not found:
+            return None
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE ai_reviews SET action_items_json = ? WHERE id = ?",
+                (json.dumps(items, ensure_ascii=False)[:8000], int(review_id)),
+            )
+            await self.conn.commit()
+        rev["action_items"] = items
+        return rev
+
+    async def get_ai_reviewer_status(self, *, chat_id: Optional[int] = None) -> dict[str, Any]:
+        """Compute unreviewed turns/anomalies watermark & whether Antigravity should be called."""
+        thr_turns = max(5, min(500, int(float(await self.get_setting("ai_review_threshold_turns", "25") or 25))))
+        thr_anom = max(1, min(100, int(float(await self.get_setting("ai_review_threshold_anomalies", "6") or 6))))
+        dm_enabled = int(float(await self.get_setting("ai_review_dm_enabled", "1") or 1))
+        last_dm_ts = float(await self.get_setting("ai_review_last_dm_ts", "0") or 0.0)
+
+        cid_q = int(chat_id) if (chat_id is not None and int(chat_id) != 0) else None
+        if cid_q is not None:
+            cur_r = await self.conn.execute(
+                "SELECT * FROM ai_reviews WHERE chat_id IN (?, 0) ORDER BY id DESC LIMIT 1",
+                (cid_q,),
+            )
+        else:
+            cur_r = await self.conn.execute("SELECT * FROM ai_reviews ORDER BY id DESC LIMIT 1")
+        last_row = await cur_r.fetchone()
+        last_rev = self._hydrate_ai_review(last_row) if last_row else None
+        watermark_id = int(last_rev["to_trace_id"]) if last_rev else 0
+
+        if cid_q is not None:
+            cur_c = await self.conn.execute(
+                """
+                SELECT COUNT(*) AS n,
+                       SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,
+                       SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
+                       MAX(id) AS max_id,
+                       MIN(id) AS min_id
+                FROM turn_traces
+                WHERE id > ? AND chat_id = ?
+                """,
+                (watermark_id, cid_q),
+            )
+        else:
+            cur_c = await self.conn.execute(
+                """
+                SELECT COUNT(*) AS n,
+                       SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,
+                       SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
+                       MAX(id) AS max_id,
+                       MIN(id) AS min_id
+                FROM turn_traces
+                WHERE id > ?
+                """,
+                (watermark_id,),
+            )
+        rc = await cur_c.fetchone()
+        unrev_turns = int((rc["n"] if rc else 0) or 0)
+        unrev_anom = int((rc["anom"] if rc else 0) or 0)
+        unrev_errs = int((rc["errs"] if rc else 0) or 0)
+        max_tid = int((rc["max_id"] if rc else 0) or watermark_id)
+        min_tid = int((rc["min_id"] if rc else 0) or 0)
+
+        reasons: list[str] = []
+        if unrev_turns >= thr_turns:
+            reasons.append(f"накопилось {unrev_turns}/{thr_turns} новых ходов")
+        if unrev_anom >= thr_anom:
+            reasons.append(f"накопилось {unrev_anom}/{thr_anom} подозрительных/нерациональных ходов")
+        needs_review = bool(reasons)
+
+        scope_hint = f" по чату {cid_q}" if cid_q is not None else " по всем чатам"
+        prompt_cmd = (
+            f"Проведи качественное ИИ-ревью Славика{scope_hint}: накопилось {unrev_turns} ходов "
+            f"(аномалий: {unrev_anom}, ошибок: {unrev_errs}, trace_id {min_tid or watermark_id}..{max_tid}). "
+            "Забери пакет через scripts/ai_review_cli.py pack, оцени рациональность тулов, память, токены, Decision-1 и запиши вердикт обратно через submit."
+        )
+        return {
+            "needs_review": needs_review,
+            "reasons": reasons,
+            "unreviewed_turns": unrev_turns,
+            "unreviewed_anomalies": unrev_anom,
+            "unreviewed_errors": unrev_errs,
+            "watermark_trace_id": watermark_id,
+            "latest_trace_id": max_tid,
+            "threshold_turns": thr_turns,
+            "threshold_anomalies": thr_anom,
+            "dm_enabled": bool(dm_enabled),
+            "last_dm_ts": last_dm_ts,
+            "prompt_for_antigravity": prompt_cmd,
+            "last_review": last_rev,
+        }

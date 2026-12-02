@@ -17,7 +17,8 @@ import httpx
 
 from .config import Settings
 from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, resolve_gemini_voice
-from .telemetry import emit_event
+from .pricing import infer_subsystem_from_session
+from .telemetry import current_scope, emit_event
 
 log = logging.getLogger("slavik.llm")
 
@@ -170,6 +171,28 @@ def extract_cached_tokens(usage: dict[str, Any]) -> int:
     return int(v) if v is not None else 0
 
 
+def extract_reasoning_tokens(usage: dict[str, Any]) -> int:
+    """Extract thinking/reasoning token count when reported by OpenAI/Gemini/DeepSeek/OpenCode proxies."""
+    usage = usage or {}
+    ct_det = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+    oc_tok = (usage.get("opencode") or {}).get("tokens") or {}
+    for v in (
+        ct_det.get("reasoning_tokens"),
+        usage.get("reasoning_tokens"),
+        usage.get("thoughts_token_count"),
+        oc_tok.get("reasoning"),
+    ):
+        if v is None:
+            continue
+        try:
+            iv = int(v)
+            if iv >= 0:
+                return iv
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
 _DSML_BLOCK_RE = re.compile(
     r"<[|｜]DSML[|｜]\s*calls>.*?(?:</[|｜]DSML[|｜]\s*calls>|$)",
     flags=re.S | re.I,
@@ -320,6 +343,56 @@ class LLMClient:
         tts_models = tuple(dict.fromkeys([settings.gemini_tts_model, *DEFAULT_TTS_MODELS]))
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
         self._stt_key_idx = 0
+        self._usage_cb: Optional[Any] = None
+
+    def set_usage_callback(self, cb: Optional[Any]) -> None:
+        """Attach an async/sync callback receiving per-API-call token & latency records."""
+        self._usage_cb = cb
+
+    def _dispatch_usage(
+        self,
+        *,
+        subsystem: str,
+        model: str,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        images_count: int = 0,
+        latency_ms: int = 0,
+        ok: bool = True,
+        error: str = "",
+    ) -> None:
+        cb = self._usage_cb
+        if cb is None:
+            return
+        sc = current_scope()
+        rec = {
+            "subsystem": subsystem,
+            "model": str(model or ""),
+            "chat_id": int(sc.get("chat_id") or 0),
+            "user_id": int(sc.get("user_id") or 0),
+            "turn_id": str(sc.get("turn_id") or ""),
+            "input_tokens": max(0, int(input_tokens or 0)),
+            "cached_tokens": max(0, int(cached_tokens or 0)),
+            "output_tokens": max(0, int(output_tokens or 0)),
+            "reasoning_tokens": max(0, int(reasoning_tokens or 0)),
+            "images_count": max(0, int(images_count or 0)),
+            "latency_ms": max(0, int(latency_ms or 0)),
+            "ok": bool(ok),
+            "error": str(error or "")[:240],
+        }
+        try:
+            res = cb(rec)
+            if asyncio.iscoroutine(res):
+                try:
+                    loop = asyncio.get_running_loop()
+                    t = loop.create_task(res)
+                    t.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+                except RuntimeError:
+                    res.close()
+        except Exception:
+            pass
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -373,6 +446,7 @@ class LLMClient:
             "input": clean_in,
             "dimensions": int(dimensions),
         }
+        t0_emb = time.monotonic()
         r = await self._http.post(
             f"{EMBEDDINGS_BASE_URL}/embeddings",
             headers=self._opencode_headers("embeddings"),
@@ -380,7 +454,17 @@ class LLMClient:
             timeout=timeout,
         )
         r.raise_for_status()
-        data = r.json().get("data") or []
+        body = r.json()
+        data = body.get("data") or []
+        emb_usage = body.get("usage") or {}
+        emb_tok = int(emb_usage.get("prompt_tokens") or emb_usage.get("total_tokens") or sum(max(1, len(t) // 4) for t in clean_in))
+        self._dispatch_usage(
+            subsystem="embeddings",
+            model=f"opencode-go/{base_model}",
+            input_tokens=emb_tok,
+            latency_ms=int((time.monotonic() - t0_emb) * 1000),
+            ok=True,
+        )
         data.sort(key=lambda x: int(x.get("index", 0)))
         return [list(item.get("embedding") or []) for item in data]
 
@@ -429,18 +513,29 @@ class LLMClient:
                             )
                             for k, v in list(data["answers"].items())[:24]
                         }
+                        dec_ms = int((time.monotonic() - t0_dec) * 1000)
+                        dec_in_tok = int((data.get("usage") or {}).get("input_tokens") or 0)
+                        dec_mdl = str(data.get("model") or cand)
                         emit_event(
                             "decision_api_call",
                             ok=True,
-                            ms=int((time.monotonic() - t0_dec) * 1000),
+                            ms=dec_ms,
                             echo_info=False,
                             data={
-                                "model": str(data.get("model") or cand),
+                                "model": dec_mdl,
                                 "session_key": session_key,
                                 "question_keys": q_keys,
                                 "answers": ans_compact,
-                                "input_tokens": int((data.get("usage") or {}).get("input_tokens") or 0),
+                                "input_tokens": dec_in_tok,
                             },
+                        )
+                        self._dispatch_usage(
+                            subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+                            model=dec_mdl if dec_mdl.startswith("opencode-go/") else f"opencode-go/{dec_mdl}",
+                            input_tokens=dec_in_tok,
+                            output_tokens=max(4, len(q_keys) * 4),
+                            latency_ms=dec_ms,
+                            ok=True,
                         )
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
@@ -448,10 +543,11 @@ class LLMClient:
             except Exception as e:
                 last_err = e
                 log.warning("SystemOne %s failed: %s", cand, e)
+        dec_err_ms = int((time.monotonic() - t0_dec) * 1000)
         emit_event(
             "decision_api_call",
             ok=False,
-            ms=int((time.monotonic() - t0_dec) * 1000),
+            ms=dec_err_ms,
             echo_info=False,
             error=str(last_err or "SystemOne decision evaluation failed")[:240],
             data={
@@ -459,6 +555,13 @@ class LLMClient:
                 "session_key": session_key,
                 "question_keys": q_keys,
             },
+        )
+        self._dispatch_usage(
+            subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+            model=f"opencode-go/{base_model}",
+            latency_ms=dec_err_ms,
+            ok=False,
+            error=str(last_err or "SystemOne decision evaluation failed")[:240],
         )
         raise last_err or RuntimeError("SystemOne decision evaluation failed")
 
@@ -844,17 +947,32 @@ class LLMClient:
                         continue
                 usage = data.get("usage") or {}
                 _ct_opt = extract_cached_tokens_opt(usage)
+                _pt_v = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                _cat_v = int(_ct_opt) if _ct_opt is not None else 0
+                _out_v = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                _reas_v = extract_reasoning_tokens(usage)
+                self._dispatch_usage(
+                    subsystem=infer_subsystem_from_session(session_key, default="main_llm"),
+                    model=mdl_spec,
+                    input_tokens=_pt_v,
+                    cached_tokens=_cat_v,
+                    output_tokens=_out_v,
+                    reasoning_tokens=_reas_v,
+                    latency_ms=latency_ms,
+                    ok=True,
+                )
                 return {
                     "content": content,
                     "reasoning": reasoning_text,
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
-                    "prompt_tokens": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
-                    "cached_tokens": int(_ct_opt) if _ct_opt is not None else 0,
+                    "prompt_tokens": _pt_v,
+                    "cached_tokens": _cat_v,
                     "cached_tokens_opt": _ct_opt,
                     "cached_tokens_reported": _ct_opt is not None,
-                    "completion_tokens": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
+                    "completion_tokens": _out_v,
+                    "reasoning_tokens": _reas_v,
                     "latency_ms": latency_ms,
                     "finish_reason": choice.get("finish_reason") or "",
                 }
@@ -875,6 +993,13 @@ class LLMClient:
                 last_err = e
                 continue
 
+        self._dispatch_usage(
+            subsystem=infer_subsystem_from_session(session_key, default="main_llm"),
+            model=primary,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            ok=False,
+            error=str(last_err or "all_models_unavailable")[:240],
+        )
         raise last_err or RuntimeError("Все модели сейчас недоступны")
 
     async def vision_describe(
@@ -1346,6 +1471,7 @@ class LLMClient:
 
         mdl = model or self.settings.default_image_model
         safe_prompt = prompt.strip() if allow_nsfw else (prompt.strip() + SAFE_ART_SUFFIX)
+        t0_img = time.monotonic()
 
         if ref_images and "gemini" in mdl:
             content: list[dict[str, Any]] = [{"type": "text", "text": safe_prompt}]
@@ -1361,8 +1487,19 @@ class LLMClient:
                     timeout=httpx.Timeout(180.0, connect=15.0),
                 )
                 if r.is_success:
-                    parsed = await self._extract_chat_image(r.json())
+                    rj = r.json()
+                    parsed = await self._extract_chat_image(rj)
                     if parsed:
+                        iu = rj.get("usage") or {}
+                        self._dispatch_usage(
+                            subsystem="art",
+                            model=mdl,
+                            input_tokens=int(iu.get("prompt_tokens") or 0),
+                            output_tokens=int(iu.get("completion_tokens") or 0),
+                            images_count=1,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=True,
+                        )
                         return parsed
             except Exception as e:
                 log.warning("Gemini ref image gen failed on %s: %s", mdl, e)
@@ -1384,6 +1521,13 @@ class LLMClient:
                 if r_ed.is_success:
                     out = await self._extract_images_api(r_ed.json())
                     if out:
+                        self._dispatch_usage(
+                            subsystem="art",
+                            model=mdl,
+                            images_count=1,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=True,
+                        )
                         return out
             except Exception as e:
                 log.warning("/images/edits failed on %s, enriching prompt via vision: %s", mdl, e)
@@ -1413,11 +1557,25 @@ class LLMClient:
                 if r2.is_success:
                     out = await self._extract_images_api(r2.json())
                     if out:
+                        self._dispatch_usage(
+                            subsystem="art",
+                            model=imdl,
+                            images_count=1,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=True,
+                        )
                         return out
             except Exception as e:
                 log.warning("Image gen via %s failed: %s", imdl, e)
                 continue
 
+        self._dispatch_usage(
+            subsystem="art",
+            model=mdl,
+            latency_ms=int((time.monotonic() - t0_img) * 1000),
+            ok=False,
+            error="image_generation_failed",
+        )
         raise RuntimeError("Не удалось сгенерировать изображение ни через одну доступную модель")
 
     async def _extract_chat_image(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:

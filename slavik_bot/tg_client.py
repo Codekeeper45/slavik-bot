@@ -58,6 +58,7 @@ from .config import Settings
 from .db import Database
 from .media_utils import download_best_visual
 from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
+from .pricing import estimate_usage_cost, evaluate_turn_anomalies, normalize_tool_signature
 from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
 from .llm import LLMClient
@@ -77,7 +78,7 @@ from .sandbox_repl import SandboxManager
 from .skills_forge import SkillsForge
 from .sticker_pack import SlavikStickerPackManager
 from .living_engine import LivingEngine
-from .telemetry import emit_event, telemetry_scope
+from .telemetry import emit_event, get_bot_version, telemetry_scope
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 from .vector_memory import HybridVectorMemory
 
@@ -147,6 +148,8 @@ class SlavikUserbot:
         self.settings = settings
         self.db = db
         self.llm = llm
+        if hasattr(self.llm, "set_usage_callback"):
+            self.llm.set_usage_callback(self._on_llm_usage)
         self.vec_mem = HybridVectorMemory(db, llm)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
@@ -707,6 +710,48 @@ class SlavikUserbot:
         if not rt or not getattr(rt, "forum_topic", False):
             return 0
         return int(getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None) or 0)
+
+    async def _on_llm_usage(self, rec: dict[str, Any]) -> None:
+        try:
+            await self.db.log_model_usage(
+                subsystem=str(rec.get("subsystem") or "main_llm"),
+                model=str(rec.get("model") or ""),
+                chat_id=int(rec.get("chat_id") or 0),
+                user_id=int(rec.get("user_id") or 0),
+                turn_id=str(rec.get("turn_id") or ""),
+                input_tokens=int(rec.get("input_tokens") or 0),
+                cached_tokens=int(rec.get("cached_tokens") or 0),
+                output_tokens=int(rec.get("output_tokens") or 0),
+                reasoning_tokens=int(rec.get("reasoning_tokens") or 0),
+                images_count=int(rec.get("images_count") or 0),
+                latency_ms=int(rec.get("latency_ms") or 0),
+                ok=bool(rec.get("ok", True)),
+                error=str(rec.get("error") or ""),
+            )
+        except Exception:
+            pass
+
+    async def _maybe_notify_ai_reviewer(self) -> None:
+        """Quietly DM Owner (at most once per 24h) when enough unreviewed turns/anomalies accumulate."""
+        try:
+            st = await self.db.get_ai_reviewer_status()
+            if not st.get("needs_review") or not st.get("dm_enabled"):
+                return
+            now = time.time()
+            last_dm = float(st.get("last_dm_ts") or 0.0)
+            if now - last_dm < 86400.0:
+                return
+            await self.db.set_setting("ai_review_last_dm_ts", str(int(now)))
+            reasons_s = "; ".join(st.get("reasons") or ())
+            dm_txt = (
+                "📊 Пора позвать ИИ-Оценщика (Antigravity) на ревью Славика!\n"
+                f"• Причина: {reasons_s}\n"
+                f"• Новых ходов: {st['unreviewed_turns']} (подозрительных: {st['unreviewed_anomalies']}, ошибок: {st['unreviewed_errors']})\n"
+                f"• Открой панель (#mem_telemetry) или напиши Antigravity: «Проведи ИИ-ревью Славика»"
+            )
+            await self._send_owner_alert(dm_txt)
+        except Exception as e:
+            log.debug("AI reviewer DM check skipped: %s", e)
 
     async def _send_owner_alert(self, text: str) -> None:
         if not self.client or not self.authorized or not self.settings.owner_id:
@@ -2952,7 +2997,10 @@ class SlavikUserbot:
 
         final_text = ""
         used_model = model
-        total_pt, total_cat, total_ct, total_ms = 0, 0, 0, 0
+        total_pt, total_cat, total_ct, total_rt, total_ms = 0, 0, 0, 0, 0
+        llm_rounds, total_tools_ms, tool_errors_count, duplicate_tool_calls = 0, 0, 0, 0
+        seen_tool_sigs: set[str] = set()
+        unlinked_broken_cnt = 0
         tool_names: list[str] = []
         ok_tool_names: set[str] = set()
         trace_steps: list[dict[str, Any]] = []
@@ -3040,7 +3088,9 @@ class SlavikUserbot:
                 total_pt += res["prompt_tokens"]
                 total_cat += res.get("cached_tokens", 0)
                 total_ct += res["completion_tokens"]
+                total_rt += int(res.get("reasoning_tokens") or 0)
                 total_ms += res["latency_ms"]
+                llm_rounds += 1
 
                 tcalls = res.get("tool_calls") or []
                 step_reasoning = str(res.get("reasoning") or "").strip()
@@ -3113,6 +3163,10 @@ class SlavikUserbot:
                     trace_steps.append({
                         "step": step + 1, "tool": "final_answer", "ms": res["latency_ms"],
                         "ok": bool(final_text or tctx.sent_media_in_turn or tctx.sent_texts_in_turn), "out_len": len(final_text),
+                        "pt": int(res.get("prompt_tokens") or 0),
+                        "cat": int(res.get("cached_tokens") or 0),
+                        "ct": int(res.get("completion_tokens") or 0),
+                        "rt": int(res.get("reasoning_tokens") or 0),
                     })
                     break
 
@@ -3325,6 +3379,15 @@ class SlavikUserbot:
                     tool_names.append(fn)
                     if tc_ok:
                         ok_tool_names.add(fn)
+                    else:
+                        tool_errors_count += 1
+                    total_tools_ms += int(dur_ms or 0)
+                    tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
+                    is_dup_call = tsig in seen_tool_sigs
+                    if is_dup_call:
+                        duplicate_tool_calls += 1
+                    else:
+                        seen_tool_sigs.add(tsig)
                     if fn == "python_repl":
                         py_code = str((item.get("parsed_args") or {}).get("code") or "")
                         if py_code.strip():
@@ -3333,15 +3396,19 @@ class SlavikUserbot:
                                 "ok": tc_ok,
                                 "out_preview": out_s[:400],
                             })
-                    clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:180]
+                    clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:350]
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,
-                        "args": str(raw_args)[:260],
+                        "args": str(raw_args)[:600],
+                        "args_obj": item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {},
                         "out": clean_out_tr,
                         "ms": dur_ms,
                         "ok": tc_ok,
+                        "dup": is_dup_call,
                         "out_len": len(out_s),
+                        "round_pt": int(res.get("prompt_tokens") or 0),
+                        "round_ct": int(res.get("completion_tokens") or 0),
                     })
                     msg_idx = len(messages)
                     store_full = raw_s if len(raw_s) >= len(out_s) else out_s
@@ -3542,6 +3609,7 @@ class SlavikUserbot:
                             else:
                                 deleted_or_missing.append(int(sid_chk))
                 unlinked_ids = sorted(cid_m for cid_m in cand_link_ids if cid_m not in valid_link_ids)
+                unlinked_broken_cnt += len(unlinked_ids)
                 if unlinked_ids:
                     log.info("Unlinked unverified/nonexistent #msg_ids chat=%s: %s", chat_id, unlinked_ids[:12])
                 emit_event(
@@ -3698,8 +3766,14 @@ class SlavikUserbot:
                 "timed_out": bool(getattr(s1_res, "timed_out", False)),
                 "admitted_ids": [int(x["id"]) for x in _s1_facts],
                 "admitted_previews": [
-                    {"id": int(x["id"]), "family": x["family"], "tier": x.get("tier"), "stmt": str(x["statement"])[:120]}
-                    for x in _s1_facts[:8]
+                    {
+                        "id": int(x["id"]),
+                        "family": x["family"],
+                        "tier": x.get("tier"),
+                        "score": round(float(x.get("_score") or x.get("score") or 0.0), 3),
+                        "stmt": str(x["statement"])[:140],
+                    }
+                    for x in _s1_facts[:10]
                 ],
                 "portrait_uids": [int(p["user_id"]) for p in _s1_ports],
                 "open_loop_ids": [int(o["id"]) for o in _s1_loops],
@@ -3707,12 +3781,48 @@ class SlavikUserbot:
                 "lex_candidates": _s1_tr.get("lex_candidates", 0),
                 "dense_candidates": _s1_tr.get("dense_candidates", 0),
                 "rejected_count": len(_s1_tr.get("rejected_sample") or ()),
+                "rejected_sample": list(_s1_tr.get("rejected_sample") or ())[:5],
                 "federated_peers": [int(p["chat_id"]) for p in (_s1_tr.get("federated_peers") or ())],
             }
         reasoning_joined = "\n---\n".join(reasoning_parts)[:2000]
         effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:1200] if tctx.sent_texts_in_turn else "")
 
         total_wall_ms = int((time.monotonic() - turn_t0) * 1000)
+        recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
+        bot_ver = get_bot_version()
+        try:
+            pcfg_turn = await self.db.get_pricing_config()
+        except Exception:
+            pcfg_turn = None
+        turn_cost_usd, turn_cost_rub = estimate_usage_cost(
+            model=used_model,
+            input_tokens=total_pt,
+            cached_tokens=total_cat,
+            output_tokens=total_ct,
+            pricing_cfg=pcfg_turn,
+        )
+        turn_flags, turn_anomaly_score, turn_efficiency = evaluate_turn_anomalies(
+            prompt_tokens=total_pt,
+            cached_tokens=total_cat,
+            completion_tokens=total_ct,
+            reasoning_tokens=total_rt,
+            total_ms=total_wall_ms,
+            llm_ms=total_ms,
+            tools_ms=total_tools_ms,
+            recall_ms=recall_ms_int,
+            llm_rounds=llm_rounds,
+            tool_calls_count=len(tool_names),
+            tool_errors_count=tool_errors_count,
+            duplicate_tool_calls=duplicate_tool_calls,
+            tool_names=tool_names,
+            grounding_retries=grounding_retries,
+            unlinked_broken=unlinked_broken_cnt,
+            trigger_kind=trigger_kind,
+            suppressed_reason=suppressed_reason,
+            final_text_len=len(effective_final_preview),
+            sent_media_or_voice=bool(tctx.sent_media_in_turn or tctx.sent_voice_in_turn),
+            error=err_txt,
+        )
         emit_event(
             "turn_end",
             chat_id=chat_id,
@@ -3729,13 +3839,26 @@ class SlavikUserbot:
                 "sent_voice": tctx.sent_voice_in_turn,
                 "replied_in_turn": tctx.replied_in_turn,
                 "suppressed_reason": suppressed_reason,
+                "flags": turn_flags,
+                "anomaly_score": turn_anomaly_score,
             },
             data={
                 "model": used_model,
+                "bot_version": bot_ver,
+                "llm_rounds": llm_rounds,
+                "tool_calls_count": len(tool_names),
+                "tool_errors_count": tool_errors_count,
+                "duplicate_tool_calls": duplicate_tool_calls,
                 "tools": tool_names[:16],
                 "prompt_tokens": total_pt,
                 "cached_tokens": total_cat,
                 "completion_tokens": total_ct,
+                "reasoning_tokens": total_rt,
+                "recall_ms": recall_ms_int,
+                "llm_ms": total_ms,
+                "tools_ms": total_tools_ms,
+                "cost_usd": turn_cost_usd,
+                "cost_rub": turn_cost_rub,
                 "final_len": len(effective_final_preview),
                 "final_preview": effective_final_preview[:600],
                 "decision_score": decision_score,
@@ -3776,7 +3899,22 @@ class SlavikUserbot:
                 decision_score=decision_score,
                 reasoning_preview=reasoning_joined,
                 suppressed_reason=suppressed_reason,
+                llm_rounds=llm_rounds,
+                tool_calls_count=len(tool_names),
+                tool_errors_count=tool_errors_count,
+                duplicate_tool_calls=duplicate_tool_calls,
+                reasoning_tokens=total_rt,
+                recall_ms=recall_ms_int,
+                llm_ms=total_ms,
+                tools_ms=total_tools_ms,
+                cost_usd=turn_cost_usd,
+                cost_rub=turn_cost_rub,
+                bot_version=bot_ver,
+                flags=turn_flags,
+                anomaly_score=turn_anomaly_score,
+                efficiency=turn_efficiency,
             )
+            self._spawn_bg(self._maybe_notify_ai_reviewer())
         except Exception as e:
             log.debug("record_turn_trace skipped: %s", e)
 
