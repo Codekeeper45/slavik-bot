@@ -1,7 +1,7 @@
 """
 Host-side Unharnessed Persistent IPython Sandbox Manager.
 Spawns per-chat locked-down Docker containers (--network=none, --read-only,
---cap-drop=ALL, --memory=512m, --cpus=1.0, --pids-limit=64, ulimits) and bridges
+--cap-drop=ALL, --memory=1024m, --cpus=2.0, --pids-limit=96, ulimits) and bridges
 capability-based JSON-RPC calls back to Slavik's trusted APIs.
 """
 from __future__ import annotations
@@ -23,6 +23,10 @@ log = logging.getLogger("slavik.sandbox")
 
 SANDBOX_IMAGE = "slavik-sandbox:v5"
 CONTAINER_PREFIX = "slavik-repl-"
+SANDBOX_MEMORY_MB = 1024
+SANDBOX_CPUS = 2.0
+SANDBOX_PIDS_LIMIT = 96
+SANDBOX_TMPFS_MB = 256
 DEFAULT_EXEC_TIMEOUT_SEC = 150.0
 RPC_EXTRA_BUDGET_SEC = 360.0  # RPC time (art generation, web, TG history) is not "CPU time", but is capped too
 IDLE_TTL_SEC = 1800.0  # 30 minutes
@@ -47,6 +51,7 @@ class ReplSession:
     exec_count: int = 0
     last_vars: list[str] = field(default_factory=list)
     last_files: list[str] = field(default_factory=list)
+    last_resources: dict[str, Any] = field(default_factory=dict)
     stderr_tail: deque = field(default_factory=lambda: deque(maxlen=200))
     stderr_seq: int = 0
     stderr_task: Optional[asyncio.Task] = None
@@ -276,17 +281,17 @@ class SandboxManager:
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
-                "--memory=1024m",
-                "--memory-swap=1024m",
-                "--cpus=2.0",
-                "--pids-limit=96",
+                f"--memory={SANDBOX_MEMORY_MB}m",
+                f"--memory-swap={SANDBOX_MEMORY_MB}m",
+                f"--cpus={SANDBOX_CPUS}",
+                f"--pids-limit={SANDBOX_PIDS_LIMIT}",
                 "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
                 "--ulimit", "nofile=512:512",
                 "--ulimit", "core=0:0",
                 "-e", "PYTHONIOENCODING=utf-8",
                 "-e", "LANG=C.UTF-8",
                 "-e", "LC_ALL=C.UTF-8",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+                "--tmpfs", f"/tmp:rw,noexec,nosuid,size={SANDBOX_TMPFS_MB}m",
                 "-v", f"{ws}:/workspace:rw",
                 *(["-v", f"{self.workspace_for(chat_id, is_owner=False)}:/chat_workspace:ro"] if is_owner else []),
                 "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
@@ -380,6 +385,7 @@ class SandboxManager:
         deadline = t_start + timeout_sec  # "CPU" deadline, extended by time spent inside host RPCs
         hard_deadline = t_start + timeout_sec + RPC_EXTRA_BUDGET_SEC
         rpc_calls_used = 0
+        rpc_wall_sec = 0.0
         noise: list[str] = []
         stderr_seq0 = sess.stderr_seq
 
@@ -442,7 +448,9 @@ class SandboxManager:
                         except Exception as e:
                             rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": str(e)[:500]}
                     # Time the container spent waiting for the host does not count against its CPU budget
-                    deadline += time.monotonic() - t_rpc
+                    _rpc_dt = time.monotonic() - t_rpc
+                    rpc_wall_sec += _rpc_dt
+                    deadline += _rpc_dt
                     try:
                         json.dumps(rpc_reply, ensure_ascii=False, default=str)
                     except Exception:
@@ -464,19 +472,46 @@ class SandboxManager:
                     fd_out = self._stderr_since(sess, stderr_seq0)
                     if fd_out:
                         extra.append("[вывод подпроцессов/stderr контейнера]\n" + fd_out)
-                    quota_note = await asyncio.to_thread(self._enforce_workspace_quota, sess.workspace_dir)
+                    quota_note, ws_used_mb, ws_files = await asyncio.to_thread(
+                        self._enforce_workspace_quota_with_stats, sess.workspace_dir
+                    )
                     if quota_note:
                         extra.append(quota_note)
                     if extra:
                         msg["stderr"] = ((msg.get("stderr") or "") + "\n" + "\n".join(extra)).strip()
+                    total_spent = max(0.0, time.monotonic() - t_start)
+                    cpu_spent = max(0.0, total_spent - rpc_wall_sec)
+                    res_meta = dict(msg.get("resources") or {})
+                    res_meta.setdefault("mem_limit_mb", float(SANDBOX_MEMORY_MB))
+                    res_meta.setdefault("pids_limit", SANDBOX_PIDS_LIMIT)
+                    res_meta.setdefault("tmp_limit_mb", float(SANDBOX_TMPFS_MB))
+                    res_meta.update({
+                        "cpus": SANDBOX_CPUS,
+                        "ws_used_mb": ws_used_mb,
+                        "ws_limit_mb": WORKSPACE_MAX_BYTES // 1_048_576,
+                        "ws_files": ws_files,
+                        "ws_files_limit": WORKSPACE_MAX_FILES,
+                        "rpc_used": rpc_calls_used,
+                        "rpc_limit": MAX_RPC_PER_EXEC,
+                        "exec_sec": round(total_spent, 2),
+                        "cpu_sec": round(cpu_spent, 2),
+                        "cpu_limit_sec": int(timeout_sec),
+                        "rpc_wall_sec": round(rpc_wall_sec, 2),
+                        "rpc_budget_sec": int(RPC_EXTRA_BUDGET_SEC),
+                        "exec_count": sess.exec_count,
+                        "vars_cnt": len(sess.last_vars),
+                        "reset": False,
+                    })
+                    sess.last_resources = res_meta
+                    msg["resources"] = res_meta
                     return msg
         except asyncio.CancelledError:
             log.warning("Sandbox execution cancelled chat=%s (owner=%s) -> resetting container", chat_id, sess.is_owner)
             await self.reset_session(chat_id, wipe_files=False, only=sess, is_owner=sess.is_owner)
             raise
         except (asyncio.TimeoutError, RuntimeError, OSError, ValueError, asyncio.LimitOverrunError) as e:
+            spent = max(0.0, time.monotonic() - t_start)
             if isinstance(e, asyncio.TimeoutError):
-                spent = time.monotonic() - t_start
                 err_msg = f"Sandbox execution timed out after {min(spent, timeout_sec + RPC_EXTRA_BUDGET_SEC):.1f}s (container reset)"
             elif isinstance(e, (BrokenPipeError, ConnectionResetError)):
                 err_msg = "Sandbox container died (pipe closed) — container reset"
@@ -487,8 +522,16 @@ class SandboxManager:
             tail = self._stderr_since(sess, stderr_seq0, limit_chars=600)
             if tail:
                 err_msg += f"\n{tail}"
+            prev_res = dict(sess.last_resources or {})
             log.warning("Resetting sandbox chat=%s after error: %s", chat_id, err_msg[:200])
             await self.reset_session(chat_id, wipe_files=False, only=sess, is_owner=sess.is_owner)
+            ws_used_mb, ws_files = 0.0, 0
+            try:
+                _, ws_used_mb, ws_files = await asyncio.to_thread(
+                    self._enforce_workspace_quota_with_stats, sess.workspace_dir
+                )
+            except Exception:
+                pass
             return {
                 "ok": False,
                 "stdout": "",
@@ -496,6 +539,25 @@ class SandboxManager:
                 "repr": "",
                 "files": [],
                 "vars": [],
+                "resources": {
+                    "reset": True,
+                    "mem_used_mb": prev_res.get("mem_used_mb"),
+                    "mem_limit_mb": float(SANDBOX_MEMORY_MB),
+                    "cpus": SANDBOX_CPUS,
+                    "pids_limit": SANDBOX_PIDS_LIMIT,
+                    "tmp_limit_mb": float(SANDBOX_TMPFS_MB),
+                    "ws_used_mb": ws_used_mb,
+                    "ws_limit_mb": WORKSPACE_MAX_BYTES // 1_048_576,
+                    "ws_files": ws_files,
+                    "ws_files_limit": WORKSPACE_MAX_FILES,
+                    "rpc_used": rpc_calls_used,
+                    "rpc_limit": MAX_RPC_PER_EXEC,
+                    "exec_sec": round(spent, 2),
+                    "cpu_sec": round(max(0.0, spent - rpc_wall_sec), 2),
+                    "cpu_limit_sec": int(timeout_sec),
+                    "rpc_wall_sec": round(rpc_wall_sec, 2),
+                    "rpc_budget_sec": int(RPC_EXTRA_BUDGET_SEC),
+                },
             }
         finally:
             try:
@@ -503,10 +565,9 @@ class SandboxManager:
             except Exception:
                 pass
 
-    @staticmethod
-    def _enforce_workspace_quota(ws: Path) -> str:
-        """Disk quota for the bind-mounted /workspace (Docker can't quota bind mounts): drop the oldest
-        files until total size / count are within limits. Never follows symlinks."""
+    @classmethod
+    def _enforce_workspace_quota_with_stats(cls, ws: Path) -> tuple[str, float, int]:
+        """Enforce /workspace disk & file-count quota and return (quota_note, used_mb, file_count)."""
         entries: list[tuple[float, int, str]] = []
         total = 0
         for root, dirs, files in os.walk(ws, followlinks=False):
@@ -519,7 +580,7 @@ class SandboxManager:
                 entries.append((st.st_mtime, st.st_size, fp))
                 total += st.st_size
         if total <= WORKSPACE_MAX_BYTES and len(entries) <= WORKSPACE_MAX_FILES:
-            return ""
+            return "", round(total / 1_048_576.0, 1), len(entries)
         entries.sort()
         removed = 0
         while entries and (total > WORKSPACE_MAX_BYTES or len(entries) > WORKSPACE_MAX_FILES):
@@ -530,9 +591,132 @@ class SandboxManager:
                 removed += 1
             except OSError:
                 continue
-        return (
+        note = (
             f"[квота /workspace: удалено {removed} самых старых файлов, лимит "
             f"{WORKSPACE_MAX_BYTES // 1_048_576} МБ / {WORKSPACE_MAX_FILES} файлов]"
+        )
+        return note, round(max(0, total) / 1_048_576.0, 1), len(entries)
+
+    @classmethod
+    def _enforce_workspace_quota(cls, ws: Path) -> str:
+        """Disk quota for the bind-mounted /workspace (Docker can't quota bind mounts): drop the oldest
+        files until total size / count are within limits. Never follows symlinks."""
+        note, _, _ = cls._enforce_workspace_quota_with_stats(ws)
+        return note
+
+    @staticmethod
+    def _workspace_usage(ws: Path) -> tuple[float, int]:
+        total = 0
+        cnt = 0
+        if not ws.is_dir():
+            return 0.0, 0
+        for root, _, files in os.walk(ws, followlinks=False):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                    cnt += 1
+                except OSError:
+                    continue
+        return round(total / 1_048_576.0, 1), cnt
+
+    @staticmethod
+    def format_resource_line(
+        res: dict[str, Any],
+        *,
+        remaining_turn_sec: Optional[float] = None,
+        max_turn_sec: Optional[float] = None,
+    ) -> str:
+        """Format live per-step container resource telemetry for tool output."""
+        if not res:
+            return ""
+        ws_used = float(res.get("ws_used_mb") or 0.0)
+        ws_lim = int(res.get("ws_limit_mb") or (WORKSPACE_MAX_BYTES // 1_048_576))
+        ws_files = int(res.get("ws_files") or 0)
+        ws_flim = int(res.get("ws_files_limit") or WORKSPACE_MAX_FILES)
+        rpc_u = int(res.get("rpc_used") or 0)
+        rpc_l = int(res.get("rpc_limit") or MAX_RPC_PER_EXEC)
+        exec_s = float(res.get("exec_sec") or 0.0)
+        cpu_s = float(res.get("cpu_sec") or 0.0)
+        cpu_l = int(res.get("cpu_limit_sec") or int(DEFAULT_EXEC_TIMEOUT_SEC))
+        rpc_ws = float(res.get("rpc_wall_sec") or 0.0)
+        rpc_bl = int(res.get("rpc_budget_sec") or int(RPC_EXTRA_BUDGET_SEC))
+        mem_lim = int(round(float(res.get("mem_limit_mb") or SANDBOX_MEMORY_MB)))
+        cpus = float(res.get("cpus") or SANDBOX_CPUS)
+
+        bits: list[str] = []
+        warns: list[str] = []
+        if res.get("reset"):
+            prev_m = res.get("mem_used_mb")
+            prev_s = f" (до ресета RAM: {prev_m}/{mem_lim} МБ)" if prev_m is not None else ""
+            bits.append(f"⚠️ КОНТЕЙНЕР ПЕРЕЗАПУЩЕН{prev_s} — переменные в RAM сброшены, файлы в /workspace сохранены")
+        else:
+            mem_u = float(res.get("mem_used_mb") or 0.0)
+            mem_pct = float(res.get("mem_pct") or (round(mem_u / mem_lim * 100.0, 1) if mem_lim else 0.0))
+            pids_c = int(res.get("pids_cur") or 1)
+            pids_l = int(res.get("pids_limit") or SANDBOX_PIDS_LIMIT)
+            tmp_u = float(res.get("tmp_used_mb") or 0.0)
+            tmp_l = int(round(float(res.get("tmp_limit_mb") or SANDBOX_TMPFS_MB)))
+            bits.append(f"RAM {mem_u:.0f}/{mem_lim} МБ ({mem_pct:.0f}%)")
+            bits.append(f"CPU {cpus:.1f} vCPU")
+            bits.append(f"PIDs {pids_c}/{pids_l}")
+            bits.append(f"/tmp {tmp_u:.0f}/{tmp_l} МБ")
+            if mem_pct >= 75.0:
+                warns.append("RAM >75% — удали тяжёлые переменные (del ...; gc.collect()) или сбрось на /workspace")
+            if tmp_l > 0 and (tmp_u / tmp_l) >= 0.75:
+                warns.append("/tmp >75% — почисти временные файлы в /tmp")
+
+        bits.append(f"/workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{ws_flim} файлов)")
+        bits.append(f"шаг {exec_s:.1f}с (CPU {cpu_s:.1f}/{cpu_l}с, RPC {rpc_u}/{rpc_l} за {rpc_ws:.1f}/{rpc_bl}с)")
+        if remaining_turn_sec is not None and max_turn_sec is not None:
+            bits.append(f"ход осталось ~{max(0, int(remaining_turn_sec))}/{int(max_turn_sec)}с")
+        heavy = res.get("heavy_vars") or []
+        if heavy and not res.get("reset"):
+            bits.append("крупные var: " + ", ".join(str(x) for x in heavy[:4]))
+        if (ws_lim > 0 and (ws_used / ws_lim) >= 0.75) or ws_files >= int(ws_flim * 0.8):
+            warns.append("/workspace >75% — удали ненужные файлы")
+
+        out = "[СРЕДА КОНТЕЙНЕРА: " + " | ".join(bits) + "]"
+        if warns:
+            out += "\n⚠️ " + "; ".join(warns)
+        return out
+
+    def get_env_status_text(self, chat_id: int, *, is_owner: bool = False, max_turn_sec: float = 600.0) -> str:
+        """Turn-start snapshot of this chat's sandbox container limits & current resource usage."""
+        skey = self._skey(chat_id, is_owner)
+        sess = self._sessions.get(skey)
+        ws_dir = sess.workspace_dir if (sess and sess.workspace_dir) else self.workspace_for(chat_id, is_owner=is_owner)
+        ws_used, ws_files = self._workspace_usage(ws_dir)
+        ws_lim = WORKSPACE_MAX_BYTES // 1_048_576
+        budgets = (
+            f"лимиты шага: CPU {int(DEFAULT_EXEC_TIMEOUT_SEC)}с + RPC {int(RPC_EXTRA_BUDGET_SEC)}с "
+            f"(до 420с/вызов, {MAX_RPC_PER_EXEC} RPC), ход {int(max_turn_sec)}с, сеть=none (TG/веб через RPC)"
+        )
+        if sess and sess.alive:
+            lr = sess.last_resources or {}
+            if lr and not lr.get("reset"):
+                mem_u = float(lr.get("mem_used_mb") or 0.0)
+                mem_l = int(round(float(lr.get("mem_limit_mb") or SANDBOX_MEMORY_MB)))
+                mem_pct = float(lr.get("mem_pct") or 0.0)
+                pids_c = int(lr.get("pids_cur") or 1)
+                pids_l = int(lr.get("pids_limit") or SANDBOX_PIDS_LIMIT)
+                tmp_u = float(lr.get("tmp_used_mb") or 0.0)
+                tmp_l = int(round(float(lr.get("tmp_limit_mb") or SANDBOX_TMPFS_MB)))
+                vars_part = f" | живые var ({len(sess.last_vars)}): {', '.join(sess.last_vars[:10])}" if sess.last_vars else ""
+                return (
+                    f"Контейнер активен (запусков: {sess.exec_count}) | "
+                    f"RAM {mem_u:.0f}/{mem_l} МБ ({mem_pct:.0f}%) | CPU {SANDBOX_CPUS:.1f} vCPU | "
+                    f"PIDs {pids_c}/{pids_l} | /tmp {tmp_u:.0f}/{tmp_l} МБ | "
+                    f"/workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов){vars_part} | {budgets}"
+                )
+            return (
+                f"Контейнер активен (запусков: {sess.exec_count}) | "
+                f"RAM {SANDBOX_MEMORY_MB} МБ | CPU {SANDBOX_CPUS:.1f} vCPU | PIDs {SANDBOX_PIDS_LIMIT} | "
+                f"/tmp {SANDBOX_TMPFS_MB} МБ | /workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов) | {budgets}"
+            )
+        return (
+            f"Контейнер холодный (стартанёт при вызове python_repl) | "
+            f"квоты: RAM {SANDBOX_MEMORY_MB} МБ (без swap), CPU {SANDBOX_CPUS:.1f} vCPU, PIDs {SANDBOX_PIDS_LIMIT}, "
+            f"/tmp {SANDBOX_TMPFS_MB} МБ, /workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов, макс файл {MAX_FILE_BYTES // 1_048_576} МБ) | {budgets}"
         )
 
     async def _kill_session_proc(self, sess: ReplSession) -> None:

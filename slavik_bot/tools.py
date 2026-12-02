@@ -54,7 +54,15 @@ from .harness import (
     set_call_ok,
     set_call_raw_out,
 )
-from .media_utils import download_best_visual, is_animated_video_msg, sniff_image_mime
+from .media_utils import (
+    download_best_visual,
+    extract_video_keyframes_sheet,
+    format_video_meta_header,
+    is_animated_bytes,
+    is_animated_video_msg,
+    msg_mime_and_size,
+    sniff_image_mime,
+)
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
 from .gemini_tts import GEMINI_VOICES, is_gemini_voice, resolve_gemini_voice, search_gemini_voices
@@ -217,11 +225,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "Постоянная изолированная IPython-песочница (/workspace, 1024 МБ RAM, 2 CPU, файлы/переменные сохраняются). "
+                "Постоянная изолированная IPython-песочница (/workspace 250 МБ, 1024 МБ RAM без swap, 2.0 vCPU, 96 PIDs, /tmp 256 МБ, лимит шага 150с CPU + 360с RPC, ход 600с; файлы/переменные сохраняются). "
                 "Объединяй многошаговые задачи в 1 скрипт Python: PIL/OpenCV(cv2.inpaint)/ImageMagick, OCR(tesseract-rus), PDF(fitz/reportlab), SVG/HTML->PNG(cairosvg/weasyprint), видео/GIF/аудио(ffmpeg/pydub), numpy/scipy/pandas/matplotlib/seaborn. "
-                "НИЧТО не шлётся в чат само (`show`/`save_image` — локально!); доставка — только явно через `send_photo`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api('имя')`, `chat_*`, `download_chat_media`, `list_chat_sticker_packs`, `download_sticker_pack`, `generate_image`, `web_*`, `tavily.*`. "
-                "НЕ сканируй корень `/` через `glob('/**', recursive=True)` (90с таймаут!) — ищи только в `/workspace` и `/skills`. "
+                "НИЧТО не шлётся в чат само (`show`/`save_image` — локально!); доставка — только явно через `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
+                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `clean_plot_label`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api('имя')`, `chat_*`, `download_chat_media`, `list_chat_sticker_packs`, `download_sticker_pack`, `generate_image`, `web_*`, `tavily.*`. "
+                "НЕ сканируй корень `/` через `glob('/**', recursive=True)` (упрёшься в таймаут!) — ищи только в `/workspace` и `/skills`. "
+                "После каждого вызова возвращается актуальная строка `[СРЕДА КОНТЕЙНЕРА: RAM / PIDs / /tmp / /workspace / RPC / время]` — следи за ресурсами! "
                 "НЕ для обычного текста! Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
             ),
             "parameters": {
@@ -676,7 +685,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "Рассмотреть фото/график/стикер/скрин из #message_id чата (включая СВОИ графики и арты!) ИЛИ файл из песочницы (file_path='donut.png') через Vision (цвета, легенда, OCR, детали). Всегда вызывай при вопросах о цветах/надписях на графике!",
+            "description": (
+                "Рассмотреть фото/график/стикер/скрин ИЛИ видео/GIF-анимацию из #message_id чата (включая СВОИ графики, гифки и арты!) "
+                "ИЛИ файл из песочницы (file_path='donut.png' / 'chat_race.mp4' / 'anim.gif') через Vision. "
+                "Для видео/GIF автоматически вытаскивает 3 ключевых кадра (начало/середина/финал) + метаданные (разрешение, fps, длительность, звук)!"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1105,6 +1118,8 @@ class ToolContext:
     rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)
     tool_results: dict[str, str] = field(default_factory=dict)
+    turn_t0: float = 0.0
+    max_turn_wall_sec: float = 600.0
     media_gate: Optional[MediaEgressGate] = None
     vec_mem: Optional[HybridVectorMemory] = None
     memory_engine: Any = None
@@ -2972,6 +2987,7 @@ class ToolExecutor:
         raw: Optional[bytes] = None
         mime = "image/jpeg"
         mid_inspected = 0
+        anim_meta: dict[str, Any] = {}
         if isinstance(target, int) or (isinstance(target, str) and target.strip().lstrip("#").isdigit()):
             mid = int(str(target).strip().lstrip("#"))
             if mid <= 0:
@@ -2981,26 +2997,52 @@ class ToolExecutor:
             if not msg or not msg.media:
                 return f"В сообщении #{mid} нет медиа."
             if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
-                dm = msg.media.document.mime_type or ""
+                dm, dsize = msg_mime_and_size(msg)
                 if dm in ("image/png", "image/webp", "image/jpeg"):
                     mime = dm
                     raw = await self._download_msg_media(msg, max_bytes=16_000_000)
                 else:
-                    # Video / GIF / animated or video sticker: full-res frame or best real thumb
-                    try:
-                        raw, best_m = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
-                    except Exception:
-                        raw, best_m = b"", ""
-                    mime = sniff_image_mime(raw) or best_m or "image/png"
+                    # Video / GIF / silent MP4 / animated sticker: extract 3 keyframes (start/mid/end) + metadata!
+                    if is_animated_video_msg(msg) and (not dsize or dsize <= 16_000_000):
+                        try:
+                            vraw = await self._download_msg_media(msg, max_bytes=16_000_000)
+                            if vraw:
+                                sheet_b, sheet_m, sheet_meta = await extract_video_keyframes_sheet(
+                                    vraw, mime=dm, max_frames=3
+                                )
+                                if sheet_b:
+                                    raw = sheet_b
+                                    mime = sheet_m or "image/jpeg"
+                                    anim_meta = sheet_meta
+                        except Exception as ae:
+                            log.debug("Multi-frame inspect fallback on #%s: %s", mid, ae)
+                    if not raw:
+                        try:
+                            raw, best_m = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
+                        except Exception:
+                            raw, best_m = b"", ""
+                        mime = sniff_image_mime(raw) or best_m or "image/png"
                     if not raw:
                         return f"У сообщения #{mid} ({dm or 'документ'}) нет превью-картинки для зрения."
             else:
                 raw = await self._download_msg_media(msg, max_bytes=16_000_000)
                 mime = sniff_image_mime(raw) or mime
         else:
-            fp, raw = self._read_ws_file(str(target))
+            fp, raw_ws = self._read_ws_file(str(target))
             ext = fp.suffix.lower()
-            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            if is_animated_bytes(raw_ws, filename=fp.name):
+                sheet_b, sheet_m, sheet_meta = await extract_video_keyframes_sheet(
+                    raw_ws, filename=fp.name, max_frames=3
+                )
+                if sheet_b:
+                    raw = sheet_b
+                    mime = sheet_m or "image/jpeg"
+                    anim_meta = sheet_meta
+                else:
+                    return f"Не удалось извлечь кадры из анимации/видео '{fp.name}'."
+            else:
+                raw = raw_ws
+                mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
 
         if not raw:
             return "Не удалось скачать изображение."
@@ -3013,11 +3055,20 @@ class ToolExecutor:
             "ОБЯЗАТЕЛЬНО сначала выпиши сырые числа/позиции для каждой модели/серии и каждой оси или столбца, "
             "точно проверь привязку цветов легенды и явно укажи направление шкалы (больше = лучше или хуже), чтобы не перепутать местами."
         )
-        q = (base_q + chart_precision) if base_q else (
-            "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст." + chart_precision
+        anim_note = ""
+        if anim_meta and int(anim_meta.get("frames_extracted") or 0) > 1:
+            anim_note = (
+                f" Это контакт-лист из {anim_meta['frames_extracted']} ключевых кадров видео/GIF слева направо "
+                "(начало → середина → финал). Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров "
+                "на каждом кадре и заметные перестановки."
+            )
+        q = (base_q + anim_note + chart_precision) if base_q else (
+            "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст." + anim_note + chart_precision
         )
         desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl)
-        if desc and mid_inspected > 0 and self.ctx.db is not None:
+        meta_hdr = format_video_meta_header(anim_meta) if anim_meta else ""
+        full_desc = f"{meta_hdr}\n{desc}".strip() if (meta_hdr and desc) else (desc or meta_hdr)
+        if full_desc and mid_inspected > 0 and self.ctx.db is not None:
             try:
                 old_row = await self.ctx.db.get_message_by_id(self.ctx.chat_id, mid_inspected)
                 old_md = str((old_row or {}).get("media_desc") or "").strip()
@@ -3032,13 +3083,13 @@ class ToolExecutor:
                         reply_to_msg_id=old_row.get("reply_to_msg_id"),
                         text=str(old_row.get("text") or ""),
                         media_type=str(old_row.get("media_type") or "photo"),
-                        media_desc=desc[:700],
+                        media_desc=full_desc[:700],
                         is_bot=bool(old_row.get("is_bot")),
                         thread_id=int(old_row.get("thread_id") or 0),
                     )
             except Exception:
                 pass
-        return desc or "Не удалось распознать изображение."
+        return full_desc or "Не удалось распознать изображение."
 
     @classmethod
     def _resolve_period_bounds(cls, period: str) -> tuple[Optional[datetime], Optional[datetime], str]:
@@ -6557,6 +6608,16 @@ class ToolExecutor:
                     parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!): {', '.join(_sent_now)}")
                 elif c.media_sends_in_turn:
                     parts.append(f"(в этом ходе уже отправлено медиа: {c.media_sends_in_turn} — {', '.join(c.sent_files_log_in_turn[-4:])})")
+                _res_info = res.get("resources")
+                if isinstance(_res_info, dict) and _res_info:
+                    _rem_t = (c.max_turn_wall_sec - (time.monotonic() - c.turn_t0)) if c.turn_t0 > 0 else None
+                    _env_line = SandboxManager.format_resource_line(
+                        _res_info,
+                        remaining_turn_sec=_rem_t,
+                        max_turn_sec=c.max_turn_wall_sec if _rem_t is not None else None,
+                    )
+                    if _env_line:
+                        parts.append(_env_line)
                 return "\n".join(parts) or ("Выполнено без вывода." if res.get("ok") else "Ошибка выполнения.")
 
             # 2. GENERATE ART (with chat msg refs & media_vault refs!)
