@@ -1691,18 +1691,55 @@ class ToolExecutor:
         # Extract official Fandom / Wiki.gg / Wikipedia canon infobox portraits & gallery URLs from any matched wiki page!
         wiki_urls: list[tuple[str, str]] = []
         seen_wu: set[str] = set()
+        wiki_bases_seen: list[str] = []
         for src_d in (wiki_data, data):
             if not isinstance(src_d, dict):
                 continue
             for res_it in (src_d.get("results") or []):
                 ru = str((res_it or {}).get("url") or "").strip()
-                if ru and ru not in seen_wu and self._parse_mediawiki_url(ru):
-                    seen_wu.add(ru)
-                    wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
-                    if len(wiki_urls) >= 2:
-                        break
-            if len(wiki_urls) >= 2:
-                break
+                parsed_w = self._parse_mediawiki_url(ru) if ru else None
+                if parsed_w:
+                    if parsed_w[0] not in wiki_bases_seen:
+                        wiki_bases_seen.append(parsed_w[0])
+                    if ru not in seen_wu and len(wiki_urls) < 2:
+                        seen_wu.add(ru)
+                        wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
+
+        # Universal MediaWiki in-site character search: if Tavily landed on a hub/overview wiki page
+        # (e.g. "Нейромафия") while the character page has a transliterated/English title ("Gemma"),
+        # ask that wiki's own api.php?action=query&list=search for the exact character article!
+        if wiki_bases_seen and want_wiki:
+            from urllib.parse import quote, urlencode
+            _mw_stop = {"fandom", "wiki", "вики", "фандом", "канон", "canon", "арт", "персонаж", "нейромафия", "тостер", "мафия", "аниме", "игра"}
+            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q) if w.lower() not in _mw_stop]
+            lead_tok = char_toks[0] if char_toks else ""
+            if lead_tok:
+                lead_low = lead_tok.lower()
+                already_has_char_page = any(
+                    lead_low in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
+                    or ru_to_lat(lead_low) in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
+                    for wu, _ in wiki_urls
+                )
+                if not already_has_char_page:
+                    try:
+                        base0 = wiki_bases_seen[0]
+                        sr_url = f"{base0}/api.php?" + urlencode({
+                            "action": "query", "list": "search", "srsearch": lead_tok, "srlimit": 2, "format": "json"
+                        })
+                        rs = await safe_get(sr_url, max_bytes=400_000, timeout=8.0)
+                        if rs.status_code == 200:
+                            sj = json.loads(rs.text())
+                            for sh in (((sj.get("query") or {}).get("search") or []) if isinstance(sj, dict) else [])[:1]:
+                                stitle = str((sh or {}).get("title") or "").strip()
+                                if stitle:
+                                    page_base = base0[:-2] if base0.endswith("/w") else base0
+                                    char_url = f"{page_base}/wiki/{quote(stitle.replace(' ', '_'), safe='')}"
+                                    if char_url not in seen_wu:
+                                        seen_wu.add(char_url)
+                                        wiki_urls.insert(0, (char_url, ""))
+                                        wiki_urls = wiki_urls[:2]
+                    except Exception:
+                        pass
 
         canon_wiki_pages: list[dict[str, Any]] = []
         if wiki_urls:
