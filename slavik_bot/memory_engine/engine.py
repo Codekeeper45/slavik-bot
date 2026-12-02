@@ -3255,7 +3255,7 @@ class MemoryEngine:
                     await self.conn.execute("DELETE FROM media_vault WHERE added_by = ?", (uid,))
                     await self.conn.execute("DELETE FROM turn_traces WHERE user_id = ?", (uid,))
                     await self.conn.execute("DELETE FROM agenda_items WHERE created_by = ?", (uid,))
-                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id")):
+                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
                         try:
                             await self.conn.execute(f"DELETE FROM {tbl_p} WHERE {col_p} = ?", (uid,))
                         except Exception:
@@ -3266,7 +3266,7 @@ class MemoryEngine:
                     await self.conn.execute("DELETE FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
                     await self.conn.execute("DELETE FROM turn_traces WHERE chat_id = ? AND user_id = ?", (cid, uid))
                     await self.conn.execute("DELETE FROM agenda_items WHERE chat_id = ? AND created_by = ?", (cid, uid))
-                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id")):
+                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
                         try:
                             await self.conn.execute(f"DELETE FROM {tbl_p} WHERE chat_id = ? AND {col_p} = ?", (cid, uid))
                         except Exception:

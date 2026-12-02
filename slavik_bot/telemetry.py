@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from collections import deque
@@ -75,6 +76,45 @@ def telemetry_scope(
 
 def current_turn_id() -> str:
     return _CV_TURN_ID.get()
+
+
+def current_scope() -> dict[str, Any]:
+    """Return active turn/chat/user/msg contextvar bindings for nested instrumentation."""
+    return {
+        "turn_id": _CV_TURN_ID.get(),
+        "chat_id": int(_CV_CHAT_ID.get() or 0),
+        "user_id": int(_CV_USER_ID.get() or 0),
+        "msg_id": int(_CV_MSG_ID.get() or 0),
+    }
+
+
+_CACHED_BOT_VERSION: Optional[str] = None
+
+
+def get_bot_version() -> str:
+    """Return short git SHA (cached) for stamping turn traces, snapshots, evals & AI reviews."""
+    global _CACHED_BOT_VERSION
+    if _CACHED_BOT_VERSION is not None:
+        return _CACHED_BOT_VERSION
+    env_ver = (os.environ.get("SLAVIK_VERSION") or "").strip()
+    if env_ver:
+        _CACHED_BOT_VERSION = env_ver[:24]
+        return _CACHED_BOT_VERSION
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).decode("utf-8", errors="ignore").strip()
+        if out:
+            _CACHED_BOT_VERSION = out[:24]
+            return _CACHED_BOT_VERSION
+    except Exception:
+        pass
+    _CACHED_BOT_VERSION = "v8.8"
+    return _CACHED_BOT_VERSION
 
 
 def _redact_str(s: str, max_len: int = 1200) -> str:

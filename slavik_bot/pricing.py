@@ -1,0 +1,308 @@
+"""Model pricing/cost estimator and Turn Irrationality/Efficiency detector (v8.8).
+
+Pure, zero-IO utilities shared by LLMClient metering, Turn tracing, Benchmark
+snapshots, Admin Panel cost charts, and the Antigravity AI Reviewer pipeline.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Optional
+
+DEFAULT_USD_TO_RUB = 95.0
+
+# Prices in USD per 1,000,000 tokens (in / cached_in / out) and per_image for art models.
+# Editable at runtime via DB setting `pricing_config_json` in the Admin Panel.
+DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
+    # OpenCode Go primary chat & aux models
+    "opencode-go/deepseek-v4.1-flash": {"in": 0.27, "cached_in": 0.07, "out": 1.10},
+    "opencode-go/glm-5.3-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
+    "opencode-go/qwen4-max": {"in": 0.40, "cached_in": 0.10, "out": 1.60},
+    "opencode-go/mimo-v2.6-flash": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
+    # SystemOne Decision & Embeddings
+    "opencode-go/gemini-decision-1": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
+    "gemini-decision-1": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
+    "opencode-go/gpt-6-luna-decision": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
+    "gpt-6-luna-decision": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
+    "opencode-go/gemini-embedding-2": {"in": 0.02, "cached_in": 0.02, "out": 0.0},
+    "gemini-embedding-2": {"in": 0.02, "cached_in": 0.02, "out": 0.0},
+    # Proxy / Frontier Gemini / GPT / Claude / Grok models
+    "gemini-4-neon": {"in": 3.00, "cached_in": 0.75, "out": 15.00},
+    "gemini-4-hydrogen": {"in": 1.25, "cached_in": 0.31, "out": 5.00},
+    "gemini-4-carbon": {"in": 4.00, "cached_in": 1.00, "out": 20.00},
+    "gemini-3.5-flash-lite": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
+    "gemini-2.5-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
+    "gemini-2.5-pro": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
+    "gpt-6.2-sol": {"in": 1.75, "cached_in": 0.44, "out": 14.00},
+    "gpt-5.6-sol": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
+    "gpt-6-luna": {"in": 0.25, "cached_in": 0.06, "out": 2.00},
+    # Image generation models (per_image in USD)
+    "gemini-3-pro-image-preview": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    "gemini-2.5-flash-image": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
+    "gpt-image-1": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    # Fallback default
+    "_default": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.035},
+}
+
+
+def merge_pricing_config(raw_override: Optional[str | dict[str, Any]] = None) -> dict[str, Any]:
+    """Build effective pricing config merging DEFAULT_MODEL_PRICING with optional DB override."""
+    usd_to_rub = DEFAULT_USD_TO_RUB
+    models: dict[str, dict[str, float]] = {k: dict(v) for k, v in DEFAULT_MODEL_PRICING.items()}
+    obj: dict[str, Any] = {}
+    if isinstance(raw_override, dict):
+        obj = raw_override
+    elif isinstance(raw_override, str) and raw_override.strip():
+        try:
+            parsed = json.loads(raw_override)
+            if isinstance(parsed, dict):
+                obj = parsed
+        except Exception:
+            obj = {}
+    if obj:
+        try:
+            r = float(obj.get("usd_to_rub") or 0)
+            if 10.0 <= r <= 500.0:
+                usd_to_rub = r
+        except (TypeError, ValueError):
+            pass
+        custom_m = obj.get("models")
+        if isinstance(custom_m, dict):
+            for mk, mv in custom_m.items():
+                if not isinstance(mv, dict):
+                    continue
+                clean_entry: dict[str, float] = {}
+                for fk in ("in", "cached_in", "out", "per_image"):
+                    if fk in mv and mv[fk] is not None:
+                        try:
+                            clean_entry[fk] = max(0.0, float(mv[fk]))
+                        except (TypeError, ValueError):
+                            pass
+                if clean_entry:
+                    base = dict(models.get(str(mk), models["_default"]))
+                    base.update(clean_entry)
+                    models[str(mk)] = base
+    return {"usd_to_rub": usd_to_rub, "models": models}
+
+
+def _lookup_model_rate(model: str, models: dict[str, dict[str, float]]) -> dict[str, float]:
+    m = (model or "").strip()
+    if not m:
+        return models.get("_default", DEFAULT_MODEL_PRICING["_default"])
+    if m in models:
+        return models[m]
+    ml = m.lower()
+    stripped = ml.split("/", 1)[-1]
+    for k, v in models.items():
+        if k == "_default":
+            continue
+        kl = k.lower()
+        if kl == ml or kl.split("/", 1)[-1] == stripped:
+            return v
+    # Substring family match (longest key wins)
+    best_k = ""
+    best_v: Optional[dict[str, float]] = None
+    for k, v in models.items():
+        if k == "_default":
+            continue
+        base_k = k.lower().split("/", 1)[-1]
+        if base_k and (base_k in stripped or stripped in base_k) and len(base_k) > len(best_k):
+            best_k = base_k
+            best_v = v
+    if best_v is not None:
+        return best_v
+    if "embed" in ml:
+        return {"in": 0.02, "cached_in": 0.02, "out": 0.0}
+    if "decision" in ml or "lite" in ml or "nano" in ml:
+        return {"in": 0.08, "cached_in": 0.02, "out": 0.30}
+    if "image" in ml or "flux" in ml:
+        return {"in": 0.40, "cached_in": 0.10, "out": 1.60, "per_image": 0.04}
+    if "flash" in ml or "mini" in ml or "luna" in ml:
+        return {"in": 0.25, "cached_in": 0.06, "out": 1.00}
+    if "pro" in ml or "max" in ml or "sol" in ml or "neon" in ml or "carbon" in ml:
+        return {"in": 2.00, "cached_in": 0.50, "out": 10.00}
+    return models.get("_default", DEFAULT_MODEL_PRICING["_default"])
+
+
+def estimate_usage_cost(
+    *,
+    model: str,
+    input_tokens: int = 0,
+    cached_tokens: int = 0,
+    output_tokens: int = 0,
+    images: int = 0,
+    pricing_cfg: Optional[dict[str, Any]] = None,
+) -> tuple[float, float]:
+    """Return (cost_usd, cost_rub) rounded to 6 / 4 decimals."""
+    cfg = pricing_cfg if isinstance(pricing_cfg, dict) and "models" in pricing_cfg else merge_pricing_config(None)
+    rate = _lookup_model_rate(model, cfg["models"])
+    usd_to_rub = float(cfg.get("usd_to_rub") or DEFAULT_USD_TO_RUB)
+
+    in_tot = max(0, int(input_tokens or 0))
+    cat = max(0, min(in_tot, int(cached_tokens or 0)))
+    uncached_in = max(0, in_tot - cat)
+    out_tot = max(0, int(output_tokens or 0))
+    img_n = max(0, int(images or 0))
+
+    cost_usd = (
+        (uncached_in / 1_000_000.0) * float(rate.get("in", 0.30))
+        + (cat / 1_000_000.0) * float(rate.get("cached_in", rate.get("in", 0.30) * 0.25))
+        + (out_tot / 1_000_000.0) * float(rate.get("out", 1.20))
+        + img_n * float(rate.get("per_image", 0.035))
+    )
+    cost_usd = round(cost_usd, 6)
+    cost_rub = round(cost_usd * usd_to_rub, 4)
+    return cost_usd, cost_rub
+
+
+def infer_subsystem_from_session(session_key: str, default: str = "main_llm") -> str:
+    sk = (session_key or "").strip().lower()
+    if not sk:
+        return default
+    if sk.startswith("chat_"):
+        return "main_llm"
+    if "vision" in sk:
+        return "vision"
+    if "audio" in sk or "stt" in sk:
+        return "audio"
+    if "image_safety" in sk or "safety" in sk:
+        return "image_safety"
+    if "scout" in sk or "search_fallback" in sk:
+        return "chunk_scout"
+    if "decision" in sk or "context_ai" in sk:
+        return "decision_1"
+    if "embed" in sk:
+        return "embeddings"
+    if any(k in sk for k in ("mem", "reflect", "compress", "portrait", "s2", "consolidat", "summary", "profile")):
+        return "memory_s2"
+    if "art" in sk or "image" in sk or "sticker" in sk:
+        return "art"
+    if "tts" in sk or "voice" in sk:
+        return "tts"
+    if "skill" in sk:
+        return "skills"
+    return default
+
+
+def normalize_tool_signature(tool_name: str, args: Any) -> str:
+    """Stable normalized key for detecting duplicate tool calls inside a single turn."""
+    fn = str(tool_name or "").strip().lower()
+    if isinstance(args, dict):
+        try:
+            norm = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            norm = repr(args)
+    else:
+        norm = str(args or "").strip()
+    norm = re.sub(r"\s+", " ", norm).strip().lower()
+    return f"{fn}:{norm[:300]}"
+
+
+_HEAVY_LATENCY_TOOLS = frozenset({
+    "python_repl", "generate_art", "generate_sticker_set", "web_crawl",
+    "web_map", "search_chat_history", "send_voice", "find_character_ref",
+})
+
+
+def evaluate_turn_anomalies(
+    *,
+    prompt_tokens: int,
+    cached_tokens: int,
+    completion_tokens: int,
+    reasoning_tokens: int = 0,
+    total_ms: int = 0,
+    llm_ms: int = 0,
+    tools_ms: int = 0,
+    recall_ms: int = 0,
+    llm_rounds: int = 1,
+    tool_calls_count: int = 0,
+    tool_errors_count: int = 0,
+    duplicate_tool_calls: int = 0,
+    tool_names: Optional[list[str]] = None,
+    grounding_retries: int = 0,
+    unlinked_broken: int = 0,
+    trigger_kind: str = "direct",
+    suppressed_reason: str = "",
+    final_text_len: int = 0,
+    sent_media_or_voice: bool = False,
+    error: str = "",
+) -> tuple[list[str], int, dict[str, Any]]:
+    """Detect both hard failures AND silent irrationality/waste on zero-error turns.
+
+    Returns `(flags, anomaly_score_0_100, efficiency_metrics)`.
+    A turn with `anomaly_score >= 20` is surfaced for Antigravity qualitative review.
+    """
+    flags: list[str] = []
+    score = 0
+    tnames = [str(x) for x in (tool_names or ()) if x]
+    pt = max(0, int(prompt_tokens or 0))
+    cat = max(0, min(pt, int(cached_tokens or 0)))
+    ct = max(0, int(completion_tokens or 0))
+    rt = max(0, int(reasoning_tokens or 0))
+    tot_tok = pt + ct
+    cache_pct = round(100.0 * cat / pt, 1) if pt > 0 else 0.0
+    rounds = max(0, int(llm_rounds or 0))
+    tcalls = max(0, int(tool_calls_count or 0))
+    terrs = max(0, int(tool_errors_count or 0))
+    dups = max(0, int(duplicate_tool_calls or 0))
+    wall = max(0, int(total_ms or 0))
+    has_heavy_tool = any(t in _HEAVY_LATENCY_TOOLS for t in tnames)
+
+    if (error or "").strip():
+        flags.append("error")
+        score += 35
+
+    if terrs > 0:
+        flags.append("tool_error")
+        score += 15 if terrs == 1 else 25
+
+    if dups > 0:
+        flags.append("duplicate_tool_call")
+        score += min(35, 22 + (dups - 1) * 8)
+
+    if rounds >= 4 or tcalls >= 5:
+        flags.append("high_steps")
+        score += 15 if (rounds < 6 and tcalls < 8) else 25
+
+    if tot_tok >= 25_000 or (tot_tok >= 15_000 and final_text_len < 240 and not sent_media_or_voice):
+        flags.append("token_burn")
+        score += 20 if tot_tok < 50_000 else 30
+
+    slow_thr = 45_000 if has_heavy_tool else 20_000
+    if wall >= slow_thr:
+        flags.append("slow_turn")
+        score += 15 if wall < slow_thr * 2 else 25
+
+    if rounds >= 2 and pt >= 6_000 and cache_pct < 25.0:
+        flags.append("cache_drop")
+        score += 15
+
+    if int(grounding_retries or 0) > 0:
+        flags.append("grounding_retry")
+        score += 20
+
+    if int(unlinked_broken or 0) > 0:
+        flags.append("broken_link")
+        score += 15
+
+    if trigger_kind in ("context_ai", "spontaneous") and suppressed_reason == "silent_opt_out":
+        flags.append("wasted_autonomy")
+        score += 15
+
+    if tcalls >= 3 and final_text_len < 120 and not sent_media_or_voice and not error:
+        flags.append("heavy_tools_short_reply")
+        score += 15
+
+    anomaly_score = min(100, score)
+    efficiency = {
+        "total_tokens": tot_tok,
+        "cache_hit_pct": cache_pct,
+        "reasoning_share_pct": round(100.0 * rt / ct, 1) if (ct > 0 and rt > 0) else 0.0,
+        "tokens_per_char": round(tot_tok / max(1, final_text_len), 1) if final_text_len > 0 else 0.0,
+        "llm_time_pct": round(100.0 * llm_ms / max(1, wall), 1) if wall > 0 else 0.0,
+        "tools_time_pct": round(100.0 * tools_ms / max(1, wall), 1) if wall > 0 else 0.0,
+        "recall_time_pct": round(100.0 * recall_ms / max(1, wall), 1) if wall > 0 else 0.0,
+        "tools_per_round": round(tcalls / max(1, rounds), 2) if rounds > 0 else 0.0,
+        "has_heavy_tool": has_heavy_tool,
+    }
+    return flags, anomaly_score, efficiency

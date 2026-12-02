@@ -555,3 +555,165 @@
 .mem-surface .tbl tbody tr.active td {
   background: var(--mem-accent-soft);
 }
+
+/* v8.8: Antigravity AI Reviewer Banner, SVG Cost & Trend Charts, Exams & Phase Bars */
+.mem-surface .reviewer-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 18px;
+  border-radius: var(--mem-radius);
+  background: var(--mem-card);
+  box-shadow: var(--mem-shadow);
+  border: 1px solid var(--mem-border);
+}
+
+.mem-surface .reviewer-banner.ready {
+  border-color: var(--mem-accent);
+  background: linear-gradient(135deg, var(--mem-card) 0%, var(--mem-accent-soft) 100%);
+}
+
+.mem-surface .reviewer-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mem-surface .reviewer-bar {
+  flex: 1;
+  min-width: 140px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--mem-tile);
+  overflow: hidden;
+}
+
+.mem-surface .reviewer-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mem-accent);
+  transition: width 260ms ease;
+}
+
+.mem-surface .reviewer-banner.ready .reviewer-bar > span {
+  background: var(--mem-warn);
+}
+
+.mem-surface .chart-svg-wrap {
+  width: 100%;
+  background: var(--mem-bg);
+  border-radius: var(--mem-radius-sm);
+  padding: 12px 14px 8px;
+  overflow-x: auto;
+}
+
+.mem-surface .chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.mem-surface .chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--mem-muted);
+}
+
+.mem-surface .chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mem-surface .chart-legend-item.dim {
+  opacity: 0.4;
+}
+
+.mem-surface .chart-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.mem-surface .phase-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--mem-tile);
+}
+
+.mem-surface .phase-bar > span {
+  height: 100%;
+  display: block;
+}
+
+.mem-surface .bench-bar-anom {
+  width: 10px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--mem-warn);
+}
+
+.mem-surface .flag-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-family: var(--mem-mono);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--mem-warn-soft);
+  color: var(--mem-warn);
+  margin: 1px 3px 1px 0;
+}
+
+.mem-surface .flag-pill.danger {
+  background: var(--mem-danger-soft);
+  color: var(--mem-danger);
+}
+
+.mem-surface .kpi-strip-6 {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1080px) {
+  .mem-surface .kpi-strip-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .mem-surface .kpi-strip-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.mem-surface .action-item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--mem-radius-sm);
+  background: var(--mem-bg);
+}
+
+.mem-surface .action-item-row.done {
+  opacity: 0.6;
+}
+
+.mem-surface .action-item-row.done .act-title {
+  text-decoration: line-through;
+}
