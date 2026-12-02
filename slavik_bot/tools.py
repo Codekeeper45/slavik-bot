@@ -225,13 +225,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "Постоянная изолированная IPython-песочница (/workspace 250 МБ, 1024 МБ RAM без swap, 2.0 vCPU, 96 PIDs, /tmp 256 МБ, лимит шага 150с CPU + 360с RPC, ход 600с; файлы/переменные сохраняются). "
-                "Объединяй многошаговые задачи в 1 скрипт Python: PIL/OpenCV(cv2.inpaint)/ImageMagick, OCR(tesseract-rus), PDF(fitz/reportlab), SVG/HTML->PNG(cairosvg/weasyprint), видео/GIF/аудио(ffmpeg/pydub), numpy/scipy/pandas/matplotlib/seaborn. "
-                "НИЧТО не шлётся в чат само (`show`/`save_image` — локально!); доставка — только явно через `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `clean_plot_label`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api('имя')`, `chat_*`, `download_chat_media`, `list_chat_sticker_packs`, `download_sticker_pack`, `generate_image`, `web_*`, `tavily.*`. "
-                "НЕ сканируй корень `/` через `glob('/**', recursive=True)` (упрёшься в таймаут!) — ищи только в `/workspace` и `/skills`. "
-                "После каждого вызова возвращается актуальная строка `[СРЕДА КОНТЕЙНЕРА: RAM / PIDs / /tmp / /workspace / RPC / время]` — следи за ресурсами! "
-                "НЕ для обычного текста! Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
+                "Изолированный IPython (/workspace 250МБ, 1024МБ RAM, 2 CPU, 96 PIDs, шаг 150с CPU+360с RPC, ход 600с; vars/файлы сохраняются). "
+                "Сливай шаги в 1 скрипт: PIL/OpenCV/OCR/PDF(fitz/reportlab)/SVG/ffmpeg/pydub/numpy/pandas/matplotlib. "
+                "`show`/`save_image` — локально; отправка только через `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
+                "Хелперы: `ocr_boxes`, `inpaint_region`, `find_fonts`, `clean_plot_label`, `draw_grid`, `make_contact_sheet`, `inspect_image`, `env_info`, `help_api`, `chat_*`, `download_chat_media`, `generate_image`, `web_*`, `tavily.*`. "
+                "НЕ зови `glob('/**', recursive=True)` — только `/workspace` и `/skills`. В ответе всегда `[СРЕДА КОНТЕЙНЕРА]`. Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
             ),
             "parameters": {
                 "type": "object",
@@ -686,9 +684,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_inspect_image",
             "description": (
-                "Рассмотреть фото/график/стикер/скрин ИЛИ видео/GIF-анимацию из #message_id чата (включая СВОИ графики, гифки и арты!) "
-                "ИЛИ файл из песочницы (file_path='donut.png' / 'chat_race.mp4' / 'anim.gif') через Vision. "
-                "Для видео/GIF автоматически вытаскивает 3 ключевых кадра (начало/середина/финал) + метаданные (разрешение, fps, длительность, звук)!"
+                "Рассмотреть фото/график/стикер ИЛИ видео/GIF из #message_id чата либо `/workspace` (напр. 'donut.png', 'chat_race.mp4') через Vision. "
+                "Для видео/GIF вытаскивает 3 кадра (начало/середина/финал) + метаданные (разрешение, fps, длительность, звук)."
             ),
             "parameters": {
                 "type": "object",
