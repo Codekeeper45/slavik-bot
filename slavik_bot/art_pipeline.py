@@ -383,6 +383,7 @@ class ArtPipeline:
         include_self_generated: bool = False,
         appearance: str = "",
         verify_canon: bool = False,
+        ref_type: str = "canon",
     ) -> list[dict[str, Any]]:
         """Gemini Decision 1 Visual Reference Hunter (strictly scoped to THIS chat_id!):
         Searches across the ENTIRE chat history by BOTH name AND visual appearance (no 120-item recency cutoff,
@@ -390,6 +391,9 @@ class ArtPipeline:
         optionally verifies top candidates on real pixels (CANON vs FANART/PARODY/AU)."""
         q = (query or "").strip()
         app_s = (appearance or "").strip()
+        rt = str(ref_type or "canon").strip().lower()
+        if rt not in ("canon", "fanart", "any"):
+            rt = "canon"
         if not q and not app_s:
             return []
         if not q:
@@ -656,7 +660,15 @@ class ArtPipeline:
         if self.llm.settings.opencode_go_api_key:
             try:
                 labels = [c["label"] for c in candidates[:96]]
-                if app_s:
+                if rt == "fanart":
+                    score_q = (
+                        f"Ищем ФАНАРТЫ, ПАРОДИИ, AU-переодевания, шуточные мемы или фанатские перерисовки для «{q}»"
+                        + (f" (внешность/детали: «{app_s}»)" if app_s else "")
+                        + (f" (от участника {sender_hint})" if sender_hint else "")
+                        + ". Ставь высокий балл (0.75–1.0) именно ФАНАРТАМ, ПАРОДИЯМ, мемам (Among Us, Countryballs, костюмы горничной/качка/анонимуса, комиксы, хуманизации); "
+                        "ЗАНИЖАЙ (<0.35) стандартные чистые каноничные портреты/колобки и посторонние скриншоты интерфейса."
+                    )
+                elif app_s:
                     score_q = (
                         f"Ищем ЧИСТЫЙ КАНОНИЧНЫЙ визуальный референс для «{q}» с внешностью: «{app_s}»"
                         + (f" (от участника {sender_hint})" if sender_hint else "")
@@ -767,7 +779,11 @@ class ArtPipeline:
                 for grp in (judged.get("exact_matches") or []) + (judged.get("rejected") or []):
                     if "idx" in grp:
                         v_map[int(grp["idx"])] = grp
-                _rank_ord = {"EXACT_MATCH": 0, "FANART_OR_GENDERBEND": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4}
+                _rank_ord = (
+                    {"FANART_OR_GENDERBEND": 0, "EXACT_MATCH": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4}
+                    if rt == "fanart"
+                    else {"EXACT_MATCH": 0, "FANART_OR_GENDERBEND": 1, "NOT_FOUND": 2, "WRONG_TEXT": 3, "WRONG_CHARACTER": 4}
+                )
                 for r_idx, item in enumerate(results):
                     vj = v_map.get(r_idx)
                     if not vj:

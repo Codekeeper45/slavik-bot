@@ -328,6 +328,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "verify_canon": {"type": "boolean", "description": "true = проверить топ-кандидатов глазами на контакт-листе и пометить КАНОН vs ФАНАРТ/ПАРОДИЯ.", "default": False},
                     "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск по фото и пакам)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
+                    "ref_type": {"type": "string", "enum": ["canon", "fanart", "any"], "description": "canon (по умолч.), fanart (фанарты/пародии/мемы), any.", "default": "canon"},
                     "sender": {"type": "string"},
                     "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
                     "pack_names": {"type": "array", "items": {"type": "string"}, "description": "short_name стикерпаков (опц.)."},
@@ -1710,8 +1711,14 @@ class ToolExecutor:
         # ask that wiki's own api.php?action=query&list=search for the exact character article!
         if wiki_bases_seen and want_wiki:
             from urllib.parse import quote, urlencode
-            _mw_stop = {"fandom", "wiki", "вики", "фандом", "канон", "canon", "арт", "персонаж", "нейромафия", "тостер", "мафия", "аниме", "игра"}
-            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q) if w.lower() not in _mw_stop]
+            _mw_stop = {
+                "site", "inurl", "intitle", "http", "https", "www", "com", "org", "net",
+                "fandom", "wiki", "вики", "фандом", "канон", "canon", "арт", "персонаж",
+                "нейромафия", "тостер", "toster", "мафия", "аниме", "игра",
+            }
+            q_clean_mw = re.sub(r"\b(?:site|inurl|intitle):\S+", " ", q, flags=re.I)
+            q_clean_mw = re.sub(r"https?://\S+", " ", q_clean_mw, flags=re.I)
+            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q_clean_mw) if w.lower() not in _mw_stop]
             lead_tok = char_toks[0] if char_toks else ""
             if lead_tok:
                 lead_low = lead_tok.lower()
@@ -7251,6 +7258,13 @@ class ToolExecutor:
                 app_ref = str(args.get("appearance") or "").strip()
                 v_canon = bool(args.get("verify_canon", False))
                 prec = str(args.get("precision") or "strict").strip().lower()
+                ref_type_arg = str(args.get("ref_type") or "").strip().lower()
+                if not ref_type_arg:
+                    _q_all_low = (" ".join(q_list) + " " + q_ref).lower()
+                    if prec == "creative" or any(w in _q_all_low for w in ("фанарт", "fanart", "парод", "мем", "au ")):
+                        ref_type_arg = "fanart"
+                    else:
+                        ref_type_arg = "canon"
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
                 lim_f = max(1, min(8, int(args.get("limit") or 6)))
@@ -7281,7 +7295,7 @@ class ToolExecutor:
                             c.client, c.chat_id, sub_q,
                             sender_hint=snd_f, media_kind=mk_f, limit=per_lim, download=False,
                             min_prob=0.35, include_self_generated=inc_self,
-                            appearance=app_ref, verify_canon=v_canon,
+                            appearance=app_ref, verify_canon=v_canon, ref_type=ref_type_arg,
                         )
                         return sub_q, e_lines, sub_hits
 
@@ -7297,8 +7311,9 @@ class ToolExecutor:
                         if sub_hits:
                             total_hits += len(sub_hits)
                             for h in sub_hits:
+                                _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
                                 id_tag = (
-                                    f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!)"
+                                    f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
                                     if h["source"] == "vault"
                                     else f"ref_msg_ids=[{h['msg_id']}]"
                                 )
@@ -7398,6 +7413,7 @@ class ToolExecutor:
                 hits = await c.art.find_chat_visual_refs(
                     c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False,
                     min_prob=0.35, include_self_generated=inc_self, appearance=app_ref, verify_canon=v_canon,
+                    ref_type=ref_type_arg,
                 )
                 if args.get("topic_ids"):
                     thits = await self._do_chat_search(
@@ -7421,8 +7437,9 @@ class ToolExecutor:
                     return f"Чистых визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = list(ent_lines)
                 for h in hits:
+                    _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
                     id_tag = (
-                        f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!)"
+                        f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
                         if h["source"] == "vault"
                         else f"ref_msg_ids=[{h['msg_id']}]"
                     )
