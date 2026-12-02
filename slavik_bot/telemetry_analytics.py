@@ -687,12 +687,14 @@ async def build_review_pack(
     # Chronological order for easier narrative inspection
     unrev_chrono = list(reversed(unrev))
 
-    anomalous_raw = [
-        t for t in unrev_chrono
-        if int(t.get("anomaly_score") or 0) >= 20 or (t.get("error") or "").strip()
-    ]
-    anomalous_raw.sort(key=lambda x: (-int(x.get("anomaly_score") or 0), -int(x.get("id") or 0)))
-    anomalous_sel = anomalous_raw[: max(1, min(40, int(limit_anomalies or 20)))]
+    cap_anom = max(1, min(40, int(limit_anomalies or 20)))
+    anomalous_sel = await db.list_turn_traces(
+        limit=cap_anom,
+        chat_id=chat_id,
+        only_anomalies=True,
+        since_id=watermark,
+    )
+    anomalous_sel.sort(key=lambda x: (-int(x.get("anomaly_score") or 0), -int(x.get("id") or 0)))
     anom_ids = {int(t["id"]) for t in anomalous_sel}
 
     clean_pool = [t for t in unrev_chrono if int(t["id"]) not in anom_ids]
@@ -823,8 +825,8 @@ async def build_review_pack(
             "prev_trace_id": watermark,
             "from_trace_id": from_tid,
             "to_trace_id": to_tid,
-            "unreviewed_total": len(unrev_chrono),
-            "unreviewed_anomalies": len(anomalous_raw),
+            "unreviewed_total": int(status.get("unreviewed_turns") or len(unrev_chrono)),
+            "unreviewed_anomalies": int(status.get("unreviewed_anomalies") or len(anomalous_sel)),
         },
         "reviewer_status": status,
         "benchmark_24h": {
