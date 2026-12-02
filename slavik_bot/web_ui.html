@@ -638,10 +638,26 @@ code {
 
 .ax-select {
   cursor: pointer;
-  padding-right: 30px;
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+  color-scheme: light;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+}
+
+[data-theme="dark"] .ax-select,
+[data-theme="dark"] select {
+  color-scheme: dark;
+}
+
+[data-theme="dark"] .ax-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
 select option,
@@ -655,6 +671,10 @@ select optgroup {
   padding: 0 12px;
   font-size: 14px;
   border-radius: 10px;
+}
+
+.ax-select.sm {
+  padding-right: 34px;
 }
 
 .ax-textarea {
@@ -1094,8 +1114,7 @@ select optgroup {
   flex-shrink: 0;
 }
 
-.chat-inline-field input,
-.chat-inline-field select {
+.chat-inline-field input {
   flex: 1;
   min-width: 0;
   border: none;
@@ -1109,13 +1128,39 @@ select optgroup {
   text-align: right;
 }
 
-.chat-inline-field select {
+.chat-inline-field select,
+.chat-inline-field select.ax-select.sm {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  min-height: 32px;
+  background-color: var(--surface);
+  border: 1px solid var(--divider-strong);
+  border-radius: 9px;
+  box-shadow: var(--shadow-sq);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 30px 4px 10px;
+  background-position: right 9px center;
   text-align: left;
   cursor: pointer;
   max-width: 100%;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.chat-inline-field select:hover {
+  border-color: var(--accent);
+  background-color: var(--surface);
+}
+
+.chat-inline-field select:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 /* Reply Mode Box (Mentions / Random % / Gemini Decision-1) */
@@ -1965,7 +2010,7 @@ dialog.ax-dialog::backdrop {
           <div class="mem-toolbar-top">
             <div class="mem-toolbar-left">
               <label for="memChatSelect" class="lbl" style="margin:0;white-space:nowrap">Чат памяти</label>
-              <select id="memChatSelect" class="sel mem-chat-sel"></select>
+              <select id="memChatSelect" class="ax-select sm mem-chat-sel"></select>
               <span id="memPolicyBadge" class="badge accent mono">mode: —</span>
             </div>
             <button type="button" id="memRefreshBtn" class="btn sm">Обновить</button>
@@ -2229,7 +2274,7 @@ dialog.ax-dialog::backdrop {
             <div class="chat-cube-col">
               <div class="chat-inline-field">
                 <label for="subChat">Чат</label>
-                <select id="subChat"></select>
+                <select id="subChat" class="ax-select sm"></select>
               </div>
               <div class="chat-inline-field">
                 <label for="subUser">User ID</label>
@@ -2237,7 +2282,7 @@ dialog.ax-dialog::backdrop {
               </div>
               <div class="chat-inline-field">
                 <label for="subTier">Тариф</label>
-                <select id="subTier">
+                <select id="subTier" class="ax-select sm">
                   <option value="free">FREE</option>
                   <option value="plus">PLUS</option>
                   <option value="pro">PRO</option>
@@ -2472,6 +2517,7 @@ function numRowHtml(id, label, value, { min = 0, max = 999999, step = 1, unit = 
 
 // ---- State ----
 let MODELS = [];
+let GLOBAL_CFG = {};
 let VOICES = { gemini: [], edge: [], grok: [] };
 let PERSONAS = [];
 let CHATS = [];
@@ -2714,6 +2760,58 @@ function syncNumFromRange(rngId, numId, chatId) {
 // ---- Categorized Model & Voice Dropdown Builders ----
 const IMAGE_MODEL_RE = /(?:image|imagine-image)/i;
 const NON_CHAT_MODEL_RE = /(?:image|imagine-video|\btts\b|-tts|auto-review|decision)/i;
+const VISION_MODEL_RE = /(?:gemini|gpt-5|gpt-6|claude|qwen|grok|kimi|deepseek-v4)/i;
+const CHAT_HOURS_PRESETS = [
+  { v: '', lbl: 'Круглосуточно' },
+  { v: '09-23', lbl: '09–23 (день/вечер)' },
+  { v: '08-22', lbl: '08–22' },
+  { v: '10-00', lbl: '10–00' },
+  { v: '12-02', lbl: '12–02 (сова)' },
+];
+const CHAT_HOURS_PRESET_SET = new Set(CHAT_HOURS_PRESETS.map(p => p.v));
+
+function shortModelLabel(m) {
+  const s = String(m || '').trim();
+  if (!s) return '';
+  return s.includes('/') ? s.split('/').pop() : s;
+}
+
+function burstOptionsHtml(cur) {
+  const v = Math.max(0, Math.min(5, Number(cur || 0)));
+  const opts = [
+    [0, 'Персона (авто)'],
+    [1, '1 пузырь (цельно)'],
+    [2, '2 пузыря'],
+    [3, '3 пузыря'],
+    [4, '4 пузыря'],
+    [5, '5 пузырей'],
+  ];
+  return opts.map(([val, lbl]) => `<option value="${val}" ${val === v ? 'selected' : ''}>${esc(lbl)}</option>`).join('');
+}
+
+function hoursOptionsHtml(cur) {
+  const s = String(cur || '').trim();
+  const isCustom = s !== '' && !CHAT_HOURS_PRESET_SET.has(s);
+  let html = CHAT_HOURS_PRESETS.map(p =>
+    `<option value="${esc(p.v)}" ${!isCustom && p.v === s ? 'selected' : ''}>${esc(p.lbl)}</option>`
+  ).join('');
+  html += `<option value="__custom__" ${isCustom ? 'selected' : ''}>Свой диапазон…</option>`;
+  return html;
+}
+
+function onChatHoursSelect(cid) {
+  const sel = document.getElementById('chrs_sel_' + cid);
+  const inp = document.getElementById('chrs_' + cid);
+  if (!sel || !inp) return;
+  if (sel.value === '__custom__') {
+    inp.style.display = '';
+    if (!inp.value.trim()) inp.value = '09-23';
+    inp.focus();
+  } else {
+    inp.value = sel.value;
+    inp.style.display = 'none';
+  }
+}
 
 function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
   const curStr = String(cur || '').trim();
@@ -2728,6 +2826,12 @@ function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
   if (kind === 'image') {
     const imgs = MODELS.filter(m => IMAGE_MODEL_RE.test(m));
     pushGroup('Генераторы изображений', imgs);
+  } else if (kind === 'vision') {
+    const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
+    const visPref = chatAll.filter(m => VISION_MODEL_RE.test(m));
+    const rest = chatAll.filter(m => !VISION_MODEL_RE.test(m));
+    pushGroup('Зрение / мультимодальные', visPref);
+    pushGroup('Остальные модели', rest);
   } else if (kind === 'audio') {
     const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
     const gemAudio = chatAll.filter(m => /gemini/i.test(m));
@@ -3121,6 +3225,7 @@ async function loadAll(notify = false) {
 
   // Global Settings dropdowns (categorized by capability)
   const cfg = st.settings || {};
+  GLOBAL_CFG = cfg;
   document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
@@ -3226,6 +3331,12 @@ function renderChats() {
     const modeLabel = formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtxAi, ctxThrPct);
 
     const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    const hrsVal = String(c.active_hours || '').trim();
+    const hrsIsCustom = hrsVal !== '' && !CHAT_HOURS_PRESET_SET.has(hrsVal);
+    const gChatLbl = shortModelLabel(GLOBAL_CFG.chat_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.chat_model)})` : 'глобал';
+    const gAuxLbl = shortModelLabel(GLOBAL_CFG.aux_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.aux_model)})` : 'глобал';
+    const gImgLbl = shortModelLabel(GLOBAL_CFG.image_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.image_model)})` : 'глобал';
+    const gVoiceLbl = GLOBAL_CFG.tts_voice ? `глобал (${GLOBAL_CFG.tts_voice})` : 'глобал';
 
     const actRows = (act.users || []).map(u => `<tr>
       <td data-label="Участник"><strong>${esc(u.name)}</strong><div style="font-size:12px;color:var(--ink-3)">${u.user_id} · ${esc(u.tier.toUpperCase())}</div></td>
@@ -3276,7 +3387,10 @@ function renderChats() {
               ${numRowHtml(`cda_${cid}`, 'Артов чата', c.daily_art_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cudm_${cid}`, 'Юзер / день', c.user_daily_msg_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cuda_${cid}`, 'Артов юзера', c.user_daily_art_limit ?? 2, { min: 0, max: 200, step: 1 })}
-              ${numRowHtml(`cmbo_${cid}`, 'Пузырей макс.', c.max_burst_override ?? 0, { min: 0, max: 5, step: 1, hint: '0 = персона' })}
+              <div class="chat-inline-field">
+                <label for="cmbo_${cid}">Пузырей макс.</label>
+                <select id="cmbo_${cid}" class="ax-select sm">${burstOptionsHtml(c.max_burst_override ?? 0)}</select>
+              </div>
               ${numRowHtml(`cacd_${cid}`, 'Кулдаун артов', c.art_cooldown_sec ?? 30, { min: 0, max: 3600, step: 5, unit: 'с' })}
             </div>
 
@@ -3295,9 +3409,10 @@ function renderChats() {
           </div>
 
           <div class="ax-grid-2" style="margin-top:12px;gap:8px">
-            <div class="chat-inline-field">
-              <label for="chrs_${cid}">Часы</label>
-              <input id="chrs_${cid}" class="tabular" value="${esc(c.active_hours || '')}" placeholder="09-23 или пусто">
+            <div class="chat-inline-field" style="flex-wrap:wrap">
+              <label for="chrs_sel_${cid}">Часы</label>
+              <select id="chrs_sel_${cid}" class="ax-select sm" onchange="onChatHoursSelect(${cid})">${hoursOptionsHtml(hrsVal)}</select>
+              <input id="chrs_${cid}" class="tabular" value="${esc(hrsVal)}" placeholder="09-23" style="flex-basis:100%;margin-top:4px;text-align:left;${hrsIsCustom ? '' : 'display:none;'}">
             </div>
             <div class="chat-inline-field">
               <label for="cstub_${cid}">Заглушка</label>
@@ -3369,20 +3484,20 @@ function renderChats() {
           </div>
         </div>
 
-        <!-- SUBTAB 3: MODELS & VOICE (ALL DROPDOWNS) -->
+        <!-- SUBTAB 3: MODELS & VOICE (ALL STYLED DROPDOWNS) -->
         <div id="cs_${cid}_models" class="ax-subpanel">
           <div class="chat-cube">
             <div class="chat-cube-col">
-              <div class="chat-inline-field"><label for="cp_${cid}">Персона</label><select id="cp_${cid}">${pOpts}</select></div>
-              <div class="chat-inline-field"><label for="cm_${cid}">Чат</label><select id="cm_${cid}">${modelOptionsHtml(c.model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
-              <div class="chat-inline-field"><label for="caux_${cid}">Обвязка</label><select id="caux_${cid}">${modelOptionsHtml(c.aux_model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
-              <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><select id="cvis_${cid}">${modelOptionsHtml(c.vision_model_override || '', { kind: 'vision', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="cp_${cid}">Персона</label><select id="cp_${cid}" class="ax-select sm">${pOpts}</select></div>
+              <div class="chat-inline-field"><label for="cm_${cid}">Чат</label><select id="cm_${cid}" class="ax-select sm">${modelOptionsHtml(c.model_override || '', { kind: 'chat', emptyLabel: gChatLbl })}</select></div>
+              <div class="chat-inline-field"><label for="caux_${cid}">Обвязка</label><select id="caux_${cid}" class="ax-select sm">${modelOptionsHtml(c.aux_model_override || '', { kind: 'chat', emptyLabel: gAuxLbl })}</select></div>
+              <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><select id="cvis_${cid}" class="ax-select sm">${modelOptionsHtml(c.vision_model_override || '', { kind: 'vision', emptyLabel: gAuxLbl })}</select></div>
             </div>
             <div class="chat-cube-col">
-              <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><select id="caud_${cid}">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'глобал' })}</select></div>
-              <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><select id="csup_${cid}">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: 'глобал' })}</select></div>
-              <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: 'глобал' })}</select></div>
-              <div class="chat-inline-field"><label for="cvov_${cid}">Голос</label><select id="cvov_${cid}">${voiceOptionsHtml(c.voice_override || '', { provider: 'all', emptyLabel: 'глобал' })}</select></div>
+              <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><select id="caud_${cid}" class="ax-select sm">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'глобал (gemini)' })}</select></div>
+              <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><select id="csup_${cid}" class="ax-select sm">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: gAuxLbl })}</select></div>
+              <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}" class="ax-select sm">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: gImgLbl })}</select></div>
+              <div class="chat-inline-field"><label for="cvov_${cid}">Голос</label><select id="cvov_${cid}" class="ax-select sm">${voiceOptionsHtml(c.voice_override || '', { provider: 'all', emptyLabel: gVoiceLbl })}</select></div>
             </div>
           </div>
         </div>

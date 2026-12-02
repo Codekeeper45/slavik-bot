@@ -178,7 +178,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-        if request.url.path.startswith("/api/"):
+        if request.url.path == "/" or request.url.path.startswith("/api/"):
             resp.headers.setdefault("Cache-Control", "no-store")
         return resp
 
