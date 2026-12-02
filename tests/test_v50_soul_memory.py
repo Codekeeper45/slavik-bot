@@ -58,7 +58,7 @@ class _FakeLLM:
             }, ensure_ascii=False)
         elif sk == "sleep_consolidate":
             content = json.dumps({
-                "archive_ids": [1, 4],
+                "archive_ids": [1, 4, 5],
                 "merged_lessons": [{
                     "episode_type": "insight",
                     "situation": "Объединение повторяющихся уроков о краткости",
@@ -224,6 +224,9 @@ async def test_4_reflector_experience_sleep_and_tool():
                 await eng.upsert_memory_item(chat_id=0, family="experience", kind="insight", statement=f"урок {i} (ситуация {i})", salience=5)
             comp = await mem.consolidate_experiences(0)
             assert comp["archived"] >= 2 and comp["merged"] == 1, f"Sleep cycle failed: {comp}"
+            # v8.6: Owner's pinned ADMIN_POLICY rule #1 MUST survive automatic sleep archival!
+            still_alive = await eng.list_active_lessons(chat_id=0, include_global=False, limit=40)
+            assert any(int(r["id"]) == int(exp["id"]) for r in still_alive), "Pinned owner correction was wrongly archived!"
             print(f"[PASS 4] Unified Reflector, remember(experience) & Sleep Cycle ({comp})")
         finally:
             await db.close()

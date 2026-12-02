@@ -45,9 +45,8 @@ def test_v78_raised_timeouts_and_config_defaults():
     assert "ro_sem = asyncio.Semaphore(6)" in tg_src
     assert 'base_to = 420.0 if item["fn"] == "python_repl" else 150.0' in tg_src
 
-    # Skill hint covers both chat_analytics and chat_leader_race_gif
-    h_stat = SlavikUserbot._match_skill_hint("славик сделай стату в виде гифки гонка лидеров")
-    assert "chat_analytics" in h_stat and "chat_leader_race_gif" in h_stat
+    # v8.6 Agent Freedom: hardcoded regex _match_skill_hint router removed; custom skills come from SkillsForge
+    assert not hasattr(SlavikUserbot, "_match_skill_hint")
 
 
 @pytest.mark.asyncio

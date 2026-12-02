@@ -69,39 +69,45 @@ _DEFAULT_POLICY: dict[str, Any] = {
     "federation_max_peers": 6,
 }
 
-# Representative Russian & mixed held-out null queries for Eq. 1 conformal calibration (M=999 derived deterministically)
+# Rare domain-specific held-out null probes for Eq. 1 conformal calibration.
+# Avoids everyday Russian words (e.g. баклажаны/бумага/фильтр/монета/пингвин) that appear in real chats!
 _NULL_QUERY_SEED_PHRASES: tuple[str, ...] = (
-    "квазар небула телескоп",
-    "антарктида пингвин ледник",
-    "гидропоника орхидея теплица",
+    "халькопирит пирротин габбро",
+    "трилобит кембрийский сланец",
+    "гидропоника орхидея сфагнум",
     "синхрофазотрон ускоритель мюон",
-    "рецепт баклажаны пармезан",
-    "мадагаскар баобаб саванна",
-    "виолончель арпеджио партитура",
+    "астролябия секстант пеленгация",
     "палеонтология аммонит юрский",
-    "карбюратор жиклёр цилиндр",
-    "оригами журавлик бумага",
-    "фьорды норвегия паром",
-    "керамика глазурь обжиг",
-    "астролябия секстант навигация",
-    "типографика кернинг лигатура",
+    "виолончель арпеджио партитура",
     "спектроскопия дифракция призма",
-    "микология лисички опята",
-    "эсперанто грамматика словарь",
-    "каллиграфия тушь перо",
     "гляциология морена фирн",
-    "аэродинамика закрылки элерон",
-    "нумизматика тетрадрахма монета",
-    "пчеловодство прополис соты",
-    "аквариумистика фильтр креветки",
-    "спелеология сталактит пещера",
-    "витраж свинец пайка",
-    "альпинизм карабин страховка",
-    "бонсай фикус обрезка",
+    "нумизматика тетрадрахма статер",
+    "спелеология сталактит карстовый",
     "термодинамика энтропия энтальпия",
-    "кристаллография решётка симметрия",
+    "кристаллография дислокация симметрия",
     "тектоника литосфера субдукция",
+    "стратиграфия палеозой девонский",
+    "петрография базальт андезит",
+    "ихтиология латимерия целокант",
+    "бриология печёночник гаметофит",
+    "геральдика блазонирование тинктура",
+    "сфрагистика булла матрица",
+    "дендрохронология камбий флоэма",
+    "палинология спорополленин экзина",
+    "лимнология гиполимнион термоклин",
+    "картография локсодромия ортодромия",
+    "малакология наутилус цефалопод",
+    "энтомология жесткокрылые надкрылья",
+    "орнитология маховые рулевые",
+    "гистология эндотелий паренхима",
+    "фонология аллофон супрасегментный",
+    "метрика гекзаметр цезура",
 )
+
+
+def _norm_fts_text(s: str) -> str:
+    """Normalize Cyrillic ё/Ё -> е/Е for SQLite FTS5 unicode61(remove_diacritics 0) parity with query terms."""
+    return str(s or "").replace("ё", "е").replace("Ё", "Е")
 
 
 def _norm_alias(s: str) -> str:
@@ -266,6 +272,21 @@ class MemoryEngine:
                 await self.db._delete_vec_by_query(f"kind = 'memory_item' AND ref_id IN ({ph})", ids, commit=True)
         except Exception as e:
             log.debug("vec_index memory_item cleanup skipped: %s", e)
+
+    async def get_erasure_cutoff(self, chat_id: int, user_id: int) -> Optional[float]:
+        """Return max erasure fence cutoff_ts for user_id in global(0) or chat_id, or None if never erased."""
+        await self.ensure_schema()
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return None
+        cur = await self.conn.execute(
+            "SELECT MAX(cutoff_ts) AS mx FROM memory_erasure_fences WHERE user_id = ? AND chat_id IN (0, ?)",
+            (uid, int(chat_id)),
+        )
+        row = await cur.fetchone()
+        if row and row["mx"] is not None:
+            return float(row["mx"])
+        return None
 
     async def get_memory_epoch(self, chat_id: int, user_id: int) -> tuple[int, int]:
         """Return durable pair-epochs (global_epoch, chat_epoch) for (chat_id, user_id)."""
@@ -469,9 +490,9 @@ class MemoryEngine:
             "INSERT INTO memory_fts_v3(scope, entity_aliases, body, associative_cues, item_id) VALUES(?, ?, ?, ?, ?)",
             (
                 _scope_token(cid),
-                alias_str,
-                str(row["statement"] or ""),
-                str(row["associative_cues"] or ""),
+                _norm_fts_text(alias_str),
+                _norm_fts_text(str(row["statement"] or "")),
+                _norm_fts_text(str(row["associative_cues"] or "")),
                 int(item_id),
             ),
         )
@@ -794,6 +815,7 @@ class MemoryEngine:
         authority_tier: int = int(AuthorityTier.PEER_ASSERTION),
         provenance: str = "inferred",
         source_msg_id: int = 0,
+        authored_at: Optional[float] = None,
     ) -> dict[str, Any]:
         """Single-authority versioned relational portrait write (`family='portrait'` + `portrait_details` + `entity_aliases`)."""
         await self.ensure_schema()
@@ -824,6 +846,7 @@ class MemoryEngine:
             provenance=provenance,
             authority_tier=authority_tier,
             salience=7,
+            authored_at=authored_at,
             source_msg_id=source_msg_id,
             portrait_meta=p_meta,
             share_scope="federated",
@@ -941,16 +964,26 @@ class MemoryEngine:
         r = await cur.fetchone()
         return dict(r) if r else None
 
-    async def get_active_facts_for_user(self, chat_id: int, user_id: int, *, limit: int = 24) -> list[dict[str, Any]]:
-        """Return active canonical L1 atomic facts for a participant in chat_id."""
+    async def get_active_facts_for_user(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        limit: int = 24,
+        kinds: Sequence[str] = ("fact", "preference"),
+    ) -> list[dict[str, Any]]:
+        """Return active canonical L1 atomic user facts/preferences (strictly excluding open_loops & agenda reminders!)."""
         await self.ensure_schema()
+        k_list = [str(k) for k in kinds if str(k)] or ["fact", "preference"]
+        ph = ",".join("?" for _ in k_list)
         cur = await self.conn.execute(
-            """SELECT id, statement, kind, salience, pinned, provenance, authority_tier, authored_at
-               FROM memory_items
-               WHERE scope_chat_id = ? AND subject_user_id = ?
-                 AND family = 'atomic' AND status = 'active' AND superseded_by_id IS NULL
-               ORDER BY pinned DESC, salience DESC, id DESC LIMIT ?""",
-            (int(chat_id), int(user_id), max(1, min(60, int(limit)))),
+            f"""SELECT id, statement, kind, salience, pinned, provenance, authority_tier, authored_at
+                FROM memory_items
+                WHERE scope_chat_id = ? AND subject_user_id = ?
+                  AND family = 'atomic' AND kind IN ({ph})
+                  AND status = 'active' AND superseded_by_id IS NULL
+                ORDER BY pinned DESC, salience DESC, id DESC LIMIT ?""",
+            (int(chat_id), int(user_id), *k_list, max(1, min(60, int(limit)))),
         )
         return [dict(r) for r in await cur.fetchall()]
 
@@ -1004,7 +1037,7 @@ class MemoryEngine:
         cids = [int(r["chat_id"]) for r in await cur.fetchall()]
         for tc in cids:
             try:
-                await self.publish_world_snapshot(tc, force=False)
+                await self.publish_world_snapshot(tc, force=True)
             except Exception:
                 pass
         return len(cids)
@@ -1047,6 +1080,8 @@ class MemoryEngine:
         ret_val: Optional[dict[str, Any]] = None
         vec_del_ids: list[int] = []
         vec_add_spec: Optional[dict[str, Any]] = None
+        touched_world_family = False
+        touched_world_cid = 0
         async with self.db._write_lock:
             cur = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (int(item_id),))
             row = await cur.fetchone()
@@ -1055,6 +1090,8 @@ class MemoryEngine:
             if str(row["status"]) in ("erased", "quarantined"):
                 raise KeyError(f"Memory item #{item_id} unavailable")
             cid = int(row["scope_chat_id"])
+            touched_world_family = str(row["family"] or "") in ("culture", "situation", "experience")
+            touched_world_cid = cid
             # Reject fenced/erased items BEFORE expected_version check so stale 409 never leaks erased text!
             cur_f = await self.conn.execute(
                 """SELECT 1 FROM memory_item_people p
@@ -1068,8 +1105,13 @@ class MemoryEngine:
                 raise PermissionError(f"Cross-chat mutation blocked: item #{item_id} belongs to chat {cid}")
             sub_uid = int(row["subject_user_id"] or 0)
             eff_tier = int(authority_tier)
-            if eff_tier in (2, 3) and sub_uid > 0 and int(actor_user_id or 0) > 0 and int(actor_user_id) != sub_uid:
-                eff_tier = int(AuthorityTier.PEER_ASSERTION)
+            if eff_tier < int(AuthorityTier.ADMIN_POLICY):
+                # Self-authority (T2/T3) applies ONLY to items whose subject is the actor themselves!
+                # Chat-level items (sub_uid == 0: culture/situation/experience/open_loop) downgrade to PEER_ASSERTION.
+                if eff_tier in (2, 3) and (sub_uid <= 0 or (int(actor_user_id or 0) > 0 and int(actor_user_id) != sub_uid)):
+                    eff_tier = int(AuthorityTier.PEER_ASSERTION)
+                if op_l in ("pin", "unpin"):
+                    raise PermissionError("Only owner/admin policy can pin or unpin memory items")
             if eff_tier < int(row["authority_tier"]) and eff_tier < int(AuthorityTier.ADMIN_POLICY):
                 raise PermissionError(
                     f"Authority tier {eff_tier} cannot mutate item #{item_id} (tier {row['authority_tier']})"
@@ -1201,6 +1243,14 @@ class MemoryEngine:
             await self._delete_vec_items(vec_del_ids)
         if vec_add_spec is not None:
             self._schedule_vec_index(**vec_add_spec)
+        if touched_world_family and ret_val and ret_val.get("ok"):
+            try:
+                if touched_world_cid == 0:
+                    await self.refresh_global_snapshots()
+                else:
+                    await self.publish_world_snapshot(touched_world_cid, force=True)
+            except Exception:
+                pass
         return ret_val or {"ok": False}
 
     # ==========================================================================
@@ -1601,9 +1651,13 @@ class MemoryEngine:
             else []
         )
 
-        # Estimate rendered footprint with deterministic per-message cap (1200 chars/msg)
+        # Estimate rendered footprint conservatively (matching prompt_assembler timestamps, names & reply snippets)
         def _est_chars(ms: list[dict[str, Any]]) -> int:
-            return sum(min(1200, len(str(m.get("text") or "")) + len(str(m.get("media_desc") or "")) + 72) for m in ms)
+            total = 0
+            for m in ms:
+                rep_extra = 90 if m.get("reply_to_msg_id") else 0
+                total += min(1350, len(str(m.get("text") or "")) + len(str(m.get("media_desc") or "")) + 115 + rep_extra)
+            return total
 
         advanced = False
         if anchored_msgs and len(anchored_msgs) <= (win_size + stride) and _est_chars(anchored_msgs) <= char_budget:
@@ -1686,7 +1740,9 @@ class MemoryEngine:
 
         maxima: list[float] = []
         if lane == "lexical":
-            # Evaluate held-out no-answer queries over the EXACT SAME scope union (post-federation calibration!)
+            # Evaluate held-out no-answer probes over the EXACT SAME scope union (post-federation calibration).
+            # CRITICAL: NEVER tile 30 probes x34! Each probe appears AT MOST ONCE in M=999 (padded with 0.0)
+            # so a single accidental domain-word collision yields p=2/1000 instead of 34/1000 blackout!
             raw_scores: list[float] = []
             for nq in _NULL_QUERY_SEED_PHRASES:
                 m_q = _build_multi_scope_fts_match(scopes, nq)
@@ -1706,20 +1762,32 @@ class MemoryEngine:
                     raw_scores.append(float(r["s"]) if r and r["s"] is not None else 0.0)
                 except Exception:
                     raw_scores.append(0.0)
-            if raw_scores:
-                reps = (999 // len(raw_scores)) + 1
-                maxima = sorted((raw_scores * reps)[:999])
-            else:
-                maxima = [0.0] * 999
+            pad = max(0, 999 - len(raw_scores))
+            maxima = sorted(([0.0] * pad) + raw_scores)[:999]
         elif lane == "dense":
-            raw_scores = []
-            for nq in _NULL_QUERY_SEED_PHRASES:
-                best_d = 0.0
-                for sc in scopes:
-                    hits = self.local_dense.score_chat(sc, nq, top_k=1)
-                    if hits and hits[0][1] > best_d:
-                        best_d = hits[0][1]
-                raw_scores.append(best_d)
+            # Build 180 distinct deterministic 3-term null probes by recombining rare domain vocabulary
+            # so empirical dense tail quantiles are smooth without 34x single-probe cliff jumps.
+            vocab = [w for ph in _NULL_QUERY_SEED_PHRASES for w in ph.split()]
+            n_v = len(vocab)
+            probes: list[str] = list(_NULL_QUERY_SEED_PHRASES)
+            for k in range(150):
+                w1 = vocab[(k * 7) % n_v]
+                w2 = vocab[(k * 13 + 5) % n_v]
+                w3 = vocab[(k * 19 + 11) % n_v]
+                probes.append(f"{w1} {w2} {w3}")
+
+            def _score_dense_nulls() -> list[float]:
+                out_sc: list[float] = []
+                for nq in probes:
+                    best_d = 0.0
+                    for sc in scopes:
+                        hits = self.local_dense.score_chat(sc, nq, top_k=1)
+                        if hits and hits[0][1] > best_d:
+                            best_d = hits[0][1]
+                    out_sc.append(best_d)
+                return out_sc
+
+            raw_scores = await asyncio.to_thread(_score_dense_nulls)
             if raw_scores:
                 reps = (999 // len(raw_scores)) + 1
                 maxima = sorted((raw_scores * reps)[:999])
@@ -1741,7 +1809,7 @@ class MemoryEngine:
             (cid,),
         )
         rows = [(int(r["id"]), f"{r['statement']} {r['associative_cues'] or ''}") for r in await cur.fetchall()]
-        self.local_dense.build_chat_matrix(cid, rev, rows)
+        await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev, rows)
 
     async def _load_eligible_items_map(
         self,
@@ -1890,12 +1958,16 @@ class MemoryEngine:
                 log.debug("FTS5 v3 search error: %s", e)
 
         dense_hits: list[tuple[int, float]] = []
+        deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
+        timed_out = False
         use_dense = (mode == "ultra") or bool(pol.get("enable_local_dense"))
         if use_dense and eligible_ids:
             dense_merged: list[tuple[int, float]] = []
             for sc in allowed_scopes:
                 await self._ensure_local_dense_built(sc)
-                dense_merged.extend(self.local_dense.score_chat(sc, query, eligible_ids=eligible_ids, top_k=24))
+                dense_merged.extend(
+                    await asyncio.to_thread(self.local_dense.score_chat, sc, query, eligible_ids=eligible_ids, top_k=24)
+                )
             dense_merged.sort(key=lambda x: (-x[1], x[0]))
             dense_hits = dense_merged[:24]
 
@@ -1967,10 +2039,12 @@ class MemoryEngine:
             )
         admitted_facts = admitted_facts[:10]
 
-        # --- Channel 2: Rich Relational Portraits + Speaker Facts (local wins; federated only as fallback!) ---
+        # --- Channel 2: Rich Relational Portraits + Speaker Facts (local wins; federated only as fallback; batch-loaded!) ---
         portraits_by_uid: dict[int, dict[str, Any]] = {}
         speaker_facts_by_uid: dict[int, list[dict[str, Any]]] = {}
         if mentioned_uids:
+            portrait_item_ids: list[int] = []
+            portrait_rows_by_uid: dict[int, tuple[int, dict[str, Any], bool, int]] = {}
             for iid, row in eligible_map.items():
                 uid_p = int(row["subject_user_id"] or 0)
                 if uid_p not in mentioned_uids:
@@ -1978,19 +2052,10 @@ class MemoryEngine:
                 src_cid = int(row["scope_chat_id"])
                 is_fed = src_cid != cid
                 if row["family"] == "portrait":
-                    existing_p = portraits_by_uid.get(uid_p)
-                    if existing_p is not None and not existing_p.get("is_federated") and is_fed:
+                    existing_p = portrait_rows_by_uid.get(uid_p)
+                    if existing_p is not None and not existing_p[2] and is_fed:
                         continue  # Local portrait strictly beats federated portrait!
-                    c_pd = await self.conn.execute("SELECT * FROM portrait_details WHERE item_version_id = ?", (iid,))
-                    pd = dict(await c_pd.fetchone() or {})
-                    portraits_by_uid[uid_p] = {
-                        "id": iid,
-                        "user_id": uid_p,
-                        "statement": row["statement"],
-                        "is_federated": is_fed,
-                        "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
-                        **pd,
-                    }
+                    portrait_rows_by_uid[uid_p] = (iid, row, is_fed, src_cid)
                 elif row["family"] == "atomic" and row["kind"] in ("fact", "preference"):
                     speaker_facts_by_uid.setdefault(uid_p, []).append({
                         "id": iid,
@@ -1999,18 +2064,44 @@ class MemoryEngine:
                         "pinned": int(row["pinned"] or 0),
                         "is_federated": is_fed,
                     })
-            for uid_f in mentioned_uids:
-                if uid_f not in portraits_by_uid and speaker_facts_by_uid.get(uid_f):
-                    c_al_u = await self.conn.execute(
-                        "SELECT display FROM entity_aliases WHERE chat_id IN ({}) AND user_id = ? LIMIT 1".format(ph_sc),
-                        (*allowed_scopes, uid_f),
-                    )
-                    al_row = await c_al_u.fetchone()
+            portrait_item_ids = [t[0] for t in portrait_rows_by_uid.values()]
+            pd_by_id: dict[int, dict[str, Any]] = {}
+            if portrait_item_ids:
+                ph_pd = ",".join("?" for _ in portrait_item_ids)
+                c_pd = await self.conn.execute(
+                    f"SELECT * FROM portrait_details WHERE item_version_id IN ({ph_pd})",
+                    portrait_item_ids,
+                )
+                for pdr in await c_pd.fetchall():
+                    pd_by_id[int(pdr["item_version_id"])] = dict(pdr)
+            for uid_p, (iid, row, is_fed, src_cid) in portrait_rows_by_uid.items():
+                pd = pd_by_id.get(iid, {})
+                portraits_by_uid[uid_p] = {
+                    "id": iid,
+                    "user_id": uid_p,
+                    "statement": row["statement"],
+                    "is_federated": is_fed,
+                    "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
+                    **pd,
+                }
+            missing_p_uids = [u for u in mentioned_uids if u not in portraits_by_uid and speaker_facts_by_uid.get(u)]
+            if missing_p_uids:
+                ph_mu = ",".join("?" for _ in missing_p_uids)
+                c_al_u = await self.conn.execute(
+                    f"SELECT user_id, display FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND user_id IN ({ph_mu})",
+                    (*allowed_scopes, *missing_p_uids),
+                )
+                al_by_uid: dict[int, str] = {}
+                for ar_u in await c_al_u.fetchall():
+                    u_k = int(ar_u["user_id"])
+                    if u_k not in al_by_uid and ar_u["display"]:
+                        al_by_uid[u_k] = str(ar_u["display"])
+                for uid_f in missing_p_uids:
                     portraits_by_uid[uid_f] = {
                         "id": speaker_facts_by_uid[uid_f][0]["id"],
                         "user_id": uid_f,
                         "statement": "",
-                        "display_name": (str(al_row["display"]) if al_row and al_row["display"] else ""),
+                        "display_name": al_by_uid.get(uid_f, ""),
                         "username": "",
                         "respect": 0,
                         "trust": 0,
@@ -2023,7 +2114,9 @@ class MemoryEngine:
         for uid_f, flist in speaker_facts_by_uid.items():
             flist.sort(key=lambda x: (1 if x["is_federated"] else 0, -x["pinned"], -x["salience"], -x["id"]))
             if uid_f in portraits_by_uid:
-                portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in flist[:5]]
+                top_f = flist[:5]
+                portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in top_f]
+                portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
 
         portraits_out = sorted(
             portraits_by_uid.values(),
@@ -2043,63 +2136,74 @@ class MemoryEngine:
         open_loops_out.sort(key=lambda x: -x["authored_at"])
         open_loops_out = open_loops_out[:4]
 
-        # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' AND admitted anchors exist!) ---
+        # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' OR enable_graph, within deadline) ---
         graph_pointers: list[dict[str, Any]] = []
         use_graph = (mode == "ultra") or bool(pol.get("enable_graph"))
         if use_graph and admitted_facts:
-            seed_ids = [x["id"] for x in admitted_facts[:8]]
-            cur_ed = await self.conn.execute(
-                """SELECT id, src_version, dst_version, edge_type, direction, weight
-                   FROM memory_edges
-                   WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
-                (cid,),
-            )
-            outgoing: dict[int, list[GraphEdge]] = {}
-            for er in await cur_ed.fetchall():
-                s_id, d_id = int(er["src_version"]), int(er["dst_version"])
-                if s_id not in eligible_ids or d_id not in eligible_ids:
-                    continue
-                et = str(er["edge_type"])
-                w = float(er["weight"] or EDGE_WEIGHTS.get(et, 0.25))
-                eid = int(er["id"])
-                outgoing.setdefault(s_id, []).append(GraphEdge(s_id, d_id, et, w, eid))
-                if er["direction"] == "symmetric" or et in ("cooccurrence", "co_occurs", "contrasts", "same_series", "shared_specific_entity"):
-                    outgoing.setdefault(d_id, []).append(GraphEdge(d_id, s_id, et, w, eid))
-            full_deg = {u: len({e.dst for e in es}) for u, es in outgoing.items()}
-            ghits = bounded_max_path_beam(seed_ids, outgoing, full_deg)
-            for gh in ghits[:8]:
-                row_g = eligible_map.get(gh.node_id)
-                if not row_g:
-                    continue
-                graph_pointers.append({
-                    "id": gh.node_id,
-                    "family": row_g["family"],
-                    "role": gh.role,
-                    "activation": gh.activation,
-                    "depth": gh.depth,
-                    "path": list(gh.path),
-                    "edge_types": list(gh.edge_types),
-                    "preview": row_g["statement"][:140] if gh.role == "fact_candidate" else row_g["statement"][:70],
-                })
+            # Soft deadline check only on live non-override runs when already far past budget
+            elapsed_pre_graph = (time.monotonic() - t0) * 1000.0
+            if (not dry_run) and (mode_override is None) and elapsed_pre_graph > max(deadline_ms * 4.0, 250.0):
+                timed_out = True
+            else:
+                seed_ids = [x["id"] for x in admitted_facts[:8]]
+                cur_ed = await self.conn.execute(
+                    """SELECT id, src_version, dst_version, edge_type, direction, weight
+                       FROM memory_edges
+                       WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
+                    (cid,),
+                )
+                outgoing: dict[int, list[GraphEdge]] = {}
+                for er in await cur_ed.fetchall():
+                    s_id, d_id = int(er["src_version"]), int(er["dst_version"])
+                    if s_id not in eligible_ids or d_id not in eligible_ids:
+                        continue
+                    et = str(er["edge_type"])
+                    w = float(er["weight"] or EDGE_WEIGHTS.get(et, 0.25))
+                    eid = int(er["id"])
+                    outgoing.setdefault(s_id, []).append(GraphEdge(s_id, d_id, et, w, eid))
+                    if er["direction"] == "symmetric" or et in ("cooccurrence", "co_occurs", "contrasts", "same_series", "shared_specific_entity"):
+                        outgoing.setdefault(d_id, []).append(GraphEdge(d_id, s_id, et, w, eid))
+                full_deg = {u: len({e.dst for e in es}) for u, es in outgoing.items()}
+                ghits = bounded_max_path_beam(seed_ids, outgoing, full_deg)
+                for gh in ghits[:8]:
+                    row_g = eligible_map.get(gh.node_id)
+                    if not row_g:
+                        continue
+                    graph_pointers.append({
+                        "id": gh.node_id,
+                        "family": row_g["family"],
+                        "role": gh.role,
+                        "activation": gh.activation,
+                        "depth": gh.depth,
+                        "path": list(gh.path),
+                        "edge_types": list(gh.edge_types),
+                        "preview": row_g["statement"][:140] if gh.role == "fact_candidate" else row_g["statement"][:70],
+                    })
 
         # --- Cache-Stable World Snapshot (L3 Culture + L2 Situation Index + Lessons, NO volatile heat!) ---
         stable_world_block = ""
+        snapshot_included_ids: set[int] = set()
         if mode in ("pro", "ultra"):
             cur_sn = await self.conn.execute(
-                "SELECT world_text FROM memory_snapshots WHERE chat_id = ?",
+                "SELECT world_text, included_ids FROM memory_snapshots WHERE chat_id = ?",
                 (cid,),
             )
             sn = await cur_sn.fetchone()
             if sn and sn["world_text"]:
                 stable_world_block = str(sn["world_text"])
+                try:
+                    snapshot_included_ids = {int(x) for x in json.loads(sn["included_ids"] or "[]")}
+                except Exception:
+                    snapshot_included_ids = set()
 
-        # --- Render Dynamic Block within policy char budgets ---
+        # --- Render Dynamic Block within policy char budgets (ZERO triple-injection; M-id namespace!) ---
+        already_rendered_ids: set[int] = set(snapshot_included_ids)
         dyn_sections: list[str] = []
         if portraits_out:
             from ..persona import format_relationship_vector
             p_lines = []
             used_p = 0
-            cap_p = max(900, int(pol.get("l3_portrait_char_budget", 550)))
+            cap_p = max(250, int(pol.get("l3_portrait_char_budget", 550)))
             for p in portraits_out:
                 uid_p = int(p["user_id"])
                 is_own = bool(owner_id and uid_p == int(owner_id))
@@ -2126,38 +2230,65 @@ class MemoryEngine:
                     break
                 p_lines.append(ln)
                 used_p += len(ln)
+                for fid_r in (p.get("fact_ids") or []):
+                    already_rendered_ids.add(int(fid_r))
             if p_lines:
                 dyn_sections.append("### ЛЮДИ В ЭТОМ РАЗГОВОРЕ (портреты и факты L1/L3 — учитывай естественно)\n" + "\n".join(p_lines))
 
+        rendered_open_loops: list[dict[str, Any]] = []
+        if open_loops_out:
+            cap_o = max(120, int(pol.get("open_loops_char_budget", 350)))
+            o_lines = []
+            used_o = 0
+            for o in open_loops_out[:4]:
+                ln = f"• [O-{o['id']}] {o['statement'][:100]}"
+                if used_o + len(ln) > cap_o and o_lines:
+                    break
+                o_lines.append(ln)
+                used_o += len(ln)
+                rendered_open_loops.append(o)
+                already_rendered_ids.add(int(o["id"]))
+            if o_lines:
+                # Appended after relevant memory below so order stays clean
+                pass
+        else:
+            o_lines = []
+
+        deduped_in_render = 0
         if admitted_facts:
             f_lines = []
             used_f = 0
             cap_f = int(pol.get("l1_char_budget", 1200)) + int(pol.get("l2_char_budget", 700))
             for it in admitted_facts:
+                if int(it["id"]) in already_rendered_ids:
+                    deduped_in_render += 1
+                    continue
                 fed_tag = f" · из чата «{it['source_chat_title']}»" if it.get("is_federated") and it.get("source_chat_title") else ""
                 if it["tier"] == "HOT":
-                    ln = f"• [#{it['id']} {it['family']}/{it['provenance']}{fed_tag}] {it['statement'][:240]}"
+                    ln = f"• [M-{it['id']} {it['family']}/{it['provenance']}{fed_tag}] {it['statement'][:240]}"
                 elif it["tier"] == "WARM":
-                    ln = f"• [#{it['id']}{fed_tag}] {it['statement'][:120]}"
+                    ln = f"• [M-{it['id']}{fed_tag}] {it['statement'][:120]}"
                 else:
                     continue
                 if used_f + len(ln) > cap_f and f_lines:
                     break
                 f_lines.append(ln)
                 used_f += len(ln)
+                already_rendered_ids.add(int(it["id"]))
             if f_lines:
                 dyn_sections.append("### РЕЛЕВАНТНАЯ ПАМЯТЬ (L1/L2, System 1)\n" + "\n".join(f_lines))
 
-        if open_loops_out:
-            o_lines = [f"• [#{o['id']}] {o['statement'][:100]}" for o in open_loops_out[:3]]
+        if o_lines:
             dyn_sections.append("### ОТКРЫТЫЕ ВЕТКИ И ОБЕЩАНИЯ\n" + "\n".join(o_lines))
 
         if graph_pointers:
             g_lines = [
-                f"• [#{g['id']} via {'→'.join(g['edge_types'])} A={g['activation']:.2f}] {g['preview']}"
+                f"• [M-{g['id']} via {'→'.join(g['edge_types'])} A={g['activation']:.2f}] {g['preview']}"
                 for g in graph_pointers[:4]
+                if int(g["id"]) not in already_rendered_ids
             ]
-            dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
+            if g_lines:
+                dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
 
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         return System1Result(
@@ -2165,7 +2296,7 @@ class MemoryEngine:
             query=query,
             mode=mode,
             elapsed_ms=elapsed_ms,
-            timed_out=False,
+            timed_out=timed_out,
             facts_situations=admitted_facts,
             portraits=portraits_out,
             open_loops=open_loops_out,
@@ -2178,6 +2309,7 @@ class MemoryEngine:
                 "lex_candidates": len(lex_hits),
                 "dense_candidates": len(dense_hits),
                 "admitted_count": len(admitted_facts),
+                "deduped_in_render": deduped_in_render,
                 "rejected_sample": rejected_trace[:12],
                 "encoder_id": self.local_dense.encoder_id if use_dense else None,
                 "alpha": alpha,
@@ -2300,7 +2432,7 @@ class MemoryEngine:
                          OR (
                              m.share_scope = 'federated'
                              AND m.origin_chat_id = m.scope_chat_id
-                             AND m.family IN ('atomic', 'portrait', 'culture')
+                             AND m.family IN ('atomic', 'situation', 'portrait')
                          )
                      )
                      AND NOT EXISTS (
@@ -2456,6 +2588,18 @@ class MemoryEngine:
         deduped_ids: list[int] = []
 
         async with self.db._write_lock:
+            # 0. Deactivate stale edges touching superseded/archived/erased nodes so graph stays clean
+            await self.conn.execute(
+                """UPDATE memory_edges
+                   SET active = 0
+                   WHERE chat_id = ? AND active = 1
+                     AND (
+                         src_version IN (SELECT id FROM memory_items WHERE status NOT IN ('active', 'cooling'))
+                         OR dst_version IN (SELECT id FROM memory_items WHERE status NOT IN ('active', 'cooling'))
+                     )""",
+                (cid,),
+            )
+
             cur = await self.conn.execute(
                 """SELECT id, family, subject_user_id, statement, associative_cues, pinned, salience
                    FROM memory_items
@@ -2488,8 +2632,10 @@ class MemoryEngine:
             # 2. Group by subject_user_id (>0) and by rare cues (appearing in 2..6 items to avoid hub creation!)
             by_uid: dict[int, list[int]] = {}
             by_cue: dict[str, list[int]] = {}
+            fam_by_id: dict[int, str] = {}
             for r in kept_rows[:160]:
                 iid = int(r["id"])
+                fam_by_id[iid] = str(r["family"] or "")
                 suid = int(r["subject_user_id"] or 0)
                 if suid > 0:
                     by_uid.setdefault(suid, []).append(iid)
@@ -2498,25 +2644,31 @@ class MemoryEngine:
                     if len(cn) >= 4:
                         by_cue.setdefault(cn, []).append(iid)
 
-            candidate_pairs: list[tuple[int, int, str, str]] = []
+            candidate_pairs: list[tuple[int, int, str, str, str]] = []
             for suid, iids in by_uid.items():
                 if 2 <= len(iids) <= 8:
                     for a, b in zip(iids[:6], iids[1:6]):
                         if a != b:
-                            candidate_pairs.append((min(a, b), max(a, b), "shared_specific_entity", f"subject_uid:{suid}"))
+                            candidate_pairs.append((min(a, b), max(a, b), "shared_specific_entity", "symmetric", f"subject_uid:{suid}"))
             for cue, iids in by_cue.items():
                 if 2 <= len(iids) <= 5:
                     for a, b in zip(iids[:5], iids[1:5]):
                         if a != b:
-                            candidate_pairs.append((min(a, b), max(a, b), "shared_specific_entity", f"cue:{cue[:40]}"))
+                            fa, fb = fam_by_id.get(a, ""), fam_by_id.get(b, "")
+                            # Situation <-> atomic/experience/culture sharing a specific cue -> `elaborates` (w=0.80)
+                            if ("situation" in (fa, fb)) and (fa != fb):
+                                src_e, dst_e = (a, b) if fa == "situation" else (b, a)
+                                candidate_pairs.append((src_e, dst_e, "elaborates", "symmetric", f"sit_cue:{cue[:40]}"))
+                            else:
+                                candidate_pairs.append((min(a, b), max(a, b), "shared_specific_entity", "symmetric", f"cue:{cue[:40]}"))
 
             # INSERT OR IGNORE preserves UNIQUE(chat_id, src_version, dst_version, edge_type) AND NEVER overrides suppressed_by_admin=1!
-            for s_id, d_id, etype, basis in candidate_pairs[:80]:
+            for s_id, d_id, etype, ed_dir, basis in candidate_pairs[:100]:
                 cur_in = await self.conn.execute(
                     """INSERT OR IGNORE INTO memory_edges(
                          chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at
-                       ) VALUES(?, ?, ?, ?, 'symmetric', ?, ?, 1, 0, ?)""",
-                    (cid, s_id, d_id, etype, EDGE_WEIGHTS.get(etype, 0.60), basis, now),
+                       ) VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?)""",
+                    (cid, s_id, d_id, etype, ed_dir, EDGE_WEIGHTS.get(etype, 0.60), basis, now),
                 )
                 if (cur_in.rowcount or 0) > 0:
                     edges_added += 1
@@ -2534,11 +2686,31 @@ class MemoryEngine:
     async def publish_world_snapshot(self, chat_id: int, *, force: bool = False) -> dict[str, Any]:
         """Recompute Eq. 3 heat/stages for L2 Situations and publish byte-stable L3 Culture + L2 Index + Lessons snapshot.
         IMPORTANT: volatile heat numbers NEVER enter cached snapshot bytes; hash only changes when IDs/text change!
+        Honors `snapshot_interval_hours`, `l3_culture_char_budget`, and `l2_index_char_budget` when `force=False`.
         """
         await self.ensure_schema()
         cid = int(chat_id)
         now = time.time()
         now_days = now / 86400.0
+        pol = (await self.get_effective_policy(cid))["effective"]
+        interval_h = max(0.0, float(pol.get("snapshot_interval_hours", 6)))
+        cap_c = max(250, int(pol.get("l3_culture_char_budget", 1100)))
+        cap_s = max(250, int(pol.get("l2_index_char_budget", 1200)))
+
+        if not force and interval_h > 0:
+            cur_chk = await self.conn.execute(
+                "SELECT snapshot_ver, content_hash, published_at FROM memory_snapshots WHERE chat_id = ?",
+                (cid,),
+            )
+            old_chk = await cur_chk.fetchone()
+            if old_chk and (now - float(old_chk["published_at"] or 0.0)) < interval_h * 3600.0:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "throttled": True,
+                    "snapshot_ver": int(old_chk["snapshot_ver"]),
+                    "content_hash": str(old_chk["content_hash"] or ""),
+                }
 
         archived_sit_ids: list[int] = []
         async with self.db._write_lock:
@@ -2607,8 +2779,8 @@ class MemoryEngine:
                 c_lines = []
                 used_c = 0
                 for cr in culture_rows:
-                    ln = f"• [#{cr['id']}] {cr['statement'][:180]}"
-                    if used_c + len(ln) > 1100 and c_lines:
+                    ln = f"• [M-{cr['id']}] {cr['statement'][:180]}"
+                    if used_c + len(ln) > cap_c and c_lines:
                         break
                     c_lines.append(ln)
                     included_ids.append(int(cr["id"]))
@@ -2620,7 +2792,7 @@ class MemoryEngine:
                 used_s = 0
                 for _h, sid, stitle, sstmt in chosen_sits:
                     ln = f"• S-{sid} · {stitle[:60]} · {sstmt[:95]}"
-                    if used_s + len(ln) > 1200 and s_lines:
+                    if used_s + len(ln) > cap_s and s_lines:
                         break
                     s_lines.append(ln)
                     included_ids.append(sid)
@@ -2632,7 +2804,7 @@ class MemoryEngine:
                 used_l = 0
                 for lr in lesson_rows:
                     sc_lbl = "глоб" if int(lr["scope_chat_id"]) == 0 else "чат"
-                    ln = f"• [#{lr['id']} {sc_lbl}/{lr['kind']}] {lr['statement'][:160]}"
+                    ln = f"• [L-{lr['id']} {sc_lbl}/{lr['kind']}] {lr['statement'][:160]}"
                     if used_l + len(ln) > 900 and l_lines:
                         break
                     l_lines.append(ln)
@@ -2678,9 +2850,37 @@ class MemoryEngine:
         uid = int(user_id)
         cid = 0 if all_chats else int(chat_id)
         affected_ids: list[int] = []
+        user_msg_ids_by_chat: dict[int, list[int]] = {}
+        user_vault_ids: list[int] = []
 
         async with self.db._write_lock:
             g_ep, c_ep = await self._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
+
+            # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
+            alias_terms: set[str] = set()
+            if all_chats:
+                cur_ua = await self.conn.execute("SELECT alias_norm, display FROM entity_aliases WHERE user_id = ?", (uid,))
+                cur_up = await self.conn.execute(
+                    "SELECT p.display_name, p.username FROM portrait_details p JOIN memory_items m ON m.id = p.item_version_id WHERE m.subject_user_id = ?",
+                    (uid,),
+                )
+            else:
+                cur_ua = await self.conn.execute("SELECT alias_norm, display FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
+                cur_up = await self.conn.execute(
+                    "SELECT p.display_name, p.username FROM portrait_details p JOIN memory_items m ON m.id = p.item_version_id WHERE m.scope_chat_id = ? AND m.subject_user_id = ?",
+                    (cid, uid),
+                )
+            for ar in await cur_ua.fetchall():
+                for val in (ar["alias_norm"], ar["display"]):
+                    nv = _norm_alias(str(val or ""))
+                    if len(nv) >= 4:
+                        alias_terms.add(nv)
+            for pr in await cur_up.fetchall():
+                for val in (pr["display_name"], pr["username"]):
+                    nv = _norm_alias(str(val or ""))
+                    if len(nv) >= 4:
+                        alias_terms.add(nv)
+
             scope_sql = "" if all_chats else "AND m.scope_chat_id = ?"
             params = (uid,) if all_chats else (uid, cid)
             cur_aff = await self.conn.execute(
@@ -2691,6 +2891,33 @@ class MemoryEngine:
                 (uid, *params),
             )
             affected = [dict(r) for r in await cur_aff.fetchall()]
+            affected_id_set = {int(r["id"]) for r in affected}
+
+            # Also find unlinked (subject_user_id=0) shared items in scope mentioning the user's known aliases
+            if alias_terms:
+                if all_chats:
+                    cur_ul = await self.conn.execute(
+                        "SELECT id, scope_chat_id, family, subject_user_id, statement FROM memory_items WHERE subject_user_id = 0 AND status IN ('active', 'cooling')"
+                    )
+                else:
+                    cur_ul = await self.conn.execute(
+                        "SELECT id, scope_chat_id, family, subject_user_id, statement FROM memory_items WHERE scope_chat_id = ? AND subject_user_id = 0 AND status IN ('active', 'cooling')",
+                        (cid,),
+                    )
+                for ur in await cur_ul.fetchall():
+                    uiid = int(ur["id"])
+                    if uiid in affected_id_set:
+                        continue
+                    st_norm = _norm_alias(str(ur["statement"] or ""))
+                    if any(re.search(rf"(?<!\w){re.escape(at)}(?!\w)", st_norm) for at in alias_terms):
+                        affected.append({
+                            "id": uiid,
+                            "scope_chat_id": int(ur["scope_chat_id"]),
+                            "family": str(ur["family"]),
+                            "subject_user_id": 0,
+                        })
+                        affected_id_set.add(uiid)
+
             erased_cnt = 0
             quarantined_cnt = 0
             touched_chats: set[int] = set()
@@ -2706,11 +2933,20 @@ class MemoryEngine:
                     )
                     quarantined_cnt += 1
                 else:
+                    # Scrub PII text on erased rows (statement, cues, portrait_details, evidence snippets)
                     await self.conn.execute(
-                        "UPDATE memory_items SET status = 'erased', modified_at = ? WHERE id = ?",
+                        "UPDATE memory_items SET status = 'erased', statement = '[удалено по запросу приватности]', associative_cues = '', modified_at = ? WHERE id = ?",
                         (now, iid),
                     )
+                    await self.conn.execute(
+                        "UPDATE portrait_details SET display_name = '', username = '', debate_style = '', dynamic_note = '' WHERE item_version_id = ?",
+                        (iid,),
+                    )
                     erased_cnt += 1
+                await self.conn.execute(
+                    "UPDATE memory_evidence SET snippet = '' WHERE item_version_id = ?",
+                    (iid,),
+                )
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (iid,))
                 await self.conn.execute(
                     "UPDATE memory_edges SET active = 0 WHERE src_version = ? OR dst_version = ?",
@@ -2721,6 +2957,60 @@ class MemoryEngine:
                 await self.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             else:
                 await self.conn.execute("DELETE FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
+
+            # Collect user's msg_ids & media_vault rows to purge from vec_index/vec_fts & auxiliary stores
+            try:
+                if all_chats:
+                    cur_um = await self.conn.execute("SELECT chat_id, msg_id FROM messages WHERE sender_id = ?", (uid,))
+                    cur_uv = await self.conn.execute("SELECT id, file_path FROM media_vault WHERE added_by = ?", (uid,))
+                    await self.conn.execute("DELETE FROM media_vault WHERE added_by = ?", (uid,))
+                    await self.conn.execute("DELETE FROM turn_traces WHERE user_id = ?", (uid,))
+                    await self.conn.execute("DELETE FROM agenda_items WHERE created_by = ?", (uid,))
+                else:
+                    cur_um = await self.conn.execute("SELECT chat_id, msg_id FROM messages WHERE chat_id = ? AND sender_id = ?", (cid, uid))
+                    cur_uv = await self.conn.execute("SELECT id, file_path FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
+                    await self.conn.execute("DELETE FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
+                    await self.conn.execute("DELETE FROM turn_traces WHERE chat_id = ? AND user_id = ?", (cid, uid))
+                    await self.conn.execute("DELETE FROM agenda_items WHERE chat_id = ? AND created_by = ?", (cid, uid))
+                for mr in await cur_um.fetchall():
+                    user_msg_ids_by_chat.setdefault(int(mr["chat_id"]), []).append(int(mr["msg_id"]))
+                for vr in await cur_uv.fetchall():
+                    user_vault_ids.append(int(vr["id"]))
+                    fp = str(vr["file_path"] or "").strip()
+                    if fp:
+                        try:
+                            Path(fp).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                # Also scrub media_ocr_index/media_ocr_fts rows pointing to the user's messages/vault
+                for mc_id, mids in user_msg_ids_by_chat.items():
+                    if mids:
+                        sc_tok = _scope_token(mc_id)
+                        for i in range(0, len(mids), 400):
+                            chunk = [str(x) for x in mids[i : i + 400]]
+                            ph_m = ",".join("?" for _ in chunk)
+                            await self.conn.execute(
+                                f"DELETE FROM media_ocr_fts WHERE scope = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
+                                (sc_tok, *chunk),
+                            )
+                            await self.conn.execute(
+                                f"DELETE FROM media_ocr_index WHERE chat_id = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
+                                (mc_id, *chunk),
+                            )
+                if user_vault_ids:
+                    for i in range(0, len(user_vault_ids), 400):
+                        chunk = [str(x) for x in user_vault_ids[i : i + 400]]
+                        ph_v = ",".join("?" for _ in chunk)
+                        await self.conn.execute(
+                            f"DELETE FROM media_ocr_fts WHERE source_kind = 'vault' AND source_ref IN ({ph_v})",
+                            chunk,
+                        )
+                        await self.conn.execute(
+                            f"DELETE FROM media_ocr_index WHERE source_kind = 'vault' AND source_ref IN ({ph_v})",
+                            chunk,
+                        )
+            except Exception as e_aux:
+                log.debug("forget_user auxiliary cleanup note: %s", e_aux)
 
             receipt = {
                 "user_id": uid,
@@ -2736,23 +3026,56 @@ class MemoryEngine:
                    VALUES(?, ?, ?, ?, ?, ?, ?)""",
                 (cid, uid, g_ep, c_ep, now, json.dumps(receipt, ensure_ascii=False), now),
             )
-            # Atomically invalidate cached world snapshots INSIDE the erasure transaction (crash-safe!)
-            # If global scope (0) was touched or all_chats=True, wipe ALL cached snapshots so global lessons never leak!
+            # Atomically invalidate cached world snapshots & rolling summaries INSIDE the erasure transaction!
             global_invalidated = bool(all_chats or (0 in touched_chats))
             inv_chats: list[int] = []
             if global_invalidated:
                 cur_sn_all = await self.conn.execute("SELECT chat_id FROM memory_snapshots")
-                inv_chats = sorted({int(r["chat_id"]) for r in await cur_sn_all.fetchall()} | touched_chats)
+                inv_chats = sorted({int(r["chat_id"]) for r in await cur_sn_all.fetchall()} | touched_chats | set(user_msg_ids_by_chat.keys()))
                 await self.conn.execute("DELETE FROM memory_snapshots")
+                try:
+                    await self.conn.execute("UPDATE chat_summaries SET rolling_summary = '', daily_pulse = ''")
+                except Exception:
+                    pass
             else:
                 inv_chats = sorted(touched_chats | {int(chat_id)})
                 if inv_chats:
                     ph_inv = ",".join("?" for _ in inv_chats)
                     await self.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
+                    try:
+                        await self.conn.execute(
+                            f"UPDATE chat_summaries SET rolling_summary = '', daily_pulse = '' WHERE chat_id IN ({ph_inv})",
+                            inv_chats,
+                        )
+                    except Exception:
+                        pass
             await self.conn.commit()
 
         if affected_ids:
             await self._delete_vec_items(affected_ids)
+        # Purge user's msg & vault rows from vec_index/vec_fts
+        if hasattr(self.db, "_delete_vec_by_query"):
+            try:
+                for mc_id, mids in user_msg_ids_by_chat.items():
+                    for i in range(0, len(mids), 400):
+                        chunk = mids[i : i + 400]
+                        ph_m = ",".join("?" for _ in chunk)
+                        await self.db._delete_vec_by_query(
+                            f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph_m})",
+                            [mc_id, *chunk],
+                            commit=True,
+                        )
+                if user_vault_ids:
+                    for i in range(0, len(user_vault_ids), 400):
+                        chunk = user_vault_ids[i : i + 400]
+                        ph_v = ",".join("?" for _ in chunk)
+                        await self.db._delete_vec_by_query(
+                            f"kind = 'vault' AND ref_id IN ({ph_v})",
+                            chunk,
+                            commit=True,
+                        )
+            except Exception as e_vdel:
+                log.debug("forget_user vec_index msg/vault purge note: %s", e_vdel)
         for tc in inv_chats:
             self._bump_corpus_rev(tc)
             await self.publish_world_snapshot(tc, force=True)

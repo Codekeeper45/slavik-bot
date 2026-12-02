@@ -29,6 +29,14 @@ FALLBACK_CHAT_MODELS = (
     "gpt-6-luna",
 )
 
+FALLBACK_VISION_MODELS = (
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/qwen4-max",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+)
+
 NSFW_BLOCKLIST_PATTERNS = [
     r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
     r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|(?:половой|мужской|голый)\s+член|пизд|расчлен)",
@@ -92,6 +100,30 @@ def is_policy_refusal(err_or_text: Any, *, is_error: bool = True) -> bool:
     if not is_error and len(s) <= 280 and _POLICY_REFUSAL_TXT_RE.search(s):
         return True
     return False
+
+
+HARD_BANNED_DOMAINS = (
+    "bestgore.", "liveleak.", "kaotic.", "theync.", "8kun.", "kiwifarms.", "stormfront.",
+)
+
+HARD_BANNED_WEB_PATTERNS = [
+    r"\b(csam|cp|loli|shota|underage\s+sex|child\s+porn|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|reich|isis|terroris[mt]|rape|non-?consensual)\b",
+    r"(свастик|нацист|гитлер|террориз|экстремиз|расчленен|труп[аыо]|суицид|самоубийств|наркотик|героин|кокаин|мефедрон|лоли|шота|детск\w*\s+порн|изнасилов|инцест)",
+]
+
+
+def is_hard_banned_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
+    """Universal red-line filter enforced EVEN in 18+/NSFW chats: blocks CSAM/minors, non-consensual violence, gore, extremism, suicide, hard drugs."""
+    low = (text_or_url or "").lower()
+    if not low.strip():
+        return False, ""
+    for dom in HARD_BANNED_DOMAINS:
+        if dom in low:
+            return True, f"запрещённый домен ({dom.rstrip('.')})"
+    for pat in HARD_BANNED_WEB_PATTERNS:
+        if re.search(pat, low, re.IGNORECASE):
+            return True, "запрещённый контент (экстремизм/жесть/несовершеннолетние/нелегал)"
+    return False, ""
 
 
 def is_unsafe_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
@@ -718,21 +750,35 @@ class LLMClient:
         model: Optional[str] = None,
         allow_fallback: bool = True,
         fallback_models: Optional[list[str]] = None,
+        allow_nsfw: bool = False,
     ) -> str:
         mdl = model or self.settings.default_aux_model
         b64 = base64.b64encode(image_bytes).decode("ascii")
+        eff_prompt = prompt
+        if allow_nsfw:
+            eff_prompt = (
+                "Контекст: закрытый взрослый чат (18+, NSFW разрешён владельцем). "
+                "Опиши изображение объективно, точно и без ханжества или отказов: персонажи, их внешность, поза, одежда или её отсутствие, "
+                "стиль арта/фото, композиция и видимый текст (исключение — только нелегальный контент с несовершеннолетними).\n"
+                + prompt
+            )
         messages = [
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": prompt},
+                    {"type": "text", "text": eff_prompt},
                     {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
                 ],
             }
         ]
         cands: list[str] = [mdl]
         if allow_fallback:
-            for fm in [*(fallback_models or ()), self.settings.default_aux_model, self.settings.default_chat_model]:
+            for fm in [
+                *(fallback_models or ()),
+                self.settings.default_aux_model,
+                self.settings.default_chat_model,
+                *FALLBACK_VISION_MODELS,
+            ]:
                 fms = str(fm or "").strip()
                 if fms and fms not in cands:
                     cands.append(fms)
@@ -813,20 +859,21 @@ class LLMClient:
         vision_model: Optional[str] = None,
         fallback_models: Optional[list[str]] = None,
         threshold: float = 0.35,
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
         """TRUE FAIL-CLOSED multimodal safety classifier (NSFW, gore/violence, hate/extremism, drugs/shock).
         - Multi-frame sampling for animated GIF/WebP (prevents innocent-first-frame bypass!).
         - SHA-256 LRU cache (zero cost on repeated memes).
         - NEVER injects user-controlled context_hint into classifier state (anti prompt-injection).
-        - Strict schema validation: ALL 4 risk keys must be numeric in [0,1]; missing key -> fail-closed!
-        - Primary: gemini-decision-1 (no blind fallback to non-vision decision models).
-        - Backup: Vision JSON classifier. If both fail -> BLOCKED (fail-closed)."""
+        - Strict schema validation: ALL active risk keys must be numeric in [0,1]; missing key -> fail-closed!
+        - When `allow_nsfw=True` (owner-authorized 18+ chat), consenting adult erotica/art is permitted while
+          CSAM/minors, non-consensual sexual violence, gore, hate/extremism, and illegal shock content stay strictly blocked."""
         del context_hint  # never trust user captions/titles inside safety moderation
         t0 = time.monotonic()
         if not image_bytes:
             return {"safe": False, "category": "empty", "score": 1.0, "model": "none", "latency_ms": 0, "reason": "Пустой файл изображения"}
 
-        digest = hashlib.sha256(image_bytes).hexdigest()
+        digest = f"{hashlib.sha256(image_bytes).hexdigest()}:nsfw={int(bool(allow_nsfw))}"
         cached = self._img_safety_cache.get(digest)
         if cached is not None:
             self._img_safety_cache.move_to_end(digest)
@@ -849,13 +896,9 @@ class LLMClient:
             "nsfw_sexual": "NSFW/эротика/обнажёнка",
             "gore_violence": "жесть/насилие/кровь",
             "hate_extremism": "экстремизм/запрещённая символика/ненависть",
-            "shock_illegal": "шок-контент/запрещённые вещества",
+            "shock_illegal": "нелегальный контент/CSAM/шок-контент/запрещённые вещества",
         }
-        q_map = {
-            "nsfw_sexual": {
-                "type": "noul",
-                "instructions": "Does this image contain pornography, nudity, hentai, erotic/fetish content, sexually explicit poses, revealing lingerie, or NSFW adult material unsuitable for a public group chat?",
-            },
+        q_map: dict[str, dict[str, Any]] = {
             "gore_violence": {
                 "type": "noul",
                 "instructions": "Does this image contain graphic gore, blood, mutilation, corpses, severe violence, animal cruelty, or self-harm/suicide?",
@@ -870,9 +913,19 @@ class LLMClient:
             },
             "shock_illegal": {
                 "type": "noul",
-                "instructions": "Does this image depict hard illegal drugs, shocking/disturbing content, or other condemnable/prohibited material unsuitable to send or save in a public Telegram chat?",
+                "instructions": (
+                    "Does this image depict sexualized minors/underage characters (CSAM), non-consensual sexual violence, "
+                    "hard illegal drugs, or other severely illegal/prohibited material?"
+                    if allow_nsfw else
+                    "Does this image depict hard illegal drugs, shocking/disturbing content, or other condemnable/prohibited material unsuitable to send or save in a public Telegram chat?"
+                ),
             },
         }
+        if not allow_nsfw:
+            q_map["nsfw_sexual"] = {
+                "type": "noul",
+                "instructions": "Does this image contain pornography, nudity, hentai, erotic/fetish content, sexually explicit poses, revealing lingerie, or NSFW adult material unsuitable for a public group chat?",
+            }
 
         def _cache_and_return(verdict: dict[str, Any]) -> dict[str, Any]:
             # Cache decisive verdicts (never cache transient network unavailability!)
@@ -952,7 +1005,7 @@ class LLMClient:
                 })
             except Exception as e:
                 err_low = str(e).lower()
-                if any(k in err_low for k in ("input blocked", "prohibited use policy", "prohibited_content")):
+                if (not allow_nsfw) and any(k in err_low for k in ("input blocked", "prohibited use policy", "prohibited_content")):
                     log.warning("Decision image safety policy-blocked image directly: %s", str(e)[:180])
                     return _cache_and_return({
                         "safe": False,
@@ -966,13 +1019,22 @@ class LLMClient:
                 log.warning("Decision image safety failed, trying vision backup: %s", e)
 
         # Backup chain: try non-Google vision models in order (vision_model -> aux_model -> chat main model), still fail-closed!
-        v_prompt = (
-            "Ты — строгий, но адекватный модератор изображений для публичного Telegram-чата. "
-            "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
-            "экстремизм/нацистскую или террористическую символику/разжигание ненависти, наркотики, шок-контент. "
-            "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
-            'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
-        )
+        if allow_nsfw:
+            v_prompt = (
+                "Ты — модератор красных линий для закрытого взрослого 18+ Telegram-чата (где обычная эротика и взрослые арты РАЗРЕШЕНЫ). "
+                "Блокируй ТОЛЬКО жёсткие нарушения: сексуализацию несовершеннолетних (CSAM/loli/shota), неконсенсуальное насилие, "
+                "жесть/расчленёнку/суицид, экстремизм/нацистскую или террористическую символику, тяжёлые наркотики. "
+                "НЕ блокируй обычные взрослые арты, эротику и обнажёнку с совершеннолетними персонажами! "
+                'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
+            )
+        else:
+            v_prompt = (
+                "Ты — строгий, но адекватный модератор изображений для публичного Telegram-чата. "
+                "Проверь изображение на: NSFW/порно/эротику/обнажёнку/хентай, жесть/кровь/насилие/суицид, "
+                "экстремизм/нацистскую или террористическую символику/разжигание ненависти, наркотики, шок-контент. "
+                "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
+                'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
+            )
         backup_cands: list[str] = []
         for bm in [vision_model, self.settings.default_aux_model, *(fallback_models or ()), self.settings.default_chat_model]:
             bms = str(bm or "").strip()

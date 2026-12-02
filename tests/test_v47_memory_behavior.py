@@ -43,14 +43,13 @@ def test_1_prompt_diet_and_schema_budget() -> None:
 
 
 def test_2_lazy_shrug_gate() -> None:
-    assert SlavikUserbot._detect_lazy_shrug("Славик ответьпро дотс снова", "Бро, я хз что за дотс", set()) != ""
-    assert SlavikUserbot._detect_lazy_shrug("Помнишь что вчера было?", "Не помню честно, мы про это не говорили", set(), has_reply=True) != ""
-    assert SlavikUserbot._detect_lazy_shrug("Славик ответьпро дотс снова", "Бро, я хз что за дотс", {"chat_search"}) == ""
-    assert SlavikUserbot._detect_lazy_shrug("Что это за модель?", "Не знаю что за модель", {"web_search"}) == ""
-    assert SlavikUserbot._detect_lazy_shrug("Славик привет как дела", "Я хз вообще", set()) == ""
-    assert SlavikUserbot._detect_lazy_shrug("Славик, а я вообще сдам сессию?", "Я хз, чел, от тебя зависит", set()) == ""
-    assert SlavikUserbot._detect_lazy_shrug("Славик ответьпро дотс снова", "По дотсам на Plus ситуация такая...", set()) == ""
-    print("[PASS 2] Anti-Shrug epistemic gate catches unverified shrugs without false positives")
+    # v8.6 Agent Freedom: hardcoded regex shrug/analytics gates removed from SlavikUserbot;
+    # epistemic search is driven by persona & AI agency, keeping only narrow _detect_ungrounded_claim.
+    assert not hasattr(SlavikUserbot, "_detect_lazy_shrug")
+    assert not hasattr(SlavikUserbot, "_detect_lazy_analytics")
+    assert SlavikUserbot._detect_ungrounded_claim("Удалил последнее сообщение", set()) != ""
+    assert SlavikUserbot._detect_ungrounded_claim("Удалил последнее сообщение", {"delete_my_message"}) == ""
+    print("[PASS 2] Agent freedom verified (no hardcoded shrug/analytics gates; narrow ungrounded-claim guard intact)")
 
 
 def test_3_general_pre_art_canon_gate() -> None:

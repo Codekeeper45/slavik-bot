@@ -130,7 +130,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             pinned=req.pinned,
             source_msg_id=req.source_msg_id,
         )
-        snap = await eng.publish_world_snapshot(int(chat_id))
+        snap = await eng.publish_world_snapshot(int(chat_id), force=True)
         return {"ok": True, "item": res, "snapshot": snap}
 
     @router.post("/chats/{chat_id}/culture")
@@ -150,7 +150,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             pinned=req.pinned,
             source_msg_id=req.source_msg_id,
         )
-        snap = await eng.publish_world_snapshot(int(chat_id))
+        snap = await eng.publish_world_snapshot(int(chat_id), force=True)
         return {"ok": True, "item": res, "snapshot": snap}
 
     @router.post("/chats/{chat_id}/culture/publish")

@@ -70,7 +70,39 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         s1_report = s1.to_dict()
         stable_world_block = s1.stable_world_block
-        dyn_ctx = s1.rendered_dynamic_block
+
+        # Mirror live tg_client.py volatile dyn_ctx (read-only, zero side-effects!)
+        summary_row = await pctx.db.get_summary(int(req.chat_id))
+        matched_lore = await pctx.db.search_lore(req.query, limit=4) if req.query else []
+        vault_items = await pctx.db.list_media_vault(chat_id=int(req.chat_id), limit=9)
+        raw_traces = await pctx.db.list_turn_traces(limit=10, chat_id=int(req.chat_id))
+        recent_actions = [
+            tr for tr in raw_traces
+            if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
+        ][:4]
+        living_hint = ""
+        living = getattr(pctx.bot, "living", None)
+        if living is not None and hasattr(living, "get_cached_daily_life") and hasattr(living, "format_daily_life_hint"):
+            try:
+                dl = living.get_cached_daily_life()
+                if dl:
+                    living_hint = living.format_daily_life_hint(dl)
+            except Exception:
+                living_hint = ""
+        base_dyn = build_dynamic_context_block(
+            chat=chat,
+            owner_id=int(pctx.settings.owner_id or 0),
+            owner_username=str(pctx.settings.owner_username or ""),
+            sender_id=sender_id,
+            sender_name=sender_name,
+            sender_username=sender_username,
+            summary_row=summary_row,
+            matched_lore=matched_lore,
+            daily_life_hint=living_hint,
+            vault_items=vault_items,
+            recent_actions=recent_actions,
+        )
+        dyn_ctx = (base_dyn + ("\n\n" + s1.rendered_dynamic_block if s1.rendered_dynamic_block else "")).strip()
 
         win_meta = await engine.resolve_sliding_window(
             chat_id=int(req.chat_id),
