@@ -17,6 +17,7 @@ import numpy as np
 
 from .db import Database
 from .llm import LLMClient
+from .telemetry import emit_event
 
 log = logging.getLogger("slavik.vector")
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -63,6 +64,7 @@ class HybridVectorMemory:
     ) -> int:
         """Index a batch of items: {chat_id, thread_id, kind, ref_id, ts, author, text}.
         Each item is stored in vec_index + vec_fts (FTS5) with L2-normalized float16 embedding."""
+        t0_idx = time.monotonic()
         clean: list[dict[str, Any]] = []
         for it in items:
             txt = re.sub(r"\s+", " ", str(it.get("text") or "")).strip()
@@ -141,6 +143,22 @@ class HybridVectorMemory:
                         if vid:
                             saved += 1
                     await self.db.conn.commit()
+        if saved > 0 or len(clean) >= 5:
+            embedded_cnt = sum(1 for b in blobs if b is not None)
+            emit_event(
+                "vector_index",
+                chat_id=int(clean[0]["chat_id"]) if clean else None,
+                ok=True,
+                echo_info=False,
+                data={
+                    "batch": len(clean),
+                    "saved": saved,
+                    "skipped_unchanged": len(skip_upsert),
+                    "embedded": embedded_cnt,
+                    "kinds": sorted({c["kind"] for c in clean}),
+                    "ms": int((time.monotonic() - t0_idx) * 1000),
+                },
+            )
         return saved
 
     async def index_single_message(
@@ -340,7 +358,24 @@ class HybridVectorMemory:
             rrf_scores[vid] = rrf_scores.get(vid, 0.0) + 1.25 / (60.0 + rank)
 
         if not by_id:
-            return {"hits": [], "meta": {"ms": int((time.monotonic() - t0) * 1000), "bm25": 0, "vec": 0, "reranked": False}}
+            ms_zero = int((time.monotonic() - t0) * 1000)
+            emit_event(
+                "vector_search",
+                chat_id=int(chat_id),
+                ok=True,
+                echo_info=False,
+                data={
+                    "query": q[:240],
+                    "kinds": kinds or ["all"],
+                    "thread_id": thread_id,
+                    "bm25": 0,
+                    "vec": 0,
+                    "reranked": False,
+                    "top_hits": [],
+                    "ms": ms_zero,
+                },
+            )
+            return {"hits": [], "meta": {"ms": ms_zero, "bm25": 0, "vec": 0, "reranked": False}}
 
         ranked_ids = sorted(rrf_scores, key=lambda i: rrf_scores[i], reverse=True)[:24]
         candidates = [by_id[i] for i in ranked_ids]
@@ -393,10 +428,37 @@ class HybridVectorMemory:
                 "decision_p": round(decision_probs.get(vid, 0.0), 4) if reranked else None,
             })
 
+        ms_total = int((time.monotonic() - t0) * 1000)
+        emit_event(
+            "vector_search",
+            chat_id=int(chat_id),
+            ok=True,
+            echo_info=False,
+            data={
+                "query": q[:240],
+                "kinds": kinds or ["all"],
+                "thread_id": thread_id,
+                "bm25": len(bm25_rows),
+                "vec": len(vec_rows),
+                "reranked": reranked,
+                "hits_count": len(hits),
+                "top_hits": [
+                    {
+                        "kind": h["kind"],
+                        "ref_id": h["ref_id"],
+                        "cosine": h["cosine"],
+                        "decision_p": h["decision_p"],
+                        "text": str(h["text"] or "")[:100],
+                    }
+                    for h in hits[:6]
+                ],
+                "ms": ms_total,
+            },
+        )
         return {
             "hits": hits,
             "meta": {
-                "ms": int((time.monotonic() - t0) * 1000),
+                "ms": ms_total,
                 "bm25": len(bm25_rows),
                 "vec": len(vec_rows),
                 "reranked": reranked,

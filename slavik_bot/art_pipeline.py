@@ -29,6 +29,7 @@ from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
 from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
+from .telemetry import emit_event
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
@@ -1625,8 +1626,9 @@ class ArtPipeline:
             job.refs_planned = list(ref_sources[:6])
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
+            _nsfw_kw = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
 
-            img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model)
+            img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
 
             # 5. Optional Visual QA + 1 auto-repair
             qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
@@ -1642,7 +1644,7 @@ class ArtPipeline:
                     job.status = "qa_repair"
                     repaired_prompt = f"{prompt}\nImportant fix: {hint}"
                     try:
-                        img_bytes, mime = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model)
+                        img_bytes, mime = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
                         job.qa_verdict = f"REPAIRED ({hint[:60]})"
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
@@ -1773,12 +1775,30 @@ class ArtPipeline:
                     )
             job.status = "done"
             job.finished_at = time.time()
+            art_ms = int((time.monotonic() - t0) * 1000)
+            emit_event(
+                "art_job_result",
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                msg_id=int(reply_to_msg_id or 0),
+                ok=True,
+                ms=art_ms,
+                echo_info=False,
+                data={
+                    "job_id": job.job_id,
+                    "model": img_model,
+                    "refs_count": job.refs_count,
+                    "qa_verdict": job.qa_verdict or "off",
+                    "as_sticker": bool(as_sticker),
+                    "prompt_preview": job.raw_request[:140],
+                },
+            )
             await self.db.log_audit(
                 "art_job",
                 chat_id=job.chat_id,
                 user_id=job.user_id,
                 model=img_model,
-                latency_ms=int((time.monotonic() - t0) * 1000),
+                latency_ms=art_ms,
                 summary=f"[{job.job_id}] refs={job.refs_count} qa={job.qa_verdict or 'off'} | {job.raw_request[:110]}",
             )
         except asyncio.CancelledError:
@@ -1789,7 +1809,24 @@ class ArtPipeline:
             job.status = "failed"
             job.error = str(e)
             job.finished_at = time.time()
+            art_ms = int((time.monotonic() - t0) * 1000)
             log.warning("Background art job %s failed: %s", job.job_id, e)
+            emit_event(
+                "art_job_result",
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                msg_id=int(reply_to_msg_id or 0),
+                ok=False,
+                ms=art_ms,
+                echo_info=True,
+                error=str(e)[:240],
+                data={
+                    "job_id": job.job_id,
+                    "model": job.model,
+                    "refs_count": job.refs_count,
+                    "prompt_preview": job.raw_request[:140],
+                },
+            )
             await self.db.log_audit(
                 "art_job_error", chat_id=job.chat_id, user_id=job.user_id,
                 model=job.model, summary=job.raw_request[:120], error=str(e),
@@ -2139,7 +2176,7 @@ class ArtPipeline:
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
 
-            sheet_bytes, mime = await self.llm.generate_image(sheet_prompt, ref_images=ref_images, model=img_model)
+            sheet_bytes, mime = await self.llm.generate_image(sheet_prompt, ref_images=ref_images, model=img_model, **({"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}))
 
             if not allow_nsfw:
                 if self.media_gate is not None:
@@ -2356,7 +2393,8 @@ class ArtPipeline:
             if av:
                 ref_images.append(av)
         img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
-        img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model)
+        _nsfw_kw_s = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
+        img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw_s)
         if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
             vis_model = (
                 chat.get("vision_model_override")
@@ -2366,7 +2404,7 @@ class ArtPipeline:
             ok, hint = await self.visual_qa_check(img_bytes, mime, prompt, vis_model, allow_nsfw)
             if not ok and hint:
                 try:
-                    img_bytes, mime = await self.llm.generate_image(f"{prompt}\nImportant fix: {hint}", ref_images=ref_images, model=img_model)
+                    img_bytes, mime = await self.llm.generate_image(f"{prompt}\nImportant fix: {hint}", ref_images=ref_images, model=img_model, **_nsfw_kw_s)
                 except Exception:
                     pass
         if not allow_nsfw:

@@ -27,7 +27,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Onest:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="/static/panel/panel.css">
+<link rel="stylesheet" href="/static/panel/panel.css?v=87">
 <style>
 /* ==========================================================================
    Slavik Minimalist Control Surface (v7.0)
@@ -1670,6 +1670,12 @@ dialog.ax-dialog::backdrop {
         <span class="ax-nav-count" id="navJobsCount">0</span>
       </button>
 
+      <div class="ax-nav-group">Аналитика</div>
+      <button type="button" class="ax-nav-item" data-tab="mem_telemetry" onclick="openTab('mem_telemetry',this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+        <span>Телеметрия и Бенчмарк</span>
+      </button>
+
       <div class="ax-nav-group">Память 3.0</div>
       <button type="button" class="ax-nav-item" data-tab="mem_workbench" onclick="openTab('mem_workbench',this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
@@ -2556,6 +2562,7 @@ const TIER_KEYS = ['free', 'plus', 'pro', 'pro10', 'max'];
 const TAB_TITLES = {
   dash: 'Обзор и кэш',
   jobs: 'Арт-задания, REPL и скиллы',
+  mem_telemetry: 'Телеметрия и Бенчмарк Славика',
   mem_workbench: 'Память 3.0 · Recall Workbench',
   mem_participants: 'Память 3.0 · Участники 360°',
   mem_world: 'Память 3.0 · Мир чата и Рефы',
@@ -4233,6 +4240,6 @@ window.addEventListener('hashchange', openTabFromHash);
 openTabFromHash();
 loadAll().catch(() => {});
 </script>
-<script type="module" src="/static/panel/app.js"></script>
+<script type="module" src="/static/panel/app.js?v=87"></script>
 </body>
 </html>

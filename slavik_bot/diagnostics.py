@@ -226,6 +226,15 @@ class DiagnosticsMonitor:
         completion_tokens: int,
         total_ms: int,
         error: str = "",
+        turn_id: str = "",
+        trigger_kind: str = "direct",
+        trigger_text: str = "",
+        final_text: str = "",
+        sent_msg_ids: Optional[list[int]] = None,
+        recall_summary: Optional[dict[str, Any]] = None,
+        decision_score: Optional[float] = None,
+        reasoning_preview: str = "",
+        suppressed_reason: str = "",
     ) -> int:
         return await self.db.save_turn_trace(
             chat_id=chat_id,
@@ -238,6 +247,15 @@ class DiagnosticsMonitor:
             completion_tokens=completion_tokens,
             total_ms=total_ms,
             error=error,
+            turn_id=turn_id,
+            trigger_kind=trigger_kind,
+            trigger_text=trigger_text,
+            final_text=final_text,
+            sent_msg_ids=sent_msg_ids,
+            recall_summary=recall_summary,
+            decision_score=decision_score,
+            reasoning_preview=reasoning_preview,
+            suppressed_reason=suppressed_reason,
         )
 
     def get_health_snapshot(self) -> dict[str, Any]:

@@ -26,6 +26,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .memory import ru_to_lat
 from .memory_engine.engine import _fts_content_terms, _scope_token
+from .telemetry import emit_event
 
 log = logging.getLogger("slavik.ref_engine")
 
@@ -390,9 +391,32 @@ class RefEngine:
                 prio += 10
             matches.append((prio, ent))
         if not matches:
+            emit_event(
+                "ref_entity_resolve",
+                chat_id=int(chat_id),
+                ok=True,
+                echo_info=False,
+                data={"query": query[:160], "prefer_canon": prefer_canon, "matched": False},
+            )
             return None
         matches.sort(key=lambda x: -x[0])
-        return matches[0][1]
+        chosen = matches[0][1]
+        emit_event(
+            "ref_entity_resolve",
+            chat_id=int(chat_id),
+            ok=True,
+            echo_info=False,
+            data={
+                "query": query[:160],
+                "prefer_canon": prefer_canon,
+                "matched": True,
+                "name": chosen.get("name", ""),
+                "slug": chosen.get("slug", ""),
+                "namespace": chosen.get("namespace", ""),
+                "anchor_media_ids": (chosen.get("anchor_media_ids") or [])[:8],
+            },
+        )
+        return chosen
 
     # ==========================================================================
     # 2. Separated Media Indexing (caption_text vs ocr_text ON PIXELS vs visual_desc)
@@ -1551,14 +1575,43 @@ class RefEngine:
                         finally:
                             os.close(out_fd)
 
+        elapsed_s = round(time.monotonic() - t0, 2)
+        caption_traps = [r for r in rejected if r.get("verdict") == "CAPTION_ONLY_TRAP"]
+        emit_event(
+            "ref_deep_search",
+            chat_id=cid,
+            ok=True,
+            echo_info=False,
+            data={
+                "query": q[:160],
+                "on_image_text": on_txt[:160],
+                "media_kind": media_kind,
+                "packs_scanned": [p["short_name"] for p in scanned_packs],
+                "stickers_scanned": len(all_stickers),
+                "photos_checked": len(photo_cands),
+                "finalists": len(finalists),
+                "exact_matches_count": len(exact_matches),
+                "exact_matches": [
+                    {
+                        "label": str(m.get("label") or "")[:80],
+                        "visible_text": str(m.get("visible_text") or "")[:80],
+                        "workspace_path": str(m.get("workspace_path") or ""),
+                    }
+                    for m in exact_matches[:6]
+                ],
+                "caption_traps_caught": len(caption_traps),
+                "rejected_count": len(rejected),
+                "ms": int(elapsed_s * 1000),
+            },
+        )
         return {
             "ok": True,
-            "elapsed_s": round(time.monotonic() - t0, 2),
+            "elapsed_s": elapsed_s,
             "scanned_packs": scanned_packs,
             "stickers_scanned": len(all_stickers),
             "photos_checked": len(photo_cands),
             "exact_matches": exact_matches,
             "rejected": rejected,
-            "caption_traps_caught": [r for r in rejected if r.get("verdict") == "CAPTION_ONLY_TRAP"],
+            "caption_traps_caught": caption_traps,
             "comparison_sheet_path": comparison_ws_path,
         }

@@ -1158,6 +1158,7 @@ class ToolContext:
     replied_to_trigger_in_turn: bool = False
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
+    sent_msg_ids_in_turn: list[int] = field(default_factory=list)
     sent_ack_in_turn: bool = False
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
@@ -4504,6 +4505,12 @@ class ToolExecutor:
         if not sent_id:
             return
         try:
+            sid_i = int(sent_id)
+            if sid_i > 0 and sid_i not in self.ctx.sent_msg_ids_in_turn:
+                self.ctx.sent_msg_ids_in_turn.append(sid_i)
+        except Exception:
+            pass
+        try:
             me = await self.ctx.client.get_me()
             me_id = me.id if me else 0
             me_un = (getattr(me, "username", "") or "") if me else ""
@@ -6438,6 +6445,28 @@ class ToolExecutor:
                 "deleted_ids": verified,
             },
         )
+        if hasattr(c.db, "log_chat_feedback"):
+            for del_mid in verified[:5]:
+                try:
+                    orig_t = (
+                        await c.db.find_turn_by_sent_msg_id(c.chat_id, del_mid)
+                        if hasattr(c.db, "find_turn_by_sent_msg_id")
+                        else None
+                    )
+                    await c.db.log_chat_feedback(
+                        chat_id=c.chat_id,
+                        turn_id=str((orig_t or {}).get("turn_id") or c.turn_id or ""),
+                        trigger_kind=str((orig_t or {}).get("trigger_kind") or c.trigger_kind or ""),
+                        bot_msg_id=int(del_mid),
+                        actor_user_id=int(c.sender_id or 0),
+                        actor_name=str(c.sender_name or ""),
+                        feedback_kind="bot_msg_deleted",
+                        sentiment="negative",
+                        preview=(q_clean or f"deleted #{del_mid}")[:160],
+                        meta={"deleted_by_turn_id": c.turn_id},
+                    )
+                except Exception:
+                    pass
         return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
     async def _do_manage_self_settings(

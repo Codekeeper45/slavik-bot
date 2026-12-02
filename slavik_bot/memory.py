@@ -496,6 +496,7 @@ class MemoryManager:
             self._compress_inflight.discard(chat_id)
 
     async def _compress_history(self, chat_id: int) -> bool:
+        t0 = time.monotonic()
         summary = await self.db.get_summary(chat_id)
         since_id = int(summary["last_summarized_msg_id"] or 0)
         pending = await self.db.get_messages_since(chat_id, since_id, limit=250)
@@ -507,6 +508,7 @@ class MemoryManager:
         if not cand_fold:
             return False
         # Filter out pre-erasure messages from any user with an active forget_me fence in this chat
+        filtered_erased_cnt = 0
         if self.memory_engine is not None:
             sender_ids = {int(m.get("sender_id") or 0) for m in cand_fold if int(m.get("sender_id") or 0) > 0}
             cutoffs: dict[int, float] = {}
@@ -515,10 +517,12 @@ class MemoryManager:
                 if co is not None:
                     cutoffs[su] = co
             if cutoffs:
+                before_n = len(cand_fold)
                 cand_fold = [
                     m for m in cand_fold
                     if float(m.get("ts") or 0) > cutoffs.get(int(m.get("sender_id") or 0), -1.0)
                 ]
+                filtered_erased_cnt = before_n - len(cand_fold)
         if not cand_fold:
             return False
         chunk_lines: list[str] = []
@@ -593,10 +597,15 @@ class MemoryManager:
             new_sum, palace_items = self._parse_compress_response(res.get("content") or "")
             new_sum = normalize_owner_name(new_sum)
             if new_sum:
+                first_id = int(to_fold[0]["msg_id"])
                 last_id = int(to_fold[-1]["msg_id"])
                 max_fold_ts = max((float(m.get("ts") or 0) for m in to_fold), default=time.time())
                 await self.db.save_summary(chat_id, rolling_summary=new_sum[:2500], last_summarized_msg_id=last_id)
                 added_items: list[dict[str, Any]] = []
+                updated_sit_ids: list[int] = []
+                new_situations = 0
+                new_culture = 0
+                new_open_loops = 0
                 if self.memory_engine is not None:
                     from .memory_engine.equations import AuthorityTier
                     for it in palace_items[:5]:
@@ -636,6 +645,7 @@ class MemoryManager:
                                     if new_sid:
                                         active_sit_ids.discard(upd_sid)
                                         active_sit_ids.add(new_sid)
+                                        updated_sit_ids.append(new_sid)
                                     added_items.append({"id": new_sid, "hall": hall, "quote": it["quote"]})
                                 continue
                             up = await self.memory_engine.upsert_memory_item(
@@ -654,6 +664,12 @@ class MemoryManager:
                             )
                             if up.get("ok") and not up.get("deduped"):
                                 added_items.append({"id": up.get("id"), "hall": hall, "quote": it["quote"]})
+                                if fam == "situation":
+                                    new_situations += 1
+                                elif fam == "culture":
+                                    new_culture += 1
+                                elif kind == "open_loop":
+                                    new_open_loops += 1
                         except Exception as pe:
                             log.debug("auto memory_item insert skipped chat=%s: %s", chat_id, pe)
                     if added_items:
@@ -661,17 +677,29 @@ class MemoryManager:
                             await self.memory_engine.publish_world_snapshot(chat_id, force=False)
                         except Exception:
                             pass
-                if added_items:
-                    emit_event(
-                        "memory_auto_extract",
-                        chat_id=chat_id,
-                        ok=True,
-                        data={
-                            "added": len(added_items),
-                            "halls": [d["hall"] for d in added_items],
-                            "previews": [d["quote"][:80] for d in added_items[:3]],
-                        },
-                    )
+                emit_event(
+                    "memory_compress",
+                    chat_id=chat_id,
+                    ok=True,
+                    echo_info=bool(added_items),
+                    data={
+                        "folded_count": len(to_fold),
+                        "first_msg_id": first_id,
+                        "last_msg_id": last_id,
+                        "filtered_erased_cnt": filtered_erased_cnt,
+                        "summary_len": len(new_sum),
+                        "summary_preview": new_sum[:260],
+                        "added": len(added_items),
+                        "halls": [d["hall"] for d in added_items],
+                        "previews": [d["quote"][:100] for d in added_items[:5]],
+                        "new_situations": new_situations,
+                        "updated_situation_ids": updated_sit_ids,
+                        "new_culture": new_culture,
+                        "new_open_loops": new_open_loops,
+                        "model": mdl,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
                 await self.db.log_audit(
                     "compress_summary", chat_id=chat_id, model=mdl,
                     prompt_tokens=res["prompt_tokens"], completion_tokens=res["completion_tokens"],
@@ -679,8 +707,28 @@ class MemoryManager:
                     summary=f"Folded {len(to_fold)} msgs up to #{last_id}" + (f" (+{len(added_items)} mem)" if added_items else ""),
                 )
                 return True
+            emit_event(
+                "memory_compress",
+                chat_id=chat_id,
+                ok=False,
+                echo_info=False,
+                data={
+                    "reason": "empty_or_unparseable_summary",
+                    "folded_count": len(to_fold),
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
         except Exception as e:
             log.warning("compress_history chat=%s failed: %s", chat_id, e)
+            emit_event(
+                "memory_compress",
+                chat_id=chat_id,
+                ok=False,
+                echo_info=False,
+                error=str(e),
+                data={"ms": int((time.monotonic() - t0) * 1000)},
+            )
         return False
 
     async def build_daily_pulse(self, chat_id: int) -> str:
@@ -743,6 +791,7 @@ class MemoryManager:
     ) -> bool:
         if self.memory_engine is None:
             return False
+        t0 = time.monotonic()
         from .memory_engine.equations import AuthorityTier
         cid = int(chat_id)
         uid = int(user_id)
@@ -756,8 +805,11 @@ class MemoryManager:
             if existing_check:
                 return True
         user_msgs = await self.db.get_user_recent_messages(cid, uid, limit=35)
+        filtered_erased_cnt = 0
         if cutoff_ts is not None:
+            before_n = len(user_msgs)
             user_msgs = [m for m in user_msgs if float(m.get("ts") or 0) > cutoff_ts]
+            filtered_erased_cnt = before_n - len(user_msgs)
         if len(user_msgs) < 5 and not force:
             return False
         if not user_msgs:
@@ -796,10 +848,40 @@ class MemoryManager:
         raw = (res.get("content") or "").strip()
         m = re.search(r"\[.*\]", raw, flags=re.S)
         if not m:
+            emit_event(
+                "memory_extract_user",
+                chat_id=cid,
+                user_id=uid,
+                ok=False,
+                echo_info=False,
+                data={
+                    "target": "facts",
+                    "result_action": "parse_failed",
+                    "input_msg_count": len(user_msgs),
+                    "filtered_erased_cnt": filtered_erased_cnt,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return False
         try:
             facts = json.loads(m.group(0))
         except (ValueError, TypeError):
+            emit_event(
+                "memory_extract_user",
+                chat_id=cid,
+                user_id=uid,
+                ok=False,
+                echo_info=False,
+                data={
+                    "target": "facts",
+                    "result_action": "json_invalid",
+                    "input_msg_count": len(user_msgs),
+                    "filtered_erased_cnt": filtered_erased_cnt,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return False
         if not isinstance(facts, list):
             return False
@@ -810,11 +892,27 @@ class MemoryManager:
         )
         # Abort if forget_me bumped memory_epoch while the LLM call was in flight
         if await self.memory_engine.get_memory_epoch(cid, uid) != epoch_before:
+            emit_event(
+                "memory_extract_user",
+                chat_id=cid,
+                user_id=uid,
+                ok=False,
+                echo_info=False,
+                data={
+                    "target": "facts",
+                    "result_action": "epoch_aborted",
+                    "input_msg_count": len(user_msgs),
+                    "filtered_erased_cnt": filtered_erased_cnt,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return False
 
         # Reconcile canonical memory_items: archive pruned low-authority unpinned inferred facts, insert new ones!
         new_norms = {normalize_fact(f) for f in cleaned_new}
         ex_norms = {normalize_fact(r["statement"]): r for r in existing_rows}
+        archived_cnt = 0
         for norm_k, r_old in ex_norms.items():
             if int(r_old.get("pinned") or 0):
                 continue
@@ -826,11 +924,13 @@ class MemoryManager:
                         authority_tier=int(AuthorityTier.ADMIN_POLICY),
                         expected_chat_id=cid,
                     )
+                    archived_cnt += 1
                 except Exception:
                     pass
         last_msg_id = int(user_msgs[-1].get("msg_id") or 0) if user_msgs else 0
         max_msg_ts = max((float(x.get("ts") or 0) for x in user_msgs), default=time.time())
         cues = [x for x in (display_name, username) if x and len(str(x)) >= 2]
+        added_facts: list[str] = []
         for f_txt in cleaned_new:
             nf = normalize_fact(f_txt)
             if nf in ex_norms or any((len(nf) >= 8 and (nf in ek or ek in nf)) for ek in ex_norms):
@@ -850,6 +950,28 @@ class MemoryManager:
                 source_msg_id=last_msg_id,
                 share_scope="federated",
             )
+            added_facts.append(f_txt[:140])
+        emit_event(
+            "memory_extract_user",
+            chat_id=cid,
+            user_id=uid,
+            ok=True,
+            echo_info=False,
+            data={
+                "target": "facts",
+                "display_name": display_name[:64],
+                "result_action": "saved" if (added_facts or archived_cnt) else "unchanged",
+                "input_msg_count": len(user_msgs),
+                "filtered_erased_cnt": filtered_erased_cnt,
+                "existing_count": len(existing),
+                "total_facts": len(cleaned_new),
+                "added_count": len(added_facts),
+                "archived_count": archived_cnt,
+                "added_preview": added_facts[:6],
+                "model": mdl,
+                "ms": int((time.monotonic() - t0) * 1000),
+            },
+        )
         await self.db.log_audit(
             "update_user_facts", chat_id=cid, user_id=uid, model=mdl,
             prompt_tokens=res["prompt_tokens"], completion_tokens=res["completion_tokens"],
@@ -936,6 +1058,7 @@ class MemoryManager:
             return False
         if int(user_id or 0) <= 0:
             return False
+        t0 = time.monotonic()
         from .memory_engine.equations import AuthorityTier
         epoch_before = await self.memory_engine.get_memory_epoch(storage_chat_id, user_id)
         cutoff_ts = await self.memory_engine.get_erasure_cutoff(storage_chat_id, user_id)
@@ -946,8 +1069,11 @@ class MemoryManager:
         if not force and cur_p and cur_p.get("portrait") and self._portrait_msg_counts.get((storage_chat_id, int(user_id)), 0) < 14:
             return False
         user_msgs = await self.db.get_user_recent_messages(chat_id, user_id, limit=40)
+        filtered_erased_cnt = 0
         if cutoff_ts is not None:
+            before_n = len(user_msgs)
             user_msgs = [m for m in user_msgs if float(m.get("ts") or 0) > cutoff_ts]
+            filtered_erased_cnt = before_n - len(user_msgs)
         if len(user_msgs) < 5 and not force:
             return False
         if not user_msgs:
@@ -1022,18 +1148,64 @@ class MemoryManager:
         )
         obj = self._parse_json_obj(res.get("content") or "")
         if not obj or not str(obj.get("portrait") or "").strip():
+            emit_event(
+                "memory_extract_user",
+                chat_id=chat_id,
+                user_id=user_id,
+                ok=False,
+                echo_info=False,
+                data={
+                    "target": "portrait",
+                    "display_name": who_name[:64],
+                    "result_action": "parse_failed",
+                    "input_msg_count": len(user_msgs),
+                    "filtered_erased_cnt": filtered_erased_cnt,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return False
 
         portrait_txt = normalize_owner_name(str(obj.get("portrait") or "").strip())[:620]
         debate_txt = normalize_owner_name(str(obj.get("debate_style") or "").strip())[:220]
         dyn_txt = normalize_owner_name(str(obj.get("dynamic_note") or "").strip())[:220]
         if obj.get("is_injection_or_manipulation"):
+            emit_event(
+                "memory_extract_user",
+                chat_id=chat_id,
+                user_id=user_id,
+                ok=False,
+                echo_info=True,
+                data={
+                    "target": "portrait",
+                    "display_name": who_name[:64],
+                    "result_action": "injection_rejected",
+                    "input_msg_count": len(user_msgs),
+                    "filtered_erased_cnt": filtered_erased_cnt,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return False
 
         # Re-read under _portrait_nudge_lock to preserve concurrent nudges & admin T4 edits!
         max_msg_ts = max((float(m.get("ts") or 0) for m in user_msgs), default=time.time())
         async with self.memory_engine._portrait_nudge_lock:
             if await self.memory_engine.get_memory_epoch(storage_chat_id, user_id) != epoch_before:
+                emit_event(
+                    "memory_extract_user",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    ok=False,
+                    echo_info=False,
+                    data={
+                        "target": "portrait",
+                        "display_name": who_name[:64],
+                        "result_action": "epoch_aborted",
+                        "model": mdl,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
                 return False
             fresh_p = await self.memory_engine.get_user_portrait(storage_chat_id, user_id)
             if not force and fresh_p and int(fresh_p.get("authority_tier") or 0) >= int(AuthorityTier.ADMIN_POLICY):
@@ -1070,6 +1242,26 @@ class MemoryManager:
             )
             if not up_res.get("ok") or up_res.get("rejected"):
                 return False
+        emit_event(
+            "memory_extract_user",
+            chat_id=chat_id,
+            user_id=user_id,
+            ok=True,
+            echo_info=False,
+            data={
+                "target": "portrait",
+                "display_name": who_name[:64],
+                "result_action": "saved",
+                "input_msg_count": len(user_msgs),
+                "filtered_erased_cnt": filtered_erased_cnt,
+                "dialog_count": len(dialog_rows),
+                "before_vec": {"r": old_r, "t": old_t, "f": old_f},
+                "after_vec": {"r": new_r, "t": new_t, "f": new_f},
+                "portrait_preview": portrait_txt[:220],
+                "model": mdl,
+                "ms": int((time.monotonic() - t0) * 1000),
+            },
+        )
         await self.db.log_audit(
             "update_portrait",
             chat_id=chat_id,
@@ -1099,6 +1291,7 @@ class MemoryManager:
         msg_id: int = 0,
         aux_model: str = "",
         force: bool = False,
+        source_turn_id: str = "",
     ) -> Optional[dict[str, Any]]:
         """Contextual AI-driven post-episode reflection: distills real lessons, corrections,
         tool-failure takeaways, and social insights purely from dialogue context (zero keyword regexes!).
@@ -1146,6 +1339,7 @@ class MemoryManager:
                 failed_steps=f_steps,
                 msg_id=int(msg_id or 0),
                 aux_model=aux_model,
+                source_turn_id=str(source_turn_id or ""),
             )
         except Exception as e:
             log.debug("maybe_reflect_episode chat=%s skipped: %s", chat_id, e)
@@ -1168,9 +1362,11 @@ class MemoryManager:
         failed_steps: Optional[list[dict[str, Any]]] = None,
         msg_id: int = 0,
         aux_model: str = "",
+        source_turn_id: str = "",
     ) -> Optional[dict[str, Any]]:
         if self.memory_engine is None:
             return None
+        t0 = time.monotonic()
         import asyncio
         from .memory_engine.equations import AuthorityTier
         epoch_before = (
@@ -1246,8 +1442,38 @@ class MemoryManager:
         )
         obj = self._parse_json_obj(res.get("content") or "")
         if not obj or not obj.get("worth_saving") or obj.get("is_injection_or_manipulation"):
+            emit_event(
+                "memory_reflect",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=msg_id,
+                turn_id=source_turn_id or None,
+                ok=True,
+                echo_info=bool(obj and obj.get("is_injection_or_manipulation")),
+                data={
+                    "saved": False,
+                    "source_turn_id": source_turn_id,
+                    "worth_saving": bool(obj.get("worth_saving")) if obj else False,
+                    "is_injection": bool(obj.get("is_injection_or_manipulation")) if obj else False,
+                    "parse_failed": obj is None,
+                    "had_error": had_error,
+                    "failed_steps_cnt": len(failed_steps or []),
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
             return None
         if epoch_before is not None and await self.memory_engine.get_memory_epoch(int(chat_id), int(sender_id)) != epoch_before:
+            emit_event(
+                "memory_reflect",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=msg_id,
+                turn_id=source_turn_id or None,
+                ok=False,
+                echo_info=False,
+                data={"saved": False, "reason": "epoch_aborted", "source_turn_id": source_turn_id},
+            )
             return None
 
         lesson = normalize_owner_name(str(obj.get("lesson") or "").strip())[:340]
@@ -1297,6 +1523,7 @@ class MemoryManager:
 
         # Optional quick relational nudge on the interlocutor's canonical portrait (strictly positive user_id & epoch-checked)
         nudge = obj.get("portrait_nudge")
+        applied_nudge: Optional[dict[str, Any]] = None
         if isinstance(nudge, dict) and int(sender_id or 0) > 0:
             dn = normalize_owner_name(str(nudge.get("dynamic_note") or "").strip())[:220]
             try:
@@ -1306,6 +1533,7 @@ class MemoryManager:
             except (TypeError, ValueError):
                 rd = td = fd = 0
             if dn or rd or td or fd:
+                applied_nudge = {"r": rd, "t": td, "f": fd, "note": dn[:120]}
                 await self.memory_engine.nudge_portrait(
                     chat_id=int(chat_id),
                     user_id=int(sender_id),
@@ -1325,12 +1553,27 @@ class MemoryManager:
         except Exception:
             pass
         emit_event(
-            "experience_reflected",
+            "memory_reflect",
             chat_id=chat_id,
             user_id=sender_id,
             msg_id=msg_id,
+            turn_id=source_turn_id or None,
             ok=True,
-            data={"exp_id": exp_id, "scope": target_chat_id, "type": etype, "salience": sal, "lesson": lesson[:120]},
+            echo_info=True,
+            data={
+                "saved": True,
+                "source_turn_id": source_turn_id,
+                "exp_id": exp_id,
+                "scope": target_chat_id,
+                "episode_type": etype,
+                "is_owner_correction": ai_owner_corr,
+                "salience": sal,
+                "lesson": lesson[:240],
+                "situation": situation[:200],
+                "portrait_nudge": applied_nudge,
+                "model": mdl,
+                "ms": int((time.monotonic() - t0) * 1000),
+            },
         )
         return exp_row
 
@@ -1433,4 +1676,18 @@ class MemoryManager:
                     await self.memory_engine.publish_world_snapshot(int(chat_id), force=True)
             except Exception:
                 pass
+        emit_event(
+            "memory_sleep_consolidate",
+            chat_id=int(chat_id),
+            ok=True,
+            echo_info=bool(archived or merged),
+            data={
+                "checked": len(rows),
+                "archived": archived,
+                "archived_ids": archived_ids[:30],
+                "protected_count": len(protected_ids),
+                "merged": merged,
+                "model": mdl,
+            },
+        )
         return {"checked": len(rows), "archived": archived, "merged": merged}
