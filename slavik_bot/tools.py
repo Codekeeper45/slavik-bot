@@ -315,15 +315,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "find_chat_references",
             "description": (
-                "КОГДА: нужны чистые визуальные рефы персонажей/мемов/стикеров ИЗ ЭТОГО ЧАТА и его стикерпаков (по всей истории + транслит). "
-                "Для 2+ персонажей ищи КАЖДОГО отдельно через queries=['Имя1','Имя2'] (не склеивай в одну строку!). "
-                "По умолчанию возвращает только оригиналы участников (без своих старых генераций Славика) + описание, что реально на картинке."
+                "КОГДА: нужны чистые визуальные рефы ИЗ ЭТОГО ЧАТА и стикерпаков по имени И по внешности (вся история + транслит). "
+                "Для 2+ персонажей ищи каждого отдельно через queries=['Имя1','Имя2']; передай appearance (внешность с вики/чата) и verify_canon=true, "
+                "чтобы глазами отличить КАНОН от фанарта/пародии/AU. По умолчанию исключает свои старые генерации Славика."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Имя одного персонажа/мема или описание рефа."},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 отдельных запросов (по 1 на каждого персонажа) в параллель."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 отдельных запросов (по 1 на персонажа) в параллель."},
+                    "appearance": {"type": "string", "description": "Ключевая внешность персонажа (одежда, волосы, цвета, вид) — ищет по внешности и отличает канон от фанарта."},
+                    "verify_canon": {"type": "boolean", "description": "true = проверить топ-кандидатов глазами на контакт-листе и пометить КАНОН vs ФАНАРТ/ПАРОДИЯ.", "default": False},
                     "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск по фото и пакам)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
                     "sender": {"type": "string"},
@@ -976,11 +978,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: найти безопасные картинки/мемы/фото/рефы в интернете (прямые URL для web_inspect_image / send_web_image / generate_art(ref_urls)).",
+            "description": (
+                "КОГДА: найти каноничные референсы на Fandom Wiki / Wiki.gg / Wikipedia (prefer_canon=true -> сразу достаёт портрет инфобокса, галерею прямых URL и описание внешности!) "
+                "или безопасные веб-картинки/мемы для web_inspect_image / send_web_image / generate_art(ref_urls)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "prefer_canon": {"type": "boolean", "description": "true = искать каноничный портрет и внешность на Fandom Wiki / Wiki.gg / Wikipedia.", "default": False},
                     "max_results": {"type": "integer"},
                 },
                 "required": ["query"],
@@ -1056,7 +1062,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "КОГДА: прочитать 1 вики-страницу (*.fandom.com через MediaWiki API) или прямой URL с авто-фолбэком на Tavily; для обычных статей предпочитай web_extract.",
+            "description": "КОГДА: прочитать вики-страницу (*.fandom.com / *.wiki.gg / Wikipedia -> текст + прямые URL каноничных портретов!) или прямой URL.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -1644,7 +1650,9 @@ class ToolExecutor:
             "response_time": data.get("response_time"),
         }
 
-    async def _do_web_image_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
+    async def _do_web_image_search(
+        self, query: str, max_results: int = 6, *, prefer_canon: bool = False
+    ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
             return {"error": "Пустой запрос для поиска картинок."}
@@ -1660,10 +1668,65 @@ class ToolExecutor:
                 pass
             return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason}). Откажи коротко в своём стиле."}
         lim = max(1, min(8, int(max_results or 6)))
-        data = await self._do_web_search(q, topic="general", max_results=lim, search_depth="basic", include_images=True)
-        if data.get("error"):
+        q_low = q.lower()
+        want_wiki = bool(prefer_canon or any(k in q_low for k in ("fandom", "wiki", "вики", "фандом", "канон", "canon")))
+
+        if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
+            data, wiki_data = await asyncio.gather(
+                self._do_web_search(q, topic="general", max_results=lim, search_depth="basic", include_images=True),
+                self._do_web_search(f"{q} fandom wiki", topic="general", max_results=4, search_depth="basic", include_images=False),
+                return_exceptions=True,
+            )
+            if isinstance(data, BaseException):
+                data = {"error": str(data)}
+            if isinstance(wiki_data, BaseException):
+                wiki_data = {}
+        else:
+            data = await self._do_web_search(q, topic="general", max_results=lim, search_depth="basic", include_images=True)
+            wiki_data = {}
+
+        if isinstance(data, dict) and data.get("error") and not (isinstance(wiki_data, dict) and wiki_data.get("results")):
             return data
-        return {"query": q, "images": (data.get("images") or [])[:lim]}
+
+        # Extract official Fandom / Wiki.gg / Wikipedia canon infobox portraits & gallery URLs from any matched wiki page!
+        wiki_urls: list[tuple[str, str]] = []
+        seen_wu: set[str] = set()
+        for src_d in (wiki_data, data):
+            if not isinstance(src_d, dict):
+                continue
+            for res_it in (src_d.get("results") or []):
+                ru = str((res_it or {}).get("url") or "").strip()
+                if ru and ru not in seen_wu and self._parse_mediawiki_url(ru):
+                    seen_wu.add(ru)
+                    wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
+                    if len(wiki_urls) >= 2:
+                        break
+            if len(wiki_urls) >= 2:
+                break
+
+        canon_wiki_pages: list[dict[str, Any]] = []
+        if wiki_urls:
+            mw_res = await asyncio.gather(
+                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls),
+                return_exceptions=True,
+            )
+            for (wu, snip), mr in zip(wiki_urls, mw_res):
+                if isinstance(mr, dict) and (mr.get("main_image") or mr.get("gallery_images")):
+                    if not mr.get("appearance_hint") and snip:
+                        mr["appearance_hint"] = snip
+                    canon_wiki_pages.append(mr)
+
+        out_res: dict[str, Any] = {
+            "query": q,
+            "images": ((data.get("images") or []) if isinstance(data, dict) else [])[:lim],
+        }
+        if canon_wiki_pages:
+            out_res["canon_wiki_pages"] = canon_wiki_pages
+            out_res["hint"] = (
+                "Найдены КАНОНИЧНЫЕ страницы Fandom/Wiki! Сначала используй main_image / gallery_images из canon_wiki_pages "
+                "(прямые официальные URL для web_inspect_image и generate_art(ref_urls)) и сверяй внешность по appearance_hint."
+            )
+        return out_res
 
     async def _fetch_and_verify_web_image(
         self, url: str, *, context_hint: str = ""
@@ -1877,51 +1940,223 @@ class ToolExecutor:
             "saved": saved_info,
         }
 
+    _WIKI_SKIP_IMG_RE = re.compile(
+        r"(?:пиктограмм|pictogram|icon|logo|wordmark|badge|arrow|stub|flag|commons|edit|pencil|button|placeholder|avatar_default|discord|youtube|telegram|vk_|twitter)",
+        re.I,
+    )
+    _WIKI_BOOST_IMG_RE = re.compile(
+        r"(?:portrait|infobox|мирн|kolobok|колобок|render|full|canon|канон|sprite|stand|main|character|mailwoman|profile|model)",
+        re.I,
+    )
+
     @staticmethod
-    def _build_fandom_api_url(url: str) -> Optional[str]:
-        """Rewrite *.fandom.com[/lang]/wiki/<Page> to MediaWiki api.php?action=parse (avoids Cloudflare 403)."""
-        from urllib.parse import quote, unquote, urlparse
+    def _parse_mediawiki_url(url: str) -> Optional[tuple[str, str]]:
+        """Parse *.fandom.com, *.wiki.gg, *.wikipedia.org, *.miraheze.org /wiki/<Page> -> (api_base, page_title)."""
+        from urllib.parse import unquote, urlparse
 
         try:
             pu = urlparse(str(url or "").strip())
         except Exception:
             return None
         host = (pu.hostname or "").lower()
-        if not host.endswith(".fandom.com") or "/wiki/" not in pu.path:
+        is_mw = (
+            host.endswith(".fandom.com")
+            or host.endswith(".wiki.gg")
+            or host.endswith(".wikipedia.org")
+            or host.endswith(".miraheze.org")
+        )
+        if not is_mw or "/wiki/" not in pu.path:
             return None
         prefix, page_raw = pu.path.split("/wiki/", 1)
-        page = unquote(page_raw).strip("/")
+        page = unquote(page_raw).split("#", 1)[0].strip("/")
         if not page:
             return None
-        base = f"{pu.scheme or 'https'}://{host}{prefix.rstrip('/')}"
-        return f"{base}/api.php?action=parse&page={quote(page, safe='')}&prop=text|images&format=json&redirects=1"
+        if host.endswith(".wikipedia.org"):
+            api_base = f"{pu.scheme or 'https'}://{host}/w"
+        else:
+            api_base = f"{pu.scheme or 'https'}://{host}{prefix.rstrip('/')}"
+        return api_base, page
+
+    @classmethod
+    def _build_fandom_api_url(cls, url: str) -> Optional[str]:
+        """Rewrite *.fandom.com / *.wiki.gg / *.wikipedia.org /wiki/<Page> to MediaWiki api.php?action=parse."""
+        from urllib.parse import quote
+
+        parsed = cls._parse_mediawiki_url(url)
+        if not parsed:
+            return None
+        api_base, page = parsed
+        return f"{api_base}/api.php?action=parse&page={quote(page, safe='')}&prop=text|images&format=json&redirects=1"
+
+    async def _fetch_mediawiki_canon_images(
+        self, url: str, *, max_images: int = 8, include_extract: bool = False
+    ) -> dict[str, Any]:
+        """Extract direct downloadable canon infobox portrait + gallery image URLs from ANY Fandom/Wiki.gg/Wikipedia page."""
+        from urllib.parse import urlencode
+
+        parsed = self._parse_mediawiki_url(url)
+        if not parsed:
+            return {}
+        api_base, page = parsed
+        out: dict[str, Any] = {
+            "page_url": url,
+            "title": page.replace("_", " "),
+            "appearance_hint": "",
+            "main_image": None,
+            "gallery_images": [],
+        }
+        try:
+            props = "pageimages|images|extracts" if include_extract else "pageimages|images"
+            params: dict[str, Any] = {
+                "action": "query",
+                "titles": page,
+                "prop": props,
+                "piprop": "original|thumbnail",
+                "pithumbsize": 1024,
+                "imlimit": 24,
+                "redirects": 1,
+                "format": "json",
+            }
+            if include_extract:
+                params["exintro"] = 1
+                params["explaintext"] = 1
+                params["exchars"] = 520
+            q_url = f"{api_base}/api.php?{urlencode(params)}"
+            r1 = await safe_get(q_url, max_bytes=1_500_000, timeout=12.0)
+            if r1.status_code != 200:
+                return {}
+            j1 = json.loads(r1.text())
+            pages = list(((j1.get("query") or {}).get("pages") or {}).values()) if isinstance(j1, dict) else []
+            if not pages or not isinstance(pages[0], dict) or pages[0].get("missing") is not None:
+                return {}
+            pg = pages[0]
+            out["title"] = str(pg.get("title") or out["title"])
+            if include_extract and pg.get("extract"):
+                out["appearance_hint"] = re.sub(r"\s+", " ", str(pg.get("extract") or "")).strip()[:480]
+
+            seen_urls: set[str] = set()
+            orig = pg.get("original") or pg.get("thumbnail") or {}
+            if isinstance(orig, dict) and str(orig.get("source") or "").startswith(("http://", "https://")):
+                src_u = str(orig["source"]).strip()
+                bad_u, _ = is_unsafe_web_query_or_url(src_u)
+                if not bad_u:
+                    seen_urls.add(src_u)
+                    out["main_image"] = {
+                        "name": src_u.rsplit("/", 1)[-1].split("?", 1)[0][:80],
+                        "url": src_u,
+                        "width": int(orig.get("width") or 0),
+                        "height": int(orig.get("height") or 0),
+                    }
+
+            cand_files: list[str] = []
+            for im in (pg.get("images") or []):
+                ft = str((im or {}).get("title") or "").strip()
+                if not ft:
+                    continue
+                low_ft = ft.lower()
+                if low_ft.endswith((".svg", ".ogg", ".mp3", ".mp4", ".webm", ".pdf", ".gif")):
+                    continue
+                if self._WIKI_SKIP_IMG_RE.search(low_ft):
+                    continue
+                cand_files.append(ft)
+            # Put portrait/canon-named files first before batch-resolving imageinfo!
+            cand_files.sort(key=lambda s: (0 if self._WIKI_BOOST_IMG_RE.search(s) else 1, len(s)))
+            cand_files = cand_files[:12]
+
+            if cand_files:
+                ii_url = f"{api_base}/api.php?" + urlencode({
+                    "action": "query",
+                    "titles": "|".join(cand_files),
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime",
+                    "format": "json",
+                })
+                r2 = await safe_get(ii_url, max_bytes=1_500_000, timeout=12.0)
+                if r2.status_code == 200:
+                    j2 = json.loads(r2.text())
+                    g_items: list[dict[str, Any]] = []
+                    for fpg in (((j2.get("query") or {}).get("pages") or {}).values() if isinstance(j2, dict) else []):
+                        if not isinstance(fpg, dict):
+                            continue
+                        inf_list = fpg.get("imageinfo") or []
+                        if not inf_list or not isinstance(inf_list[0], dict):
+                            continue
+                        inf = inf_list[0]
+                        iu = str(inf.get("url") or "").strip()
+                        imime = str(inf.get("mime") or "").lower()
+                        iw = int(inf.get("width") or 0)
+                        ih = int(inf.get("height") or 0)
+                        if not iu.startswith(("http://", "https://")) or iu in seen_urls:
+                            continue
+                        if not imime.startswith("image/") or "svg" in imime:
+                            continue
+                        if (iw and iw < 90) or (ih and ih < 90):
+                            continue
+                        bad_i, _ = is_unsafe_web_query_or_url(iu)
+                        if bad_i:
+                            continue
+                        seen_urls.add(iu)
+                        fname = str(fpg.get("title") or "").split(":", 1)[-1][:80]
+                        g_items.append({"name": fname, "url": iu, "width": iw, "height": ih})
+                    g_items.sort(
+                        key=lambda x: (
+                            0 if self._WIKI_BOOST_IMG_RE.search(x["name"]) else 1,
+                            -(int(x["width"]) * int(x["height"])),
+                        )
+                    )
+                    out["gallery_images"] = g_items[: max(1, int(max_images))]
+            return out if (out["main_image"] or out["gallery_images"]) else {}
+        except SSRFError:
+            return {}
+        except Exception as e:
+            log.debug("MediaWiki canon image fetch skipped for %s: %s", url[:80], e)
+            return {}
 
     async def _do_fetch_url(self, url: str, *, _allow_tavily_fallback: bool = True) -> str:
         """SSRF-safe smart fetch:
-        1) Auto-rewrites *.fandom.com/.../wiki/<Page> to MediaWiki api.php (zero 403s!).
+        1) Auto-rewrites *.fandom.com / *.wiki.gg / *.wikipedia.org /wiki/<Page> to MediaWiki api.php
+           AND resolves direct downloadable canon infobox + gallery image URLs!
         2) Direct SSRF-guarded HTTP GET (2 MB cap).
         3) Auto-falls back to Tavily Extract on 403/429/503/Cloudflare/empty SPA pages."""
         u = str(url or "").strip()
         if not u:
             raise ValueError("Пустой URL")
 
-        # 1. Fandom MediaWiki API smart bypass
+        # 1. Fandom / Wiki.gg / Wikipedia MediaWiki API smart bypass + direct canon image URLs
         mw_url = self._build_fandom_api_url(u)
         if mw_url:
             try:
-                rm = await safe_get(mw_url, max_bytes=2_000_000, timeout=18.0)
-                if rm.status_code == 200:
+                rm, wiki_imgs = await asyncio.gather(
+                    safe_get(mw_url, max_bytes=2_000_000, timeout=18.0),
+                    self._fetch_mediawiki_canon_images(u, max_images=8, include_extract=False),
+                    return_exceptions=True,
+                )
+                if isinstance(rm, SSRFError):
+                    raise rm
+                if not isinstance(rm, BaseException) and rm.status_code == 200:
                     j = json.loads(rm.text())
                     parse_obj = j.get("parse") if isinstance(j, dict) else None
                     if isinstance(parse_obj, dict):
                         raw_html = ((parse_obj.get("text") or {}).get("*") or "")
                         title = str(parse_obj.get("title") or "")
-                        imgs = [str(im) for im in (parse_obj.get("images") or [])[:10]]
-                        body_txt = html_to_text(raw_html, limit=5600)
-                        if body_txt:
-                            hdr = f"[Fandom Wiki API: {title}]\n" if title else "[Fandom Wiki API]\n"
-                            tail = ("\nИзображения на странице: " + ", ".join(imgs)) if imgs else ""
-                            return (hdr + body_txt + tail)[:6200]
+                        body_txt = html_to_text(raw_html, limit=4800)
+                        img_lines: list[str] = []
+                        if isinstance(wiki_imgs, dict) and wiki_imgs:
+                            mi = wiki_imgs.get("main_image")
+                            if isinstance(mi, dict) and mi.get("url"):
+                                dims = f" ({mi['width']}x{mi['height']})" if mi.get("width") else ""
+                                img_lines.append(f"★ КАНОНИЧНЫЙ ПОРТРЕТ (инфобокс){dims}: {mi['url']}")
+                            for gi in (wiki_imgs.get("gallery_images") or [])[:6]:
+                                dims = f" ({gi['width']}x{gi['height']})" if gi.get("width") else ""
+                                img_lines.append(f"• {gi['name']}{dims}: {gi['url']}")
+                        if not img_lines:
+                            imgs = [str(im) for im in (parse_obj.get("images") or [])[:10]]
+                            if imgs:
+                                img_lines.append("Изображения на странице: " + ", ".join(imgs))
+                        if body_txt or img_lines:
+                            hdr = f"[Wiki API: {title}]\n" if title else "[Wiki API]\n"
+                            tail = ("\n\nКАНОНИЧНЫЕ ИЗОБРАЖЕНИЯ СО СТРАНИЦЫ (прямые URL для web_inspect_image / generate_art(ref_urls)):\n" + "\n".join(img_lines)) if img_lines else ""
+                            return (hdr + body_txt + tail)[:6500]
             except SSRFError:
                 raise
             except Exception as e:
@@ -6976,6 +7211,8 @@ class ToolExecutor:
                 if not q_ref and q_list:
                     q_ref = q_list[0]
                 on_img_txt = str(args.get("on_image_text") or "").strip()
+                app_ref = str(args.get("appearance") or "").strip()
+                v_canon = bool(args.get("verify_canon", False))
                 prec = str(args.get("precision") or "strict").strip().lower()
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
@@ -7007,6 +7244,7 @@ class ToolExecutor:
                             c.client, c.chat_id, sub_q,
                             sender_hint=snd_f, media_kind=mk_f, limit=per_lim, download=False,
                             min_prob=0.35, include_self_generated=inc_self,
+                            appearance=app_ref, verify_canon=v_canon,
                         )
                         return sub_q, e_lines, sub_hits
 
@@ -7122,7 +7360,7 @@ class ToolExecutor:
 
                 hits = await c.art.find_chat_visual_refs(
                     c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False,
-                    min_prob=0.35, include_self_generated=inc_self,
+                    min_prob=0.35, include_self_generated=inc_self, appearance=app_ref, verify_canon=v_canon,
                 )
                 if args.get("topic_ids"):
                     thits = await self._do_chat_search(
@@ -8128,17 +8366,39 @@ class ToolExecutor:
                 return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено (осталось поисков в ходе: {rem_ws})."
 
             if name == "web_image_search":
-                data = await self._do_web_image_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 6))
+                data = await self._do_web_image_search(
+                    str(args.get("query") or ""),
+                    max_results=int(args.get("max_results") or 6),
+                    prefer_canon=bool(args.get("prefer_canon", False)),
+                )
                 if data.get("error"):
                     return data["error"]
+                wiki_pages = data.get("canon_wiki_pages") or []
                 imgs = data.get("images") or []
-                if not imgs:
-                    return "Безопасных картинок по этому запросу не найдено."
-                lines = [
-                    f"{i}. URL: {im['url']}\n   Название: {im['title'] or '—'}\n   Описание: {im['description'] or '—'}"
-                    for i, im in enumerate(imgs, 1)
-                ]
-                return wrap_untrusted("найденные картинки в интернете", "\n".join(lines))
+                if not wiki_pages and not imgs:
+                    return "Безопасных картинок и канонов по этому запросу не найдено."
+                lines: list[str] = []
+                if wiki_pages:
+                    lines.append("=== ★ КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI (высший приоритет — оригиналы канона!) ===")
+                    for wp in wiki_pages:
+                        lines.append(f"• Страница: {wp.get('title') or 'Wiki'} ({wp.get('page_url') or ''})")
+                        if wp.get("appearance_hint"):
+                            lines.append(f"  Контекст/внешность: {wp['appearance_hint']}")
+                        mi = wp.get("main_image")
+                        if isinstance(mi, dict) and mi.get("url"):
+                            dims = f" ({mi['width']}x{mi['height']})" if mi.get("width") else ""
+                            lines.append(f"  ★ КАНОНИЧНЫЙ ПОРТРЕТ{dims}: {mi['url']}")
+                        for gi in (wp.get("gallery_images") or [])[:5]:
+                            dims = f" ({gi['width']}x{gi['height']})" if gi.get("width") else ""
+                            lines.append(f"  - {gi['name']}{dims}: {gi['url']}")
+                if imgs:
+                    if lines:
+                        lines.append("\n=== ОБЫЧНЫЕ КАРТИНКИ ИЗ СЕТИ (проверяй на фанарт/мем через web_inspect_image!) ===")
+                    for i, im in enumerate(imgs, 1):
+                        lines.append(
+                            f"{i}. URL: {im['url']}\n   Название: {im['title'] or '—'}\n   Описание: {im['description'] or '—'}"
+                        )
+                return wrap_untrusted("найденные картинки и каноны Fandom/Wiki в интернете", "\n".join(lines))
 
             if name == "pinterest_search":
                 q_pin = str(args.get("query") or "").strip()

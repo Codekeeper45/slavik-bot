@@ -345,3 +345,183 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
         assert "[depicts:" in final_img_prompt and "почтальона" in final_img_prompt
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_6_mediawiki_canon_image_extractor_and_fetch_url(tmp_path: Path, monkeypatch):
+    import json
+    from slavik_bot import tools as tools_mod
+
+    db, settings, cid, _, _, _ = await _setup_db_with_refs(tmp_path)
+    try:
+        chat = await db.get_chat(cid)
+        ctx = ToolContext(
+            client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(), sender=SimpleNamespace(), art=SimpleNamespace(), fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=1, sender_id=1000000001, sender_name="Owner", is_owner_verified=True,
+        )
+        ex = ToolExecutor(ctx)
+
+        assert ex._parse_mediawiki_url("https://toster.fandom.com/ru/wiki/Gemma") == (
+            "https://toster.fandom.com/ru", "Gemma"
+        )
+        assert ex._parse_mediawiki_url("https://terraria.wiki.gg/wiki/Guide") == (
+            "https://terraria.wiki.gg", "Guide"
+        )
+        assert ex._parse_mediawiki_url("https://en.wikipedia.org/wiki/Frieren") == (
+            "https://en.wikipedia.org/w", "Frieren"
+        )
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self.status_code = 200
+                self._txt = json.dumps(payload, ensure_ascii=False)
+
+            def text(self):
+                return self._txt
+
+        async def _fake_safe_get(url: str, **kw):
+            if "action=parse" in url:
+                return _FakeResp({
+                    "parse": {
+                        "title": "Gemma",
+                        "text": {"*": "<p>Гемма — персонаж НейроМафии, девушка в темно-синей форме почтальона.</p>"},
+                        "images": ["GemmaMailwoman.png", "Пиктограмма-Алиса.png"],
+                    }
+                })
+            if "prop=pageimages" in url:
+                return _FakeResp({
+                    "query": {
+                        "pages": {
+                            "193": {
+                                "title": "Gemma",
+                                "extract": "Гемма — девушка-почтальон в тёмно-синем кителе и фуражке.",
+                                "original": {
+                                    "source": "https://static.wikia.nocookie.net/toster/images/5/50/Gemma_canon.png",
+                                    "width": 320, "height": 540,
+                                },
+                                "images": [
+                                    {"title": "Файл:GemmaMailwoman.png"},
+                                    {"title": "Файл:Пиктограмма-Алиса.png"},
+                                    {"title": "Файл:TinyIcon.svg"},
+                                ],
+                            }
+                        }
+                    }
+                })
+            if "prop=imageinfo" in url:
+                return _FakeResp({
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "title": "Файл:GemmaMailwoman.png",
+                                "imageinfo": [{
+                                    "url": "https://static.wikia.nocookie.net/toster/images/4/44/GemmaMailwoman.png",
+                                    "width": 234, "height": 350, "mime": "image/png",
+                                }],
+                            },
+                            "2": {
+                                "title": "Файл:SmallBadge.png",
+                                "imageinfo": [{
+                                    "url": "https://static.wikia.nocookie.net/toster/images/tiny.png",
+                                    "width": 32, "height": 32, "mime": "image/png",
+                                }],
+                            },
+                        }
+                    }
+                })
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(tools_mod, "safe_get", _fake_safe_get)
+        out = await ex._do_fetch_url("https://toster.fandom.com/ru/wiki/Gemma")
+        assert "★ КАНОНИЧНЫЙ ПОРТРЕТ (инфобокс) (320x540): https://static.wikia.nocookie.net/toster/images/5/50/Gemma_canon.png" in out
+        assert "GemmaMailwoman.png (234x350): https://static.wikia.nocookie.net/toster/images/4/44/GemmaMailwoman.png" in out
+        assert "SmallBadge.png" not in out
+        assert "Пиктограмма" not in out
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_7_web_image_search_prefer_canon_returns_fandom_wiki_block(tmp_path: Path, monkeypatch):
+    db, settings, cid, _, _, _ = await _setup_db_with_refs(tmp_path)
+    try:
+        chat = await db.get_chat(cid)
+        ctx = ToolContext(
+            client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(), sender=SimpleNamespace(), art=SimpleNamespace(), fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=1, sender_id=1000000001, sender_name="Owner", is_owner_verified=True,
+        )
+        ex = ToolExecutor(ctx)
+
+        async def _fake_web_search(q, **kw):
+            if "fandom wiki" in q:
+                return {
+                    "results": [{"title": "Mistral | Тостер Лики", "url": "https://toster.fandom.com/ru/wiki/Mistral", "snippet": "Мистраль — жёлтый колобок-маскот"}],
+                    "images": [],
+                }
+            return {
+                "results": [],
+                "images": [{"url": "https://example.com/random_fanart.jpg", "title": "Fanart", "description": "art"}],
+            }
+
+        async def _fake_mw_canon(url, **kw):
+            return {
+                "page_url": url,
+                "title": "Mistral",
+                "appearance_hint": "Мистраль — каноничный колобок с градиентом",
+                "main_image": {"name": "MistralKolobok.png", "url": "https://static.wikia.nocookie.net/toster/images/1/14/MistralKolobok.png", "width": 300, "height": 300},
+                "gallery_images": [{"name": "MistralPortrait.png", "url": "https://static.wikia.nocookie.net/toster/images/m/MistralPortrait.png", "width": 400, "height": 500}],
+            }
+
+        monkeypatch.setattr(ex, "_do_web_search", _fake_web_search)
+        monkeypatch.setattr(ex, "_fetch_mediawiki_canon_images", _fake_mw_canon)
+        out = await ex.execute("web_image_search", {"query": "Мистраль НейроМафия", "prefer_canon": True})
+        assert "КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI" in out
+        assert "MistralKolobok.png" in out
+        assert "MistralPortrait.png" in out
+        assert "ОБЫЧНЫЕ КАРТИНКИ ИЗ СЕТИ" in out
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_8_find_chat_visual_refs_appearance_search_and_canon_vs_fanart_judge(tmp_path: Path):
+    db, settings, cid, gemma_vid, _, _ = await _setup_db_with_refs(tmp_path)
+    try:
+        # Add an Among Us parody photo mentioning Gemma AND an unlabeled canon portrait with NO name in title!
+        vdir = tmp_path / "vault"
+        au_p = vdir / "gemma_au.png"
+        au_p.write_bytes(_tiny_png_bytes((220, 30, 30)))
+        au_vid = await db.save_media_item(
+            chat_id=cid, source_msg_id=741500, media_kind="photo",
+            title="Гемма в Among Us", tags="фото, мем", note="",
+            vision_desc="Красный космонавт Among Us с подписью Гемма",
+            file_path=str(au_p), mime_type="image/png", added_by=555,
+            source_kind="auto_photo", sender_name="Мемер",
+        )
+
+        # Fake Vision judge: classifies tile matching Gemma postwoman as EXACT_MATCH (CANON) and Among Us as FANART_OR_GENDERBEND!
+        async def _fake_vision(img_bytes, **kw):
+            return (
+                '[{"tile": 1, "verdict": "FANART_OR_GENDERBEND", "visible_text": "", "style_note": "Among Us мем-пародия, не канон", "reason": "parody"}, '
+                '{"tile": 2, "verdict": "EXACT_MATCH", "visible_text": "Gemma", "style_note": "Чистый канон: девушка-почтальон в темно-синем кителе и фуражке", "reason": "canon"}]'
+            )
+
+        llm_stub = SimpleNamespace(settings=settings, vision_describe=_fake_vision)
+        art = ArtPipeline(settings=settings, db=db, llm=llm_stub, sender=SimpleNamespace())
+
+        # Search by APPEARANCE + verify_canon=True -> canon postwoman MUST be ranked #1 ABOVE parody!
+        res = await art.find_chat_visual_refs(
+            None, cid, "Гемма",
+            appearance="девушка в темно-синей форме почтальона с фуражкой",
+            limit=4, download=False, verify_canon=True,
+        )
+        assert len(res) >= 2
+        assert res[0]["canon_verdict"] == "EXACT_MATCH"
+        assert "[✅ КАНОН/ОРИГИНАЛ]" in res[0]["label"]
+        assert any(r.get("canon_verdict") == "FANART_OR_GENDERBEND" and "ФАНАРТ/AU/ПАРОДИЯ" in r["label"] for r in res)
+    finally:
+        await db.close()
