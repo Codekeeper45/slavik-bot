@@ -259,8 +259,9 @@ async def test_v78_burst_sender_snappy_typing_and_gif_mp4_upload(tmp_path: Path)
     ex._record_bot_media = AsyncMock()
     res = await ex._sandbox_rpc("send_file", {"path": "/workspace/chat_race.mp4", "caption": "Гонка", "as_gif": True})
     assert res["ok"] is True and res["sent_msg_id"] == 303
-    assert captured_kw.get("nosound_video") is True
+    assert captured_kw.get("nosound_video") is False
     assert captured_kw.get("supports_streaming") is True
+    assert any(type(a).__name__ == "DocumentAttributeAnimated" for a in (captured_kw.get("attributes") or []))
     assert captured_kw.get("action") == "video"
 
     # 3. Upgraded chat_leader_race_gif.md skill recipe uses PIL + ffmpeg smooth interpolation + as_gif=True

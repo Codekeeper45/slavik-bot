@@ -873,7 +873,7 @@ class AntiBanSender:
         attributes: Optional[list] = None,
         allow_tg_links: bool = True,
         thread_id: int = 0,
-        nosound_video: bool = False,
+        nosound_video: Optional[bool] = None,
         supports_streaming: bool = False,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
@@ -899,8 +899,8 @@ class AntiBanSender:
                 kw = dict(caption=caption, reply_to=rt, voice_note=voice_note, parse_mode=cap_pm)
                 if attributes is not None:
                     kw["attributes"] = attributes
-                if nosound_video:
-                    kw["nosound_video"] = True
+                if nosound_video is not None:
+                    kw["nosound_video"] = bool(nosound_video)
                 if supports_streaming:
                     kw["supports_streaming"] = True
                 return await client.send_file(chat_id, file_obj, **kw)

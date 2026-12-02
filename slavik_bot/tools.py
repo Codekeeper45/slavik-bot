@@ -3044,8 +3044,9 @@ class ToolExecutor:
         if anim_meta and int(anim_meta.get("frames_extracted") or 0) > 1:
             anim_note = (
                 f" Это контакт-лист из {anim_meta['frames_extracted']} ключевых кадров видео/GIF слева направо "
-                "(начало → середина → финал). Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров "
-                "на каждом кадре и заметные перестановки."
+                "(начало → середина → финал). Тёмные верхние полосы с подписями «КАДР 1/3 · ...», «КАДР 2/3 · ...», «КАДР 3/3 · ...» — "
+                "это наша служебная разметка контакт-листа, НЕ часть самого видео/GIF (не упоминай их как элементы видео!). "
+                "Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров на каждом кадре и заметные перестановки."
             )
         q = (base_q + anim_note + chart_precision) if base_q else (
             "Подробно и точно опиши изображение: что изображено, люди/персонажи, весь видимый текст." + anim_note + chart_precision
@@ -4889,8 +4890,11 @@ class ToolExecutor:
                     "thread_id": c.thread_id,
                 }
                 if is_gif_video:
-                    _send_kw["nosound_video"] = True
+                    # In Telethon, nosound_video=True PREVENTS Telegram from treating silent MP4 as a GIF!
+                    # Passing nosound_video=False + DocumentAttributeAnimated() delivers a true auto-looping inline GIF.
+                    _send_kw["nosound_video"] = False
                     _send_kw["supports_streaming"] = True
+                    _send_kw["attributes"] = [DocumentAttributeAnimated()]
                 sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
             except Exception as send_err:
                 err_sig = f"{type(send_err).__name__}: {send_err}".lower()
