@@ -2199,8 +2199,8 @@ class SlavikUserbot:
         lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces = await asyncio.gather(
             self.db.search_lore(trigger_text + " " + " ".join(hist_lines[-6:]), limit=4, chat_id=chat_id),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
-            self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id) if recall_query.strip() else _empty_list(),
-            self.db.list_chat_media_only(chat_id, limit=10),
+            self.db.search_media_vault(recall_query[:260], limit=6, chat_id=chat_id, exclude_generated=True) if recall_query.strip() else _empty_list(),
+            self.db.list_chat_media_only(chat_id, limit=10, exclude_generated=True),
             self.games.get_active(chat_id),
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
         )

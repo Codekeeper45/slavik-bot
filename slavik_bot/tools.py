@@ -42,7 +42,7 @@ from telethon.tl.types import (
 from .art_pipeline import ArtPipeline
 from .burst_sender import AntiBanSender, PartialSendError, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from .config import Settings
-from .db import Database
+from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .harness import (
     BeforeToolRegistry,
     ToolOutcome,
@@ -262,20 +262,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: нарисовать/перерисовать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP). Запускается в фоне (1 за ход). "
-                "ПЕРЕД вызовом проверь незнакомых персонажей через find_chat_references / web_search + pinterest и передай ref_media_ids/ref_msg_ids/ref_urls; для участников чата — participant_names."
+                "КОГДА: нарисовать/отредактировать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP). Фон (1/ход). "
+                "РЕФЫ: для новой сцены ищи ЧИСТЫЕ оригиналы/каноны (2+ персонажа → find_chat_references(queries=['Имя1','Имя2']) или web_search+pinterest по отдельности), "
+                "НЕ бери свой прошлый сюжетный арт как реф новой сцены (свой арт бери ТОЛЬКО при edit_mode=true для его правки!). "
+                "Всегда читай, что на рефе (при сомнении — chat_inspect_image/web_inspect_image), и в ref_notes чётко пиши, что брать с рефа, а какой фон/сюжет игнорировать."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Детальный визуальный промпт: сцена, персонажи, стиль, композиция."},
+                    "prompt": {"type": "string", "description": "Детальный визуальный промпт: новая уникальная сцена, персонажи, стиль, композиция."},
                     "as_sticker": {"type": "boolean", "description": "true ВСЕГДА, если просят СТИКЕР.", "default": False},
                     "sticker_emoji": {"type": "string", "description": "Эмодзи стикера ('😎')."},
                     "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Имена/@username участников для реальных аватарок."},
                     "include_sender_avatar": {"type": "boolean", "description": "Взять аватар автора запроса."},
-                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id с фото/стикерами-рефами (или правка картинки)."},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id из Медиа-сейфа (НЕ путать с #msg_id!)."},
+                    "ref_msg_ids": {"type": "array", "items": {"type": "integer"}, "description": "#msg_id с фото/стикерами-рефами (или базовой картинкой при edit_mode=true)."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id оригинала из Медиа-сейфа (НЕ путать с #msg_id!)."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}, "description": "До 2 проверенных URL картинок (напр. i.pinimg.com)."},
+                    "ref_notes": {"type": "string", "description": "Точная инструкция: какого персонажа и какие детали брать с каждого рефа, а что игнорировать (или что править)."},
+                    "edit_mode": {"type": "boolean", "description": "true = правка/доработка существующей картинки (вкл. свой арт по реплаю); false = новая сцена.", "default": False},
                 },
                 "required": ["prompt"],
             },
@@ -287,7 +291,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "generate_sticker_set",
             "description": (
                 "КОГДА: просят набор/сет из 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). "
-                "Собери рефы заранее (find_chat_references / web_search + pinterest → ref_urls). custom_pack_title='' по умолчанию."
+                "Собери чистые оригинальные рефы заранее (find_chat_references / web_search + pinterest → ref_urls), без прошлых сюжетных артов. custom_pack_title='' по умолчанию."
             ),
             "parameters": {
                 "type": "object",
@@ -311,13 +315,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "find_chat_references",
             "description": (
-                "КОГДА: нужен визуальный реф персонажа/мема/стикера ИЗ ЭТОГО ЧАТА и его стикерпаков перед артом или ответом (особенно по локальным именам или надписи на картинке on_image_text). "
-                "Возвращает ref_media_ids / ref_msg_ids и сохраняет файлы в /workspace/found_refs/."
+                "КОГДА: нужны чистые визуальные рефы персонажей/мемов/стикеров ИЗ ЭТОГО ЧАТА и его стикерпаков (по всей истории + транслит). "
+                "Для 2+ персонажей ищи КАЖДОГО отдельно через queries=['Имя1','Имя2'] (не склеивай в одну строку!). "
+                "По умолчанию возвращает только оригиналы участников (без своих старых генераций Славика) + описание, что реально на картинке."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Имя персонажа/мема или описание рефа."},
+                    "query": {"type": "string", "description": "Имя одного персонажа/мема или описание рефа."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 отдельных запросов (по 1 на каждого персонажа) в параллель."},
                     "on_image_text": {"type": "string", "description": "Текст прямо на картинке/стикере (OCR-поиск по фото и пакам)."},
                     "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
                     "sender": {"type": "string"},
@@ -325,6 +331,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "pack_names": {"type": "array", "items": {"type": "string"}, "description": "short_name стикерпаков (опц.)."},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "prefer_canon": {"type": "boolean", "description": "true = официальный канон вместо локального чат-образа.", "default": False},
+                    "include_self_generated": {"type": "boolean", "description": "true ТОЛЬКО если нужно найти свой прошлый арт для правки.", "default": False},
                     "limit": {"type": "integer", "default": 6},
                 },
                 "required": ["query"],
@@ -1090,6 +1097,7 @@ class ToolContext:
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
+    self_art_ref_nudged: bool = False
     art_jobs_spawned_in_turn: int = 0
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
@@ -6719,19 +6727,25 @@ class ToolExecutor:
                             "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
                         )
                 media_ids: list[int] = []
+                media_items_by_id: dict[int, dict[str, Any]] = {}
                 for x in (args.get("ref_media_ids") or [])[:3]:
-                    if str(x).isdigit() and await self._get_visible_media(int(x)):
-                        media_ids.append(int(x))
+                    if str(x).isdigit():
+                        m_it = await self._get_visible_media(int(x))
+                        if m_it:
+                            media_ids.append(int(x))
+                            media_items_by_id[int(x)] = m_it
                 ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
                 ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:3]
+                ref_notes = str(args.get("ref_notes") or "").strip()[:500]
+                edit_mode_arg = bool(args.get("edit_mode", False))
 
                 # v4.1+: Auto-carry replied photo/sticker on edit/addition requests ("добавь еще рофина и нурса", "используй авы")
                 trig_low = (c.trigger_text or "").lower()
                 is_edit_reply = bool(
                     c.reply_to_id
                     and not ref_msg_ids_clean
-                    and re.search(r"(?:добав|убер|передел|перерис|измен|дорис|поменя|ав[ыуой]|реф|сюда|туда|ещ[её]|с\s+ним|с\s+ней|к\s+ним)", trig_low)
+                    and re.search(r"(?:добав|убер|передел|перерис|измен|дорис|поменя|поправ|исправ|ав[ыуой]|реф|сюда|туда|ещ[её]|с\s+ним|с\s+ней|к\s+ним)", trig_low)
                 )
                 if is_edit_reply:
                     try:
@@ -6740,6 +6754,47 @@ class ToolExecutor:
                             ref_msg_ids_clean.append(int(c.reply_to_id))
                     except Exception:
                         pass
+
+                eff_edit_mode = bool(
+                    edit_mode_arg
+                    or is_edit_reply
+                    or (c.reply_to_id and int(c.reply_to_id) in ref_msg_ids_clean)
+                )
+
+                # Smart self-art ref guard (NEVER blocks real editing!):
+                # If this is a NEW scene (not edit_mode and not replying to that art) and Slavik grabbed one of his
+                # own past generated scenes as a reference, nudge ONCE (0 quota spent) showing WHAT is actually on that
+                # old image so he picks clean original character canons (or explicitly confirms with edit_mode/ref_notes).
+                if not eff_edit_mode and not c.self_art_ref_nudged and (media_ids or ref_msg_ids_clean):
+                    self_gen_hits: list[str] = []
+                    for mid_v in media_ids:
+                        it_v = media_items_by_id.get(mid_v)
+                        if it_v and is_bot_generated_media_item(it_v, bot_name=c.settings.bot_name):
+                            v_desc = re.sub(r"\s+", " ", str(it_v.get("vision_desc") or it_v.get("title") or "")).strip()[:160]
+                            self_gen_hits.append(f"сейф#{mid_v} («{v_desc}»)")
+                    for rmid in ref_msg_ids_clean:
+                        try:
+                            mr_c = await c.db.get_message_by_id(c.chat_id, int(rmid))
+                            if mr_c and is_bot_generated_message(mr_c):
+                                m_desc = re.sub(r"\s+", " ", str(mr_c.get("media_desc") or mr_c.get("text") or "")).strip()[:160]
+                                self_gen_hits.append(f"сообщ.#{rmid} («{m_desc}»)")
+                        except Exception:
+                            pass
+                    if self_gen_hits:
+                        c.self_art_ref_nudged = True
+                        emit_event(
+                            "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
+                            turn_id=c.turn_id, ok=False,
+                            data={"gate": "self_art_ref_check", "tool": "generate_art", "refs": self_gen_hits[:3]},
+                        )
+                        return (
+                            "СТОП — ПРОВЕРКА РЕФЕРЕНСОВ (квота НЕ списана): ты передал СВОЮ ЖЕ прошлую генерацию как реф для новой сцены: "
+                            + "; ".join(self_gen_hits[:3]) + "!\n"
+                            "Если взять свой прошлый сюжетный арт рефом в новую сцену, генератор скопирует старый фон/композицию и исказит персонажей.\n"
+                            "• Для НОВОЙ сцены: найди ЧИСТЫЕ оригинальные образы/каноны КАЖДОГО персонажа отдельно через `find_chat_references(queries=['Персонаж1', 'Персонаж2'])` "
+                            "или `pinterest`/`web_image_search` (+ проверь описание/глазами), и передай их + явный `ref_notes` (что именно брать с каждого рефа, а какой фон отбросить)!\n"
+                            "• Если же ты ОСОЗНАННО хочешь отредактировать именно тот прошлый арт — вызови `generate_art` повторно с `edit_mode=true` и точным `ref_notes`."
+                        )
 
                 # v4.1+: Auto-extract explicitly named chat members from user's original trigger_text + prompt
                 # (catches stretched nicks like Muuuuuuurs, Unicode fonts like 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, even if LLM forgot participant_names!)
@@ -6828,6 +6883,8 @@ class ToolExecutor:
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
                     thread_id=int(c.thread_id or 0),
+                    ref_notes=ref_notes,
+                    edit_mode=eff_edit_mode,
                 )
                 c.art_jobs_spawned_in_turn += 1
                 refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
@@ -6908,12 +6965,79 @@ class ToolExecutor:
 
             if name == "find_chat_references":
                 q_ref = str(args.get("query") or "").strip()
+                raw_qs = args.get("queries") if isinstance(args.get("queries"), list) else []
+                q_list: list[str] = []
+                for rq in raw_qs[:4]:
+                    qs_i = str(rq or "").strip()
+                    if qs_i and qs_i not in q_list:
+                        q_list.append(qs_i)
+                if q_ref and not q_list:
+                    q_list = [q_ref]
+                if not q_ref and q_list:
+                    q_ref = q_list[0]
                 on_img_txt = str(args.get("on_image_text") or "").strip()
                 prec = str(args.get("precision") or "strict").strip().lower()
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
                 lim_f = max(1, min(8, int(args.get("limit") or 6)))
+                inc_self = bool(args.get("include_self_generated", False))
                 exp_packs = [str(p).strip() for p in (args.get("pack_names") or []) if str(p).strip()] if isinstance(args.get("pack_names"), list) else []
+
+                # Multi-entity parallel path: when 2+ separate character queries are given (e.g. queries=["Мистраль", "Гемма"]),
+                # run independent high-precision searches in parallel so characters never drown each other out!
+                if len(q_list) >= 2 and not (on_img_txt or exp_packs or mk_f == "sticker"):
+                    per_lim = max(2, min(5, lim_f))
+
+                    async def _search_one_entity(sub_q: str) -> tuple[str, list[str], list[dict[str, Any]]]:
+                        e_lines: list[str] = []
+                        if c.ref_engine is not None:
+                            try:
+                                ent_s = await c.ref_engine.resolve_visual_entity(
+                                    c.chat_id, sub_q, prefer_canon=bool(args.get("prefer_canon", False))
+                                )
+                                if ent_s:
+                                    e_lines.append(
+                                        f"★ VISUAL ENTITY [{ent_s['namespace']}] «{ent_s['name']}»: "
+                                        f"anchor_media_ids={ent_s['anchor_media_ids']} | must_have: {ent_s['must_have'] or '—'} | "
+                                        f"НЕ ПУТАТЬ: {ent_s['not_to_confuse_with'] or '—'}"
+                                    )
+                            except Exception:
+                                pass
+                        sub_hits = await c.art.find_chat_visual_refs(
+                            c.client, c.chat_id, sub_q,
+                            sender_hint=snd_f, media_kind=mk_f, limit=per_lim, download=False,
+                            min_prob=0.35, include_self_generated=inc_self,
+                        )
+                        return sub_q, e_lines, sub_hits
+
+                    multi_res = await asyncio.gather(*(_search_one_entity(sq) for sq in q_list), return_exceptions=True)
+                    sections: list[str] = []
+                    total_hits = 0
+                    for r_item in multi_res:
+                        if isinstance(r_item, BaseException):
+                            continue
+                        sq, e_lines, sub_hits = r_item
+                        sec = [f"=== Рефы для «{sq}» ==="]
+                        sec.extend(e_lines)
+                        if sub_hits:
+                            total_hits += len(sub_hits)
+                            for h in sub_hits:
+                                id_tag = (
+                                    f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!)"
+                                    if h["source"] == "vault"
+                                    else f"ref_msg_ids=[{h['msg_id']}]"
+                                )
+                                sec.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
+                        else:
+                            sec.append("  (Чистых оригинальных рефов в чате не найдено — проверь chat_search или web_image_search/pinterest!)")
+                        sections.append("\n".join(sec))
+                    if not total_hits and not any("VISUAL ENTITY" in s for s in sections):
+                        return f"Чистых оригинальных референсов в этом чате по запросам {q_list} не найдено — попробуй chat_search или pinterest/web_image_search."
+                    sections.append(
+                        "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» у каждого рефа с задачей (если описание пустое/сомнительное — осмотри chat_inspect_image). "
+                        "В generate_art обязательно укажи в ref_notes, какого персонажа и какие детали брать с каждого рефа, а какой фон/сюжет отбросить."
+                    )
+                    return wrap_untrusted("найденные оригинальные визуальные референсы этого чата (по каждому персонажу)", "\n\n".join(sections))
 
                 # 1. Ref Engine: Visual Entity Registry + Deep One-Call Multi-Pack & Photo Pixel Search
                 ent_lines: list[str] = []
@@ -6997,7 +7121,8 @@ class ToolExecutor:
                         log.warning("RefEngine deep_visual_search failed (fallback to visual refs): %s", re_e)
 
                 hits = await c.art.find_chat_visual_refs(
-                    c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False, min_prob=0.35
+                    c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False,
+                    min_prob=0.35, include_self_generated=inc_self,
                 )
                 if args.get("topic_ids"):
                     thits = await self._do_chat_search(
@@ -7006,17 +7131,19 @@ class ToolExecutor:
                     )
                     seen_m = {int(h.get("msg_id") or 0) for h in hits if h.get("source") != "vault"}
                     for th in thits:
+                        if not inc_self and (th.get("is_bot") or str(th.get("sender") or "").strip().lower() in ("славик", "slavik")):
+                            continue
                         if th.get("media_type") and int(th["msg_id"]) not in seen_m:
                             seen_m.add(int(th["msg_id"]))
                             hits.append({
                                 "source": "chat_topic",
                                 "msg_id": int(th["msg_id"]),
                                 "kind": th["media_type"],
-                                "label": f"[{th.get('topic_title') or 'раздел'}] {th.get('sender')}: {(th.get('text') or '')[:90]}",
+                                "label": f"[{th.get('topic_title') or 'раздел'}] ОРИГИНАЛ от {th.get('sender')}: {(th.get('text') or '')[:120]}",
                                 "prob": 0.75,
                             })
                 if not hits and not ent_lines:
-                    return f"Визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
+                    return f"Чистых визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = list(ent_lines)
                 for h in hits:
                     id_tag = (
@@ -7025,6 +7152,10 @@ class ToolExecutor:
                         else f"ref_msg_ids=[{h['msg_id']}]"
                     )
                     lines.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
+                lines.append(
+                    "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» с задачей (если описание пустое/сомнительное — осмотри chat_inspect_image). "
+                    "В generate_art обязательно укажи в ref_notes, что именно брать с рефа, а какой старый фон/сюжет игнорировать."
+                )
                 return wrap_untrusted("найденные визуальные референсы этого чата", "\n".join(lines))
 
             # 3. MEDIA VAULT & FANDOM & STICKERS
@@ -7044,7 +7175,9 @@ class ToolExecutor:
                 if not items:
                     return "Медиа-сейф пока пуст или по запросу ничего не найдено."
                 return "\n".join(
-                    f"• id={x['id']} [{x['media_kind']}] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
+                    f"• id={x['id']} [{x['media_kind']}"
+                    + (" | ⚠️ СВОЯ ГЕНЕРАЦИЯ — только для правки" if is_bot_generated_media_item(x, bot_name=c.settings.bot_name) else "")
+                    + f"] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
                     for x in items
                 )
 
@@ -7713,7 +7846,7 @@ class ToolExecutor:
                     return json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False)
                 if lane == "lore":
                     lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id)
-                    media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id)
+                    media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id, exclude_generated=True)
                     return json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str)
                 s1 = await c.memory_engine.recall_system1(
                     chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id,

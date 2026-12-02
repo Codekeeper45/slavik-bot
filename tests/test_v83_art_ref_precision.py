@@ -1,0 +1,347 @@
+"""v8.3 Visual reference precision, rich ref context, ref_notes & edit-safe self-art awareness tests:
+1. db.search_media_vault & search_media_messages_for_chat: Cyrillic->Latin translit, full history (no 120-item cutoff),
+   and exclude_generated / exclude_bot filtering.
+2. ArtPipeline.find_chat_visual_refs: prioritizes query-matched historical originals over 130 newer photos,
+   excludes Slavik's own past generated scenes by default, and includes rich "ЧТО НА КАРТИНКЕ:" context;
+   include_self_generated=True surfaces past arts clearly tagged for editing.
+3. find_chat_references(queries=["Мистраль", "Гемма"]): parallel per-character search with grouped output.
+4. generate_art smart guard: nudges ONCE (0 quota) if accidentally using own past art in a NEW scene,
+   while ALLOWING real edits of Slavik's own images via edit_mode=True or direct reply!
+5. ArtPipeline._run_job + run_prompt_master: feeds real visual descriptions of attached refs + ref_notes into
+   Prompt Master AND ATTACHED REFERENCE MAP (NEW SCENE vs EDIT MODE).
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from PIL import Image
+
+from slavik_bot.art_pipeline import ArtPipeline
+from slavik_bot.config import Settings
+from slavik_bot.db import Database, is_bot_generated_media_item
+from slavik_bot.tools import ToolContext, ToolExecutor
+
+
+def _tiny_png_bytes(color=(40, 120, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def _setup_db_with_refs(tmp_path: Path):
+    settings = Settings(
+        telegram_api_id=12345,
+        telegram_api_hash="hash",
+        owner_id=1000000001,
+        opencode_go_api_key="",  # exercise deterministic translit lexical path
+        db_path=tmp_path / "v83.db",
+    )
+    db = Database(settings.db_path)
+    await db.connect()
+    cid = -1001000001504
+    await db.upsert_chat(cid, title="Toster Test", chat_type="supergroup")
+    await db.update_chat(cid, enabled=1, allow_art=1, allow_stickers=1, allow_nsfw=1)
+
+    vdir = tmp_path / "vault"
+    vdir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Older canonical original sticker for Gemma (should NOT be truncated by 130 newer items!)
+    gemma_p = vdir / "gemma_orig.png"
+    gemma_p.write_bytes(_tiny_png_bytes((20, 60, 140)))
+    gemma_vid = await db.save_media_item(
+        chat_id=cid,
+        source_msg_id=737556,
+        media_kind="sticker",
+        title="Стикер (юлия)",
+        tags="стикер, юлия",
+        note="",
+        vision_desc="Девушка в темно-синей форме почтальона с фуражкой и бейджиком Gemma",
+        file_path=str(gemma_p),
+        mime_type="image/png",
+        added_by=111,
+        source_kind="auto_sticker",
+        sender_name="юлия",
+    )
+
+    # 2. Original Mistral photo
+    mistral_p = vdir / "mistral_orig.png"
+    mistral_p.write_bytes(_tiny_png_bytes((200, 110, 20)))
+    mistral_vid = await db.save_media_item(
+        chat_id=cid,
+        source_msg_id=739369,
+        media_kind="photo",
+        title="FOLLOW THE DAMN TRAIN MISTRAL",
+        tags="фото, Бородатый Агент",
+        note="",
+        vision_desc="Оранжевый персонаж в тёмной кепке с подписью Мистраль",
+        file_path=str(mistral_p),
+        mime_type="image/png",
+        added_by=222,
+        source_kind="auto_photo",
+        sender_name="Бородатый Агент",
+    )
+
+    # 3. 130 newer unrelated filler photos (to prove old canonical Gemma #1 is NOT cut off!)
+    filler_p = vdir / "filler.png"
+    filler_p.write_bytes(_tiny_png_bytes((90, 90, 90)))
+    for i in range(130):
+        await db.save_media_item(
+            chat_id=cid,
+            source_msg_id=740000 + i,
+            media_kind="photo",
+            title=f"Обычный скрин #{i}",
+            tags="фото, юзер",
+            note="",
+            vision_desc="Обычный скриншот кода без персонажей",
+            file_path=str(filler_p),
+            mime_type="image/png",
+            added_by=333,
+            source_kind="auto_photo",
+            sender_name="Юзер",
+        )
+
+    # 4. Slavik's OWN generated bank-heist art (newest!) — MUST NOT pollute default ref searches!
+    gen_p = vdir / "gen_1796103735_624fae.png"
+    gen_p.write_bytes(_tiny_png_bytes((180, 20, 40)))
+    gen_vid = await db.save_media_item(
+        chat_id=cid,
+        source_msg_id=740799,
+        media_kind="photo",
+        title="Vibrant anime-comic bank heist scene with Gemma",
+        tags="photo, Slavik",
+        note="Создано Славиком по запросу",
+        vision_desc="Сгенерированный арт [рефы: сейф#1]: запрос=«bank heist with Gemma and Mistral»",
+        file_path=str(gen_p),
+        mime_type="image/png",
+        added_by=1000000001,
+        source_kind="generated",
+        sender_name="Славик",
+    )
+
+    # 5. Historical DB visual messages: human Mistral duel + Slavik's own generated message
+    await db.save_message(
+        chat_id=cid, msg_id=740918, sender_id=444, sender_name="Nds", sender_username="nds",
+        reply_to_msg_id=None, text="дуэль мистраля и кодекса", is_bot=False,
+        media_type="фото", media_desc="Мистраль в оранжевом плаще на дуэли",
+    )
+    await db.save_message(
+        chat_id=cid, msg_id=740799, sender_id=7000000001, sender_name="Славик", sender_username="slavik_userbot",
+        reply_to_msg_id=None, text="", is_bot=True,
+        media_type="photo", media_desc="Сгенерированный арт: ограбление банка с Геммой",
+    )
+    return db, settings, cid, gemma_vid, mistral_vid, gen_vid
+
+
+@pytest.mark.asyncio
+async def test_1_db_translit_full_history_and_exclude_generated(tmp_path: Path):
+    db, _, cid, gemma_vid, mistral_vid, gen_vid = await _setup_db_with_refs(tmp_path)
+    try:
+        # Cyrillic "Гемма" matches Latin "Gemma" in vision_desc beyond 130 newer rows, excluding Slavik's generated heist!
+        hits_g = await db.search_media_vault("Гемма", limit=10, chat_id=cid, exclude_generated=True)
+        hit_ids = [h["id"] for h in hits_g]
+        assert gemma_vid in hit_ids
+        assert gen_vid not in hit_ids
+
+        # Historical DB visual message search finds #740918 (Nds) and excludes bot message #740799
+        m_hits = await db.search_media_messages_for_chat(cid, "Мистраль", limit=10, exclude_bot=True)
+        m_ids = [m["msg_id"] for m in m_hits]
+        assert 740918 in m_ids
+        assert 740799 not in m_ids
+        assert is_bot_generated_media_item(await db.get_media_item(gen_vid)) is True
+        assert is_bot_generated_media_item(await db.get_media_item(gemma_vid)) is False
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_2_find_chat_visual_refs_originals_first_and_rich_context(tmp_path: Path):
+    db, settings, cid, gemma_vid, mistral_vid, gen_vid = await _setup_db_with_refs(tmp_path)
+    try:
+        art = ArtPipeline(
+            settings=settings,
+            db=db,
+            llm=SimpleNamespace(settings=settings),
+            sender=SimpleNamespace(),
+        )
+        # Default: finds old canonical Gemma sticker #gemma_vid despite 130 newer items, excludes bank heist #gen_vid!
+        res_g = await art.find_chat_visual_refs(None, cid, "Гемма", limit=4, download=False)
+        assert any(r.get("vault_id") == gemma_vid for r in res_g), f"Missed Gemma #1: {res_g}"
+        assert all(r.get("vault_id") != gen_vid for r in res_g), f"Leaked self-generated heist: {res_g}"
+        assert any("ЧТО НА КАРТИНКЕ:" in r["label"] and "почтальона" in r["label"] for r in res_g)
+
+        # Explicit include_self_generated=True: surfaces past art clearly tagged for editing!
+        res_edit = await art.find_chat_visual_refs(
+            None, cid, "bank heist Gemma", limit=4, download=False, include_self_generated=True
+        )
+        gen_hit = next((r for r in res_edit if r.get("vault_id") == gen_vid), None)
+        assert gen_hit is not None and "СВОЯ ПРОШЛАЯ ГЕНЕРАЦИЯ" in gen_hit["label"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_3_find_chat_references_parallel_multi_queries(tmp_path: Path):
+    db, settings, cid, gemma_vid, mistral_vid, gen_vid = await _setup_db_with_refs(tmp_path)
+    try:
+        art = ArtPipeline(
+            settings=settings,
+            db=db,
+            llm=SimpleNamespace(settings=settings),
+            sender=SimpleNamespace(),
+        )
+        chat = await db.get_chat(cid)
+        ctx = ToolContext(
+            client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(), sender=SimpleNamespace(), art=art, fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
+            is_owner_verified=False, trigger_text="нарисуй как Мистраль и Гемма едят бургеры",
+        )
+        ex = ToolExecutor(ctx)
+        out = await ex.execute("find_chat_references", {"query": "Мистраль", "queries": ["Мистраль", "Гемма"]})
+        assert "=== Рефы для «Мистраль» ===" in out
+        assert "=== Рефы для «Гемма» ===" in out
+        assert f"ref_media_ids=[{gemma_vid}]" in out
+        assert f"ref_media_ids=[{mistral_vid}]" in out or "ref_msg_ids=[740918]" in out
+        assert f"ref_media_ids=[{gen_vid}]" not in out
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_4_generate_art_soft_self_ref_nudge_preserves_real_editing(tmp_path: Path):
+    db, settings, cid, gemma_vid, mistral_vid, gen_vid = await _setup_db_with_refs(tmp_path)
+    try:
+        chat = await db.get_chat(cid)
+        spawned_calls = []
+
+        def _fake_spawn(**kw):
+            spawned_calls.append(kw)
+            return SimpleNamespace(job_id="j_ok")
+
+        art_stub = SimpleNamespace(
+            get_active_jobs=lambda c: [],
+            extract_requested_participants=AsyncMock(return_value=[]),
+            resolve_participant_in_chat=AsyncMock(return_value=None),
+            spawn_background_art=_fake_spawn,
+        )
+        quota_mock = AsyncMock(return_value=SimpleNamespace(allowed=True, warning_text=""))
+
+        # Case A: NEW scene accidentally passes Slavik's own bank heist #gen_vid -> nudges ONCE with 0 quota spent!
+        ctx_new = ToolContext(
+            client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(check_and_consume=quota_mock),
+            sender=SimpleNamespace(), art=art_stub, fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
+            is_owner_verified=False, trigger_text="Славик нарисуй как Мистраль и Гемма едят бургеры",
+            used_research_in_turn=True,
+        )
+        ex_new = ToolExecutor(ctx_new)
+        out_nudge = await ex_new.execute("generate_art", {
+            "prompt": "Мистраль и Гемма едят бургеры",
+            "ref_media_ids": [gen_vid],
+        })
+        assert "ПРОВЕРКА РЕФЕРЕНСОВ" in out_nudge and "bank heist" in out_nudge
+        assert quota_mock.call_count == 0
+        assert len(spawned_calls) == 0
+
+        # Case B: REAL EDIT of Slavik's own art (reply_to_id=740799 OR edit_mode=True) -> IMMEDIATELY ALLOWED!
+        ctx_edit = ToolContext(
+            client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(check_and_consume=quota_mock),
+            sender=SimpleNamespace(), art=art_stub, fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=743800, sender_id=1000000001, sender_name="Owner",
+            reply_to_id=740799,
+            is_owner_verified=True, trigger_text="поправь тут руку и сделай фон теплее",
+            used_research_in_turn=True,
+        )
+        ex_edit = ToolExecutor(ctx_edit)
+        out_edit = await ex_edit.execute("generate_art", {
+            "prompt": "Поправь руку у Геммы и сделай тёплый свет",
+            "ref_msg_ids": [740799],
+            "ref_notes": "Сохранить композицию #740799, поправить только руку и освещение",
+            "edit_mode": True,
+        })
+        assert "Фоновое задание #j_ok запущено" in out_edit
+        assert quota_mock.call_count == 1
+        assert len(spawned_calls) == 1
+        assert spawned_calls[0]["edit_mode"] is True
+        assert "Сохранить композицию" in spawned_calls[0]["ref_notes"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_and_image_gen(tmp_path: Path):
+    db, settings, cid, gemma_vid, mistral_vid, _ = await _setup_db_with_refs(tmp_path)
+    try:
+        chat = await db.get_chat(cid)
+        pm_calls = []
+        gen_prompts = []
+
+        async def _fake_chat_complete(messages, **kw):
+            pm_calls.append(messages)
+            return {
+                "content": '{"idea": "Бургеры", "aspect_ratio": "16:9", "prompt": "Gemma and Mistral eating huge juicy burgers at a wooden diner booth.", "include_sender_avatar": false, "participant_names": [], "fandom_queries": [], "web_ref_query": ""}'
+            }
+
+        async def _fake_generate_image(prompt, ref_images=None, model=None):
+            gen_prompts.append((prompt, len(ref_images or [])))
+            return _tiny_png_bytes((50, 180, 90)), "image/png"
+
+        llm_stub = SimpleNamespace(
+            settings=settings,
+            chat_complete=_fake_chat_complete,
+            generate_image=_fake_generate_image,
+            check_image_safety=AsyncMock(return_value={"safe": True}),
+        )
+        sender_stub = SimpleNamespace(send_file_safe=AsyncMock(return_value=9999))
+        client_stub = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=7000000001)))
+
+        art = ArtPipeline(
+            settings=settings, db=db, llm=llm_stub, sender=sender_stub,
+        )
+        await db.set_setting("visual_qa_enabled", "0")
+        art._get_chat_roster = AsyncMock(return_value=[])
+        art._archive_generated_to_chat_gallery = AsyncMock()
+
+        job = art.spawn_background_art(
+            client=client_stub,
+            chat=chat,
+            chat_id=cid,
+            reply_to_msg_id=743767,
+            user_id=1000002616,
+            user_name="Бородатый Агент",
+            raw_request="Мистраль и Гемма едят бургеры",
+            ref_media_ids=[gemma_vid, mistral_vid],
+            ref_notes="Из сейф#1 взять только внешность и форму почтальона Геммы; из сейф#2 только оранжевый образ Мистраля; старый фон отбросить",
+            edit_mode=False,
+        )
+        # Wait for the background task to complete
+        await asyncio.gather(*list(art._tasks), return_exceptions=True)
+        assert job.status == "done", f"job failed: {job.error}"
+
+        # Prompt Master MUST receive BOTH actual visual descriptions of attached refs AND ref_notes!
+        assert pm_calls
+        pm_user = pm_calls[0][1]["content"]
+        assert "ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ" in pm_user
+        assert "форме почтальона" in pm_user
+        assert "УКАЗАНИЯ ПО РЕФЕРЕНСАМ" in pm_user
+
+        # Image generator MUST receive ATTACHED REFERENCE MAP with [depicts: ...], EXPLICIT DIRECTIVES & NEW SCENE anti-copy warning!
+        assert gen_prompts
+        final_img_prompt, n_refs = gen_prompts[0]
+        assert n_refs == 2
+        assert "NEW SCENE" in final_img_prompt
+        assert "NEVER copy old backgrounds/plots/poses" in final_img_prompt
+        assert "EXPLICIT REFERENCE USAGE DIRECTIVES:" in final_img_prompt
+        assert "[depicts:" in final_img_prompt and "почтальона" in final_img_prompt
+    finally:
+        await db.close()
