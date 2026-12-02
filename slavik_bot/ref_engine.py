@@ -1211,7 +1211,7 @@ class RefEngine:
                         phrases_to_try.append(" ".join(on_w))
                     for sp in phrases_to_try:
                         async for m in client.iter_messages(cid, search=sp, limit=12):
-                            if m and m.media and int(m.id) not in seen_mids:
+                            if m and m.media and not getattr(m, "out", False) and int(m.id) not in seen_mids:
                                 seen_mids.add(int(m.id))
                                 cand_msgs.append((int(m.id), str(getattr(m, "raw_text", "") or "")[:200]))
                                 if len(cand_msgs) >= 6:
