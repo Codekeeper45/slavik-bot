@@ -61,7 +61,7 @@ from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
 from .llm import LLMClient
 from .media_gate import MediaEgressGate, compute_dhash
-from .memory import MemoryManager, build_multiturn_messages, format_history_lines
+from .memory import MemoryManager, build_multiturn_messages, format_history_lines, normalize_owner_name
 from .memory_engine import MemoryEngine
 from .prompt_assembler import assemble_chat_messages
 from .ref_engine import RefEngine
@@ -2761,48 +2761,238 @@ class SlavikUserbot:
                     )
                     return out_val, raw_val, dur_ms, tc_ok
 
-                executed_results: list[tuple[dict[str, Any], str, str, int, bool]] = []
-                idx_p = 0
-                while idx_p < len(prepared_calls):
-                    if prepared_calls[idx_p]["read_only"]:
-                        j = idx_p
-                        while j < len(prepared_calls) and prepared_calls[j]["read_only"]:
-                            j += 1
-                        batch = prepared_calls[idx_p:j]
-                        if len(batch) >= 2:
-                            # Deduplicate identical read-only calls inside the SAME parallel batch (bounded concurrency <= 4)
-                            uniq_items: list[dict[str, Any]] = []
-                            key_to_uidx: dict[str, int] = {}
-                            batch_map: list[int] = []
-                            for it in batch:
+                # Priority-execute chat_update FIRST so the user sees immediate feedback before slow tools block!
+                # Preserve exact tool_call_id response order in executed_results.
+                _result_by_idx: dict[int, tuple[dict[str, Any], str, str, int, bool]] = {}
+                _step_fns = {it["fn"] for it in prepared_calls}
+                _has_explicit_cu = "chat_update" in _step_fns
+                _has_direct_delivery = bool(_step_fns.intersection({"send_voice", "generate_art", "reply_to_message", "send_sticker", "react_to_message", "delete_my_message", "forget_me"}))
+                _has_work_tool = bool(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS))
+
+                for _ci, _cit in enumerate(prepared_calls):
+                    if _cit["fn"] == "chat_update":
+                        out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(_cit, parallel_batch=1)
+                        _result_by_idx[_ci] = (_cit, out_s, raw_s, dur_ms, tc_ok)
+
+                # Arm continuous typing pulse + live contextual AI-written progress ack watchdog while slow work tools execute!
+                _stop_step_bg = asyncio.Event()
+                _live_ack_sent_text = ""
+                _ack_sending = False
+
+                async def _typing_pulse() -> None:
+                    while not _stop_step_bg.is_set():
+                        try:
+                            if self.client and self.connected:
+                                async with self.client.action(chat_id, "typing"):
+                                    try:
+                                        await asyncio.wait_for(_stop_step_bg.wait(), timeout=4.2)
+                                    except asyncio.TimeoutError:
+                                        pass
+                            else:
+                                break
+                        except Exception:
+                            break
+
+                async def _live_ack_watchdog() -> None:
+                    nonlocal _live_ack_sent_text, _ack_sending
+                    if (
+                        not int(chat.get("allow_progress_updates", 1))
+                        or trigger_kind in ("context_ai", "spontaneous")
+                        or _has_explicit_cu
+                        or _has_direct_delivery
+                        or not _has_work_tool
+                        or tctx.progress_sent_in_turn
+                        or tctx.sent_media_in_turn
+                        or tctx.sent_texts_in_turn
+                        or tctx.sent_voice_in_turn
+                        or tctx.replied_in_turn
+                        or tctx.art_jobs_spawned_in_turn > 0
+                    ):
+                        return
+                    elapsed_now = time.monotonic() - turn_t0
+                    _is_heavy_now = bool(_step_fns.intersection(self._HEAVY_PROGRESS_TOOLS))
+                    _target_s = self._WATCHDOG_HEAVY_DELAY_SEC if _is_heavy_now else self._WATCHDOG_WORK_DELAY_SEC
+                    _min_step1 = min(0.5, _target_s)
+                    wait_s = max(_min_step1, _target_s - elapsed_now) if step >= 1 else _target_s
+                    try:
+                        await asyncio.wait_for(_stop_step_bg.wait(), timeout=wait_s)
+                        return  # Tool batch finished quickly — no ack needed!
+                    except asyncio.TimeoutError:
+                        pass
+                    if (
+                        _stop_step_bg.is_set()
+                        or tctx.progress_sent_in_turn
+                        or tctx.sent_media_in_turn
+                        or tctx.sent_texts_in_turn
+                        or tctx.sent_voice_in_turn
+                        or tctx.replied_in_turn
+                        or tctx.art_jobs_spawned_in_turn > 0
+                    ):
+                        return
+                    # Claim progress slot synchronously before awaiting Slavik's LLM so nothing else double-sends
+                    tctx.progress_sent_in_turn = True
+                    try:
+                        _recent_snip = "\n".join(
+                            f"{m.get('sender_name', '?')}: {(m.get('text') or '')[:100]}"
+                            for m in (recent[-4:] if isinstance(recent, list) else [])
+                            if (m.get("text") or "").strip()
+                        )
+                        _p_id = str(persona.get("id") or "slavik")
+                        ack_txt = await self._generate_live_progress_ack(
+                            trigger_text=trigger_text,
+                            sender_name=sender_name,
+                            recent_snip=_recent_snip,
+                            tools_running=sorted(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS)),
+                            chat_model=model,
+                            persona_name=str(persona.get("name") or self.settings.bot_name),
+                            persona_style=(str(persona.get("system_prompt") or "")[:260] if _p_id != "slavik" else ""),
+                        )
+                        if not ack_txt or _stop_step_bg.is_set():
+                            return
+                        _ack_sending = True
+                        sent_ack = await self.sender.send_burst(
+                            self.client,
+                            chat_id,
+                            ack_txt,
+                            reply_to=msg_id,
+                            burst_enabled=False,
+                            max_burst=1,
+                            human_typos=bool(chat.get("human_typos", 0)),
+                            chat_username=str(chat.get("username") or ""),
+                            auto_collapse=False,
+                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                            thread_id=thread_id,
+                            return_receipts=True,
+                        )
+                        norm_ack = [
+                            rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": ack_txt}
+                            for rc in (sent_ack or [])
+                        ]
+                        if norm_ack:
+                            _live_ack_sent_text = ack_txt
+                            tctx.progress_texts_in_turn.append(ack_txt)
+                            for sr in norm_ack:
+                                if sr.get("msg_id"):
+                                    await self.db.save_message(
+                                        chat_id=chat_id,
+                                        msg_id=int(sr["msg_id"]),
+                                        sender_id=self.me.id if self.me else 0,
+                                        sender_name=self.settings.bot_name,
+                                        sender_username=(getattr(self.me, "username", "") or "") if self.me else "",
+                                        reply_to_msg_id=msg_id,
+                                        text=str(sr.get("clean_text") or sr.get("text") or ack_txt),
+                                        is_bot=True,
+                                        thread_id=thread_id,
+                                        max_keep=self.settings.max_stored_msgs_per_chat,
+                                    )
+                            if self.quotas is not None and hasattr(self.quotas, "record_extra_outgoing"):
                                 try:
-                                    bkey = f"{it['fn']}:{json.dumps(it['parsed_args'], ensure_ascii=False, sort_keys=True, default=str)}"
+                                    await self.quotas.record_extra_outgoing(chat_id, delta_msg=1)
                                 except Exception:
-                                    bkey = f"{it['fn']}:{it['parsed_args']!r}"
-                                if bkey not in key_to_uidx:
-                                    key_to_uidx[bkey] = len(uniq_items)
-                                    uniq_items.append(it)
-                                batch_map.append(key_to_uidx[bkey])
-                            raw_uniq = await asyncio.gather(
-                                *(_run_one_tc(it, parallel_batch=len(uniq_items), sem=ro_sem) for it in uniq_items),
-                                return_exceptions=True,
+                                    pass
+                            emit_event(
+                                "chat_update",
+                                chat_id=chat_id,
+                                user_id=sender_id,
+                                msg_id=msg_id,
+                                turn_id=turn_id,
+                                ok=True,
+                                data={"preview": ack_txt[:120], "count": len(tctx.progress_texts_in_turn), "source": "live_progress_ack"},
                             )
-                            for it, uidx in zip(batch, batch_map):
-                                res_item = raw_uniq[uidx]
-                                if isinstance(res_item, BaseException):
-                                    out_s = f"Ошибка инструмента {it['fn']}: {type(res_item).__name__}: {str(res_item)[:180]}"
-                                    executed_results.append((it, out_s, out_s, 0, False))
-                                else:
-                                    out_s, raw_s, dur_ms, tc_ok = res_item
-                                    executed_results.append((it, out_s, raw_s, dur_ms, tc_ok))
+                            trace_steps.append({
+                                "step": step + 1,
+                                "tool": "live_progress_ack",
+                                "args": ",".join(sorted(_step_fns.intersection(self._WATCHDOG_WORK_TOOLS))),
+                                "out": ack_txt[:120],
+                                "ms": int((time.monotonic() - turn_t0) * 1000),
+                                "ok": True,
+                                "out_len": len(ack_txt),
+                            })
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as ae:
+                        log.debug("Live progress ack send failed: %s", ae)
+                    finally:
+                        _ack_sending = False
+                        if not _live_ack_sent_text:
+                            tctx.progress_sent_in_turn = False
+
+                _bg_typing_task = asyncio.create_task(_typing_pulse()) if (self.client and self.connected) else None
+                _bg_ack_task = asyncio.create_task(_live_ack_watchdog()) if (self.client and self.connected and _has_work_tool) else None
+
+                try:
+                    idx_p = 0
+                    while idx_p < len(prepared_calls):
+                        if idx_p in _result_by_idx:
+                            idx_p += 1
+                            continue
+                        if prepared_calls[idx_p]["read_only"]:
+                            j = idx_p
+                            while j < len(prepared_calls) and (j not in _result_by_idx) and prepared_calls[j]["read_only"]:
+                                j += 1
+                            batch_idxs = list(range(idx_p, j))
+                            batch = [prepared_calls[k] for k in batch_idxs]
+                            if len(batch) >= 2:
+                                uniq_items: list[dict[str, Any]] = []
+                                key_to_uidx: dict[str, int] = {}
+                                batch_map: list[int] = []
+                                for it in batch:
+                                    try:
+                                        bkey = f"{it['fn']}:{json.dumps(it['parsed_args'], ensure_ascii=False, sort_keys=True, default=str)}"
+                                    except Exception:
+                                        bkey = f"{it['fn']}:{it['parsed_args']!r}"
+                                    if bkey not in key_to_uidx:
+                                        key_to_uidx[bkey] = len(uniq_items)
+                                        uniq_items.append(it)
+                                    batch_map.append(key_to_uidx[bkey])
+                                raw_uniq = await asyncio.gather(
+                                    *(_run_one_tc(it, parallel_batch=len(uniq_items), sem=ro_sem) for it in uniq_items),
+                                    return_exceptions=True,
+                                )
+                                for orig_i, it, uidx in zip(batch_idxs, batch, batch_map):
+                                    res_item = raw_uniq[uidx]
+                                    if isinstance(res_item, BaseException):
+                                        out_s = f"Ошибка инструмента {it['fn']}: {type(res_item).__name__}: {str(res_item)[:180]}"
+                                        _result_by_idx[orig_i] = (it, out_s, out_s, 0, False)
+                                    else:
+                                        out_s, raw_s, dur_ms, tc_ok = res_item
+                                        _result_by_idx[orig_i] = (it, out_s, raw_s, dur_ms, tc_ok)
+                            else:
+                                out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(batch[0], parallel_batch=1)
+                                _result_by_idx[batch_idxs[0]] = (batch[0], out_s, raw_s, dur_ms, tc_ok)
+                            idx_p = j
                         else:
-                            out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(batch[0], parallel_batch=1)
-                            executed_results.append((batch[0], out_s, raw_s, dur_ms, tc_ok))
-                        idx_p = j
-                    else:
-                        out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(prepared_calls[idx_p], parallel_batch=1)
-                        executed_results.append((prepared_calls[idx_p], out_s, raw_s, dur_ms, tc_ok))
-                        idx_p += 1
+                            out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(prepared_calls[idx_p], parallel_batch=1)
+                            _result_by_idx[idx_p] = (prepared_calls[idx_p], out_s, raw_s, dur_ms, tc_ok)
+                            idx_p += 1
+                finally:
+                    _stop_step_bg.set()
+                    if _bg_typing_task is not None:
+                        _bg_typing_task.cancel()
+                        try:
+                            await _bg_typing_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    if _bg_ack_task is not None:
+                        if _ack_sending:
+                            try:
+                                await asyncio.wait_for(_bg_ack_task, timeout=2.0)
+                            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                                _bg_ack_task.cancel()
+                                try:
+                                    await _bg_ack_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                        else:
+                            _bg_ack_task.cancel()
+                            try:
+                                await _bg_ack_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+
+                executed_results: list[tuple[dict[str, Any], str, str, int, bool]] = [
+                    _result_by_idx[k] for k in range(len(prepared_calls))
+                ]
 
                 step_tools_run: list[str] = []
                 for idx_res, (item, out_s, raw_s, dur_ms, tc_ok) in enumerate(executed_results):
@@ -2859,6 +3049,8 @@ class SlavikUserbot:
                         )
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
+                        if _live_ack_sent_text:
+                            out_s = out_s + f"\n[статус: ты уже коротко отписал в чат «{_live_ack_sent_text}» — chat_update больше не дублируй, доделай задачу и дай итог]"
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -3237,10 +3429,111 @@ class SlavikUserbot:
             out_segs.append(p.strip())
         return " || ".join(out_segs) if out_segs else s
 
+    _WATCHDOG_HEAVY_DELAY_SEC = 2.5
+    _WATCHDOG_WORK_DELAY_SEC = 4.5
+
     _HEAVY_PROGRESS_TOOLS = frozenset({
         "python_repl", "web_research", "web_crawl", "web_map",
         "find_chat_references", "video_to_meme", "generate_sticker_set",
+        "get_chat_digest", "chat_ant_search", "chat_inspect_image", "web_inspect_image",
     })
+
+    _WATCHDOG_WORK_TOOLS = frozenset({
+        "python_repl", "get_chat_digest", "chat_ant_search", "find_chat_references",
+        "video_to_meme", "web_crawl", "web_map", "generate_sticker_set",
+        "chat_inspect_image", "web_inspect_image", "web_search", "web_extract",
+        "web_digest_link", "pinterest", "web_image_search", "chat_search",
+        "count_mentions", "hybrid_search",
+    })
+
+    _TOOL_ACTIVITY_HINTS = {
+        "python_repl": "считаешь/собираешь графику или код",
+        "get_chat_digest": "собираешь сводку по истории чата",
+        "chat_ant_search": "ищешь эпизод по смыслу в истории чата",
+        "chat_search": "прочёсываешь архив чата",
+        "count_mentions": "подсчитываешь упоминания по истории чата",
+        "hybrid_search": "ищешь по архиву и памяти чата",
+        "find_chat_references": "ищешь нужный референс в чате и стикерпаках",
+        "chat_inspect_image": "рассматриваешь картинку или анимацию глазами",
+        "web_inspect_image": "проверяешь найденную картинку глазами",
+        "video_to_meme": "нарезаешь видео в мем/гифку",
+        "generate_sticker_set": "собираешь сет стикеров",
+        "web_search": "ищешь свежие факты в интернете",
+        "web_extract": "читаешь источник по ссылке",
+        "web_crawl": "изучаешь страницы сайта",
+        "web_map": "разбираешь структуру сайта",
+        "web_digest_link": "разбираешь ссылку",
+        "pinterest": "подбираешь референсы в Pinterest",
+        "web_image_search": "ищешь картинку в интернете",
+    }
+
+    async def _generate_live_progress_ack(
+        self,
+        *,
+        trigger_text: str,
+        sender_name: str = "",
+        recent_snip: str = "",
+        tools_running: list[str],
+        chat_model: str,
+        persona_name: str = "Славик",
+        persona_style: str = "",
+    ) -> str:
+        """Generate ONE short, 100% live contextual heads-up written by Slavik's own AI model
+        (4–9 words, zero scripted templates, zero jargon) when a long task is running and Slavik
+        hasn't posted a chat_update yet."""
+        act_hints = [self._TOOL_ACTIVITY_HINTS[t] for t in tools_running if t in self._TOOL_ACTIVITY_HINTS]
+        act_str = ", ".join(act_hints[:2]) or "разбираешь задачу"
+        ctx_block = f"Последние реплики чата:\n{recent_snip}\n\n" if recent_snip else ""
+        who = f" ({sender_name})" if sender_name else ""
+        style_line = (
+            f"Ты — {persona_name}. Стиль: {persona_style.strip()}"
+            if persona_style.strip()
+            else "Ты — Славик, живой парень-практик в Telegram-чате (свой, прямой, с лёгкой иронией, без канцелярита и ассистентских штампов)."
+        )
+        prompt = (
+            f"{style_line}\n"
+            f"{ctx_block}"
+            f"Сейчас тебе{who} написали: «{(trigger_text or '')[:220]}»\n"
+            f"Ты уже ушёл делать задачу: {act_str}.\n"
+            "Напиши ОДНУ короткую естественную реплику (4–9 слов) прямо в чат, чтобы человек видел, что ты в деле.\n"
+            "Строго: с Заглавной буквы, БЕЗ точки в конце, БЕЗ `!`, БЕЗ `...`, БЕЗ кавычек, БЕЗ эмодзи, "
+            "БЕЗ «Принял / Выполняю», БЕЗ тех-слов (python, tool, api, скрипт, база, код). Выдай только саму фразу."
+        )
+        try:
+            r = await asyncio.wait_for(
+                self.llm.chat_complete(
+                    [{"role": "user", "content": prompt}],
+                    model=chat_model,
+                    temperature=0.9,
+                    reasoning_effort="none",
+                    max_tokens=160,
+                    session_key="live_ack",
+                    allow_fallback=True,
+                ),
+                timeout=6.5,
+            )
+            raw_content = (r.get("content") or "").strip()
+            lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
+            txt = lines[0] if lines else ""
+            txt = normalize_owner_name(strip_quote_tags(txt))
+            txt = txt.strip("«»\"'`").rstrip(".!…").strip()
+            txt = self._polish_slavik_voice(txt)
+            # Reject empty, overly long, or leaked tool names (never fall back to a hardcoded script string!)
+            if not txt or len(txt) < 6 or len(txt) > 130:
+                return ""
+            low = txt.lower()
+            if any(
+                bad in low
+                for bad in (
+                    "python_repl", "chat_update", "web_search", "chat_search",
+                    "get_chat_digest", "chat_ant_search", "find_chat_references",
+                )
+            ) or re.search(r"\b(?:tool|api)\b", low):
+                return ""
+            return txt
+        except Exception as e:
+            log.debug("Live progress ack LLM skipped: %s", e)
+            return ""
 
     @classmethod
     def _build_step_turn_meta(
