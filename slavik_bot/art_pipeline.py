@@ -498,10 +498,10 @@ class ArtPipeline:
             log.debug("Ref hunter query vault scan skipped: %s", e)
 
         # 1b. PRIORITY: Semantic vector hits across ALL historical vault items in this chat
-        if self.vec_mem is not None and hasattr(self.vec_mem, "search"):
+        if self.vec_mem is not None and hasattr(self.vec_mem, "hybrid_search"):
             try:
-                vh = await self.vec_mem.search(chat_id, q, kinds=["vault"], limit=20)
-                for hit in (vh or []):
+                vh_res = await self.vec_mem.hybrid_search(chat_id, q, kinds=["vault"], limit=20, use_rerank=False)
+                for hit in (vh_res.get("hits") or [] if isinstance(vh_res, dict) else []):
                     rid = int(hit.get("ref_id") or 0)
                     if rid > 0 and rid not in seen_vault_ids:
                         v_row = await self.db.get_media_item_for_chat(rid, chat_id)
