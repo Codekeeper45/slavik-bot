@@ -382,6 +382,50 @@ CREATE INDEX IF NOT EXISTS idx_skill_drafts_status ON skill_drafts(status, id DE
 CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_ts ON messages(chat_id, sender_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_turn_traces_chat_id ON turn_traces(chat_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_vec_chat_thread_ts ON vec_index(chat_id, thread_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS decision_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT NOT NULL DEFAULT '',
+    subsystem TEXT NOT NULL,
+    decision TEXT NOT NULL DEFAULT '',
+    score REAL,
+    threshold REAL,
+    model TEXT NOT NULL DEFAULT '',
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    input_state TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_decision_log_chat_id ON decision_log(chat_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_log_sub_id ON decision_log(subsystem, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_log_turn_id ON decision_log(turn_id);
+
+CREATE TABLE IF NOT EXISTS chat_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT NOT NULL DEFAULT '',
+    trigger_kind TEXT NOT NULL DEFAULT '',
+    bot_msg_id INTEGER NOT NULL DEFAULT 0,
+    actor_user_id INTEGER NOT NULL DEFAULT 0,
+    actor_name TEXT NOT NULL DEFAULT '',
+    feedback_kind TEXT NOT NULL,
+    sentiment TEXT NOT NULL DEFAULT 'neutral',
+    emoji TEXT NOT NULL DEFAULT '',
+    followup_msg_id INTEGER NOT NULL DEFAULT 0,
+    delay_sec REAL NOT NULL DEFAULT 0.0,
+    preview TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_chat_feedback_chat_id ON chat_feedback(chat_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_feedback_turn_id ON chat_feedback(turn_id);
+CREATE INDEX IF NOT EXISTS idx_chat_feedback_bot_msg ON chat_feedback(chat_id, bot_msg_id);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -428,6 +472,16 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "allow_context_ai", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "context_reply_threshold", "REAL NOT NULL DEFAULT 0.68"),
     ("chats", "context_reply_cooldown_sec", "INTEGER NOT NULL DEFAULT 25"),
+    ("turn_traces", "turn_id", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "trigger_kind", "TEXT NOT NULL DEFAULT 'direct'"),
+    ("turn_traces", "trigger_text", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "final_text", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "sent_msg_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("turn_traces", "recall_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("turn_traces", "decision_score", "REAL"),
+    ("turn_traces", "reasoning_preview", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_traces", "suppressed_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -492,6 +546,7 @@ class Database:
             if col not in cols_cache[table]:
                 await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols_cache[table].add(col)
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_turn_traces_turn_id ON turn_traces(turn_id)")
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_thread_ts ON messages(chat_id, thread_id, ts DESC)"
         )
@@ -1876,21 +1931,30 @@ class Database:
     async def prune_old_records(self) -> dict[str, int]:
         """Keep audit_log, usage_window, and done agenda_items bounded so SQLite never bloats."""
         now = time.time()
-        c1 = await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now - 48 * 3600,))
-        c2 = await self.conn.execute(
-            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 5000)"
-        )
-        c3 = await self.conn.execute(
-            "DELETE FROM agenda_items WHERE status != 'pending' AND ping_at < ?", (now - 30 * 86400,)
-        )
-        await self.conn.execute(
-            "DELETE FROM turn_traces WHERE id NOT IN (SELECT id FROM turn_traces ORDER BY id DESC LIMIT 1500)"
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            c1 = await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now - 48 * 3600,))
+            c2 = await self.conn.execute(
+                "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 5000)"
+            )
+            c3 = await self.conn.execute(
+                "DELETE FROM agenda_items WHERE status != 'pending' AND ping_at < ?", (now - 30 * 86400,)
+            )
+            await self.conn.execute(
+                "DELETE FROM turn_traces WHERE id NOT IN (SELECT id FROM turn_traces ORDER BY id DESC LIMIT 5000)"
+            )
+            c4 = await self.conn.execute(
+                "DELETE FROM decision_log WHERE id NOT IN (SELECT id FROM decision_log ORDER BY id DESC LIMIT 20000)"
+            )
+            c5 = await self.conn.execute(
+                "DELETE FROM chat_feedback WHERE id NOT IN (SELECT id FROM chat_feedback ORDER BY id DESC LIMIT 20000)"
+            )
+            await self.conn.commit()
         return {
             "usage_window": int(c1.rowcount or 0),
             "audit_log": int(c2.rowcount or 0),
             "agenda_items": int(c3.rowcount or 0),
+            "decision_log": int(c4.rowcount or 0),
+            "chat_feedback": int(c5.rowcount or 0),
         }
 
     # ---- Ignored Users (Blacklist) ----
@@ -2538,7 +2602,7 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
-    # ---- v3: Turn Traces (Observability in Meta Astryx) ----
+    # ---- v3/v8.7: Enriched Turn Traces, Decision Log & Chat Feedback Correlation ----
     async def save_turn_trace(
         self,
         *,
@@ -2552,37 +2616,388 @@ class Database:
         completion_tokens: int,
         total_ms: int,
         error: str = "",
+        turn_id: str = "",
+        trigger_kind: str = "direct",
+        trigger_text: str = "",
+        final_text: str = "",
+        sent_msg_ids: Optional[list[int]] = None,
+        recall_summary: Optional[dict[str, Any]] = None,
+        decision_score: Optional[float] = None,
+        reasoning_preview: str = "",
+        suppressed_reason: str = "",
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO turn_traces(ts, chat_id, user_id, trigger_msg_id, model, steps_json, prompt_tokens, cached_tokens, completion_tokens, total_ms, error)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
-                json.dumps(steps[:60], ensure_ascii=False),
-                int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
-            ),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
-
-    async def list_turn_traces(self, limit: int = 40, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
-        if chat_id is not None:
+        async with self._write_lock:
             cur = await self.conn.execute(
-                "SELECT * FROM turn_traces WHERE chat_id = ? ORDER BY id DESC LIMIT ?", (int(chat_id), int(limit))
+                """
+                INSERT INTO turn_traces(
+                    ts, chat_id, user_id, trigger_msg_id, model, steps_json,
+                    prompt_tokens, cached_tokens, completion_tokens, total_ms, error,
+                    turn_id, trigger_kind, trigger_text, final_text, sent_msg_ids_json,
+                    recall_json, decision_score, reasoning_preview, suppressed_reason
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
+                    json.dumps(steps[:60], ensure_ascii=False, default=str),
+                    int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
+                    str(turn_id or "")[:40],
+                    str(trigger_kind or "direct")[:32],
+                    str(trigger_text or "")[:600],
+                    str(final_text or "")[:1200],
+                    json.dumps([int(x) for x in (sent_msg_ids or ())[:20]]),
+                    json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:4000],
+                    (float(decision_score) if decision_score is not None else None),
+                    str(reasoning_preview or "")[:1500],
+                    str(suppressed_reason or "")[:64],
+                ),
             )
-        else:
-            cur = await self.conn.execute("SELECT * FROM turn_traces ORDER BY id DESC LIMIT ?", (int(limit),))
-        out = []
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def _hydrate_turn_trace_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        for jcol, key, fallback in (
+            ("steps_json", "steps", []),
+            ("sent_msg_ids_json", "sent_msg_ids", []),
+            ("recall_json", "recall", {}),
+        ):
+            try:
+                d[key] = json.loads(d.get(jcol) or json.dumps(fallback))
+            except Exception:
+                d[key] = fallback
+        return d
+
+    async def list_turn_traces(
+        self,
+        limit: int = 40,
+        chat_id: Optional[int] = None,
+        trigger_kind: str = "",
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if chat_id is not None:
+            where.append("chat_id = ?")
+            params.append(int(chat_id))
+        if (trigger_kind or "").strip():
+            where.append("trigger_kind = ?")
+            params.append(trigger_kind.strip()[:32])
+        w_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        params.append(max(1, min(200, int(limit or 40))))
+        cur = await self.conn.execute(
+            f"SELECT * FROM turn_traces {w_sql} ORDER BY id DESC LIMIT ?",
+            params,
+        )
+        return [self._hydrate_turn_trace_row(r) for r in await cur.fetchall()]
+
+    async def get_turn_trace_by_turn_id(self, turn_id: str) -> Optional[dict[str, Any]]:
+        tid = str(turn_id or "").strip()
+        if not tid:
+            return None
+        cur = await self.conn.execute("SELECT * FROM turn_traces WHERE turn_id = ? ORDER BY id DESC LIMIT 1", (tid,))
+        r = await cur.fetchone()
+        return self._hydrate_turn_trace_row(r) if r else None
+
+    async def find_turn_by_sent_msg_id(self, chat_id: int, bot_msg_id: int) -> Optional[dict[str, Any]]:
+        """Locate the turn_trace that sent `bot_msg_id` (used for post-restart reaction/reply attribution)."""
+        mid = int(bot_msg_id or 0)
+        if mid <= 0:
+            return None
+        cur = await self.conn.execute(
+            "SELECT * FROM turn_traces WHERE chat_id = ? AND sent_msg_ids_json LIKE ? ORDER BY id DESC LIMIT 10",
+            (int(chat_id), f"%{mid}%"),
+        )
+        for r in await cur.fetchall():
+            d = self._hydrate_turn_trace_row(r)
+            if mid in [int(x) for x in (d.get("sent_msg_ids") or ())]:
+                return d
+        return None
+
+    async def log_decision(
+        self,
+        *,
+        subsystem: str,
+        decision: str,
+        chat_id: int = 0,
+        thread_id: int = 0,
+        msg_id: int = 0,
+        user_id: int = 0,
+        turn_id: str = "",
+        score: Optional[float] = None,
+        threshold: Optional[float] = None,
+        model: str = "",
+        latency_ms: int = 0,
+        reason: str = "",
+        input_state: str = "",
+        meta: Optional[dict[str, Any]] = None,
+    ) -> int:
+        if self.conn is None:
+            return 0
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO decision_log(
+                    ts, chat_id, thread_id, msg_id, user_id, turn_id, subsystem,
+                    decision, score, threshold, model, latency_ms, reason, input_state, meta_json
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), int(chat_id or 0), int(thread_id or 0), int(msg_id or 0),
+                    int(user_id or 0), str(turn_id or "")[:40], str(subsystem or "")[:48],
+                    str(decision or "")[:48],
+                    (float(score) if score is not None else None),
+                    (float(threshold) if threshold is not None else None),
+                    str(model or "")[:80], int(latency_ms or 0),
+                    str(reason or "")[:240],
+                    str(input_state or "")[:3200],
+                    json.dumps(meta or {}, ensure_ascii=False, default=str)[:4000],
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def link_decision_turn(self, decision_id: int, turn_id: str) -> None:
+        if self.conn is None or not decision_id or not turn_id:
+            return
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE decision_log SET turn_id = ? WHERE id = ?",
+                (str(turn_id)[:40], int(decision_id)),
+            )
+            await self.conn.commit()
+
+    async def list_decisions(
+        self,
+        *,
+        limit: int = 50,
+        chat_id: Optional[int] = None,
+        subsystem: str = "",
+        turn_id: str = "",
+        decision: str = "",
+        since_ts: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if chat_id is not None:
+            where.append("chat_id = ?")
+            params.append(int(chat_id))
+        if (subsystem or "").strip():
+            where.append("subsystem = ?")
+            params.append(subsystem.strip()[:48])
+        if (turn_id or "").strip():
+            where.append("turn_id = ?")
+            params.append(turn_id.strip()[:40])
+        if (decision or "").strip():
+            where.append("decision = ?")
+            params.append(decision.strip()[:48])
+        if since_ts is not None and float(since_ts) > 0:
+            where.append("ts >= ?")
+            params.append(float(since_ts))
+        w_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        params.append(max(1, min(300, int(limit or 50))))
+        cur = await self.conn.execute(f"SELECT * FROM decision_log {w_sql} ORDER BY id DESC LIMIT ?", params)
+        out: list[dict[str, Any]] = []
         for r in await cur.fetchall():
             d = dict(r)
             try:
-                d["steps"] = json.loads(d.get("steps_json") or "[]")
+                d["meta"] = json.loads(d.get("meta_json") or "{}")
             except Exception:
-                d["steps"] = []
+                d["meta"] = {}
             out.append(d)
         return out
+
+    async def log_chat_feedback(
+        self,
+        *,
+        chat_id: int,
+        feedback_kind: str,
+        thread_id: int = 0,
+        turn_id: str = "",
+        trigger_kind: str = "",
+        bot_msg_id: int = 0,
+        actor_user_id: int = 0,
+        actor_name: str = "",
+        sentiment: str = "neutral",
+        emoji: str = "",
+        followup_msg_id: int = 0,
+        delay_sec: Optional[float] = 0.0,
+        preview: str = "",
+        meta: Optional[dict[str, Any]] = None,
+    ) -> int:
+        if self.conn is None:
+            return 0
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO chat_feedback(
+                    ts, chat_id, thread_id, turn_id, trigger_kind, bot_msg_id, actor_user_id, actor_name,
+                    feedback_kind, sentiment, emoji, followup_msg_id, delay_sec, preview, meta_json
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), int(chat_id), int(thread_id or 0), str(turn_id or "")[:40],
+                    str(trigger_kind or "")[:32], int(bot_msg_id or 0), int(actor_user_id or 0),
+                    str(actor_name or "")[:80],
+                    str(feedback_kind or "")[:40], str(sentiment or "neutral")[:24],
+                    str(emoji or "")[:16], int(followup_msg_id or 0),
+                    round(float(delay_sec or 0.0), 2),
+                    str(preview or "")[:400],
+                    json.dumps(meta or {}, ensure_ascii=False, default=str)[:2000],
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def list_chat_feedback(
+        self,
+        *,
+        limit: int = 100,
+        chat_id: Optional[int] = None,
+        turn_id: str = "",
+        bot_msg_id: int = 0,
+        feedback_kind: str = "",
+        since_ts: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if chat_id is not None:
+            where.append("chat_id = ?")
+            params.append(int(chat_id))
+        if (turn_id or "").strip():
+            where.append("turn_id = ?")
+            params.append(turn_id.strip()[:40])
+        if int(bot_msg_id or 0) > 0:
+            where.append("bot_msg_id = ?")
+            params.append(int(bot_msg_id))
+        if (feedback_kind or "").strip():
+            where.append("feedback_kind = ?")
+            params.append(feedback_kind.strip()[:40])
+        if since_ts is not None and float(since_ts) > 0:
+            where.append("ts >= ?")
+            params.append(float(since_ts))
+        w_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        params.append(max(1, min(500, int(limit or 100))))
+        cur = await self.conn.execute(f"SELECT * FROM chat_feedback {w_sql} ORDER BY id DESC LIMIT ?", params)
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["meta"] = json.loads(d.get("meta_json") or "{}")
+            except Exception:
+                d["meta"] = {}
+            out.append(d)
+        return out
+
+    async def get_behavior_summary(
+        self, *, chat_id: Optional[int] = None, since_ts: float = 0.0, hours: Optional[float] = None
+    ) -> dict[str, Any]:
+        """Aggregate behavioral analytics across turn_traces, decision_log, and chat_feedback."""
+        eff_since = float(since_ts or 0.0)
+        if eff_since <= 0.0 and hours is not None and float(hours) > 0:
+            eff_since = time.time() - float(hours) * 3600.0
+        where_t = ["ts >= ?"]
+        params_t: list[Any] = [eff_since]
+        if chat_id is not None:
+            where_t.append("chat_id = ?")
+            params_t.append(int(chat_id))
+        w_sql = " AND ".join(where_t)
+
+        cur_tt = await self.conn.execute(
+            f"""SELECT trigger_kind, COUNT(*) AS n,
+                       SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
+                       SUM(CASE WHEN suppressed_reason = 'silent_opt_out' THEN 1 ELSE 0 END) AS silent_n,
+                       AVG(total_ms) AS avg_ms,
+                       SUM(prompt_tokens) AS pt, SUM(cached_tokens) AS ct
+                FROM turn_traces WHERE {w_sql} GROUP BY trigger_kind""",
+            params_t,
+        )
+        by_trigger: dict[str, dict[str, Any]] = {}
+        tot_turns = tot_pt = tot_ct = 0
+        for r in await cur_tt.fetchall():
+            tk = str(r["trigger_kind"] or "direct")
+            n = int(r["n"] or 0)
+            pt = int(r["pt"] or 0)
+            ct = int(r["ct"] or 0)
+            tot_turns += n
+            tot_pt += pt
+            tot_ct += ct
+            by_trigger[tk] = {
+                "turns": n,
+                "errors": int(r["errs"] or 0),
+                "silent_opt_outs": int(r["silent_n"] or 0),
+                "avg_ms": round(float(r["avg_ms"] or 0.0), 1),
+                "cache_hit_pct": round(100.0 * ct / max(1, pt), 1) if pt else 0.0,
+            }
+
+        cur_dec = await self.conn.execute(
+            f"""SELECT subsystem, decision, COUNT(*) AS n, AVG(score) AS avg_score, AVG(latency_ms) AS avg_ms
+                FROM decision_log WHERE {w_sql} GROUP BY subsystem, decision""",
+            params_t,
+        )
+        decisions_agg: dict[str, dict[str, Any]] = {}
+        for r in await cur_dec.fetchall():
+            sub = str(r["subsystem"] or "unknown")
+            dec = str(r["decision"] or "unknown")
+            decisions_agg.setdefault(sub, {})[dec] = {
+                "count": int(r["n"] or 0),
+                "avg_score": round(float(r["avg_score"]), 3) if r["avg_score"] is not None else None,
+                "avg_ms": round(float(r["avg_ms"] or 0.0), 1),
+            }
+
+        cur_fb = await self.conn.execute(
+            f"""SELECT feedback_kind, sentiment, trigger_kind, COUNT(*) AS n
+                FROM chat_feedback WHERE {w_sql} GROUP BY feedback_kind, sentiment, trigger_kind""",
+            params_t,
+        )
+        feedback_agg: list[dict[str, Any]] = []
+        fb_by_kind: dict[str, int] = {}
+        for r in await cur_fb.fetchall():
+            fk = str(r["feedback_kind"])
+            cnt = int(r["n"] or 0)
+            fb_by_kind[fk] = fb_by_kind.get(fk, 0) + cnt
+            feedback_agg.append({
+                "feedback_kind": fk,
+                "sentiment": str(r["sentiment"]),
+                "trigger_kind": str(r["trigger_kind"]),
+                "count": cnt,
+            })
+
+        cur_auto = await self.conn.execute(
+            f"""SELECT turn_id FROM turn_traces
+                WHERE {w_sql} AND turn_id != ''
+                  AND trigger_kind IN ('context_ai', 'spontaneous')
+                  AND suppressed_reason != 'silent_opt_out'""",
+            params_t,
+        )
+        auto_tids = {str(r["turn_id"]) for r in await cur_auto.fetchall()}
+        engaged_tids: set[str] = set()
+        if auto_tids:
+            ph_a = ",".join("?" for _ in auto_tids)
+            cur_eng = await self.conn.execute(
+                f"""SELECT DISTINCT turn_id FROM chat_feedback
+                    WHERE turn_id IN ({ph_a})
+                      AND (feedback_kind = 'reply_to_bot'
+                           OR (feedback_kind = 'reaction' AND sentiment IN ('positive', 'funny')))""",
+                list(auto_tids),
+            )
+            engaged_tids = {str(r["turn_id"]) for r in await cur_eng.fetchall()}
+
+        return {
+            "total_turns": tot_turns,
+            "overall_cache_hit_pct": round(100.0 * tot_ct / max(1, tot_pt), 1) if tot_pt else 0.0,
+            "by_trigger": by_trigger,
+            "decisions": decisions_agg,
+            "feedback": feedback_agg,
+            "feedback_by_kind": fb_by_kind,
+            "autonomous_engagement": {
+                "autonomous_turns": len(auto_tids),
+                "engaged_turns": len(engaged_tids),
+                "rate_pct": round(100.0 * len(engaged_tids) / len(auto_tids), 1) if auto_tids else 0.0,
+            },
+        }
 
     # ---- v3: Self-Growing Skill Drafts ----
     async def create_skill_draft(

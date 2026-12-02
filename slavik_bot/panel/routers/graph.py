@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ...memory_engine import EDGE_WEIGHTS, MemoryEngine
+from ...telemetry import emit_event
 from ..deps import PanelContext
 
 
@@ -152,6 +153,22 @@ def build_router(pctx: PanelContext) -> APIRouter:
             row_e = await cur.fetchone()
             await eng.conn.commit()
             eid = int(row_e["id"]) if row_e else int(cur.lastrowid or 0)
+        emit_event(
+            "graph_edge_write",
+            chat_id=cid,
+            ok=True,
+            echo_info=True,
+            data={
+                "action": "create",
+                "edge_id": eid,
+                "src_version": src_v,
+                "dst_version": dst_v,
+                "edge_type": et,
+                "direction": direction,
+                "weight": w,
+                "basis": req.basis[:120],
+            },
+        )
         return {"ok": True, "edge_id": eid, "weight": w}
 
     @router.post("/edges/{edge_id}/suppress")
@@ -159,6 +176,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
         async with pctx.db._write_lock:
+            cur_i = await eng.conn.execute("SELECT chat_id, src_version, dst_version, edge_type FROM memory_edges WHERE id = ?", (int(edge_id),))
+            info = await cur_i.fetchone()
             cur = await eng.conn.execute(
                 "UPDATE memory_edges SET suppressed_by_admin = 1, suppress_reason = ? WHERE id = ?",
                 (req.reason[:200], int(edge_id)),
@@ -166,6 +185,20 @@ def build_router(pctx: PanelContext) -> APIRouter:
             await eng.conn.commit()
             if (cur.rowcount or 0) == 0:
                 raise HTTPException(status_code=404, detail="Edge not found")
+        emit_event(
+            "graph_edge_write",
+            chat_id=int(info["chat_id"]) if info else None,
+            ok=True,
+            echo_info=True,
+            data={
+                "action": "suppress",
+                "edge_id": int(edge_id),
+                "src_version": int(info["src_version"]) if info else None,
+                "dst_version": int(info["dst_version"]) if info else None,
+                "edge_type": str(info["edge_type"]) if info else "",
+                "reason": req.reason[:200],
+            },
+        )
         return {"ok": True, "edge_id": int(edge_id), "suppressed": True}
 
     @router.post("/edges/{edge_id}/restore")
@@ -173,6 +206,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
         async with pctx.db._write_lock:
+            cur_i = await eng.conn.execute("SELECT chat_id, src_version, dst_version, edge_type FROM memory_edges WHERE id = ?", (int(edge_id),))
+            info = await cur_i.fetchone()
             cur = await eng.conn.execute(
                 "UPDATE memory_edges SET suppressed_by_admin = 0, suppress_reason = '' WHERE id = ?",
                 (int(edge_id),),
@@ -180,6 +215,19 @@ def build_router(pctx: PanelContext) -> APIRouter:
             await eng.conn.commit()
             if (cur.rowcount or 0) == 0:
                 raise HTTPException(status_code=404, detail="Edge not found")
+        emit_event(
+            "graph_edge_write",
+            chat_id=int(info["chat_id"]) if info else None,
+            ok=True,
+            echo_info=True,
+            data={
+                "action": "restore",
+                "edge_id": int(edge_id),
+                "src_version": int(info["src_version"]) if info else None,
+                "dst_version": int(info["dst_version"]) if info else None,
+                "edge_type": str(info["edge_type"]) if info else "",
+            },
+        )
         return {"ok": True, "edge_id": int(edge_id), "suppressed": False}
 
     return router

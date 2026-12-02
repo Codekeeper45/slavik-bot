@@ -5,8 +5,14 @@ import { renderParticipants } from "./views/participants.js";
 import { renderWorld } from "./views/world.js";
 import { renderGraph } from "./views/graph.js";
 import { renderPolicy } from "./views/policy.js";
+import { renderTelemetry } from "./views/telemetry.js";
 
 const VIEWS = {
+  telemetry: {
+    title: "Телеметрия и Бенчмарк Славика",
+    sub: "Общий индекс качества (0–100), оценки 6 подсистем, Decision-1, реакции чата и сырые логи JSONL",
+    render: renderTelemetry,
+  },
   workbench: {
     title: "Recall Workbench (System 1 & KV-кэш)",
     sub: "Живой разбор System 1, Eq. 1–4, 50-сообщенного окна и KV-кэша (0 побочных эффектов)",

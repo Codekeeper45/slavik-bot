@@ -77,7 +77,7 @@ from .sandbox_repl import SandboxManager
 from .skills_forge import SkillsForge
 from .sticker_pack import SlavikStickerPackManager
 from .living_engine import LivingEngine
-from .telemetry import emit_event
+from .telemetry import emit_event, telemetry_scope
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 from .vector_memory import HybridVectorMemory
 
@@ -209,6 +209,12 @@ class SlavikUserbot:
         self._ctx_decision_inflight: set[int] = set()
         # Maps (chat_id, msg_id) -> trigger kind ('direct' | 'spontaneous' | 'context_ai')
         self._trigger_kinds: "OrderedDict[tuple[int, int], str]" = OrderedDict()
+        # Maps (chat_id, msg_id) -> {"reason", "decision_score", "decision_threshold", "decision_log_id"}
+        self._trigger_meta: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
+        # Maps (chat_id, bot_msg_id) -> {"turn_id", "trigger_kind", "ts", "trigger_msg_id", "thread_id"}
+        self._recent_bot_turns: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
+        # Maps (chat_id, thread_id) -> latest autonomous ('context_ai'|'spontaneous') turn for 180s follow-up correlation
+        self._latest_autonomous_by_chat: dict[tuple[int, int], dict[str, Any]] = {}
         self._last_gallery_ts: dict[int, float] = {}
         self._msg_since_compress: dict[int, int] = {}
         self._last_sleep_day: str = ''
@@ -1143,14 +1149,184 @@ class SlavikUserbot:
             log.debug("Media describe error: %s", e)
         return label or type(msg.media).__name__, cheap_desc
 
+    def _record_trigger_meta(self, chat_id: int, msg_id: int, **kwargs: Any) -> None:
+        if not chat_id or not msg_id:
+            return
+        store = getattr(self, "_trigger_meta", None)
+        if store is None:
+            store = OrderedDict()
+            self._trigger_meta = store
+        key = (int(chat_id), int(msg_id))
+        cur = dict(store.get(key) or {})
+        cur.update(kwargs)
+        store[key] = cur
+        while len(store) > 512:
+            store.popitem(last=False)
+
+    def _pop_trigger_meta(self, chat_id: int, msg_id: int) -> dict[str, Any]:
+        store = getattr(self, "_trigger_meta", None)
+        if not store or not chat_id or not msg_id:
+            return {}
+        return dict(store.pop((int(chat_id), int(msg_id)), {}) or {})
+
+    def _register_bot_turn(
+        self,
+        *,
+        chat_id: int,
+        bot_msg_ids: list[int],
+        turn_id: str,
+        trigger_kind: str,
+        trigger_msg_id: int,
+        thread_id: int = 0,
+    ) -> None:
+        if not chat_id or not bot_msg_ids:
+            return
+        now = time.time()
+        turns_map = getattr(self, "_recent_bot_turns", None)
+        if turns_map is None:
+            turns_map = OrderedDict()
+            self._recent_bot_turns = turns_map
+        info = {
+            "turn_id": str(turn_id),
+            "trigger_kind": str(trigger_kind or "direct"),
+            "ts": now,
+            "trigger_msg_id": int(trigger_msg_id or 0),
+            "thread_id": int(thread_id or 0),
+            "bot_msg_id": int(bot_msg_ids[-1]),
+            "followups_logged": 0,
+        }
+        for mid in bot_msg_ids:
+            if int(mid) > 0:
+                turns_map[(int(chat_id), int(mid))] = dict(info, bot_msg_id=int(mid))
+        while len(turns_map) > 1000:
+            turns_map.popitem(last=False)
+        if trigger_kind in ("context_ai", "spontaneous"):
+            auto_map = getattr(self, "_latest_autonomous_by_chat", None)
+            if auto_map is None:
+                auto_map = {}
+                self._latest_autonomous_by_chat = auto_map
+            auto_map[(int(chat_id), int(thread_id or 0))] = info
+
+    async def _correlate_incoming_followup(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int,
+        msg_id: int,
+        reply_to_id: Optional[int],
+        sender_id: int,
+        sender_name: str,
+        text: str,
+    ) -> None:
+        """Correlate human replies to Slavik and post-autonomous follow-up messages back to turn_id."""
+        if not hasattr(self.db, "log_chat_feedback"):
+            return
+        now = time.time()
+        turns_map = getattr(self, "_recent_bot_turns", None) or {}
+        if reply_to_id:
+            hit = turns_map.get((int(chat_id), int(reply_to_id)))
+            bot_ts = float(hit["ts"]) if hit else 0.0
+            turn_id = str(hit["turn_id"]) if hit else ""
+            tkind = str(hit["trigger_kind"]) if hit else ""
+            is_bot_target = hit is not None
+            if not is_bot_target:
+                row = await self.db.get_message_by_id(chat_id, int(reply_to_id))
+                if row and row.get("is_bot"):
+                    is_bot_target = True
+                    bot_ts = float(row.get("ts") or 0.0)
+                    if hasattr(self.db, "find_turn_by_sent_msg_id"):
+                        tr = await self.db.find_turn_by_sent_msg_id(chat_id, int(reply_to_id))
+                        if tr:
+                            turn_id = str(tr.get("turn_id") or "")
+                            tkind = str(tr.get("trigger_kind") or "")
+            if is_bot_target:
+                delay = round(max(0.0, now - bot_ts), 2) if bot_ts > 0 else None
+                await self.db.log_chat_feedback(
+                    chat_id=chat_id,
+                    turn_id=turn_id,
+                    trigger_kind=tkind,
+                    bot_msg_id=int(reply_to_id),
+                    actor_user_id=int(sender_id or 0),
+                    actor_name=sender_name,
+                    feedback_kind="reply_to_bot",
+                    sentiment="engaged",
+                    delay_sec=delay,
+                    preview=text[:240],
+                    meta={"reply_msg_id": int(msg_id), "thread_id": int(thread_id or 0)},
+                )
+                emit_event(
+                    "chat_feedback_followup",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id or None,
+                    ok=True,
+                    echo_info=False,
+                    data={
+                        "feedback_kind": "reply_to_bot",
+                        "bot_msg_id": int(reply_to_id),
+                        "trigger_kind": tkind,
+                        "delay_sec": delay,
+                        "preview": text[:160],
+                    },
+                )
+                return
+
+        auto_map = getattr(self, "_latest_autonomous_by_chat", None) or {}
+        auto_hit = auto_map.get((int(chat_id), int(thread_id or 0)))
+        if auto_hit is not None:
+            age = now - float(auto_hit.get("ts") or 0.0)
+            if 0.0 <= age <= 180.0 and int(auto_hit.get("followups_logged") or 0) < 2:
+                auto_hit["followups_logged"] = int(auto_hit.get("followups_logged") or 0) + 1
+                await self.db.log_chat_feedback(
+                    chat_id=chat_id,
+                    turn_id=str(auto_hit.get("turn_id") or ""),
+                    trigger_kind=str(auto_hit.get("trigger_kind") or ""),
+                    bot_msg_id=int(auto_hit.get("bot_msg_id") or 0),
+                    actor_user_id=int(sender_id or 0),
+                    actor_name=sender_name,
+                    feedback_kind="post_autonomous_followup",
+                    sentiment="neutral",
+                    delay_sec=round(age, 2),
+                    preview=text[:240],
+                    meta={"followup_msg_id": int(msg_id), "thread_id": int(thread_id or 0)},
+                )
+                emit_event(
+                    "chat_feedback_followup",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=str(auto_hit.get("turn_id") or "") or None,
+                    ok=True,
+                    echo_info=False,
+                    data={
+                        "feedback_kind": "post_autonomous_followup",
+                        "bot_msg_id": int(auto_hit.get("bot_msg_id") or 0),
+                        "trigger_kind": str(auto_hit.get("trigger_kind") or ""),
+                        "delay_sec": round(age, 2),
+                        "preview": text[:160],
+                    },
+                )
+
     async def _classify_trigger(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> Optional[str]:
         """Classify why Slavik should reply: 'direct' | 'spontaneous' | 'context_ai' | None."""
+        cid = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
+        mid = int(getattr(event, "id", 0) or 0)
         if is_dm:
-            return "direct" if (event.sender_id == self.settings.owner_id or bool(chat.get("enabled"))) else None
+            if event.sender_id == self.settings.owner_id:
+                self._record_trigger_meta(cid, mid, reason="dm_owner")
+                return "direct"
+            if bool(chat.get("enabled")):
+                self._record_trigger_meta(cid, mid, reason="dm_enabled")
+                return "direct"
+            self._record_trigger_meta(cid, mid, reason="dm_disabled")
+            return None
 
         if not chat.get("enabled"):
+            self._record_trigger_meta(cid, mid, reason="chat_disabled")
             return None
         if not _in_active_hours(chat.get("active_hours", "")):
+            self._record_trigger_meta(cid, mid, reason="outside_active_hours")
             return None
 
         low = (text or "").lower()
@@ -1159,6 +1335,7 @@ class SlavikUserbot:
         if stripped.startswith("@"):
             first_tok = stripped.split(None, 1)[0].rstrip(",:!?.;")
             if len(first_tok) >= 2 and await self.db.is_user_ignored(0, first_tok[1:]):
+                self._record_trigger_meta(cid, mid, reason=f"ignored_at_mention:{first_tok}")
                 return None
 
         # Independent combinable reply triggers (all enabled modes work together)
@@ -1172,11 +1349,13 @@ class SlavikUserbot:
                 try:
                     rep = await event.get_reply_message()
                     if rep and self.me and rep.sender_id == self.me.id:
+                        self._record_trigger_meta(cid, mid, reason="reply_to_bot")
                         return "direct"
                 except Exception:
                     pass
 
             if self.me and self.me.username and f"@{self.me.username.lower()}" in low:
+                self._record_trigger_meta(cid, mid, reason="at_mention")
                 return "direct"
 
             alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
@@ -1189,6 +1368,7 @@ class SlavikUserbot:
             )
             for al in aliases:
                 if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
+                    self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
                     return "direct"
 
         if allow_random and len(low) >= 8:
@@ -1196,13 +1376,18 @@ class SlavikUserbot:
                 chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
             except (TypeError, ValueError):
                 chance = 0.0
-            if chance > 0 and random.random() < chance:
-                return "spontaneous"
+            if chance > 0:
+                roll = random.random()
+                if roll < chance:
+                    self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
+                    return "spontaneous"
 
         if allow_ctx_ai:
             if await self._decide_context_reply(event, text, chat):
                 return "context_ai"
 
+        if cid and mid and (cid, mid) not in (getattr(self, "_trigger_meta", None) or {}):
+            self._record_trigger_meta(cid, mid, reason="no_trigger")
         return None
 
     async def _is_triggered(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> bool:
@@ -1211,9 +1396,13 @@ class SlavikUserbot:
             cid = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
             mid = int(getattr(event, "id", 0) or 0)
             if cid and mid:
-                self._trigger_kinds[(cid, mid)] = kind
-                while len(self._trigger_kinds) > 256:
-                    self._trigger_kinds.popitem(last=False)
+                tk = getattr(self, "_trigger_kinds", None)
+                if tk is None:
+                    tk = OrderedDict()
+                    self._trigger_kinds = tk
+                tk[(cid, mid)] = kind
+                while len(tk) > 256:
+                    tk.popitem(last=False)
             return True
         return False
 
@@ -1222,17 +1411,40 @@ class SlavikUserbot:
         Evaluates recent chat context to decide whether Славик should naturally join the conversation.
         Fail-closed on errors/timeouts and guarded by per-chat cooldown + single-flight lock."""
         chat_id = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
+        cur_mid = int(getattr(event, "id", 0) or 0)
         if not chat_id:
             return False
         raw_txt = (text or "").strip()
         has_media = bool(getattr(getattr(event, "message", None), "media", None))
         if len(raw_txt) < 4 and not has_media:
+            self._record_trigger_meta(chat_id, cur_mid, reason="ctx_skip:short_msg")
+            emit_event(
+                "context_decision_skip",
+                chat_id=chat_id,
+                msg_id=cur_mid,
+                ok=True,
+                echo_info=False,
+                data={"reason": "short_msg", "len": len(raw_txt)},
+            )
             return False
         # Avoid triggering on other bots in contextual mode
+        sender_uid = int(getattr(event, "sender_id", 0) or 0)
         try:
             snd = await event.get_sender()
             if snd and getattr(snd, "bot", False):
+                self._record_trigger_meta(chat_id, cur_mid, reason="ctx_skip:other_bot")
+                emit_event(
+                    "context_decision_skip",
+                    chat_id=chat_id,
+                    user_id=sender_uid,
+                    msg_id=cur_mid,
+                    ok=True,
+                    echo_info=False,
+                    data={"reason": "other_bot"},
+                )
                 return False
+            if snd and getattr(snd, "id", None):
+                sender_uid = int(snd.id)
             sender_name = (
                 " ".join(x for x in (getattr(snd, "first_name", ""), getattr(snd, "last_name", "")) if x).strip()
                 or getattr(snd, "username", "")
@@ -1246,9 +1458,39 @@ class SlavikUserbot:
             cooldown_sec = max(5, min(3600, int(chat.get("context_reply_cooldown_sec") or 25)))
         except (TypeError, ValueError):
             cooldown_sec = 25
-        if now - self._last_ctx_decision_ts.get(chat_id, 0.0) < cooldown_sec:
+        last_ts_map = getattr(self, "_last_ctx_decision_ts", None)
+        if last_ts_map is None:
+            last_ts_map = {}
+            self._last_ctx_decision_ts = last_ts_map
+        elapsed_cd = now - last_ts_map.get(chat_id, 0.0)
+        if elapsed_cd < cooldown_sec:
+            rem_cd = round(cooldown_sec - elapsed_cd, 1)
+            self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_skip:cooldown({rem_cd}s)")
+            emit_event(
+                "context_decision_skip",
+                chat_id=chat_id,
+                user_id=sender_uid,
+                msg_id=cur_mid,
+                ok=True,
+                echo_info=False,
+                data={"reason": "cooldown", "remaining_sec": rem_cd, "cooldown_sec": cooldown_sec},
+            )
             return False
-        if chat_id in self._ctx_decision_inflight:
+        inflight_set = getattr(self, "_ctx_decision_inflight", None)
+        if inflight_set is None:
+            inflight_set = set()
+            self._ctx_decision_inflight = inflight_set
+        if chat_id in inflight_set:
+            self._record_trigger_meta(chat_id, cur_mid, reason="ctx_skip:inflight")
+            emit_event(
+                "context_decision_skip",
+                chat_id=chat_id,
+                user_id=sender_uid,
+                msg_id=cur_mid,
+                ok=True,
+                echo_info=False,
+                data={"reason": "inflight"},
+            )
             return False
 
         try:
@@ -1256,17 +1498,22 @@ class SlavikUserbot:
         except (TypeError, ValueError):
             threshold = 0.68
 
-        self._ctx_decision_inflight.add(chat_id)
+        inflight_set.add(chat_id)
+        t0_dec = time.monotonic()
+        state_str = ""
+        thread_id = 0
+        recent_mids: list[int] = []
         try:
             thread_id = self._extract_thread_id(getattr(event, "message", None))
             recent = await self.db.get_recent_messages(
                 chat_id, limit=10, thread_id=thread_id if thread_id > 0 else None
             )
-            cur_mid = int(getattr(event, "id", 0) or 0)
             lines: list[str] = []
             for r in recent:
                 if int(r.get("msg_id") or 0) == cur_mid:
                     continue
+                if r.get("msg_id"):
+                    recent_mids.append(int(r["msg_id"]))
                 who = "Славик (я)" if r.get("is_bot") else (r.get("sender_name") or "Участник")
                 body = (r.get("text") or "").strip()
                 if not body and r.get("media_desc"):
@@ -1307,30 +1554,118 @@ class SlavikUserbot:
                 session_key=f"ctx_reply_{chat_id}",
                 timeout=8.0,
             )
+            lat_ms = int((time.monotonic() - t0_dec) * 1000)
             ans = (res.get("answers") or {}).get("should_reply") or {}
             score = float(ans.get("noul") or 0.0)
             ok = score >= threshold
+            used_mdl = str(res.get("model") or "gemini-decision-1")
+            in_tok = int((res.get("usage") or {}).get("input_tokens") or 0)
             # Record cooldown on every completed decision (slightly shorter when silent so busy chats still breathe)
-            self._last_ctx_decision_ts[chat_id] = time.time() if ok else (time.time() - cooldown_sec * 0.5)
+            last_ts_map[chat_id] = time.time() if ok else (time.time() - cooldown_sec * 0.5)
+            reason_s = f"score={score:.3f} {'>=' if ok else '<'} threshold={threshold:.2f}"
+            dec_id = 0
+            if hasattr(self.db, "log_decision"):
+                try:
+                    dec_id = await self.db.log_decision(
+                        subsystem="context_ai",
+                        decision=("reply" if ok else "skip"),
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                        msg_id=cur_mid,
+                        user_id=sender_uid,
+                        score=round(score, 4),
+                        threshold=round(threshold, 4),
+                        model=used_mdl,
+                        latency_ms=lat_ms,
+                        reason=reason_s,
+                        input_state=state_str,
+                        meta={
+                            "recent_msg_ids": recent_mids[-10:],
+                            "cooldown_sec": cooldown_sec,
+                            "sender_name": sender_name[:60],
+                            "raw_ans": ans,
+                            "input_tokens": in_tok,
+                        },
+                    )
+                except Exception as e_dl:
+                    log.debug("log_decision skipped: %s", e_dl)
+            self._record_trigger_meta(
+                chat_id,
+                cur_mid,
+                reason=f"context_ai({score:.3f}{'>=' if ok else '<'}{threshold:.2f})",
+                decision_score=round(score, 4),
+                decision_threshold=round(threshold, 4),
+                decision_log_id=dec_id,
+            )
             emit_event(
                 "context_decision",
                 chat_id=chat_id,
+                user_id=sender_uid,
                 msg_id=cur_mid,
-                state={"triggered": ok, "mode": "context_ai"},
+                ok=True,
+                ms=lat_ms,
+                max_str=3500,
+                state={"triggered": ok, "mode": "context_ai", "thread_id": thread_id},
                 data={
-                    "score": round(score, 3),
+                    "score": round(score, 4),
                     "threshold": round(threshold, 2),
-                    "model": str(res.get("model") or "gemini-decision-1"),
+                    "model": used_mdl,
                     "sender": sender_name[:50],
+                    "reason": reason_s,
+                    "decision_log_id": dec_id,
+                    "recent_msg_ids": recent_mids[-10:],
+                    "input_tokens": in_tok,
+                    "input_state": state_str[:3000],
                 },
                 echo_info=ok,
             )
             return ok
         except Exception as e:
+            lat_ms = int((time.monotonic() - t0_dec) * 1000)
             log.debug("Context reply decision failed chat=%s (fail-closed): %s", chat_id, e)
+            err_s = f"{type(e).__name__}: {str(e)[:200]}"
+            dec_id = 0
+            if hasattr(self.db, "log_decision"):
+                try:
+                    dec_id = await self.db.log_decision(
+                        subsystem="context_ai",
+                        decision="error",
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                        msg_id=cur_mid,
+                        user_id=sender_uid,
+                        score=None,
+                        threshold=round(threshold, 4),
+                        model="gemini-decision-1",
+                        latency_ms=lat_ms,
+                        reason=err_s,
+                        input_state=state_str,
+                        meta={"recent_msg_ids": recent_mids[-10:], "sender_name": sender_name[:60]},
+                    )
+                except Exception:
+                    pass
+            self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_error:{type(e).__name__}", decision_log_id=dec_id)
+            emit_event(
+                "context_decision",
+                chat_id=chat_id,
+                user_id=sender_uid,
+                msg_id=cur_mid,
+                ok=False,
+                ms=lat_ms,
+                max_str=3500,
+                error=err_s,
+                state={"triggered": False, "mode": "context_ai", "thread_id": thread_id},
+                data={
+                    "threshold": round(threshold, 2),
+                    "sender": sender_name[:50],
+                    "decision_log_id": dec_id,
+                    "input_state": state_str[:3000],
+                },
+                echo_info=False,
+            )
             return False
         finally:
-            self._ctx_decision_inflight.discard(chat_id)
+            inflight_set.discard(chat_id)
 
     async def _handle_deleted(self, event) -> None:
         chat_id = event.chat_id  # None for private chats / basic groups (Telegram doesn't say where)
@@ -1421,6 +1756,9 @@ class SlavikUserbot:
         if not chat or not chat.get("enabled"):
             return
         recent_r = getattr(upd.reactions, "recent_reactions", None) or []
+        turns_map = getattr(self, "_recent_bot_turns", None) or {}
+        turn_hit = turns_map.get((int(chat_id), int(msg_id)))
+        db_turn_loaded = False
         for rr in recent_r[:5]:
             uid = getattr(getattr(rr, "peer_id", None), "user_id", None)
             if not uid or uid == self.me.id:
@@ -1429,13 +1767,66 @@ class SlavikUserbot:
             if not em:
                 continue
             key = (chat_id, msg_id, int(uid), em)
-            if key in self._seen_reactions:
+            seen_r = getattr(self, "_seen_reactions", None)
+            if seen_r is None:
+                seen_r = OrderedDict()
+                self._seen_reactions = seen_r
+            if key in seen_r:
                 continue  # the same reaction is re-sent in every subsequent update
-            self._seen_reactions[key] = time.time()
-            while len(self._seen_reactions) > 5000:
-                self._seen_reactions.popitem(last=False)
+            now_r = time.time()
+            seen_r[key] = now_r
+            while len(seen_r) > 5000:
+                seen_r.popitem(last=False)
             # v8.6: Isolated emoji clicks (e.g. playful 💀/🤡) no longer programmatically mutate
             # person trust/friction portraits — social dynamics are judged holistically by AI in context.
+            # v8.7: Record behavioral reaction telemetry correlated with turn_id & trigger_kind!
+            if turn_hit is None and not db_turn_loaded and hasattr(self.db, "find_turn_by_sent_msg_id"):
+                db_turn_loaded = True
+                try:
+                    turn_hit = await self.db.find_turn_by_sent_msg_id(chat_id, msg_id)
+                except Exception:
+                    turn_hit = None
+            raw_cat = "neutral"
+            try:
+                if hasattr(self, "living") and hasattr(self.living, "classify_reaction"):
+                    raw_cat = self.living.classify_reaction(em)[0]
+            except Exception:
+                raw_cat = "neutral"
+            sent_lbl = "negative" if raw_cat == "toxic" else raw_cat
+            t_id = str((turn_hit or {}).get("turn_id") or "")
+            tkind = str((turn_hit or {}).get("trigger_kind") or "")
+            bot_ts = float((turn_hit or {}).get("ts") or 0.0)
+            delay = round(max(0.0, now_r - bot_ts), 2) if bot_ts > 0 else None
+            if hasattr(self.db, "log_chat_feedback"):
+                try:
+                    await self.db.log_chat_feedback(
+                        chat_id=chat_id,
+                        turn_id=t_id,
+                        trigger_kind=tkind,
+                        bot_msg_id=msg_id,
+                        actor_user_id=int(uid),
+                        feedback_kind="reaction",
+                        emoji=em,
+                        sentiment=sent_lbl,
+                        delay_sec=delay,
+                    )
+                except Exception:
+                    pass
+            emit_event(
+                "chat_feedback_reaction",
+                chat_id=chat_id,
+                user_id=int(uid),
+                msg_id=msg_id,
+                turn_id=t_id or None,
+                ok=True,
+                echo_info=False,
+                data={
+                    "emoji": em,
+                    "sentiment": sent_lbl,
+                    "trigger_kind": tkind,
+                    "delay_sec": delay,
+                },
+            )
 
     async def _save_bot_message(
         self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int], thread_id: int = 0
@@ -1722,8 +2113,25 @@ class SlavikUserbot:
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
         )
+        # Correlate human replies to Slavik and post-autonomous follow-ups back to turn_id
+        try:
+            await self._correlate_incoming_followup(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                msg_id=int(event.id),
+                reply_to_id=reply_to_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                text=stored_text,
+            )
+        except Exception as e_fb:
+            log.debug("incoming followup correlation skipped: %s", e_fb)
         triggered = await self._is_triggered(event, text, chat, is_dm)
         trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
+        tmeta = self._pop_trigger_meta(chat_id, int(event.id))
+        trigger_reason = str(tmeta.get("reason") or "")
+        decision_score = tmeta.get("decision_score")
+        decision_log_id = tmeta.get("decision_log_id")
         # Skip premature pre-vision indexing when a triggered media message will be described & indexed right below
         if (stored_text.strip() or m_cheap.strip()) and not (triggered and getattr(event, "media", None)):
             self._spawn_bg(
@@ -1756,11 +2164,14 @@ class SlavikUserbot:
             state={
                 "triggered": bool(triggered),
                 "trigger_kind": trigger_kind,
+                "reason": trigger_reason,
+                "decision_score": decision_score,
+                "decision_threshold": tmeta.get("decision_threshold"),
                 "enabled": bool(chat.get("enabled")),
                 "is_dm": is_dm,
                 "thread_id": thread_id,
             },
-            data={"sender": sender_name[:50], "preview": text[:120]},
+            data={"sender": sender_name[:50], "preview": text[:160]},
             echo_info=bool(triggered),
         )
 
@@ -1998,6 +2409,9 @@ class SlavikUserbot:
                     quote_text=quote_text,
                     thread_id=thread_id,
                     trigger_kind=(trigger_kind or "direct"),
+                    decision_score=decision_score,
+                    decision_log_id=decision_log_id,
+                    trigger_reason=trigger_reason,
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -2074,8 +2488,26 @@ class SlavikUserbot:
         thread_id: int = 0,
         is_owner: Optional[bool] = None,
         trigger_kind: str = "direct",
+        decision_score: Optional[float] = None,
+        decision_log_id: Optional[int] = None,
+        trigger_reason: str = "",
     ) -> None:
         turn_id = uuid.uuid4().hex[:10]
+        _scope_cm = telemetry_scope(
+            turn_id=turn_id,
+            chat_id=int(chat_id),
+            user_id=int(sender_id or 0),
+            msg_id=int(msg_id or 0),
+        )
+        _scope_cm.__enter__()
+        try:
+            if decision_log_id and hasattr(self.db, "link_decision_turn"):
+                try:
+                    await self.db.link_decision_turn(int(decision_log_id), turn_id)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         eff_is_owner = (int(sender_id) == int(self.settings.owner_id)) if is_owner is None else bool(is_owner)
         persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
         win_meta: Optional[dict[str, Any]] = None
@@ -2425,6 +2857,9 @@ class SlavikUserbot:
             state={
                 "model": model,
                 "persona": persona.get("id") or "slavik",
+                "trigger_kind": trigger_kind,
+                "trigger_reason": trigger_reason,
+                "decision_score": decision_score,
                 "is_owner": eff_is_owner,
                 "is_dm": is_dm,
                 "thread_id": thread_id,
@@ -2435,7 +2870,46 @@ class SlavikUserbot:
                 "active_game": (active_game.get("game_type") if isinstance(active_game, dict) else ""),
                 "recent_msgs": len(recent),
             },
-            data={"sender": sender_name[:50], "trigger": clean_trig[:180], "skill_hint": bool(skill_hint)},
+            data={"sender": sender_name[:50], "trigger": clean_trig[:220], "skill_hint": bool(skill_hint)},
+        )
+        _win_snap = (
+            {k: v for k, v in win_meta.items() if k != "messages"}
+            if isinstance(win_meta, dict)
+            else None
+        )
+        emit_event(
+            "turn_context_snapshot",
+            chat_id=chat_id,
+            user_id=sender_id,
+            msg_id=msg_id,
+            turn_id=turn_id,
+            ok=True,
+            echo_info=False,
+            max_str=2500,
+            data={
+                "trigger_kind": trigger_kind,
+                "trigger_reason": trigger_reason,
+                "decision_score": decision_score,
+                "decision_log_id": decision_log_id,
+                "prefix_hash": assembled.prefix_hash,
+                "dynamic_hash": assembled.dynamic_hash,
+                "messages_count": len(messages),
+                "static_sys_chars": len(static_sys),
+                "stable_world_chars": len(stable_world_block),
+                "dyn_ctx_chars": len(dyn_ctx),
+                "window_meta": _win_snap,
+                "focused_uids": focused_uids[:10],
+                "recalled_fact_ids": [int(x["id"]) for x in (getattr(s1_res, "facts_situations", None) or [])],
+                "portrait_uids": [int(p["user_id"]) for p in (getattr(s1_res, "portraits", None) or [])],
+                "open_loop_ids": [int(o["id"]) for o in (getattr(s1_res, "open_loops", None) or [])],
+                "graph_pointer_ids": [int(g["id"]) for g in (getattr(s1_res, "graph_pointers", None) or [])],
+                "lore_count": len(lore_hits),
+                "vault_count": len(vault_items),
+                "meme_hits_count": len(meme_hits),
+                "reply_to_id": reply_to_id,
+                "has_skill_block": bool(skill_block),
+                "allow_nsfw": bool(chat.get("allow_nsfw", 0)),
+            },
         )
 
         tctx = ToolContext(
@@ -2483,6 +2957,7 @@ class SlavikUserbot:
         ok_tool_names: set[str] = set()
         trace_steps: list[dict[str, Any]] = []
         python_runs: list[dict[str, Any]] = []
+        reasoning_parts: list[str] = []
         tool_msg_handles: dict[int, str] = {}
         res_counter = 0
         err_txt = ""
@@ -2568,6 +3043,9 @@ class SlavikUserbot:
                 total_ms += res["latency_ms"]
 
                 tcalls = res.get("tool_calls") or []
+                step_reasoning = str(res.get("reasoning") or "").strip()
+                if step_reasoning:
+                    reasoning_parts.append(f"[s{step + 1}] {step_reasoning[:900]}")
                 emit_event(
                     "llm_call",
                     chat_id=chat_id,
@@ -2575,6 +3053,7 @@ class SlavikUserbot:
                     msg_id=msg_id,
                     turn_id=turn_id,
                     ms=int(res["latency_ms"]),
+                    max_str=2500,
                     data={
                         "step": step + 1,
                         "model": used_model,
@@ -2583,8 +3062,19 @@ class SlavikUserbot:
                         "cached_tokens_reported": bool(res.get("cached_tokens_reported", False)),
                         "prefix_hash": tctx.ledger.prefix_hash,
                         "completion_tokens": res["completion_tokens"],
+                        "finish_reason": str(res.get("finish_reason") or ""),
                         "tool_calls": [((tc.get("function") or {}).get("name", "")) for tc in tcalls],
+                        "tool_calls_detail": [
+                            {
+                                "name": (tc.get("function") or {}).get("name", ""),
+                                "args": str((tc.get("function") or {}).get("arguments", ""))[:400],
+                            }
+                            for tc in tcalls[:8]
+                        ],
                         "content_len": len(res.get("content") or ""),
+                        "draft_preview": (res.get("content") or "")[:600],
+                        "reasoning_len": len(step_reasoning),
+                        "reasoning_preview": step_reasoning[:1500],
                     },
                 )
                 if not tcalls or last_step:
@@ -2701,6 +3191,7 @@ class SlavikUserbot:
                         turn_id=turn_id,
                         ok=tc_ok,
                         ms=dur_ms,
+                        max_str=2500,
                         state={
                             "sent_media": tctx.sent_media_in_turn,
                             "sent_voice": tctx.sent_voice_in_turn,
@@ -2708,13 +3199,15 @@ class SlavikUserbot:
                             "replied_in_turn": tctx.replied_in_turn,
                             "replied_to_other": tctx.replied_to_other_in_turn,
                             "parallel_batch": parallel_batch,
+                            "verified_msg_ids_cnt": len(tctx.verified_msg_ids),
                         },
                         data={
                             "step": step + 1,
                             "tool": item["fn"],
                             "args": item["parsed_args"],
                             "out_len": len(out_val),
-                            "out_preview": out_val[:220],
+                            "raw_len": len(raw_val),
+                            "out_preview": out_val[:2000],
                         },
                     )
                     return out_val, raw_val, dur_ms, tc_ok
@@ -2920,8 +3413,23 @@ class SlavikUserbot:
                 chat_id=chat_id,
                 msg_id=msg_id,
                 turn_id=turn_id,
-                data={"reason": suppressed_reason, "trigger_kind": trigger_kind},
+                data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "decision_score": decision_score},
             )
+            if hasattr(self.db, "log_chat_feedback"):
+                self._spawn_bg(
+                    self.db.log_chat_feedback(
+                        chat_id=chat_id,
+                        turn_id=turn_id,
+                        trigger_kind=trigger_kind,
+                        bot_msg_id=0,
+                        actor_user_id=int(sender_id or 0),
+                        actor_name=sender_name,
+                        feedback_kind="silent_opt_out",
+                        sentiment="neutral",
+                        preview=clean_trig[:200],
+                        meta={"decision_score": decision_score},
+                    )
+                )
             final_text = ""
         elif trigger_kind == "direct" and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
             # Never allow silent opt-out when someone directly addressed Slavik
@@ -3036,18 +3544,22 @@ class SlavikUserbot:
                 unlinked_ids = sorted(cid_m for cid_m in cand_link_ids if cid_m not in valid_link_ids)
                 if unlinked_ids:
                     log.info("Unlinked unverified/nonexistent #msg_ids chat=%s: %s", chat_id, unlinked_ids[:12])
-                    emit_event(
-                        "invalid_msg_links_unlinked",
-                        chat_id=chat_id,
-                        msg_id=msg_id,
-                        turn_id=turn_id,
-                        ok=False,
-                        data={
-                            "unlinked_ids": unlinked_ids[:15],
-                            "future_ids": future_bad[:10],
-                            "missing_ids": deleted_or_missing[:10],
-                        },
-                    )
+                emit_event(
+                    "link_verify",
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id,
+                    ok=(not unlinked_ids),
+                    echo_info=bool(unlinked_ids),
+                    data={
+                        "candidates": sorted(cand_link_ids)[:20],
+                        "verified_count": len(cand_link_ids) - len(unlinked_ids),
+                        "batch_checked": len(suspect_ids),
+                        "unlinked_ids": unlinked_ids[:15],
+                        "future_ids": future_bad[:10],
+                        "purged_deleted_ids": deleted_or_missing[:10],
+                    },
+                )
             # Only force single bubble on pure 1-word minimal fillers when Slavik did NOT intentionally burst with `||`!
             _minimal_filler = bool(
                 re.fullmatch(
@@ -3157,6 +3669,49 @@ class SlavikUserbot:
             if isinstance(st, dict) and st.get("ok") is False and st.get("tool") not in ("final_answer",)
         ]
 
+        all_sent_ids = list(
+            dict.fromkeys(
+                [int(x) for x in (getattr(tctx, "sent_msg_ids_in_turn", None) or ()) if int(x) > 0]
+                + [int(r["msg_id"]) for r in sent_receipts if int(r.get("msg_id") or 0) > 0]
+            )
+        )
+        if all_sent_ids:
+            self._register_bot_turn(
+                chat_id=chat_id,
+                bot_msg_ids=all_sent_ids,
+                turn_id=turn_id,
+                trigger_kind=trigger_kind,
+                trigger_msg_id=msg_id,
+                thread_id=thread_id,
+            )
+
+        recall_summary: dict[str, Any] = {}
+        if s1_res is not None:
+            _s1_facts = list(getattr(s1_res, "facts_situations", None) or ())
+            _s1_ports = list(getattr(s1_res, "portraits", None) or ())
+            _s1_loops = list(getattr(s1_res, "open_loops", None) or ())
+            _s1_graph = list(getattr(s1_res, "graph_pointers", None) or ())
+            _s1_tr = getattr(s1_res, "trace", None) or {}
+            recall_summary = {
+                "mode": str(getattr(s1_res, "mode", "") or ""),
+                "elapsed_ms": round(float(getattr(s1_res, "elapsed_ms", 0.0) or 0.0), 2),
+                "timed_out": bool(getattr(s1_res, "timed_out", False)),
+                "admitted_ids": [int(x["id"]) for x in _s1_facts],
+                "admitted_previews": [
+                    {"id": int(x["id"]), "family": x["family"], "tier": x.get("tier"), "stmt": str(x["statement"])[:120]}
+                    for x in _s1_facts[:8]
+                ],
+                "portrait_uids": [int(p["user_id"]) for p in _s1_ports],
+                "open_loop_ids": [int(o["id"]) for o in _s1_loops],
+                "graph_pointer_ids": [int(g["id"]) for g in _s1_graph],
+                "lex_candidates": _s1_tr.get("lex_candidates", 0),
+                "dense_candidates": _s1_tr.get("dense_candidates", 0),
+                "rejected_count": len(_s1_tr.get("rejected_sample") or ()),
+                "federated_peers": [int(p["chat_id"]) for p in (_s1_tr.get("federated_peers") or ())],
+            }
+        reasoning_joined = "\n---\n".join(reasoning_parts)[:2000]
+        effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:1200] if tctx.sent_texts_in_turn else "")
+
         total_wall_ms = int((time.monotonic() - turn_t0) * 1000)
         emit_event(
             "turn_end",
@@ -3166,8 +3721,10 @@ class SlavikUserbot:
             turn_id=turn_id,
             ok=(not err_txt),
             ms=total_wall_ms,
+            max_str=2000,
             state={
-                "sent_final_ids": [int(r["msg_id"]) for r in sent_receipts],
+                "trigger_kind": trigger_kind,
+                "sent_final_ids": all_sent_ids,
                 "sent_media": tctx.sent_media_in_turn,
                 "sent_voice": tctx.sent_voice_in_turn,
                 "replied_in_turn": tctx.replied_in_turn,
@@ -3179,7 +3736,9 @@ class SlavikUserbot:
                 "prompt_tokens": total_pt,
                 "cached_tokens": total_cat,
                 "completion_tokens": total_ct,
-                "final_len": len(final_text),
+                "final_len": len(effective_final_preview),
+                "final_preview": effective_final_preview[:600],
+                "decision_score": decision_score,
             },
             error=err_txt,
         )
@@ -3193,7 +3752,7 @@ class SlavikUserbot:
             cached_tokens=total_cat,
             completion_tokens=total_ct,
             latency_ms=total_ms,
-            summary=((final_text or "[media only]")[:150] + (f" | tools: {','.join(tool_names[:8])}" if tool_names else ""))[:300],
+            summary=((effective_final_preview or "[media only]")[:150] + (f" | tools: {','.join(tool_names[:8])}" if tool_names else ""))[:300],
             error=err_txt,
         )
         try:
@@ -3208,6 +3767,15 @@ class SlavikUserbot:
                 completion_tokens=total_ct,
                 total_ms=total_wall_ms,
                 error=err_txt,
+                turn_id=turn_id,
+                trigger_kind=trigger_kind,
+                trigger_text=clean_trig[:800],
+                final_text=effective_final_preview[:1500],
+                sent_msg_ids=all_sent_ids,
+                recall_summary=recall_summary,
+                decision_score=decision_score,
+                reasoning_preview=reasoning_joined,
+                suppressed_reason=suppressed_reason,
             )
         except Exception as e:
             log.debug("record_turn_trace skipped: %s", e)
@@ -3228,6 +3796,7 @@ class SlavikUserbot:
                     failed_steps=_failed_steps[:5],
                     msg_id=msg_id,
                     aux_model=chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model),
+                    source_turn_id=turn_id,
                 )
             )
         if not err_txt and python_runs and self.skills_forge.should_reflect_turn(trace_steps, python_runs, tool_names):
@@ -3244,6 +3813,7 @@ class SlavikUserbot:
                     final_answer=final_text,
                 )
             )
+        _scope_cm.__exit__(None, None, None)
 
     # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).
     _HEAVY_PROGRESS_TOOLS = frozenset({

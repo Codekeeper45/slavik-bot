@@ -423,3 +423,135 @@
   .mem-surface .grid-4 { grid-template-columns: 1fr; }
   .mem-surface .mem-chat-sel { min-width: 0; width: 100%; }
 }
+
+/* Telemetry & Benchmark Surface (v8.7) */
+.mem-surface .bench-hero {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
+}
+
+.mem-surface .bench-gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 148px;
+  padding: 12px 16px;
+  background: var(--mem-bg);
+  border-radius: var(--mem-radius-sm);
+}
+
+.mem-surface .bench-gauge {
+  width: 112px;
+  height: 112px;
+  display: block;
+}
+
+.mem-surface .bench-gauge-val {
+  font-size: 28px;
+  font-weight: 700;
+  fill: var(--mem-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.mem-surface .bench-gauge-grade {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.mem-surface .bench-meter {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--mem-tile);
+  overflow: hidden;
+}
+
+.mem-surface .bench-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mem-surface .bench-sub-card {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px;
+}
+
+.mem-surface .bench-spark-wrap {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 6px;
+  align-items: end;
+  padding: 12px 10px 8px;
+  background: var(--mem-bg);
+  border-radius: var(--mem-radius-sm);
+  min-height: 92px;
+}
+
+.mem-surface .bench-spark-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+
+.mem-surface .bench-spark-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 60px;
+}
+
+.mem-surface .bench-bar-turn {
+  width: 10px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--mem-accent);
+}
+
+.mem-surface .bench-bar-err {
+  width: 10px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--mem-danger);
+}
+
+.mem-surface .bench-bar-skip {
+  width: 7px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--mem-border-strong);
+}
+
+.mem-surface .bench-spark-lbl {
+  font-size: 10.5px;
+  color: var(--mem-subtle);
+  white-space: nowrap;
+}
+
+.mem-surface .bench-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--mem-radius-sm);
+  font-size: 13.5px;
+  background: var(--mem-warn-soft);
+}
+
+.mem-surface .bench-alert.danger {
+  background: var(--mem-danger-soft);
+}
+
+.mem-surface .dossier-box {
+  background: var(--mem-bg);
+  border-radius: var(--mem-radius-sm);
+  padding: 16px 18px;
+  margin-top: 6px;
+}
+
+.mem-surface .tbl tbody tr.active td {
+  background: var(--mem-accent-soft);
+}

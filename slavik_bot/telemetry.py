@@ -1,28 +1,43 @@
-"""Full Action & State Telemetry Logger for Slavik Userbot.
+"""Full Action, Decision & Memory Telemetry Logger for Slavik Userbot (v8.7).
 
-Records EVERY incoming event, trigger decision, state snapshot, LLM call, tool execution,
-outbound send/suppression, delete/edit/reaction, background job, and access/network error into:
-1. Rotating JSONL file: `data/logs/slavik_events.jsonl` (25 MB x 5 backups) for offline analysis & E2E verification.
-2. Structured `[STATE]` / `[ACTION]` lines on logger `slavik.telemetry` (visible live in `journalctl`).
-3. In-memory ring buffer (last 500 events) exposed via Web Panel `GET /api/events`.
+Records EVERY incoming event, trigger/Decision-1 evaluation (with full input state),
+MemoryEngine System 1/2 recall & graph traversal, memory/portrait/edge mutations,
+vector & RefEngine searches, LLM reasoning/fallbacks, tool executions, outbound
+send/suppression/link verification, and post-reply chat feedback into:
+1. Gzip-rotating JSONL log: `data/logs/slavik_events.jsonl` (25 MB x 10 .gz backups)
+   for deep offline correlation & replay.
+2. Compact structured `[STATE]` / `[ACTION]` lines on logger `slavik.telemetry` (live `journalctl`).
+3. In-memory ring buffer (last 1,500 events) + on-disk JSONL query API via Web Panel.
 
-Automatically redacts any API keys, bearer tokens, or secret query strings before persisting.
+Supports `telemetry_scope(turn_id=..., chat_id=..., ...)` via `contextvars` so every
+nested subsystem automatically correlates its events with the active `turn_id`.
+Automatically redacts API keys, bearer tokens, and secret query strings before persisting.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import gzip
 import json
 import logging
+import os
 import re
+import shutil
 import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 TZ_LOCAL = timezone(timedelta(hours=5))
 log = logging.getLogger("slavik.telemetry")
+
+_CV_TURN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("slavik_turn_id", default="")
+_CV_CHAT_ID: contextvars.ContextVar[int] = contextvars.ContextVar("slavik_chat_id", default=0)
+_CV_USER_ID: contextvars.ContextVar[int] = contextvars.ContextVar("slavik_user_id", default=0)
+_CV_MSG_ID: contextvars.ContextVar[int] = contextvars.ContextVar("slavik_msg_id", default=0)
 
 _REDACT_PATTERNS = (
     (re.compile(r"([?&]key=)[^&\s\"']+", re.I), r"\1<REDACTED>"),
@@ -31,6 +46,35 @@ _REDACT_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_SK_KEY>"),
     (re.compile(r"\btvly-[A-Za-z0-9_\-]{16,}\b"), "<REDACTED_TAVILY_KEY>"),
 )
+
+
+@contextlib.contextmanager
+def telemetry_scope(
+    *,
+    turn_id: Optional[str] = None,
+    chat_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    msg_id: Optional[int] = None,
+) -> Iterator[None]:
+    """Bind active turn/chat/user/msg context so deep subsystem emit_event() calls auto-correlate."""
+    tokens: list[tuple[contextvars.ContextVar, contextvars.Token]] = []
+    if turn_id is not None:
+        tokens.append((_CV_TURN_ID, _CV_TURN_ID.set(str(turn_id))))
+    if chat_id is not None:
+        tokens.append((_CV_CHAT_ID, _CV_CHAT_ID.set(int(chat_id or 0))))
+    if user_id is not None:
+        tokens.append((_CV_USER_ID, _CV_USER_ID.set(int(user_id or 0))))
+    if msg_id is not None:
+        tokens.append((_CV_MSG_ID, _CV_MSG_ID.set(int(msg_id or 0))))
+    try:
+        yield
+    finally:
+        for var, tok in reversed(tokens):
+            var.reset(tok)
+
+
+def current_turn_id() -> str:
+    return _CV_TURN_ID.get()
 
 
 def _redact_str(s: str, max_len: int = 1200) -> str:
@@ -42,21 +86,35 @@ def _redact_str(s: str, max_len: int = 1200) -> str:
     return out
 
 
-def _sanitize_obj(obj: Any, *, depth: int = 0, max_str: int = 800) -> Any:
-    if depth > 4:
+def _sanitize_obj(
+    obj: Any,
+    *,
+    depth: int = 0,
+    max_depth: int = 5,
+    max_str: int = 1200,
+    max_list: int = 40,
+    max_keys: int = 50,
+) -> Any:
+    if depth > max_depth:
         return "<max_depth>"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, str):
         return _redact_str(obj, max_len=max_str)
     if isinstance(obj, (list, tuple, set)):
-        items = list(obj)[:30]
-        return [_sanitize_obj(x, depth=depth + 1, max_str=max_str) for x in items]
+        items = list(obj)[:max_list]
+        out_l = [
+            _sanitize_obj(x, depth=depth + 1, max_depth=max_depth, max_str=max_str, max_list=max_list, max_keys=max_keys)
+            for x in items
+        ]
+        if len(obj) > max_list:
+            out_l.append(f"…[+{len(obj) - max_list} items]")
+        return out_l
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for i, (k, v) in enumerate(obj.items()):
-            if i >= 40:
-                out["_truncated"] = f"+{len(obj) - 40} keys"
+            if i >= max_keys:
+                out["_truncated"] = f"+{len(obj) - max_keys} keys"
                 break
             ks = str(k)
             kl = ks.lower()
@@ -67,20 +125,48 @@ def _sanitize_obj(obj: Any, *, depth: int = 0, max_str: int = 800) -> Any:
             if is_secret_key:
                 out[ks] = "<REDACTED>"
             else:
-                out[ks] = _sanitize_obj(v, depth=depth + 1, max_str=max_str)
+                out[ks] = _sanitize_obj(
+                    v, depth=depth + 1, max_depth=max_depth, max_str=max_str, max_list=max_list, max_keys=max_keys
+                )
         return out
     return _redact_str(str(obj), max_len=max_str)
 
 
-class SlavikTelemetry:
-    """Thread-safe full-lifecycle structured telemetry sink (rotating JSONL + journald + memory ring)."""
+class _GzipRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that gzip-compresses rotated backups (`*.1.gz` .. `*.N.gz`) to save ~85-90% disk."""
 
-    def __init__(self, log_dir: Path, *, enabled: bool = True, ring_size: int = 500):
+    def namer(self, default_name: str) -> str:  # type: ignore[override]
+        return default_name + ".gz"
+
+    def rotator(self, source: str, dest: str) -> None:  # type: ignore[override]
+        try:
+            with open(source, "rb") as f_in, gzip.open(dest, "wb", compresslevel=5) as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.remove(source)
+        except Exception:
+            try:
+                os.replace(source, dest.removesuffix(".gz"))
+            except OSError:
+                pass
+
+
+class SlavikTelemetry:
+    """Thread-safe full-lifecycle structured telemetry sink (gzip-rotating JSONL + journald + memory ring)."""
+
+    def __init__(
+        self,
+        log_dir: Path,
+        *,
+        enabled: bool = True,
+        ring_size: int = 1500,
+        max_bytes: int = 25 * 1024 * 1024,
+        backup_count: int = 10,
+    ):
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.log_dir / "slavik_events.jsonl"
         self.enabled = bool(enabled)
-        self._ring: deque[dict[str, Any]] = deque(maxlen=max(50, int(ring_size)))
+        self._ring: deque[dict[str, Any]] = deque(maxlen=max(100, int(ring_size)))
         self._lock = threading.Lock()
         self._file_logger = logging.getLogger(f"slavik.telemetry.jsonl.{id(self)}")
         self._file_logger.setLevel(logging.INFO)
@@ -88,10 +174,10 @@ class SlavikTelemetry:
         for h in list(self._file_logger.handlers):
             self._file_logger.removeHandler(h)
         try:
-            fh = RotatingFileHandler(
+            fh = _GzipRotatingFileHandler(
                 str(self.log_path),
-                maxBytes=25 * 1024 * 1024,
-                backupCount=5,
+                maxBytes=max(256, int(max_bytes)),
+                backupCount=max(1, int(backup_count)),
                 encoding="utf-8",
             )
             fh.setFormatter(logging.Formatter("%(message)s"))
@@ -113,26 +199,33 @@ class SlavikTelemetry:
         data: Optional[dict[str, Any]] = None,
         error: str = "",
         echo_info: bool = True,
+        max_str: int = 1200,
     ) -> dict[str, Any]:
         now = time.time()
         dt_str = datetime.fromtimestamp(now, TZ_LOCAL).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        eff_turn_id = str(turn_id or _CV_TURN_ID.get() or "")
+        eff_chat_id = int(chat_id or _CV_CHAT_ID.get() or 0)
+        eff_user_id = int(user_id or _CV_USER_ID.get() or 0)
+        eff_msg_id = int(msg_id or _CV_MSG_ID.get() or 0)
+        eff_max_str = max(200, min(5000, int(max_str or 1200)))
+
         rec: dict[str, Any] = {
             "ts": round(now, 3),
             "dt": dt_str,
             "event": str(event_type),
-            "chat_id": int(chat_id or 0),
-            "user_id": int(user_id or 0),
-            "msg_id": int(msg_id or 0),
-            "turn_id": str(turn_id or ""),
+            "chat_id": eff_chat_id,
+            "user_id": eff_user_id,
+            "msg_id": eff_msg_id,
+            "turn_id": eff_turn_id,
             "ok": bool(ok),
             "ms": int(ms or 0),
         }
         if state:
-            rec["state"] = _sanitize_obj(state, max_str=300)
+            rec["state"] = _sanitize_obj(state, max_str=min(eff_max_str, 500))
         if data:
-            rec["data"] = _sanitize_obj(data, max_str=800)
+            rec["data"] = _sanitize_obj(data, max_str=eff_max_str)
         if error:
-            rec["error"] = _redact_str(error, max_len=500)
+            rec["error"] = _redact_str(error, max_len=600)
 
         if not self.enabled:
             return rec
@@ -165,7 +258,11 @@ class SlavikTelemetry:
                 compact_parts.append("data=" + json.dumps(rec["data"], ensure_ascii=False, default=str)[:360])
             if rec.get("error"):
                 compact_parts.append(f"err={rec['error'][:180]}")
-            tag = "[STATE]" if event_type in ("state_change", "turn_start", "turn_end", "trigger_eval", "quota_check") else "[ACTION]"
+            tag = (
+                "[STATE]"
+                if event_type in ("state_change", "turn_start", "turn_end", "trigger_eval", "quota_check", "turn_context_snapshot")
+                else "[ACTION]"
+            )
             log.info("%s %s", tag, " ".join(compact_parts))
         return rec
 
@@ -177,7 +274,7 @@ class SlavikTelemetry:
         event_type: str = "",
         turn_id: str = "",
     ) -> list[dict[str, Any]]:
-        lim = max(1, min(500, int(limit or 100)))
+        lim = max(1, min(1500, int(limit or 100)))
         ev_f = (event_type or "").strip().lower()
         tid_f = (turn_id or "").strip()
         with self._lock:
@@ -195,14 +292,94 @@ class SlavikTelemetry:
                 break
         return out
 
+    def query_jsonl(
+        self,
+        *,
+        limit: int = 200,
+        chat_id: Optional[int] = None,
+        event_type: str = "",
+        turn_id: str = "",
+        since_ts: float = 0.0,
+        include_rotated: bool = False,
+        chronological: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query persisted JSONL telemetry files (active + optionally rotated .gz archives)."""
+        lim = max(1, min(2000, int(limit or 200)))
+        ev_f = (event_type or "").strip().lower()
+        tid_f = (turn_id or "").strip()
+        files: list[Path] = []
+        if self.log_path.is_file():
+            files.append(self.log_path)
+        if include_rotated:
+            for idx in range(1, 11):
+                for cand in (
+                    self.log_dir / f"slavik_events.jsonl.{idx}.gz",
+                    self.log_dir / f"slavik_events.jsonl.{idx}",
+                ):
+                    if cand.is_file():
+                        files.append(cand)
+                        break
+
+        matched: list[dict[str, Any]] = []
+        for fp in files:
+            try:
+                if fp.suffix == ".gz":
+                    with gzip.open(fp, "rt", encoding="utf-8", errors="replace") as f:
+                        raw_lines = f.readlines()
+                else:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        raw_lines = f.readlines()
+            except OSError:
+                continue
+            for raw_ln in reversed(raw_lines):
+                if tid_f and tid_f not in raw_ln:
+                    continue
+                if ev_f and ev_f not in raw_ln.lower():
+                    continue
+                try:
+                    rec = json.loads(raw_ln)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if since_ts > 0 and float(rec.get("ts") or 0.0) < since_ts:
+                    if not tid_f:
+                        break
+                    continue
+                if chat_id is not None and int(rec.get("chat_id") or 0) != int(chat_id):
+                    continue
+                if ev_f and ev_f not in str(rec.get("event") or "").lower():
+                    continue
+                if tid_f and str(rec.get("turn_id") or "") != tid_f:
+                    continue
+                matched.append(rec)
+                if len(matched) >= lim:
+                    break
+            if len(matched) >= lim:
+                break
+        if chronological:
+            matched.reverse()
+        return matched
+
 
 # Global default singleton (re-bound to settings.db_path.parent / "logs" on startup)
 _DEFAULT_TELEMETRY: Optional[SlavikTelemetry] = None
 
 
-def init_telemetry(data_dir: Path, *, enabled: bool = True) -> SlavikTelemetry:
+def init_telemetry(
+    data_dir: Path,
+    *,
+    enabled: bool = True,
+    max_bytes: int = 25 * 1024 * 1024,
+    backup_count: int = 10,
+) -> SlavikTelemetry:
     global _DEFAULT_TELEMETRY
-    _DEFAULT_TELEMETRY = SlavikTelemetry(Path(data_dir) / "logs", enabled=enabled)
+    _DEFAULT_TELEMETRY = SlavikTelemetry(
+        Path(data_dir) / "logs",
+        enabled=enabled,
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+    )
     return _DEFAULT_TELEMETRY
 
 

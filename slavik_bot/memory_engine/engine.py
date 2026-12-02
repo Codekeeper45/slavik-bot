@@ -38,6 +38,7 @@ from .equations import (
 )
 from .local_dense import LocalStaticDenseIndex
 from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL
+from ..telemetry import emit_event
 
 log = logging.getLogger("slavik.memory3")
 
@@ -557,6 +558,23 @@ class MemoryEngine:
                 )
                 frow = await cur_f.fetchone()
                 if frow and frow["mx"] is not None and eff_authored <= float(frow["mx"]):
+                    emit_event(
+                        "memory_write",
+                        chat_id=cid,
+                        user_id=u,
+                        msg_id=int(source_msg_id or 0),
+                        ok=False,
+                        echo_info=False,
+                        data={
+                            "action": "blocked_fence",
+                            "family": family,
+                            "kind": kind,
+                            "subject_user_id": sub_uid,
+                            "provenance": provenance,
+                            "authority_tier": a_tier,
+                            "statement": statement.strip()[:200],
+                        },
+                    )
                     return {"ok": False, "rejected": "erasure_fence", "user_id": u}
 
             if legacy_ref:
@@ -637,6 +655,23 @@ class MemoryEngine:
                                 )
                                 await self.conn.commit()
                                 self._bump_corpus_rev(cid)
+                                emit_event(
+                                    "memory_write",
+                                    chat_id=cid,
+                                    user_id=sub_uid,
+                                    msg_id=int(source_msg_id or 0),
+                                    ok=True,
+                                    echo_info=False,
+                                    data={
+                                        "action": "dedup_refreshed",
+                                        "item_id": int(row_ol["id"]),
+                                        "series_id": str(row_ol["series_id"]),
+                                        "family": family,
+                                        "kind": kind,
+                                        "salience": new_sal,
+                                        "statement": statement.strip()[:240],
+                                    },
+                                )
                                 return {
                                     "ok": True,
                                     "id": int(row_ol["id"]),
@@ -772,6 +807,7 @@ class MemoryEngine:
             self._bump_corpus_rev(cid)
 
         sup_id = int(incumbent["id"]) if (incumbent is not None and status_new == "active") else None
+        old_stmt = str(incumbent["statement"] or "")[:240] if incumbent is not None else ""
         if sup_id:
             await self._delete_vec_items([sup_id])
         if status_new == "active":
@@ -784,6 +820,42 @@ class MemoryEngine:
                 associative_cues=clean_cues,
                 authored_at=eff_authored,
             )
+
+        action_lbl = (
+            "shadow_lost_eq4"
+            if (incumbent is not None and status_new == "shadow")
+            else ("superseded" if sup_id else "created")
+        )
+        emit_event(
+            "memory_write",
+            chat_id=cid,
+            user_id=sub_uid or spk_uid,
+            msg_id=int(source_msg_id or 0),
+            ok=True,
+            echo_info=False,
+            data={
+                "action": action_lbl,
+                "item_id": new_id,
+                "series_id": series_id,
+                "version_num": ver_num,
+                "status": status_new,
+                "superseded_id": sup_id,
+                "family": family,
+                "kind": kind,
+                "subject_user_id": sub_uid,
+                "speaker_user_id": spk_uid,
+                "slot_key": slot_key,
+                "provenance": provenance,
+                "authority_tier": a_tier,
+                "salience": max(1, min(10, int(salience))),
+                "pinned": bool(pinned),
+                "share_scope": eff_share_scope,
+                "statement": statement.strip()[:300],
+                "old_statement": old_stmt,
+                "cues": clean_cues[:160],
+                "parent_version_ids": [int(p) for p in parent_version_ids if int(p) > 0][:8],
+            },
+        )
 
         return {
             "ok": True,
@@ -863,6 +935,30 @@ class MemoryEngine:
                             (cid, an, alias_raw[:64], uid, now),
                         )
                 await self.conn.commit()
+            emit_event(
+                "portrait_write",
+                chat_id=cid,
+                user_id=uid,
+                msg_id=int(source_msg_id or 0),
+                ok=True,
+                echo_info=False,
+                data={
+                    "action": "upsert",
+                    "item_id": int(res.get("id") or 0),
+                    "version_num": int(res.get("version_num") or 1),
+                    "status": str(res.get("status") or ""),
+                    "authority_tier": int(authority_tier),
+                    "display_name": p_meta["display_name"],
+                    "after_vec": {
+                        "r": p_meta["respect"],
+                        "t": p_meta["trust"],
+                        "f": p_meta["friction"],
+                    },
+                    "dynamic_note": p_meta["dynamic_note"],
+                    "debate_style": p_meta["debate_style"],
+                    "portrait_preview": stmt[:240],
+                },
+            )
         return res
 
     async def nudge_portrait(
@@ -897,9 +993,12 @@ class MemoryEngine:
                 new_dn = (display_name or str(cur_p.get("display_name") or ""))[:80]
                 new_un = (username or str(cur_p.get("username") or "")).lstrip("@")[:64]
                 new_dyn = (dynamic_note or str(cur_p.get("dynamic_note") or ""))[:240]
-                new_r = max(-10, min(10, int(cur_p.get("respect") or 0) + int(respect_delta or 0)))
-                new_t = max(-10, min(10, int(cur_p.get("trust") or 0) + int(trust_delta or 0)))
-                new_f = max(0, min(10, int(cur_p.get("friction") or 0) + int(friction_delta or 0)))
+                old_r = int(cur_p.get("respect") or 0)
+                old_t = int(cur_p.get("trust") or 0)
+                old_f = int(cur_p.get("friction") or 0)
+                new_r = max(-10, min(10, old_r + int(respect_delta or 0)))
+                new_t = max(-10, min(10, old_t + int(trust_delta or 0)))
+                new_f = max(0, min(10, old_f + int(friction_delta or 0)))
                 now = time.time()
                 async with self.db._write_lock:
                     await self.conn.execute(
@@ -916,11 +1015,33 @@ class MemoryEngine:
                         (now, item_id),
                     )
                     await self.conn.commit()
+                new_ver = int(cur_p.get("version_num") or 1) + 1
+                emit_event(
+                    "portrait_write",
+                    chat_id=cid,
+                    user_id=uid,
+                    ok=True,
+                    echo_info=False,
+                    data={
+                        "action": "nudge_in_place",
+                        "item_id": item_id,
+                        "version_num": new_ver,
+                        "display_name": new_dn,
+                        "before_vec": {"r": old_r, "t": old_t, "f": old_f},
+                        "after_vec": {"r": new_r, "t": new_t, "f": new_f},
+                        "delta": {
+                            "r": int(respect_delta or 0),
+                            "t": int(trust_delta or 0),
+                            "f": int(friction_delta or 0),
+                        },
+                        "dynamic_note": new_dyn,
+                    },
+                )
                 return {
                     "ok": True,
                     "id": item_id,
                     "in_place": True,
-                    "version_num": int(cur_p.get("version_num") or 1) + 1,
+                    "version_num": new_ver,
                     "respect": new_r,
                     "trust": new_t,
                     "friction": new_f,
@@ -1082,6 +1203,7 @@ class MemoryEngine:
         vec_add_spec: Optional[dict[str, Any]] = None
         touched_world_family = False
         touched_world_cid = 0
+        mut_meta: dict[str, Any] = {}
         async with self.db._write_lock:
             cur = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (int(item_id),))
             row = await cur.fetchone()
@@ -1092,6 +1214,14 @@ class MemoryEngine:
             cid = int(row["scope_chat_id"])
             touched_world_family = str(row["family"] or "") in ("culture", "situation", "experience")
             touched_world_cid = cid
+            mut_meta = {
+                "chat_id": cid,
+                "family": str(row["family"] or ""),
+                "kind": str(row["kind"] or ""),
+                "old_status": str(row["status"] or ""),
+                "old_statement": str(row["statement"] or "")[:240],
+                "old_pinned": bool(row["pinned"]),
+            }
             # Reject fenced/erased items BEFORE expected_version check so stale 409 never leaks erased text!
             cur_f = await self.conn.execute(
                 """SELECT 1 FROM memory_item_people p
@@ -1251,6 +1381,30 @@ class MemoryEngine:
                     await self.publish_world_snapshot(touched_world_cid, force=True)
             except Exception:
                 pass
+        if ret_val and ret_val.get("ok"):
+            emit_event(
+                "memory_mutate",
+                chat_id=int(mut_meta.get("chat_id", touched_world_cid)),
+                user_id=int(actor_user_id or 0),
+                msg_id=int(source_msg_id or 0),
+                ok=True,
+                echo_info=True,
+                data={
+                    "op": op_l,
+                    "item_id": int(item_id),
+                    "new_id": ret_val.get("new_id"),
+                    "family": mut_meta.get("family", ""),
+                    "kind": mut_meta.get("kind", ""),
+                    "authority_tier": int(authority_tier),
+                    "reason": str(reason or "")[:160],
+                    "old_status": mut_meta.get("old_status", ""),
+                    "new_status": ret_val.get("status", "active" if op_l == "supersede" else mut_meta.get("old_status", "")),
+                    "old_statement": mut_meta.get("old_statement", ""),
+                    "new_statement": statement.strip()[:240] if op_l == "supersede" else "",
+                    "pinned": ret_val.get("pinned"),
+                    "stale_derived_ids": ret_val.get("stale_derived_ids") or [],
+                },
+            )
         return ret_val or {"ok": False}
 
     # ==========================================================================
@@ -1332,6 +1486,7 @@ class MemoryEngine:
         now = time.time()
         auto_qualified = 0
         expired_auto = 0
+        evaluated_pairs: list[dict[str, Any]] = []
 
         async with self.db._write_lock:
             cur_ex = await self.conn.execute("SELECT chat_a, chat_b, status, origin FROM chat_federation_links")
@@ -1359,6 +1514,17 @@ class MemoryEngine:
                         and modes.get(ca) == "auto_overlap"
                         and modes.get(cb) == "auto_overlap"
                     )
+                    if m.shared_count > 0 or ex is not None:
+                        evaluated_pairs.append({
+                            "chat_a": ca,
+                            "chat_b": cb,
+                            "shared_users": m.shared_count,
+                            "overlap": round(m.overlap_ratio, 4),
+                            "jaccard": round(m.jaccard, 4),
+                            "qualified": bool(m.qualified and both_enabled_auto),
+                            "reason": m.reason,
+                            "existing_status": ex["status"] if ex else "",
+                        })
                     if ex and ex["status"] in ("linked", "blocked"):
                         # Keep admin override status, refresh live overlap stats for visibility
                         await self.conn.execute(
@@ -1396,6 +1562,17 @@ class MemoryEngine:
                     )
                     expired_auto += 1
             await self.conn.commit()
+        emit_event(
+            "federation_recompute",
+            ok=True,
+            echo_info=False,
+            data={
+                "chats_scanned": len(cids),
+                "auto_qualified": auto_qualified,
+                "expired_auto": expired_auto,
+                "evaluated_pairs": evaluated_pairs[:16],
+            },
+        )
         return {
             "ok": True,
             "chats_scanned": len(cids),
@@ -1993,8 +2170,12 @@ class MemoryEngine:
             ok_adm = admit_candidate(eligible=True, exact_hit=exact_hit, p_lex=p_l, p_dense=p_d, alpha=alpha)
             if not ok_adm:
                 rejected_trace.append({
-                    "id": iid, "family": row["family"], "p_lex": round(p_l, 4), "p_dense": round(p_d, 4),
+                    "id": iid,
+                    "family": row["family"],
+                    "p_lex": round(p_l, 4),
+                    "p_dense": round(p_d, 4),
                     "reason": "below_conformal_gate",
+                    "statement": str(row.get("statement") or "")[:100],
                 })
                 continue
             rkey = rrf_rank_key(
@@ -2291,6 +2472,60 @@ class MemoryEngine:
                 dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
 
         elapsed_ms = (time.monotonic() - t0) * 1000.0
+        rendered_dyn = "\n\n".join(dyn_sections)
+        if not dry_run:
+            emit_event(
+                "memory_recall",
+                chat_id=cid,
+                user_id=int(sender_id or 0),
+                ok=not timed_out,
+                echo_info=False,
+                max_str=2500,
+                data={
+                    "query": query[:300],
+                    "mode": mode,
+                    "elapsed_ms": round(elapsed_ms, 2),
+                    "timed_out": timed_out,
+                    "alpha": alpha,
+                    "graph_enabled": use_graph,
+                    "dense_enabled": use_dense,
+                    "eligible_count": len(eligible_ids),
+                    "lex_candidates": len(lex_hits),
+                    "dense_candidates": len(dense_hits),
+                    "deduped_in_render": deduped_in_render,
+                    "mentioned_uids": sorted(mentioned_uids)[:12],
+                    "admitted": [
+                        {
+                            "id": x["id"],
+                            "family": x["family"],
+                            "kind": x["kind"],
+                            "tier": x["tier"],
+                            "p_lex": x["p_lex"],
+                            "p_dense": x["p_dense"],
+                            "exact": x["exact_hit"],
+                            "fed": x["is_federated"],
+                            "stmt": str(x["statement"])[:160],
+                        }
+                        for x in admitted_facts
+                    ],
+                    "rejected_sample": rejected_trace[:8],
+                    "graph_pointers": [
+                        {
+                            "id": g["id"],
+                            "activation": round(float(g["activation"]), 4),
+                            "edges": g["edge_types"],
+                            "path": g["path"],
+                            "preview": str(g["preview"])[:100],
+                        }
+                        for g in graph_pointers
+                    ],
+                    "portrait_uids": [int(p["user_id"]) for p in portraits_out],
+                    "open_loop_ids": [int(o["id"]) for o in open_loops_out],
+                    "stable_world_chars": len(stable_world_block),
+                    "rendered_dynamic_chars": len(rendered_dyn),
+                    "federated_peers": [int(p["chat_id"]) for p in fed_peers],
+                },
+            )
         return System1Result(
             chat_id=cid,
             query=query,
@@ -2302,7 +2537,7 @@ class MemoryEngine:
             open_loops=open_loops_out,
             graph_pointers=graph_pointers,
             stable_world_block=stable_world_block,
-            rendered_dynamic_block="\n\n".join(dyn_sections),
+            rendered_dynamic_block=rendered_dyn,
             trace={
                 "dry_run": dry_run,
                 "eligible_count": len(eligible_ids),
@@ -2467,6 +2702,16 @@ class MemoryEngine:
                 (now, int(item_version_id)),
             )
             await self.conn.commit()
+        emit_event(
+            "memory_verified_use",
+            ok=True,
+            echo_info=False,
+            data={
+                "turn_id": str(turn_id),
+                "item_version_id": int(item_version_id),
+                "use_kind": str(use_kind),
+            },
+        )
         return True
 
     # ==========================================================================
@@ -2585,11 +2830,13 @@ class MemoryEngine:
         cid = int(chat_id)
         now = time.time()
         edges_added = 0
+        elaborates_added = 0
+        stale_edges_deactivated = 0
         deduped_ids: list[int] = []
 
         async with self.db._write_lock:
             # 0. Deactivate stale edges touching superseded/archived/erased nodes so graph stays clean
-            await self.conn.execute(
+            cur_stale = await self.conn.execute(
                 """UPDATE memory_edges
                    SET active = 0
                    WHERE chat_id = ? AND active = 1
@@ -2599,6 +2846,7 @@ class MemoryEngine:
                      )""",
                 (cid,),
             )
+            stale_edges_deactivated = int(cur_stale.rowcount or 0)
 
             cur = await self.conn.execute(
                 """SELECT id, family, subject_user_id, statement, associative_cues, pinned, salience
@@ -2672,12 +2920,37 @@ class MemoryEngine:
                 )
                 if (cur_in.rowcount or 0) > 0:
                     edges_added += 1
+                    if etype == "elaborates":
+                        elaborates_added += 1
             await self.conn.commit()
         if deduped_ids:
             self._bump_corpus_rev(cid)
             await self._delete_vec_items(deduped_ids)
         snap = await self.publish_world_snapshot(cid, force=bool(deduped_ids))
-        return {"ok": True, "chat_id": cid, "edges_added": edges_added, "deduped_archived": len(deduped_ids), "snapshot": snap}
+        emit_event(
+            "memory_system2_consolidate",
+            chat_id=cid,
+            ok=True,
+            echo_info=bool(stale_edges_deactivated or edges_added or deduped_ids),
+            data={
+                "stale_edges_deactivated": stale_edges_deactivated,
+                "edges_added": edges_added,
+                "elaborates_added": elaborates_added,
+                "deduped_archived": len(deduped_ids),
+                "deduped_ids": deduped_ids[:20],
+                "snapshot_changed": bool(snap.get("changed")),
+                "snapshot_ver": snap.get("snapshot_ver"),
+            },
+        )
+        return {
+            "ok": True,
+            "chat_id": cid,
+            "stale_edges_deactivated": stale_edges_deactivated,
+            "edges_added": edges_added,
+            "elaborates_added": elaborates_added,
+            "deduped_archived": len(deduped_ids),
+            "snapshot": snap,
+        }
 
     # ==========================================================================
     # System 2: Eq. 3 Heat & Snapshot Publisher + Full forget_me Cascade
@@ -2835,6 +3108,22 @@ class MemoryEngine:
         if archived_sit_ids:
             await self._delete_vec_items(archived_sit_ids)
             self._bump_corpus_rev(cid)
+        if snap_res.get("changed"):
+            emit_event(
+                "world_snapshot_publish",
+                chat_id=cid,
+                ok=True,
+                echo_info=False,
+                data={
+                    "snapshot_ver": snap_res.get("snapshot_ver"),
+                    "content_hash": snap_res.get("content_hash"),
+                    "included_ids": included_ids[:30],
+                    "included_count": len(included_ids),
+                    "world_chars": len(world_text),
+                    "archived_sit_ids": archived_sit_ids[:20],
+                    "forced": bool(force),
+                },
+            )
         return snap_res
 
     async def forget_user(self, *, chat_id: int, user_id: int, all_chats: bool = False) -> dict[str, Any]:
@@ -2966,12 +3255,22 @@ class MemoryEngine:
                     await self.conn.execute("DELETE FROM media_vault WHERE added_by = ?", (uid,))
                     await self.conn.execute("DELETE FROM turn_traces WHERE user_id = ?", (uid,))
                     await self.conn.execute("DELETE FROM agenda_items WHERE created_by = ?", (uid,))
+                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id")):
+                        try:
+                            await self.conn.execute(f"DELETE FROM {tbl_p} WHERE {col_p} = ?", (uid,))
+                        except Exception:
+                            pass
                 else:
                     cur_um = await self.conn.execute("SELECT chat_id, msg_id FROM messages WHERE chat_id = ? AND sender_id = ?", (cid, uid))
                     cur_uv = await self.conn.execute("SELECT id, file_path FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
                     await self.conn.execute("DELETE FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
                     await self.conn.execute("DELETE FROM turn_traces WHERE chat_id = ? AND user_id = ?", (cid, uid))
                     await self.conn.execute("DELETE FROM agenda_items WHERE chat_id = ? AND created_by = ?", (cid, uid))
+                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id")):
+                        try:
+                            await self.conn.execute(f"DELETE FROM {tbl_p} WHERE chat_id = ? AND {col_p} = ?", (cid, uid))
+                        except Exception:
+                            pass
                 for mr in await cur_um.fetchall():
                     user_msg_ids_by_chat.setdefault(int(mr["chat_id"]), []).append(int(mr["msg_id"]))
                 for vr in await cur_uv.fetchall():
@@ -3079,6 +3378,19 @@ class MemoryEngine:
         for tc in inv_chats:
             self._bump_corpus_rev(tc)
             await self.publish_world_snapshot(tc, force=True)
+        emit_event(
+            "memory_forget",
+            chat_id=cid,
+            user_id=uid,
+            ok=True,
+            echo_info=True,
+            data={
+                **receipt,
+                "invalidated_chats": inv_chats[:12],
+                "purged_vault_count": len(user_vault_ids),
+                "purged_msg_chats": len(user_msg_ids_by_chat),
+            },
+        )
         return receipt
 
     async def purge_legacy_and_reset_chatter_memory(self, *, wipe_memory_items: bool = False) -> dict[str, Any]:

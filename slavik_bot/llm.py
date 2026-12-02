@@ -17,6 +17,7 @@ import httpx
 
 from .config import Settings
 from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, resolve_gemini_voice
+from .telemetry import emit_event
 
 log = logging.getLogger("slavik.llm")
 
@@ -38,7 +39,7 @@ FALLBACK_VISION_MODELS = (
 )
 
 NSFW_BLOCKLIST_PATTERNS = [
-    r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
+    r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|sexually\s+explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
     r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|(?:половой|мужской|голый)\s+член|пизд|расчлен)",
 ]
 SAFE_ART_SUFFIX = (
@@ -292,6 +293,24 @@ def normalize_tool_calls(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _extract_reasoning_text(msg: dict[str, Any]) -> str:
+    """Extract optional chain-of-thought / reasoning field from OpenAI-compatible or OpenCode Go responses."""
+    raw = msg.get("reasoning_content")
+    if raw is None:
+        raw = msg.get("reasoning")
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for p in raw:
+            if isinstance(p, dict):
+                txt = p.get("text") or p.get("content") or ""
+                if txt:
+                    parts.append(str(txt))
+            elif isinstance(p, str):
+                parts.append(p)
+        return "".join(parts).strip()
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 class LLMClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -378,11 +397,13 @@ class LLMClient:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions via OpenCode Go SystemOne API."""
         if not self.settings.opencode_go_api_key:
             raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
+        t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
         candidates = [base_model]
         if allow_fallback and base_model != "gpt-6-luna-decision":
             candidates.append("gpt-6-luna-decision")
         last_err: Optional[Exception] = None
+        q_keys = list(questions.keys())[:24]
         for cand in candidates:
             hdrs = self._opencode_headers(session_key)
             payload = {
@@ -400,12 +421,45 @@ class LLMClient:
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
+                        ans_compact = {
+                            k: (
+                                round(float(v["noul"]), 4)
+                                if isinstance(v, dict) and v.get("noul") is not None
+                                else v
+                            )
+                            for k, v in list(data["answers"].items())[:24]
+                        }
+                        emit_event(
+                            "decision_api_call",
+                            ok=True,
+                            ms=int((time.monotonic() - t0_dec) * 1000),
+                            echo_info=False,
+                            data={
+                                "model": str(data.get("model") or cand),
+                                "session_key": session_key,
+                                "question_keys": q_keys,
+                                "answers": ans_compact,
+                                "input_tokens": int((data.get("usage") or {}).get("input_tokens") or 0),
+                            },
+                        )
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
             except Exception as e:
                 last_err = e
                 log.warning("SystemOne %s failed: %s", cand, e)
+        emit_event(
+            "decision_api_call",
+            ok=False,
+            ms=int((time.monotonic() - t0_dec) * 1000),
+            echo_info=False,
+            error=str(last_err or "SystemOne decision evaluation failed")[:240],
+            data={
+                "model": base_model,
+                "session_key": session_key,
+                "question_keys": q_keys,
+            },
+        )
         raise last_err or RuntimeError("SystemOne decision evaluation failed")
 
     async def _score_batch_llm_fallback(
@@ -557,6 +611,22 @@ class LLMClient:
             "top_prob": round(scored[0][1], 4) if scored else 0.0,
             "input_tokens": total_in_tok,
         }
+        emit_event(
+            "decision_chunk_scout",
+            ok=True,
+            ms=meta["latency_ms"],
+            echo_info=False,
+            data={
+                "query": query[:200],
+                "model": meta["model"],
+                "chunks_count": len(chunks),
+                "batches": len(batches),
+                "top_prob": meta["top_prob"],
+                "above_03_count": sum(1 for _, p in scored if p >= 0.3),
+                "top_scores": [[int(i), round(float(p), 4)] for i, p in scored[:6]],
+                "input_tokens": total_in_tok,
+            },
+        )
         return scored, meta
 
     async def list_models(self) -> list[str]:
@@ -656,21 +726,58 @@ class LLMClient:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
+                    if idx + 1 < len(candidates):
+                        emit_event(
+                            "llm_fallback",
+                            ok=False,
+                            echo_info=True,
+                            data={
+                                "from_model": mdl_spec,
+                                "to_model": candidates[idx + 1],
+                                "reason": f"HTTP {r.status_code}: {r.text[:120]}",
+                                "attempt": idx + 1,
+                            },
+                        )
                     last_err = httpx.HTTPStatusError(f"{r.status_code} on {mdl_spec}", request=r.request, response=r)
                     continue
                 try:
                     data = r.json()
                 except ValueError as e:
                     log.warning("Model %s returned non-JSON body (%s), trying fallback...", mdl_spec, r.text[:120])
+                    if idx + 1 < len(candidates):
+                        emit_event(
+                            "llm_fallback",
+                            ok=False,
+                            echo_info=True,
+                            data={
+                                "from_model": mdl_spec,
+                                "to_model": candidates[idx + 1],
+                                "reason": "non_json_body",
+                                "attempt": idx + 1,
+                            },
+                        )
                     last_err = e
                     continue
                 if not isinstance(data, dict) or data.get("error"):
                     log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
+                    if idx + 1 < len(candidates):
+                        emit_event(
+                            "llm_fallback",
+                            ok=False,
+                            echo_info=True,
+                            data={
+                                "from_model": mdl_spec,
+                                "to_model": candidates[idx + 1],
+                                "reason": f"error_payload: {str(data.get('error') if isinstance(data, dict) else data)[:120]}",
+                                "attempt": idx + 1,
+                            },
+                        )
                     last_err = RuntimeError(f"error payload from {mdl_spec}")
                     continue
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 choice = (data.get("choices") or [{}])[0] or {}
                 msg = choice.get("message") or {}
+                reasoning_text = _extract_reasoning_text(msg)
                 content = msg.get("content")
                 if isinstance(content, list):  # some proxies return content parts
                     content = "".join(
@@ -704,6 +811,9 @@ class LLMClient:
                                 data = data2
                                 choice = (data.get("choices") or [{}])[0] or {}
                                 msg = choice.get("message") or {}
+                                r2_txt = _extract_reasoning_text(msg)
+                                if r2_txt:
+                                    reasoning_text = r2_txt
                                 c2 = msg.get("content")
                                 if isinstance(c2, list):
                                     c2 = "".join(
@@ -718,12 +828,25 @@ class LLMClient:
                 if not content.strip() and not tool_calls:
                     if not (allow_empty and finish_reason in ("stop", "end_turn", "")):
                         log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, finish_reason)
+                        if idx + 1 < len(candidates):
+                            emit_event(
+                                "llm_fallback",
+                                ok=False,
+                                echo_info=True,
+                                data={
+                                    "from_model": mdl_spec,
+                                    "to_model": candidates[idx + 1],
+                                    "reason": f"empty_answer(finish={finish_reason})",
+                                    "attempt": idx + 1,
+                                },
+                            )
                         last_err = RuntimeError(f"empty answer from {mdl_spec}")
                         continue
                 usage = data.get("usage") or {}
                 _ct_opt = extract_cached_tokens_opt(usage)
                 return {
                     "content": content,
+                    "reasoning": reasoning_text,
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
@@ -737,6 +860,18 @@ class LLMClient:
                 }
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 log.warning("Model %s transport error (%s), trying fallback...", mdl_spec, type(e).__name__)
+                if idx + 1 < len(candidates):
+                    emit_event(
+                        "llm_fallback",
+                        ok=False,
+                        echo_info=True,
+                        data={
+                            "from_model": mdl_spec,
+                            "to_model": candidates[idx + 1],
+                            "reason": f"{type(e).__name__}: {str(e)[:120]}",
+                            "attempt": idx + 1,
+                        },
+                    )
                 last_err = e
                 continue
 
@@ -933,6 +1068,23 @@ class LLMClient:
                 self._img_safety_cache[digest] = dict(verdict)
                 while len(self._img_safety_cache) > 512:
                     self._img_safety_cache.popitem(last=False)
+            emit_event(
+                "decision_image_safety",
+                ok=bool(verdict.get("safe")),
+                ms=int(verdict.get("latency_ms") or 0),
+                echo_info=(not bool(verdict.get("safe"))),
+                data={
+                    "safe": bool(verdict.get("safe")),
+                    "category": str(verdict.get("category") or ""),
+                    "score": verdict.get("score"),
+                    "scores": verdict.get("scores"),
+                    "allow_nsfw": bool(allow_nsfw),
+                    "cached": False,
+                    "frames_checked": verdict.get("frames_checked"),
+                    "model": str(verdict.get("model") or ""),
+                    "reason": str(verdict.get("reason") or "")[:160],
+                },
+            )
             return verdict
 
         # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame!
@@ -1184,12 +1336,16 @@ class LLMClient:
         prompt: str,
         ref_images: Optional[list[tuple[bytes, str]]] = None,
         model: Optional[str] = None,
+        allow_nsfw: bool = False,
     ) -> tuple[bytes, str]:
-        if is_nsfw_prompt(prompt):
+        hard_ban, hard_reason = is_hard_banned_web_query_or_url(prompt)
+        if hard_ban:
+            raise ValueError(f"Запрещённый контент заблокирован фильтром ({hard_reason})")
+        if not allow_nsfw and is_nsfw_prompt(prompt):
             raise ValueError("NSFW/неприемлемый контент для публичного чата заблокирован фильтром")
 
         mdl = model or self.settings.default_image_model
-        safe_prompt = prompt.strip() + SAFE_ART_SUFFIX
+        safe_prompt = prompt.strip() if allow_nsfw else (prompt.strip() + SAFE_ART_SUFFIX)
 
         if ref_images and "gemini" in mdl:
             content: list[dict[str, Any]] = [{"type": "text", "text": safe_prompt}]
