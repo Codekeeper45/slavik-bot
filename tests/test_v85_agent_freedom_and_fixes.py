@@ -251,9 +251,11 @@ def test_4_ref_engine_json_extractor_and_short_name_matching():
     parsed = _extract_json_array(prose)
     assert len(parsed) == 2 and parsed[0]["tile"] == 1 and parsed[0]["verdict"] == "EXACT_MATCH"
 
-    # Short name 'Зая' MUST NOT match unrelated words starting with 'за' ('запрос', 'завтра', 'зачем')!
-    assert _entity_name_matches_query("Зая", ["запрос", "про", "завтра"], "запрос про завтра") is False
+    # Short name 'Зая' MUST match Russian declensions ('Заю', 'Заей') but NEVER unrelated words ('запрос', 'завтра', 'зал')!
+    assert _entity_name_matches_query("Зая", ["запрос", "про", "завтра", "зал"], "запрос про завтра зал") is False
     assert _entity_name_matches_query("Кот", ["который", "день"], "который день") is False
+    assert _entity_name_matches_query("Кот", ["нарисуй", "кота"], "нарисуй кота") is True
+    assert _entity_name_matches_query("Зая", ["нарисуй", "заю"], "нарисуй заю") is True
     assert _entity_name_matches_query("Зая", ["привет", "зая"], "привет зая") is True
     assert _entity_name_matches_query("Мистраль", ["мистраля", "арт"], "мистраля арт") is True
 

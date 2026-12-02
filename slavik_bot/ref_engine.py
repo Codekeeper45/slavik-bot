@@ -254,9 +254,17 @@ def _entity_name_matches_query(name: str, q_words: list[str], qnorm: str) -> boo
     parts = nn.split()
     if len(parts) == 1:
         p0 = parts[0]
-        if len(p0) <= 3:
-            # For very short names (<=3 chars), only match exact token or 1-letter inflection on >=3-char root
+        if len(p0) <= 2:
             return any(qw == p0 for qw in q_words)
+        if len(p0) == 3:
+            # Exact Russian case declensions for 3-letter names (e.g. Зая -> Заю/Зае/Заей, Кот -> Кота/Котом)
+            # without matching unrelated prefix words like "запрос"/"завтра"/"который"!
+            if p0[-1] in "аяуюыиеоьй":
+                root = p0[:-1]
+                forms = {p0} | {root + sfx for sfx in ("а", "я", "у", "ю", "е", "и", "о", "ы", "ей", "ой", "ёй")}
+            else:
+                forms = {p0} | {p0 + sfx for sfx in ("а", "я", "у", "ю", "е", "и", "ы", "ом", "ем", "ов", "ев")}
+            return any(qw in forms for qw in q_words)
         st = _ru_stem(p0)
         if len(st) >= 3:
             return any(qw.startswith(st) and abs(len(qw) - len(p0)) <= 3 for qw in q_words)
