@@ -38,6 +38,7 @@ class Settings:
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
+    fish_audio_model: str = os.getenv("FISH_AUDIO_MODEL", "s2.1-pro-free")
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
     gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
@@ -54,8 +55,8 @@ class Settings:
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
     default_audio_model: str = "gemini-3.8-flash"
     default_image_model: str = "gpt-image-2.6"
-    default_tts_provider: str = "gemini"  # gemini | edge | grok | fish
-    default_tts_voice: str = "Puck"
+    default_tts_provider: str = "fish"  # fish | gemini | edge | grok
+    default_tts_voice: str = "6ada82e315e648b6a30a2e2210844cbf"  # Fish Audio: Дерзкий Парень
     default_reasoning_effort: str = "low"
     default_aliases: tuple[str, ...] = ("славик", "слава", "слав", "рейнхард", "slavik")
 

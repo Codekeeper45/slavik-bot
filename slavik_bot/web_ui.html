@@ -2150,15 +2150,19 @@ dialog.ax-dialog::backdrop {
               <label class="ax-label" for="pTtsProv">TTS провайдер персоны</label>
               <select id="pTtsProv" class="ax-select" onchange="refreshPersonaVoiceSelect()">
                 <option value="">По умолчанию (глобал)</option>
+                <option value="fish">Fish Audio (s2.1-pro-free)</option>
                 <option value="gemini">Gemini 3.8 Flash TTS</option>
                 <option value="edge">Edge TTS (резервный)</option>
-                <option value="fish">Fish Audio</option>
                 <option value="grok">Grok Voice TTS</option>
               </select>
             </div>
             <div class="ax-field">
               <label class="ax-label" for="pVoice">Голос персоны</label>
               <select id="pVoice" class="ax-select"></select>
+              <div id="pVoiceFishWrap" style="display:none;gap:8px;align-items:center">
+                <input id="pVoiceFish" class="ax-input mono" style="flex:1" placeholder="Вставь 32-hex Fish Voice ID или найди →">
+                <button type="button" class="ax-btn secondary sm" onclick="openFishPicker('pVoiceFish')">Поиск</button>
+              </div>
             </div>
           </div>
           <div class="ax-field" style="margin-top:14px">
@@ -2204,15 +2208,19 @@ dialog.ax-dialog::backdrop {
             <div class="ax-field">
               <label class="ax-label" for="setTtsProv">TTS провайдер</label>
               <select id="setTtsProv" class="ax-select" onchange="refreshGlobalVoiceSelect()">
+                <option value="fish">Fish Audio (s2.1-pro-free)</option>
                 <option value="gemini">Gemini 3.8 Flash TTS</option>
                 <option value="edge">Edge TTS (резервный)</option>
-                <option value="fish">Fish Audio</option>
                 <option value="grok">Grok Voice TTS</option>
               </select>
             </div>
             <div class="ax-field">
               <label class="ax-label" for="setTtsVoice">Голос TTS</label>
               <select id="setTtsVoice" class="ax-select"></select>
+              <div id="setTtsVoiceFishWrap" style="display:none;gap:8px;align-items:center">
+                <input id="setTtsVoiceFish" class="ax-input mono" style="flex:1" placeholder="32-hex Fish Audio ID или поиск ниже">
+                <button type="button" class="ax-btn secondary sm" onclick="document.getElementById('fishQ')?.focus()">Каталог</button>
+              </div>
             </div>
           </div>
           <div id="geminiTtsBadge" style="margin-top:10px;font-size:13px;color:var(--ink-2)"></div>
@@ -2410,6 +2418,22 @@ dialog.ax-dialog::backdrop {
   </div>
   <form method="dialog" class="ax-dialog-actions">
     <button value="close" class="ax-btn primary" autofocus>Готово</button>
+  </form>
+</dialog>
+
+<!-- FISH AUDIO VOICE PICKER MODAL (LIVE SEARCH + MANUAL ID) -->
+<dialog id="fishPickerDialog" class="ax-dialog" closedby="any" aria-labelledby="fishPickerTitle" style="max-width:600px;width:92vw">
+  <div class="ax-dialog-body">
+    <h1 id="fishPickerTitle" class="ax-dialog-title">Поиск голоса Fish Audio (s2.1-pro-free)</h1>
+    <p class="ax-surface-desc" style="margin:2px 0 10px">Введи имя персонажа, артиста, диктора или описание тембра — найдём 32-hex ID в живом каталоге</p>
+    <div class="ax-row" style="gap:8px;flex-wrap:nowrap">
+      <input id="fishModalQ" class="ax-input" style="flex:1" placeholder="Например: Шаман, Жириновский, парень, женский..." onkeydown="if(event.key==='Enter'){event.preventDefault();runFishModalSearch();}">
+      <button type="button" class="ax-btn primary" onclick="runFishModalSearch()">Найти</button>
+    </div>
+    <div id="fishModalRes" style="margin-top:12px;max-height:340px;overflow-y:auto"></div>
+  </div>
+  <form method="dialog" class="ax-dialog-actions">
+    <button value="close" class="ax-btn secondary">Закрыть</button>
   </form>
 </dialog>
 
@@ -2861,7 +2885,13 @@ function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
   return html;
 }
 
-function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '' } = {}) {
+const FISH_VOICE_ID_RE = /^[a-f0-9]{24,40}$/i;
+function isFishVoiceId(v) {
+  const base = String(v || '').split('|')[0].trim();
+  return FISH_VOICE_ID_RE.test(base);
+}
+
+function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '', includeFishOption = false } = {}) {
   const curStr = String(cur || '').trim();
   const seen = new Set();
   const groups = [];
@@ -2885,10 +2915,7 @@ function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '' } = {}) 
   } else if (provider === 'grok') {
     pushGroup('Grok Voice TTS', grok);
   } else if (provider === 'fish') {
-    if (curStr) {
-      pushGroup('Выбранный Fish Audio', [{ id: curStr, label: `Fish Audio: ${curStr}` }]);
-    }
-    pushGroup('Gemini TTS (резерв)', gemM.slice(0, 6).concat(gemF.slice(0, 4)));
+    // Fish Audio has thousands of voices: manual ID input + live search (never a fixed list)
   } else {
     pushGroup('Gemini TTS — Мужские', gemM);
     pushGroup('Gemini TTS — Женские', gemF);
@@ -2900,8 +2927,11 @@ function voiceOptionsHtml(cur = '', { provider = 'all', emptyLabel = '' } = {}) 
   if (emptyLabel) {
     html += `<option value="" ${curStr === '' ? 'selected' : ''}>${esc(emptyLabel)}</option>`;
   }
-  if (curStr && !seen.has(curStr)) {
-    html += `<optgroup label="Текущий / Fish Audio"><option value="${esc(curStr)}" selected>${esc(curStr)}</option></optgroup>`;
+  if (includeFishOption) {
+    html += `<option value="__fish__" ${curStr === '__fish__' ? 'selected' : ''}>Fish Audio ID (вручную / поиск)…</option>`;
+  }
+  if (curStr && curStr !== '__fish__' && !seen.has(curStr)) {
+    html += `<optgroup label="Текущий"><option value="${esc(curStr)}" selected>${esc(curStr)}</option></optgroup>`;
   }
   for (const g of groups) {
     html += `<optgroup label="${esc(g.label)}">` + g.items.map(v =>
@@ -2916,33 +2946,110 @@ function providerVoiceIds(prov) {
 }
 
 function refreshGlobalVoiceSelect(preferVal) {
-  const prov = document.getElementById('setTtsProv')?.value || 'gemini';
+  const prov = document.getElementById('setTtsProv')?.value || 'fish';
   const sel = document.getElementById('setTtsVoice');
+  const fishWrap = document.getElementById('setTtsVoiceFishWrap');
+  const fishInp = document.getElementById('setTtsVoiceFish');
   if (!sel) return;
-  const fallback = prov === 'edge' ? 'kk-KZ-DauletNeural' : (prov === 'grok' ? 'leo' : (prov === 'fish' ? '' : 'Puck'));
+  if (prov === 'fish') {
+    sel.style.display = 'none';
+    if (fishWrap) fishWrap.style.display = 'flex';
+    if (fishInp && preferVal !== undefined) fishInp.value = String(preferVal || '').trim();
+    return;
+  }
+  sel.style.display = '';
+  if (fishWrap) fishWrap.style.display = 'none';
+  const fallback = prov === 'edge' ? 'kk-KZ-DauletNeural' : (prov === 'grok' ? 'leo' : 'Puck');
   let cur = preferVal !== undefined ? preferVal : sel.value;
-  // When user switches provider manually, auto-pick a valid voice for that provider instead of dragging an incompatible voice
-  if (preferVal === undefined && prov !== 'fish' && !providerVoiceIds(prov).has(cur)) {
+  if (preferVal === undefined && !providerVoiceIds(prov).has(cur)) {
     cur = fallback;
   }
-  sel.innerHTML = voiceOptionsHtml(cur || fallback, {
-    provider: prov,
-    emptyLabel: prov === 'fish' ? 'Выбери голос в каталоге Fish Audio ниже...' : '',
-  });
+  sel.innerHTML = voiceOptionsHtml(cur || fallback, { provider: prov });
 }
 
 function refreshPersonaVoiceSelect(preferVal) {
   const prov = document.getElementById('pTtsProv')?.value || '';
   const sel = document.getElementById('pVoice');
+  const fishWrap = document.getElementById('pVoiceFishWrap');
+  const fishInp = document.getElementById('pVoiceFish');
   if (!sel) return;
-  let cur = preferVal !== undefined ? preferVal : sel.value;
-  if (preferVal === undefined && prov && prov !== 'fish' && cur && !providerVoiceIds(prov).has(cur)) {
+  const effVal = preferVal !== undefined ? String(preferVal || '').trim() : (sel.style.display === 'none' ? (fishInp?.value || '') : sel.value);
+  const useFishInput = prov === 'fish' || (prov === '' && isFishVoiceId(effVal));
+  if (useFishInput) {
+    sel.style.display = 'none';
+    if (fishWrap) fishWrap.style.display = 'flex';
+    if (fishInp && preferVal !== undefined) fishInp.value = effVal;
+    return;
+  }
+  sel.style.display = '';
+  if (fishWrap) fishWrap.style.display = 'none';
+  let cur = effVal;
+  if (preferVal === undefined && prov && cur && !providerVoiceIds(prov).has(cur)) {
     cur = '';
   }
   sel.innerHTML = voiceOptionsHtml(cur, {
     provider: prov || 'all',
     emptyLabel: 'По умолчанию (глобал)',
   });
+}
+
+function onChatVoiceSelect(cid) {
+  const sel = document.getElementById('cvov_' + cid);
+  const wrap = document.getElementById('cvov_fish_wrap_' + cid);
+  const inp = document.getElementById('cvov_fish_' + cid);
+  if (!sel || !wrap || !inp) return;
+  if (sel.value === '__fish__') {
+    wrap.style.display = 'flex';
+    inp.focus();
+  } else {
+    wrap.style.display = 'none';
+    inp.value = '';
+  }
+}
+
+let _fishPickerTargetId = '';
+function openFishPicker(targetInputId) {
+  _fishPickerTargetId = targetInputId;
+  const dlg = document.getElementById('fishPickerDialog');
+  const qInp = document.getElementById('fishModalQ');
+  if (!dlg) return;
+  dlg.showModal();
+  if (qInp) {
+    qInp.focus();
+    if (!document.getElementById('fishModalRes').innerHTML.trim()) {
+      runFishModalSearch();
+    }
+  }
+}
+
+async function runFishModalSearch() {
+  const q = document.getElementById('fishModalQ')?.value.trim() || '';
+  const box = document.getElementById('fishModalRes');
+  if (!box) return;
+  box.innerHTML = '<div style="color:var(--ink-2);padding:8px 0">Поиск в каталоге Fish Audio...</div>';
+  try {
+    const r = await api('/api/fish/search?q=' + encodeURIComponent(q));
+    box.innerHTML = (r.items || []).map(it => `
+      <div style="padding:10px 0;border-bottom:1px solid var(--divider);display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <div style="min-width:0">
+          <strong>${esc(it.title)}</strong> <span class="mono" style="color:var(--ink-3);font-size:12px;margin-left:6px">${esc(it.voice_id)}</span>
+          <span class="ax-badge tabular" style="margin-left:6px">${esc(Number(it.uses || 0).toLocaleString())}</span>
+          <div class="ax-surface-desc" style="font-size:12.5px">${esc(it.description || '')}</div>
+        </div>
+        <button type="button" class="ax-btn secondary sm" onclick="pickFishModalVoice(${jsArg(it.voice_id)})">Выбрать</button>
+      </div>`).join('') || '<div style="color:var(--ink-2);padding:8px 0">Голосов по этому запросу не найдено.</div>';
+  } catch (e) {
+    box.innerHTML = `<div style="color:var(--danger)">Ошибка поиска: ${esc(e.message)}</div>`;
+  }
+}
+
+function pickFishModalVoice(vid) {
+  if (_fishPickerTargetId) {
+    const inp = document.getElementById(_fishPickerTargetId);
+    if (inp) inp.value = vid;
+  }
+  document.getElementById('fishPickerDialog')?.close();
+  toast('Fish Audio Voice ID подставлен — не забудь сохранить');
 }
 
 function renderSubChatSelect() {
@@ -3231,16 +3338,20 @@ async function loadAll(notify = false) {
   document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
   document.getElementById('sbModel').innerHTML = modelOptionsHtml('', { kind: 'chat', emptyLabel: '(по умолчанию)' });
   document.getElementById('setEffort').value = cfg.reasoning_effort || 'low';
-  document.getElementById('setTtsProv').value = cfg.tts_provider || 'gemini';
-  refreshGlobalVoiceSelect(cfg.tts_voice || 'Puck');
+  document.getElementById('setTtsProv').value = cfg.tts_provider || 'fish';
+  refreshGlobalVoiceSelect(cfg.tts_voice || '');
   refreshPersonaVoiceSelect();
   renderSubChatSelect();
   const ttsSt = st.tts_status || {};
   const gBadge = document.getElementById('geminiTtsBadge');
   if (gBadge) {
-    gBadge.textContent = ttsSt.gemini_available
-      ? `Gemini TTS активен: пул ${ttsSt.gemini_keys} ключей · модели: ${(ttsSt.gemini_models || []).slice(0, 3).join(' → ')}`
-      : 'Gemini TTS: ключи не заданы (работает резервный Edge TTS)';
+    const fTxt = ttsSt.fish_available
+      ? `Fish Audio активен (${ttsSt.fish_model || 's2.1-pro-free'}, поиск голосов по каталогу)`
+      : 'Fish Audio: ключ не задан';
+    const gTxt = ttsSt.gemini_available
+      ? `Gemini TTS резерв: ${ttsSt.gemini_keys} ключей`
+      : 'Edge TTS резерв';
+    gBadge.textContent = `${fTxt} · ${gTxt}`;
   }
   document.getElementById('setAliases').value = cfg.trigger_aliases || '';
   document.getElementById('setArtStyle').value = cfg.art_style_prefix || '';
@@ -3336,7 +3447,10 @@ function renderChats() {
     const gChatLbl = shortModelLabel(GLOBAL_CFG.chat_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.chat_model)})` : 'глобал';
     const gAuxLbl = shortModelLabel(GLOBAL_CFG.aux_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.aux_model)})` : 'глобал';
     const gImgLbl = shortModelLabel(GLOBAL_CFG.image_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.image_model)})` : 'глобал';
-    const gVoiceLbl = GLOBAL_CFG.tts_voice ? `глобал (${GLOBAL_CFG.tts_voice})` : 'глобал';
+    const gV = String(GLOBAL_CFG.tts_voice || '').trim();
+    const gVoiceLbl = gV ? (isFishVoiceId(gV) ? `глобал (Fish ${gV.slice(0, 8)}…)` : `глобал (${gV})`) : 'глобал';
+    const cVoiceVal = String(c.voice_override || '').trim();
+    const cVoiceIsFish = isFishVoiceId(cVoiceVal);
 
     const actRows = (act.users || []).map(u => `<tr>
       <td data-label="Участник"><strong>${esc(u.name)}</strong><div style="font-size:12px;color:var(--ink-3)">${u.user_id} · ${esc(u.tier.toUpperCase())}</div></td>
@@ -3497,7 +3611,14 @@ function renderChats() {
               <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><select id="caud_${cid}" class="ax-select sm">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'глобал (gemini)' })}</select></div>
               <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><select id="csup_${cid}" class="ax-select sm">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: gAuxLbl })}</select></div>
               <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}" class="ax-select sm">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: gImgLbl })}</select></div>
-              <div class="chat-inline-field"><label for="cvov_${cid}">Голос</label><select id="cvov_${cid}" class="ax-select sm">${voiceOptionsHtml(c.voice_override || '', { provider: 'all', emptyLabel: gVoiceLbl })}</select></div>
+              <div class="chat-inline-field" style="flex-wrap:wrap">
+                <label for="cvov_${cid}">Голос</label>
+                <select id="cvov_${cid}" class="ax-select sm" onchange="onChatVoiceSelect(${cid})">${voiceOptionsHtml(cVoiceIsFish ? '__fish__' : cVoiceVal, { provider: 'all', emptyLabel: gVoiceLbl, includeFishOption: true })}</select>
+                <div id="cvov_fish_wrap_${cid}" style="flex-basis:100%;max-width:100%;margin-top:6px;gap:6px;align-items:center;${cVoiceIsFish ? 'display:flex;' : 'display:none;'}">
+                  <input id="cvov_fish_${cid}" class="mono" value="${esc(cVoiceIsFish ? cVoiceVal : '')}" placeholder="32-hex Fish Audio ID" style="flex:1;min-width:0;width:0;font-size:12px;text-align:left;background:var(--surface);border:1px solid var(--divider-strong);border-radius:8px;padding:4px 8px;height:30px">
+                  <button type="button" class="ax-btn secondary sm" style="flex-shrink:0;min-height:30px;padding:0 10px" onclick="openFishPicker('cvov_fish_${cid}')">Поиск</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -3726,7 +3847,9 @@ async function saveChat(id) {
       audio_model_override: document.getElementById('caud_' + id).value.trim(),
       supervisor_model_override: document.getElementById('csup_' + id).value.trim(),
       image_model_override: document.getElementById('cimg_' + id).value.trim(),
-      voice_override: document.getElementById('cvov_' + id).value.trim(),
+      voice_override: (document.getElementById('cvov_' + id).value === '__fish__'
+        ? (document.getElementById('cvov_fish_' + id)?.value || '').trim()
+        : document.getElementById('cvov_' + id).value.trim()),
       dynamic_limits_enabled: document.getElementById('cdyn_' + id).checked ? 1 : 0,
       allow_art: document.getElementById('cart_' + id).checked ? 1 : 0,
       allow_voice: document.getElementById('cvoc_' + id).checked ? 1 : 0,
@@ -3821,6 +3944,11 @@ function loadPersonaForm(p) {
 }
 
 async function savePersona() {
+  const pProv = document.getElementById('pTtsProv').value;
+  const pSel = document.getElementById('pVoice');
+  const pVoiceVal = (pSel && pSel.style.display === 'none')
+    ? (document.getElementById('pVoiceFish')?.value || '').trim()
+    : (pSel?.value || '');
   await api('/api/personas', {
     method: 'POST',
     body: JSON.stringify({
@@ -3829,8 +3957,8 @@ async function savePersona() {
       description: document.getElementById('pDesc').value.trim(),
       temperature: +document.getElementById('pTemp').value,
       max_burst: +document.getElementById('pBurst').value,
-      tts_provider: document.getElementById('pTtsProv').value,
-      voice_id: document.getElementById('pVoice').value,
+      tts_provider: pProv,
+      voice_id: pVoiceVal,
       system_prompt: document.getElementById('pPrompt').value,
     }),
   });
@@ -3839,6 +3967,10 @@ async function savePersona() {
 }
 
 async function saveSettings() {
+  const ttsProv = document.getElementById('setTtsProv').value;
+  const ttsVoice = ttsProv === 'fish'
+    ? (document.getElementById('setTtsVoiceFish')?.value || '').trim()
+    : document.getElementById('setTtsVoice').value;
   await api('/api/settings', {
     method: 'POST',
     body: JSON.stringify({
@@ -3847,8 +3979,8 @@ async function saveSettings() {
         aux_model: document.getElementById('setAuxModel').value,
         image_model: document.getElementById('setImgModel').value,
         reasoning_effort: document.getElementById('setEffort').value,
-        tts_provider: document.getElementById('setTtsProv').value,
-        tts_voice: document.getElementById('setTtsVoice').value,
+        tts_provider: ttsProv,
+        tts_voice: ttsVoice,
         trigger_aliases: document.getElementById('setAliases').value,
         art_style_prefix: document.getElementById('setArtStyle').value,
         visual_qa_enabled: document.getElementById('setVqa').checked ? '1' : '0',
@@ -3883,7 +4015,9 @@ async function searchFish() {
 function pickFishVoice(vid) {
   document.getElementById('setTtsProv').value = 'fish';
   refreshGlobalVoiceSelect(vid);
-  toast('Voice ID подставлен — нажми «Сохранить настройки»');
+  const inp = document.getElementById('setTtsVoiceFish');
+  if (inp) inp.value = vid;
+  toast('Fish Audio Voice ID подставлен — нажми «Сохранить настройки»');
 }
 
 async function saveSub() {
