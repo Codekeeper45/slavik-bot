@@ -449,3 +449,35 @@ def test_w4_w5_speaker_separation_compact_schemas_and_time_parser():
     assert abs(ts_p - datetime(2026, 12, 3, 12, 30, tzinfo=TZ_LOCAL).timestamp()) < 2.0
     assert rec_p == ""
     assert compute_next_recurrence(ts_p, "daily") is not None
+
+
+def test_w5_evolution_scoring_and_clean_panel_without_action_plans():
+    from pathlib import Path
+    from slavik_bot.evolution_scoring import PILLAR_SPECS, compute_evolution_payload
+
+    assert sum(p["max"] for p in PILLAR_SPECS) == 100.0
+    base = compute_evolution_payload()
+    assert len(base["points"]) >= 10
+    assert base["first_version"] == "v2.1"
+    assert base["delta_from_start"] > 50.0
+    assert len(base["pillars"]) == 5
+    assert abs(sum(p["score"] for p in base["pillars"]) - base["current"]["score"]) <= 0.2
+
+    # Live regression (failed exam + slow recall) visibly dips latest milestone score
+    degraded = compute_evolution_payload(
+        live_benchmark={
+            "subsystems": [
+                {"key": "core_llm", "metrics": {"turns": 20, "errors": 3, "cache_hit_pct": 30.0}},
+                {"key": "memory_graph", "metrics": {"recalls": 20, "p95_ms": 220.0}},
+            ]
+        },
+        latest_eval={"status": "done", "overall_score": 75.0},
+    )
+    assert degraded["current"]["score"] < base["current"]["score"]
+    assert len(degraded["current"]["live_adjustments"]) >= 3
+
+    # Reviewer UI no longer renders cluttered 'План улучшений' action checklist
+    rev_js = Path("slavik_bot/static/panel/views/telemetry_reviewer.js").read_text(encoding="utf-8")
+    assert "План улучшений" not in rev_js
+    charts_js = Path("slavik_bot/static/panel/views/telemetry_charts.js").read_text(encoding="utf-8")
+    assert "buildEvolutionSvgChart" in charts_js and "buildSmoothBezierPath" in charts_js

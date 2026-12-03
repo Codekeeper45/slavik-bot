@@ -312,21 +312,282 @@ export function buildUsageSvgChart(usage, uiState) {
   return el("div", {}, el("div", { class: "chart-svg-wrap" }, svg), legend);
 }
 
+function buildSmoothBezierPath(pts) {
+  if (!pts.length) return "";
+  if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  if (pts.length === 2) {
+    return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
+  }
+  // Fritsch-Carlson monotonic cubic spline: silky smooth curve with zero overshoot.
+  const n = pts.length;
+  const dxs = [];
+  const dys = [];
+  const ms = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dx = Math.max(0.001, pts[i + 1].x - pts[i].x);
+    const dy = pts[i + 1].y - pts[i].y;
+    dxs.push(dx);
+    dys.push(dy);
+    ms.push(dy / dx);
+  }
+  const c1s = [ms[0]];
+  for (let i = 0; i < dxs.length - 1; i++) {
+    const m = ms[i];
+    const mNext = ms[i + 1];
+    if (m * mNext <= 0) {
+      c1s.push(0);
+    } else {
+      const dx = dxs[i];
+      const dxNext = dxs[i + 1];
+      const common = dx + dxNext;
+      c1s.push((3 * common) / ((common + dxNext) / m + (common + dx) / mNext));
+    }
+  }
+  c1s.push(ms[ms.length - 1]);
+
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = pts[i];
+    const p1 = pts[i + 1];
+    const seg = dxs[i] / 3;
+    const cp1x = p0.x + seg;
+    const cp1y = p0.y + c1s[i] * seg;
+    const cp2x = p1.x - seg;
+    const cp2y = p1.y - c1s[i + 1] * seg;
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+export function buildEvolutionSvgChart(evolution) {
+  const ptsRaw = Array.isArray(evolution?.points) ? evolution.points : [];
+  if (!ptsRaw.length) {
+    return el("div", { class: "muted", text: "Нет данных версионной эволюции." });
+  }
+
+  const W = 820;
+  const H = 228;
+  const padL = 38;
+  const padR = 18;
+  const padT = 26;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const n = ptsRaw.length;
+  const xForIdx = (i) => (n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
+  const yForVal = (v) => padT + plotH - (Math.max(0, Math.min(100, Number(v || 0))) / 100) * plotH;
+
+  const gradId = `evoGrad_${Math.random().toString(36).slice(2, 8)}`;
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg" });
+  const defs = svgEl("defs");
+  const linGrad = svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+  linGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--mem-accent)", "stop-opacity": 0.28 }));
+  linGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--mem-accent)", "stop-opacity": 0.01 }));
+  defs.appendChild(linGrad);
+  svg.appendChild(defs);
+
+  // Horizontal dashed grid 0..100
+  for (const tick of [0, 25, 50, 75, 100]) {
+    const y = yForVal(tick);
+    svg.appendChild(
+      svgEl("line", {
+        x1: padL,
+        y1: y,
+        x2: W - padR,
+        y2: y,
+        stroke: tick === 100 ? "var(--mem-border-strong)" : "var(--mem-border)",
+        "stroke-dasharray": tick === 0 ? "" : "2 4",
+        "stroke-width": 1,
+      }),
+    );
+    const lbl = svgEl("text", { x: padL - 8, y: y + 3.5, "text-anchor": "end", fill: "var(--mem-subtle)", "font-size": 10.5, class: "tabular" });
+    lbl.textContent = String(tick);
+    svg.appendChild(lbl);
+  }
+
+  // Target caption right-aligned above the 100 line
+  const targetVer = String(evolution.target_version || "v10.0");
+  const targetScore = Math.round(Number(evolution.target_score || 100));
+  const tgtTxt = svgEl("text", {
+    x: W - padR,
+    y: padT - 9,
+    "text-anchor": "end",
+    fill: "var(--mem-subtle)",
+    "font-size": 11,
+    class: "mono",
+  });
+  tgtTxt.textContent = `цель ${targetVer} · ${targetScore}`;
+  svg.appendChild(tgtTxt);
+
+  const coords = ptsRaw.map((p, i) => ({ x: xForIdx(i), y: yForVal(p.score), p, i }));
+
+  // Vertical milestone drop-lines + non-overlapping X-axis labels
+  const minLabelGap = 68;
+  const labelIndices = new Set([0, n - 1]);
+  let lastAcceptedX = coords[0].x;
+  const lastX = coords[n - 1].x;
+  for (let i = 1; i < n - 1; i++) {
+    const c = coords[i];
+    if (!c.p.major || !c.p.axis_label) continue;
+    if (c.x - lastAcceptedX >= minLabelGap && lastX - c.x >= minLabelGap * 0.85) {
+      labelIndices.add(i);
+      lastAcceptedX = c.x;
+    }
+  }
+
+  for (const c of coords) {
+    if (!labelIndices.has(c.i)) continue;
+    const isLast = c.i === n - 1;
+    svg.appendChild(
+      svgEl("line", {
+        x1: c.x.toFixed(1),
+        y1: (isLast ? c.y : padT).toFixed(1),
+        x2: c.x.toFixed(1),
+        y2: (padT + plotH).toFixed(1),
+        stroke: isLast ? "var(--mem-accent)" : "var(--mem-border)",
+        "stroke-dasharray": "3 3",
+        "stroke-opacity": isLast ? 0.65 : 0.9,
+        "stroke-width": 1,
+      }),
+    );
+    const anchor = c.i === 0 ? "start" : isLast ? "end" : "middle";
+    const tx = svgEl("text", {
+      x: c.x.toFixed(1),
+      y: H - 8,
+      "text-anchor": anchor,
+      fill: isLast ? "var(--mem-text)" : "var(--mem-subtle)",
+      "font-size": 11,
+      "font-weight": isLast ? 600 : 400,
+    });
+    tx.textContent = c.p.axis_label || c.p.version;
+    svg.appendChild(tx);
+  }
+
+  // Smooth monotonic Bezier area + line
+  const linePath = buildSmoothBezierPath(coords);
+  if (coords.length >= 2) {
+    const baseY = (padT + plotH).toFixed(1);
+    const areaPath = `${linePath} L ${coords[n - 1].x.toFixed(1)} ${baseY} L ${coords[0].x.toFixed(1)} ${baseY} Z`;
+    svg.appendChild(svgEl("path", { d: areaPath, fill: `url(#${gradId})` }));
+    svg.appendChild(
+      svgEl("path", {
+        d: linePath,
+        fill: "none",
+        stroke: "var(--mem-accent)",
+        "stroke-width": 2.7,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }),
+    );
+  }
+
+  // Dots with rich hover tooltips (major milestones stand out cleanly)
+  for (const c of coords) {
+    const isLast = c.i === n - 1;
+    const isMajor = Boolean(c.p.major);
+    const r = isLast ? 5.2 : isMajor ? 3.8 : 2.5;
+    if (isLast) {
+      svg.appendChild(
+        svgEl("circle", {
+          cx: c.x.toFixed(1),
+          cy: c.y.toFixed(1),
+          r: 9.5,
+          fill: "var(--mem-accent)",
+          "fill-opacity": 0.16,
+        }),
+      );
+    }
+    const dot = svgEl("circle", {
+      cx: c.x.toFixed(1),
+      cy: c.y.toFixed(1),
+      r,
+      fill: isLast || isMajor ? "var(--mem-accent)" : "var(--mem-card)",
+      stroke: isLast || isMajor ? "var(--mem-card)" : "var(--mem-accent)",
+      "stroke-width": isLast ? 2.2 : 1.6,
+      style: "cursor:pointer",
+    });
+    const pl = c.p.pillars || {};
+    const ttl = svgEl("title");
+    ttl.textContent =
+      `${c.p.version} (${c.p.date} · ${c.p.commit}) — ${c.p.score}/100 [${c.p.rank?.label || ""}]\n` +
+      `${c.p.summary}\n` +
+      `Возможности ${pl.capabilities ?? 0}/22 · Архитектура ${pl.architecture ?? 0}/20 · Память ${pl.memory_search ?? 0}/20 · Надёжность ${pl.reliability ?? 0}/20 · Эффективность ${pl.efficiency ?? 0}/18`;
+    dot.appendChild(ttl);
+    svg.appendChild(dot);
+  }
+
+  return el("div", { class: "chart-svg-wrap" }, svg);
+}
+
+export function buildEvolutionPillarsStrip(evolution) {
+  const pillars = Array.isArray(evolution?.pillars) ? evolution.pillars : [];
+  if (!pillars.length) return null;
+  const grid = el("div", { class: "evo-pillars-grid" });
+  for (const p of pillars) {
+    const pct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+    grid.appendChild(
+      el(
+        "div",
+        { class: "evo-pillar-item" },
+        el(
+          "div",
+          { class: "evo-pillar-head" },
+          el("span", { class: "evo-pillar-lbl", text: p.label }),
+          el("strong", { class: "evo-pillar-val mono tabular", text: `${Number(p.score).toFixed(1)}/${Math.round(Number(p.max))}` }),
+        ),
+        el(
+          "div",
+          { class: "evo-pillar-bar" },
+          el("span", { style: `width:${pct.toFixed(1)}%; background:${p.color || "var(--mem-accent)"}` }),
+        ),
+      ),
+    );
+  }
+  return grid;
+}
+
 export function buildTrendSvgChart(snapData, uiState) {
   const snaps = Array.isArray(snapData?.snapshots) ? snapData.snapshots : [];
   const aiPts = Array.isArray(snapData?.ai_reviews_points) ? snapData.ai_reviews_points : [];
   if (!snaps.length) {
-    return el("div", { class: "muted", text: "Снапшотов индекса пока нет — нажми «Снять снапшот», и дальше бот будет писать их автоматически каждый час и при смене коммита." });
+    return el("div", { class: "muted", text: "Живых снапшотов индекса пока нет — нажми «Снять снапшот», и дальше бот будет писать их автоматически каждый час и при смене коммита." });
   }
 
-  const W = 760;
-  const H = 205;
-  const padL = 38;
-  const padR = 16;
-  const padT = 18;
+  const W = 820;
+  const H = 216;
+  const padL = 40;
+  const padR = 18;
+  const padT = 22;
   const padB = 28;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
+
+  // Compute smart auto-zoomed Y bounds so live scores (e.g. 84..96) never stick flat to the ceiling.
+  const vals = [];
+  for (const s of snaps) {
+    if (s.overall_index != null) vals.push(Number(s.overall_index));
+    for (const sm of SUB_TREND_META) {
+      if (uiState.trendHiddenSubs.has(sm.key)) continue;
+      const sv = (s.subsystems || {})[sm.key];
+      if (sv != null) vals.push(Number(sv));
+    }
+  }
+  for (const ap of aiPts) {
+    if (ap.overall_score != null) vals.push(Number(ap.overall_score));
+  }
+  let yMin = 0;
+  let yMax = 100;
+  if (uiState.trendAutoScale !== false && vals.length) {
+    const rawMin = Math.min(...vals);
+    const rawMax = Math.max(...vals);
+    yMin = Math.max(0, Math.floor((rawMin - 6) / 5) * 5);
+    yMax = Math.min(100, Math.ceil((rawMax + 4) / 5) * 5);
+    if (yMax - yMin < 20) {
+      yMin = Math.max(0, yMax - 20);
+      if (yMax - yMin < 20) yMax = Math.min(100, yMin + 20);
+    }
+  }
 
   const minTs = Number(snaps[0].ts || 0);
   const maxTs = Math.max(minTs + 60, Number(snaps[snaps.length - 1].ts || minTs + 60));
@@ -335,19 +596,31 @@ export function buildTrendSvgChart(snapData, uiState) {
     if (maxTs > minTs) return padL + ((Number(ts) - minTs) / (maxTs - minTs)) * plotW;
     return padL + (idx / (snaps.length - 1)) * plotW;
   };
-  const yFor = (val) => padT + plotH - (Math.max(0, Math.min(100, Number(val || 0))) / 100) * plotH;
+  const yFor = (val) => {
+    const clamped = Math.max(yMin, Math.min(yMax, Number(val || 0)));
+    return padT + plotH - ((clamped - yMin) / Math.max(1, yMax - yMin)) * plotH;
+  };
 
+  const gradId = `liveGrad_${Math.random().toString(36).slice(2, 8)}`;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg" });
+  const defs = svgEl("defs");
+  const linGrad = svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+  linGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--mem-accent)", "stop-opacity": 0.24 }));
+  linGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--mem-accent)", "stop-opacity": 0.01 }));
+  defs.appendChild(linGrad);
+  svg.appendChild(defs);
 
-  for (const tick of [0, 25, 50, 75, 100]) {
+  const ticks = [yMin, Math.round(yMin + (yMax - yMin) * 0.25), Math.round(yMin + (yMax - yMin) * 0.5), Math.round(yMin + (yMax - yMin) * 0.75), yMax];
+  for (const tick of new Set(ticks)) {
     const y = yFor(tick);
-    svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--mem-border)", "stroke-width": 1 }));
-    const lbl = svgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: "var(--mem-subtle)", "font-size": 10 });
+    svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--mem-border)", "stroke-dasharray": tick === yMin ? "" : "2 4", "stroke-width": 1 }));
+    const lbl = svgEl("text", { x: padL - 7, y: y + 3.5, "text-anchor": "end", fill: "var(--mem-subtle)", "font-size": 10.5, class: "tabular" });
     lbl.textContent = String(tick);
     svg.appendChild(lbl);
   }
 
   let prevVer = "";
+  let lastVerX = -999;
   snaps.forEach((s, i) => {
     const v = String(s.bot_version || "");
     if (v && v !== prevVer) {
@@ -355,22 +628,25 @@ export function buildTrendSvgChart(snapData, uiState) {
       if (i > 0) {
         svg.appendChild(svgEl("line", { x1: x, y1: padT, x2: x, y2: padT + plotH, stroke: "var(--mem-border-strong)", "stroke-dasharray": "3 3", "stroke-width": 1 }));
       }
-      const vt = svgEl("text", { x: x + 3, y: padT + 9, fill: "var(--mem-subtle)", "font-size": 9.5, class: "mono" });
-      vt.textContent = v;
-      svg.appendChild(vt);
+      if (x - lastVerX >= 58) {
+        const vt = svgEl("text", { x: Math.min(W - padR - 42, x + 4), y: padT - 6, fill: "var(--mem-subtle)", "font-size": 10, class: "mono" });
+        vt.textContent = v;
+        svg.appendChild(vt);
+        lastVerX = x;
+      }
       prevVer = v;
     }
   });
 
   for (const sm of SUB_TREND_META) {
     if (uiState.trendHiddenSubs.has(sm.key)) continue;
-    const pts = [];
+    const subPts = [];
     snaps.forEach((s, i) => {
       const sv = (s.subsystems || {})[sm.key];
-      if (sv !== null && sv !== undefined) pts.push(`${xFor(s.ts, i).toFixed(1)},${yFor(sv).toFixed(1)}`);
+      if (sv !== null && sv !== undefined) subPts.push({ x: xFor(s.ts, i), y: yFor(sv) });
     });
-    if (pts.length >= 2) {
-      svg.appendChild(svgEl("polyline", { points: pts.join(" "), fill: "none", stroke: sm.color, "stroke-width": 1.6, "stroke-opacity": 0.78 }));
+    if (subPts.length >= 2) {
+      svg.appendChild(svgEl("path", { d: buildSmoothBezierPath(subPts), fill: "none", stroke: sm.color, "stroke-width": 1.6, "stroke-opacity": 0.78 }));
     }
   }
 
@@ -381,13 +657,14 @@ export function buildTrendSvgChart(snapData, uiState) {
     }
   });
   if (mainPts.length >= 2) {
-    const polyLine = mainPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-    const areaPts = `${mainPts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} ${polyLine} ${mainPts[mainPts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)}`;
-    svg.appendChild(svgEl("polygon", { points: areaPts, fill: "var(--mem-accent)", "fill-opacity": 0.12 }));
-    svg.appendChild(svgEl("polyline", { points: polyLine, fill: "none", stroke: "var(--mem-accent)", "stroke-width": 2.6 }));
+    const linePath = buildSmoothBezierPath(mainPts);
+    const baseY = (padT + plotH).toFixed(1);
+    const areaPath = `${linePath} L ${mainPts[mainPts.length - 1].x.toFixed(1)} ${baseY} L ${mainPts[0].x.toFixed(1)} ${baseY} Z`;
+    svg.appendChild(svgEl("path", { d: areaPath, fill: `url(#${gradId})` }));
+    svg.appendChild(svgEl("path", { d: linePath, fill: "none", stroke: "var(--mem-accent)", "stroke-width": 2.6, "stroke-linecap": "round" }));
   }
   for (const p of mainPts) {
-    const dot = svgEl("circle", { cx: p.x, cy: p.y, r: 4, fill: "var(--mem-accent)", stroke: "var(--mem-card)", "stroke-width": 1.5 });
+    const dot = svgEl("circle", { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 4, fill: "var(--mem-accent)", stroke: "var(--mem-card)", "stroke-width": 1.6 });
     const ttl = svgEl("title");
     ttl.textContent = `${fmtShortTs(p.s.ts)} (${p.s.bot_version || "—"}) · Индекс: ${p.s.overall_index} (${p.s.grade}) · ходов: ${p.s.turns_count}, аномалий: ${p.s.anomalies_count}, расход: ${p.s.total_cost_rub}₽` + (p.s.note ? ` [${p.s.note}]` : "");
     dot.appendChild(ttl);
@@ -414,7 +691,8 @@ export function buildTrendSvgChart(snapData, uiState) {
   const xMarks = snaps.length >= 3 ? [0, Math.floor(snaps.length / 2), snaps.length - 1] : snaps.map((_, i) => i);
   for (const idx of new Set(xMarks)) {
     const s = snaps[idx];
-    const tx = svgEl("text", { x: xFor(s.ts, idx), y: H - 6, "text-anchor": "middle", fill: "var(--mem-subtle)", "font-size": 10 });
+    const anchor = idx === 0 ? "start" : idx === snaps.length - 1 ? "end" : "middle";
+    const tx = svgEl("text", { x: xFor(s.ts, idx), y: H - 6, "text-anchor": anchor, fill: "var(--mem-subtle)", "font-size": 10.5 });
     tx.textContent = fmtShortTs(s.ts);
     svg.appendChild(tx);
   }

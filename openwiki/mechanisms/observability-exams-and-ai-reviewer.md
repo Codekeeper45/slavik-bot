@@ -11,7 +11,7 @@ tags:
   - diagnostics
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T12:23:50.515Z
 sources:
   - id: openwiki-source-8610a9e6344cc53b9dbe4b92
     resource: repo://scripts/ai_review_cli.py
@@ -23,17 +23,23 @@ sources:
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-10618a45252c66df7d6f04e2
     resource: repo://slavik_bot/diagnostics.py
+  - id: openwiki-source-2eb541d46bb544ba6f513638
+    resource: repo://slavik_bot/evolution_scoring.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
+  - id: openwiki-source-86ded913ea398d770e1ad6b0
+    resource: repo://slavik_bot/panel/routers/telemetry.py
   - id: openwiki-source-bce097d3435748dcfa62518b
     resource: repo://slavik_bot/pricing.py
+  - id: openwiki-source-3a6861cf875c94ce09a1c014
+    resource: repo://slavik_bot/static/panel/views/telemetry_reviewer.js
   - id: openwiki-source-c931d4e63a59c66a03d40b2a
     resource: repo://slavik_bot/telemetry_analytics.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T12:23:50.515Z" }
 ---
 
 # Телеметрия, биллинг моделей, «Экзамен Славика» и ИИ-Оценщик
@@ -126,8 +132,9 @@ flowchart TB
 | **5. Живой отклик чата (`chat_experience`)** | `0.12` | `0.50 * позитив/(позитив+негатив) + 0.50 * баланс_(реакции+реплаи)_против_(негатив+2*самоудаления)` |
 | **6. Вектор, Рефы и Арт (`visual_search`)** | `0.08` | Среднее по активным: `vector_hit_rate / 70%`, `art_ok_rate`, `ref_exact_match_rate`, `safety_checks` |
 
-### Как строится график тренда и исключается шум фоновых артов
-- В `compute_benchmark_payload()` и `take_benchmark_snapshot()` (`telemetry_analytics.py:78-680`) значение `chat_id == 0` нормализуется в `None` (глобальный срез по всем чатам), а фоновые записи `trigger_kind='art_bg'` и нулевые по токенам трейсы image-моделей исключаются из расчёта `core_llm`, чтобы доставка фоновых артов не портила `cache_hit` и `p50` текстового ядра.
+### Как строятся тренд версий (`evolution_scoring.py`) и живые замеры
+- **Версионная эволюция и 5-осевой скоринг (`slavik_bot/evolution_scoring.py:1-286`):** `compute_evolution_payload()` строит кривую развития Славика по реальным git-вехам от `v2.1` до `v9.0` (цель `v10.0 · 100`) по 5 осям с суммарным весом `100`: `Возможности (/22)`, `Архитектура (/20)`, `Память / Поиск (/20)`, `Надёжность (/20)` и `Эффективность (/18)`. Текущий релиз динамически модулируется результатами последнего «Экзамена Славика», живыми ошибками, `cache_hit`, `recall p95` и свежим ИИ-ревью.
+- **Живые снапшоты (`telemetry_analytics.py` + `panel/routers/telemetry.py:290-335`):** в `compute_benchmark_payload()` и `take_benchmark_snapshot()` значение `chat_id == 0` нормализуется в `None` (глобальный срез), фоновые `art_bg`/нулевые image-трейсы исключены из `core_llm`, а `GET /api/v2/telemetry/snapshots` отфильтровывает артефакты с `turns_count == 0` при наличии живых замеров и отдаёт `evolution` в одном ответе.
 - `take_benchmark_snapshot()` возвращает `turns_count` в сводке, а в `slavik_bot/main.py` (`L30-L55`) фоновый `maintenance_loop` (тик каждые 15 минут) явно вызывает `take_benchmark_snapshot(bot.db, chat_id=None, ...)`:
   1. При старте бота (если сменился `bot_version` или прошло `>= 30` минут с последнего снапшота — пометка `boot:<sha>`).
   2. Каждый час (`tick % 4 == 0`, пометка `hourly`), параллельно вызывая `db.prune_old_records()`.
@@ -154,7 +161,7 @@ flowchart TB
 3. **Запуск и сохранение вердикта (`scripts/ai_review_cli.py`):**
    - `python3 scripts/ai_review_cli.py status` — проверить накопленный буфер;
    - `python3 scripts/ai_review_cli.py pack --format md` — выгрузить досье для Antigravity;
-   - `python3 scripts/ai_review_cli.py submit --file review.json` — сохранить оценки (`overall_score`, `scores`, `findings`, `action_items`) в `ai_reviews` и сразу зафиксировать точку на графике трендов.
+   - `python3 scripts/ai_review_cli.py submit --file review.json` — сохранить оценки (`overall_score`, `scores`, `findings`) в `ai_reviews` и сразу зафиксировать точку на графике трендов. В интерфейсе админ-панели (`telemetry_reviewer.js`) секция «План улучшений» убрана — панель сфокусирована строго на тренде, скоринге и разборе конкретных ходов.
 4. **Офлайн-отчёт (`scripts/analyze_behavior.py`):** позволяет локально разобрать окно часов или один `turn_id` по связке `slavik.db` + `slavik_events.jsonl` (включая `.gz` архивы).
 
 ### Самодиагностика (`slavik_bot/diagnostics.py`) и парсер расписаний (`slavik_bot/time_parser.py`)

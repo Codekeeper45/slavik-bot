@@ -11,10 +11,12 @@ tags:
   - frontend
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T12:23:50.515Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
+  - id: openwiki-source-2eb541d46bb544ba6f513638
+    resource: repo://slavik_bot/evolution_scoring.py
   - id: openwiki-source-b0fe2a8a953563513deb7329
     resource: repo://slavik_bot/panel/__init__.py
   - id: openwiki-source-f79f0f8bb17ea00735b070b5
@@ -35,7 +37,7 @@ sources:
     resource: repo://slavik_bot/static/panel/views/telemetry.js
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T12:23:50.515Z" }
 ---
 
 # Веб-панель управления и REST API
@@ -104,14 +106,14 @@ flowchart LR
 | **`world.py`** | `GET /chats/{chat_id}/world`, `POST .../situations`, `POST .../culture`, `POST .../culture/publish`, `POST .../visual-entities`, `DELETE .../visual-entities/{slug}` | Культура L3, ситуации с Eq. 3 heat, принудительная публикация `memory_snapshots` и реестр `visual_entities` RefEngine 2.0 |
 | **`graph.py`** | `GET /chats/{chat_id}/neighborhood`, `POST /edges`, `POST /edges/{edge_id}/suppress`, `POST /edges/{edge_id}/restore` | Интерактивная окрестность ассоциативного графа Eq. 2, ручное добавление рёбер, постоянное подавление шума (`suppressed_by_admin=1`) и восстановление |
 | **`engine.py`** | `GET/PATCH /policy/{scope_chat_id}`, `GET/POST /jobs`, `DELETE /jobs/{job_id}`, `POST /exports`, `POST /backups`, `GET /chats/{chat_id}/federation`, `POST /federation/links`, `POST /federation/recompute`, `GET /chats/{chat_id}/artifacts` | Наследуемые политики Памяти 3.0, фоновые джобы System 2, экспорт памяти, онлайн WAL-бэкапы, управление кросс-чат федерацией Eq. 5 и версиями артефактов |
-| **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals`, `/evals/{run_id}`, `POST /evals/run`, `GET /reviews/status`, `POST /reviews/config`, `GET /review-pack`, `GET/POST /reviews`, `PATCH /reviews/{review_id}/action/{item_id}` | Полный стек v8.7/v8.8: досье хода, Slavik Index, расходы моделей ₽/$, редактирование прайс-листа, исторические снапшоты, запуск «Экзамена Славика» и цикл ИИ-Оценщика Antigravity |
+| **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `/evolution`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals`, `/evals/{run_id}`, `POST /evals/run`, `GET /reviews/status`, `POST /reviews/config`, `GET /review-pack`, `GET/POST /reviews`, `PATCH /reviews/{review_id}/action/{item_id}` | Полный стек v8.7–v9.1: версионная эволюция и 5-осевой скоринг (`/evolution` + встроен в `/snapshots` с фильтрацией нулевых снапшотов), досье хода, Slavik Index, расходы моделей ₽/$, прайс-лист, экзамен и ИИ-Оценщик |
 
 ---
 
 ## Zero-Bundler фронтенд и дизайн-система (`DESIGN.md`, `web_ui.html`, `static/panel/`)
 
-- **Отсутствие сборки:** браузер напрямую загружает `slavik_bot/web_ui.html`, единый CSS-мост `static/panel/panel.css?v=90` (с адаптивными токенами серий графиков `--series-1..8` для `Light Paper` и `Dark Graphite`) и нативные ES-модули `static/panel/app.js?v=90` + `api.js` (с отменой устаревших запросов через `AbortController` при переключении вкладок/чатов) + 6 экранов в `static/panel/views/`:
-  1. `telemetry.js` (`?v=90`, декомпозирован с `2 023` до `1 274` строк за счёт вынесения **`telemetry_charts.js`** — SVG-графики, палитра из CSS-токенов `--series-1..8`, спарклайны — и **`telemetry_reviewer.js`** — баннер и вкладка ИИ-Оценщика; 7 подвкладок и 26 фильтров событий);
+- **Отсутствие сборки:** браузер напрямую загружает `slavik_bot/web_ui.html`, единый CSS-мост `static/panel/panel.css?v=91` (с адаптивными токенами серий графиков `--series-1..8` для `Light Paper` и `Dark Graphite`) и нативные ES-модули `static/panel/app.js?v=91` + `api.js` (с отменой устаревших запросов через `AbortController` при переключении вкладок/чатов) + 6 экранов в `static/panel/views/`:
+  1. `telemetry.js` (`?v=91`, 1 356L + **`telemetry_charts.js`** 742L — плавная кривая эволюции версий `v2.1 → v9.0`, 5-осевая шкала скоринга `/100`, авто-масштабируемый живой тренд без «залипания» к потолку, палитра `--series-1..8` — и **`telemetry_reviewer.js`** 257L — скоринг и разбор ходов ИИ-Оценщика без чеклиста «План улучшений»; 7 подвкладок и 26 фильтров событий);
   2. `workbench.js` (Recall Lab — dry-run System 1 и KV-кэш);
   3. `participants.js` (Участники 360°);
   4. `world.js` (Мир чата, ситуации, Visual Entities);
@@ -127,7 +129,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | [Продукт Slavik Bot: назначение, возможности и сценарии](../product/overview-and-scenarios.md) | Описывает операторские сценарии Owner поверх этих экранов. | — |
 | [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md) | Все 5 экранов Memory 3.0 работают напрямую через `MemoryEngine` (Single Authority). | Изменение структуры ответов `MemoryEngine` требует синхронного обновления `panel/routers/*` и `static/panel/views/*`. |
-| [Телеметрия, биллинг моделей, «Экзамен Славика» и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md) | Роутер `telemetry.py` и модульный набор `views/telemetry.js` + `telemetry_charts.js` + `telemetry_reviewer.js` визуализируют всю наблюдаемость v8.8–v9.0. | При изменении JS/CSS важно обновлять cache-bust query (`?v=90` в `web_ui.html`, `app.js` и `telemetry.js`), иначе браузер может держать старый модуль. |
+| [Телеметрия, биллинг моделей, «Экзамен Славика» и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md) | Роутер `telemetry.py` и модульный набор `views/telemetry.js` + `telemetry_charts.js` + `telemetry_reviewer.js` визуализируют всю наблюдаемость v8.8–v9.1. | При изменении JS/CSS важно обновлять cache-bust query (`?v=91` в `web_ui.html`, `app.js` и `telemetry.js`), иначе браузер может держать старый модуль. |
 | [База данных SQLite, миграции и управление состоянием](./database-and-state.md) | `PATCH /api/chats/{chat_id}` опирается на `ChatUpdateReq` + `Database.update_chat().allowed`. | Пропуск поля в любой из двух точек приводит к тихому игнорированию настройки при сохранении. |
 | [Глобальная архитектура и карта подсистем](../architecture/system-map.md) | Позиционирует `web_panel.py` как встроенную консоль управления внутри единого процесса. | — |
 
@@ -139,7 +141,7 @@ flowchart LR
 - Все маршруты `/api/*` и все 6 роутеров `/api/v2/*` используют единую зависимость `require_auth`, которая для мутирующих cookie-запросов вызывает `verify_same_origin` (`web_panel.py:232-277`, `panel/deps.py:21`); дополнительно `verify_same_origin` вызывается в `/api/login` и `/api/logout`.
 - Авторизация по cookie использует случайные отзываемые `sid` в памяти процесса; при рестарте сервиса `_active_sessions` очищается, и браузер запрашивает повторный ввод токена.
 - Устаревший неиспользуемый каталог тем `slavik_bot/static/astryx/` (~292 КБ) удалён из репозитория.
-- В v9.0 `static/panel/views/telemetry.js` разбит на три модуля (`telemetry.js` 1 274L, `telemetry_charts.js` 464L, `telemetry_reviewer.js` 295L), а палитра графиков переведена на адаптивные CSS-токены `--series-1..8` в `panel.css` (`L35`, `L52`) для светлой и тёмной тем.
+- В v9.0–v9.1 `static/panel/views/telemetry.js` модульно разделён на `telemetry.js` (1 356L), `telemetry_charts.js` (742L: плавная кривая эволюции, 5-осевой скоринг, авто-масштаб живого тренда) и `telemetry_reviewer.js` (257L: только скоринг и разбор ходов, без «Плана улучшений»), а палитра графиков переведена на адаптивные CSS-токены `--series-1..8` в `panel.css` (`L35`, `L52`).
 
 ### Наблюдения и техдолг
 - `web_ui.html` (4 245 строк) остаётся крупным единым файлом классических вкладок (чаты, тарифы, лор, стикеры, песочница).

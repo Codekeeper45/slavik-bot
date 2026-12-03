@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:701bf8e01b3c255ec7b6be00cf892e23a970ff62a9e75e982ac3c68dcafcb5f7",
+  "pageVersion": "sha256:de4bf1bae2b98fec68112b0f43e300d861a1e5c9da1cf3d70669153f494faf84",
   "claims": [
     {
       "id": "claim_c1d2a20c17b1427a9df83ae3f7c05bd2",
@@ -109,10 +109,28 @@
           "version": "repo-lines-v1:sha256:8303dbc1f3e956887a3f3aaa861e27f4146c95ded7badbd0e873a78e06d3449f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1NDlkODBjOWQ0OGZmNzI3ZThhODZhYzliM2I4OTMyNDBiZGFhNDk2ZjJlN2Q2MzZkMDBjNmViZTU2Y2JkYzUwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODk2MDBhNzNkMmUwMmYzNTJiOTBmZWYxZDhkNjM4MTFiYTRhOGVlMGMxYmVhYTdhZTQ2NThmMzZhYTJlMTk4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIwOWY5MzA4M2MxOTcxMjFiOTgyNzAwYmE4YWZhYmQxNzIyY2YxZDNlNzQwNDUwOWU4MGVmYTI3MjQ3ZjYyZjA3IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
+    },
+    {
+      "id": "claim_224d0d200bac4c4c804f0a3873cf2de4",
+      "statement": "evolution_scoring.py models Slavik's real git-backed version evolution (v2.1 through v9.0 toward target v10.0) across five weighted pillars summing strictly to 100 (capabilities 22, architecture 20, memory_search 20, reliability 20, efficiency 18) with live exam/telemetry modulation on the current release, exposed via /api/v2/telemetry/evolution and embedded in /api/v2/telemetry/snapshots (which filters out zero-turn bug snapshots when traffic exists), while telemetry_reviewer.js focuses strictly on scoring and turn findings without action-item checklists.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L286",
+          "version": "repo-lines-v1:sha256:3226ddb8e3d1ea6b1403927291f4eb1634b481dbfe5a3ccf37c8c9c31a3e2a2c:eyJzZWxlY3RlZExpbmVDb3VudCI6Mjg2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiYjNmZTU3YzdlYmE3M2ViNzczMTU5ZWY3MDQ2YmE0ZTc5YmIyYTk2ZWQ1NzQxZDA1ZDM2YTE1YTY2OGY2MzRmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODkzZjQwZTM3ODFlYjg5NmM4MmQwNDZhMDgwNjdhMTFlMzVjZGYyZjFkZmFmMjZmZWE5MGI4ZGI2Njc2NDEzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/panel/routers/telemetry.py#L288-L345",
+          "version": "repo-lines-v1:sha256:29311b8ea6babd6e1f8e5fb6ef3c1957efb9b5edf48cb85e3883f0f505100392:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ2NGVhYmUwODE4NzIwOWM5ZjE5YzFlYjQ2NzMzNGYxMzRmZWU1ZTA3MWRmNmQxZDNmYWJhYjUxYTZjNTMwNmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNjYmNlNzc4MTI0ODY1ZTYwMTZmOWU0MDcxMThjNjI2MzdlZGMwMzNhYTM0YmNmZTUzNzkyNmMyZjg1YThkNWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY2NzEzNzcxMDJlYjIzNGEwZGQ1ZjRiZTY0YmMxMTFjNjQ5ZDBlZGVjZTZlMzVmZTM1ZWZiMjY3M2U0Njc5YjEifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/static/panel/views/telemetry_reviewer.js#L125-L257",
+          "version": "repo-lines-v1:sha256:7df1d7826f5a4f7fbd4d8bd4e439201c53ed6707a6be4998c05e88e11e578b0d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJmNzI2ODE1MWVlM2FmMGY5NGM2N2IxMDc2NDYzNWM3MDQ2MDFmNjkzZjJkNGQwYzRlZTE2MzRhMGM1YmU0MDAyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIwOTRmYzBjMTczZDFlYzNmYzUwMWQ3ZGZhOTI4NTUwMWM1MjdjZmI0NzEyNTgzZGEzY2MzNjE4MDU2NmI0YmUzIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T12:23:50.515Z"
   }
 }
