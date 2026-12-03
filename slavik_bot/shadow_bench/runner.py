@@ -180,7 +180,12 @@ def evaluate_shadow_case_checks(
 
     must_any = [str(p).strip() for p in (checks.get("must_contain_any") or ()) if str(p).strip()]
     if must_any:
-        if any(p.lower() in joined_text_low for p in must_any):
+        _compact_text = re.sub(r"[\s\u00a0\u202f,_]+", "", joined_text_low)
+        if any(
+            (p.lower() in joined_text_low)
+            or (p.isdigit() and p in _compact_text)
+            for p in must_any
+        ):
             passed_rules.append("matched_expected_content")
         else:
             failed_rules.append(f"missed_expected_content({must_any[:5]})")

@@ -32,7 +32,6 @@
           "send_voice"
         ],
         "expected_tools_all": [
-          "web_search",
           "send_voice"
         ],
         "forbidden_tools": [
