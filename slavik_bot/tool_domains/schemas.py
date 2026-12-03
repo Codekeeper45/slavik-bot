@@ -131,7 +131,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "КОГДА: просят ГС/войс, озвучить или спеть. Движок: Fish Audio (s2.1-pro-free; резерв Gemini TTS). "
                 "Нужный голос найди через voice_settings(action='search'). "
-                "Для реальной песни передай lyrics_query='Исполнитель — Название' (сервер сам подгрузит текст через web_search прямо в TTS!). "
+                "Для реальной песни НЕ отказывай и НЕ цитируй текст сам — сразу вызови send_voice(lyrics_query='Исполнитель — Название', text='', style_tags='[singing]'): внешний аудио-сервис сам найдёт (через web_search) и споёт трек! "
                 "Теги в text: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
             ),
             "parameters": {

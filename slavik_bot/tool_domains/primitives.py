@@ -883,17 +883,23 @@ async def exec_telegram_poll(
 
     poll_answers = [PollAnswer(text=_to_twe(o), option=str(i).encode("ascii")) for i, o in enumerate(opts)]
     corr_idx = max(0, min(len(opts) - 1, int(correct_option_id or 0)))
-    poll = Poll(
-        id=int(time.time() * 1000) & 0x7FFFFFFF,
-        question=_to_twe(q),
-        answers=poll_answers,
-        public_voters=(not bool(is_anonymous)),
-        multiple_choice=(bool(multiple_answers) and not bool(is_quiz)),
-        quiz=bool(is_quiz),
-    )
+    import inspect as _insp
+    _poll_kw: dict[str, Any] = {
+        "id": int(time.time() * 1000) & 0x7FFFFFFF,
+        "question": _to_twe(q),
+        "answers": poll_answers,
+        "public_voters": (not bool(is_anonymous)),
+        "multiple_choice": (bool(multiple_answers) and not bool(is_quiz)),
+        "quiz": bool(is_quiz),
+    }
+    if "hash" in _insp.signature(Poll.__init__).parameters:
+        _poll_kw["hash"] = 0
+    poll = Poll(**_poll_kw)
     media_kw: dict[str, Any] = {"poll": poll}
     if is_quiz:
-        media_kw["correct_answers"] = [str(corr_idx).encode("ascii")]
+        # Telethon >=1.42 expects List[int] option indices; older Telethon expects List[bytes]
+        _imp_ann = str(_insp.signature(InputMediaPoll.__init__).parameters.get("correct_answers", ""))
+        media_kw["correct_answers"] = [corr_idx] if "int" in _imp_ann else [str(corr_idx).encode("ascii")]
         if explanation and explanation.strip():
             media_kw["solution"] = explanation.strip()[:200]
             media_kw["solution_entities"] = []

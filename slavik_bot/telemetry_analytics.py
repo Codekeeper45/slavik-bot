@@ -691,9 +691,9 @@ async def compute_benchmark_payload(
     for sk in ("banter_0tool", "lookup_light", "heavy_sandbox"):
         arr_m = [float(x["ms"]) for x in sla_buckets[sk]]
         tgt = _sla_targets[sk]
-        p50_v = int(round(percentile(arr_m, 50))) if arr_m else 0
-        p90_v = int(round(percentile(arr_m, 90))) if arr_m else 0
-        p95_v = int(round(percentile(arr_m, 95))) if arr_m else 0
+        p50_v = int(round(percentile(arr_m, 0.50))) if arr_m else 0
+        p90_v = int(round(percentile(arr_m, 0.90))) if arr_m else 0
+        p95_v = int(round(percentile(arr_m, 0.95))) if arr_m else 0
         avg_r = round(sum(x["rub"] for x in sla_buckets[sk]) / max(1, len(arr_m)), 2) if arr_m else 0.0
         st_v = "idle" if not arr_m else ("ok" if p50_v <= tgt else ("warn" if p50_v <= tgt * 1.6 else "breach"))
         sla_tiers.append({
