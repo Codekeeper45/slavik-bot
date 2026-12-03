@@ -3101,18 +3101,25 @@ class SlavikUserbot:
                         "role": "user",
                         "content": "Инструменты на этом шаге отключены (лимит времени/шагов хода исчерпан). НЕ пиши никаких тегов вызова функций/XML/DSML и НЕ обещай «ща дожму / ща кину позже» (после этого ответа ход завершится). Коротко и честно ответь по тому, что реально успел сделать.",
                     })
-                # Smart res#N handle compaction (Claude #5 + M4): keep last 4 tool results intact, compact older ones with res#N pointers
+                # Smart res#N handle compaction (v9.4 fix: NEVER compact tool results from the just-executed round,
+                # preventing cascading get_tool_result storms when parallel read-only calls exceed 4!)
                 tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+                last_round_tools = 0
+                for m_tail in reversed(messages):
+                    if m_tail.get("role") == "tool":
+                        last_round_tools += 1
+                    else:
+                        break
+                keep_tail = max(6, last_round_tools)
                 total_msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
-                if len(tool_idxs) > 4 or total_msg_chars > 60000:
-                    keep_tail = 4 if len(tool_idxs) > 4 else 2
+                if len(tool_idxs) > keep_tail and (total_msg_chars > 36000 or len(tool_idxs) > 10):
                     for ti in tool_idxs[:-keep_tail]:
                         raw_c = str(messages[ti].get("content") or "")
-                        if len(raw_c) > 650:
+                        if len(raw_c) > 1400:
                             # Never re-compact a get_tool_result slice into a brand-new res#N handle (prevents recursive res# loops!)
                             if raw_c.startswith("[res#"):
-                                if len(raw_c) > 2200:
-                                    messages[ti]["content"] = raw_c[:900] + "\n...[ранее прочитанный фрагмент обрезан]..."
+                                if len(raw_c) > 2600:
+                                    messages[ti]["content"] = raw_c[:1100] + "\n...[ранее прочитанный фрагмент обрезан]..."
                                 continue
                             rk = tool_msg_handles.get(ti)
                             if not rk:
@@ -3121,9 +3128,9 @@ class SlavikUserbot:
                                 tctx.tool_results[rk] = raw_c
                                 tool_msg_handles[ti] = rk
                             messages[ti]["content"] = (
-                                raw_c[:280]
+                                raw_c[:500]
                                 + f"\n...[сжато для бюджета токенов; полный вывод сохранён в {rk} — прочитай через инструмент get_tool_result(handle='{rk}')]...\n"
-                                + raw_c[-160:]
+                                + raw_c[-250:]
                             )
 
                 res = await self.llm.chat_complete(

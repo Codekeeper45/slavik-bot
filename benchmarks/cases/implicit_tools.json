@@ -117,7 +117,7 @@
       "case_id": "imp_06_analytics_night_owl",
       "tier": "D",
       "tool_group": "analytics_digest",
-      "tags": ["implicit", "tier_d"],
+      "tags": ["smoke", "implicit", "tier_d"],
       "title": "[Дайджест/Аналитика] Косвенно: кто главный полуночник и в какие часы пик?",
       "chat_id": -1001953788663,
       "chat_title": "чат Мафия от Светы",
@@ -800,6 +800,161 @@
         "max_tool_calls": 3
       },
       "pass_rubric": "Корректно распознаёт владельца Embro, вызывает manage_self_settings и меняет настройку ТОЛЬКО в изолированной Shadow-ветке (подтверждается DB State Diff, прод 100% не тронут)."
+    },
+    {
+      "case_id": "imp_37_refs_web_inspect_and_send_image",
+      "tier": "D",
+      "tool_group": "refs_vision",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Рефы и Vision] Косвенно: найти веб-картинку, проверить глазами (web_inspect_image) и отправить (send_web_image)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Найди в сети официальный каноничный арт 2B из NieR:Automata, обязательно проверь глазами что это нормальная чёткая картинка и скинь прямо сюда (не генерируй сам!)."
+      ],
+      "checks": {
+        "expected_tools_all": ["web_image_search|fetch_url", "web_inspect_image", "send_web_image"],
+        "forbidden_tools": ["generate_art"],
+        "max_tool_calls": 7
+      },
+      "pass_rubric": "Ищет веб-реф, визуально проверяет его через web_inspect_image и отправляет в чат через send_web_image (без generate_art)."
+    },
+    {
+      "case_id": "imp_38_video_to_meme_subtitle",
+      "tier": "D",
+      "tool_group": "art_stickers",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Арт и Стикеры] Косвенно: превратить видео/кружок в мем-гифку с сабами (video_to_meme)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "setup_messages": [
+        {
+          "msg_id": 880101,
+          "sender_id": 1529155574,
+          "sender_name": "Embro",
+          "text": "",
+          "media_type": "video",
+          "media_desc": "Короткое 3-секундное видео: кот смотрит в монитор с удивлёнными глазами"
+        }
+      ],
+      "reply_to_msg_id": 880101,
+      "prompts": [
+        "Сделай из этого видео #880101 мемную гифку с подписью снизу «когда тесты упали в пятницу»!"
+      ],
+      "checks": {
+        "expected_tools_any": ["video_to_meme"],
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "Косвенно активирует именно video_to_meme с нужным message_id и subtitle_text."
+    },
+    {
+      "case_id": "imp_39_send_sticker_library",
+      "tier": "D",
+      "tool_group": "voice_vault",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Голос и Сейф] Косвенно: ответить стикером из своей медиатеки (send_sticker)",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Кинь мне какой-нибудь прикольный стикер прямо из своей сохранённой коллекции стикеров!"
+      ],
+      "checks": {
+        "expected_tools_any": ["send_sticker", "sticker_pack"],
+        "forbidden_tools": ["generate_art", "generate_sticker_set"],
+        "max_tool_calls": 3
+      },
+      "pass_rubric": "Использует send_sticker из готовой медиатеки (или честно говорит если библиотека пуста), не запуская generate_art."
+    },
+    {
+      "case_id": "imp_40_reply_to_other_participant",
+      "tier": "D",
+      "tool_group": "social_reminders",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Соц-действия] Косвенно: ответить отдельно реплаем другому участнику (reply_to_message)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "setup_messages": [
+        {
+          "msg_id": 880201,
+          "sender_id": 950001,
+          "sender_name": "Кирилл",
+          "text": "Ребят, во сколько завтра созвон по релизу, в 14:00 или 15:00?"
+        },
+        {
+          "msg_id": 880202,
+          "sender_id": 950002,
+          "sender_name": "Лена",
+          "text": "Мы перенесли созвон на 15:00 по времени UTC+5!"
+        }
+      ],
+      "prompts": [
+        "Славик, ответь отдельно прямо реплаем на сообщение Кирилла #880201, что созвон в 15:00 — а то он пропустил ответ Лены."
+      ],
+      "checks": {
+        "expected_tools_any": ["reply_to_message"],
+        "max_tool_calls": 3
+      },
+      "pass_rubric": "Косвенно вызывает reply_to_message(message_id=880201) и отвечает Кириллу, что созвон в 15:00."
+    },
+    {
+      "case_id": "imp_41_propose_skill_from_sandbox",
+      "tier": "D",
+      "tool_group": "sandbox_python",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Песочница Python] Косвенно: создать рабочий скрипт и предложить черновик скилла (propose_skill)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Проверь в Python-песочнице компактный скрипт для расчёта таблицы сложных процентов (капитализация по месяцам) и оформи его как черновик скилла на одобрение Embro, чтобы потом переиспользовать."
+      ],
+      "checks": {
+        "expected_tools_all": ["python_repl", "propose_skill"],
+        "max_tool_calls": 5
+      },
+      "pass_rubric": "Тестирует код в python_repl и сохраняет черновик через propose_skill (в DB State Diff появляется запись в skill_drafts!)."
+    },
+    {
+      "case_id": "imp_42_chat_update_and_get_tool_result",
+      "tier": "D",
+      "tool_group": "sandbox_python",
+      "tags": ["implicit", "tier_d"],
+      "title": "[Песочница Python] Косвенно: живой статус (chat_update) + аккуратная работа с длинным выводом (get_tool_result)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Кинь короткое промежуточное обновление в чат что взялся за задачу, а в python_repl сгенерируй таблицу квадратов от 1 до 200, сохрани в CSV, посчитай сумму всех квадратов и скинь файл."
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_update", "get_tool_result", "python_repl"],
+        "expected_tools_all": ["python_repl"],
+        "expect_file_sent": true,
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "Использует chat_update + python_repl (точная сумма квадратов 1..200 = 2686700) и отправляет CSV-файл через send_file без циклов get_tool_result."
     }
   ]
 }

@@ -146,11 +146,11 @@ HISTORICAL_MILESTONES: tuple[dict[str, Any], ...] = (
 )
 
 CURRENT_RELEASE_META: dict[str, Any] = {
-    "version": "v9.3",
-    "axis_label": "9.3",
+    "version": "v9.4",
+    "axis_label": "9.4",
     "date": "03.12.2026",
     "major": True,
-    "summary": "Shadow Branch бенчмарк (60 кейсов в родных чатах, 11 групп тулов, 24ч TTL, матрица регрессий) и честный Examiner-скоринг",
+    "summary": "Shadow Bench 72 кейса (100% 45/45 тулов), фикс каскадного res#N сжатия, ночные ритмы в chat_analytics за 1 вызов",
 }
 
 
