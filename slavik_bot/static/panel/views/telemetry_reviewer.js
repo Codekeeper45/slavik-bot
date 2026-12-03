@@ -231,44 +231,6 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
     out.appendChild(el("div", {}, el("div", { class: "lbl", text: `Разбор конкретных ходов (${findings.length})` }), fList));
   }
 
-  const actions = latest.action_items || [];
-  if (actions.length) {
-    const aList = el("div", { class: "col", style: "gap:8px" });
-    for (const act of actions) {
-      const row = el("div", { class: `action-item-row${act.status === "done" ? " done" : ""}` });
-      const priCls = act.priority === "P0" ? "danger" : act.priority === "P1" ? "warn" : "accent";
-      const stSel = el(
-        "select", { class: "sel", style: "width:auto; min-width:110px; font-size:12.5px" },
-        el("option", { value: "open", text: "Открыто" }),
-        el("option", { value: "done", text: "Сделано" }),
-        el("option", { value: "ignored", text: "Пропустить" }),
-      );
-      stSel.value = act.status || "open";
-      stSel.addEventListener("change", async () => {
-        try {
-          await apiFetch(`/api/v2/telemetry/reviews/${latest.id}/action/${encodeURIComponent(act.id)}`, {
-            method: "PATCH",
-            body: { status: stSel.value },
-          });
-          row.classList.toggle("done", stSel.value === "done");
-          toast("Статус задачи обновлён", "ok");
-        } catch (e) {
-          toast(e.message, "danger");
-        }
-      });
-      row.append(
-        el(
-          "div", { class: "col", style: "gap:3px" },
-          el("div", { class: "row" }, el("span", { class: `badge ${priCls}`, text: act.priority || "P1" }), el("strong", { class: "act-title", text: act.title })),
-          act.detail ? el("div", { class: "muted", style: "font-size:12.5px", text: act.detail }) : null,
-        ),
-        stSel,
-      );
-      aList.appendChild(row);
-    }
-    out.appendChild(el("div", {}, el("div", { class: "lbl", text: `План улучшений (${actions.length})` }), aList));
-  }
-
   if (reviews.length > 1) {
     const hTbl = el(
       "table", { class: "tbl" },

@@ -722,20 +722,123 @@
   }
 }
 
-.mem-surface .action-item-row {
+/* v9.1: Evolution Trend & 5-Pillar Scoring Hero (Light Paper & Dark Graphite native) */
+.mem-surface .evo-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: var(--mem-radius-sm);
-  background: var(--mem-bg);
+  flex-wrap: wrap;
+  gap: 10px 16px;
 }
 
-.mem-surface .action-item-row.done {
-  opacity: 0.6;
+.mem-surface .evo-head-left,
+.mem-surface .evo-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
-.mem-surface .action-item-row.done .act-title {
-  text-decoration: line-through;
+.mem-surface .evo-ver {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--mem-text);
+}
+
+.mem-surface .evo-rank-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 8px;
+  background: var(--mem-accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.mem-surface .evo-score-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.mem-surface .evo-score-val {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--mem-text);
+}
+
+.mem-surface .evo-score-max {
+  font-size: 13px;
+}
+
+.mem-surface .evo-delta {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mem-ok);
+  margin-left: 4px;
+}
+
+.mem-surface .evo-summary {
+  font-size: 13.5px;
+  line-height: 1.45;
+  margin-top: -4px;
+}
+
+.mem-surface .evo-pillars-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px 14px;
+  padding-top: 2px;
+}
+
+@media (max-width: 980px) {
+  .mem-surface .evo-pillars-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.mem-surface .evo-pillar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mem-surface .evo-pillar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.mem-surface .evo-pillar-lbl {
+  color: var(--mem-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mem-surface .evo-pillar-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mem-text);
+  flex-shrink: 0;
+}
+
+.mem-surface .evo-pillar-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--mem-tile);
+  overflow: hidden;
+}
+
+.mem-surface .evo-pillar-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 280ms ease;
 }

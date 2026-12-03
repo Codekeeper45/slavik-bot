@@ -2,6 +2,8 @@
 import { apiFetch, el, toast } from "../api.js";
 import {
   SUB_TREND_META,
+  buildEvolutionPillarsStrip,
+  buildEvolutionSvgChart,
   buildRadialGauge,
   buildTimelineChart,
   buildTrendSvgChart,
@@ -18,8 +20,8 @@ import {
   statusLabel,
   toneClass,
   toneColor,
-} from "./telemetry_charts.js?v=90";
-import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=90";
+} from "./telemetry_charts.js?v=91";
+import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=91";
 
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
@@ -86,6 +88,8 @@ const uiState = {
   usageGroupBy: "model", // "model" | "sub"
   showPricingEditor: false,
   showReviewerCfg: false,
+  trendMode: "evolution", // "evolution" | "live"
+  trendAutoScale: true,
   trendHiddenSubs: new Set(["core_llm", "memory_graph", "tools_grounding", "decision_engine", "chat_experience", "visual_search"]),
 };
 
@@ -155,10 +159,12 @@ export async function renderTelemetry(root, state) {
   root.appendChild(ctrlBar);
 
   const reviewerBannerHost = el("div");
+  const trendHeroHost = el("div");
   const benchHost = el("div", { class: "col", style: "gap:16px" }, el("div", { class: "card muted", text: "Считаю бенчмарк, расход моделей и тренды..." }));
   const chartsHost = el("div", { class: "col", style: "gap:16px" });
   const rawHost = el("div", { class: "col", style: "gap:14px" });
   root.appendChild(reviewerBannerHost);
+  root.appendChild(trendHeroHost);
   root.appendChild(benchHost);
   root.appendChild(chartsHost);
   root.appendChild(rawHost);
@@ -200,9 +206,128 @@ export async function renderTelemetry(root, state) {
   };
 
   renderReviewerBanner(reviewerBannerHost, latestBenchmark.reviewer || {}, activeChatId, openTabAndTurn, () => renderTelemetry(root, state), uiState);
+  renderTrendHeroSection(trendHeroHost, latestSnaps);
   renderBenchmarkSection(benchHost, latestBenchmark, latestUsage);
-  renderChartsSection(chartsHost, latestUsage, latestSnaps, () => renderTelemetry(root, state));
+  renderChartsSection(chartsHost, latestUsage, () => renderTelemetry(root, state));
   await renderRawExplorer(rawHost, latestBenchmark, activeChatId, openTabAndTurn);
+}
+
+function renderTrendHeroSection(host, snapData) {
+  host.innerHTML = "";
+  const evo = snapData?.evolution || null;
+  const cur = evo?.current || null;
+  const card = el("div", { class: "card col evo-card", style: "gap:14px" });
+  const bodySlot = el("div", { class: "col", style: "gap:14px" });
+
+  const modeSeg = el("div", { class: "seg-group" });
+  for (const opt of [
+    { k: "evolution", l: "Эволюция версий" },
+    { k: "live", l: "Живые замеры" },
+  ]) {
+    const b = el("button", { type: "button", class: `seg-btn${uiState.trendMode === opt.k ? " active" : ""}`, text: opt.l });
+    b.addEventListener("click", () => {
+      uiState.trendMode = opt.k;
+      modeSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      drawBody();
+    });
+    modeSeg.appendChild(b);
+  }
+
+  function drawBody() {
+    bodySlot.innerHTML = "";
+    if (uiState.trendMode === "evolution" && evo && cur) {
+      const rankLbl = cur.rank?.label || "S · Автономный";
+      const deltaNum = Number(evo.delta_from_start || 0);
+      const deltaStr = `${deltaNum >= 0 ? "+" : ""}${deltaNum.toFixed(1)} от ${evo.first_version || "v2.1"}`;
+      const adj = Array.isArray(cur.live_adjustments) && cur.live_adjustments.length
+        ? ` · live-поправка: ${cur.live_adjustments.join(", ")}`
+        : "";
+
+      const topRow = el(
+        "div",
+        { class: "evo-head" },
+        el(
+          "div",
+          { class: "evo-head-left" },
+          el("span", { class: "evo-ver mono", text: cur.version || "v9.0" }),
+          el("span", { class: "muted mono tabular", style: "font-size:12.5px", text: cur.date || "" }),
+          el("span", { class: "evo-rank-pill", text: rankLbl }),
+          cur.commit ? el("span", { class: "badge mono", text: cur.commit }) : null,
+        ),
+        el(
+          "div",
+          { class: "evo-head-right" },
+          el(
+            "div",
+            { class: "evo-score-wrap" },
+            el("span", { class: "evo-score-val tabular", text: Number(cur.score || 0).toFixed(1) }),
+            el("span", { class: "evo-score-max muted tabular", text: "/ 100" }),
+            el("span", { class: "evo-delta tabular", text: deltaStr }),
+          ),
+          modeSeg,
+        ),
+      );
+
+      const subRow = el("div", { class: "evo-summary muted", text: `${cur.summary || ""}${adj}` });
+      const chart = buildEvolutionSvgChart(evo);
+      const pillars = buildEvolutionPillarsStrip(evo);
+      bodySlot.append(topRow, subRow, chart, pillars);
+    } else {
+      const scaleBtn = el("button", {
+        type: "button",
+        class: "btn sm",
+        text: uiState.trendAutoScale ? "Масштаб: авто" : "Масштаб: 0–100",
+        title: "Переключить авто-масштаб оси Y (чтобы график не лип к потолку)",
+      });
+      const chartHolder = el("div");
+      scaleBtn.addEventListener("click", () => {
+        uiState.trendAutoScale = !uiState.trendAutoScale;
+        scaleBtn.textContent = uiState.trendAutoScale ? "Масштаб: авто" : "Масштаб: 0–100";
+        chartHolder.replaceChildren(buildTrendSvgChart(snapData, uiState));
+      });
+
+      const legBar = el("div", { class: "chart-legend" });
+      legBar.appendChild(
+        el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--mem-accent)" }), el("strong", { text: "Live Slavik Index" })),
+      );
+      legBar.appendChild(
+        el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--series-4); transform:rotate(45deg)" }), el("span", { text: "Оценки Antigravity" })),
+      );
+      for (const sm of SUB_TREND_META) {
+        const it = el(
+          "span",
+          { class: `chart-legend-item${uiState.trendHiddenSubs.has(sm.key) ? " dim" : ""}`, title: "Кликни, чтобы показать/скрыть линию подсистемы" },
+          el("span", { class: "chart-dot", style: `background:${sm.color}` }),
+          el("span", { text: sm.label }),
+        );
+        it.addEventListener("click", () => {
+          if (uiState.trendHiddenSubs.has(sm.key)) uiState.trendHiddenSubs.delete(sm.key);
+          else uiState.trendHiddenSubs.add(sm.key);
+          it.classList.toggle("dim", uiState.trendHiddenSubs.has(sm.key));
+          chartHolder.replaceChildren(buildTrendSvgChart(snapData, uiState));
+        });
+        legBar.appendChild(it);
+      }
+
+      const headRow = el(
+        "div",
+        { class: "card-head" },
+        el(
+          "div", {},
+          el("h2", { class: "card-title", style: "margin:0", text: "Живые замеры Slavik Index" }),
+          el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `снапшотов с трафиком: ${snapData?.count ?? 0} · оценок Antigravity: ${(snapData?.ai_reviews_points || []).length} · авто-масштаб оси Y` }),
+        ),
+        el("div", { class: "row" }, scaleBtn, modeSeg),
+      );
+      chartHolder.replaceChildren(buildTrendSvgChart(snapData, uiState));
+      bodySlot.append(headRow, chartHolder, legBar);
+    }
+  }
+
+  drawBody();
+  card.appendChild(bodySlot);
+  host.appendChild(card);
 }
 
 function renderBenchmarkSection(host, b, usage) {
@@ -361,7 +486,7 @@ function renderBenchmarkSection(host, b, usage) {
   host.appendChild(subGrid);
 }
 
-function renderChartsSection(host, usage, snapData, reloadFn) {
+function renderChartsSection(host, usage, reloadFn) {
   host.innerHTML = "";
   const uSum = usage?.summary || {};
 
@@ -491,49 +616,6 @@ function renderChartsSection(host, usage, snapData, reloadFn) {
     usageCard.appendChild(el("div", { class: "mem-tbl-wrap" }, tbl));
   }
   host.appendChild(usageCard);
-
-  // --- Card B: Historical Slavik Index Trend + Version Markers + Antigravity Points ---
-  const trendCard = el("div", { class: "card col", style: "gap:12px" });
-  const trendSlot = el("div");
-  const legBar = el("div", { class: "chart-legend" });
-
-  legBar.appendChild(
-    el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--mem-accent)" }), el("strong", { text: "Slavik Index (0–100)" })),
-  );
-  legBar.appendChild(
-    el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--series-4); transform:rotate(45deg)" }), el("span", { text: "Оценки Antigravity" })),
-  );
-  for (const sm of SUB_TREND_META) {
-    const it = el(
-      "span",
-      { class: `chart-legend-item${uiState.trendHiddenSubs.has(sm.key) ? " dim" : ""}`, title: "Кликни, чтобы показать/скрыть линию подсистемы" },
-      el("span", { class: "chart-dot", style: `background:${sm.color}` }),
-      el("span", { text: sm.label }),
-    );
-    it.addEventListener("click", () => {
-      if (uiState.trendHiddenSubs.has(sm.key)) uiState.trendHiddenSubs.delete(sm.key);
-      else uiState.trendHiddenSubs.add(sm.key);
-      it.classList.toggle("dim", uiState.trendHiddenSubs.has(sm.key));
-      trendSlot.replaceChildren(buildTrendSvgChart(snapData, uiState));
-    });
-    legBar.appendChild(it);
-  }
-
-  trendCard.appendChild(
-    el(
-      "div",
-      { class: "card-head" },
-      el(
-        "div", {},
-        el("h2", { class: "card-title", style: "margin:0", text: "Тренд Slavik Index по времени и версиям" }),
-        el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `снапшотов: ${snapData?.count ?? 0} · оценок Antigravity: ${(snapData?.ai_reviews_points || []).length} · клик по легенде включает линии подсистем` }),
-      ),
-    ),
-  );
-  trendSlot.replaceChildren(buildTrendSvgChart(snapData, uiState));
-  trendCard.appendChild(trendSlot);
-  trendCard.appendChild(legBar);
-  host.appendChild(trendCard);
 }
 
 async function renderRawExplorer(host, benchmark, chatId, openTabAndTurn) {

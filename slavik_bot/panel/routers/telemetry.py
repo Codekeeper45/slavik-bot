@@ -11,6 +11,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from ...benchmark_suite import run_slavik_exam
+from ...evolution_scoring import compute_evolution_payload
 from ...telemetry import get_bot_version, get_telemetry
 from ...telemetry_analytics import (
     build_review_pack,
@@ -283,7 +284,21 @@ def build_router(pctx: PanelContext) -> APIRouter:
         saved = await pctx.db.set_pricing_config(patch)
         return {"ok": True, "pricing": saved}
 
-    # ---- v8.8: Historical Slavik Index Trend Snapshots ----
+    # ---- v8.8 / v9.0: Version Evolution Scoring & Historical Slavik Index Trend Snapshots ----
+
+    @router.get("/evolution")
+    async def telemetry_evolution(
+        chat_id: Optional[int] = None,
+        hours: float = 24.0,
+    ) -> dict[str, Any]:
+        bench = await compute_benchmark_payload(pctx.db, chat_id=chat_id, hours=hours)
+        evals = await pctx.db.list_eval_runs(limit=1)
+        reviews = await pctx.db.list_ai_reviews(chat_id=chat_id, limit=1)
+        return compute_evolution_payload(
+            live_benchmark=bench,
+            latest_eval=(evals[0] if evals else None),
+            latest_review=(reviews[0] if reviews else None),
+        )
 
     @router.get("/snapshots")
     async def telemetry_snapshots(
@@ -295,11 +310,25 @@ def build_router(pctx: PanelContext) -> APIRouter:
         snaps = await pctx.db.list_benchmark_snapshots(chat_id=cid, hours=hours, limit=limit)
         if not snaps and cid != 0:
             snaps = await pctx.db.list_benchmark_snapshots(chat_id=0, hours=hours, limit=limit)
+        # Drop zero-turn bug artifacts when genuine traffic snapshots exist (always keeping AI review markers)
+        if any(int(s.get("turns_count") or 0) > 0 for s in snaps):
+            snaps = [
+                s for s in snaps
+                if int(s.get("turns_count") or 0) > 0 or s.get("ai_review_score") is not None
+            ]
         reviews = await pctx.db.list_ai_reviews(chat_id=chat_id, limit=40)
+        evals = await pctx.db.list_eval_runs(limit=1)
+        bench = await compute_benchmark_payload(pctx.db, chat_id=(None if cid == 0 else cid), hours=24.0)
+        evolution = compute_evolution_payload(
+            live_benchmark=bench,
+            latest_eval=(evals[0] if evals else None),
+            latest_review=(reviews[0] if reviews else None),
+        )
         return {
             "chat_id": cid,
             "count": len(snaps),
             "snapshots": snaps,
+            "evolution": evolution,
             "ai_reviews_points": [
                 {
                     "id": r["id"],
