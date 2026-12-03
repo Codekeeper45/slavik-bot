@@ -523,6 +523,16 @@ async def run_single_shadow_case(
         run_error = f"{type(e).__name__}: {e}"
     finally:
         if bot is not None:
+            # Cancel fire-and-forget System 2 / reflection tasks cleanly BEFORE closing Shadow DB
+            bg_tasks = list(getattr(bot, "_bg_tasks", None) or ())
+            for bt in bg_tasks:
+                if not bt.done():
+                    bt.cancel()
+            if bg_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=2.0)
+                except Exception:
+                    pass
             try:
                 await bot.sandbox.stop_all()
             except Exception:
@@ -539,6 +549,16 @@ async def run_single_shadow_case(
 
     after_snap = capture_db_state_snapshot(case_db_path, chat_id)
     state_diff = compute_db_state_diff(before_snap, after_snap)
+
+    # Free per-case DB clone immediately after State Diff so 60-case runs never consume gigabytes on disk
+    # (branch's base.db, report.json, examiner_pack.md, shadow_events.jsonl & artifacts stay intact for 24h!)
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            p_rm = Path(f"{case_db_path}{suffix}")
+            if p_rm.exists():
+                p_rm.unlink()
+        except OSError:
+            pass
 
     if run_error and not any(t.get("error") for t in turn_records):
         turn_records.append({"error": run_error, "steps": [], "flags": ["error"], "anomaly_score": 35})
