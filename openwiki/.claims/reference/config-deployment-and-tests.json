@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:f22328bc41baa2ab260c63965ed1932659f64e22cd4847995834fccea7ee685e",
+  "pageVersion": "sha256:dd1f8c3ee25a29cc17c0c010ef3c1c41acccb61f95b24f1a4b1a348ebfe14911",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -115,10 +115,28 @@
           "version": "repo-lines-v1:sha256:cc5b0e054096e4bdc7986e44e5f01d2f3880635933c25aa1ac4e331cffd927aa:eyJzZWxlY3RlZExpbmVDb3VudCI6ODUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkOTk0MmRlYjdkYmFiYzExNGIxYzQ4ZDAyZGE0NjM4NmU5YWNhNTE1YTUyZmI3YjNjNDEyZGM2Mjc5MjFiMDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMxODIwMmVhODQzMDU2MTA5NzM1MTllMjliMjRjOGMxYmE5MTgyYzQ5MDEzM2YzMGYzMWViYmM1YWE0NzdlMDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYxYTg5MWM5NGYyOWRjNjBmZTJhYjI4YzM5ZjYzMmE5MTg2ZWI2YTI1NWJjODkxZGFhMDEzODUwNzQ2NjIyYjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
+    },
+    {
+      "id": "claim_f007b52eebc2439f9ab5d2bb2cd8765c",
+      "statement": "scripts/run_shadow_bench.py provides list, run, diff, branches, cleanup, promote-trace, and overlay-examiner commands over the extensible 60-case JSON catalog loaded by slavik_bot/shadow_bench/suite.py, while tests/test_v93_shadow_bench.py verifies hermetic DB isolation, Time-Travel slicing, DB State Diff, 24h TTL GC, shadow mocks, regression matrices, and /api/v2/telemetry/shadow/* endpoints.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/run_shadow_bench.py#L1-L294",
+          "version": "repo-lines-v1:sha256:e7deb89c1fac74991926302e21de7ade29666bd1a5eaeb6c3f5911feadec9cea:eyJzZWxlY3RlZExpbmVDb3VudCI6Mjk0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkNjgyY2JkYjRjOGIwNzUxOGJmNDg2YzU4OTkwZmMzOTE3ODNhYTIwYTkxNmJmYjI3YWQyMTFlYjFkNWMzNjQyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmYjY0ZTkyMDAwYTE5Y2EzODU5M2E0ZTZhMGJhYzc3MDk2ZDFlOTg2OTQ5YTNiNjI4MjZiN2NlYTRmNzNkOWU5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L218",
+          "version": "repo-lines-v1:sha256:d13bc50f990ab4caaed949ffa5127c80d672e90c6c00a440626212bfb404bb2c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjE4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://tests/test_v93_shadow_bench.py#L1-L348",
+          "version": "repo-lines-v1:sha256:3cdd3714b049837d4aaa407ba2fb335e1d7df269648534e1e020cce640c837ab:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQ4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJjMWQ0ZWI5ZDhiMGQ2Y2IxOTE1MjQxY2Q5NzM4YzhlNjM2OTA3NWEwZmExMzM1YWQyMGFkMzBjZmVhNDU5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NjAxMjdjNDk1ZDI1ZTkxYWZhYTk4ZTAwZTdiMjY2ZjAwYjQyNzg4YmI5NjdmMTEyNjdhNTMzMDM1ZWY0OGEwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T13:25:46.383Z"
+    "at": "2026-12-03T14:05:23.831Z"
   }
 }

@@ -4,15 +4,25 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from ...benchmark_suite import run_slavik_exam
 from ...evolution_scoring import compute_evolution_payload
 from ...omni_polygon import polygon_summary_metadata, record_polygon_verdict
+from ...shadow_bench import (
+    ShadowJobManager,
+    catalog_summary,
+    compute_regression_matrix,
+    delete_shadow_branch,
+    gc_expired_shadow_branches,
+    list_shadow_branches,
+    shadow_branches_root,
+)
 from ...telemetry import get_bot_version, get_telemetry
 from ...telemetry_analytics import (
     build_review_pack,
@@ -77,8 +87,26 @@ class PolygonVerdictReq(BaseModel):
     drop_snapshot: bool = True
 
 
+class ShadowBenchRunReq(BaseModel):
+    suite: str = "smoke"
+    media_mode: str = "mock"   # mock | real
+    replay_mode: str = "case"  # case | both | at_msg_id | at_tip
+    tool_group: str = ""
+    chat_id: Optional[int] = None
+    case_ids: Optional[list[str]] = None
+    max_cases: Optional[int] = None
+
+
+class ShadowExaminerOverlayReq(BaseModel):
+    cases: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    examiner: str = "antigravity"
+
+
 def build_router(pctx: PanelContext) -> APIRouter:
     router = APIRouter(prefix="/telemetry", tags=["telemetry"])
+    data_dir = Path(pctx.settings.db_path).parent if getattr(pctx, "settings", None) and getattr(pctx.settings, "db_path", None) else Path("data")
+    shadow_jobs = ShadowJobManager(data_dir)
 
     @router.get("/summary")
     async def telemetry_summary(
@@ -301,7 +329,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def _split_latest_evals() -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
         runs = await pctx.db.list_eval_runs(limit=30)
         det_run = next((r for r in runs if str(r.get("mode") or "") == "deterministic"), None)
-        poly_run = next((r for r in runs if str(r.get("mode") or "") in ("polygon", "live")), None)
+        poly_run = next((r for r in runs if str(r.get("mode") or "") in ("shadow_bench", "polygon", "live")), None)
         return det_run, poly_run
 
     @router.get("/evolution")
@@ -436,6 +464,122 @@ def build_router(pctx: PanelContext) -> APIRouter:
             persist=True,
         )
         return {"ok": True, "run": res}
+
+    # ---- v9.3: Shadow Branch Multi-Chat Benchmark, Regression Matrix & 24h Branch GC ----
+
+    @router.get("/shadow/catalog")
+    async def telemetry_shadow_catalog() -> dict[str, Any]:
+        return catalog_summary()
+
+    @router.post("/shadow/run", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_shadow_run(req: ShadowBenchRunReq) -> dict[str, Any]:
+        try:
+            job = await shadow_jobs.start_job(
+                suite=req.suite,
+                media_mode=req.media_mode,
+                replay_mode=req.replay_mode,
+                tool_group=req.tool_group,
+                chat_id=req.chat_id,
+                case_ids=req.case_ids,
+                max_cases=req.max_cases,
+            )
+            return {"ok": True, "job": job}
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @router.get("/shadow/jobs")
+    async def telemetry_shadow_jobs() -> dict[str, Any]:
+        jobs = shadow_jobs.list_jobs()
+        return {"active": shadow_jobs.has_active_job(), "count": len(jobs), "jobs": jobs}
+
+    @router.post("/shadow/jobs/{job_id}/cancel", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_shadow_job_cancel(job_id: str) -> dict[str, Any]:
+        res = await shadow_jobs.cancel_job(job_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res.get("error") or "Job not found")
+        return res
+
+    @router.get("/shadow/branches")
+    async def telemetry_shadow_branches() -> dict[str, Any]:
+        items = await asyncio.to_thread(list_shadow_branches, data_dir)
+        return {"count": len(items), "branches": items}
+
+    @router.delete("/shadow/branches/{branch_id}", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_shadow_branch_delete(branch_id: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(delete_shadow_branch, data_dir, branch_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res.get("error") or "Branch not found")
+        return res
+
+    @router.post("/shadow/branches/gc", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_shadow_branches_gc(force_all: bool = False) -> dict[str, Any]:
+        res = await asyncio.to_thread(gc_expired_shadow_branches, data_dir, force_all=bool(force_all))
+        return {"ok": True, **res}
+
+    @router.get("/shadow/branches/{branch_id}/report")
+    async def telemetry_shadow_branch_report(branch_id: str) -> dict[str, Any]:
+        root = shadow_branches_root(data_dir).resolve()
+        rp = (root / branch_id / "report.json").resolve()
+        if root not in rp.parents or not rp.exists():
+            raise HTTPException(status_code=404, detail="Shadow branch report not found")
+        return json.loads(rp.read_text(encoding="utf-8"))
+
+    @router.get("/shadow/branches/{branch_id}/examiner-pack")
+    async def telemetry_shadow_branch_pack(branch_id: str) -> PlainTextResponse:
+        root = shadow_branches_root(data_dir).resolve()
+        pp = (root / branch_id / "examiner_pack.md").resolve()
+        if root not in pp.parents or not pp.exists():
+            raise HTTPException(status_code=404, detail="Examiner pack not found")
+        return PlainTextResponse(pp.read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8")
+
+    @router.get("/shadow/branches/{branch_id}/artifact/{filename}")
+    async def telemetry_shadow_branch_artifact(branch_id: str, filename: str) -> FileResponse:
+        root = shadow_branches_root(data_dir).resolve()
+        art_dir = (root / branch_id / "artifacts").resolve()
+        target = (art_dir / filename).resolve()
+        if root not in art_dir.parents or art_dir not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        return FileResponse(str(target), filename=target.name)
+
+    @router.get("/shadow/matrix/{run_id}")
+    async def telemetry_shadow_matrix(run_id: int, baseline_id: Optional[int] = None) -> dict[str, Any]:
+        cur = await pctx.db.get_eval_run(int(run_id))
+        if not cur:
+            raise HTTPException(status_code=404, detail="Eval run not found")
+        base = None
+        if baseline_id:
+            base = await pctx.db.get_eval_run(int(baseline_id))
+        else:
+            runs = await pctx.db.list_eval_runs(limit=40)
+            cur_suite = str((cur.get("meta") or {}).get("suite") or "")
+            cand = next(
+                (
+                    r for r in runs
+                    if int(r["id"]) < int(cur["id"])
+                    and str(r.get("mode") or "") == str(cur.get("mode") or "")
+                    and (not cur_suite or str((r.get("meta") or {}).get("suite") or "") == cur_suite)
+                ),
+                None,
+            ) or next(
+                (r for r in runs if int(r["id"]) < int(cur["id"]) and str(r.get("mode") or "") == str(cur.get("mode") or "")),
+                None,
+            )
+            if cand:
+                base = await pctx.db.get_eval_run(int(cand["id"]))
+        return compute_regression_matrix(cur, base)
+
+    @router.post("/shadow/runs/{run_id}/examiner", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_shadow_examiner_overlay(run_id: int, req: ShadowExaminerOverlayReq) -> dict[str, Any]:
+        updated = await pctx.db.update_eval_run_examiner_overlay(
+            int(run_id),
+            case_overrides=req.cases,
+            summary=req.summary,
+            examiner=req.examiner,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Eval run not found")
+        await take_benchmark_snapshot(pctx.db, chat_id=None, window_hours=24.0, note=f"shadow_examiner#{run_id}")
+        return {"ok": True, "run": updated}
 
     # ---- v8.8: Antigravity Qualitative AI Reviewer Closed Loop ----
 

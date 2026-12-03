@@ -3741,7 +3741,7 @@ class Database:
                     int(total_tokens or 0), round(float(total_cost_rub or 0.0), 4),
                     json.dumps(category_scores or {}, ensure_ascii=False),
                     str(summary or "")[:600],
-                    json.dumps(meta or {}, ensure_ascii=False, default=str)[:3000],
+                    json.dumps(meta or {}, ensure_ascii=False, default=str)[:32000],
                 ),
             )
             run_id = int(cur.lastrowid or 0)
@@ -3812,6 +3812,76 @@ class Database:
             cases.append(cd)
         d["cases"] = cases
         return d
+
+    async def update_eval_run_examiner_overlay(
+        self,
+        run_id: int,
+        *,
+        case_overrides: list[dict[str, Any]],
+        summary: str = "",
+        examiner: str = "antigravity",
+    ) -> Optional[dict[str, Any]]:
+        """Overlay qualitative Chief Examiner (Antigravity) grades onto an existing eval run."""
+        existing = await self.get_eval_run(run_id)
+        if not existing:
+            return None
+        ov_map = {str(x.get("case_id") or "").strip(): x for x in (case_overrides or ()) if x.get("case_id")}
+        async with self._write_lock:
+            for c in existing.get("cases") or []:
+                cid = str(c.get("case_id") or "")
+                ov = ov_map.get(cid)
+                if not ov:
+                    continue
+                passed = 1 if ov.get("passed") else 0
+                sc = round(max(0.0, min(100.0, float(ov.get("score") if ov.get("score") is not None else (100.0 if passed else 0.0)))), 1)
+                note = str(ov.get("detail") or ov.get("note") or "").strip()
+                err = str(ov.get("error") or "").strip()
+                new_detail = f"[{examiner}] {note}" if note else str(c.get("detail") or "")
+                await self.conn.execute(
+                    "UPDATE eval_case_results SET passed=?, score=?, detail=?, error=? WHERE run_id=? AND case_id=?",
+                    (passed, sc, new_detail[:600], (err or str(c.get("error") or ""))[:300], int(run_id), cid),
+                )
+            cur_c = await self.conn.execute(
+                "SELECT category, passed, score FROM eval_case_results WHERE run_id=?",
+                (int(run_id),),
+            )
+            rows = list(await cur_c.fetchall())
+            total = len(rows)
+            passed_cnt = sum(1 for r in rows if int(r["passed"] or 0))
+            overall = round(sum(float(r["score"] or 0.0) for r in rows) / max(1, total), 1) if total else 0.0
+            cat_agg: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                ck = str(r["category"] or "other")
+                b = cat_agg.setdefault(ck, {"passed": 0, "total": 0, "_sum": 0.0})
+                b["total"] += 1
+                b["passed"] += 1 if int(r["passed"] or 0) else 0
+                b["_sum"] += float(r["score"] or 0.0)
+            cat_scores = {
+                k: {"passed": v["passed"], "total": v["total"], "score": round(v["_sum"] / max(1, v["total"]), 1)}
+                for k, v in cat_agg.items()
+            }
+            meta = dict(existing.get("meta") or {})
+            meta["examiner_reviewed"] = True
+            meta["examiner"] = examiner
+            meta["examiner_ts"] = time.time()
+            new_sum = summary.strip() or f"{existing.get('summary') or ''} · Проверено {examiner}: {passed_cnt}/{total} ({overall}/100)"
+            await self.conn.execute(
+                """
+                UPDATE eval_runs
+                SET passed_cases=?, overall_score=?, category_scores_json=?, summary=?, meta_json=?
+                WHERE id=?
+                """,
+                (
+                    passed_cnt,
+                    overall,
+                    json.dumps(cat_scores, ensure_ascii=False),
+                    new_sum[:600],
+                    json.dumps(meta, ensure_ascii=False, default=str)[:32000],
+                    int(run_id),
+                ),
+            )
+            await self.conn.commit()
+        return await self.get_eval_run(run_id)
 
     async def save_ai_review(
         self,

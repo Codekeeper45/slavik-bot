@@ -146,11 +146,11 @@ HISTORICAL_MILESTONES: tuple[dict[str, Any], ...] = (
 )
 
 CURRENT_RELEASE_META: dict[str, Any] = {
-    "version": "v9.2",
-    "axis_label": "9.2",
+    "version": "v9.3",
+    "axis_label": "9.3",
     "date": "03.12.2026",
     "major": True,
-    "summary": "Конституция, chat_analytics, Memory SLA/агентность, прямой STT, честный Examiner-скоринг и полигон AI Lab",
+    "summary": "Shadow Branch бенчмарк (60 кейсов в родных чатах, 11 групп тулов, 24ч TTL, матрица регрессий) и честный Examiner-скоринг",
 }
 
 
@@ -210,17 +210,18 @@ def inspect_codebase_architecture(repo_root: Optional[Path] = None) -> dict[str,
     monoliths.sort(key=lambda x: -x["lines"])
     cleanliness_pts = max(0.3, 4.5 - monolith_pen)
 
-    # Modular subpackages (tool_domains, memory_engine, panel/routers)
+    # Modular subpackages (tool_domains, memory_engine, panel/routers, shadow_bench)
+    _subpkgs = ("slavik_bot/tool_domains", "slavik_bot/memory_engine", "slavik_bot/panel/routers", "slavik_bot/shadow_bench")
     subpkg_count = sum(
-        1 for rel in ("slavik_bot/tool_domains", "slavik_bot/memory_engine", "slavik_bot/panel/routers")
+        1 for rel in _subpkgs
         if (root / rel).is_dir() and any((root / rel).glob("*.py"))
     )
     mod_files = sum(
         len(list((root / rel).glob("*.py")))
-        for rel in ("slavik_bot/tool_domains", "slavik_bot/memory_engine", "slavik_bot/panel/routers")
+        for rel in _subpkgs
         if (root / rel).is_dir()
     )
-    modularity_pts = min(4.0, subpkg_count * 0.9 + min(1.3, mod_files * 0.08))
+    modularity_pts = min(4.0, subpkg_count * 0.75 + min(1.0, mod_files * 0.06))
 
     # Living OpenWiki + Constitution
     docs_pts = 0.0
@@ -303,9 +304,10 @@ def compute_evolution_payload(
     if latest_polygon_eval and str(latest_polygon_eval.get("status") or "") == "done":
         poly_sc = max(0.0, min(100.0, float(latest_polygon_eval.get("overall_score") or 0.0)))
         poly_pts = round(15.0 * poly_sc / 100.0, 1)
-        notes.append(f"Полигон AI Lab {poly_sc:.0f}%")
+        m_lbl = "Shadow-бенчмарк" if str(latest_polygon_eval.get("mode") or "") == "shadow_bench" else "Полигон AI Lab"
+        notes.append(f"{m_lbl} {poly_sc:.0f}%")
     else:
-        notes.append("Полигон AI Lab не пройден (0/15)")
+        notes.append("Shadow-бенчмарк / Полигон не пройден (0/15)")
     bench_pts = _clamp_pillar("benchmarks_exams", det_pts + poly_pts)
 
     # --- Pillar 3: Memory & Search (max 15.0) ---

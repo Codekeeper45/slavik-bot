@@ -11,7 +11,7 @@ export function abortAllInFlight(exceptKeys = []) {
   }
 }
 
-export async function apiFetch(path, { method = "GET", body = null, abortKey = "" } = {}) {
+export async function apiFetch(path, { method = "GET", body = null, abortKey = "", rawText = false } = {}) {
   let signal;
   if (abortKey) {
     const prev = activeControllers.get(abortKey);
@@ -35,6 +35,15 @@ export async function apiFetch(path, { method = "GET", body = null, abortKey = "
     window.dispatchEvent(new CustomEvent("slavik:auth_required"));
     throw new Error("Требуется вход (401)");
   }
+  if (rawText) {
+    const txt = await res.text();
+    if (!res.ok) {
+      const err = new Error(txt || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return txt;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
@@ -52,6 +61,7 @@ export function el(tag, attrs = {}, ...children) {
     if (v === null || v === undefined) continue;
     if (k === "class") node.className = v;
     else if (k === "text") node.textContent = String(v);
+    else if (k === "disabled" || k === "checked") node[k] = Boolean(v);
     else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
     else node.setAttribute(k, String(v));
   }

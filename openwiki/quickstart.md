@@ -9,7 +9,7 @@ tags:
   - openwiki
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T14:05:23.831Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md

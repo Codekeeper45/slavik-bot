@@ -10,6 +10,7 @@ from .db import Database
 from .llm import LLMClient
 from .telemetry import emit_event, get_bot_version, init_telemetry
 from .telemetry_analytics import take_benchmark_snapshot
+from .shadow_bench.branch import gc_expired_shadow_branches
 from .tg_client import SlavikUserbot
 from .web_panel import create_app
 
@@ -37,6 +38,12 @@ async def maintenance_loop(bot: SlavikUserbot) -> None:
     except Exception as e:
         log.debug("Initial benchmark snapshot skipped: %s", e)
 
+    # Purge any shadow benchmark branches older than 24h on boot
+    try:
+        await asyncio.to_thread(gc_expired_shadow_branches, bot.settings.db_path.parent)
+    except Exception as e:
+        log.debug("Initial shadow branch GC skipped: %s", e)
+
     while True:
         await asyncio.sleep(900)  # every 15 min
         tick += 1
@@ -45,10 +52,11 @@ async def maintenance_loop(bot: SlavikUserbot) -> None:
             for c in chats:
                 if c.get("enabled"):
                     await bot.memory.maybe_compress_history(c["chat_id"])
-            # Hourly Slavik Index + Usage snapshot for historical trend chart
+            # Hourly Slavik Index + Usage snapshot for historical trend chart + 24h shadow branch GC
             if tick % 4 == 0:
                 await take_benchmark_snapshot(bot.db, chat_id=None, window_hours=24.0, note="hourly")
                 await bot.db.prune_old_records()
+                await asyncio.to_thread(gc_expired_shadow_branches, bot.settings.db_path.parent)
         except asyncio.CancelledError:
             break
         except Exception as e:

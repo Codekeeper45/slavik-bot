@@ -63,10 +63,11 @@ class ReplSession:
 
 
 class SandboxManager:
-    def __init__(self, base_data_dir: Path, worker_script: Path):
+    def __init__(self, base_data_dir: Path, worker_script: Path, *, container_prefix: str = CONTAINER_PREFIX):
         self.root_dir = Path(base_data_dir) / "sandbox"
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.worker_script = Path(worker_script).resolve()
+        self.container_prefix = str(container_prefix or CONTAINER_PREFIX)
         self._sessions: dict[tuple[int, bool], ReplSession] = {}
         self._spawn_locks: dict[tuple[int, bool], asyncio.Lock] = {}
         self._reaper_task: Optional[asyncio.Task] = None
@@ -200,7 +201,7 @@ class SandboxManager:
 
     async def cleanup_orphans(self) -> int:
         """Remove sandbox containers left over from a previous process (crash / kill -9 / restart)."""
-        rc, out = await self._docker("ps", "-aq", "--filter", f"name=^{CONTAINER_PREFIX}", timeout=10.0)
+        rc, out = await self._docker("ps", "-aq", "--filter", f"name=^{self.container_prefix}", timeout=10.0)
         ids = [x.strip() for x in out.split() if x.strip()]
         known = {s.container_name for s in self._sessions.values()}
         removed = 0
@@ -272,7 +273,7 @@ class SandboxManager:
 
             ws = self.workspace_for(chat_id, is_owner=is_owner)
             role_tag = "own" if is_owner else "usr"
-            cname = f"{CONTAINER_PREFIX}{abs(int(chat_id))}-{role_tag}-{uuid.uuid4().hex[:6]}"
+            cname = f"{self.container_prefix}{abs(int(chat_id))}-{role_tag}-{uuid.uuid4().hex[:6]}"
             cmd = [
                 "docker", "run",
                 "--rm", "-i",

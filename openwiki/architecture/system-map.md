@@ -1,10 +1,14 @@
 ---
 type: "Справочник"
-title: "Глобальная архитектура и карта подсистем"
-openwiki_generated: true
+title: "Глобальная архитектура и карта подсистем Slavik Bot"
+description: "Уровень 2: общая карта 9 подсистем Slavik Bot внутри единого процесса Python, связи, хранилища, фоновый maintenance_loop (включая 24ч GC shadow-веток) и последствия изменений."
+tags:
+  - architecture
+  - system-map
+  - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T14:05:23.831Z
 sources:
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
@@ -22,7 +26,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T14:05:23.831Z" }
 ---
 
 
@@ -108,8 +112,8 @@ flowchart TB
 | 5 | **Инструменты, песочница и навыки** | `tools.py`, `tool_domains/{schemas,analytics,memory_agency}.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py` | Даёт Славику «руки» (45 тулов за фасадом `ToolExecutor`): локальная аналитика чата, активная память, поиск по чату/вебу, Docker-песочница Python, игры и генерация навыков. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`. | Ошибка в классификации read-only или контрактах фасада проверяется AST-тестом `test_h1_static_ast_signatures`; см. [Инструменты агента, Docker-песочница и навыки](../mechanisms/tools-sandbox-and-skills.md). |
 | 6 | **Визуальный контур и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py` | Находит и пиксельно проверяет референсы персонажей, генерирует арты и стикерпаки, фильтрует небезопасный контент по принципу fail-closed (вкл. красные линии 18+). | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | Ложные срабатывания фильтров блокируют легитимные арты, а ослабление грозит утечкой запрещённого контента; см. [Визуальный контур](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты и анти-абьюз** | `quotas.py`, блоки защиты в `tg_client.py` | Ограничивает расход токенов и артов по 5-часовым и суточным окнам, делает read-only pre-flight арт-квоты (`peek_art_remaining`), динамически сжимает лимиты и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот либо заблокирует чат, либо откроет неограниченный расход API; см. [Квоты, тарифные планы и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
-| 8 | **Наблюдаемость, экзамены и ИИ-Оценщик** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `benchmark_suite.py`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, индекс качества, ловит «нерациональность без ошибок», гоняет 16 сценарных экзаменов и готовит пакеты для Antigravity. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | Парсер дат напоминаний вынесен в отдельный `time_parser.py` (ре-экспорт из `diagnostics.py`); см. [Телеметрия, биллинг, «Экзамен Славика» и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
-| 9 | **Веб-панель управления** | `web_panel.py`, `panel/*`, `web_ui.html`, `static/panel/*` (вкл. `views/telemetry_charts.js`, `views/telemetry_reviewer.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, квот, персон, инспектор Памяти 3.0 и модульный дашборд телеметрии с адаптивными CSS-токенами. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient` и `MemoryEngine` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
+| 8 | **Наблюдаемость, Shadow-полигон и ИИ-Экзаменатор** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, честный 5-столповый скоринг, гоняет 16 офлайн-экзаменов и 60-кейсовый изолированный Shadow-бенчмарк в реальных чатах (с 24ч GC в `maintenance_loop`) и готовит пакеты для Antigravity. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, бенчмарки, Shadow-полигон и ИИ-Экзаменатор](../mechanisms/observability-exams-and-ai-reviewer.md). |
+| 9 | **Веб-панель управления** | `web_panel.py`, `panel/*`, `web_ui.html`, `static/panel/*` (вкл. `views/telemetry_charts.js`, `views/telemetry_exams.js`, `views/telemetry_reviewer.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, квот, персон, инспектор Памяти 3.0 и модульный дашборд телеметрии + запуск Shadow-бенчмарка и Матрица регрессий. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient` и `MemoryEngine` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
 
 ---
 
