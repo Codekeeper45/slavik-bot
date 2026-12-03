@@ -115,6 +115,43 @@ def _norm_alias(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower().replace("ё", "е").lstrip("@"))
 
 
+def _norm_stmt_text(s: str) -> str:
+    return re.sub(r"\W+", " ", str(s or "").lower().replace("ё", "е")).strip()
+
+
+def _statements_near_duplicate(a: str, b: str) -> bool:
+    """Detect exact or near-duplicate memory statements within the same (chat, family, kind, subject)."""
+    na = _norm_stmt_text(a)
+    nb = _norm_stmt_text(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if len(na) >= 45 and len(nb) >= 45 and na[:45] == nb[:45]:
+        return True
+    ta = {w for w in na.split() if len(w) >= 3}
+    tb = {w for w in nb.split() if len(w) >= 3}
+    if len(ta) >= 4 and len(tb) >= 4:
+        inter = len(ta & tb)
+        union = len(ta | tb)
+        if union > 0 and (inter / union) >= 0.72:
+            return True
+        mn = min(len(ta), len(tb))
+        if mn >= 5 and (inter / mn) >= 0.86 and (min(len(na), len(nb)) / max(len(na), len(nb))) >= 0.65:
+            return True
+    return False
+
+
+_CODE_EXP_STMT_RE = re.compile(
+    r"(?:python_repl|matplotlib|keyerror|dataframe|traceback|seaborn|pillow|\bplt\.|\bdf\[|агрегаци|рендер\w*\s+график)",
+    re.I,
+)
+_CODE_QUERY_RE = re.compile(
+    r"(?:код|скрипт|python|питон|график|диаграм|таблиц|чарт|рендер|ошибк|баг|трейс|статистик|аналитик|matplotlib|sql|файл|csv|json|pdf|репл|repl|датафрейм|инфографик)",
+    re.I,
+)
+
+
 def _scope_token(chat_id: int) -> str:
     cid = int(chat_id)
     return f"scope_chat_{abs(cid)}_{'n' if cid < 0 else 'p'}"
@@ -184,6 +221,7 @@ class System1Result:
     graph_pointers: list[dict[str, Any]] = field(default_factory=list)
     stable_world_block: str = ""
     rendered_dynamic_block: str = ""
+    shown_refs: list[str] = field(default_factory=list)
     trace: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -222,7 +260,9 @@ class MemoryEngine:
         self.local_dense = local_dense or LocalStaticDenseIndex()
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
-        self._null_cache: dict[tuple[str, str], tuple[int, list[float]]] = {}
+        self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
+        self._eligible_cache: dict[tuple[int, tuple[int, ...]], tuple[int, int, dict[int, dict[str, Any]]]] = {}
+        self._fence_rev: int = 0
         self._bg_vec_tasks: set[asyncio.Task] = set()
         self._portrait_nudge_lock = asyncio.Lock()
         self._schema_ready = False
@@ -381,6 +421,8 @@ class MemoryEngine:
         rev = self._corpus_revs.get(cid, 0) + 1
         self._corpus_revs[cid] = rev
         self.local_dense.invalidate_chat(cid)
+        for ck in [k for k in self._eligible_cache if k[0] == cid or cid in k[1]]:
+            self._eligible_cache.pop(ck, None)
         return rev
 
     # ==========================================================================
@@ -635,7 +677,7 @@ class MemoryEngine:
                     series_id = f"{family}:{cid}:{sub_uid}:{slot_key}"
                     ver_num = 1
             else:
-                # Preserve original authored_at when refreshing an existing active open_loop with identical statement
+                # Near-duplicate guard for slotless items (preserves original authored_at, prevents 6x copies!)
                 if kind == "open_loop" or family == "open_loop":
                     norm_new = _norm_alias(statement)
                     if norm_new:
@@ -647,11 +689,11 @@ class MemoryEngine:
                             (cid,),
                         )
                         for row_ol in await cur_ol.fetchall():
-                            if _norm_alias(row_ol["statement"]) == norm_new:
+                            if _norm_alias(row_ol["statement"]) == norm_new or _statements_near_duplicate(row_ol["statement"], statement):
                                 new_sal = max(int(row_ol["salience"] or 5), max(1, min(10, int(salience))))
                                 await self.conn.execute(
-                                    "UPDATE memory_items SET salience = ?, modified_at = ? WHERE id = ?",
-                                    (new_sal, now, int(row_ol["id"])),
+                                    "UPDATE memory_items SET salience = ?, last_confirmed_at = ?, modified_at = ? WHERE id = ?",
+                                    (new_sal, now, now, int(row_ol["id"])),
                                 )
                                 await self.conn.commit()
                                 self._bump_corpus_rev(cid)
@@ -682,6 +724,54 @@ class MemoryEngine:
                                     "superseded_id": None,
                                     "deduped": True,
                                 }
+                elif family in ("atomic", "situation", "culture", "experience"):
+                    cur_dup = await self.conn.execute(
+                        """SELECT id, series_id, version_num, salience, authority_tier, pinned, statement, associative_cues
+                           FROM memory_items
+                           WHERE scope_chat_id = ? AND family = ? AND kind = ? AND subject_user_id = ?
+                             AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
+                           ORDER BY pinned DESC, authority_tier DESC, id DESC LIMIT 200""",
+                        (cid, family, kind, sub_uid),
+                    )
+                    for row_d in await cur_dup.fetchall():
+                        if _statements_near_duplicate(row_d["statement"], statement):
+                            new_sal = max(int(row_d["salience"] or 5), max(1, min(10, int(salience))))
+                            old_cues = [x.strip() for x in str(row_d["associative_cues"] or "").split("|") if x.strip()]
+                            merged_cues = list(dict.fromkeys([*old_cues, *(str(c).strip()[:64] for c in (associative_cues or ()) if str(c).strip())]))[:10]
+                            merged_cues_str = " | ".join(merged_cues)
+                            await self.conn.execute(
+                                "UPDATE memory_items SET salience = ?, associative_cues = ?, last_confirmed_at = ?, modified_at = ? WHERE id = ?",
+                                (new_sal, merged_cues_str, now, now, int(row_d["id"])),
+                            )
+                            await self.conn.commit()
+                            self._bump_corpus_rev(cid)
+                            emit_event(
+                                "memory_write",
+                                chat_id=cid,
+                                user_id=sub_uid,
+                                msg_id=int(source_msg_id or 0),
+                                ok=True,
+                                echo_info=False,
+                                data={
+                                    "action": "dedup_refreshed",
+                                    "item_id": int(row_d["id"]),
+                                    "series_id": str(row_d["series_id"]),
+                                    "family": family,
+                                    "kind": kind,
+                                    "salience": new_sal,
+                                    "statement": statement.strip()[:240],
+                                },
+                            )
+                            return {
+                                "ok": True,
+                                "id": int(row_d["id"]),
+                                "series_id": str(row_d["series_id"]),
+                                "version_num": int(row_d["version_num"]),
+                                "status": "active",
+                                "authority_tier": int(row_d["authority_tier"]),
+                                "superseded_id": None,
+                                "deduped": True,
+                            }
                 status_new = "active"
                 series_id = f"{family}:{cid}:{uuid.uuid4().hex[:10]}"
                 ver_num = 1
@@ -1193,8 +1283,10 @@ class MemoryEngine:
         authority_tier: int = int(AuthorityTier.ADMIN_POLICY),
         reason: str = "",
         expected_chat_id: Optional[int] = None,
+        merge_ids: Optional[Sequence[int]] = None,
     ) -> dict[str, Any]:
-        """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`) with 409 Conflict & scope/authority guards."""
+        """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`, `resolve_loop`, `merge`)
+        with 409 Conflict & scope/authority guards."""
         await self.ensure_schema()
         now = time.time()
         op_l = str(op or "").strip().lower()
@@ -1261,11 +1353,11 @@ class MemoryEngine:
                 await self.conn.commit()
                 self._bump_corpus_rev(cid)
                 ret_val = {"ok": True, "id": int(item_id), "pinned": bool(new_pin), "version_num": new_ver}
-            elif op_l == "archive":
+            elif op_l in ("archive", "resolve_loop"):
                 new_ver = int(row["version_num"]) + 1
                 await self.conn.execute(
-                    "UPDATE memory_items SET status = 'archived', version_num = ?, modified_at = ? WHERE id = ?",
-                    (new_ver, now, int(item_id)),
+                    "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), version_num = ?, modified_at = ? WHERE id = ?",
+                    (now, new_ver, now, int(item_id)),
                 )
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (int(item_id),))
                 if row["family"] == "situation":
@@ -1273,12 +1365,30 @@ class MemoryEngine:
                 await self.conn.commit()
                 self._bump_corpus_rev(cid)
                 vec_del_ids.append(int(item_id))
-                ret_val = {"ok": True, "id": int(item_id), "status": "archived", "version_num": new_ver}
-            elif op_l != "supersede":
+                ret_val = {
+                    "ok": True,
+                    "id": int(item_id),
+                    "status": "resolved" if op_l == "resolve_loop" else "archived",
+                    "version_num": new_ver,
+                }
+            elif op_l not in ("supersede", "merge"):
                 raise ValueError(f"Unsupported op: {op}")
             else:
                 if not statement.strip():
-                    raise ValueError("supersede requires non-empty statement")
+                    raise ValueError(f"{op_l} requires non-empty statement")
+                valid_merge_ids: list[int] = []
+                if op_l == "merge":
+                    raw_mids = [int(x) for x in (merge_ids or ()) if int(x) > 0 and int(x) != int(item_id)]
+                    for mid in list(dict.fromkeys(raw_mids))[:12]:
+                        cur_m = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,))
+                        mrow = await cur_m.fetchone()
+                        if not mrow or str(mrow["status"]) not in ("active", "cooling"):
+                            continue
+                        if int(mrow["scope_chat_id"]) != cid:
+                            raise PermissionError(f"Cross-chat merge blocked: item #{mid} belongs to chat {mrow['scope_chat_id']}")
+                        if eff_tier < int(mrow["authority_tier"]) and eff_tier < int(AuthorityTier.ADMIN_POLICY):
+                            raise PermissionError(f"Authority tier {eff_tier} cannot merge item #{mid} (tier {mrow['authority_tier']})")
+                        valid_merge_ids.append(mid)
 
                 # Mark old version superseded & insert exact replacement preserving authored_at unless newer
                 new_ver = int(row["version_num"]) + 1
@@ -1312,6 +1422,18 @@ class MemoryEngine:
                 )
                 new_id = int(cur_n.lastrowid or 0)
                 await self.conn.execute("UPDATE memory_items SET superseded_by_id = ? WHERE id = ?", (new_id, int(item_id)))
+                for mid in valid_merge_ids:
+                    await self.conn.execute(
+                        "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), superseded_by_id = ?, modified_at = ? WHERE id = ?",
+                        (now, new_id, now, mid),
+                    )
+                    await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (mid,))
+                    await self.conn.execute(
+                        "INSERT OR IGNORE INTO memory_item_people(item_version_id, user_id, role) "
+                        "SELECT ?, user_id, role FROM memory_item_people WHERE item_version_id = ?",
+                        (new_id, mid),
+                    )
+                    vec_del_ids.append(mid)
                 if row["family"] == "portrait":
                     await self.conn.execute(
                         """INSERT OR REPLACE INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note)
@@ -1330,7 +1452,7 @@ class MemoryEngine:
                     """INSERT OR IGNORE INTO memory_evidence(
                          item_version_id, chat_id, msg_id, content_rev, speaker_user_id, polarity, authority_tier, source_event_key, snippet, created_at
                        ) VALUES(?, ?, ?, 1, ?, 1, ?, ?, ?, ?)""",
-                    (new_id, cid, int(source_msg_id or 0), int(actor_user_id or 0), int(eff_tier), f"sup:{item_id}->{new_id}", (reason or statement)[:240], now),
+                    (new_id, cid, int(source_msg_id or 0), int(actor_user_id or 0), int(eff_tier), f"{op_l}:{item_id}->{new_id}", (reason or statement)[:240], now),
                 )
                 # Copy people linkage & mark downstream derived items as needing refresh
                 await self.conn.execute(
@@ -1368,6 +1490,8 @@ class MemoryEngine:
                     "version_num": new_ver,
                     "stale_derived_ids": stale_derived,
                 }
+                if op_l == "merge":
+                    ret_val["merged_ids"] = valid_merge_ids
 
         if vec_del_ids:
             await self._delete_vec_items(vec_del_ids)
@@ -1562,6 +1686,8 @@ class MemoryEngine:
                     )
                     expired_auto += 1
             await self.conn.commit()
+        self._fence_rev += 1
+        self._eligible_cache.clear()
         emit_event(
             "federation_recompute",
             ok=True,
@@ -1622,6 +1748,8 @@ class MemoryEngine:
                 (ca, cb, st, m.overlap_ratio, m.jaccard, m.shared_count, json.dumps(shared_ids), now),
             )
             await self.conn.commit()
+        self._fence_rev += 1
+        self._eligible_cache.clear()
         return {
             "ok": True,
             "chat_a": ca,
@@ -1906,14 +2034,22 @@ class MemoryEngine:
         lane: str,
         *,
         scope_chat_ids: Optional[Sequence[int]] = None,
+        corpus_size: int = 0,
     ) -> list[float]:
         cid = int(chat_id)
         scopes = tuple(sorted({int(c) for c in (scope_chat_ids or [cid])}))
         scope_key = "|".join(_scope_token(c) for c in scopes)
         rev_sig = sum(self._corpus_revs.get(c, 0) * (idx + 1) for idx, c in enumerate(scopes))
+        now_m = time.monotonic()
         cached = self._null_cache.get((scope_key, lane))
-        if cached and cached[0] == rev_sig:
-            return cached[1]
+        if cached:
+            c_rev, c_ts, c_sz, c_max = cached
+            if c_rev == rev_sig:
+                return c_max
+            # For large live corpora (>= 60 active items), null quantiles barely move on 1..24 item writes;
+            # reuse calibrated null distribution for up to 10 min / 25 rev bumps to keep recall_system1 < 50ms!
+            if corpus_size >= 60 and c_sz >= 60 and abs(rev_sig - c_rev) < 25 and (now_m - c_ts) < 600.0:
+                return c_max
 
         maxima: list[float] = []
         if lane == "lexical":
@@ -1970,7 +2106,7 @@ class MemoryEngine:
                 maxima = sorted((raw_scores * reps)[:999])
             else:
                 maxima = [0.0] * 999
-        self._null_cache[(scope_key, lane)] = (rev_sig, maxima)
+        self._null_cache[(scope_key, lane)] = (rev_sig, now_m, max(0, int(corpus_size or 0)), maxima)
         return maxima
 
     async def _ensure_local_dense_built(self, chat_id: int) -> None:
@@ -2002,7 +2138,14 @@ class MemoryEngine:
           - Bilateral erasure fences: blocks if user erased in global (0), source chat, OR target chat!
         """
         cid = int(chat_id)
-        peers = [int(p) for p in peer_chat_ids if int(p) < 0 and int(p) != cid]
+        peers = sorted({int(p) for p in peer_chat_ids if int(p) < 0 and int(p) != cid})
+        peers_t = tuple(peers)
+        scopes = (cid, *peers_t)
+        rev_sig = sum(self._corpus_revs.get(c, 0) * (idx + 1) for idx, c in enumerate(scopes))
+        ckey = (cid, peers_t)
+        cached_el = self._eligible_cache.get(ckey)
+        if cached_el and cached_el[0] == rev_sig and cached_el[1] == self._fence_rev:
+            return dict(cached_el[2])
         if not peers:
             cur = await self.conn.execute(
                 """SELECT m.*
@@ -2020,34 +2163,38 @@ class MemoryEngine:
                      )""",
                 (cid,),
             )
-            return {int(r["id"]): dict(r) for r in await cur.fetchall()}
-
-        ph = ",".join("?" for _ in peers)
-        cur = await self.conn.execute(
-            f"""SELECT m.*
-                FROM memory_items m
-                WHERE m.status IN ('active', 'cooling')
-                  AND m.superseded_by_id IS NULL
-                  AND (
-                      m.scope_chat_id = ?
-                      OR (
-                          m.scope_chat_id IN ({ph})
-                          AND COALESCE(m.origin_chat_id, m.scope_chat_id) = m.scope_chat_id
-                          AND COALESCE(m.share_scope, 'federated') = 'federated'
-                          AND m.family IN ('atomic', 'situation', 'portrait')
+            res_map = {int(r["id"]): dict(r) for r in await cur.fetchall()}
+        else:
+            ph = ",".join("?" for _ in peers)
+            cur = await self.conn.execute(
+                f"""SELECT m.*
+                    FROM memory_items m
+                    WHERE m.status IN ('active', 'cooling')
+                      AND m.superseded_by_id IS NULL
+                      AND (
+                          m.scope_chat_id = ?
+                          OR (
+                              m.scope_chat_id IN ({ph})
+                              AND COALESCE(m.origin_chat_id, m.scope_chat_id) = m.scope_chat_id
+                              AND COALESCE(m.share_scope, 'federated') = 'federated'
+                              AND m.family IN ('atomic', 'situation', 'portrait')
+                          )
                       )
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM memory_item_people p
-                      JOIN memory_erasure_fences f
-                        ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id, ?)
-                      WHERE p.item_version_id = m.id
-                        AND m.authored_at <= f.cutoff_ts
-                  )""",
-            (cid, *peers, cid),
-        )
-        return {int(r["id"]): dict(r) for r in await cur.fetchall()}
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM memory_item_people p
+                          JOIN memory_erasure_fences f
+                            ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id, ?)
+                          WHERE p.item_version_id = m.id
+                            AND m.authored_at <= f.cutoff_ts
+                      )""",
+                (cid, *peers, cid),
+            )
+            res_map = {int(r["id"]): dict(r) for r in await cur.fetchall()}
+        if len(self._eligible_cache) >= 32:
+            self._eligible_cache.pop(next(iter(self._eligible_cache)), None)
+        self._eligible_cache[ckey] = (rev_sig, self._fence_rev, res_map)
+        return dict(res_map)
 
     async def recall_system1(
         self,
@@ -2148,18 +2295,39 @@ class MemoryEngine:
             dense_merged.sort(key=lambda x: (-x[1], x[0]))
             dense_hits = dense_merged[:24]
 
-        null_lex = await self._get_or_build_null_maxima(cid, "lexical", scope_chat_ids=allowed_scopes)
-        null_dense = await self._get_or_build_null_maxima(cid, "dense", scope_chat_ids=allowed_scopes) if use_dense else []
+        null_lex = await self._get_or_build_null_maxima(
+            cid, "lexical", scope_chat_ids=allowed_scopes, corpus_size=len(eligible_ids)
+        )
+        null_dense = (
+            await self._get_or_build_null_maxima(
+                cid, "dense", scope_chat_ids=allowed_scopes, corpus_size=len(eligible_ids)
+            )
+            if use_dense
+            else []
+        )
 
         lex_by_id = {iid: (rank, sc) for rank, (iid, sc) in enumerate(lex_hits, 1)}
         dense_by_id = {iid: (rank, sc) for rank, (iid, sc) in enumerate(dense_hits, 1)}
         cand_ids = list(dict.fromkeys([iid for iid, _ in lex_hits] + [iid for iid, _ in dense_hits]))
 
+        query_is_code_related = bool(_CODE_QUERY_RE.search(query or ""))
         admitted_facts: list[dict[str, Any]] = []
         rejected_trace: list[dict[str, Any]] = []
         for iid in cand_ids:
             row = eligible_map.get(iid)
             if not row or row["family"] not in ("atomic", "situation", "experience", "culture"):
+                continue
+            if (
+                row["family"] == "experience"
+                and not query_is_code_related
+                and _CODE_EXP_STMT_RE.search(str(row.get("statement") or ""))
+            ):
+                rejected_trace.append({
+                    "id": iid,
+                    "family": row["family"],
+                    "reason": "code_experience_off_topic",
+                    "statement": str(row.get("statement") or "")[:100],
+                })
                 continue
             r_l, s_l = lex_by_id.get(iid, (None, None))
             r_d, s_d = dense_by_id.get(iid, (None, None))
@@ -2185,6 +2353,7 @@ class MemoryEngine:
             is_fed = src_cid != cid
             admitted_facts.append({
                 "id": iid,
+                "version_num": int(row.get("version_num") or 1),
                 "series_id": row["series_id"],
                 "family": row["family"],
                 "kind": row["kind"],
@@ -2240,6 +2409,7 @@ class MemoryEngine:
                 elif row["family"] == "atomic" and row["kind"] in ("fact", "preference"):
                     speaker_facts_by_uid.setdefault(uid_p, []).append({
                         "id": iid,
+                        "version_num": int(row.get("version_num") or 1),
                         "statement": str(row["statement"] or ""),
                         "salience": int(row["salience"] or 5),
                         "pinned": int(row["pinned"] or 0),
@@ -2259,6 +2429,7 @@ class MemoryEngine:
                 pd = pd_by_id.get(iid, {})
                 portraits_by_uid[uid_p] = {
                     "id": iid,
+                    "version_num": int(row.get("version_num") or 1),
                     "user_id": uid_p,
                     "statement": row["statement"],
                     "is_federated": is_fed,
@@ -2298,6 +2469,7 @@ class MemoryEngine:
                 top_f = flist[:5]
                 portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in top_f]
                 portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
+                portraits_by_uid[uid_f]["fact_versions"] = [int(x.get("version_num") or 1) for x in top_f]
 
         portraits_out = sorted(
             portraits_by_uid.values(),
@@ -2310,6 +2482,7 @@ class MemoryEngine:
             if int(row["scope_chat_id"]) == cid and row["kind"] == "open_loop" and row["status"] == "active":
                 open_loops_out.append({
                     "id": iid,
+                    "version_num": int(row.get("version_num") or 1),
                     "statement": row["statement"],
                     "subject_user_id": int(row["subject_user_id"]),
                     "authored_at": float(row["authored_at"]),
@@ -2377,8 +2550,9 @@ class MemoryEngine:
                 except Exception:
                     snapshot_included_ids = set()
 
-        # --- Render Dynamic Block within policy char budgets (ZERO triple-injection; M-id namespace!) ---
+        # --- Render Dynamic Block within policy char budgets (ZERO triple-injection; M-id/O-id/P-id + vN anchors!) ---
         already_rendered_ids: set[int] = set(snapshot_included_ids)
+        shown_refs: list[str] = []
         dyn_sections: list[str] = []
         if portraits_out:
             from ..persona import format_relationship_vector
@@ -2395,6 +2569,7 @@ class MemoryEngine:
                     p.get("respect", 0), p.get("trust", 0), p.get("friction", 0), is_owner=is_own
                 )
                 rel_part = f" [{rel}]" if rel else ""
+                p_ref_tag = f" [P-{p['id']} v{int(p.get('version_num') or 1)}]" if p.get("statement") else ""
                 segs: list[str] = []
                 if p.get("statement"):
                     segs.append(f"В твоих глазах: {str(p['statement']).strip()[:300]}")
@@ -2403,16 +2578,28 @@ class MemoryEngine:
                 if p.get("dynamic_note"):
                     segs.append(f"Динамика: {str(p['dynamic_note']).strip()[:120]}")
                 if p.get("facts"):
-                    segs.append("Факты: " + "; ".join(str(x)[:110] for x in p["facts"][:5]))
+                    f_ids = list(p.get("fact_ids") or [])
+                    f_vers = list(p.get("fact_versions") or [])
+                    f_chunks = []
+                    for idx_f, f_stmt in enumerate(p["facts"][:5]):
+                        if idx_f < len(f_ids):
+                            fv = f_vers[idx_f] if idx_f < len(f_vers) else 1
+                            f_chunks.append(f"[M-{f_ids[idx_f]} v{fv}] {str(f_stmt)[:110]}")
+                        else:
+                            f_chunks.append(str(f_stmt)[:110])
+                    segs.append("Факты: " + "; ".join(f_chunks))
                 if not segs:
                     continue
-                ln = f"• {nm} ({uname}){fed_tag}{rel_part}: " + " | ".join(segs)
+                ln = f"• {nm} ({uname}){p_ref_tag}{fed_tag}{rel_part}: " + " | ".join(segs)
                 if used_p + len(ln) > cap_p and p_lines:
                     break
                 p_lines.append(ln)
                 used_p += len(ln)
+                if p.get("statement") and int(p.get("id") or 0) > 0:
+                    shown_refs.append(f"P-{int(p['id'])}")
                 for fid_r in (p.get("fact_ids") or []):
                     already_rendered_ids.add(int(fid_r))
+                    shown_refs.append(f"M-{int(fid_r)}")
             if p_lines:
                 dyn_sections.append("### ЛЮДИ В ЭТОМ РАЗГОВОРЕ (портреты и факты L1/L3 — учитывай естественно)\n" + "\n".join(p_lines))
 
@@ -2422,13 +2609,14 @@ class MemoryEngine:
             o_lines = []
             used_o = 0
             for o in open_loops_out[:4]:
-                ln = f"• [O-{o['id']}] {o['statement'][:100]}"
+                ln = f"• [O-{o['id']} v{int(o.get('version_num') or 1)}] {o['statement'][:100]}"
                 if used_o + len(ln) > cap_o and o_lines:
                     break
                 o_lines.append(ln)
                 used_o += len(ln)
                 rendered_open_loops.append(o)
                 already_rendered_ids.add(int(o["id"]))
+                shown_refs.append(f"O-{int(o['id'])}")
             if o_lines:
                 # Appended after relevant memory below so order stays clean
                 pass
@@ -2445,10 +2633,11 @@ class MemoryEngine:
                     deduped_in_render += 1
                     continue
                 fed_tag = f" · из чата «{it['source_chat_title']}»" if it.get("is_federated") and it.get("source_chat_title") else ""
+                v_num = int(it.get("version_num") or 1)
                 if it["tier"] == "HOT":
-                    ln = f"• [M-{it['id']} {it['family']}/{it['provenance']}{fed_tag}] {it['statement'][:240]}"
+                    ln = f"• [M-{it['id']} v{v_num} {it['family']}/{it['provenance']}{fed_tag}] {it['statement'][:240]}"
                 elif it["tier"] == "WARM":
-                    ln = f"• [M-{it['id']}{fed_tag}] {it['statement'][:120]}"
+                    ln = f"• [M-{it['id']} v{v_num}{fed_tag}] {it['statement'][:120]}"
                 else:
                     continue
                 if used_f + len(ln) > cap_f and f_lines:
@@ -2456,6 +2645,7 @@ class MemoryEngine:
                 f_lines.append(ln)
                 used_f += len(ln)
                 already_rendered_ids.add(int(it["id"]))
+                shown_refs.append(f"M-{int(it['id'])}")
             if f_lines:
                 dyn_sections.append("### РЕЛЕВАНТНАЯ ПАМЯТЬ (L1/L2, System 1)\n" + "\n".join(f_lines))
 
@@ -2538,6 +2728,7 @@ class MemoryEngine:
             graph_pointers=graph_pointers,
             stable_world_block=stable_world_block,
             rendered_dynamic_block=rendered_dyn,
+            shown_refs=list(dict.fromkeys(shown_refs)),
             trace={
                 "dry_run": dry_run,
                 "eligible_count": len(eligible_ids),
@@ -2849,32 +3040,37 @@ class MemoryEngine:
             stale_edges_deactivated = int(cur_stale.rowcount or 0)
 
             cur = await self.conn.execute(
-                """SELECT id, family, subject_user_id, statement, associative_cues, pinned, salience
+                """SELECT id, family, kind, subject_user_id, statement, associative_cues, pinned, salience, authority_tier
                    FROM memory_items
                    WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
                      AND family IN ('atomic', 'situation', 'experience', 'culture')
-                   ORDER BY pinned DESC, salience DESC, id ASC LIMIT 240""",
+                   ORDER BY pinned DESC, authority_tier DESC, salience DESC, id DESC""",
                 (cid,),
             )
             rows = [dict(r) for r in await cur.fetchall()]
 
-            # 1. Zero-LLM exact normalized statement dedup (archive duplicates, keep highest-priority first row)
-            seen_stmts: dict[tuple[str, int, str], int] = {}
+            # 1. Zero-LLM exact & near-duplicate statement dedup (archive duplicates, keep strongest/newest row)
+            kept_by_bucket: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
             kept_rows: list[dict[str, Any]] = []
             for r in rows:
-                norm_s = re.sub(r"\W+", " ", str(r["statement"] or "").lower()).strip()
-                k_dup = (str(r["family"]), int(r["subject_user_id"] or 0), norm_s)
-                if norm_s and k_dup in seen_stmts and not int(r.get("pinned") or 0):
+                bkey = (str(r["family"]), str(r.get("kind") or ""), int(r["subject_user_id"] or 0))
+                prev_list = kept_by_bucket.setdefault(bkey, [])
+                is_dup = False
+                if not int(r.get("pinned") or 0):
+                    for prev_r in prev_list:
+                        if _statements_near_duplicate(prev_r["statement"], r["statement"]):
+                            is_dup = True
+                            break
+                if is_dup:
                     dup_id = int(r["id"])
                     await self.conn.execute(
-                        "UPDATE memory_items SET status = 'archived', modified_at = ? WHERE id = ?",
-                        (now, dup_id),
+                        "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), modified_at = ? WHERE id = ?",
+                        (now, now, dup_id),
                     )
                     await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (dup_id,))
                     deduped_ids.append(dup_id)
                     continue
-                if norm_s:
-                    seen_stmts[k_dup] = int(r["id"])
+                prev_list.append(r)
                 kept_rows.append(r)
 
             # 2. Group by subject_user_id (>0) and by rare cues (appearing in 2..6 items to avoid hub creation!)
@@ -3375,6 +3571,9 @@ class MemoryEngine:
                         )
             except Exception as e_vdel:
                 log.debug("forget_user vec_index msg/vault purge note: %s", e_vdel)
+        self._fence_rev += 1
+        self._eligible_cache.clear()
+        self._null_cache.clear()
         for tc in inv_chats:
             self._bump_corpus_rev(tc)
             await self.publish_world_snapshot(tc, force=True)
@@ -3426,8 +3625,71 @@ class MemoryEngine:
                 )
         self._corpus_revs.clear()
         self._null_cache.clear()
+        self._eligible_cache.clear()
+        self._fence_rev += 1
         self.local_dense = LocalStaticDenseIndex()
         return {"ok": True, "dropped_legacy_tables": dropped, "wiped_memory_items": wipe_memory_items, "stale_vec_deleted": stale_vec_deleted}
+
+    async def deduplicate_active_items(self, chat_id: Optional[int] = None) -> dict[str, Any]:
+        """Archive near-duplicate active/cooling memory items across one chat or all chats."""
+        await self.ensure_schema()
+        now = time.time()
+        archived_ids: list[int] = []
+        touched_chats: set[int] = set()
+        async with self.db._write_lock:
+            if chat_id is not None:
+                cur = await self.conn.execute(
+                    """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
+                       FROM memory_items
+                       WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
+                         AND family IN ('atomic', 'situation', 'experience', 'culture')
+                       ORDER BY pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC""",
+                    (int(chat_id),),
+                )
+            else:
+                cur = await self.conn.execute(
+                    """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
+                       FROM memory_items
+                       WHERE status IN ('active', 'cooling') AND superseded_by_id IS NULL
+                         AND family IN ('atomic', 'situation', 'experience', 'culture')
+                       ORDER BY scope_chat_id ASC, pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC"""
+                )
+            rows = [dict(r) for r in await cur.fetchall()]
+            kept_by_bucket: dict[tuple[int, str, str, int], list[dict[str, Any]]] = {}
+            for r in rows:
+                cid_r = int(r["scope_chat_id"])
+                bkey = (cid_r, str(r["family"]), str(r.get("kind") or ""), int(r["subject_user_id"] or 0))
+                prev_list = kept_by_bucket.setdefault(bkey, [])
+                if not int(r.get("pinned") or 0) and any(
+                    _statements_near_duplicate(pr["statement"], r["statement"]) for pr in prev_list
+                ):
+                    dup_id = int(r["id"])
+                    await self.conn.execute(
+                        "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), modified_at = ? WHERE id = ?",
+                        (now, now, dup_id),
+                    )
+                    await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (dup_id,))
+                    archived_ids.append(dup_id)
+                    touched_chats.add(cid_r)
+                else:
+                    prev_list.append(r)
+            if archived_ids:
+                await self.conn.commit()
+        if archived_ids:
+            await self._delete_vec_items(archived_ids)
+            for tc in touched_chats:
+                self._bump_corpus_rev(tc)
+                if tc != 0:
+                    try:
+                        await self.publish_world_snapshot(tc, force=True)
+                    except Exception:
+                        pass
+        return {
+            "ok": True,
+            "archived_count": len(archived_ids),
+            "chats_touched": sorted(touched_chats),
+            "archived_ids": archived_ids[:100],
+        }
 
     async def build_defrag_plan(self, chat_id: int) -> dict[str, Any]:
         """Dry-run memory-defrag analyzer: finds duplicate statements (within same family & subject), cooling/archivable situations & stale items."""

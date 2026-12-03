@@ -49,7 +49,7 @@ def esc_html(s: Any) -> str:
     """HTML-escape anything interpolated into parse_mode='html' replies (names, titles, LLM output...)."""
     return html.escape(str(s if s is not None else ""), quote=False)
 
-USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
+USER_HELP_TEXT = """<b>📖 Справочник Славика</b>
 <i>Нажми на свёрнутую цитату ниже, чтобы раскрыть все функции, игры, режимы и команды (префикс <code>/</code> или <code>.</code>)</i> 👇
 
 <blockquote expandable><b>🎭 1. Ролевые режимы и голоса</b>
@@ -87,7 +87,7 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика v3.0</b>
 • <code>/слнапомни завтра в 10:00 | созвон</code> · <code>каждый день 09:00 | ...</code> · <code>по будням 09:30 | ...</code> · <code>через 45 минут | ...</code>
 • <code>/слнапоминания</code> — список · <code>/слнапоминания отмена ID</code>
 
-<b>🎙 7. Голосовые (Gemini 3.8 TTS — 30 голосов + режиссёрский стиль)</b>
+<b>🎙 7. Голосовые (Fish Audio + Gemini TTS — каталог голосов и стиль)</b>
 • <code>/слскажи &lt;текст&gt;</code> или <code>/слскажи [Голос | стиль] &lt;текст&gt;</code> (теги: <code>[смеётся]</code> <code>[вздыхает]</code> <code>[шёпотом]</code> <code>[саркастично]</code> <code>[пауза]</code>)
 • <i>В речи:</i> «скажи голосом Charon как нуар-детектив», «женским голосом шёпотом», «разыграй сценку двумя голосами»
 • Входящие голосовые и кружочки Славик расшифровывает сам и помнит в поиске
@@ -99,8 +99,8 @@ ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник вла�
 • <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse|model|динамика</code>
 • <code>/слтариф plus|pro|pro10|max|free [дней]</code> · <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем)
 • <code>/слчатлимит +50</code> · <code>/слартлимит +10</code> · <code>/сллимиты сброс</code> · <code>/слудали [1..10]</code>
-• <code>/слголос [список | имя | имя | стиль | сброс]</code> — 30 голосов Gemini 3.8 TTS
-• <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Meta Astryx</b></blockquote>"""
+• <code>/слголос [список | имя | имя | стиль | сброс]</code> — голоса TTS (Fish Audio / Gemini)
+• <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Slavik Control Panel</b></blockquote>"""
 
 class CommandHandler:
     def __init__(

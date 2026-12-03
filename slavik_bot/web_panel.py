@@ -228,6 +228,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 return False
             return True
 
+    from .panel import register_panel_v2
+    from .panel.deps import PanelContext, verify_same_origin
+
     def require_auth(request: Request) -> None:
         expected = settings.web_panel_token
         if not expected:
@@ -245,6 +248,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             _record_auth_fail(ip)
             raise HTTPException(status_code=401, detail="Unauthorized")
         if cookie and _is_valid_session(cookie):
+            verify_same_origin(request)
             return
         raise HTTPException(status_code=401, detail="Unauthorized")
 
@@ -258,13 +262,6 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         return RedirectResponse(url="/#mem_workbench", status_code=302)
 
     # Mount modular /api/v2 routers (Single Authority via MemoryEngine & PanelContext)
-    from .panel import register_panel_v2
-    from .panel.deps import PanelContext, verify_same_origin
-
-    def require_auth_v2(request: Request) -> None:
-        require_auth(request)
-        verify_same_origin(request)
-
     pctx = PanelContext(
         settings=settings,
         db=db,
@@ -273,10 +270,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         memory_engine=getattr(bot, "memory_engine", None),
         ref_engine=getattr(bot, "ref_engine", None),
     )
-    register_panel_v2(app, pctx, require_auth_v2)
+    register_panel_v2(app, pctx, require_auth)
 
     @app.post("/api/login")
     async def login(req: LoginReq, request: Request, response: Response):
+        verify_same_origin(request)
         ip = _client_ip(request)
         now = time.time()
         _check_auth_rate(ip)
@@ -303,6 +301,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/logout")
     async def logout(request: Request, response: Response):
+        verify_same_origin(request)
         cookie = request.cookies.get("slavik_token", "")
         if cookie:
             with _auth_lock:

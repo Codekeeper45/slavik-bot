@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:0abd474fab6548f352f366834f3764808b65ba789183d178e1238b179c3ba45d",
+  "claims": [
+    {
+      "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
+      "statement": "Settings loads Telegram, OpenCode Go, CliProxy, Fish Audio, rotating Google GenAI, Tavily, and Web Panel configuration from .env, defaulting to opencode-go/deepseek-v4.1-flash (chat/aux), gemini-3.8-flash (audio), gpt-image-2.6 (art), Fish Audio s2.1-pro-free (TTS), and 14 msgs/min global anti-ban cap.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/config.py#L12-L71",
+          "version": "repo-lines-v1:sha256:a8f4a43d1efdde99aa02ee14884f68428e382b73f35a7d53d595a8970cbe8880:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmM2RjODhkOGNlODYxM2U4Mjg0MWY3OWJmZjA4NzNiNjMyMDAxNDZhYjQ3MzJhNWVlZTEyZmZiNDQ3YTEyM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2M2NjNThhZGYyYjFlYzQ4MTYxMmMxZGQyZmI3MmZkZmFiYWIyMTI5MGJkMmEwYzE1ZDYxYjA3NjM5MWU4ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_87bd9fcbb5a0441aa473b239ba950cf9",
+      "statement": "sandbox_image defines a multi-layer Python 3.12 container running as unprivileged user sandbox (uid 10001) with Agg matplotlib backend and /tmp config dirs for read-only FS, extended in Dockerfile.v5 with Tesseract rus+eng, ImageMagick PDF policy, poppler, ffmpeg, OpenCV, scipy, pymupdf, cairosvg, weasyprint, and Cyrillic fonts.",
+      "evidence": [
+        {
+          "resource": "repo://sandbox_image/Dockerfile#L1-L16",
+          "version": "repo-lines-v1:sha256:e9b1d3bc6d6d73b0d6a94f2e295098ae150c44e3da110f9e6a8248c5ea5d8ce8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZlOTA0MGI2YzE2YjY1ZTM5NDI5ZTEzZmZmMTg5OWZhZmUzYzgwNDJlNzQ2MWNkNDdiYzlmY2RlYmUwZDUzNzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiNDUyNzQ1NzgwODhjMTY2YjEzNGIxOWMwNGRlMzYyNzEwY2QzNDgzNmUzOTg4OWM2NjU2NmExNDJkMDA2MWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://sandbox_image/Dockerfile.extend#L1-L5",
+          "version": "repo-lines-v1:sha256:dd7d227e7ab4210978164eb2fd00a698789b8beedf72bd7f9b8188b07f5fdeae:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTZjMjM1YWU1M2UyMjA5ZmRiZTcyYTg1M2UxZTQ4MWZiOGRkNmI1ODMzMjA4MGVhYTFmNjkwMGNkN2E5ZDNkZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOGI0NTI3NDU3ODA4OGMxNjZiMTM0YjE5YzA0ZGUzNjI3MTBjZDM0ODM2ZTM5ODg5YzY2NTY2YTE0MmQwMDYxZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        },
+        {
+          "resource": "repo://sandbox_image/Dockerfile.v5#L1-L60",
+          "version": "repo-lines-v1:sha256:f84da452b69ae6626b0d4cad9a4b3cbbacc084d282c724e8bf7615032b389e32:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRiNGZmMTBiYjczYTgyMTc3ZDg2YjEyYjlkYzlhNTBhNjNkMWNiYzEwMDZmMzU0NjI4M2ExNmYxY2QzNGE0YTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiNDUyNzQ1NzgwODhjMTY2YjEzNGIxOWMwNGRlMzYyNzEwY2QzNDgzNmUzOTg4OWM2NjU2NmExNDJkMDA2MWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d0f7dfd1cd4844ea97a7e4b95d9d7422",
+      "statement": "Operator CLI scripts under scripts/ cover Telegram session auth, Slavik Exam execution, Antigravity AI Reviewer workflows, offline behavior analysis, and unified reproducible Docker sandbox builds (scripts/build_sandbox.sh), while the historical v5.0 bootstrap_v50_portraits.py script has been archived to scripts/archive/bootstrap_v50_portraits.py.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/ai_review_cli.py#L32-L122",
+          "version": "repo-lines-v1:sha256:ce1b4a925240d00694fa402062db153cdf54e1c2d95f3b755d8284c78d62be1f:eyJzZWxlY3RlZExpbmVDb3VudCI6OTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU1YWE1NmE3OGRiOTQyOTRkOTVlNDY0YWQ3NzhhZjIyMjI2OGE2YjcxOWI4M2YwOGJlZmNiMjlhZTE2ZDlhNTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE2MjMzYjNmZmVhMzJhMjNkZjUzMDY1MzQzNDhmMmRlZTc3NmE1YTZmNzRmYjUzMzE3NWRkYzUzOWE4ZmU0NjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE5OGIwNjNkOWI0N2U2NTM3OTYyNTU3MmNjZTE5NzY2OWQ1NzY3ZTEyYzE4YmUwNzU2NTJiOGNkOTgxY2U4ZDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNkNDEzNDBjYzIzOWExNTljZTliNjAyMmU5ZjYzMjI4MzJlMmVhZDc2Y2FlOWU0NzU0ZDIxMGViOGZiNmQ1ZTgifQ"
+        },
+        {
+          "resource": "repo://scripts/archive/bootstrap_v50_portraits.py#L1-L45",
+          "version": "repo-lines-v1:sha256:0f8aee71bae12a626da42a3924670c4173e41ef758d899fbc4af3300da0bbcdf:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmN2Q1OGYwZTk3NDA1ODc3NjM4MTYyOGJlZTlmYTNhNGViM2UzNTE2NWQzYjg3YjdlOTIyNTUzMGI1NDM4MDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZmYjhmMDY1NjIxZWZjOWY1ZTZlMTFmZTBjMWZmYTU4OGJmNmU2YmI0NTkwYzNjYjJmZDU3MTIyNGUwODM5NzMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM0M2I5YzY5ZjY5NTRjZDAyYmFmM2JkMGIwZTQyNGRkMmY2ODYwNGJmMGI5ZTJiYmQxOTdmZWJlYzM1NzI2NTAifQ"
+        },
+        {
+          "resource": "repo://scripts/auth_telegram.py#L1-L25",
+          "version": "repo-lines-v1:sha256:e90793c99d8c01f0e8701d192d391b4d745109332cf134d3d922a52a9cacd32a:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUzODRiZmRiMmRmMzgwYjY1NTdjYzdhNzFkMTY4OTE0MTViY2NhYTg3Njk5NDA2ZTIzNmY3NTJjNjQxNTM4OWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2YTI0YThmMTQ4ODQ1OTNjYmEyYThkZjBjNTVmMzdkZWRmMmUwYTAzNzNkZjViMmEyN2I2OTIxYmFjYWMwZTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://scripts/build_sandbox.sh#L1-L37",
+          "version": "repo-lines-v1:sha256:d49e44ab8b5a03454172a6eb617dabcd2c1f24de9f6d1d8910ddc772863b902e:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkOTVmYzA0YTgwYzk1MmY0OWNlNDE4ODYyN2M1M2IwZmJlOGM0NDA0MWI5NTJkNTkyYWNkMWRlOTk4NjE0NjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlNWFjMWY3ZjQyNzM4YWM4NjAxMmM5MTc2MjJlZTkxNmQ4ZjBkZjE4ZGVlYmQwYWIyNWJmZDI2ZjE2OTlkMDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://scripts/run_slavik_exam.py#L25-L63",
+          "version": "repo-lines-v1:sha256:52ec61efc0774dea805514d56ef37df3b073c141bfff972ce80a4906d89ce90a:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU1YWE1NmE3OGRiOTQyOTRkOTVlNDY0YWQ3NzhhZjIyMjI2OGE2YjcxOWI4M2YwOGJlZmNiMjlhZTE2ZDlhNTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI3MGQxMmE1YmRjOGNhNjUzZmQ0MzQyNGUyNzIwZDA4ZDJmNDA2NzA3MzJhMmQ1ZTYwMDQyMDlkZjgwMWYwNTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFiNzRiZTQ5MWExMjUzMmVkMDllYjRmZDcxYjBmOWRlOTc4M2E3YmNiYTI3MDZkMmIyMTlmMmIwMjNhY2U0N2EifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5c31618e032544caa463aeff5477f1fa",
+      "statement": "The 37-file pytest suite enforces strict regression invariants including static AST signature checking across 18 core component attributes (test_h1_static_ast_signatures), literal source inspection of _generate_and_send_reply timeouts/concurrency (test_v78_perf_and_timeouts.py), and v8.8 pricing/anomaly/exam/reviewer tests.",
+      "evidence": [
+        {
+          "resource": "repo://tests/test_audit_fixes.py#L30-L120",
+          "version": "repo-lines-v1:sha256:aad8b3119e92c5f8d9e66c7c38cca3d0551436117400e7353b291de011805223:eyJzZWxlY3RlZExpbmVDb3VudCI6OTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlZDUwMjlkM2UxNTZiYTAxNmU1ZWE5OGZjN2I0ZjhkMmYxMTY5N2Y2Y2JiZTBmOTRjM2RlY2U0NGM1OWVhMTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxNTc3N2ZkOTM3ZWFiZDMxMWRiZWUzNTQ1MjQzNzY2MTEwNjlmYjY4Mzk3ZjUwMzI0NjJjNmE2Y2Y3MTY3ZmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImEyYjM0YzAwOTViYzFlMTc0ZGMwZjY3NzRiODQxMjYzYjgwOWQzYTYwMWZmMGIxZWIwZTYxZjI1MmUwNGE4OWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJkZThlNDZkZjRkNDg2YjNiYzM5ZTA5NTg5YWNkNDE5YTg0M2VhODgxMGRkMTM4NTMxNjMzN2QyMWE3ZGUyZTkifQ"
+        },
+        {
+          "resource": "repo://tests/test_v78_perf_and_timeouts.py#L33-L50",
+          "version": "repo-lines-v1:sha256:5c43830048f3b9823333ed686e668fb2a2bd8dbb379fa8342fb438e30f69c697:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY4MzNhNDk1ZjUxMDJhYWEyMjQ4NTI3ZDgxYzVjOGIzNmVlZTI3YWMwM2M4MzJjYTNhMjNkOTZiMjRmNDhmMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUyMmUzMDcyYzM5OGYxNWI2NWZiMGQ0N2M4ZWRkMzg0MDJjMTk3MzZhOTQ2YjI1MjczNDlhM2FiNzJiMmI4ZWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3MDQ2MjI3MWE0YzVmN2RlYTU1MWJmMTI4MGM4ZWQzNDU5Y2I5ZTNkYjZiOGMzYWEzODIwODU2Zjg0NDA5OGIifQ"
+        },
+        {
+          "resource": "repo://tests/test_v88_metrics_exams_and_reviewer.py#L33-L96",
+          "version": "repo-lines-v1:sha256:af1cfc9604ccc096343c57339dc70111c84f31a8a53b2ca62bf0a4a25254bb47:eyJzZWxlY3RlZExpbmVDb3VudCI6NjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmZWM2MGJmYjk1ZjgxYWYwYzRjOGJkOTg4ZmUyNWQ2MzI5NGJmYmI5ZWFlMjQyMGUzYTJjYjliNWFlMTZkMDEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImEyYjM0YzAwOTViYzFlMTc0ZGMwZjY3NzRiODQxMjYzYjgwOWQzYTYwMWZmMGIxZWIwZTYxZjI1MmUwNGE4OWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU3MjA1ODk5NjQ3MWFjYjZiNjBhMGIyMDU5YTQwYjA2MjYwNDExOGRjNzNjZmI5MzAyODBiYzVlMjhlN2Q4OTQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b0e65c0cd27647e39666f889c7b42ed2",
+      "statement": "tests/test_v89_openwiki_p1_fixes.py covers MediaEgressGate 18+ red-line checking with SFW/:nsfw=1 cache isolation, ArtPipeline 18+ safety gating, ToolExecutor._validate_safe_regex 3-quantifier/adjacent-wildcard guards, concurrent Database._write_lock writes, v1 /api/* same-origin CSRF enforcement, updated commands.py help texts, and removal of static/astryx/.",
+      "evidence": [
+        {
+          "resource": "repo://tests/test_v89_openwiki_p1_fixes.py#L43-L258",
+          "version": "repo-lines-v1:sha256:90fa5125608c1066b99115b87cee2430f120c546007f354edf996d4052b10d09:eyJzZWxlY3RlZExpbmVDb3VudCI6MjE2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzM2RlNDg5ZDMwZjVlNTI4ZTc0ZDJkM2EyYjRlYzU3ZjAxMWUyOTUxNjk0NjhmMjljNGMwMTliNzlkMzI4NmU5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4ZGVhZjgzMmE0YTVhMjZhYTI2OThlNGRkNmQwZmUyMmU1NGI1Njk0YTA3NmIwNjZlMjFjMGFjZjg3NDBiNzYzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI5N2VhZjk5MTg1YzEyNDBkYTMwY2ZiM2VkNWQwZGZiZWUyMjgxZTYyMGZmZTFhZGUyNTkzODhmNTVjMTY3NGZkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_368ed172d2be497b8fd649b963dc167b",
+      "statement": "AGENTS.md codifies the 6-law Development Constitution (root-cause fixes over tunnel regex crutches, preserving user settings like spontaneous and chat model overrides) alongside OpenWiki maintenance rules, backed by 36 test_*.py suites including P1 hardening tests (test_v89_openwiki_p1_fixes.py) and comprehensive v9.0 regression coverage (test_v90_root_cause_upgrades.py).",
+      "evidence": [
+        {
+          "resource": "repo://AGENTS.md#L18-L38",
+          "version": "repo-lines-v1:sha256:3e98d6bf5a012e164ee848a8570e9491ae4d59fdb62a5941df61a05c6f822d84:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://tests/test_v89_openwiki_p1_fixes.py#L1-L258",
+          "version": "repo-lines-v1:sha256:4b618e4db73cc48914a7375090476ece5a91c9bef05161d6d54226b124d7669b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjU4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxNDhkMWM5ODA3NGZiNDQ5ZjNmNTg4NWVlYmNlNWZkYjcwN2NhMjJiYTJkNzA4ODc1NDgxODA2YjdkMTU0ZjIyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4ZGVhZjgzMmE0YTVhMjZhYTI2OThlNGRkNmQwZmUyMmU1NGI1Njk0YTA3NmIwNjZlMjFjMGFjZjg3NDBiNzYzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://tests/test_v90_root_cause_upgrades.py#L1-L451",
+          "version": "repo-lines-v1:sha256:aae3714a87c10d3034f01bacd8b1af9fc96dc3e17445e3a9ba053825c3b71251:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3NjA0NTU4YmVlZmM5OTM0ZWIxYjhhYzE5NDdhZDM5MzU1YWNhNjU4MjllYWMyMzNmYzVkMzYxNzc3OTA1OGJhIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0YmE3MDQ4Y2I1NDYzZjIzZDg1Y2Q4ZTdlYThiZWQ5NTJkNGZlMjUzMGYxMzI4NjUyYmY0N2IxODM4MjRiMTI0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-03T11:11:35.314Z"
+  }
+}

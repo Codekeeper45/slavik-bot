@@ -232,7 +232,7 @@ async def test_6_compressor_continuous_coverage():
             seen_prompts = []
 
             async def _reply(msgs, **kw):
-                seen_prompts.append(msgs[0]["content"])
+                seen_prompts.append(msgs[-1]["content"])
                 return json.dumps({"summary": "Сжатая выжимка", "palace": []})
 
             llm = _DummyLLM(s, reply_fn=_reply)

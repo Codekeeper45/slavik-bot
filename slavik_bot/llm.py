@@ -92,6 +92,22 @@ _POLICY_REFUSAL_TXT_RE = re.compile(
 )
 
 
+_STT_REFUSAL_RE = re.compile(
+    r"(?:прикрепите\s+аудио|предоставьте\s+аудио|аудиофайл\s+(?:отсутствует|не\s+прикрепл|не\s+найден)"
+    r"|не\s+(?:вижу|получил)\s+аудио|please\s+(?:attach|provide)\s+(?:an?\s+)?audio"
+    r"|no\s+audio\s+file\s+(?:was\s+)?(?:attached|provided)|cannot\s+transcribe\s+without)",
+    re.I,
+)
+
+
+def is_stt_refusal(text: str) -> bool:
+    """Detect LLM boilerplate refusals masquerading as an audio transcript."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return bool(len(s) <= 420 and _STT_REFUSAL_RE.search(s))
+
+
 def is_policy_refusal(err_or_text: Any, *, is_error: bool = True) -> bool:
     """Detect upstream safety/NSFW policy blocks (e.g. Google Prohibited Use HTTP 400 or short model refusal)."""
     s = str(err_or_text or "").strip()
@@ -343,6 +359,7 @@ class LLMClient:
         tts_models = tuple(dict.fromkeys([settings.gemini_tts_model, *DEFAULT_TTS_MODELS]))
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
         self._stt_key_idx = 0
+        self._audio_proxy_cooldown_until: float = 0.0
         self._usage_cb: Optional[Any] = None
 
     def set_usage_callback(self, cb: Optional[Any]) -> None:
@@ -1399,9 +1416,20 @@ class LLMClient:
                         data = r.json()
                         parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
                         txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                        if txt:
+                        if txt and not is_stt_refusal(txt):
+                            um = data.get("usageMetadata") or {}
+                            self._dispatch_usage(
+                                subsystem="audio",
+                                model=gm,
+                                input_tokens=int(um.get("promptTokenCount") or 0),
+                                output_tokens=int(um.get("candidatesTokenCount") or 0),
+                                ok=True,
+                            )
                             log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
                             return txt
+                        if txt and is_stt_refusal(txt):
+                            log.warning("Gemini STT %s returned refusal boilerplate, skipping: %s", gm, txt[:100])
+                            continue
                     elif r.status_code in (401, 403, 429, 503) or (
                         r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
                     ):
@@ -1418,7 +1446,23 @@ class LLMClient:
     async def transcribe_audio(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None
     ) -> str:
+        if not audio_bytes:
+            return ""
         mdl = model or self.settings.default_audio_model
+        has_direct_keys = bool(self.settings.google_genai_api_keys)
+        now = time.monotonic()
+        # Prefer direct Google GenAI STT when keys are present and model is default Gemini STT (or proxy is cooling down after 403/503)
+        prefer_direct = has_direct_keys and (
+            mdl == self.settings.default_audio_model
+            or mdl.startswith("gemini-")
+            or now < float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0)
+        )
+        if prefer_direct:
+            direct_txt = await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            if direct_txt and not is_stt_refusal(direct_txt):
+                return direct_txt
+        if now < float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
+            return ""
         b64 = base64.b64encode(audio_bytes).decode("ascii")
         m_low = (mime_type or "audio/ogg").lower()
         if "ogg" in m_low or "opus" in m_low:
@@ -1450,11 +1494,22 @@ class LLMClient:
                 allow_fallback=False,
             )
             txt = (res.get("content") or "").strip()
-            if txt:
+            if txt and not is_stt_refusal(txt):
                 return txt
+            if txt and is_stt_refusal(txt):
+                log.warning("Proxy STT %s returned refusal boilerplate, rejecting: %s", mdl, txt[:100])
         except Exception as e:
-            log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
-        return await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            err_s = str(e)
+            if any(code in err_s for code in ("403", "503", "auth_unavailable", "disabled")):
+                self._audio_proxy_cooldown_until = time.monotonic() + 1800.0
+                log.warning("Audio proxy %s failed (%s) — cooling down 30m", mdl, err_s[:120])
+            else:
+                log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
+        if not prefer_direct and has_direct_keys:
+            direct_txt = await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            if direct_txt and not is_stt_refusal(direct_txt):
+                return direct_txt
+        return ""
 
     async def generate_image(
         self,

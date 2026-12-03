@@ -33,7 +33,7 @@ async def maintenance_loop(bot: SlavikUserbot) -> None:
         if last_snap is None or (last_snap.get("bot_version") != cur_ver) or (
             __import__("time").time() - float(last_snap.get("ts") or 0) >= 1800.0
         ):
-            await take_benchmark_snapshot(bot.db, chat_id=0, window_hours=24.0, note=f"boot:{cur_ver}")
+            await take_benchmark_snapshot(bot.db, chat_id=None, window_hours=24.0, note=f"boot:{cur_ver}")
     except Exception as e:
         log.debug("Initial benchmark snapshot skipped: %s", e)
 
@@ -47,7 +47,7 @@ async def maintenance_loop(bot: SlavikUserbot) -> None:
                     await bot.memory.maybe_compress_history(c["chat_id"])
             # Hourly Slavik Index + Usage snapshot for historical trend chart
             if tick % 4 == 0:
-                await take_benchmark_snapshot(bot.db, chat_id=0, window_hours=24.0, note="hourly")
+                await take_benchmark_snapshot(bot.db, chat_id=None, window_hours=24.0, note="hourly")
                 await bot.db.prune_old_records()
         except asyncio.CancelledError:
             break

@@ -19,7 +19,7 @@ class PanelContext:
 
 
 def verify_same_origin(request: Request) -> None:
-    """CSRF Origin/Referer defense on mutating cookie-authenticated /api/v2 requests."""
+    """CSRF Origin/Referer defense on mutating cookie-authenticated /api/* and /api/v2/* requests."""
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return
     # Bearer token clients are not vulnerable to ambient browser cookie CSRF

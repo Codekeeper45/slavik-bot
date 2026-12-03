@@ -1,0 +1,25 @@
+# Private secrets, credentials, and Telegram session files
+.env
+.env.*
+*.session
+*.session-*
+*.key
+*.pem
+
+# Runtime databases, media vault, and live logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.jsonl
+*.jsonl.*
+
+# Virtual environments, caches, and vendored sandbox packages
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+sandbox_image/wheels/
+sandbox_image/site_packages/
+.impeccable/review/

@@ -186,6 +186,7 @@ class MediaEgressGate:
         user_id: int = 0,
         label: str = "",
         threshold: float = 0.35,
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         kind, mime = sniff_media_kind(raw, mime_hint)
@@ -193,13 +194,16 @@ class MediaEgressGate:
             return {"safe": True, "category": "non_visual", "score": 0.0, "model": "skip", "latency_ms": 0}
 
         sha = hashlib.sha256(raw).hexdigest()
+        # Separate 18+ (red-line-only) verdicts from SFW verdicts so adult art approved for an 18+ chat
+        # NEVER poisons the SFW SHA-256 or perceptual dHash cache (and SFW NSFW blocks never leak into 18+).
+        cache_sha = f"{sha}:nsfw=1" if allow_nsfw else sha
         animated = (await asyncio.to_thread(is_animated_image, raw)) if kind == "image" else True
         dhash = (await asyncio.to_thread(compute_dhash, raw)) if (kind == "image" and not animated) else ""
 
-        # 1. Exact SHA-256 cache lookup first (always valid for exact identical bytes if threshold compatible)
-        hit = await self.db.get_media_safety_cache(sha, dhash="", max_hamming=0)
-        if hit is None and kind == "image" and not animated and dhash:
-            # Perceptual dHash lookup ONLY for static single-frame images (NEVER approve animated GIF/WebP/video by frame #0!)
+        # 1. Exact SHA-256 cache lookup first (mode-isolated via cache_sha)
+        hit = await self.db.get_media_safety_cache(cache_sha, dhash="", max_hamming=0)
+        if hit is None and not allow_nsfw and kind == "image" and not animated and dhash:
+            # Perceptual dHash lookup ONLY for static single-frame SFW images (NEVER approve animated GIF/WebP/video by frame #0!)
             cand = await self.db.get_media_safety_cache("", dhash=dhash, max_hamming=DHASH_MAX_HAMMING)
             if cand is not None:
                 # Only reuse dHash match if it's a block OR its stored score is strictly below current threshold
@@ -215,10 +219,14 @@ class MediaEgressGate:
             return hit
 
         # 2. Evaluate visual bytes (multi-frame for GIF/WebP/Video!)
-        _extra_fb = {"fallback_models": fallback_models} if fallback_models else {}
+        _extra_kw: dict[str, Any] = {}
+        if fallback_models:
+            _extra_kw["fallback_models"] = fallback_models
+        if allow_nsfw:
+            _extra_kw["allow_nsfw"] = True
         if kind == "image":
             verdict = await self.llm.check_image_safety(
-                raw, mime_type=mime, vision_model=vision_model, threshold=threshold, **_extra_fb
+                raw, mime_type=mime, vision_model=vision_model, threshold=threshold, **_extra_kw
             )
         else:
             # Video: extract up to 4 evenly spaced JPEG frames via ffmpeg and evaluate EVERY frame!
@@ -237,7 +245,7 @@ class MediaEgressGate:
                 if not dhash:
                     dhash = compute_dhash(frames[0][0])
                 results = await asyncio.gather(
-                    *(self.llm.check_image_safety(fb, mime_type=fm, vision_model=vision_model, threshold=threshold, **_extra_fb) for fb, fm in frames)
+                    *(self.llm.check_image_safety(fb, mime_type=fm, vision_model=vision_model, threshold=threshold, **_extra_kw) for fb, fm in frames)
                 )
                 unsafe_res = [r for r in results if not r.get("safe")]
                 if unsafe_res:
@@ -254,8 +262,8 @@ class MediaEgressGate:
         if verdict.get("category") not in ("safety_check_unavailable", "video_decode_failed"):
             try:
                 await self.db.save_media_safety_cache(
-                    sha256=sha,
-                    dhash=dhash,
+                    sha256=cache_sha,
+                    dhash=("" if allow_nsfw else dhash),
                     safe=bool(verdict.get("safe")),
                     category=str(verdict.get("category") or ""),
                     score=float(verdict.get("score") or 0.0),
@@ -268,13 +276,14 @@ class MediaEgressGate:
 
         if chat_id:
             try:
+                mode_tag = " [18+]" if allow_nsfw else ""
                 await self.db.log_audit(
                     "image_safety",
                     chat_id=chat_id,
                     user_id=user_id,
                     model=str(verdict.get("model") or "unknown"),
                     latency_ms=int(verdict.get("latency_ms") or 0),
-                    summary=f"{'SAFE' if verdict.get('safe') else 'BLOCKED'} cat={verdict.get('category')} p={verdict.get('score')} f={verdict.get('frames_checked',1)} {label[:70]}".strip(),
+                    summary=f"{'SAFE' if verdict.get('safe') else 'BLOCKED'}{mode_tag} cat={verdict.get('category')} p={verdict.get('score')} f={verdict.get('frames_checked',1)} {label[:70]}".strip(),
                 )
             except Exception:
                 pass
@@ -290,10 +299,11 @@ class MediaEgressGate:
         chat_id: int = 0,
         user_id: int = 0,
         label: str = "",
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
         verdict = await self.check_bytes(
             raw, mime_hint=mime_hint, vision_model=vision_model, fallback_models=fallback_models,
-            chat_id=chat_id, user_id=user_id, label=label,
+            chat_id=chat_id, user_id=user_id, label=label, allow_nsfw=allow_nsfw,
         )
         if not verdict.get("safe"):
             raise PermissionError(
