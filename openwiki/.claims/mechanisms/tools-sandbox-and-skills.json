@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:a60abc58330eebafbdfa4a86002a4960e8f0fd048520ebd458a1ff782a417842",
+  "claims": [
+    {
+      "id": "claim_5d523a9e3d644c95b92ef15c3b2824e2",
+      "statement": "ToolExecutor exposes 45 compacted tools via TOOL_SCHEMAS in slavik_bot/tool_domains/schemas.py (~23.9k chars), classifies read-only vs mutating calls (action-aware for multi-action tools), isolates parallel execution via ContextVar scratch, caches successful read-only results while invalidating on mutations, blocks duplicate mutating calls within a turn, and never caches failures.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/schemas.py#L1-L840",
+          "version": "repo-lines-v1:sha256:8595c43a66d363ed9083393b6c49c30aee2384399e28e1b7fe94c5f90168f999:eyJzZWxlY3RlZExpbmVDb3VudCI6ODQwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3OTMwYmZiYjA3Y2Y3ZTE5ZTc1ZGNjYjFhZTc2ZTdkMjAzMDlhZGI2M2Y5MzhjNDU0YjAwNGU0YmE1NmM4ZWYzIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmOTQxNmUwOWY3OGJhMzE2YzAzMjU2ODIxM2I4NTVlZTc1NmU0MTU2NWQ5MThmMDk1MTljODFmZDYyMGY0MDYwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L6113-L6305",
+          "version": "repo-lines-v1:sha256:64b607486b39081d2ff73c380c711cd239e7c049fface4742d81812651011275:eyJzZWxlY3RlZExpbmVDb3VudCI6MTkzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxZmVlNjY1YmJhMTI1NWFjMTM0ZDQ2NzMzZGJkZGQ2NTgyODI5ODQ5NWM2ZjkxZWZlMjc3OWNjNTViMzY4N2Q4IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMzNhMzcxMDkwMzRmZjA0NWM5NzJmYmQ5MzY4MTEyY2MzMjZhMmFlMmI3Zjk2ODM3NGE3MjYyYjY5YWMzNzBhIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiZGJkNDUwZTY3NGQ2NWY5NTcyNWIxOGU0Mjk5YzY0YzQ3NjU4Y2FhYTJiNWM3MDk1OTE0NDMwM2U0M2VhN2NjIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4ZGM2NzBlYjkxNTI5MGZiY2Y4NTUyOTNhMWIxYzcyYTkxMGJkMTk3Nzk5NWExMWExYzcxYjRjZDIzMjAzYTcxIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_27bec6d53e07458db599ffce63a00183",
+      "statement": "SandboxManager runs persistent per-(chat_id, is_owner) Docker containers from slavik-sandbox:v5 with --network=none, --read-only, --cap-drop=ALL, 1024MB RAM, 2.0 CPUs, 96 PIDs, 250MB workspace cap, 150s exec / 360s RPC timeouts (max 80 RPCs), draining stderr continuously while sandbox_worker.py isolates stdio JSON-RPC onto private duplicated file descriptors.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/sandbox_repl.py#L24-L39",
+          "version": "repo-lines-v1:sha256:3ad086a595d10cd19caf4b43b1c77915b75fdcdc756457c77a7da0805d45faff:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlNTA5Y2Q5NTc0NzExNDU5ZmM2OWUwODljMzA2ODI0NGVmNDQyMzkxZTA1YjkxZWY5NzM0ZmM1YTRiNGFlMzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk1NTdlOTUzYmYxMjU3YmY0MjdmZTRjYjQ3OGUxNzQxOTcwMTE4NjJlMDEzM2M2ZTI1YjIyMDM5M2ZkNjNmMGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJhNWZhMzI5NDNmNTI0MzRkMGNhYzE4MWJmNWVhYjY4OTBlMjFhMjI1M2I1Yzc5OWE3YjhlOGZjYWFkNzU5MjkifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/sandbox_repl.py#L263-L320",
+          "version": "repo-lines-v1:sha256:f68fc3959f3fc6273190d8227c6e639230e9b80058ed9e84bb888154153b4840:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5NWJmOTk5ZDY5YTI4NWZhNDI3ZGM4M2Y5YTRkMmYzMTU5OTIxMDZmNzhjOWZjYjVjNGM1YTY4NzNjMGVmZjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRiMGQxMmEyMTI2NTc1MzBlZjdlOTJiYjVhMWUwMTQ2NjJjMzg0YjM1OGQ3MzUyMWMxNmM0MzNiMTcxNGE1YzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVlZDJlYWM5YWUyM2ZjMGIzMGMxMGRkYmZhMTFmOWQ2Njk3YWU4OTZjODI5ZDQyNzkyZTllZmY0YzFkYjY2NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFmZGI4MDA1ZDc0OWJiMDk1MGI2ZWQ0ODViZTI3OGRhYTM3ZTU3MDRhNzFmOTNhN2NhZTg5YWYwMDBmZmUzZjIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/sandbox_repl.py#L78-L145",
+          "version": "repo-lines-v1:sha256:c2f354f462649945d747f357e2cf462666c014f9dd456cc6d345f002144cc10e:eyJzZWxlY3RlZExpbmVDb3VudCI6NjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMwZDc3YzZhNTM4ZTg5ZGExNTkxODk2MWNkMDg5OTM2NGY0ZGVlZWUwODQ1MTg4MjRlNDQxMTc3MzlmMjI5NDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhmZWVhNzU4NzgwMzNhNTEwNjAzYzY3M2M4YTE2Yjk0NmVmMzI2ZWI4ZTYyZjMzZjI3OWIyZTVmMzU2Y2EzODkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjODkxYzcxZTBjNDhkZmY3ZjRmMGUwZGU1NjgyODE5NzliNTM0YTkzZWVmYmYzMGFhYzVmNWVkOWQxZDU2ODQifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/sandbox_worker.py#L32-L115",
+          "version": "repo-lines-v1:sha256:8e980082f6f3bc46bcb86798c88b51dad5748d58ed309e4a83d33a3e994747a9:eyJzZWxlY3RlZExpbmVDb3VudCI6ODQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1MTBjM2I3MGMzNzEzYTk4YWQxMjgzYWVlNjI3NTU2MGJkODUzYmU4YTgxYWJjNGRkNGU5YTkyZDIxMGVkMzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNmZmM4ODg3NjU4NzJmZWFjM2Y3NGU3NDE4N2Y1ZjMwNjU1YzhmMmRjZTBmMmI4NDhlNmIyMWNjM2YyODQyNzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjljYWM0N2Q3ODQ4ZjI4N2YyNDRiMTVlMDE4ZTg4YzQ4MjA4ZGQ4MGRiNzdjODg2YmVmOWM0ZTViYjg2NWM5Y2YifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_816b65e31ad64d0fa77653f596b4fc86",
+      "statement": "SkillsForge stores reusable Python sandbox recipes as pending drafts in SQLite (created explicitly via propose_skill or automatically after complex python_repl turns), requires owner approval before writing skills/<slug>.md with path-traversal guards, and auto-suggests approved custom skills via token overlap.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/skills_forge.py#L28-L48",
+          "version": "repo-lines-v1:sha256:0f0c3a1317bd19b04257b3522697a0f722ec3b2ee16901785a6f0d24812cdbd7:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM3YzYyYmY5N2Y1MDU2YzQyMTU1YjJiYjgyOGEzYzI3MjI0ZTVkMzE5MDMzMDk1MGRlY2I1YmUxODFiMzgxNTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhZmJhMDUyN2MzOTUzYzRiNmUwZTViNTczOWJhODM2MTJmODA1M2JjZGM5NDY2NzMwMTkzY2QxZDU5MGI0MDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU4OWJhNTc4NmVkODM3N2Q5N2NhY2Q4MzdiZWQyNTc0MDE0Mjg1MGFmNzQxZjk5MWQ2YWE1MGU0NGQ2NjEzMzkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFiNjljN2UzM2I5ZjIzNTJjYmE3ZmQ1MjVkZmZhOGI1NjU1MmY5YmI0YTgwZTgxZDY2OTExMTA0ZGM2YmFhYzEifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/skills_forge.py#L82-L236",
+          "version": "repo-lines-v1:sha256:27e5f536646c98717b79fe935c163faebad092f548b89bc092dbda96a2c4bc7b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTU1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5MGViNzYzYTU4OTUwNDM2NjI3MjhiY2IyMTljMmE2ZjIzZjI2MzY1YTNjYzJlODhmYzQyNWU0NWFhZGE5NDRmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJkMzYxYThlNmY3ZmQ3NjBmN2ZiMTZiMmZhYWU5YWQ0NzRmOGY5NmZiYzMwMjFlMzIxY2QyOWMzMjBjMDRjN2I2IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkMGZlYTIzYmQzMWExNjE4ZTM2ZjVjN2E3NjY1NTZhZDI3MDNkMjExYzQ5OGM2ODQyNjZkMTk1NDMwZTUxYjM3In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_cdf17e0bf54444d78feb4dea9a49ad42",
+      "statement": "netguard.safe_get enforces 4-layer SSRF defense: static scheme/port/hostname/IP validation (blocking private, loopback, tailnet 100.64.0.0/10, NAT64, and shorthand IPv4), DNS resolution validation, IP pinning with Host and TLS SNI preservation against DNS rebinding, and per-redirect revalidation with identity encoding and streaming byte caps.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/netguard.py#L188-L250",
+          "version": "repo-lines-v1:sha256:57c2ffe2d615b84af72e66799c7bb2ce94c62cbcdea9f8bacf2ab3f9890f5168:eyJzZWxlY3RlZExpbmVDb3VudCI6NjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFjMzg4ZDAyODdjYTRjYTFjYWJhYzIzNDQzNTI1NzI4NzRhOGRmZmU0MWNkNzRkZWRkMDdlOTM0MGUyYjI1ZjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjMTE2MWYyNDVhNzhhNmJkZjIzYzk3YTk0YmRmMGY5OGRmZWEwYTRiOGE0NTRhMDNmZWM3OWY3YTlkODY5OTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRlMjg2OTE2ZmFmNTRmODk0MGVjMDQ4NjEyODIxMTZjM2YwZWIwZWJiYjdkNDhkMmRiZGVhOTlmMTQyN2MzYmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQwNzRhMTJmOGVjNDM5ZjZhYmI1ZjhjNzNjMWY5NTk3NDMyOTgyYmFhODk1YmU5ZjBmN2M5NDgyZTJlZTk3YTAifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/netguard.py#L27-L144",
+          "version": "repo-lines-v1:sha256:84321d2707d2e8fdf02fceb79b9cd79a631d41031ad65e1df2e1b0e7ae111915:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIyNjc1MDc3YWI3NjhjZmQwZmUxMDAxYmY3MjM1NDAzMDQ0YTM4Y2I0NmI2Nzg5NGRhNDdlNGQ4YmJjYTVjNGMwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI5MmQ4MTk3MzdlNGQ1YmI2ZGMxYTQ2MDRjOGRjNzgxNzA3OWYxY2M2NzZhZTUwMGVhZDM1ODA1MTI2ZmViYWM4IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIwOGFkNWM2YjkxMmRjZWQyYmZhMTE2MGMxMDMxYzQ0M2E4Njg1MWU5NzdjMTYxYTM2MWFhYzhmOTgzNTNmYmMyIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_17eb48bb3add4dbcb287c248afaca2e0",
+      "statement": "Specialized tool backends provide 4 persistent SQLite chat games (danetki, spy, quiz, progressive crop_guess), YouTube/GitHub/PDF/article link digestion, keyless public Pinterest search/board RSS extraction, and Pillow+ffmpeg GIF/WEBM Telegram video stickers (<=512px, <=2.95s, <=256KB).",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/games.py#L52-L90",
+          "version": "repo-lines-v1:sha256:e7e8ac751116665d809b71c2936d56e26f2b63c843a5b3489f3e2bfb3b882167:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhNWYzMjJhY2JiMzkzYTU1MjlhNjcxMjc1ZmE3MTMwYzc5ZDkwODNmYTlhMmMyN2QwN2RkMGRmMTY1ZmU4YjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQzZDE3MWRlNzU0MzFhMDIxYTBkOTRmYTc2ZmFiZjBkNzEzOWM4OThjMWEwYjQ0YjQzY2E2MDkwM2ZhMWI4NDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFiZWZkNTBmNzdjZWUyMDFhMDc3NWQzZTVjY2E5MWZlMWVhNjBlYjRkNTAxM2UxMjZiZTZlZTY4NTBiNDJlNzYifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/link_digest.py#L26-L90",
+          "version": "repo-lines-v1:sha256:265d23a226687895232a486ae69eb0ebbb081d4aeee03bb4d6d016586154d726:eyJzZWxlY3RlZExpbmVDb3VudCI6NjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJjYWVjMDNmMGQwOTkxYzkxMmFhMTQ2Y2ExYWRlYmFkNGI1M2Y2ZTFiZTNhY2MxNmE2ZGQ0MjRmOTc3ZDlmNzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc3MzhhNjdhY2MzOThhOTczNzA2ZmJmMWUwNDQyMGYyNTA3ZjZhZWNjZmY0N2JiMjkwOTkwZWRiNmNkMjg3NjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVmZDllNDI2MzZmZmQwYzlmZGU1ZTQwOWRiMzcxNDhjMzI3MzAxNDk3ODY4NmUxZjUyMTVlMWIzYzA4ZDRhNzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAzYmVkMmE3NGRkMDUxMzk5MjA5NjNkNGU4M2U4ZmVlNzBjMDFhYTM3ZjgyMGM0MGE4ODI2NjM3MWY0NjM1N2MifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/pinterest.py#L29-L90",
+          "version": "repo-lines-v1:sha256:125154a3648edf8956086ec488a6499e961cd40ccb0c79b6b7457591444a404b:eyJzZWxlY3RlZExpbmVDb3VudCI6NjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlYTM0Y2U5MzRlNGIzYTU2MTc4ZjI1NDkwYzE1ZmVhYTJjMDFmMGNmOTBlMDA0MThkNDllZTg1YzFlYWViOWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViNzQ4MTZjNmNkNjRlOTY3NGE5NDU3NTVhZDQ0MWYzZmZlOWE1NzA2MWYzOTFhNzgwNDQwY2RmYzYxYTM0YzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVhMDg5ZTEzYjBjOTM5Mzg0ZGZlMWExYzlmODUyNGI3ZWVmMGQxMzkyYmRiM2M1NjlkYmYxYjE3MzBiNTgyODIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI5OWMzOWNiYTZiNDZjM2RhZmNkOGI0MTQ4OTVlN2JkOGMzNDE5YTlhM2FjYjk1MzM3YzQzZDBkNzJhNjY2MGMifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/video_meme.py#L20-L55",
+          "version": "repo-lines-v1:sha256:a55298bf25ad0858ee4c75451adbbe05d87a20dd1634b4da747e003e8d218f59:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyYWJlMWQ4ZDZlZWQ1NmRiNTdkMGVmM2I0NjZkMzQyNmU0YTA1YTIzNWRhYjUwNWFmYjVmNDY3OGI1OGNkMmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFlNWRiODViNWMzY2Q5MmQwMGY3ZjlmN2FkNjczNWU5ZWQ0ZGRiNTEyYTkwYzMxODM2NjA5Y2Q3ZGI4YTdiZjYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJlNTdhMjlmZjJiMjI2NTNhNTAwZWJlZGFlYzM1YWVkZTljYzZmZDNkMTg1YjJiMTA2NzdjZmMyYmI2NmY2ZjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjczZTZlNmFhOGY0YThiZDI2Y2FkM2FkM2MwMDI0MjU3M2JmZGFiZGI2N2Y5NjRmMWFhNzJkYzI3MGYyYjcwZjkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_226c5356be3046a292c495664b4b368b",
+      "statement": "Modular tool domains provide zero-RPC SQLite chat_analytics (chat overview, user profile, reply graph, rhythm, word-boundary term counts available even when sandbox_owner_only=1) and memory_agency handlers (recall, memory_open, remember, memory_change with merge/resolve_loop, forget_me), while _fetch_tg_history combines SQLite-first reads with delta backfill for older gaps and chat_inspect_image resolves explicit or vault media_id values.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/analytics.py#L40-L438",
+          "version": "repo-lines-v1:sha256:601035915ee4781143e62ed66570a77367bcde99e885972fb4994061103b3cef:eyJzZWxlY3RlZExpbmVDb3VudCI6Mzk5LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxNThkYzRhYjI3ZmM0YjE3YjM2NDc5YjBlNmIzNDA1YmI0NmUxNWU3YmJlM2I1ZDI0MDA2MzI5MDAxODcwMGVlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3YWIxYTFjMmNhYzVkOTViYmE4NWIzZGNhOGQ2OWJlNjlkZDFiMmMwMTExM2NkM2JjYWZmMmRjODAyZjM1YTdjIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJhZTdjN2M2OWM5ODExMTNkMTM0Zjc2YjVlYmUxMDgyOTAwOGFmZmFhZTYwZGE5ZDQ4MDY2MmQzYmE4MTViM2U1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/memory_agency.py#L28-L265",
+          "version": "repo-lines-v1:sha256:32dcbb817132cc1e60433663bdc3f408516501458e6af1b39238fce60d72b7b2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjM4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkOGJjNzUyYjljMmJhODczMGVhYTk2YWFjOTk2NTdiZmY0ZDE4YTdmNDkyMTVmMWE0ODNkNDJjMmEzZTY2ZDJlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODk2MDBhNzNkMmUwMmYzNTJiOTBmZWYxZDhkNjM4MTFiYTRhOGVlMGMxYmVhYTdhZTQ2NThmMzZhYTJlMTk4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJmMzY3YzhhODlmNjRmMGQwMjkzM2Q5MGI4MTlkMWY5OThiMzhkMzIxMTBjMGUxNjI1ZTk4YjAxYzRlMzFhZGY1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L2705-L2825",
+          "version": "repo-lines-v1:sha256:ced838cb0753bc7fbe10644af28fb491c804268510c68b4f028e0ef5c72087fd:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4ZDA1ZjYyODMxODhmZmZkNmFjM2RmM2ZmYTk2NTI3MDAwOWIyYTMyNGFiOWE0YTU4YTAzNjIwZjVkMDVjYjdiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4ZjJlMzM0NmNmMzcyY2U2ODdhOGJkMjA2MjA5YTU1Nzc1OTYxNWQwMWY4MmViNDlmOTRhMzVjM2U4ZTc2ODI5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIyZmZjMjI3Zjc5N2Y4OTI5ZWI0MTA3MjI3OTg5NGM4MzAyMGUwY2JhYjU0YzI1OTMxNmIzMDIyZjMxYjk1ZmQyIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4ZTdkNjM3NzViMjAxYTk2MTMyZTE0ZWZlODUwZmMwYmQ5NzM2Zjk0ODBiNGIzOTY0NTI3MmI3ODdjMWY3MDZlIn0"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-03T11:11:35.314Z"
+  }
+}

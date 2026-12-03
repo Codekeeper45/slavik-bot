@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:6a282554be5b87309087d75bcf50ad4990eac3560382edca030b9c0ddec1d8cb",
+  "claims": [
+    {
+      "id": "claim_2b3a222f35484f9ea2f4f20e3bb7c697",
+      "statement": "Slavik Control Panel is a single-operator Russian web surface for Owner (@owner) served directly by FastAPI without a frontend bundler over Tailscale, offering Light Paper and Dark Graphite modes, 2-column folder-tab chat cubes, editable tier multipliers, and unified Memory 3.0 views at / (with /panel redirecting to /#mem_workbench).",
+      "evidence": [
+        {
+          "resource": "repo://DESIGN.md#L121-L152",
+          "version": "repo-lines-v1:sha256:10af3126f155238a832aa1549bfd0c7b70c53b0509ba9d145f61024377b66b8b:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxMzNiYjY0ZDViYjk4NzRlYmY5N2NiZDZiYWM2Mjc0OTU2ZGUyNzNmZDE4Y2Y2OTdmZjBlMDcwMjhkOTI2OTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBmYzk3MTA1YzhjMGJlMjU1NDRlYjJlMjlmOTJjNzg2OGJhZjYyOTMwNGEzNTJkNThkZTNmNGVkYmUxYTNhNzMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFlN2QyZDIxOGExZjA4NDM3ZDliNTQzOWY4OWQzMmI3ZDdlMDgzNTUxZmI0YzY0YTQ4MDg2MDQ5ODdiYTdmODciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRmNjRkMmM5M2JiMzI4Y2U5ODBhMTkxYTlmNzJhNzU3Y2U1MzE5Njg0NDc2ZjQxMjlhYmFkNTQ3MjJjMmQ1MjkifQ"
+        },
+        {
+          "resource": "repo://PRODUCT.md#L11-L50",
+          "version": "repo-lines-v1:sha256:f5a41394ea188aaeae754aa153dc388908e0fa5733b10691e4545f956866be3f:eyJzZWxlY3RlZExpbmVDb3VudCI6NDAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVmYzY0MjA3MWVkNjc2MGE3MGY1ZGZiZWUwZGQyMWNjN2RkYzgzMTgxMGNhZjQ4ZGRiYTFkZmI2NGVlN2ZiMDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYzQ5NTkwYmMxYWJlZjJjNTIxNmE4NDgyYWU3ZTAwYWViZGUxNGNmOWRkNDA2ZWQ3ODNmNTgyNjFkNzViMGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYzN2IzNjk4YTgyYmU0YjM2NTQ1NWIxOWMxM2Q3MjMyNjYwOWIzOGU1NzdlNzY4MTg1OTc3NGJlYTZiYWEwMzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_55e81613da1b4480b740f3304ddd3db7",
+      "statement": "Slavik Bot exposes six roleplay personas bound to Fish Audio voices and a comprehensive slash/dot command suite (/слгайд, /слрежим, /слигра, /слстикер, /слсет, /слпак, /слпин, /сларт, /слсбор, /слнапомни, /слскажи, /слпамять, /слзабудь, /слтариф, admin commands).",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/commands.py#L52-L104",
+          "version": "repo-lines-v1:sha256:9552842c00e5483abb81a4b81e3ade5e15173bec0f605fbb49cfc457da8c2a6b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNhNDZmNzZkZWZiYTk4NjgwNjJjNmRjMTQyOTNlYTQyNjEwM2E5NjQyMzVlOTI0YjU2ODNjZmNiOTA0NTJjMWIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/persona.py#L74-L147",
+          "version": "repo-lines-v1:sha256:dea1a1fd9d63b6a48fb415d87c7b3f9ca1ede6937c9a4bdaf15907cb76b601f0:eyJzZWxlY3RlZExpbmVDb3VudCI6NzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyODA1ZjEyZTc3M2YwYjExNzA5NjQ5NDA4YzQxNTc0OWVkYjI3ODE3MmNkYzJjMWRjNDhlZDhlNzJiZGI0YzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5NDE2ZTA5Zjc4YmEzMTZjMDMyNTY4MjEzYjg1NWVlNzU2ZTQxNTY1ZDkxOGYwOTUxOWM4MWZkNjIwZjQwNjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxN2IwMTI3MGYxNjlhN2M2ZTZmN2YxNjk4MDU1ZjkyMDhkNGIwY2IzZDAwNDkwZWI3MWYyMWNkNGRmZTg1ODMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI2OWQ4OGI1OTdjMDVjZWIyNDI1ZjM0ZjdiNzdlNWE1MTRlZjU1YTcwOWNmNjIzOWQzZjlmOGVjNzJmZTVmZTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8cf68fec05dd4f3aaf3cbfa580ea35b6",
+      "statement": "Per-chat configuration exposes combinable reply triggers (allow_mentions, allow_spontaneous, allow_context_ai with threshold and cooldown), strict hard limits, NSFW toggles, and sandbox access controls, while Memory 3.0 defaults to mode='pro' with graph and local dense disabled unless opted into ultra/policy overrides.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L46-L71",
+          "version": "repo-lines-v1:sha256:8fbf8f290f172a34ddabcfaa16b05b796e986fcae2d7ee86faa38457a91f2c1b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNlMjYyMmYwM2NhOTY3ZTMwODA3YTczODYyYjhiMTM2Yzc0OTBiNjEzMGUyNjA5MzU3YzAyYzhiZTAwZjBmNzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkzNGNlOWU0M2I0ZThjYmVmODRiMDg1ZmM4OTU1MjcyOTk0ZDM0YjAyNjFiYjBiNjAxZDNjMDc2YTMyYjgxNzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlMjBhOWU0ZDNiZTA1MDU1ZTBiYjc1ZDU2OWIxNjc5YTc1NWI4N2Y4YmRmOGVmNjYwZmNhNzkzMTkwZmJhMmIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L30-L77",
+          "version": "repo-lines-v1:sha256:86d132057bba98f6dda2d5925b55215320f4230c1074813a33ecd21ffe984b07:eyJzZWxlY3RlZExpbmVDb3VudCI6NDgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5MWEyMGU0MWFjMGVmODNkNDkxMjgyOTg1MTFiZGM5ZDk0YTVkM2I3ZWY0MTIwM2NiNGFkYmJkNTQ2NzZhMzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIzZmM4OTQwZmEwZDgwNWMxYzY1OTA2NWQ0ZGIxYzk3M2VkNzY3NzY1YzExODNlY2IzZDYxYTU3NmU3ZjNlNGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI0YTlhYmUzNGY3MDU3MjdiNmVkNTlkNTkzZGU1ZTZkZTk4MDMxMjYyNjUzYWQyNDE4OTdlZDgxMTA1MjZkZmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ef332a6cd446419989f56ab65ff17a21",
+      "statement": "USER_HELP_TEXT and ADMIN_HELP_TEXT in commands.py reflect current defaults (Fish Audio + Gemini TTS and Slavik Control Panel) without legacy v3.0 / Gemini 3.8 / Meta Astryx branding.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/commands.py#L52-L104",
+          "version": "repo-lines-v1:sha256:9552842c00e5483abb81a4b81e3ade5e15173bec0f605fbb49cfc457da8c2a6b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNhNDZmNzZkZWZiYTk4NjgwNjJjNmRjMTQyOTNlYTQyNjEwM2E5NjQyMzVlOTI0YjU2ODNjZmNiOTA0NTJjMWIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/config.py#L54-L60",
+          "version": "repo-lines-v1:sha256:88a382907ef9d556a2c2745945f608445aa2de6e35e87fb85457627113494837:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzAzYTI1OGQ0YWVlODE1NTZjZTFiNWVlYTkxNWExNTg3N2RmMmY0YWU4NmI3NWNlNGVkNTliMTllMTU3Y2RmNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDdjNGFhMzViYzNiNjlhOTRlMGJiMDA0YmM4MjMzMTI4OWZlMmRkZmRhMzQxYzI4OGUyNTg4MGQ0YWVkMTBiNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzAxY2Y2NDdiNzlkOGUzZTdjODJkZTU0M2Q4NDM3NDhiMDY1ZWYxMGJlZmNkNzE2NTE3YjVkNGIwYmNhYmJkOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZmNlMDE0ZTRiYzdiM2MyYjIyNGE5NDY5YWU0ZWNlMjc4Mzk1YzBiMDgyNTM4NzdiYmVhYzZlM2Q4OWRlNGJhNyJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-02T17:49:30.625Z"
+  }
+}

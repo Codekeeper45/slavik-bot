@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS memory_items (
 
 CREATE INDEX IF NOT EXISTS idx_mem_items_scope_fam_status
     ON memory_items(scope_chat_id, family, status, authored_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_items_scope_status_fam
+    ON memory_items(scope_chat_id, status, family, superseded_by_id);
 CREATE INDEX IF NOT EXISTS idx_mem_items_subject
     ON memory_items(scope_chat_id, subject_user_id, status);
 CREATE INDEX IF NOT EXISTS idx_mem_items_series
@@ -112,6 +114,7 @@ CREATE TABLE IF NOT EXISTS memory_item_people (
     PRIMARY KEY (item_version_id, user_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_people_uid ON memory_item_people(user_id, item_version_id);
+CREATE INDEX IF NOT EXISTS idx_mem_people_item_uid ON memory_item_people(item_version_id, user_id);
 
 -- Chat-scoped entity aliases
 CREATE TABLE IF NOT EXISTS entity_aliases (

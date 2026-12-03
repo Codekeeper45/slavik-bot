@@ -1,0 +1,198 @@
+---
+type: "Справочник"
+title: "База данных SQLite, миграции и управление состоянием"
+description: "Уровень 4: полная модель данных slavik.db (50 таблиц и FTS5-индексов из db.py и memory_engine/schema.py), ER-диаграмма, механизм автомиграций MIGRATIONS, иерархия блокировок _vec_lock/_write_lock, политика очистки prune_old_records и хранение на диске."
+tags:
+  - reference
+  - database
+  - sqlite
+  - migrations
+  - state-management
+  - fts5
+verified:
+  - by: openwiki/0.9.0
+    at: 2026-12-03T11:11:35.314Z
+sources:
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
+  - id: openwiki-source-6737f2fd205ac68413a78e92
+    resource: repo://slavik_bot/memory_engine/engine.py
+  - id: openwiki-source-5663e8e12a27a81f1d3e77c6
+    resource: repo://slavik_bot/memory_engine/schema.py
+  - id: openwiki-source-19974d201beaa2d963c6e1d7
+    resource: repo://slavik_bot/telemetry.py
+generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+---
+
+# База данных SQLite, миграции и управление состоянием
+
+> **Аналогия:** вся долговременная память, настройки, квоты, медиа-индекс и телеметрия Slavik Bot живут в одном файле `data/slavik.db` в режиме `WAL` (Write-Ahead Logging) — как единый защищённый журнал-реестр с отдельным окошком для быстрых чтений и очередью с одним окном для записей (`_write_lock`). Рядом на диске лежат только тяжёлые файлы: бинарники Медиа-сейфа, сжатые JSONL-архивы событий, дневная повестка и рабочие каталоги Docker-песочницы.
+
+---
+
+## Общая конфигурация SQLite (`slavik_bot/db.py:80-86, 614-625`)
+
+При подключении `Database.connect()` настраивает соединение:
+- `PRAGMA journal_mode = WAL` (одновременное чтение без блокировки записи)
+- `PRAGMA busy_timeout = 10000` (и `5000` в `SCHEMA_SQL`)
+- `PRAGMA synchronous = NORMAL`, `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -8000` (~8 МБ)
+- **Unicode `lower()` UDF (`db.py:619`):** встроенный `LOWER()` в SQLite не умеет в кириллицу — при открытии соединения (и в собственном WAL-соединении `MemoryEngine._own_conn`) регистрируется Python-функция `lower(s)` для корректного поиска по русским именам и тегам.
+
+---
+
+## Ключевая ER-диаграмма ядра `slavik.db`
+
+```mermaid
+erDiagram
+    CHATS ||--o{ MESSAGES : "хранит историю"
+    CHATS ||--o| CHAT_SUMMARIES : "сжатое саммари"
+    CHATS ||--o{ SUBSCRIPTIONS : "тарифы участников"
+    CHATS ||--o{ USAGE_DAILY : "суточные счётчики"
+    CHATS ||--o{ CHAT_BUDGET_DAILY : "дневной бюджет"
+    CHATS ||--o{ MEMORY_ITEMS : "scope_chat_id"
+    CHATS ||--o| MEMORY_SNAPSHOTS : "кэш-снимок мира"
+    CHATS ||--o{ VEC_INDEX : "768d векторы"
+    CHATS ||--o{ TURN_TRACES : "трейсы ходов"
+    CHATS ||--o{ MODEL_USAGE_LOG : "расходы моделей"
+    CHATS ||--o{ CHAT_FEDERATION_LINKS : "федерация Eq.5"
+
+    MEMORY_ITEMS ||--o{ MEMORY_EVIDENCE : "доказательства L0"
+    MEMORY_ITEMS ||--o{ MEMORY_ITEM_PEOPLE : "связанные люди"
+    MEMORY_ITEMS ||--o| SITUATION_DETAILS : "нагрев Eq.3"
+    MEMORY_ITEMS ||--o| PORTRAIT_DETAILS : "вектор отношений"
+    MEMORY_ITEMS ||--o{ MEMORY_EDGES : "граф Eq.2"
+    MEMORY_ITEMS ||--o{ MEMORY_VERIFIED_USES : "реальные использования"
+
+    VEC_INDEX ||--|| VEC_FTS : "синхронный rowid FTS5"
+    EVAL_RUNS ||--o{ EVAL_CASE_RESULTS : "сценарии экзамена"
+    TURN_TRACES ||--o{ DECISION_LOG : "turn_id"
+    TURN_TRACES ||--o{ CHAT_FEEDBACK : "turn_id"
+```
+
+---
+
+## Логические группы таблиц (`47` таблиц + `3` виртуальных индекса FTS5)
+
+Схема разделена на два файла: базовую схему `SCHEMA_SQL` (`slavik_bot/db.py:80-529`) и схему Памяти 3.0 / RefEngine `MEMORY3_DDL` (`slavik_bot/memory_engine/schema.py:12-331`):
+
+### 1. Конфигурация, чаты и сообщения (`db.py`)
+| Таблица | Назначение |
+| :--- | :--- |
+| `settings` | Глобальные KV-настройки рантайма (`chat_model`, `aux_model`, `tier_specs_json`, `pricing_config_json`, пороги ИИ-Оценщика, шортнеймы стикерпаков). |
+| `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`). |
+| `messages` | Локальный архив сообщений Telegram (до `max_stored_msgs_per_chat = 25000` на чат, поддержка `thread_id` форумов; индексы по `(chat_id, ts)`, `(chat_id, msg_id)`, `(chat_id, thread_id, ts)`, `(chat_id, sender_id, ts)`, `(chat_id, media_type, ts)`). |
+| `chat_summaries` | Сжатая память чата (`rolling_summary`), `last_summarized_msg_id` и `daily_pulse` / `pulse_date`. |
+| `personas`, `lore` | Пресеты персон (6 встроенных + кастомные с `voice_id`/`tts_provider`) и база локального лора комьюнити. |
+| `ignored_users`, `agenda_items` | Чёрный список по `user_id`/`username` и напоминания (`ping_at`, `recurrence`, `thread_id`). |
+| `game_sessions`, `game_scores`, `skill_drafts` | Активные партии 4 игр чата, лидерборды и черновики Skills Forge на модерацию. |
+
+### 2. Квоты и лимиты (`db.py`)
+| Таблица | Назначение |
+| :--- | :--- |
+| `subscriptions` | Тарифные планы участников (`tier`, `expires_at`, `bonus_msg`, `bonus_art`) по `(chat_id, user_id)`. |
+| `usage_daily` | Суточные счётчики `msg_used`, `art_used` и одноразовые флаги предупреждений `warned_msg`, `warned_art`. |
+| `usage_window` | Скользящее окно событий для 5-часового лимита (чистится старше 48 часов). |
+| `chat_budget_daily` | Суточный общий бюджет чата (`msg_used`, `art_used`, `extra_msg`, `extra_art`, `last_art_ts`, `warned_chat`). |
+
+### 3. Медиа, стикеры, векторный поиск и RefEngine (`db.py` + `schema.py`)
+| Таблица | Назначение |
+| :--- | :--- |
+| `stickers`, `media_vault` | Каталог сохранённых стикеров (`InputDocument`) и Медиа-сейф чата (`file_path`, `dhash`, `source_kind` manual vs generated, `vision_desc`). |
+| `media_safety_cache` | Персистентный кэш `MediaEgressGate` по `sha256` и 64-битному `dhash` (для статических фото). |
+| `vec_index` + `vec_fts` (FTS5) | Гибридный индекс `HybridVectorMemory`: 768d `float16` BLOB-векторы (`gemini-embedding-2`) по `kind` (`msg`, `memory_item`, `vault`) с синхронным `vec_fts.rowid == vec_index.id` (`_sync_vec_fts_rowids`). |
+| `visual_entities`, `media_ocr_index`, `media_ocr_fts` (FTS5) | Реестр визуальных сущностей RefEngine 2.0 (`community_oc`/`public_canon`/`real_person`) и раздельный поиск по `caption_text` / `ocr_text` / `visual_desc`. |
+| `artifact_versions` | Версионирование графиков/файлов из `python_repl` с рецептом кода для точечных правок. |
+
+### 4. Память 3.0, граф, федерация и приватность (`memory_engine/schema.py`)
+| Таблица | Назначение |
+| :--- | :--- |
+| `memory_items` + `memory_fts_v3` (FTS5) | Версионированное каноническое хранилище L1/L2/L3/experience с уникальным активным слотом `idx_mem_items_active_slot`, композитным индексом ускорения System 1 `idx_mem_items_scope_status_fam` (`schema.py:71`) и индексированным по `scope` FTS5. |
+| `memory_evidence`, `memory_derivations`, `memory_item_people`, `entity_aliases` | Двунаправленный журнал доказательств L0, происхождение L1↔L2↔L3, привязка всех упомянутых людей с композитным индексом `idx_mem_people_item_uid` (`schema.py:117`) и алиасы участников. |
+| `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
+| `memory_epochs`, `memory_erasure_fences` | Монотонные эпохи `(chat_id, user_id)` и нестираемые барьеры GDPR `forget_user`. |
+| `memory_policy`, `memory_snapshots`, `memory_jobs`, `memory_verified_uses`, `memory_null_calibrations` | Наследуемая политика чата (`legacy`/`lite`/`pro`/`ultra`), кэш-стабильные снимки мира, очередь System 2, журнал реальных использований и калибровка «нулевых» максимумов Eq. 1. |
+| `chat_federation_links`, `chat_window_state` | Связи кросс-чат федерации Eq. 5 (`chat_a < chat_b`, `auto`/`linked`/`blocked`) и монотонный якорь `anchor_msg_id` скользящего окна диалога. |
+
+### 5. Наблюдаемость, биллинг, экзамены и ИИ-Оценщик (`db.py`)
+| Таблица | Назначение |
+| :--- | :--- |
+| `audit_log` | Операционный аудит-лог (безопасность медиа, события системы). |
+| `turn_traces` | Пошаговые трейсы ходов (`steps_json` сериализуется структурно через `_serialize_steps_json` в `db.py:602` без обрезки JSON, токены, кэш, `reasoning_tokens`, `recall_ms`/`llm_ms`/`tools_ms`, `cost_usd`/`cost_rub`, `flags_json`, `anomaly_score`, `efficiency_json`, `bot_version`). |
+| `decision_log`, `chat_feedback` | Полный журнал решений `Decision-1` (с `input_state`) и обратная связь чата (реакции, реплаи, `[SILENT]`, самоудаления). |
+| `model_usage_log` | Универсальный биллинг каждого вызова LLM/Decision/Embeddings/Art (`cost_usd`, `cost_rub`, `subsystem`, `bot_version`). |
+| `benchmark_snapshots` | Исторические часовые, стартовые и постревью снапшоты `Slavik Index` для графика трендов. |
+| `eval_runs`, `eval_case_results`, `ai_reviews` | Результаты прогонов «Экзамена Славика» и вердикты ИИ-Оценщика (Antigravity) с `from_trace_id..to_trace_id` watermark. |
+
+---
+
+## Автоматические миграции (`MIGRATIONS` в `db.py:531-600, 654-688`)
+
+Вместо внешнего Alembic используется лёгкий идемпотентный механизм при каждом запуске `Database.connect()`:
+1. `executescript(SCHEMA_SQL)` создаёт отсутствующие таблицы и индексы (`CREATE TABLE IF NOT EXISTS`).
+2. `_apply_migrations()` проходит по списку из **67 кортежей** `(table, column, ddl)`, проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`.
+3. `_sync_vec_fts_rowids()` внутри `SAVEPOINT fts_sync` гарантирует 1-в-1 соответствие `vec_fts.rowid == vec_index.id` (и перестраивает FTS5 при расхождении счётчиков).
+
+---
+
+## Блокировки, конкурентность и политика очистки
+
+### Иерархия блокировок (критично против дедлоков!)
+В процессе действуют три уровня синхронизации вокруг БД:
+1. **`Database._vec_lock`** — сериализует операции с `vec_index` + `vec_fts`.
+2. **`Database._write_lock`** — сериализует все транзакции записи в `slavik.db` (как через `db.conn`, так и через выделенное WAL-соединение `MemoryEngine._own_conn`).
+3. **Строгий порядок захвата:** везде в `db.py` (`save_message`, `update_message_text`, `delete_messages_by_ids`, `rotate_chat_auto_gallery`, `delete_media_item`, `upsert_vec_item`) и `vector_memory.py:124-125` сначала берётся **`_vec_lock`**, и только внутри него — **`_write_lock`**. Все runtime-методы записи `Database` (включая `set_setting`, `upsert_chat`, `update_chat`, квоты, атомарный `adjust_user_bonus`, стикеры, лор, `media_vault`, игнор, напоминания, персоны, `log_audit`, `save_media_safety_cache`, игры и черновики скиллов) выполняются под `self._write_lock`. Нарушение порядка `_vec_lock → _write_lock` или рекурсивный повторный захват `asyncio.Lock` вызывает дедлок event loop!
+
+### Почасовая очистка `prune_old_records()` (`db.py:2045-2085`)
+Вызывается каждый час из `main.py` (`maintenance_loop`), чтобы `slavik.db` не разрасталась бесконечно:
+
+| Таблица | Политика удержания |
+| :--- | :--- |
+| `usage_window` | Последние **48 часов** |
+| `agenda_items` (завершённые) | Последние **30 дней** (активные `pending` не трогаются) |
+| `audit_log`, `turn_traces` | Последние **5 000** записей |
+| `decision_log`, `chat_feedback` | Последние **20 000** записей |
+| `model_usage_log` | Последние **50 000** записей |
+| `benchmark_snapshots` | Последние **3 000** записей |
+| `eval_runs` (+ каскадно `eval_case_results`) | Последние **200** прогонов |
+| `messages` | До `max_stored_msgs_per_chat = 25 000` на чат (обрезка при записи) |
+
+### Вне-БД состояние на диске (`data/`) и в RAM
+- **Диск:** `data/slavik.session` (Telethon), `data/logs/slavik_events.jsonl` + до 10 `.gz` архивов (до 25 МБ каждый), `data/media_vault/` (сохранённые фото/стикеры/арты), `data/daily_life/YYYY-MM-DD.json` (повестка дня `LivingEngine`), `data/sandbox/chat_<id>[_owner]/` (рабочие директории Docker), `data/cache/` (кэш стикерпаков `RefEngine`).
+- **RAM (сбрасывается при рестарте):** кольцевой буфер телеметрии (`1 500` событий), `_own_msgs` в `AntiBanSender` (`5 000` ID), `_img_safety_cache` (`512` вердиктов), кэш `FishVoiceCatalog` (`256` запросов, TTL 180с), `_user_inflight` и `_chat_locks`, матрицы `LocalStaticDenseIndex`, а также RAM-кэши System 1 в `MemoryEngine` (`_eligible_cache` с инвалидацией по `_corpus_revs`/`_fence_rev` и `_null_cache` для больших корпусов `>= 60` записей — удерживают recall `< 50 мс`).
+
+---
+
+## Последствия изменений схемы БД и миграций
+
+> [!WARNING]
+> 1. **Только аддитивные миграции:** добавляя колонку в `SCHEMA_SQL`, **обязательно** добавляй её же в `MIGRATIONS`, иначе на существующей продовой `data/slavik.db` на Кубике новая колонка не появится и запросы упадут с `no such column`.
+> 2. **Операция `update_chat()` (`db.py:751-785`):** список `allowed` в `update_chat()` фильтрует поля белым списком — новая колонка в таблице `chats` не будет сохраняться из Web Panel, пока её не добавить одновременно в `SCHEMA_SQL`, `MIGRATIONS`, `update_chat.allowed` и `ChatUpdateReq` в `web_panel.py`.
+> 3. **GDPR `forget_user()`:** любая новая таблица с персональными данными или телеметрией по `user_id` должна очищаться внутри `MemoryEngine.forget_user()`, иначе упадёт сценарий #5 «Экзамена Славика».
+> 4. **Бэкап перед опасными изменениями:** для горячего бэкапа WAL-базы используй встроенный `MemoryEngine.verified_online_backup(dest_dir)` (через SQLite online backup API), а не простое копирование файла во время записи.
+
+---
+
+## Связи с другими подсистемами
+
+- [Глобальная архитектура и карта подсистем](../architecture/system-map.md)
+- [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md)
+- [Телеметрия, биллинг моделей, «Экзамен Славика» и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md)
+- [Веб-панель и API](./web-panel-and-api.md)
+- [Техдолг, риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md)
+
+---
+
+## Подтверждённые факты, наблюдения и рекомендации
+
+### Подтверждённые факты
+- В `slavik.db` определено 47 обычных таблиц и 3 виртуальные таблицы FTS5 (`vec_fts`, `memory_fts_v3`, `media_ocr_fts`).
+- `Database._apply_migrations()` автоматически применяет 67 инкрементальных добавлений колонок и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
+- `Database.prune_old_records()` ограничивает рост 10 журнальных таблиц ежечасно.
+- 100% runtime-методов записи `Database` сериализуются через `self._write_lock` (без рекурсивного повторного входа), `adjust_user_bonus()` обновляет бонусы атомарным `INSERT ... ON CONFLICT DO UPDATE`, а `rotate_chat_auto_gallery()` и `delete_media_item()` удаляют записи `media_vault` и `vec_index`/`vec_fts` атомарно под `_vec_lock → _write_lock`.
+
+### Наблюдения и техдолг
+- `slavik_bot/db.py` насчитывает **4 006 строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры и всю аналитику телеметрии v8.8–v9.0 (включая расширенный `get_local_messages_range` с `sender_id` и `allow_partial=True` для `chat_analytics` и Delta Backfill).
+
+### Рекомендации
+- При добавлении нового поля в таблицу `chats` всегда проверять 4 точки синхронизации: `SCHEMA_SQL`, `MIGRATIONS`, `Database.update_chat().allowed` и `ChatUpdateReq` в `web_panel.py`.
+- Перед ручной правкой `data/slavik.db` на Кубике всегда делать онлайн-снимок через `MemoryEngine.verified_online_backup()` или кнопку бэкапа в панели.

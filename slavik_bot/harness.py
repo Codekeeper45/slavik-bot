@@ -73,6 +73,7 @@ class TurnLedger:
     turn_id: str = ""
     outcomes: list[ToolOutcome] = field(default_factory=list)
     read_refs: set[str] = field(default_factory=set)
+    prompt_shown_refs: set[str] = field(default_factory=set)
     written_refs: set[str] = field(default_factory=set)
     sent_media_ids: list[int] = field(default_factory=list)
     sent_text_ids: list[int] = field(default_factory=list)
@@ -147,14 +148,22 @@ class BeforeToolRegistry:
 def read_before_write_memory_hook(
     tool_name: str, args: dict[str, Any], ledger: TurnLedger
 ) -> Optional[str]:
-    """Require reading a memory item (or supplying explicit expected_version) before superseding it."""
+    """Require reading a memory item (via memory_open, shown in prompt context, or explicit expected_version)
+    before superseding or merging it."""
     if tool_name != "memory_change":
         return None
     op = str(args.get("op") or "").strip().lower()
     ref = str(args.get("ref") or "").strip()
-    if op == "supersede" and ref:
+    if op in ("supersede", "merge") and ref:
         has_ver = bool(args.get("expected_version"))
-        if not has_ver and ref not in ledger.read_refs and f"mem:{ref}" not in ledger.read_refs:
+        if has_ver:
+            return None
+        num_digits = "".join(ch for ch in ref if ch.isdigit())
+        candidates = {ref, f"mem:{ref}"}
+        if num_digits:
+            candidates.update({num_digits, f"M-{num_digits}", f"O-{num_digits}", f"P-{num_digits}", f"#{num_digits}"})
+        known = ledger.read_refs | ledger.prompt_shown_refs
+        if not (candidates & known):
             return (
                 f"ОТКАЗ (Read-Before-Write): сначала прочитай текущую версию `{ref}` через "
                 f"`memory_open(ref='{ref}', view='versions')` или передай явный `expected_version`."

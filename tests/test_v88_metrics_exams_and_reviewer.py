@@ -349,7 +349,7 @@ async def test_panel_v88_usage_snapshots_exams_and_antigravity_reviewer_loop(tmp
             r_e1 = client.post("/api/v2/telemetry/evals/run", headers=hdrs, json={"mode": "deterministic"})
             assert r_e1.status_code == 200
             run1 = r_e1.json()["run"]
-            assert run1["passed_cases"] == run1["total_cases"] == 14
+            assert run1["passed_cases"] == run1["total_cases"] == 16
             assert run1["overall_score"] == 100.0
 
             r_e2 = client.post("/api/v2/telemetry/evals/run", headers=hdrs, json={"mode": "deterministic"})
@@ -362,7 +362,7 @@ async def test_panel_v88_usage_snapshots_exams_and_antigravity_reviewer_loop(tmp
 
             r_ed = client.get(f"/api/v2/telemetry/evals/{run1['id']}", headers=hdrs)
             assert r_ed.status_code == 200
-            assert len(r_ed.json()["cases"]) == 14
+            assert len(r_ed.json()["cases"]) == 16
 
         await llm.close()
     finally:
@@ -383,7 +383,7 @@ def test_cli_ai_review_and_exam_scripts(tmp_path):
     )
     assert p_exam.returncode == 0, p_exam.stderr
     exam_out = json.loads(p_exam.stdout)
-    assert exam_out["passed_cases"] == exam_out["total_cases"] == 14
+    assert exam_out["passed_cases"] == exam_out["total_cases"] == 16
     assert exam_out["id"] >= 1
 
     # 2. Run ai_review_cli.py status + pack + submit via stdin

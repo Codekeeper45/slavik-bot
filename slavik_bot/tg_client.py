@@ -143,6 +143,36 @@ def _in_active_hours(spec: str) -> bool:
         return True
 
 
+_FB_NEG_RE = re.compile(
+    r"(?:\bзаткнись\b|\bотстань\b|\bотъебись\b|\bотвали\b|\bиди\s+нахуй\b|\bпош[её]л\s+нахуй\b|\bзаебал\w*\b|\bзадолбал\w*\b"
+    r"|\bне\s+пизди\b|\bнапиздел\w*\b|\bпиздишь\b|\bне\s+пиши\b|\bбесишь\b|\bхватит\s+врать\b|\bвр[её]шь\b"
+    r"|\bбред\s+нес[её]шь\b|\bнес[её]шь\s+чушь\b|\bтупишь\b|\bглючишь\b|\bсломался\b|\bсдох\b|\bдостал\w*\b)",
+    re.I,
+)
+_FB_FUNNY_RE = re.compile(
+    r"(?:аха+х+|хаха+|хпха+|ржу|орнул|угар|😂|🤣|😁|💀)",
+    re.I,
+)
+_FB_POS_RE = re.compile(
+    r"(?:\bшедевр\b|\bреально\s+умный\b|\bлучшее\b|\bкрасав\w*\b|\bспасиб\w*\b|\bспс\b|\bимба\b|\bкайф\b|\bмне\s+нравится\b|🔥|❤|👍)",
+    re.I,
+)
+
+
+def _classify_feedback_sentiment(text: str, default: str = "engaged") -> str:
+    """Observability-only text sentiment for chat_feedback (never restricts bot replies!)."""
+    s = (text or "").strip()
+    if not s:
+        return default
+    if _FB_NEG_RE.search(s):
+        return "negative"
+    if _FB_POS_RE.search(s):
+        return "positive"
+    if _FB_FUNNY_RE.search(s):
+        return "funny"
+    return default
+
+
 class SlavikUserbot:
     def __init__(self, settings: Settings, db: Database, llm: LLMClient):
         self.settings = settings
@@ -1286,6 +1316,7 @@ class SlavikUserbot:
                             tkind = str(tr.get("trigger_kind") or "")
             if is_bot_target:
                 delay = round(max(0.0, now - bot_ts), 2) if bot_ts > 0 else None
+                fb_sent = _classify_feedback_sentiment(text, default="engaged")
                 await self.db.log_chat_feedback(
                     chat_id=chat_id,
                     turn_id=turn_id,
@@ -1294,7 +1325,7 @@ class SlavikUserbot:
                     actor_user_id=int(sender_id or 0),
                     actor_name=sender_name,
                     feedback_kind="reply_to_bot",
-                    sentiment="engaged",
+                    sentiment=fb_sent,
                     delay_sec=delay,
                     preview=text[:240],
                     meta={"reply_msg_id": int(msg_id), "thread_id": int(thread_id or 0)},
@@ -1309,6 +1340,7 @@ class SlavikUserbot:
                     echo_info=False,
                     data={
                         "feedback_kind": "reply_to_bot",
+                        "sentiment": fb_sent,
                         "bot_msg_id": int(reply_to_id),
                         "trigger_kind": tkind,
                         "delay_sec": delay,
@@ -1323,6 +1355,7 @@ class SlavikUserbot:
             age = now - float(auto_hit.get("ts") or 0.0)
             if 0.0 <= age <= 180.0 and int(auto_hit.get("followups_logged") or 0) < 2:
                 auto_hit["followups_logged"] = int(auto_hit.get("followups_logged") or 0) + 1
+                fb_auto_sent = _classify_feedback_sentiment(text, default="neutral")
                 await self.db.log_chat_feedback(
                     chat_id=chat_id,
                     turn_id=str(auto_hit.get("turn_id") or ""),
@@ -1331,7 +1364,7 @@ class SlavikUserbot:
                     actor_user_id=int(sender_id or 0),
                     actor_name=sender_name,
                     feedback_kind="post_autonomous_followup",
-                    sentiment="neutral",
+                    sentiment=fb_auto_sent,
                     delay_sec=round(age, 2),
                     preview=text[:240],
                     meta={"followup_msg_id": int(msg_id), "thread_id": int(thread_id or 0)},
@@ -1346,6 +1379,7 @@ class SlavikUserbot:
                     echo_info=False,
                     data={
                         "feedback_kind": "post_autonomous_followup",
+                        "sentiment": fb_auto_sent,
                         "bot_msg_id": int(auto_hit.get("bot_msg_id") or 0),
                         "trigger_kind": str(auto_hit.get("trigger_kind") or ""),
                         "delay_sec": round(age, 2),
@@ -1565,7 +1599,32 @@ class SlavikUserbot:
                     body = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc'))[:120]}]"
                 if body:
                     lines.append(f"{who}: {body[:260]}")
-            latest_body = raw_txt[:400] or "[медиа без подписи]"
+            cur_media_desc = ""
+            if not raw_txt and has_media:
+                for r in recent:
+                    if int(r.get("msg_id") or 0) == cur_mid and r.get("media_desc"):
+                        cur_media_desc = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc'))[:260]}]"
+                        break
+                if not cur_media_desc and cur_mid > 0 and hasattr(self.db, "get_message_by_id"):
+                    try:
+                        cur_row_db = await self.db.get_message_by_id(chat_id, cur_mid)
+                        if cur_row_db and cur_row_db.get("media_desc"):
+                            cur_media_desc = f"[{cur_row_db.get('media_type') or 'медиа'}: {str(cur_row_db.get('media_desc'))[:260]}]"
+                    except Exception:
+                        pass
+                if not cur_media_desc:
+                    self._record_trigger_meta(chat_id, cur_mid, reason="ctx_skip:bare_media_no_desc")
+                    emit_event(
+                        "context_decision_skip",
+                        chat_id=chat_id,
+                        user_id=sender_uid,
+                        msg_id=cur_mid,
+                        ok=True,
+                        echo_info=False,
+                        data={"reason": "bare_media_no_desc"},
+                    )
+                    return False
+            latest_body = raw_txt[:400] or cur_media_desc
             state_str = (
                 f"Чат: {chat.get('title') or chat_id}\n"
                 f"Последние реплики:\n" + ("\n".join(lines[-9:]) if lines else "(тихо)") + "\n\n"
@@ -1758,15 +1817,15 @@ class SlavikUserbot:
                 return
             sname = row.get("sender_name") or "кто-то"
             aux = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
-            res = await self.llm.chat_complete(
-                [{"role": "user", "content": (
-                    f"Ты Славик. Участник {sname} только что написал в чат и сразу удалил своё сообщение. "
-                    "Скинь ОДНУ короткую ироничную живую реплику (до 10 слов, без кавычек), типа "
-                    "'поздно, я уже видел ахаха' / 'эй, куда удалил'. СТРОГО не цитируй и не пересказывай "
-                    "удалённый текст — человек мог удалить что-то личное."
-                )}],
-                model=aux, temperature=0.85, reasoning_effort="none", max_tokens=400, session_key=f"del_{chat_id}",
-            )
+            with telemetry_scope(chat_id=chat_id):
+                res = await self.llm.chat_complete(
+                    [{"role": "user", "content": (
+                        f"Ты Славик. Участник {sname} только что написал в чат и сразу удалил своё сообщение. "
+                        "Скинь ОДНУ короткую сухую ироничную реплику (2–7 слов, без кавычек, без `!` и без клише вроде «поздно, я всё видел ахаха» — каждый раз по-новому, живым языком). "
+                        "СТРОГО не цитируй и не пересказывай удалённый текст — человек мог удалить что-то личное."
+                    )}],
+                    model=aux, temperature=0.92, reasoning_effort="none", max_tokens=200, session_key=f"del_{chat_id}",
+                )
             line = (res.get("content") or "").strip().strip('"«»')
             if line and len(line) < 120 and txt.lower()[:20] not in line.lower():
                 try:
@@ -2335,6 +2394,7 @@ class SlavikUserbot:
                     msg_id=event.id,
                     ok=False,
                     state={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
+                    data={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
                 )
                 if not is_unsolicited_trigger and not st_inf["warned"] and not bool(chat.get("silent_on_limit")):
                     st_inf["warned"] = True
@@ -2363,19 +2423,22 @@ class SlavikUserbot:
                 else sender_id
             )
             q = await self.quotas.check_and_consume(chat_id, quota_uid, kind="msg", is_dm=is_dm)
+            _q_payload = {
+                "kind": "msg",
+                "allowed": bool(q.allowed),
+                "reason": str(getattr(q, "reason", "") or ""),
+                "tier": str(getattr(q, "tier", "") or ""),
+                "trigger_kind": trigger_kind or "direct",
+                "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
+            }
             emit_event(
                 "quota_check",
                 chat_id=chat_id,
                 user_id=quota_uid,
                 msg_id=event.id,
                 ok=bool(q.allowed),
-                state={
-                    "kind": "msg",
-                    "allowed": bool(q.allowed),
-                    "reason": str(getattr(q, "reason", "") or ""),
-                    "trigger_kind": trigger_kind or "direct",
-                    "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
-                },
+                state=_q_payload,
+                data=_q_payload,
                 echo_info=(not q.allowed),
             )
             if not q.allowed:
@@ -2866,6 +2929,8 @@ class SlavikUserbot:
             stable_world_block = s1_res.stable_world_block or ""
             if s1_res.rendered_dynamic_block:
                 dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
+            for _sref in (getattr(s1_res, "shown_refs", None) or ()):
+                tctx.ledger.prompt_shown_refs.add(str(_sref))
         except Exception as m3_e:
             log.debug("Memory3 System 1 recall skipped: %s", m3_e)
 
@@ -3705,7 +3770,7 @@ class SlavikUserbot:
                     list(getattr(s1_res, "facts_situations", ()) or ())
                     + list(getattr(s1_res, "open_loops", ()) or ())
                 )
-                cited_m_ids = {int(x) for x in re.findall(r"\b[MSL]-(\d+)\b", final_text)}
+                cited_m_ids = {int(x) for x in re.findall(r"\b[MSLOP]-(\d+)\b", final_text)}
                 delivered_toks = {
                     w.lower().replace("ё", "е")
                     for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{5,}", final_text)
@@ -4059,6 +4124,16 @@ class SlavikUserbot:
             return ""
         if sent_media and replied_in_turn and len(ft) <= 64:
             return "post_media_and_reply_dup"
+        # Detect paraphrased caption repeat after send_file/send_photo (e.g. high content-word overlap with already-sent caption)
+        if sent_media and sent_texts and len(ft) <= 320:
+            ft_words = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", ft_low)}
+            if len(ft_words) >= 4:
+                for st in sent_texts:
+                    st_words = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", (st or "").lower())}
+                    if len(st_words) >= 4:
+                        overlap = len(ft_words & st_words) / float(min(len(ft_words), len(st_words)))
+                        if overlap >= 0.58:
+                            return "post_media_caption_dup"
         if (replied_in_turn or replied_to_other) and len(ft) <= 180:
             if re.search(r"(?:отправил\w*\s+репла|передал\w*\s+репла|уш[её]л\s+точечно|done|replied)", ft_low):
                 return "post_reply_meta_ack"
@@ -4122,6 +4197,9 @@ class SlavikUserbot:
         t = t.strip()
         # 3. Strip echoed chat-log prefix ("Славик (ты) [ответ на #123]: ")
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
+        # 4. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
+        if not re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t):
+            return ""
         return t
 
     async def simulate_reply(

@@ -24,11 +24,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .burst_sender import extract_candidate_msg_ids, render_telegram_html
-from .db import Database
-from .llm import is_hard_banned_web_query_or_url, is_nsfw_prompt
+from .db import Database, _serialize_steps_json
+from .llm import is_hard_banned_web_query_or_url, is_nsfw_prompt, is_stt_refusal
 from .memory_engine.engine import AuthorityTier, MemoryEngine
 from .pricing import estimate_usage_cost, evaluate_turn_anomalies
 from .telemetry import get_bot_version
+from .tg_client import SlavikUserbot
 from .tools import ToolExecutor
 
 _SLOP_MARKERS_RE = re.compile(
@@ -253,6 +254,58 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
                 ))
             except Exception as e:
                 cases.append(_case_result("privacy_gdpr_forget", "privacy_storage", "GDPR forget_user: полная очистка памяти и всей телеметрии", passed=False, score=0.0, t0=t0, error=str(e)))
+            # 15. Active Memory Agency: dedup guard, resolve_loop, merge & [M-id vN] shown_refs
+            t0 = time.monotonic()
+            try:
+                d1 = await eng.upsert_memory_item(
+                    chat_id=cid, family="culture", kind="meme",
+                    statement="В чате локальный мем про тостер и печеньки на ночной смене",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="inferred",
+                )
+                d2 = await eng.upsert_memory_item(
+                    chat_id=cid, family="culture", kind="meme",
+                    statement="В чате локальный мем про тостер и печеньки на ночной смене!",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="inferred",
+                )
+                ol = await eng.upsert_memory_item(
+                    chat_id=cid, family="atomic", kind="open_loop",
+                    statement="Пообещал скинуть скрипт для чата вечером",
+                    authority_tier=int(AuthorityTier.EXPLICIT_SELF_CONFIRMATION), provenance="self_asserted",
+                )
+                res_ol = await eng.change_item(
+                    item_id=int(ol["id"]), op="resolve_loop",
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY), expected_chat_id=cid,
+                )
+                m_a = await eng.upsert_memory_item(
+                    chat_id=cid, family="atomic", kind="fact", subject_user_id=108,
+                    statement="Участник 108 собирает домашний NAS на Linux",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="peer_report",
+                )
+                m_b = await eng.upsert_memory_item(
+                    chat_id=cid, family="atomic", kind="fact", subject_user_id=108,
+                    statement="Участник 108 использует ZFS на своём сервере дома",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="peer_report",
+                )
+                res_m = await eng.change_item(
+                    item_id=int(m_a["id"]), op="merge", merge_ids=[int(m_b["id"])],
+                    statement="Участник 108 собирает домашний Linux NAS на ZFS",
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY), expected_chat_id=cid,
+                )
+                ok_ag = bool(
+                    d2.get("deduped") is True
+                    and int(d2.get("id") or 0) == int(d1.get("id") or -1)
+                    and res_ol.get("status") == "resolved"
+                    and res_m.get("ok") is True
+                    and int(m_b["id"]) in (res_m.get("merged_ids") or [])
+                )
+                cases.append(_case_result(
+                    "mem_agency_dedup_merge_resolve", "memory_graph",
+                    "Память 3.0: антидубль записи, закрытие open_loop и merge дублей",
+                    passed=ok_ag, score=100.0 if ok_ag else 0.0, t0=t0,
+                    detail=f"deduped={d2.get('deduped')}, resolved={res_ol.get('status')}, merged={res_m.get('merged_ids')}",
+                ))
+            except Exception as e:
+                cases.append(_case_result("mem_agency_dedup_merge_resolve", "memory_graph", "Память 3.0: агентное управление", passed=False, score=0.0, t0=t0, error=str(e)))
         finally:
             await db.close()
 
@@ -433,6 +486,34 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         ))
     except Exception as e:
         cases.append(_case_result("pricing_cost_estimation", "tools_efficiency", "Биллинг-формула", passed=False, score=0.0, t0=t0, error=str(e)))
+
+    # 16. Structural steps_json safety, empty-backticks guard & STT refusal validation
+    t0 = time.monotonic()
+    try:
+        import json as _json
+        huge_steps = [
+            {"tool": "python_repl", "args": "x" * 2000, "out": "y" * 4000, "ok": True, "ms": 120}
+            for _ in range(30)
+        ]
+        s_json = _serialize_steps_json(huge_steps, max_chars=24000)
+        parsed_steps = _json.loads(s_json)
+        ok_v90 = (
+            isinstance(parsed_steps, list)
+            and len(parsed_steps) == 30
+            and len(s_json) <= 24000
+            and SlavikUserbot._clean_final_text("``") == ""
+            and SlavikUserbot._clean_final_text("   ```  `  ") == ""
+            and is_stt_refusal("Для того чтобы я мог расшифровать голосовое сообщение, пожалуйста, прикрепите аудиофайл.")
+            and not is_stt_refusal("Привет, как дела, сегодня идём гулять?")
+        )
+        cases.append(_case_result(
+            "telemetry_steps_json_and_delivery_hygiene", "tools_efficiency",
+            "Наблюдаемость и доставка: валидный steps_json, фильтр пустых `` и отказ STT",
+            passed=ok_v90, score=100.0 if ok_v90 else 0.0, t0=t0,
+            detail=f"steps_json_len={len(s_json)}, steps={len(parsed_steps)}",
+        ))
+    except Exception as e:
+        cases.append(_case_result("telemetry_steps_json_and_delivery_hygiene", "tools_efficiency", "Наблюдаемость и доставка", passed=False, score=0.0, t0=t0, error=str(e)))
 
     return cases
 

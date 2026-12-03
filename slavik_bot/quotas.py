@@ -422,6 +422,39 @@ class QuotaManager:
                 lines.append(f"• Кулдаун на генерацию арта в чате: {cd_sec} сек")
         return "\n".join(lines)
 
+    async def peek_art_remaining(self, chat_id: int, user_id: int) -> tuple[int, int, str]:
+        """Read-only pre-flight peek of remaining daily art quota for (chat_id, user_id).
+        Returns (remaining, effective_cap, reason_if_zero). Never mutates counters."""
+        try:
+            day = today_str()
+            now = time.time()
+            chat = await self.db.get_chat(chat_id) or {}
+            limit_owner = bool(chat.get("limit_owner"))
+            strict_hard = bool(chat.get("strict_hard_limits"))
+            cb = await self.db.get_chat_budget_daily(day, chat_id)
+            raw_ca = int(chat.get("daily_art_limit") or 0)
+            chat_art_cap = (raw_ca + int(cb.get("extra_art") or 0)) if raw_ca > 0 else 0
+            chat_rem = max(0, chat_art_cap - int(cb.get("art_used") or 0)) if chat_art_cap > 0 else 9999
+            if user_id == self.owner_id and not limit_owner:
+                if strict_hard and chat_art_cap > 0 and chat_rem <= 0:
+                    return 0, chat_art_cap, "исчерпан общий дневной лимит артов чата"
+                return chat_rem, chat_art_cap or 9999, ""
+            tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
+                chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
+            )
+            dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
+            _, _, user_art_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+            user_rem = max(0, user_art_cap - int(usage.get("art_used") or 0))
+            if chat_art_cap > 0 and chat_rem <= 0:
+                return 0, chat_art_cap, "исчерпан общий дневной лимит артов чата"
+            if user_rem <= 0:
+                return 0, user_art_cap, f"исчерпан лимит артов участника ({usage.get('art_used', 0)}/{user_art_cap})"
+            eff_rem = min(user_rem, chat_rem) if chat_art_cap > 0 else user_rem
+            return eff_rem, user_art_cap, ""
+        except Exception:
+            return 9999, 9999, ""
+
     async def format_compact_quota_hint(self, chat_id: int, user_id: int) -> str:
         """Ultra-compact 1-line quota hint for volatile dynamic_context (~15 tokens)."""
         try:
@@ -429,10 +462,19 @@ class QuotaManager:
             now = time.time()
             chat = await self.db.get_chat(chat_id) or {}
             limit_owner = bool(chat.get("limit_owner"))
+            strict_hard = bool(chat.get("strict_hard_limits"))
             cb = await self.db.get_chat_budget_daily(day, chat_id)
             raw_cm = int(chat.get("daily_msg_limit") or 0)
             cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
-            chat_part = f", бюджет чата {cb['msg_used']}/{cm_cap}" if cm_cap > 0 else ""
+            if cm_cap > 0:
+                cm_rem = max(0, cm_cap - int(cb.get("msg_used") or 0))
+                chat_part = (
+                    f", СТРОГИЙ бюджет чата {cb['msg_used']}/{cm_cap} (ост {cm_rem}, экономь сообщения!)"
+                    if strict_hard
+                    else f", бюджет чата {cb['msg_used']}/{cm_cap}"
+                )
+            else:
+                chat_part = ""
             if user_id == self.owner_id and not limit_owner:
                 return f"OWNER безлимит{chat_part}"
             tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)

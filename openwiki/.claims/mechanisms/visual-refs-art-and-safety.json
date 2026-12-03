@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:06be03c43a884b34b63586c1ee3dd4433130e4cf3d4b82c3de35cb048343404a",
+  "claims": [
+    {
+      "id": "claim_823a38c5ccc2400995bd17c965a49b09",
+      "statement": "RefEngine 2.0 separates caption_text, local Tesseract ocr_text, and visual_desc in media_ocr_index/media_ocr_fts, manages visual_entities (community_oc/public_canon/real_person), stitches up to 20-24 candidates onto numbered contact sheets for 1-call Vision pixel judging, detects CAPTION_ONLY_TRAP decoys, and enforces strict vs creative selection without silent substitutions.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/ref_engine.py#L102-L209",
+          "version": "repo-lines-v1:sha256:a61b7a1a627ef8ce5084438d17d96ac9d3e405842dff261ba009a744de9ce9cf:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI0NzIxMTUwMzk2ZTBhZTJkMmIzMzdiYjAyNjMxMDg3YjRmZDkxOGY0YjE3NTE3MDQ3MDQ1NDllY2Q2MjIwNTcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIyZWYwYjc1NGQxODY3YTMwYmJkZjYyZTUxOGUwNWY4MDYzMzE4NmQyN2E2MzI4YjQ3MDdmNDhmYjZjODYyMTRiIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4OTZmZjM3Nzg4N2M2YzhmN2UwMjE2ZmU4NmY1MTc2ZDc3ZTNkMTljY2I5NzA4ZTk0NDU2ODc2ZjI4YTQwZTEwIn0"
+        },
+        {
+          "resource": "repo://slavik_bot/ref_engine.py#L1502-L1514",
+          "version": "repo-lines-v1:sha256:d07fcb1d1413cf381f3e1ffa54a4cbc7a1999c49ba30dd6fc7f0d009951d5daf:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRjYmQ1ODVlZDdjNDEzN2JlNzRjZGYyODMxNDUzMjUzNTlhZjFhNzBhYTA4ZDNkMTFhMTZjODM5NTg0OTVjMWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRlMWM2NzJkMjVlMzMyZWUyNTczMWYzMDRiZjVhMjcyNDA3YzlmN2YzZjFkYmNiYzBiYTI5NDYxZjRiYTAwYjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU0MjFmNWIwODYyMWI5Yzc4ZDBkZDRmNGU3NDY1MWEyMmFhMmU0ZTEzMDEyNTQ3YzU1ZmU5ZjgyY2QzYWY2ZTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzOTJjNjE4NjdjZjVlNzBhMTQwYjAyN2MyM2FkYjI5ZDA2ZjFjMTk1ZDc4NTAyNTRkZDg3NmY5MWMyYzFkMGUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/ref_engine.py#L425-L675",
+          "version": "repo-lines-v1:sha256:5647b49c45e1fca457ad00b7c9c0de3810eb1984c4e333382b7109dfb8e67d25:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3MzI3NWFlMWQ1MDg2Mjk2MTJiYmFlODQ5MGM3YzY5ZTRlZTgwNTA4ZTk3YjY0MDlkYzc3YTJiZWZlOWJiMjllIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0YzhmNmFiNmRiM2MxYjYzODliOGJlZjViNzE1ZWI3YjBiMGMyNzc5NDYzMDQyNmVjZDdkNDk1MzA4ZmU5MTc4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJmZmMxYTA0NGJlOTVjYzkzZTFiMzQzMWUzZWVkMTBkZTc2YmUyYmQwZWQ4ZDYwNTQxMTg3YWRkZWU3MTA0NjAzIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI3OGM1YmNlZTQ3NTk1NTZlYjIxYjYxNzY4Y2IxZGFlZTAwZjE3MjVjZjYxMGRkMDZmYmM1MWZkNjBmYjRlN2FmIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_fbdae9545f9c4bd2bcc0e1b362232307",
+      "statement": "ArtPipeline runs background ArtJobs through Prompt Master, avatar/ref gathering with EXPLICIT REFERENCE USAGE DIRECTIVES, image generation, optional Visual QA with one qa_repair retry, fail-closed pixel safety checking via MediaEgressGate/LLMClient in both SFW and 18+ red-line modes (while keeping 18+ stickers out of the public pack), perimeter-checked floodfill die-cut 512x512 WebP sticker conversion and 2x2/3x2 sheet slicing, and graceful job draining/resumption across restarts.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L1383-L1705",
+          "version": "repo-lines-v1:sha256:8a3584b571e375090b46708bef86ca80637641f17aa8277d80efa2078dfd367f:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5YzIzMTc5OWU1OTc1NDFlZDY0ZDY5YjJlZDc5ZmU3ZGJlNTUzOTVjZGE3ZGY1ZTJkZTBjOWJlM2E4M2ViYjdkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI1MTAzNDgxYzU3ZDBmMGRjMGY3NmNkMmNjOGIzNjA0YzRlODI5NmRhNDEyMmFkZDE5ZTgxNzQ1ZGM3ZTMzMWE2IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlMTMzMzcxNWU4ZjFlZTg0MGQ2ZjY1N2Q4NjY0NjIwMzA2YzZiNTE0NWZhOTM4ZjY5ZDhhMzc0NzM5MTBmZjU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI0NTU4ZDE1ZGEwNTdmN2M0Mzg3MDRlMzJiZTY5NzRkZDlmMTM5MDU4MGM3ODYwMjhkYzZjN2QwYzQ4MWUzMjJjIn0"
+        },
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L2187-L2217",
+          "version": "repo-lines-v1:sha256:6b52ab1e15a655452354081353821b829fc2cd1d993692b7bcb82c1155b264b0:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI2ZjVlNDExYTI2MTU5NTZkMTk2MTk4ZmY4NTQ4YWYxYWZhZjEwYTk2MTQyYTFiZjc2MjVhYTg1ZWJiZGUzMDMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ5NGUwOWRjN2Q2ZTY1OWIzODU2NDA3MGU5ZmQ0YzE0NmI1M2JmZTA0MDY0OTQ1ZDkyODgzZDU3OTNhOWRkODciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg0NjdjMjM4NjNjNGNlZmFhYjMwZTZmYTdjZDg1ZWM4NGZmMWY4OWU5YTlhMDQ0YzQ0YzM2NTUyMTJlZDI3MDMifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L82-L275",
+          "version": "repo-lines-v1:sha256:b82d20b321f7806b26c1ac48214765ef477c919578d36ee8124f41f8617ec5e0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTk0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5NmNkMzQ3NzE0ZThlNWQ5ZGFhNGJhYTQ2YWM4MGU2NjYwZjA2N2JkYjU3OTQ4MDg5YjI5NDViMjVlZGZiYzEwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJmNjhmYmE2MjhlMTk5OGNkNGZlMWJmYTk4MGIyZDNjMjk3ODEzZjMxZDcxYTE2MjM0ZGRiMmYxNzYyODlmZWY0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2MDY0Njg3YTA1YTRiM2ZiM2RjNDlmNTFjN2FmY2E1NGE4ZjQxNmQ5NDEzYzYwYTc0NWY1MDVkMzgwMGZmNzNkIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_c835e6272ec341e0bc26f8e4ff715105",
+      "statement": "Regression #744472 (false-positive NSFW block on ArtPipeline's EXPLICIT REFERENCE USAGE DIRECTIVES header) is fixed by requiring 'sexually explicit' in NSFW_BLOCKLIST_PATTERNS and guarded by Slavik Exam case art_regression_744472.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L1617-L1619",
+          "version": "repo-lines-v1:sha256:ff780f216573ee19ed2ef512d6b21a09f00333f22e958b17073453de720d68ee:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmU4MTA3ZGVmNGJjOTQ0YWY0NjczZjNhNjc3ZmFhOTllZDIyYzM0MjFiYmEyZjJhN2Q5ZjQyM2JkZTUzYTlhMyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzZmYTk2NjhiYmYwNTA4NDAxOTRiOWFkMDcwZTM1NzNhYzI4YmQxMjE1ZDUzYTM5MmIzNDI0NGU5YWViZGMyMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOWY4YjllNWY5MjY1MTM1ODRhNTViZDljZTI0NzMyNDU0YzZmMGU4MzdkMDM1Yjk3NDIzODJlM2IwZTYwYmE1NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGNhZDFiZGIxOTIxY2FjNjkyODgzN2EzMjA0NWFjYWZlNTBiNzYyYjJjYjI1Y2JmNTJhMGM2MzNmMjA4NjJlMCJ9"
+        },
+        {
+          "resource": "repo://slavik_bot/benchmark_suite.py#L354-L369",
+          "version": "repo-lines-v1:sha256:710535a17fd31e94d0706976cd4b27c42855c30eb70b946e55addec946bdce6d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZiZTkyNWEyM2M3MmQ4OTAzZDg0YjkzODg4NWNjZWUxZjc3Yzg1MThkZjU1YTI1YjljZmY4YmFlMTE5M2UyMzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMzNGFmODY5YTljY2YyMWY3YTYwNzMyMmMyMzhmZjNlNmM4NGY1ZTg3MTBmYzZhYTVkYmZiOWFmODBiMWQyZmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA1Mzk5OWMyYjAxYzU4ZDNkYmY0NzE3OGRjMDg0NmFmODc3Mjg4OTY3ZGE2YzBlMWY5M2VmMTU0ZjI5ZWY1YmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdkMDY2ODI5ZWUwNjU1YTJkNGYwNmFkNWUxOWE3MjI3NTI5ZjNjMDE5YzZhZjI3NTk5OWNlY2I2MWEzNmE1NmEifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/llm.py#L42-L46",
+          "version": "repo-lines-v1:sha256:c3940b27a0f919b40b1584c36c51b7e8903e8ba0c211fec7e5bf3f572a0c88a1:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjBhOWNjMGVlMjFhYTc3NDQ3N2Q3OWE1YWRkNTBlOTExMGY0OGIyZjViMzI1M2NlOWQ1YzUxZWNhOTM3ZjcxNSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDU0YTUzNjdiZmY0MzdiZjJkNmJmZTI3NDYxZDBkMWI0ZjNhOGU0YTc0M2JmM2Y2NDJiY2NjZDlhZTBlYTgxYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzE2ZTE5NzBkNWZkMTdkMTU1OTc4ZmIxYTg0MjA1YWNkOTdmMzczZTIzZGQzZWFiYWI2NWQ4ZmU4NDM0NGZkNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiM2QwYjk1NzA2NzdhOTNlMWI4M2E1ZmJlNmZkYWI2N2U5NDA1YmRkMDAxZmZmMTg4YzgyODRhNzAyZDQ3YjU1YyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_9752a3be288c41c78b12df0a06925f70",
+      "statement": "SlavikStickerPackManager maintains public static (max 118/pack rollover) and video (max 48/pack rollover) packs via @Stickers under an asyncio.Lock, verifying uploads by diffing against before_ids to return pack-bound InputDocuments, while ArtPipeline skips public pack publishing in allow_nsfw chats.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L1677-L1685",
+          "version": "repo-lines-v1:sha256:6b0676522f94c57859c36353432cfd4485e562af86adeec56897806aa6ede244:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDVlNThhODIzZTNjZGYzYzNlNWQ3ZjNjYmZhYjJiOTliYTg3NjI0OWJjNjNmYjg3NjRjOTE0NzRjNGYzZTk0ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmI4MTBmNzJlZjdmNjJiZDUxZjExZGQyNTMxMzIxMzU3ZWVlYjFhODM0NTgwMjY4MzM1YjJiOGQ1YWUyY2VmYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTRkNGNmOGRmYTk5MjgzZDZmMjZhMjAxNzczNmMzYzNhNzNkNmFlY2Q4ODA3ZTNiZTgzNTU5NzIyNDI1MDNiNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjNhYzZkOThiN2NjNzc4ZTVlNWM1ZDRmOWU2OWJiYWNkMGYyZTU2MmIzNjBkNjI5ZTYzM2Y2MjVhOGJhYjdkYyJ9"
+        },
+        {
+          "resource": "repo://slavik_bot/sticker_pack.py#L219-L300",
+          "version": "repo-lines-v1:sha256:d62d01d6f088da486954c7d12306bdc8ad2a6d6f27e3180357e064c2aacd1469:eyJzZWxlY3RlZExpbmVDb3VudCI6ODIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZhMTRlNzc1YzhhMTE2OTQ0ZjQzMDBhM2RmY2RkOGQ1NjIxMTFjODkxMTc1NzI2NDAyMTg5MzY1Yzc5OTY2NTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkzOTUyYTgwM2ZhY2VhMTMyZWIwN2QxN2VlY2Q3NjBhMTY0ZDhhNzZkMTE2ODdlZDdmZWY2M2UwMjdmNzc1MWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM5YzhmODRlMDZmMTRmNzMzMjAxZWIwN2U2N2I2ODQyNWI0Y2UzMDcyMjdkYmRkNzA5M2U4NWJhNTZhNDdmMTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRhNGRjOGM3MGZlNzU3MjZiMDg2NGU0ODJkNjQwNmFmMjQ1YmY1ZjcwZWMzYjE0NGM5Y2U0ZWIyYmNiNjA1MjgifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/sticker_pack.py#L28-L69",
+          "version": "repo-lines-v1:sha256:a5547e7f26ae12f57d2812223ff66b90308bd87d63869e47dd08e65eee67b275:eyJzZWxlY3RlZExpbmVDb3VudCI6NDIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1OTliZDMwZmFmOGMzZjM2ZGIwYzE1N2M1ZTA4MDlkMWQxMDQ1YmNhNmE1MjlkZDI1MjBhNGRmODZiMjNhNzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQzMzc0NmRkYjgyOWVjZDkwZGU0YjIyN2RhZWQ3OTJiMDI2ZTYwNWM5ZWYwZjQzYmRiZmQyMzU4MzA0YTZiMWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM2YjZhYzBkNzc2MjU4ZTk4NjU2ZjgxYzA3NTQ4OGYyMjM3OTdlMjFiMmU1NDhhY2QyM2VhZjFmNDJjMmVkNjQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_fe74e1fd2c9f4d77811c9fc8c2503ca8",
+      "statement": "MediaEgressGate sniffs magic bytes, supports allow_nsfw mode with isolated SQLite cache keys (sha256:nsfw=1 with empty dhash in 18+ mode vs SHA-256 and static-only 64-bit perceptual dHash within Hamming distance 4 in SFW mode), samples up to 4 frames for videos via ffprobe/ffmpeg, and fails closed on decode or safety classifier failures without caching transient errors.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/media_gate.py#L171-L312",
+          "version": "repo-lines-v1:sha256:9af5e29a808867451bfa19b274dfae0b85eedec821153b7616036bb846a00c1a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI0YzkzNjEzYzUwYmY5OTQxODQyY2MxMGU0MmFkMjVjYzM0YTYxNDc1MjYwNzJlMDI4NTJjNGY3YWM3OWVjOTc0IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJhYTlmODA4YzNmNGQ0NzExYTliMzQ2YjcxMDIwZWVkN2ZkNDhjMjMyMTRmMWNkOTg1OWU2MmZlMzRiNTAwMTgzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIxY2M0NGE1NmZjOGY1OGExMWM3NDAxYjI0Yjk0ODZjYzI0OTNmODc3YjU3ZmQ5NDMyMjc5YjdlZjZkYWJiZDljIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/media_gate.py#L26-L168",
+          "version": "repo-lines-v1:sha256:b6ab0e2b615efbfad0ad8f03976aec70f496ab307c48c5e26185129ca2c082f1:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4Mjg4ZmNlMDc3NWFlZWRkZmNkYjhjMTE0ZTk3NmY5OGQxNGIzYjViMGRjMzBhZGJkMDhmNDQzMGVhMzhjNDQ1IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjNDMyNDQyYzQ0N2Q3MjNiMzc2Zjc2ZjdjNDc4MGExMzIyNDYxYjg5MjYzYmQ0MzMxMzY0ZDYzMzQ1NGM1YTg3IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI4YjdiZWZhMGM4MDNlZTI0MGIzZTY5NTkzODFjYzZlYjAxNTUwMDNkNDE2MzY1NGYxZTM0YjBmY2Y4NWZhY2FmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJhYjBhMTQ4ZTFiMmMzOTllN2NjZjQzNTYxMjM1MGEwYTAyZDM4YzI3NjA3ZjE0ZTliZjE2MDg2ZTU3NmVlNzA4In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_60c8a4b6a8544d3f94ba43c79291114b",
+      "statement": "media_utils.py downloads full-resolution Telegram visuals avoiding micro-thumbnails and builds 3-keyframe (start/middle/end) JPEG contact sheets with technical metadata headers for animated GIFs and videos.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/media_utils.py#L101-L250",
+          "version": "repo-lines-v1:sha256:14952c1c8ded2fc5ab000b5294146b6b27e888d1987a5447a2c028b528a42a61:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5MmQxMWIwNTVkOGZmNTZhMDEyMzAzZTkzYTJkMTYyZWFhMmJkMmFlOTMzNTYyNTA1NGYzNDM1YzZlYTEzZjJkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxNWY3ZThhMjg3MGMyMDdlMTQ4MjU5NTdmYjBhOWIyYmRmMWU5YzAzZGQ5MmY2YTdmMWE1Mjk0YWQ4ZGQyOTk4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjMDRiNTAwZjdmODFiZDQ2MTJhODVjYWI2Nzc4MjY2YTBmZTA5NzA4ODJkZmEyNjIxNDllNWE4MTFiZDc5ZDQ3IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI3Y2Q3ZjE2ZjEzMWMwZWE5NjNkMWI3MGRkNjA0NTc0NmFmYzNmZTgwMTk0MzI0MjI4ODZjOTU1NWNmZjFhYmZjIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_9fcf7e23fe654dcfbf07cc5db0407bdd",
+      "statement": "ArtPipeline stamps trigger_kind='art_bg' and bot_version=get_bot_version() on background art_delivered and sticker_set_delivered traces so they stay isolated from core_llm metrics; find_chat_references runs a read-only peek_art_remaining() pre-flight banner and tracks discovered_vault_ids, while chat_inspect_image accepts explicit media_id (auto-resolving vault IDs passed in message_id) and applies chart-audit boilerplate only to charts.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L1761-L1780",
+          "version": "repo-lines-v1:sha256:70cbc51e76365d7f5edf885f84850d60dddb66b8d6e8b3090a011993d30032bd:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNjNzRjZTBiMTFmZGI3NWUzNzEyMmUwOGE4MzUzNWRiYWFjNDg5MTczZTc5MWUyZDdmNGNhZjgyMWRiMGE5NDEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg0ZDI4ZTdiM2ZmYzZlM2MxZDU3YzQ1OWIyNzYxNDI3NTRiYTJlNjg0MDVkOWJhMDI3MGU4YWQxNmJjM2Y0OTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxMDFiODhkODAxMDQ4ZDhkNmM3OTY0MjgwMjgyNjQyNTQ4MmU1YmIxMTNlYTMyM2I2NTZkZDM5ZGI2ZjNjZDgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM0M2FiMDc3ZmM5OTM5ODQ0NmJkM2E5M2ZkY2QxNjRjYTQ4MzM2MGZiYzc2MGNiMDExMzgxNWFmMTAxMWMyZDkifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/art_pipeline.py#L2324-L2342",
+          "version": "repo-lines-v1:sha256:bd4dd36342fcb872373e07e3867e67b1eda2c97929c3a839cde1794ca563797d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhNjNjMDFmZmM3ZTc2NjZkYTRiOWYyZGJkMzNlY2E0ZmY4YjBlNzZmZDU1NjI0ZjM4YTI0MGJkMTFkM2U1NzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyOWMwNjcwNTY3YzhmZDQwYzBhMWFjN2E3Y2I2ODBiOWE0ODI5MTkxOTZjZDk0MWE4OTE2ZjY1YTE2MTMyZTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNkY2QxNGVlOTZkMGYwNWVlN2ZlNGMwODU5MzM1ZDU0OTJlNmNmNDQ3NGNkOTc0N2MxMjM3YjE4YjFmNmIxZmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlMGM5NWVkMjM0Njk5MTEwYzdiOTc0ZTFjNjhjN2U0MmI5MDcwNWU3ZmYwZTM0ODlhMjVmZThmMWMwZDJkZmMifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L2534-L2615",
+          "version": "repo-lines-v1:sha256:1f8c009ebd4f76fd0467d198609df909c8eb6aa195c57e6084eadf5b991c1171:eyJzZWxlY3RlZExpbmVDb3VudCI6ODIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk4MWJlZjk3YTg0OGQyYzEyNzhiZTc0ZmU0OGZlMzgzNGI4NTMxN2Q3NGU2NjM0ZGU1MjZiYWUwYzg2ZDhhNGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEwMGNjZTIyODM1N2QxNjM2MDRhMzllYTM0MTFhNjYzNGJiMmI0MmZjNTFkYWM2YmMyMDQ1ZmQyMGRjOGFjZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxNGQ4MDVlZTU0ZDhiNTc4ZjJkYTNlYzBjMmFmMmM0ZDhjMzJhYzFhNjk2OWRhZDM3ZGFlMTAyZmEyMzY0MTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI1N2U0YzI5NTg3YWNkNzRhNDcxOGY0NmE2ZDcwZTU3YmVmNzAzYjI0MWVkN2ZjNjFjYmU1NTZhYjZiNDIzMGQifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L6747-L6912",
+          "version": "repo-lines-v1:sha256:53e59bafd0295500385167b5b9d1f04aa592801de5708cd13485d4d4f88766ad:eyJzZWxlY3RlZExpbmVDb3VudCI6MTY2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxZjVkZjBiMjgyZGVkNjQyZmJjZjA3ODEwNTM3NjVhOTZiY2JiNGNkNzkxMzJiNTMxYjRhMTkxMTM1MThlNGE5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI2OWM3MTU2YjgwMmZlZWIzYTlhYjAyYTIxNTc5OTk1N2UzNDNhOTFkNzhiZGMxZGViNTFjMWExYmYxZDI4NjAxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI4YmI5NzA0ZDRhMGE1NTdlZjdiZTE5Y2U0YjAxZWVjNDk2NzExM2ExOTk4Nzc4NjBhNjhiZmE5ZDY0YjIyMjZkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJiYWRiNzUzOGRhYTIwOTFmYzY1NzQyNmUyNTk5MTFkNzA5ZTBiMDMwMDRjNWMxOTlmZmRkOGMwM2ZmNjg0OGM3In0"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-03T11:11:35.314Z"
+  }
+}

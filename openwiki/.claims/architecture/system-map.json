@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:ef484d76dda9ed8777952db6f745637cea4b43e9a049d2cff03ee22ac216bf47",
+  "claims": [
+    {
+      "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
+      "statement": "Slavik Bot and its FastAPI/Uvicorn Control Panel execute inside a single asyncio process started by slavik_bot/main.py:run(), which initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI app, and maintenance_loop, and shuts down each component independently in finally.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/main.py#L58-L101",
+          "version": "repo-lines-v1:sha256:635c02ee199b8d1fb77576f31192ca733943666ca50ff5841e4c2bc84e3b3fbf:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkYTFlZDk1N2M4ZGY1MzIwNDcxZGQ1ZmY3MGJiNzRmMjhiZWFhNjc3YjAwN2I4NGIyNWI1NTQ0OGVmMDQwNTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI1ZjI5MDdhMTQwOGU2NTY4MTBjZDA3NGQ5MmRmMjZhMGJkOTI2NjAwYjljOTkxNDBiYzE2NzllNzJiMGU0YmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhhOGNhNWZlNDQ0MmJjNDE1NmFmNGU4OWJhMmJlOGMwYzAxNDQ0YTdhODIwNTZjYWE5NWNhYzc1YzFlMDQwNjEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d9e5a1bb194f47d0b7702cddd97e60a0",
+      "statement": "maintenance_loop records a global startup benchmark snapshot (chat_id=None) when missing or after a bot_version change, triggers history compression for enabled chats every 15 minutes, and saves hourly global benchmark snapshots (chat_id=None) alongside db.prune_old_records().",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/main.py#L26-L56",
+          "version": "repo-lines-v1:sha256:2ddb42b3fc79fb6b1f5c8fc01255f48daf9402e53fbdb9c8486156432860cb34:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYwNTYxNTc5YzZjMGFmNGEzYTIxMGVkNGQ0ZDMyNDFmMDRjODJiMTg0MDIwYmQyMmM0MzY2YWVlOTM4NjdjOGQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_568df23e24a94a90b37adeac94c1baeb",
+      "statement": "SlavikUserbot.__init__ serves as the composition root for domain subsystems, wiring HybridVectorMemory, MemoryEngine, RefEngine, MemoryManager, QuotaManager, AntiBanSender, MediaEgressGate, ArtPipeline, SandboxManager, LivingEngine, SkillsForge, DiagnosticsMonitor, and registering the LLMClient universal usage callback.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tg_client.py#L175-L225",
+          "version": "repo-lines-v1:sha256:a9500c7dd74099b5d3d0b876b78a54d8f26624f6cbcdc8d79e945b168bf936ac:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcxNGU3Mjc3N2ZjZDVmM2Q1NDhmMGM0NDhlY2QwMDMyNzBhMjlhY2ExNDdjNmJiNTA4MTdlNjY3YzRiOGNhNDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZkZTZiMGJmYmVkMTE0M2RiMTBiMjhmMmRlZjRmYTZkZDU0M2Y5YmIyNTNlMTEwM2NiMGE2ZjJmMmVkMTU4MzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJiMjc1MDZhNWMyYWNlNjI4ZDk2ZmU0MWMxNDc5MWU5YTkwMjliMGIwZGE3ZWMyYWY2NGFkNTlkZjA4YTM0MTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_576c96ee5eca4329902e4d16e7a5cb3e",
+      "statement": "Admin Panel 2.0 mounts six modular /api/v2 FastAPI routers (recall, participants, world, graph, engine, telemetry) over a shared PanelContext protected by require_auth and same-origin CSRF verification (verify_same_origin) across both /api/* and /api/v2/* mutating cookie requests.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/panel/__init__.py#L17-L22",
+          "version": "repo-lines-v1:sha256:4793fee27e679ba8c1db7a1a2b77fcc23171a655011a1565beada024f3d5673e:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjU3M2NiM2Y1OGMyZThkODliNmZlMGZjZTBhMDJhMzEzYTFhMGVjZjg3MjNiYTU0MWFmZTZlZGI5NDhlM2IyYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGU1NzNhNGY5ZDA2ZWQ5NjgzZDdkODE4NWViMjU0NWFkNGMzNWNhNzI4NjI1MGRlMDRhMDZhNTU4YzAwNzljYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjk0Yjk2ODc5NjNlMDBmZjBhNDFlNzU5YTYxYjJiZjQ5MGRmZjZkNzY5ZTYwZTVhZmQ3NzliYWI3NTZiNzUzMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        },
+        {
+          "resource": "repo://slavik_bot/panel/deps.py#L11-L36",
+          "version": "repo-lines-v1:sha256:915f79ff21e7d9a2a5bae5032d42d9a818dbda28f720e7be4c84d01cc4cf532c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNjZGU0NmFlMzRkMzVlYTkxNzQ5YzE1OWFlOWVmMDZkNzZlNzcyYmU0MGI4NWQwNzMwMDg5NWM1Y2FhNjkxMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY1MDBkYjQ5NWUzMGVhODA2NzhlMzNlNWM5MmZkYjIxZTRiYmIwMjEzNmE1YWI1ODQ1ZGVlZmIzZDM4OGNiNWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_2f8d081db3884844a38cbd12b10e8ce8",
+      "statement": "The web panel fails closed with HTTP 401 when WEB_PANEL_TOKEN is unset, issues revocable server-side session cookies instead of storing the master token in cookies, enforces verify_same_origin CSRF checks in require_auth as well as /api/login and /api/logout, applies rate limiting to failed auth attempts, and serves the unified UI on / with /panel redirecting to /#mem_workbench.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L174-L275",
+          "version": "repo-lines-v1:sha256:704f2a5a180afeb626f03ad62938fe1a71d02450c714db9ea07cf791c8290922:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJhZTllN2Y0YjE0NGZmYmEyOGE4ZTg0YTlmZDk1NmQ1ZWY2NDc4MGUyOTM3ZTA4ZmE4ZWUyZTg2Njg2YmMyMDE3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlNjNmZjUzNDVkODcyZDUwMzBjMzg2ODk2MmRmMWRhNWI0ZGViNWVhZmRkNmM3M2RlNjZkZmM3NTc4ZGVjNDY5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI2MmQ2NTdjZDNkODk3NzNjYmM4ZDhiZGIxMTI5NzNhYzBiMWE3ZTAzNzY4MTM4ODZmZTY0Y2YxOWY0ZGUyMTdmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjZDhhYWQ1MjVkMjNhMDQ1YjFkNTRkMDNiMGQ5NDcwNjZjZTAwYjMwNmNjZWE2Zjg4MGFhMGUxZGUwOWMwYzI3In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_644ffc7ae78b41dda0288025998216da",
+      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints, owner identity, anti-ban thresholds, and default chat/aux/audio/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/config.py#L23-L71",
+          "version": "repo-lines-v1:sha256:3c446366beddf275b44507f5ffad58b3c5992bba06ab5e11ffec4df46bb72b5f:eyJzZWxlY3RlZExpbmVDb3VudCI6NDksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_de3644de07a74aaf9f3e07548d8d5c3c",
+      "statement": "ToolExecutor schemas and domain logic are modularized under slavik_bot/tool_domains/ (schemas.py, analytics.py, memory_agency.py) while natural Russian reminder time parsing is extracted into slavik_bot/time_parser.py and re-exported by diagnostics.py.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/time_parser.py#L1-L35",
+          "version": "repo-lines-v1:sha256:6210239b5bea0b2ed371c2355b226316ab51d2bf4784c2793b016fc96978474e:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMzZDJiMzM4YWFjZjFkYWRiYWJiYzE0NzBiOTc1NGNlMzA4YjM0MmE2NjYyNmI1YjU3NmFmMmU2OGIyZGQyOGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNhM2ViMzVlMmQ5ZDkwMDhmNWEwZTE4MmQ4NTI0ZjIyYmZhYjA4MGE5NTIxMzcyMWFkNjVjZTg4NzVlN2YyNDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU0ZTRiNTcyNmI1ZjQzMWU2OGM4NzgxNDBlYWNmZThiOGJlMmVhOWMxNGNjODE5M2UzMzNmOWRmMzI5ZDYxMWYifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/schemas.py#L1-L35",
+          "version": "repo-lines-v1:sha256:6d292c87c0d2737db83f402177735ce865229ae553d153227d74b574ab5fcd8d:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc5MzBiZmJiMDdjZjdlMTllNzVkY2NiMWFlNzZlN2QyMDMwOWFkYjYzZjkzOGM0NTRiMDA0ZTRiYTU2YzhlZjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2MDk1MTNiMGUyYzY3Y2JkOGJkNDkyOGIzZjZiODdkZTQ0ZTMzNTBiOGYzZWQ1NmFiYzY1YmVjMjgwYmVmOWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0YmM5NmM1NzU5MGY1NmMyOTY3ZDkxNTlkYjc0ZjQ5MGRmY2U4YjlmZTM5ZjRjZjEzYTU1ODU5M2E5NzUzMWEifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-03T11:11:35.314Z"
+  }
+}

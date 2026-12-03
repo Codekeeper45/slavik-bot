@@ -5,7 +5,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 import aiosqlite
 
 
@@ -599,6 +599,40 @@ MIGRATIONS: list[tuple[str, str, str]] = [
 ]
 
 
+def _serialize_steps_json(steps: Sequence[dict[str, Any]], max_chars: int = 24000) -> str:
+    """Serialize trace steps into guaranteed-valid JSON within `max_chars` (never slices raw JSON mid-string)."""
+    items = [dict(s) if isinstance(s, dict) else {"raw": str(s)[:200]} for s in list(steps or ())[:60]]
+    raw = json.dumps(items, ensure_ascii=False, default=str)
+    if len(raw) <= max_chars:
+        return raw
+    # Pass 1: drop verbose args_obj dict (args string already keeps preview)
+    comp = [{k: v for k, v in s.items() if k != "args_obj"} for s in items]
+    raw = json.dumps(comp, ensure_ascii=False, default=str)
+    if len(raw) <= max_chars:
+        return raw
+    # Pass 2: progressively tighten args/out string fields
+    for lim_a, lim_o in ((260, 220), (140, 120), (80, 60)):
+        tight = []
+        for s in comp:
+            sc = dict(s)
+            if isinstance(sc.get("args"), str) and len(sc["args"]) > lim_a:
+                sc["args"] = sc["args"][:lim_a] + "…"
+            if isinstance(sc.get("out"), str) and len(sc["out"]) > lim_o:
+                sc["out"] = sc["out"][:lim_o] + "…"
+            tight.append(sc)
+        raw = json.dumps(tight, ensure_ascii=False, default=str)
+        if len(raw) <= max_chars:
+            return raw
+        comp = tight
+    # Pass 3: keep head + tail steps while staying strictly valid JSON
+    while len(comp) > 2:
+        comp = comp[: len(comp) // 2] + comp[-(max(1, len(comp) // 2 - 1)) :]
+        raw = json.dumps(comp, ensure_ascii=False, default=str)
+        if len(raw) <= max_chars:
+            return raw
+    return json.dumps(comp[:2], ensure_ascii=False, default=str)[:max_chars]
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -704,12 +738,13 @@ class Database:
         return row["value"] if row else default
 
     async def set_setting(self, key: str, value: str) -> None:
-        await self.conn.execute(
-            "INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            (key, str(value), time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, str(value), time.time()),
+            )
+            await self.conn.commit()
 
     async def get_all_settings(self) -> dict[str, str]:
         cur = await self.conn.execute("SELECT key, value FROM settings")
@@ -722,19 +757,20 @@ class Database:
         now = time.time()
         ins_type = chat_type or "group"
         upd_type = chat_type or ""
-        await self.conn.execute(
-            """
-            INSERT INTO chats(chat_id, title, username, chat_type, updated_at)
-            VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chats.title END,
-                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE chats.username END,
-                chat_type = CASE WHEN ? != '' THEN ? ELSE chats.chat_type END,
-                updated_at = excluded.updated_at
-            """,
-            (chat_id, title or "", username or "", ins_type, now, upd_type, upd_type),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO chats(chat_id, title, username, chat_type, updated_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chats.title END,
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE chats.username END,
+                    chat_type = CASE WHEN ? != '' THEN ? ELSE chats.chat_type END,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, title or "", username or "", ins_type, now, upd_type, upd_type),
+            )
+            await self.conn.commit()
         return await self.get_chat(chat_id)
 
     async def get_chat(self, chat_id: int) -> Optional[dict[str, Any]]:
@@ -777,8 +813,9 @@ class Database:
             clean["updated_at"] = time.time()
             sets = ", ".join(f"{k} = ?" for k in clean)
             vals = list(clean.values()) + [chat_id]
-            await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
-            await self.conn.commit()
+            async with self._write_lock:
+                await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
+                await self.conn.commit()
         return await self.get_chat(chat_id)
 
     # ---- Messages ----
@@ -926,9 +963,13 @@ class Database:
         end_ts: Optional[float] = None,
         limit: int = 15000,
         thread_id: int = 0,
+        *,
+        sender_id: Optional[int] = None,
+        allow_partial: bool = False,
     ) -> tuple[Optional[float], Optional[float], list[dict[str, Any]]]:
         """Fast local SQLite lookup for a date range. Returns (min_ts, max_ts, chronological_rows).
-        If local history doesn't start at or before start_ts, returns (min_ts, max_ts, []) without scanning rows."""
+        When allow_partial=False (default), returns (min_ts, max_ts, []) if local history starts after start_ts.
+        When allow_partial=True, returns whatever local rows exist in [start_ts, end_ts) so callers can delta-backfill only the uncovered tail."""
         cid = int(chat_id)
         tid = int(thread_id or 0)
         if tid > 0:
@@ -946,7 +987,7 @@ class Database:
             return None, None, []
         min_ts = float(bounds["min_ts"])
         max_ts = float(bounds["max_ts"])
-        if min_ts > float(start_ts):
+        if not allow_partial and min_ts > float(start_ts):
             return min_ts, max_ts, []
         lim = max(1, min(15000, int(limit or 2000)))
         clauses = ["chat_id = ?", "ts >= ?"]
@@ -954,6 +995,9 @@ class Database:
         if tid > 0:
             clauses.append("thread_id = ?")
             params.append(tid)
+        if sender_id is not None and int(sender_id) > 0:
+            clauses.append("sender_id = ?")
+            params.append(int(sender_id))
         if end_ts is not None:
             clauses.append("ts < ?")
             params.append(float(end_ts))
@@ -1047,11 +1091,12 @@ class Database:
         desc = (media_desc or "").strip()[:700]
         if not desc:
             return
-        await self.conn.execute(
-            "UPDATE messages SET media_desc=? WHERE chat_id=? AND msg_id=?",
-            (desc, int(chat_id), int(msg_id)),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE messages SET media_desc=? WHERE chat_id=? AND msg_id=?",
+                (desc, int(chat_id), int(msg_id)),
+            )
+            await self.conn.commit()
 
     async def get_vault_desc_by_msg_id(self, chat_id: int, source_msg_id: int) -> str:
         cur = await self.conn.execute(
@@ -1246,57 +1291,69 @@ class Database:
         bonus_msg: Optional[int] = None,
         bonus_art: Optional[int] = None,
     ) -> None:
-        cur = await self.get_subscription(chat_id, user_id)
-        bm = (cur["bonus_msg"] if cur else 0) if bonus_msg is None else bonus_msg
-        ba = (cur["bonus_art"] if cur else 0) if bonus_art is None else bonus_art
-        await self.conn.execute(
-            """
-            INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                tier=excluded.tier, expires_at=excluded.expires_at,
-                bonus_msg=excluded.bonus_msg, bonus_art=excluded.bonus_art, updated_at=excluded.updated_at
-            """,
-            (chat_id, user_id, tier, expires_at, bm, ba, time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            cur = await self.get_subscription(chat_id, user_id)
+            bm = (cur["bonus_msg"] if cur else 0) if bonus_msg is None else bonus_msg
+            ba = (cur["bonus_art"] if cur else 0) if bonus_art is None else bonus_art
+            await self.conn.execute(
+                """
+                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    tier=excluded.tier, expires_at=excluded.expires_at,
+                    bonus_msg=excluded.bonus_msg, bonus_art=excluded.bonus_art, updated_at=excluded.updated_at
+                """,
+                (chat_id, user_id, tier, expires_at, bm, ba, time.time()),
+            )
+            await self.conn.commit()
 
     async def adjust_user_bonus(self, chat_id: int, user_id: int, delta_msg: int = 0, delta_art: int = 0) -> dict[str, Any]:
-        cur = await self.get_subscription(chat_id, user_id)
-        tier = cur["tier"] if cur else "free"
-        exp = cur["expires_at"] if cur else None
-        bm = int((cur["bonus_msg"] if cur else 0) + delta_msg)
-        ba = int((cur["bonus_art"] if cur else 0) + delta_art)
-        await self.set_subscription(chat_id, user_id, tier, exp, bm, ba)
+        dm = int(delta_msg or 0)
+        da = int(delta_art or 0)
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, updated_at)
+                VALUES(?, ?, 'free', NULL, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    bonus_msg = subscriptions.bonus_msg + excluded.bonus_msg,
+                    bonus_art = subscriptions.bonus_art + excluded.bonus_art,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, user_id, dm, da, time.time()),
+            )
+            await self.conn.commit()
         return await self.get_subscription(chat_id, user_id)
 
     async def reset_user_daily_usage(self, day: str, chat_id: int, user_id: int) -> None:
-        await self.conn.execute(
-            "DELETE FROM usage_daily WHERE day = ? AND chat_id = ? AND user_id = ?",
-            (day, chat_id, user_id),
-        )
-        await self.conn.execute(
-            "DELETE FROM usage_window WHERE chat_id = ? AND user_id = ?",
-            (chat_id, user_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "DELETE FROM usage_daily WHERE day = ? AND chat_id = ? AND user_id = ?",
+                (day, chat_id, user_id),
+            )
+            await self.conn.execute(
+                "DELETE FROM usage_window WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+            await self.conn.commit()
 
     async def reset_all_usage(self, day: str, chat_id: Optional[int] = None) -> None:
-        if chat_id is not None:
-            await self.conn.execute("DELETE FROM usage_daily WHERE day = ? AND chat_id = ?", (day, int(chat_id)))
-            await self.conn.execute("DELETE FROM usage_window WHERE chat_id = ?", (int(chat_id),))
-            await self.conn.execute(
-                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ? AND chat_id = ?",
-                (day, int(chat_id)),
-            )
-        else:
-            await self.conn.execute("DELETE FROM usage_daily WHERE day = ?", (day,))
-            await self.conn.execute("DELETE FROM usage_window")
-            await self.conn.execute(
-                "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ?",
-                (day,),
-            )
-        await self.conn.commit()
+        async with self._write_lock:
+            if chat_id is not None:
+                await self.conn.execute("DELETE FROM usage_daily WHERE day = ? AND chat_id = ?", (day, int(chat_id)))
+                await self.conn.execute("DELETE FROM usage_window WHERE chat_id = ?", (int(chat_id),))
+                await self.conn.execute(
+                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ? AND chat_id = ?",
+                    (day, int(chat_id)),
+                )
+            else:
+                await self.conn.execute("DELETE FROM usage_daily WHERE day = ?", (day,))
+                await self.conn.execute("DELETE FROM usage_window")
+                await self.conn.execute(
+                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ?",
+                    (day,),
+                )
+            await self.conn.commit()
 
     async def list_subscriptions(self, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
         if chat_id is not None:
@@ -1354,45 +1411,48 @@ class Database:
         }
 
     async def mark_chat_budget_warned(self, day: str, chat_id: int) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, warned_chat)
-            VALUES(?, ?, 0, 0, 1)
-            ON CONFLICT(day, chat_id) DO UPDATE SET warned_chat = 1
-            """,
-            (day, int(chat_id)),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, warned_chat)
+                VALUES(?, ?, 0, 0, 1)
+                ON CONFLICT(day, chat_id) DO UPDATE SET warned_chat = 1
+                """,
+                (day, int(chat_id)),
+            )
+            await self.conn.commit()
 
     async def add_chat_budget_used(self, day: str, chat_id: int, delta_msg: int = 0, delta_art: int = 0) -> None:
         dm = max(0, int(delta_msg or 0))
         da = max(0, int(delta_art or 0))
         if not dm and not da:
             return
-        await self.conn.execute(
-            """
-            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used)
-            VALUES(?, ?, ?, ?)
-            ON CONFLICT(day, chat_id) DO UPDATE SET
-                msg_used = chat_budget_daily.msg_used + excluded.msg_used,
-                art_used = chat_budget_daily.art_used + excluded.art_used
-            """,
-            (day, int(chat_id), dm, da),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(day, chat_id) DO UPDATE SET
+                    msg_used = chat_budget_daily.msg_used + excluded.msg_used,
+                    art_used = chat_budget_daily.art_used + excluded.art_used
+                """,
+                (day, int(chat_id), dm, da),
+            )
+            await self.conn.commit()
 
     async def add_chat_budget(self, day: str, chat_id: int, extra_msg: int = 0, extra_art: int = 0) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, extra_msg, extra_art)
-            VALUES(?, ?, 0, 0, ?, ?)
-            ON CONFLICT(day, chat_id) DO UPDATE SET
-                extra_msg = chat_budget_daily.extra_msg + excluded.extra_msg,
-                extra_art = chat_budget_daily.extra_art + excluded.extra_art
-            """,
-            (day, chat_id, extra_msg, extra_art),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, extra_msg, extra_art)
+                VALUES(?, ?, 0, 0, ?, ?)
+                ON CONFLICT(day, chat_id) DO UPDATE SET
+                    extra_msg = chat_budget_daily.extra_msg + excluded.extra_msg,
+                    extra_art = chat_budget_daily.extra_art + excluded.extra_art
+                """,
+                (day, chat_id, extra_msg, extra_art),
+            )
+            await self.conn.commit()
 
     async def count_window_usage(self, chat_id: int, user_id: int, since_ts: float, kind: str = "msg") -> int:
         cur = await self.conn.execute(
@@ -1414,52 +1474,55 @@ class Database:
         m_inc = 1 if kind == "msg" else 0
         a_inc = 1 if kind == "art" else 0
         last_art = now_ts if kind == "art" else 0.0
-        await self.conn.execute(
-            """
-            INSERT INTO usage_daily(day, chat_id, user_id, msg_used, art_used)
-            VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(day, chat_id, user_id) DO UPDATE SET
-                msg_used = usage_daily.msg_used + excluded.msg_used,
-                art_used = usage_daily.art_used + excluded.art_used
-            """,
-            (day, chat_id, user_id, m_inc, a_inc),
-        )
-        await self.conn.execute(
-            """
-            INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, last_art_ts)
-            VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(day, chat_id) DO UPDATE SET
-                msg_used = chat_budget_daily.msg_used + excluded.msg_used,
-                art_used = chat_budget_daily.art_used + excluded.art_used,
-                last_art_ts = CASE WHEN excluded.last_art_ts > 0 THEN excluded.last_art_ts ELSE chat_budget_daily.last_art_ts END
-            """,
-            (day, chat_id, m_inc, a_inc, last_art),
-        )
-        await self.conn.execute(
-            "INSERT INTO usage_window(chat_id, user_id, ts, kind) VALUES(?, ?, ?, ?)",
-            (chat_id, user_id, now_ts, kind),
-        )
-        await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now_ts - 86400,))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO usage_daily(day, chat_id, user_id, msg_used, art_used)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(day, chat_id, user_id) DO UPDATE SET
+                    msg_used = usage_daily.msg_used + excluded.msg_used,
+                    art_used = usage_daily.art_used + excluded.art_used
+                """,
+                (day, chat_id, user_id, m_inc, a_inc),
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, last_art_ts)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(day, chat_id) DO UPDATE SET
+                    msg_used = chat_budget_daily.msg_used + excluded.msg_used,
+                    art_used = chat_budget_daily.art_used + excluded.art_used,
+                    last_art_ts = CASE WHEN excluded.last_art_ts > 0 THEN excluded.last_art_ts ELSE chat_budget_daily.last_art_ts END
+                """,
+                (day, chat_id, m_inc, a_inc, last_art),
+            )
+            await self.conn.execute(
+                "INSERT INTO usage_window(chat_id, user_id, ts, kind) VALUES(?, ?, ?, ?)",
+                (chat_id, user_id, now_ts, kind),
+            )
+            await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now_ts - 86400,))
+            await self.conn.commit()
 
     async def clear_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
         col = "warned_msg" if kind == "msg" else "warned_art"
-        await self.conn.execute(
-            f"UPDATE usage_daily SET {col} = 0 WHERE day = ? AND chat_id = ? AND user_id = ?",
-            (day, chat_id, user_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                f"UPDATE usage_daily SET {col} = 0 WHERE day = ? AND chat_id = ? AND user_id = ?",
+                (day, chat_id, user_id),
+            )
+            await self.conn.commit()
 
     async def mark_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
         col = "warned_msg" if kind == "msg" else "warned_art"
-        await self.conn.execute(
-            f"""
-            INSERT INTO usage_daily(day, chat_id, user_id, {col}) VALUES(?, ?, ?, 1)
-            ON CONFLICT(day, chat_id, user_id) DO UPDATE SET {col} = 1
-            """,
-            (day, chat_id, user_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                f"""
+                INSERT INTO usage_daily(day, chat_id, user_id, {col}) VALUES(?, ?, ?, 1)
+                ON CONFLICT(day, chat_id, user_id) DO UPDATE SET {col} = 1
+                """,
+                (day, chat_id, user_id),
+            )
+            await self.conn.commit()
 
     async def get_top_daily_users(self, day: str, chat_id: int, limit: int = 30) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -1501,28 +1564,29 @@ class Database:
         approved: int = 1,
         added_by: int = 0,
     ) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO stickers
-            (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(doc_id) DO UPDATE SET
-                access_hash=excluded.access_hash,
-                file_reference_b64=excluded.file_reference_b64,
-                pack_short=CASE WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END,
-                pack_title=CASE WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END,
-                alt_emoji=CASE WHEN excluded.alt_emoji != '' THEN excluded.alt_emoji ELSE stickers.alt_emoji END,
-                description=CASE WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END,
-                mood_tags=CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END,
-                mime_type=excluded.mime_type,
-                approved=excluded.approved
-            """,
-            (
-                doc_id, access_hash, file_reference_b64, pack_short, pack_title,
-                alt_emoji, description, mood_tags, mime_type, approved, added_by, time.time(),
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO stickers
+                (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    access_hash=excluded.access_hash,
+                    file_reference_b64=excluded.file_reference_b64,
+                    pack_short=CASE WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END,
+                    pack_title=CASE WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END,
+                    alt_emoji=CASE WHEN excluded.alt_emoji != '' THEN excluded.alt_emoji ELSE stickers.alt_emoji END,
+                    description=CASE WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END,
+                    mood_tags=CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END,
+                    mime_type=excluded.mime_type,
+                    approved=excluded.approved
+                """,
+                (
+                    doc_id, access_hash, file_reference_b64, pack_short, pack_title,
+                    alt_emoji, description, mood_tags, mime_type, approved, added_by, time.time(),
+                ),
+            )
+            await self.conn.commit()
 
     async def list_stickers(self, approved_only: bool = True) -> list[dict[str, Any]]:
         sql = "SELECT * FROM stickers" + (" WHERE approved = 1" if approved_only else "") + " ORDER BY use_count DESC, created_at DESC"
@@ -1535,39 +1599,43 @@ class Database:
         return dict(row) if row else None
 
     async def update_sticker_ref(self, doc_id: int, access_hash: int, file_reference_b64: str) -> None:
-        await self.conn.execute(
-            "UPDATE stickers SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
-            (access_hash, file_reference_b64, doc_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE stickers SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
+                (access_hash, file_reference_b64, doc_id),
+            )
+            await self.conn.commit()
 
     async def bump_sticker_use(self, doc_id: int) -> None:
-        await self.conn.execute("UPDATE stickers SET use_count = use_count + 1 WHERE doc_id = ?", (doc_id,))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("UPDATE stickers SET use_count = use_count + 1 WHERE doc_id = ?", (doc_id,))
+            await self.conn.commit()
 
     async def update_sticker_meta(self, doc_id: int, description: str, mood_tags: str, approved: int) -> None:
-        await self.conn.execute(
-            "UPDATE stickers SET description = ?, mood_tags = ?, approved = ? WHERE doc_id = ?",
-            (description, mood_tags, approved, doc_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE stickers SET description = ?, mood_tags = ?, approved = ? WHERE doc_id = ?",
+                (description, mood_tags, approved, doc_id),
+            )
+            await self.conn.commit()
 
     # ---- Lore / Fandom ----
     async def upsert_lore(
         self, slug: str, title: str, aliases: str, content: str, image_path: str = "", scope: str = "global"
     ) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO lore(slug, title, aliases, content, image_path, scope, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                title=excluded.title, aliases=excluded.aliases, content=excluded.content,
-                image_path=CASE WHEN excluded.image_path != '' THEN excluded.image_path ELSE lore.image_path END,
-                scope=excluded.scope, updated_at=excluded.updated_at
-            """,
-            (slug, title, aliases, content, image_path, scope, time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO lore(slug, title, aliases, content, image_path, scope, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    title=excluded.title, aliases=excluded.aliases, content=excluded.content,
+                    image_path=CASE WHEN excluded.image_path != '' THEN excluded.image_path ELSE lore.image_path END,
+                    scope=excluded.scope, updated_at=excluded.updated_at
+                """,
+                (slug, title, aliases, content, image_path, scope, time.time()),
+            )
+            await self.conn.commit()
 
     async def list_lore(self) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM lore ORDER BY title ASC")
@@ -1579,8 +1647,9 @@ class Database:
         return [r for r in rows if self._lore_visible(r, int(chat_id))]
 
     async def delete_lore(self, slug: str) -> None:
-        await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
+            await self.conn.commit()
 
     async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
@@ -1675,21 +1744,22 @@ class Database:
         source_kind: str = "manual",
         sender_name: str = "",
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO media_vault(
-                chat_id, source_msg_id, media_kind, title, tags, note, vision_desc,
-                file_path, mime_type, added_by, created_at, dhash, source_kind, sender_name
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO media_vault(
+                    chat_id, source_msg_id, media_kind, title, tags, note, vision_desc,
+                    file_path, mime_type, added_by, created_at, dhash, source_kind, sender_name
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_id, source_msg_id, media_kind, title[:160], tags[:300], note[:400], vision_desc[:600],
+                    file_path, mime_type, added_by, time.time(), (dhash or "")[:32], (source_kind or "manual")[:24], (sender_name or "")[:64],
+                ),
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                chat_id, source_msg_id, media_kind, title[:160], tags[:300], note[:400], vision_desc[:600],
-                file_path, mime_type, added_by, time.time(), (dhash or "")[:32], (source_kind or "manual")[:24], (sender_name or "")[:64],
-            ),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
 
     async def find_media_by_dhash(self, chat_id: int, dhash: str, max_hamming: int = 4) -> Optional[dict[str, Any]]:
         if not dhash or len(dhash) != 16:
@@ -1745,9 +1815,11 @@ class Database:
                 except OSError:
                     pass
         ph = ",".join("?" for _ in ids)
-        await self.conn.execute(f"DELETE FROM media_vault WHERE id IN ({ph})", ids)
-        await self._delete_vec_by_query(f"kind = 'vault' AND ref_id IN ({ph})", ids, commit=False)
-        await self.conn.commit()
+        async with self._vec_lock:
+            async with self._write_lock:
+                await self.conn.execute(f"DELETE FROM media_vault WHERE id IN ({ph})", ids)
+                await self._delete_vec_by_query_locked(f"kind = 'vault' AND ref_id IN ({ph})", ids)
+                await self.conn.commit()
         return len(ids)
 
     async def list_chat_media_only(
@@ -2011,21 +2083,25 @@ class Database:
         return [item[3] for item in scored[:limit]]
 
     async def update_media_item(self, media_id: int, title: str, tags: str, note: str) -> None:
-        await self.conn.execute(
-            "UPDATE media_vault SET title = ?, tags = ?, note = ? WHERE id = ?",
-            (title, tags, note, media_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE media_vault SET title = ?, tags = ?, note = ? WHERE id = ?",
+                (title, tags, note, media_id),
+            )
+            await self.conn.commit()
 
     async def bump_media_use(self, media_id: int) -> None:
-        await self.conn.execute("UPDATE media_vault SET use_count = use_count + 1 WHERE id = ?", (media_id,))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("UPDATE media_vault SET use_count = use_count + 1 WHERE id = ?", (media_id,))
+            await self.conn.commit()
 
     async def delete_media_item(self, media_id: int) -> Optional[str]:
         row = await self.get_media_item(media_id)
-        await self.conn.execute("DELETE FROM media_vault WHERE id = ?", (media_id,))
-        await self._delete_vec_by_query("kind = 'vault' AND ref_id = ?", [int(media_id)], commit=False)
-        await self.conn.commit()
+        async with self._vec_lock:
+            async with self._write_lock:
+                await self.conn.execute("DELETE FROM media_vault WHERE id = ?", (media_id,))
+                await self._delete_vec_by_query_locked("kind = 'vault' AND ref_id = ?", [int(media_id)])
+                await self.conn.commit()
         return row["file_path"] if row else None
 
     async def get_chat_vault_stats(self, chat_id: int) -> tuple[int, int]:
@@ -2096,50 +2172,52 @@ class Database:
         un = (username or "").strip().lstrip("@").lower()
         if uid <= 0 and not un:
             raise ValueError("Нужен user_id или username")
-        # Deduplicate by user_id or username
-        if uid > 0:
-            cur = await self.conn.execute("SELECT id FROM ignored_users WHERE user_id = ?", (uid,))
-            row = await cur.fetchone()
-            if row:
-                await self.conn.execute(
-                    "UPDATE ignored_users SET username = CASE WHEN ? != '' THEN ? ELSE username END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
-                    (un, un, reason, reason, row["id"]),
-                )
-                await self.conn.commit()
-                return int(row["id"])
-        if un:
-            cur = await self.conn.execute("SELECT id FROM ignored_users WHERE LOWER(username) = ?", (un,))
-            row = await cur.fetchone()
-            if row:
-                await self.conn.execute(
-                    "UPDATE ignored_users SET user_id = CASE WHEN ? > 0 THEN ? ELSE user_id END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
-                    (uid, uid, reason, reason, row["id"]),
-                )
-                await self.conn.commit()
-                return int(row["id"])
-        cur = await self.conn.execute(
-            "INSERT INTO ignored_users(user_id, username, reason, added_by, created_at) VALUES(?, ?, ?, ?, ?)",
-            (uid, un, (reason or "").strip()[:200], int(added_by or 0), time.time()),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        async with self._write_lock:
+            # Deduplicate by user_id or username
+            if uid > 0:
+                cur = await self.conn.execute("SELECT id FROM ignored_users WHERE user_id = ?", (uid,))
+                row = await cur.fetchone()
+                if row:
+                    await self.conn.execute(
+                        "UPDATE ignored_users SET username = CASE WHEN ? != '' THEN ? ELSE username END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
+                        (un, un, reason, reason, row["id"]),
+                    )
+                    await self.conn.commit()
+                    return int(row["id"])
+            if un:
+                cur = await self.conn.execute("SELECT id FROM ignored_users WHERE LOWER(username) = ?", (un,))
+                row = await cur.fetchone()
+                if row:
+                    await self.conn.execute(
+                        "UPDATE ignored_users SET user_id = CASE WHEN ? > 0 THEN ? ELSE user_id END, reason = CASE WHEN ? != '' THEN ? ELSE reason END WHERE id = ?",
+                        (uid, uid, reason, reason, row["id"]),
+                    )
+                    await self.conn.commit()
+                    return int(row["id"])
+            cur = await self.conn.execute(
+                "INSERT INTO ignored_users(user_id, username, reason, added_by, created_at) VALUES(?, ?, ?, ?, ?)",
+                (uid, un, (reason or "").strip()[:200], int(added_by or 0), time.time()),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
 
     async def remove_ignored_user(self, *, item_id: int = 0, user_id: int = 0, username: str = "") -> int:
-        if item_id > 0:
-            cur = await self.conn.execute("DELETE FROM ignored_users WHERE id = ?", (int(item_id),))
+        async with self._write_lock:
+            if item_id > 0:
+                cur = await self.conn.execute("DELETE FROM ignored_users WHERE id = ?", (int(item_id),))
+                await self.conn.commit()
+                return int(cur.rowcount or 0)
+            uid = int(user_id or 0)
+            un = (username or "").strip().lstrip("@").lower()
+            deleted = 0
+            if uid > 0:
+                cur = await self.conn.execute("DELETE FROM ignored_users WHERE user_id = ?", (uid,))
+                deleted += int(cur.rowcount or 0)
+            if un:
+                cur = await self.conn.execute("DELETE FROM ignored_users WHERE LOWER(username) = ?", (un,))
+                deleted += int(cur.rowcount or 0)
             await self.conn.commit()
-            return int(cur.rowcount or 0)
-        uid = int(user_id or 0)
-        un = (username or "").strip().lstrip("@").lower()
-        deleted = 0
-        if uid > 0:
-            cur = await self.conn.execute("DELETE FROM ignored_users WHERE user_id = ?", (uid,))
-            deleted += int(cur.rowcount or 0)
-        if un:
-            cur = await self.conn.execute("DELETE FROM ignored_users WHERE LOWER(username) = ?", (un,))
-            deleted += int(cur.rowcount or 0)
-        await self.conn.commit()
-        return deleted
+            return deleted
 
     async def list_ignored_users(self) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM ignored_users ORDER BY id DESC")
@@ -2172,13 +2250,14 @@ class Database:
         created_by: int = 0,
         thread_id: int = 0,
     ) -> int:
-        cur = await self.conn.execute(
-            "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id) "
-            "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-            (chat_id, target_user[:80], about[:280], ping_at, time.time(), (recurrence or "")[:20], int(created_by or 0), int(thread_id or 0)),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id) "
+                "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                (chat_id, target_user[:80], about[:280], ping_at, time.time(), (recurrence or "")[:20], int(created_by or 0), int(thread_id or 0)),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
 
     async def list_chat_agenda(self, chat_id: int, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -2188,18 +2267,19 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def cancel_agenda_item(self, item_id: int, chat_id: Optional[int] = None) -> bool:
-        if chat_id is not None:
-            cur = await self.conn.execute(
-                "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND chat_id = ? AND status = 'pending'",
-                (int(item_id), int(chat_id)),
-            )
-        else:
-            cur = await self.conn.execute(
-                "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
-                (int(item_id),),
-            )
-        await self.conn.commit()
-        return (cur.rowcount or 0) > 0
+        async with self._write_lock:
+            if chat_id is not None:
+                cur = await self.conn.execute(
+                    "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND chat_id = ? AND status = 'pending'",
+                    (int(item_id), int(chat_id)),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "UPDATE agenda_items SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+                    (int(item_id),),
+                )
+            await self.conn.commit()
+            return (cur.rowcount or 0) > 0
 
     async def list_due_agenda(self, now_ts: float, limit: int = 5) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -2213,12 +2293,14 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def mark_agenda_status(self, item_id: int, status: str) -> None:
-        await self.conn.execute("UPDATE agenda_items SET status = ? WHERE id = ?", (status, item_id))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("UPDATE agenda_items SET status = ? WHERE id = ?", (status, item_id))
+            await self.conn.commit()
 
     async def reschedule_agenda(self, item_id: int, ping_at: float) -> None:
-        await self.conn.execute("UPDATE agenda_items SET ping_at = ? WHERE id = ?", (ping_at, item_id))
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute("UPDATE agenda_items SET ping_at = ? WHERE id = ?", (ping_at, item_id))
+            await self.conn.commit()
 
     async def count_pending_agenda(self, chat_id: int) -> int:
         cur = await self.conn.execute(
@@ -2251,20 +2333,21 @@ class Database:
                 "                tts_provider=CASE WHEN excluded.tts_provider != '' THEN excluded.tts_provider ELSE personas.tts_provider END,"
             )
         )
-        await self.conn.execute(
-            f"""
-            INSERT INTO personas(id, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id, tts_provider, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name=excluded.name, description=excluded.description, system_prompt=excluded.system_prompt,
-                burst_enabled=excluded.burst_enabled, max_burst=excluded.max_burst,
-                temperature=excluded.temperature, is_default=excluded.is_default,
-                {voice_sql}
-                updated_at=excluded.updated_at
-            """,
-            (pid, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id or "", tts_provider or "", time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                f"""
+                INSERT INTO personas(id, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id, tts_provider, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name, description=excluded.description, system_prompt=excluded.system_prompt,
+                    burst_enabled=excluded.burst_enabled, max_burst=excluded.max_burst,
+                    temperature=excluded.temperature, is_default=excluded.is_default,
+                    {voice_sql}
+                    updated_at=excluded.updated_at
+                """,
+                (pid, name, description, system_prompt, burst_enabled, max_burst, temperature, is_default, voice_id or "", tts_provider or "", time.time()),
+            )
+            await self.conn.commit()
 
     async def get_persona(self, pid: str) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM personas WHERE id = ?", (pid,))
@@ -2289,21 +2372,22 @@ class Database:
         summary: str = "",
         error: str = "",
     ) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO audit_log(ts, chat_id, user_id, kind, model, prompt_tokens, cached_tokens, completion_tokens, latency_ms, summary, error)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                time.time(), chat_id, user_id, kind, model,
-                prompt_tokens, cached_tokens, completion_tokens, latency_ms,
-                summary[:400], error[:400],
-            ),
-        )
-        await self.conn.execute(
-            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1000)"
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO audit_log(ts, chat_id, user_id, kind, model, prompt_tokens, cached_tokens, completion_tokens, latency_ms, summary, error)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(), chat_id, user_id, kind, model,
+                    prompt_tokens, cached_tokens, completion_tokens, latency_ms,
+                    summary[:400], error[:400],
+                ),
+            )
+            await self.conn.execute(
+                "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1000)"
+            )
+            await self.conn.commit()
 
     async def get_audit_log(self, limit: int = 60) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
@@ -2409,18 +2493,19 @@ class Database:
         reason: str,
         frames_checked: int = 1,
     ) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO media_safety_cache(sha256, dhash, safe, category, score, model, reason, frames_checked, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(sha256) DO UPDATE SET
-                dhash=excluded.dhash, safe=excluded.safe, category=excluded.category,
-                score=excluded.score, model=excluded.model, reason=excluded.reason,
-                frames_checked=excluded.frames_checked, updated_at=excluded.updated_at
-            """,
-            (sha256, dhash or "", 1 if safe else 0, category[:60], float(score), model[:80], reason[:240], int(frames_checked), time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO media_safety_cache(sha256, dhash, safe, category, score, model, reason, frames_checked, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha256) DO UPDATE SET
+                    dhash=excluded.dhash, safe=excluded.safe, category=excluded.category,
+                    score=excluded.score, model=excluded.model, reason=excluded.reason,
+                    frames_checked=excluded.frames_checked, updated_at=excluded.updated_at
+                """,
+                (sha256, dhash or "", 1 if safe else 0, category[:60], float(score), model[:80], reason[:240], int(frames_checked), time.time()),
+            )
+            await self.conn.commit()
 
     # ---- v3: Hybrid Vector + FTS5 Memory Index ----
     async def _upsert_vec_item_locked(
@@ -2665,12 +2750,13 @@ class Database:
     # ---- v3: Interactive Chat Games & Leaderboard ----
     async def create_game(self, chat_id: int, game_type: str, state: dict[str, Any]) -> int:
         now = time.time()
-        cur = await self.conn.execute(
-            "INSERT INTO game_sessions(chat_id, game_type, status, state_json, created_at, updated_at) VALUES(?, ?, 'active', ?, ?, ?)",
-            (int(chat_id), game_type[:32], json.dumps(state, ensure_ascii=False), now, now),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "INSERT INTO game_sessions(chat_id, game_type, status, state_json, created_at, updated_at) VALUES(?, ?, 'active', ?, ?, ?)",
+                (int(chat_id), game_type[:32], json.dumps(state, ensure_ascii=False), now, now),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
 
     async def get_active_game(self, chat_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -2688,39 +2774,42 @@ class Database:
         return d
 
     async def update_game_state(self, game_id: int, state: dict[str, Any]) -> None:
-        await self.conn.execute(
-            "UPDATE game_sessions SET state_json = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(state, ensure_ascii=False), time.time(), int(game_id)),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE game_sessions SET state_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(state, ensure_ascii=False), time.time(), int(game_id)),
+            )
+            await self.conn.commit()
 
     async def finish_game(self, game_id: int, status: str = "finished") -> None:
-        await self.conn.execute(
-            "UPDATE game_sessions SET status = ?, updated_at = ? WHERE id = ?",
-            (status[:24], time.time(), int(game_id)),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE game_sessions SET status = ?, updated_at = ? WHERE id = ?",
+                (status[:24], time.time(), int(game_id)),
+            )
+            await self.conn.commit()
 
     async def add_game_score(self, chat_id: int, user_id: int, display_name: str, points: int, *, win: bool = False) -> int:
         now = time.time()
-        await self.conn.execute(
-            """
-            INSERT INTO game_scores(chat_id, user_id, display_name, points, wins, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE game_scores.display_name END,
-                points = game_scores.points + excluded.points,
-                wins = game_scores.wins + excluded.wins,
-                updated_at = excluded.updated_at
-            """,
-            (int(chat_id), int(user_id), (display_name or "")[:64], int(points), 1 if win else 0, now),
-        )
-        await self.conn.commit()
-        cur = await self.conn.execute(
-            "SELECT points FROM game_scores WHERE chat_id = ? AND user_id = ?", (int(chat_id), int(user_id))
-        )
-        r = await cur.fetchone()
-        return int(r["points"]) if r else int(points)
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO game_scores(chat_id, user_id, display_name, points, wins, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE game_scores.display_name END,
+                    points = game_scores.points + excluded.points,
+                    wins = game_scores.wins + excluded.wins,
+                    updated_at = excluded.updated_at
+                """,
+                (int(chat_id), int(user_id), (display_name or "")[:64], int(points), 1 if win else 0, now),
+            )
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT points FROM game_scores WHERE chat_id = ? AND user_id = ?", (int(chat_id), int(user_id))
+            )
+            r = await cur.fetchone()
+            return int(r["points"]) if r else int(points)
 
     async def get_game_leaderboard(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
@@ -2783,7 +2872,7 @@ class Database:
                 """,
                 (
                     time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
-                    json.dumps(steps[:60], ensure_ascii=False, default=str)[:24000],
+                    _serialize_steps_json(steps, max_chars=24000),
                     int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
                     str(turn_id or "")[:40],
                     str(trigger_kind or "direct")[:32],
@@ -3178,13 +3267,14 @@ class Database:
         proposed_by: int = 0,
     ) -> int:
         now = time.time()
-        cur = await self.conn.execute(
-            "INSERT INTO skill_drafts(slug, title, description, markdown, source_chat_id, proposed_by, status, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-            (slug[:48], title[:120], description[:300], markdown[:12000], int(source_chat_id), int(proposed_by), now, now),
-        )
-        await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "INSERT INTO skill_drafts(slug, title, description, markdown, source_chat_id, proposed_by, status, created_at, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (slug[:48], title[:120], description[:300], markdown[:12000], int(source_chat_id), int(proposed_by), now, now),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
 
     async def get_skill_draft(self, draft_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM skill_drafts WHERE id = ?", (int(draft_id),))
@@ -3201,17 +3291,18 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def set_skill_draft_status(self, draft_id: int, status: str, markdown: Optional[str] = None) -> None:
-        if markdown is not None:
-            await self.conn.execute(
-                "UPDATE skill_drafts SET status = ?, markdown = ?, updated_at = ? WHERE id = ?",
-                (status[:24], markdown[:12000], time.time(), int(draft_id)),
-            )
-        else:
-            await self.conn.execute(
-                "UPDATE skill_drafts SET status = ?, updated_at = ? WHERE id = ?",
-                (status[:24], time.time(), int(draft_id)),
-            )
-        await self.conn.commit()
+        async with self._write_lock:
+            if markdown is not None:
+                await self.conn.execute(
+                    "UPDATE skill_drafts SET status = ?, markdown = ?, updated_at = ? WHERE id = ?",
+                    (status[:24], markdown[:12000], time.time(), int(draft_id)),
+                )
+            else:
+                await self.conn.execute(
+                    "UPDATE skill_drafts SET status = ?, updated_at = ? WHERE id = ?",
+                    (status[:24], time.time(), int(draft_id)),
+                )
+            await self.conn.commit()
 
     async def get_user_dialog_exchanges_with_bot(
         self, chat_id: int, user_id: int, limit: int = 24

@@ -29,12 +29,11 @@ from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
 from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
-from .telemetry import emit_event
+from .telemetry import emit_event, get_bot_version
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 from .pinterest import get_pinterest_client
-from .telemetry import emit_event
 
 log = logging.getLogger("slavik.art")
 _INTERNAL_URL_RE = re.compile(r"https?://\S+", re.I)
@@ -1114,14 +1113,17 @@ class ArtPipeline:
         ct = _sniff_image_mime(ir.content) or (ir.content_type if ir.content_type in ("image/jpeg", "image/png", "image/webp") else "")
         if ct not in ("image/jpeg", "image/png", "image/webp"):
             return None
-        if not allow_nsfw:
-            if self.media_gate is not None:
-                v_ref = await self.media_gate.check_bytes(ir.content, mime_hint=ct, label=f"{label}:{u[:60]}")
-            else:
-                v_ref = await self.llm.check_image_safety(ir.content, mime_type=ct)
-            if not v_ref.get("safe"):
-                log.warning("Blocked unsafe reference URL %s (%s)", u[:80], v_ref.get("category"))
-                return None
+        if self.media_gate is not None:
+            v_ref = await self.media_gate.check_bytes(
+                ir.content, mime_hint=ct, label=f"{label}:{u[:60]}", allow_nsfw=allow_nsfw
+            )
+        else:
+            v_ref = await self.llm.check_image_safety(
+                ir.content, mime_type=ct, **({"allow_nsfw": True} if allow_nsfw else {})
+            )
+        if not v_ref.get("safe"):
+            log.warning("Blocked unsafe reference URL %s (%s)", u[:80], v_ref.get("category"))
+            return None
         return ir.content, ct
 
     async def run_prompt_master(
@@ -1649,20 +1651,26 @@ class ArtPipeline:
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
 
-            # Fail-closed safety gate on generated art before posting in SFW chats (H2 + Claude #1)
-            if not allow_nsfw:
-                if self.media_gate is not None:
-                    v_gen = await self.media_gate.check_bytes(
-                        img_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label=("gen_sticker" if as_sticker else "gen_art")
-                    )
-                else:
-                    v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
-                if not v_gen.get("safe"):
-                    emit_event(
-                        "art_safety_block", chat_id=job.chat_id, user_id=job.user_id, ok=False,
-                        data={"job_id": job.job_id, "category": v_gen.get("category"), "score": v_gen.get("score"), "prompt": job.raw_request[:120]},
-                    )
-                    raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
+            # Fail-closed safety gate on generated art before posting (SFW full check; 18+ red-lines: CSAM/gore/extremism)
+            if self.media_gate is not None:
+                v_gen = await self.media_gate.check_bytes(
+                    img_bytes,
+                    mime_hint=mime,
+                    chat_id=job.chat_id,
+                    user_id=job.user_id,
+                    label=("gen_sticker" if as_sticker else "gen_art"),
+                    allow_nsfw=allow_nsfw,
+                )
+            else:
+                v_gen = await self.llm.check_image_safety(
+                    img_bytes, mime_type=mime, **({"allow_nsfw": True} if allow_nsfw else {})
+                )
+            if not v_gen.get("safe"):
+                emit_event(
+                    "art_safety_block", chat_id=job.chat_id, user_id=job.user_id, ok=False,
+                    data={"job_id": job.job_id, "category": v_gen.get("category"), "score": v_gen.get("score"), "allow_nsfw": allow_nsfw, "prompt": job.raw_request[:120]},
+                )
+                raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
                 pack_doc = None
@@ -1761,6 +1769,8 @@ class ArtPipeline:
                         cached_tokens=0,
                         completion_tokens=0,
                         total_ms=int((time.monotonic() - t0) * 1000),
+                        trigger_kind="art_bg",
+                        bot_version=get_bot_version(),
                     )
                 except Exception as tr_err:
                     log.warning("save_turn_trace(art_delivered) failed: %s", tr_err)
@@ -2178,15 +2188,16 @@ class ArtPipeline:
 
             sheet_bytes, mime = await self.llm.generate_image(sheet_prompt, ref_images=ref_images, model=img_model, **({"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}))
 
-            if not allow_nsfw:
-                if self.media_gate is not None:
-                    v_gen = await self.media_gate.check_bytes(
-                        sheet_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label="gen_sticker_sheet"
-                    )
-                else:
-                    v_gen = await self.llm.check_image_safety(sheet_bytes, mime_type=mime)
-                if not v_gen.get("safe"):
-                    raise ValueError(f"Сет стикеров заблокирован фильтром безопасности ({v_gen.get('category')})")
+            if self.media_gate is not None:
+                v_gen = await self.media_gate.check_bytes(
+                    sheet_bytes, mime_hint=mime, chat_id=job.chat_id, user_id=job.user_id, label="gen_sticker_sheet", allow_nsfw=allow_nsfw
+                )
+            else:
+                v_gen = await self.llm.check_image_safety(
+                    sheet_bytes, mime_type=mime, **({"allow_nsfw": True} if allow_nsfw else {})
+                )
+            if not v_gen.get("safe"):
+                raise ValueError(f"Сет стикеров заблокирован фильтром безопасности ({v_gen.get('category')})")
 
             sliced_webps = await asyncio.to_thread(slice_sticker_sheet, sheet_bytes, cols=cols, rows=rows)
             pack_items = [
@@ -2321,6 +2332,8 @@ class ArtPipeline:
                     cached_tokens=0,
                     completion_tokens=0,
                     total_ms=int((time.monotonic() - t0) * 1000),
+                    trigger_kind="art_bg",
+                    bot_version=get_bot_version(),
                 )
             except Exception as tr_err:
                 log.warning("save_turn_trace(sticker_set_delivered) failed: %s", tr_err)
@@ -2407,13 +2420,14 @@ class ArtPipeline:
                     img_bytes, mime = await self.llm.generate_image(f"{prompt}\nImportant fix: {hint}", ref_images=ref_images, model=img_model, **_nsfw_kw_s)
                 except Exception:
                     pass
-        if not allow_nsfw:
-            if self.media_gate is not None:
-                v_gen = await self.media_gate.check_bytes(
-                    img_bytes, mime_hint=mime, chat_id=int(chat.get("chat_id") or 0), user_id=user_id, label="gen_art_sync"
-                )
-            else:
-                v_gen = await self.llm.check_image_safety(img_bytes, mime_type=mime)
-            if not v_gen.get("safe"):
-                raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
+        if self.media_gate is not None:
+            v_gen = await self.media_gate.check_bytes(
+                img_bytes, mime_hint=mime, chat_id=int(chat.get("chat_id") or 0), user_id=user_id, label="gen_art_sync", allow_nsfw=allow_nsfw
+            )
+        else:
+            v_gen = await self.llm.check_image_safety(
+                img_bytes, mime_type=mime, **({"allow_nsfw": True} if allow_nsfw else {})
+            )
+        if not v_gen.get("safe"):
+            raise ValueError(f"Сгенерированный арт заблокирован фильтром безопасности ({v_gen.get('category')})")
         return img_bytes, mime

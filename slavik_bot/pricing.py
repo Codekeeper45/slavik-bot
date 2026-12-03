@@ -201,6 +201,7 @@ def normalize_tool_signature(tool_name: str, args: Any) -> str:
 _HEAVY_LATENCY_TOOLS = frozenset({
     "python_repl", "generate_art", "generate_sticker_set", "web_crawl",
     "web_map", "search_chat_history", "send_voice", "find_character_ref",
+    "find_chat_references", "video_to_meme", "get_chat_digest",
 })
 
 
@@ -264,9 +265,17 @@ def evaluate_turn_anomalies(
         flags.append("high_steps")
         score += 15 if (rounds < 6 and tcalls < 8) else 25
 
-    if tot_tok >= 25_000 or (tot_tok >= 15_000 and final_text_len < 240 and not sent_media_or_voice):
+    # Weight cached prompt tokens at 12% (reflecting ~10x prompt-cache discount) so normal cached turns
+    # with a ~20k static system/history prefix do NOT drown real anomalies in false token_burn noise.
+    uncached_in = max(0, pt - cat)
+    eff_tok = uncached_in + int(cat * 0.12) + ct
+    if (
+        eff_tok >= 25_000
+        or tot_tok >= 140_000
+        or (eff_tok >= 15_000 and final_text_len < 240 and not sent_media_or_voice and rounds >= 2)
+    ):
         flags.append("token_burn")
-        score += 20 if tot_tok < 50_000 else 30
+        score += 20 if (eff_tok < 45_000 and tot_tok < 250_000) else 30
 
     slow_thr = 45_000 if has_heavy_tool else 20_000
     if wall >= slow_thr:
@@ -296,6 +305,7 @@ def evaluate_turn_anomalies(
     anomaly_score = min(100, score)
     efficiency = {
         "total_tokens": tot_tok,
+        "effective_tokens": eff_tok,
         "cache_hit_pct": cache_pct,
         "reasoning_share_pct": round(100.0 * rt / ct, 1) if (ct > 0 and rt > 0) else 0.0,
         "tokens_per_char": round(tot_tok / max(1, final_text_len), 1) if final_text_len > 0 else 0.0,

@@ -83,6 +83,9 @@ async def compute_benchmark_payload(
 ) -> dict[str, Any]:
     """Compute composite Slavik Index (0-100) + 6 subsystem benchmarks + efficiency + timeline + reviewer status."""
     h = max(0.5, min(24.0 * 30.0, float(hours or 24.0)))
+    # Normalize chat_id=0 (global sentinel) -> None so global snapshots never query WHERE chat_id = 0!
+    if chat_id is not None and int(chat_id) == 0:
+        chat_id = None
     now = time.time()
     since_ts = now - h * 3600.0
     cw = "AND chat_id = ?" if chat_id is not None else ""
@@ -102,7 +105,13 @@ async def compute_benchmark_payload(
             f"SELECT * FROM turn_traces WHERE ts >= ? {cw} ORDER BY ts DESC LIMIT 1500",
             params,
         )
-        turns = [Database._hydrate_turn_trace_row(r) for r in await cur_t.fetchall()]
+        all_traces = [Database._hydrate_turn_trace_row(r) for r in await cur_t.fetchall()]
+        # Separate background art delivery traces so they never skew core LLM latency/token averages
+        turns = [
+            t for t in all_traces
+            if str(t.get("trigger_kind") or "") != "art_bg"
+            and not (str(t.get("model") or "").startswith("gpt-image") and int(t.get("prompt_tokens") or 0) == 0)
+        ]
 
         cur_d = await db.conn.execute(
             f"SELECT * FROM decision_log WHERE ts >= ? {cw} ORDER BY ts DESC LIMIT 2000",
@@ -640,13 +649,15 @@ async def take_benchmark_snapshot(
     ai_review_score: Optional[float] = None,
 ) -> dict[str, Any]:
     """Compute current benchmark + usage and persist a historical snapshot row."""
-    bench = await compute_benchmark_payload(db, chat_id=chat_id, hours=window_hours)
-    usage = await db.get_model_usage_analytics(chat_id=chat_id, hours=window_hours)
+    eff_cid = None if (chat_id is None or int(chat_id) == 0) else int(chat_id)
+    bench = await compute_benchmark_payload(db, chat_id=eff_cid, hours=window_hours)
+    usage = await db.get_model_usage_analytics(chat_id=eff_cid, hours=window_hours)
     sub_map = {str(s["key"]): s.get("score") for s in bench.get("subsystems") or ()}
     if ai_review_score is None:
         lr = (bench.get("reviewer") or {}).get("last_review")
         if isinstance(lr, dict) and lr.get("overall_score") is not None:
             ai_review_score = float(lr["overall_score"])
+    turns_cnt = int(((bench.get("subsystems") or [{}])[0].get("metrics") or {}).get("turns") or 0)
     snap_id = await db.save_benchmark_snapshot(
         chat_id=int(chat_id or 0),
         window_hours=float(window_hours or 24.0),
@@ -654,14 +665,20 @@ async def take_benchmark_snapshot(
         overall_index=bench.get("overall_index"),
         grade=str(bench.get("grade") or "—"),
         subsystems=sub_map,
-        turns_count=int(((bench.get("subsystems") or [{}])[0].get("metrics") or {}).get("turns") or 0),
+        turns_count=turns_cnt,
         anomalies_count=int(bench.get("anomalies_count") or 0),
         total_tokens=int((usage.get("summary") or {}).get("total_tokens") or 0),
         total_cost_rub=float((usage.get("summary") or {}).get("total_cost_rub") or 0.0),
         ai_review_score=ai_review_score,
         note=note,
     )
-    return {"id": snap_id, "overall_index": bench.get("overall_index"), "grade": bench.get("grade"), "bot_version": bench.get("bot_version")}
+    return {
+        "id": snap_id,
+        "overall_index": bench.get("overall_index"),
+        "grade": bench.get("grade"),
+        "turns_count": turns_cnt,
+        "bot_version": bench.get("bot_version"),
+    }
 
 
 async def build_review_pack(

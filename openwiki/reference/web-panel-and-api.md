@@ -1,0 +1,148 @@
+---
+type: "Справочник"
+title: "Веб-панель управления и REST API"
+description: "Уровень 4: архитектура Slavik Control Panel (FastAPI, безопасность, авторизация и CSRF, zero-bundler фронтенд web_ui.html + static/panel/*, дизайн-система DESIGN.md) и полный справочник эндпоинтов /api/* и /api/v2/*."
+tags:
+  - reference
+  - web-panel
+  - fastapi
+  - rest-api
+  - security
+  - frontend
+verified:
+  - by: openwiki/0.9.0
+    at: 2026-12-03T11:11:35.314Z
+sources:
+  - id: openwiki-source-ca9eabc24825e6ff0edc2967
+    resource: repo://DESIGN.md
+  - id: openwiki-source-b0fe2a8a953563513deb7329
+    resource: repo://slavik_bot/panel/__init__.py
+  - id: openwiki-source-f79f0f8bb17ea00735b070b5
+    resource: repo://slavik_bot/panel/deps.py
+  - id: openwiki-source-105967c532dc8c51d2b7dd28
+    resource: repo://slavik_bot/panel/routers/engine.py
+  - id: openwiki-source-86ded913ea398d770e1ad6b0
+    resource: repo://slavik_bot/panel/routers/telemetry.py
+  - id: openwiki-source-cd66c3543cebf9750da1249a
+    resource: repo://slavik_bot/static/panel/app.js
+  - id: openwiki-source-2fd8818ae9f001f511333b44
+    resource: repo://slavik_bot/static/panel/panel.css
+  - id: openwiki-source-f674d47bb97177e3137baa90
+    resource: repo://slavik_bot/static/panel/views/telemetry_charts.js
+  - id: openwiki-source-3a6861cf875c94ce09a1c014
+    resource: repo://slavik_bot/static/panel/views/telemetry_reviewer.js
+  - id: openwiki-source-f64958aa25211e3167496b43
+    resource: repo://slavik_bot/static/panel/views/telemetry.js
+  - id: openwiki-source-d13c129048288b0b1d570c33
+    resource: repo://slavik_bot/web_panel.py
+generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+---
+
+# Веб-панель управления и REST API
+
+> **Аналогия:** Slavik Control Panel — это приборная доска, прикрученная прямо к двигателю внутри того же процесса Python. Здесь нет отдельного фронтенд-сервера, Node-сборщика или микросервисов: FastAPI отдаёт один HTML-каркас `web_ui.html` и нативные ES-модули из `static/panel/`, а все кнопки и графики обращаются напрямую к `Database`, `MemoryEngine`, `QuotaManager` и `SlavikUserbot` по закрытой сети Tailscale (`http://127.0.0.1:8790`).
+
+---
+
+## Схема взаимодействия фронтенда и бэкенда
+
+```mermaid
+flowchart LR
+    BROWSER["Браузер Owner (Tailscale)"] -->|"GET / (Light Paper / Dark Graphite)"| HTML["web_ui.html (кубики чатов, тарифы, скиллы, песочница)"]
+    HTML -->|"ES import"| APP["static/panel/app.js (SlavikMemoryUI)"]
+    APP --> V1["views/workbench.js (Recall Lab)"]
+    APP --> V2["views/participants.js (Участники 360)"]
+    APP --> V3["views/world.js (Мир и Visual Entities)"]
+    APP --> V4["views/graph.js (Граф Eq.2)"]
+    APP --> V5["views/policy.js (Политика, Федерация, Бэкапы)"]
+    APP --> V6["views/telemetry.js (+ telemetry_charts.js + telemetry_reviewer.js)"]
+
+    HTML -->|"fetch /api/* (Cookie / Bearer)"| MW["Security Middleware + require_auth (CSRF)"]
+    APP -->|"apiFetch /api/v2/* (AbortController)"| MW2["require_auth + verify_same_origin (CSRF)"]
+
+    MW --> CORE["web_panel.py (классический операционный контур)"]
+    MW2 --> R6["6 роутеров panel/routers/* (PanelContext)"]
+
+    CORE --> RT["SlavikUserbot / Database / QuotaManager / SkillsForge / Sandbox"]
+    R6 --> ME["MemoryEngine / RefEngine / telemetry_analytics / benchmark_suite"]
+```
+
+---
+
+## Безопасность, авторизация и CSRF (`web_panel.py:166-312`, `panel/deps.py`)
+
+1. **Закрытая поверхность:** FastAPI инициализируется с `docs_url=None, redoc_url=None` (отключены Swagger/Redoc), а HTTP middleware добавляет на каждый ответ `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin` и `Cache-Control: no-store` для `/` и `/api/*`.
+2. **Fail-closed при пустом токене:** если `WEB_PANEL_TOKEN` не задан, `require_auth` блокирует весь API с `HTTP 401`.
+3. **Отзываемые серверные сессии:** `POST /api/login` сравнивает токен через `secrets.compare_digest()`, выдаёт случайный 32-байтный `sid` (`secrets.token_urlsafe(32)`, срок 30 дней) в словарь `_active_sessions` и ставит cookie `slavik_token` с флагами `HttpOnly`, `SameSite=strict` (и `Secure` на HTTPS). **Исходный мастер-токен никогда не хранится в cookie.** `POST /api/logout` немедленно удаляет `sid` на сервере.
+4. **Защита от брутфорса:** `_check_auth_rate(ip)` под `threading.Lock` блокирует IP после **10 неудачных попыток за 5 минут** (`HTTP 429`) как на `/api/login`, так и при `Authorization: Bearer ...`.
+5. **Единая CSRF-проверка `/api/*` и `/api/v2/*` (`verify_same_origin`):** внутри `require_auth` (а также в `/api/login` и `/api/logout`) для всех мутирующих (`POST`/`PATCH`/`PUT`/`DELETE`) cookie-запросов сверяется совпадение хоста `Origin`/`Referer` с заголовком `Host` (при несовпадении — `HTTP 403`). Клиенты с `Authorization: Bearer ...` не подвержены ambient cookie CSRF и проходят свободно.
+
+---
+
+## Справочник REST API: классический контур `/api/*` (`slavik_bot/web_panel.py`)
+
+| Группа | Методы и пути | Назначение |
+| :--- | :--- | :--- |
+| **UI и сессия** | `GET /`, `GET /panel` (`302 -> /#mem_workbench`), `POST /api/login`, `POST /api/logout` | Загрузка единой SPA-панели и управление сессией оператора |
+| **Статус и диагностика** | `GET /api/status`, `GET /api/health`, `GET /api/traces`, `GET /api/events`, `GET /api/audit`, `DELETE /api/agenda/{item_id}` | Живые метрики бота, здоровье подсистем, недавние трейсы, события JSONL, аудит и отмена напоминаний |
+| **Модели, голос и настройки** | `GET /api/models`, `GET /api/fish/search`, `POST /api/settings`, `GET /api/personas`, `POST /api/personas` | Список доступных моделей OpenCode Go/CliProxy, поиск голосов Fish Audio, глобальные настройки, CRUD персон |
+| **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами каждого чата (режимы ответов, лимиты, модели, флаги), синхронизация диалогов, бэкфилл, переиндексация векторов и ручной тюнинг суточных счётчиков |
+| **Тарифы, подписки и ЧС** | `GET /api/tiers`, `PUT /api/tiers`, `POST /api/tiers/reset`, `GET/POST /api/subscriptions`, `GET/POST /api/ignore`, `DELETE /api/ignore/{item_id}` | Редактирование 5 тарифных множителей (`FREE..MAX`), выдача подписок/бонусов, управление игнор-листом |
+| **Навыки, лор, стикеры, сейф** | `GET /api/skills/drafts`, `POST /api/skills/drafts/{id}/approve|reject`, `GET/POST/DELETE /api/lore...`, `GET /api/stickers`, `POST /api/stickers/seed`, `PATCH /api/stickers/{doc_id}`, `GET/PATCH/DELETE /api/media_vault...` | Модерация черновиков Skills Forge, база лора с картинками, медиатека стикеров и файлы Медиа-сейфа |
+| **Песочница и TG Auth** | `GET /api/sandbox/sessions`, `POST /api/sandbox/reset/{chat_id}`, `POST /api/sandbox`, `POST /api/auth/send_code|verify_code|verify_password` | Мониторинг/сброс Docker-контейнеров, тестовый чат-симулятор и интерактивная переавторизация Telethon |
+
+---
+
+## Справочник REST API: модульный контур `/api/v2/*` (`slavik_bot/panel/routers/`)
+
+Все 6 роутеров подключаются через `register_panel_v2()` (`panel/__init__.py:17-22`) с общим `PanelContext` и зависимостью `require_auth_v2`:
+
+| Роутер | Эндпоинты под `/api/v2` | Что делает |
+| :--- | :--- | :--- |
+| **`recall.py`** | `POST /recall/preview`, `GET /turns`, `GET /turns/{trace_id}/recall` | Симуляция `recall_system1(dry_run=True)` + предпросмотр `PromptAssembler` (KV-кэш хеши и бюджет токенов) без побочных эффектов |
+| **`participants.py`** | `GET /chats/{chat_id}/people`, `GET /chats/{chat_id}/people/{user_id}`, `PATCH .../portrait`, `POST .../facts`, `POST .../aliases`, `POST /memory/{item_id}/changes`, `POST .../forget` | Карточка участника 360°, ручная правка портрета/фактов/алиасов с оптимистичной версией (`expected_version` -> `409 Conflict`) и запуск GDPR `forget_user` |
+| **`world.py`** | `GET /chats/{chat_id}/world`, `POST .../situations`, `POST .../culture`, `POST .../culture/publish`, `POST .../visual-entities`, `DELETE .../visual-entities/{slug}` | Культура L3, ситуации с Eq. 3 heat, принудительная публикация `memory_snapshots` и реестр `visual_entities` RefEngine 2.0 |
+| **`graph.py`** | `GET /chats/{chat_id}/neighborhood`, `POST /edges`, `POST /edges/{edge_id}/suppress`, `POST /edges/{edge_id}/restore` | Интерактивная окрестность ассоциативного графа Eq. 2, ручное добавление рёбер, постоянное подавление шума (`suppressed_by_admin=1`) и восстановление |
+| **`engine.py`** | `GET/PATCH /policy/{scope_chat_id}`, `GET/POST /jobs`, `DELETE /jobs/{job_id}`, `POST /exports`, `POST /backups`, `GET /chats/{chat_id}/federation`, `POST /federation/links`, `POST /federation/recompute`, `GET /chats/{chat_id}/artifacts` | Наследуемые политики Памяти 3.0, фоновые джобы System 2, экспорт памяти, онлайн WAL-бэкапы, управление кросс-чат федерацией Eq. 5 и версиями артефактов |
+| **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals`, `/evals/{run_id}`, `POST /evals/run`, `GET /reviews/status`, `POST /reviews/config`, `GET /review-pack`, `GET/POST /reviews`, `PATCH /reviews/{review_id}/action/{item_id}` | Полный стек v8.7/v8.8: досье хода, Slavik Index, расходы моделей ₽/$, редактирование прайс-листа, исторические снапшоты, запуск «Экзамена Славика» и цикл ИИ-Оценщика Antigravity |
+
+---
+
+## Zero-Bundler фронтенд и дизайн-система (`DESIGN.md`, `web_ui.html`, `static/panel/`)
+
+- **Отсутствие сборки:** браузер напрямую загружает `slavik_bot/web_ui.html`, единый CSS-мост `static/panel/panel.css?v=90` (с адаптивными токенами серий графиков `--series-1..8` для `Light Paper` и `Dark Graphite`) и нативные ES-модули `static/panel/app.js?v=90` + `api.js` (с отменой устаревших запросов через `AbortController` при переключении вкладок/чатов) + 6 экранов в `static/panel/views/`:
+  1. `telemetry.js` (`?v=90`, декомпозирован с `2 023` до `1 274` строк за счёт вынесения **`telemetry_charts.js`** — SVG-графики, палитра из CSS-токенов `--series-1..8`, спарклайны — и **`telemetry_reviewer.js`** — баннер и вкладка ИИ-Оценщика; 7 подвкладок и 26 фильтров событий);
+  2. `workbench.js` (Recall Lab — dry-run System 1 и KV-кэш);
+  3. `participants.js` (Участники 360°);
+  4. `world.js` (Мир чата, ситуации, Visual Entities);
+  5. `graph.js` (Граф связей памяти Eq. 2);
+  6. `policy.js` (Политики `lite/pro/ultra`, федерация Eq. 5, джобы, экспорт, WAL-бэкапы).
+- **Дизайн-система (`DESIGN.md` — «Architectural Stationery»):** два калиброванных режима (`Light Paper` `#F4F4F1` и `Dark Graphite` `#101113`), единый кобальтовый акцент (`#2952FF` / `#6688FF`), шрифты **Onest** + **JetBrains Mono** с `tabular-nums`, фирменные **2-колоночные кубики чатов** с 4 трапециевидными вкладками-папками (`Лимиты`, `Ответы и права`, `Модели`, `Активность`) и компактными автоподстраивающимися числовыми квадратами `.num-sq` (`field-sizing: content`), без «рамок в рамках» и текстовых ореолов.
+
+---
+
+## Связи с другими подсистемами и последствия изменений
+
+| Связанная страница | Характер связи | Последствия изменений |
+| :--- | :--- | :--- |
+| [Продукт Slavik Bot: назначение, возможности и сценарии](../product/overview-and-scenarios.md) | Описывает операторские сценарии Owner поверх этих экранов. | — |
+| [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md) | Все 5 экранов Memory 3.0 работают напрямую через `MemoryEngine` (Single Authority). | Изменение структуры ответов `MemoryEngine` требует синхронного обновления `panel/routers/*` и `static/panel/views/*`. |
+| [Телеметрия, биллинг моделей, «Экзамен Славика» и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md) | Роутер `telemetry.py` и модульный набор `views/telemetry.js` + `telemetry_charts.js` + `telemetry_reviewer.js` визуализируют всю наблюдаемость v8.8–v9.0. | При изменении JS/CSS важно обновлять cache-bust query (`?v=90` в `web_ui.html`, `app.js` и `telemetry.js`), иначе браузер может держать старый модуль. |
+| [База данных SQLite, миграции и управление состоянием](./database-and-state.md) | `PATCH /api/chats/{chat_id}` опирается на `ChatUpdateReq` + `Database.update_chat().allowed`. | Пропуск поля в любой из двух точек приводит к тихому игнорированию настройки при сохранении. |
+| [Глобальная архитектура и карта подсистем](../architecture/system-map.md) | Позиционирует `web_panel.py` как встроенную консоль управления внутри единого процесса. | — |
+
+---
+
+## Подтверждённые факты, наблюдения и рекомендации
+
+### Подтверждённые факты
+- Все маршруты `/api/*` и все 6 роутеров `/api/v2/*` используют единую зависимость `require_auth`, которая для мутирующих cookie-запросов вызывает `verify_same_origin` (`web_panel.py:232-277`, `panel/deps.py:21`); дополнительно `verify_same_origin` вызывается в `/api/login` и `/api/logout`.
+- Авторизация по cookie использует случайные отзываемые `sid` в памяти процесса; при рестарте сервиса `_active_sessions` очищается, и браузер запрашивает повторный ввод токена.
+- Устаревший неиспользуемый каталог тем `slavik_bot/static/astryx/` (~292 КБ) удалён из репозитория.
+- В v9.0 `static/panel/views/telemetry.js` разбит на три модуля (`telemetry.js` 1 274L, `telemetry_charts.js` 464L, `telemetry_reviewer.js` 295L), а палитра графиков переведена на адаптивные CSS-токены `--series-1..8` в `panel.css` (`L35`, `L52`) для светлой и тёмной тем.
+
+### Наблюдения и техдолг
+- `web_ui.html` (4 245 строк) остаётся крупным единым файлом классических вкладок (чаты, тарифы, лор, стикеры, песочница).
+
+### Рекомендации
+- Постепенно выносить оставшиеся классические вкладки из `web_ui.html` в компактные ES-модули `static/panel/views/`, следуя образцу декомпозиции `telemetry.js`.

@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:f41fe4a9ecc57a18a1b10676badb2c7de1ef3a9db1f8a9d703823d1d6defd894",
+  "claims": [
+    {
+      "id": "claim_670c373e813c489789bd4656f78e62b1",
+      "statement": "tests/test_audit_fixes.py::test_h1_static_ast_signatures parses all slavik_bot/*.py modules via AST and validates every self.* call and cross-module method call signature against inspect.signature across 18 core subsystem attributes.",
+      "evidence": [
+        {
+          "resource": "repo://tests/test_audit_fixes.py#L30-L135",
+          "version": "repo-lines-v1:sha256:a2bc9099b086e27988f677219585588bf783fb5f995d96a2adfc92132e31f4c8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxZWQ1MDI5ZDNlMTU2YmEwMTZlNWVhOThmYzdiNGY4ZDJmMTE2OTdmNmNiYmUwZjk0YzNkZWNlNDRjNTllYTE2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJhMmIzNGMwMDk1YmMxZTE3NGRjMGY2Nzc0Yjg0MTI2M2I4MDlkM2E2MDFmZjBiMWViMGU2MWYyNTJlMDRhODlkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIyMmM1ZTAzNjc1MDEyYjFmZWM4NDYxNDQ4ZDAzMjY5ODkwODFkMjhmYjY5M2RhYjQ3MWE5ZTcxYjg1MDVjNjk5In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_93fc8b6119e1446999269bc4d4641bc6",
+      "statement": "tests/test_v78_perf_and_timeouts.py enforces source-level invariants inside SlavikUserbot._generate_and_send_reply via inspect.getsource (including ro_sem=asyncio.Semaphore(6) and python_repl timeout 420.0) and asserts the legacy _match_skill_hint regex router remains removed.",
+      "evidence": [
+        {
+          "resource": "repo://tests/test_v78_perf_and_timeouts.py#L33-L50",
+          "version": "repo-lines-v1:sha256:5c43830048f3b9823333ed686e668fb2a2bd8dbb379fa8342fb438e30f69c697:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY4MzNhNDk1ZjUxMDJhYWEyMjQ4NTI3ZDgxYzVjOGIzNmVlZTI3YWMwM2M4MzJjYTNhMjNkOTZiMjRmNDhmMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUyMmUzMDcyYzM5OGYxNWI2NWZiMGQ0N2M4ZWRkMzg0MDJjMTk3MzZhOTQ2YjI1MjczNDlhM2FiNzJiMmI4ZWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3MDQ2MjI3MWE0YzVmN2RlYTU1MWJmMTI4MGM4ZWQzNDU5Y2I5ZTNkYjZiOGMzYWEzODIwODU2Zjg0NDA5OGIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_83039d2931c54346ae1d978ab3ab664b",
+      "statement": "ToolExecutor._validate_safe_regex rejects patterns over 80 chars, nested quantifiers/backreferences, adjacent unbounded wildcards (_REDOS_ADJACENT_WILDCARD_RE), and more than 3 unbounded quantifiers, aligning ReDoS safety with test_search_and_avatars.py::test_exact_and_regex.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tools.py#L158-L160",
+          "version": "repo-lines-v1:sha256:0c1e5bce6806144903ed822e3431fb24e5b4ebeefe49b83cf0b62fc34d137f13:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNTQyMDE5MWRmZjlkYzViOGNjN2QyZDhlMWMzNzRlODgxYTUyZWY5Njk3ZDVmN2EzZjVjODQ2NGM0ODAxMWNjYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDNmNGZjYTIyYjVhMTExMDQzN2U1OWI5NGU3NTUyNWY1OTdlYTJlY2IxODdkODA0NDZhMmY2YTBhNDlhZGU1NCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTQwN2E2NzMwNWExOWE2Y2U4Y2IxYjJmZGIxNTA4OTE1YjMxZGIwMDI5MmZjMTBmYjEzMjgyODhhZjUyNjk5NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzA3ODcyOTI3N2FhNjg1YzhiOTk1ZTJmZjFiNDU5NmQ3MzQ5N2U5ZjUxMDU4NTE1NTU5NjcwYTU3NmJlN2E1OCJ9"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L1822-L1847",
+          "version": "repo-lines-v1:sha256:b585d6d5a29925dcfa0793670c9b993886617136c07dde8126b7a3e9fe9b0e3d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwOGU0ZDFiMGE3Mjg1Y2Y3ZDYzZWRmOGE5MmMxYWI1Nzg1YTFkYzZmMTI0MTRlOTJiNzg0MjcxMzBhZmNkYTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMjMyMTIzOGYyYjkzMjUyMjM1MzlkOTY2ZTQzYmU3MDM0MGJjMTAyNTMyMzEwMGQzZDhmNDMzZjRhNTQzNDYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRjZjJmZGY5ZjNmOGM3N2U1ZGNjYWNjY2M3MDIwN2Y4YzgzOTg1OWI1YWJkOThjNmE5ZDVkNDI3YmI4MTJiN2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJlNDU3NDA5ZTE0ODdjZjIyMTNiOTE2M2QzYmJkZTM1NjNjMDFjYzg3YTlmNWQ5YmJjODJlNjhmOGU5ZjgyNzgifQ"
+        },
+        {
+          "resource": "repo://tests/test_v89_openwiki_p1_fixes.py#L140-L147",
+          "version": "repo-lines-v1:sha256:6fda85cf6e8e39558a7ea8a76cc165efded88595e547f0ce7a45bf4c62dd4be1:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTU4NDVjNGVhNTQyNGNjNWRhNzQzMmJlMTA2NDRhNDEyNGZhZGQ0YjBiYmJlN2Q5MmIxN2M4ZDlkMjUxNTM4YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjA2MTI4YTNlZDdmYjMxYjc2ZGYwN2RlNzQ1OGZjNDE0MWZiNWMwYTkyMDhhMjRkMTQ4ZThjNmM1NGMyMDYwNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTI5M2E4YzU2ZGI2NzUyMjE5MDE1NzYzMWU3NjE4NTk2ZDcwNjljYTA5NDBlYzkzMTdlYWZiNmMwNTU2MmFhOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_a2b43f0dd52e459d9d24b235cca7b7c1",
+      "statement": "PRODUCT.md establishes binding architectural constraints: a unified single-surface web panel with zero bundler, no keyword-regex cognitive heuristics for reflection or contextual replies, and always addressing the owner as Owner.",
+      "evidence": [
+        {
+          "resource": "repo://PRODUCT.md#L27-L35",
+          "version": "repo-lines-v1:sha256:e5bf1c783c7e628448053eca93ade20ef157463e1aec45f96bfb2459e562eab8:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDFhYTkwZTk1NDkwNTI1OTczYWJlNTE5YjdlZmRjNDBjZGVkZTBmOWEzY2UwZThlY2QxMzZjMWVkMTY0ZDE2MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNDViOWRlNTFkYjdjZTYwY2ViZWRkNjIwZDRjNzk1ODNkODhjZDlkYzhmMTg0MDk5OTMzN2M5MjkxMDcxMTFkOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzU0M2E1NGIxMzk0MjBjNjNjZjU3NGZiOGIyY2Y2OWY1ZDE0MDFkM2ViYjk5MTFiMDA0ZTliOTEwZjkwZWJmYiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_93495bfd348d4bdc8960d00a3ed7301c",
+      "statement": "slavik_bot/memory.py coexists with MemoryEngine and retains backward-compatibility helpers such as owner-name normalization alongside episode reflection and history compression.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/memory.py#L139-L146",
+          "version": "repo-lines-v1:sha256:5aec92c4ba21a1e75b4160f46a88a856c3d375d46b3667f1ad424c6d2bdbeb08:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzk5ZjY1YTRiMTBjN2JmYzRhMWRmZDY1MmQyNWUxMjQ1ZDA0MjkyMmU1NWM4OTk0NmFiNzg0Y2Y4ZGJiMWMxYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWM0ZjU3ZjhkYTUxMjBkYWZmYWRiODljY2RjMmUyMWQ1ZWYyYWYzN2IzMWIyNTk2YmYwYTY2Y2U1MzRhZGE1OSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTk4YjA2M2Q5YjQ3ZTY1Mzc5NjI1NTcyY2NlMTk3NjY5ZDU3NjdlMTJjMThiZTA3NTY1MmI4Y2Q5ODFjZThkNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTcyYjdkODA1OTg3Y2ZmMDExNDA0NjUxMGNkMjk4MTY1MWVlOGMzZDZmZWZjYjVmMWQyMmU4MTJmNTFjNGY0MSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_665904e4c275431db93996fc47e82141",
+      "statement": "AGENTS.md establishes the Slavik Bot Development Constitution forbidding tunnel regex crutches and capability stripping, while v9.0 modularization split schemas/analytics/memory_agency into slavik_bot/tool_domains/, time_parser.py out of diagnostics.py, and telemetry_charts.js/telemetry_reviewer.js out of telemetry.js.",
+      "evidence": [
+        {
+          "resource": "repo://AGENTS.md#L18-L38",
+          "version": "repo-lines-v1:sha256:3e98d6bf5a012e164ee848a8570e9491ae4d59fdb62a5941df61a05c6f822d84:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://tests/test_v90_root_cause_upgrades.py#L1-L40",
+          "version": "repo-lines-v1:sha256:4056374371bd6410b75e6a1bfc829f81f120fa01c6e55f63f24a4d032ec5a616:eyJzZWxlY3RlZExpbmVDb3VudCI6NDAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc2MDQ1NThiZWVmYzk5MzRlYjFiOGFjMTk0N2FkMzkzNTVhY2E2NTgyOWVhYzIzM2ZjNWQzNjE3Nzc5MDU4YmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkOTk0MmRlYjdkYmFiYzExNGIxYzQ4ZDAyZGE0NjM4NmU5YWNhNTE1YTUyZmI3YjNjNDEyZGM2Mjc5MjFiMDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk2MjM1MzgyYmNjZTczODhmNTU3YWQ5ZjkwNTExNDMwODM0M2JmODJjNDJhNDc5ZmJhMTY5YjUyMGZhNzY2MjAifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-03T11:11:35.314Z"
+  }
+}
