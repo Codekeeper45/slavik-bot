@@ -440,6 +440,29 @@ class ShadowTelegramClient:
         force_document: bool = False,
         **kwargs,
     ):
+        # v9.6.2 Native Telegram Poll / Quiz (`InputMediaPoll`): capture structured poll instead of 0-byte artifact.bin
+        if hasattr(file, "poll") and getattr(file, "poll", None) is not None:
+            mid = self.outbox.alloc_msg_id()
+            _pl = file.poll
+            _q_obj = getattr(_pl, "question", "")
+            _q_txt = getattr(_q_obj, "text", None) or str(_q_obj or "")
+            _ans = [
+                (getattr(getattr(a, "text", ""), "text", None) or str(getattr(a, "text", "")))
+                for a in (getattr(_pl, "answers", None) or [])
+            ]
+            _is_quiz = bool(getattr(_pl, "quiz", False))
+            self.outbox.messages.append({
+                "msg_id": mid,
+                "chat_id": int(chat_id),
+                "text": f"[{'quiz' if _is_quiz else 'poll'}: {_q_txt} | {' / '.join(_ans)}]",
+                "reply_to": reply_to,
+                "kind": "poll",
+                "is_quiz": _is_quiz,
+                "options": _ans,
+                "ts": time.time(),
+            })
+            return ShadowMessage(msg_id=mid, chat_id=int(chat_id), sender_id=self.me.id, sender_name=self.me.first_name, text=_q_txt, reply_to_msg_id=reply_to)
+
         is_doc_ext = False
         fname = "artifact.bin"
         raw: Optional[bytes] = None
