@@ -9,18 +9,18 @@
       "completedRunId": "f2fdee39-bacf-42e5-b203-4858c5b542bc"
     },
     "/openwiki/governance/tech-debt-risks-and-roadmap.md": {
-      "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
-      "sourceFingerprint": "sha256:32d3b0766d99153cd8799b6a758787b94b8d20029b06c86ec37838e35a3a561d",
-      "pageVersion": "sha256:f41fe4a9ecc57a18a1b10676badb2c7de1ef3a9db1f8a9d703823d1d6defd894",
+      "pageVersion": "sha256:3a69c04e061dfebccc5aad82c5cc355f869c77144b21bde7fa9b83f7c386b27c",
       "completedBy": "antigravity",
-      "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
+      "completedRunId": "b77c9434-db50-4200-9a05-86cb976e69b2",
+      "gitHead": "d4d525dc5641146c7b28266ed7fe43628501b0de",
+      "sourceFingerprint": "sha256:c15b7588a38313d87cfe9057b36914862789ab9ec15d62bc1b5af2176e59f20a"
     },
     "/openwiki/mechanisms/llm-models-and-voice.md": {
+      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
+      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305",
       "pageVersion": "sha256:f76def7fec3e20ff975c20d8643e2710d78ceb067fc51abfae03d543ecb0c808",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -30,11 +30,11 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/mechanisms/observability-exams-and-ai-reviewer.md": {
-      "pageVersion": "sha256:29175e47f00b9ee8dc51b241ccf58e5f669d6f643a615f411616aee09c97cfb0",
+      "pageVersion": "sha256:596e35972c40deb5f3b19079d232db7bc44e063e84a9302dfb72dee89140b171",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "b77c9434-db50-4200-9a05-86cb976e69b2",
+      "gitHead": "d4d525dc5641146c7b28266ed7fe43628501b0de",
+      "sourceFingerprint": "sha256:c15b7588a38313d87cfe9057b36914862789ab9ec15d62bc1b5af2176e59f20a"
     },
     "/openwiki/mechanisms/quotas-and-antiabuse.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -44,18 +44,18 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
-      "pageVersion": "sha256:ae3a6289cbbed818111b51fd05ebacd808673c048b97d94897e67e6201cda780",
+      "pageVersion": "sha256:c524ad35c5c512f5156cc24426ff21a3737beb63a0b217ce23d18a33ff41785e",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "b77c9434-db50-4200-9a05-86cb976e69b2",
+      "gitHead": "d4d525dc5641146c7b28266ed7fe43628501b0de",
+      "sourceFingerprint": "sha256:c15b7588a38313d87cfe9057b36914862789ab9ec15d62bc1b5af2176e59f20a"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "pageVersion": "sha256:d3d54f9bb39338675f7c8bf4794aa9ef2ee98007b63f157baec05802ebf0c43f",
+      "pageVersion": "sha256:be6933e24a09d9b60c9688f10bc43be0964567c50178d9e0a1328c5031583b5c",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "b77c9434-db50-4200-9a05-86cb976e69b2",
+      "gitHead": "d4d525dc5641146c7b28266ed7fe43628501b0de",
+      "sourceFingerprint": "sha256:c15b7588a38313d87cfe9057b36914862789ab9ec15d62bc1b5af2176e59f20a"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -79,11 +79,11 @@
       "completedRunId": "f2fdee39-bacf-42e5-b203-4858c5b542bc"
     },
     "/openwiki/reference/config-deployment-and-tests.md": {
+      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
+      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305",
       "pageVersion": "sha256:f45c9161c60df2c76d5a666fa4512824129d31aef7be9a73a9a77de08d4ba342",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed"
     },
     "/openwiki/reference/database-and-state.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -93,11 +93,11 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/reference/web-panel-and-api.md": {
+      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
+      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305",
       "pageVersion": "sha256:c4bfe07b868ee98c7d3ba1e5d94bf2134b91747e7f59929befaf58bdb4d3b7eb",
       "completedBy": "antigravity",
-      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed",
-      "gitHead": "8a09769e847cc19d321ca40126679dd5b420df7a",
-      "sourceFingerprint": "sha256:a8da010d747c2fb0ef3d551312ef23a4e83cacbe8351b1e136f2aa16c44d1305"
+      "completedRunId": "2598d5ec-fcbb-40dd-8f39-f21ed7939fed"
     }
   }
 }
