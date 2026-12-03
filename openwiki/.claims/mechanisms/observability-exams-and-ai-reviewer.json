@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:a876b8e8aba675bb4ab02df0faba374ecc2af83d332bff19babab79545484a51",
+  "pageVersion": "sha256:29175e47f00b9ee8dc51b241ccf58e5f669d6f643a615f411616aee09c97cfb0",
   "claims": [
     {
       "id": "claim_c1d2a20c17b1427a9df83ae3f7c05bd2",
@@ -22,7 +22,7 @@
     },
     {
       "id": "claim_3aa49554d9644962b6162dc66ef20b84",
-      "statement": "pricing.py estimates per-call USD/RUB costs (configurable via pricing_config_json, default 95 RUB/USD) and runs evaluate_turn_anomalies with cache-calibrated effective_tokens, expanded _HEAVY_LATENCY_TOOLS, and explicit exemption of async generate_art/generate_sticker_set turns from heavy_tools_short_reply to catch hard errors and zero-error waste (anomaly_score>=20), while db.py uses structural _serialize_steps_json so turn_traces.steps_json stays valid JSON under the 24k limit.",
+      "statement": "pricing.py estimates per-call USD/RUB costs (configurable via pricing_config_json, default 95 RUB/USD, including explicit gpt-6.1-terra pricing) and runs evaluate_turn_anomalies with cache-calibrated effective_tokens, expanded _HEAVY_LATENCY_TOOLS, and explicit exemption of async generate_art/generate_sticker_set turns from heavy_tools_short_reply to catch hard errors and zero-error waste (anomaly_score>=20), while db.py uses structural _serialize_steps_json so turn_traces.steps_json stays valid JSON under the 24k limit.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/db.py#L602-L645",
@@ -30,11 +30,11 @@
         },
         {
           "resource": "repo://slavik_bot/pricing.py#L12-L198",
-          "version": "repo-lines-v1:sha256:984c8e29623c528461c19d6ce76de30779199f6222545a318324a1b3e5129353:eyJzZWxlY3RlZExpbmVDb3VudCI6MTg3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzNjQ1NjNlOWE4ZjEzZmY2Yzg4NGZjOGMxMjlhNjc2ZDkwOTFiYWI4M2ZiYjExNzlhNjM2NWVkNGUyN2I4ZmNiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4MWIyOWMxMTI4MzU5MzQ4ODAyNDkzZmEzMTgyMjEwYjE1MDY3MGU1NTg0N2YyYTI5MzBiMDkxMWY0YzY1MTA4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjYjE2Njk1OGE4MTE5YzEyODIzZjBjOTZmNzg1MDdkMmJmZDUwMThkNTA1ZmFlYTY0YjYyMTc3N2FkOWQ3OGExIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJiYTJmZjE5YzczZmIwYjIyNWM1YjdkNDEzYmU3MWQyNzJiMjU0YWI3NDMyY2RmMmI1NWM2YmYyOTJjN2U0NTUxIn0"
+          "version": "repo-lines-v1:sha256:91dcbc31eb97cb87ce09e6c4dc09f7b8ed4fa8ee0c1af09987995980466c5202:eyJzZWxlY3RlZExpbmVDb3VudCI6MTg3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzNjQ1NjNlOWE4ZjEzZmY2Yzg4NGZjOGMxMjlhNjc2ZDkwOTFiYWI4M2ZiYjExNzlhNjM2NWVkNGUyN2I4ZmNiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwNjM5N2E4ZjYyY2Y2NDVhZWI3ODMxYTc3NmUxZDQ5YWRhNWViZWI0Yzc1MGM5NDgxM2MyZTczNTkyZTdkYzBhIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjYjE2Njk1OGE4MTE5YzEyODIzZjBjOTZmNzg1MDdkMmJmZDUwMThkNTA1ZmFlYTY0YjYyMTc3N2FkOWQ3OGExIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5ZDBiZTMxNGI0ODkyZDYwZmI0MjM5YWU3M2JmZWI2YjBjYjQxZDk2Njk4NGRlOTZmZTM0NTBmM2Q2NDAzNTgxIn0"
         },
         {
-          "resource": "repo://slavik_bot/pricing.py#L201-L319",
-          "version": "repo-lines-v1:sha256:e3ce787be66dece8b3def07ba9872f36fab4578023656df0c325610712859222:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE5LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2ZmUwMDkxNzhiNzkxZmFlOWI2NGQyOWUzOGI4MjdiY2M5NmE5ZTA0N2VkMTJlNTliYWQ3NWJkMjg2M2M3YjEwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI2ODViMzY3YTYyYjNiMTFhOGQ4ZGUzMTkyMzU3N2EzNGE2OWYyMGZmM2UyMjIyOTk2ZGQzNjA0NTc5OTM3ZTU0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI5ZDBiZTMxNGI0ODkyZDYwZmI0MjM5YWU3M2JmZWI2YjBjYjQxZDk2Njk4NGRlOTZmZTM0NTBmM2Q2NDAzNTgxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/pricing.py#L201-L320",
+          "version": "repo-lines-v1:sha256:31d88c6d4c5b85af90525e39ca3fe99331876ba41c279f2e1119f4c85023766e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI2ODViMzY3YTYyYjNiMTFhOGQ4ZGUzMTkyMzU3N2EzNGE2OWYyMGZmM2UyMjIyOTk2ZGQzNjA0NTc5OTM3ZTU0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiNjU5Y2JjYjgzMGZhYzcxMTk5MzFmMmE1ZDVhMzFjYjA1MzI4ZmYzZWRiNzNiMzA0ZTI0MzI1MDlkZTg4ZGY3IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     },
@@ -112,11 +112,11 @@
     },
     {
       "id": "claim_224d0d200bac4c4c804f0a3873cf2de4",
-      "statement": "evolution_scoring.py models Slavik's version evolution (v2.1 through v9.3 toward v10.0) across five honest Examiner-First pillars summing to 100 (examiner_quality /30 from ai_reviews, benchmarks_exams /25 split into 10 det + 15 shadow_bench/polygon/live, memory_search /15, codebase-scanned architecture /15 via inspect_codebase_architecture with >2kL monolith penalties and shadow_bench modularity recognition, and efficiency_ops /15), wired through /api/v2/telemetry/evolution and /api/v2/telemetry/snapshots, while telemetry_reviewer.js focuses strictly on scoring and findings without action checklists.",
+      "statement": "evolution_scoring.py models Slavik's version evolution (v2.1 through v9.5 toward v10.0) across five honest Examiner-First pillars summing to 100 (examiner_quality /30 from ai_reviews, benchmarks_exams /25 split into 10 det + 15 shadow_bench/polygon/live with proportional coverage scaling for partial runs under 10 cases, memory_search /15, codebase-scanned architecture /15 via inspect_codebase_architecture, and efficiency_ops /15), wired through /api/v2/telemetry/evolution and /api/v2/telemetry/snapshots.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L391",
-          "version": "repo-lines-v1:sha256:03799d89cbaabc3e583fcccb39674d98cddac09800558e8af3a3c67330248988:eyJzZWxlY3RlZExpbmVDb3VudCI6MzkxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNzVkMjY3MWNkZTViMTJhODQ0NzQyZjRmOGZkYjBmOGM1NjM2ZTljOGVjNjY5YTIwNTE5YmM1MGUxYzI2ZDc2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODkzZjQwZTM3ODFlYjg5NmM4MmQwNDZhMDgwNjdhMTFlMzVjZGYyZjFkZmFmMjZmZWE5MGI4ZGI2Njc2NDEzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L397",
+          "version": "repo-lines-v1:sha256:ee526cf60b292039a286485ea67d7af377c2f3f178e57017c8706e9f2defb56a:eyJzZWxlY3RlZExpbmVDb3VudCI6Mzk3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNzVkMjY3MWNkZTViMTJhODQ0NzQyZjRmOGZkYjBmOGM1NjM2ZTljOGVjNjY5YTIwNTE5YmM1MGUxYzI2ZDc2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODkzZjQwZTM3ODFlYjg5NmM4MmQwNDZhMDgwNjdhMTFlMzVjZGYyZjFkZmFmMjZmZWE5MGI4ZGI2Njc2NDEzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
           "resource": "repo://slavik_bot/panel/routers/telemetry.py#L325-L410",
@@ -152,29 +152,29 @@
     },
     {
       "id": "claim_a6bac03dfba74abd9f07ac3fa904ac63",
-      "statement": "slavik_bot/shadow_bench executes Slavik's real _generate_and_send_reply agentic loop silently across 60 extensible JSON benchmark cases (benchmarks/cases/*.json: 10 Tier A historical regressions, 7 Tier B transfer traps, 7 Tier C frontier tasks, 36 Tier D implicit activations across 11 tool groups) inside hermetic per-case SQLite Online Backup branches (supporting at_msg_id Time-Travel, at_tip Live-Tip, mock/real media modes, ShadowOutbox capture, ChatSendDocsForbiddenError injection, DB State Diff, 24h TTL auto-GC, Regression Matrix comparison, and Antigravity Examiner score overlays).",
+      "statement": "slavik_bot/shadow_bench executes Slavik's real _generate_and_send_reply agentic loop silently across 154 extensible JSON benchmark cases (benchmarks/cases/*.json: 16 Tier A regressions, 58 Tier F golden field trials, 10 Tier B transfer traps, 28 Tier C novel frontier tasks, 42 Tier D implicit activations covering 45/45 tools across 11 groups and 9 real chats) inside hermetic per-case SQLite Online Backup branches with deterministic shadow quota isolation (reset_quota_user_id), must_contain_any checks, DB State Diff, 24h TTL auto-GC, Regression Matrix comparison, and Antigravity Examiner overlays.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/shadow_bench/branch.py#L1-L390",
-          "version": "repo-lines-v1:sha256:a48c225c383477c7f0d162e1c39d5364545c3815d71a745c176d59447661f2d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MzkwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxMmE0NDU5ZGEzN2QyNjY5ODdkZWZmNmFmODk2ODM2Y2UwNjEwNzQ0MTliNzA3NmU4ZTZmYThlYTkwNDM0MjViIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTAyOTNhMTY4OWQ5ZmUyNWQ0ZjJjMmNjMWQ1NDdhMThjNDE3NjhlZTM4NGMzMjNlM2EzNGVkMjk0OTdjMmVhIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4YWE0N2JhMjhkNzhjNTYzNGE0YTc1ZGFkMGMxMjFlZWQ2YTE4N2ZiMTRkOTM2Y2NhOWI2YmUzZWU0YjNkNWEyIn0"
+          "version": "repo-lines-v1:sha256:c7ec00c415b964dc911e5162800d4be9983fe49ae6572766c53f7e2819da5313:eyJzZWxlY3RlZExpbmVDb3VudCI6MzkwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxMmE0NDU5ZGEzN2QyNjY5ODdkZWZmNmFmODk2ODM2Y2UwNjEwNzQ0MTliNzA3NmU4ZTZmYThlYTkwNDM0MjViIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJhZGE1YzY2ZTE3YjE0NTM5NzgzNGI4Yzg1NGRjNDE5M2UyMTI1MTgwYTg5OTZhMTRjMzE4ODMzMjZiMmVmYmNmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkOWYwMTUwMmM0ZTliZjNlN2MyNmQ1ZWQ5ZTU2OWM3M2VmNzBlMzA2Yjk4ZTY0ZjZkZDVkMjY4ZWVkODUyODU4In0"
         },
         {
           "resource": "repo://slavik_bot/shadow_bench/mocks.py#L1-L590",
           "version": "repo-lines-v1:sha256:353769e910bb694737faea95691892086f04bb323c927d211493f4ce737eb424:eyJzZWxlY3RlZExpbmVDb3VudCI6NTkwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5NjMyZjg0YjhiMjJkYmJhMTEzMzdmZWJlODM5NzU0ZGU4MmVlOWVmOGQzZDRmNmI4OGVkZjVlMTZmYTQ2YzJlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwZTU5NmMzNjQ4NGQ2Mzc0MzZiOGFlMzBkMGVjYmYyMWUyMzFjODU1OTY2NWQxYjA3NTUxZDZhN2EyNDQyODcwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIyMWY1YTI2NWNkNmMxYWFlMjJjMTQ1OWMzYTA2OGM0MjIwZGUyYzJmNzQzZmRjMjQzYWZhZmY4ZTIzYjUxZmRmIn0"
         },
         {
-          "resource": "repo://slavik_bot/shadow_bench/runner.py#L1-L600",
-          "version": "repo-lines-v1:sha256:fd26b82955f8799996a54b0dae67bb8e8f4e555cc63ab33450372b45f6c97e38:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3ZTc0YzQ5Y2U5MWIzNDRkNmQ0ZGE4ODBmMWRmYWM0NWE5NzQwMjcyNmYyOGRmZmI5Mzc0MDZlYTFmNjczYmExIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJiMzAwMDAwMzE2Y2VlZTA5ZWE5MzE3ZTA2N2FkMWMwYjQwMzVhNmI3NmVjMDIxOTY5MjExMGVmZWY2NDg0ZTUyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIwZTAxYjY3NDc2MGFkNmQzYzY4ZThmMzE2YmZiZmYzMzRiNTlkMzZlODEyNzk2MDQyNTkyMTI2ZmFhNDczODU5In0"
+          "resource": "repo://slavik_bot/shadow_bench/runner.py#L1-L650",
+          "version": "repo-lines-v1:sha256:e982e102b6376a3b807f1242d6ab3ab7e525d7ce79005e123050919f47fd62ed:eyJzZWxlY3RlZExpbmVDb3VudCI6NjUwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3ZTc0YzQ5Y2U5MWIzNDRkNmQ0ZGE4ODBmMWRmYWM0NWE5NzQwMjcyNmYyOGRmZmI5Mzc0MDZlYTFmNjczYmExIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3YzE2NGZkYzEzZDUxNzQzMDY1OGU5NTRlMGMwZmVhNzVhNWIyMTgzZjgyMjNmZjZjZjVjN2FhZTY1ZGIzZjI4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJhODkzOThiYzQwZTMzNzQ3MDUzYmU0OGIwN2VlZmFkYWY1ZDhiMGYxZDQ0MGI2ZjQyNGM3NjU5NTZiYmZjNDRkIn0"
         },
         {
-          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L218",
-          "version": "repo-lines-v1:sha256:d13bc50f990ab4caaed949ffa5127c80d672e90c6c00a440626212bfb404bb2c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjE4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L221",
+          "version": "repo-lines-v1:sha256:832969b210335be881b4eea6c7e40e277024df00e743a72e7f6362ae9eaa2bd7:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T14:05:23.831Z"
+    "at": "2026-12-03T15:16:21.767Z"
   }
 }

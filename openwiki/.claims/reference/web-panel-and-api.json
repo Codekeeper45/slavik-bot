@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:26eac7aee60b112d96b9e6986e18e84b65021a6978a13d4fcbee34c7e9a8b138",
+  "pageVersion": "sha256:c4bfe07b868ee98c7d3ba1e5d94bf2134b91747e7f59929befaf58bdb4d3b7eb",
   "claims": [
     {
       "id": "claim_faf22c47edc346db91ead4aaaf253075",
@@ -32,11 +32,11 @@
     },
     {
       "id": "claim_b74c96506bbf4fb19c0d7eecded33d3e",
-      "statement": "Six modular /api/v2 routers (recall, participants, world, graph, engine, telemetry) share PanelContext to expose dry-run System 1 recall previews, 360 participant dossiers with GDPR forget, world/visual-entities, Eq. 2 graph suppression, Eq. 5 federation/WAL backups, Examiner-First 5-pillar evolution scoring (/telemetry/evolution and /telemetry/snapshots), 24-case AI Lab Polygon routes, and the v9.3 Shadow Branch Benchmark API (/telemetry/shadow/catalog, /run, /jobs, /branches, /branches/gc, /matrix/{run_id}, /artifact/{filename}, and /runs/{run_id}/examiner).",
+      "statement": "Six modular /api/v2 routers (recall, participants, world, graph, engine, telemetry) share PanelContext to expose dry-run System 1 recall previews, 360 participant dossiers with GDPR forget, world/visual-entities, Eq. 2 graph suppression, Eq. 5 federation/WAL backups, Examiner-First 5-pillar evolution scoring (/telemetry/evolution and /telemetry/snapshots up to v9.5), 24-case AI Lab Polygon routes, and the Shadow Branch Benchmark API (/telemetry/shadow/catalog, /run, /jobs, /branches, /branches/gc, /matrix/{run_id}, /artifact/{filename}, and /runs/{run_id}/examiner).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L391",
-          "version": "repo-lines-v1:sha256:03799d89cbaabc3e583fcccb39674d98cddac09800558e8af3a3c67330248988:eyJzZWxlY3RlZExpbmVDb3VudCI6MzkxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNzVkMjY3MWNkZTViMTJhODQ0NzQyZjRmOGZkYjBmOGM1NjM2ZTljOGVjNjY5YTIwNTE5YmM1MGUxYzI2ZDc2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODkzZjQwZTM3ODFlYjg5NmM4MmQwNDZhMDgwNjdhMTFlMzVjZGYyZjFkZmFmMjZmZWE5MGI4ZGI2Njc2NDEzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L397",
+          "version": "repo-lines-v1:sha256:ee526cf60b292039a286485ea67d7af377c2f3f178e57017c8706e9f2defb56a:eyJzZWxlY3RlZExpbmVDb3VudCI6Mzk3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNzVkMjY3MWNkZTViMTJhODQ0NzQyZjRmOGZkYjBmOGM1NjM2ZTljOGVjNjY5YTIwNTE5YmM1MGUxYzI2ZDc2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0ODkzZjQwZTM3ODFlYjg5NmM4MmQwNDZhMDgwNjdhMTFlMzVjZGYyZjFkZmFmMjZmZWE5MGI4ZGI2Njc2NDEzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
           "resource": "repo://slavik_bot/panel/__init__.py#L17-L22",
@@ -54,7 +54,7 @@
     },
     {
       "id": "claim_c7c82126f5984f6db62d421a7069e246",
-      "statement": "The zero-bundler frontend embeds native ES modules (static/panel/app.js?v=93, api.js with rawText and boolean DOM attributes, plus views where telemetry.js?v=93 delegates Evolution/Live charts to telemetry_charts.js, Shadow Benchmark Launcher/Regression Matrix/24h Branch Inspector to telemetry_exams.js, and scoring-focused AI Reviewer without action checklists to telemetry_reviewer.js) inside web_ui.html, governed by DESIGN.md Light Paper / Dark Graphite tokens.",
+      "statement": "The zero-bundler frontend embeds native ES modules (static/panel/app.js?v=93, api.js with rawText and boolean DOM attributes, plus views where telemetry.js delegates Evolution/Live charts to telemetry_charts.js, 154-case Shadow Benchmark Launcher including the Tier F field profile to telemetry_exams.js, and scoring-focused AI Reviewer to telemetry_reviewer.js) inside web_ui.html, governed by DESIGN.md Light Paper / Dark Graphite tokens.",
       "evidence": [
         {
           "resource": "repo://DESIGN.md#L121-L208",
@@ -81,8 +81,8 @@
           "version": "repo-lines-v1:sha256:03d71c5c45f27889d10fe40731e106ec311bb4427ee2262f51656217c3b69b6c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjM0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5NTc5OTg2ZDVkMGE5ODhjYTU0MTU3Y2M0YTI2NDFlM2IzM2I3N2U5YTVjM2YyZWQ3N2NmZDNmYjI3YTZlNWE4IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzYWI2Zjk2ZTBkOWE5NGQ2NmIxOGMwZGNmNjUzNGVlMmQzMzgyZGE1Y2JjMTc0MGNhM2MxY2QxMGRiZDMyNzYzIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI1ZDA4ODRmZGY5ZmFmMmI5OTYwMjA0Y2Y3MjU4M2Y2MzY4MDFlMzRmYmNjMjMzYTgxOTdjYzY4MzljNDQ0MjkxIn0"
         },
         {
-          "resource": "repo://slavik_bot/static/panel/views/telemetry_exams.js#L1-L511",
-          "version": "repo-lines-v1:sha256:fa026f73b45136861c64615fd2eeb139d7d0ef8f491ee467012eb0aa6b47eef6:eyJzZWxlY3RlZExpbmVDb3VudCI6NTExLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiODA0MmJlYmY0NTVkNmI4YTk2YjE5MjcxM2M5OGMwNmM1ZTk5ZTg3NjhlMzhmNTNmNmMwZDU2OGM1MDk2ZGQ5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/static/panel/views/telemetry_exams.js#L1-L512",
+          "version": "repo-lines-v1:sha256:d6a0b0f0717afe239b8569041c66c716666dcf95ce1c2af6b3d799ce059560f8:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiODA0MmJlYmY0NTVkNmI4YTk2YjE5MjcxM2M5OGMwNmM1ZTk5ZTg3NjhlMzhmNTNmNmMwZDU2OGM1MDk2ZGQ5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
           "resource": "repo://slavik_bot/static/panel/views/telemetry_reviewer.js#L125-L257",
@@ -93,6 +93,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T14:05:23.831Z"
+    "at": "2026-12-03T15:16:21.767Z"
   }
 }

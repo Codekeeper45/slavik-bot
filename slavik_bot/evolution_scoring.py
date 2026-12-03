@@ -146,11 +146,11 @@ HISTORICAL_MILESTONES: tuple[dict[str, Any], ...] = (
 )
 
 CURRENT_RELEASE_META: dict[str, Any] = {
-    "version": "v9.4",
-    "axis_label": "9.4",
+    "version": "v9.5",
+    "axis_label": "9.5",
     "date": "03.12.2026",
     "major": True,
-    "summary": "Shadow Bench 72 кейса (100% 45/45 тулов), фикс каскадного res#N сжатия, ночные ритмы в chat_analytics за 1 вызов",
+    "summary": "Shadow Bench 154 кейса (58 полевых Golden Tier F + 24 новые frontier/transfer, 45/45 тулов), MediaEgressGate 429→gpt-6.1-terra, канон-доставка send_web_image, анти-петля web_search и изоляция квот",
 }
 
 

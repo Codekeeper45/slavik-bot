@@ -11,7 +11,7 @@ tags:
   - games
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T14:05:23.831Z
+    at: 2026-12-03T15:16:21.767Z
 sources:
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
@@ -37,7 +37,7 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
 ---
 
 # Инструменты агента, Docker-песочница и навыки
@@ -79,7 +79,7 @@ flowchart TB
 
 В v9.0 начата фасадная декомпозиция монолита `tools.py` (сокращён с `9 098` до `7 994` строк при полном сохранении публичных сигнатур `ToolExecutor`):
 - **`slavik_bot/tool_domains/schemas.py` (`840` строк):** все **45 объявленных инструментов** (`TOOL_SCHEMAS`, сжаты с `31 437` до **`23 895` символов** — минус 24% префикса на каждом LLM-вызове!).
-- **`slavik_bot/tool_domains/analytics.py` (`438` строк):** новый быстрый read-only инструмент **`chat_analytics`** (`run_chat_analytics`) — работает в **любых** чатах (включая `sandbox_owner_only=1`), делает **0 Telegram RPC** (`< 200 мс` по локальной SQLite), считает обзор чата, профиль конкретного участника, граф реплаев, почасовой/дневной ритм, топ слов и точный подсчёт `terms` с границами слов (корректно разделяя, например, *«Гемма»* и *«Гемини»*).
+- **`slavik_bot/tool_domains/analytics.py` (`488` строк):** быстрый read-only инструмент **`chat_analytics`** (`run_chat_analytics`) — работает в **любых** чатах (включая `sandbox_owner_only=1`), делает **0 Telegram RPC** (`< 200 мс` по локальной SQLite), считает обзор чата, профиль конкретного участника, граф реплаев, почасовой/дневной ритм (в v9.4 добавлены готовые рейтинги `night_owls_00_05`, `early_birds_06_11` и поля `night_msgs_00_05` / `night_pct` / `peak_hour` на каждого автора прямо в `chat_overview` за **1 вызов**!), топ слов и точный подсчёт `terms` с границами слов (корректно разделяя, например, *«Гемма»* и *«Гемини»*).
 - **`slavik_bot/tool_domains/memory_agency.py` (`265` строк):** вынесенный обработчик `handle_memory_tool()` для `recall`, `memory_open`, `remember`, `memory_change` (включая `op="merge"` и `op="resolve_loop"`) и `forget_me`.
 
 | Категория | Инструменты в `TOOL_SCHEMAS` (45) | Особенности |
@@ -87,7 +87,7 @@ flowchart TB
 | **Вычисления и длинные выводы** | `python_repl`, `get_tool_result`, `propose_skill` | Изолированный IPython, чтение сжатых `res#N`, создание черновика навыка |
 | **История и аналитика чата** | `chat_analytics`, `chat_topics`, `chat_read_history`, `chat_search`, `count_mentions`, `chat_read_context`, `chat_inspect_image`, `chat_ant_search`, `get_chat_digest`, `hybrid_search` | Локальный `chat_analytics` (0 RPC) + **SQLite-first + Delta Backfill** в `_fetch_tg_history` (`tools.py:2705`, при свежем хвосте `>= 50` записей докачивается только непокрытый старый хвост + локальный `sender` fast-path) + `chat_inspect_image` с явным `media_id` (и авто-разрешением ID из `media_vault`) + условный промпт для графиков |
 | **Память 3.0 и приватность** | `recall`, `memory_open`, `remember`, `memory_change`, `forget_me` | Вынесено в `tool_domains/memory_agency.py`; `memory_change(op='supersede'|'merge')` защищён `BeforeTool` Read-Before-Write (поддерживает 1-step правку по `prompt_shown_refs`) |
-| **Веб, ссылки и Pinterest** | `web_search`, `web_extract`, `web_crawl`, `web_map`, `web_image_search`, `pinterest`, `web_inspect_image`, `send_web_image`, `web_digest_link`, `fetch_url` | Tavily API + SSRF-защищённый `safe_get` + fail-closed проверка изображений перед отправкой |
+| **Веб, ссылки и Pinterest** | `web_search`, `web_extract`, `web_crawl`, `web_map`, `web_image_search`, `pinterest`, `web_inspect_image`, `send_web_image`, `web_digest_link`, `fetch_url` | Tavily API + SSRF-защищённый `safe_get` + fail-closed проверка изображений перед отправкой; в v9.5 закреплена цепочка доставки канон-рефов (`web_image_search(prefer_canon=True) → web_inspect_image → send_web_image`) и ранний анти-цикл nudge на `>= 3` веб-поисках в ходе (`tools.py:7816-7829`) |
 | **Арт, стикеры, видео и голос** | `generate_art`, `generate_sticker_set`, `find_chat_references`, `send_voice`, `voice_settings`, `media_vault`, `send_sticker`, `sticker_pack`, `video_to_meme` | Фоновые арт-задачи, RefEngine 2.0 с pre-flight проверкой квоты `peek_art_remaining()`, голоса Fish/Gemini, веб-стикеры и видео-мемы |
 | **Коммуникация, игры и управление** | `react_to_message`, `reply_to_message`, `chat_update`, `delete_my_message`, `check_my_quota`, `manage_self_settings`, `reminders`, `chat_game` | Направленные реплаи, промежуточные статусы (макс. 1 в `strict_hard_limits` чатах), игры чата, напоминания UTC+5, админ-настройки строго для Owner |
 

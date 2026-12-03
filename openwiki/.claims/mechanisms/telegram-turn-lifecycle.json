@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:887fff65e7a9235071e3d7fd28f3b3a1b16c373969242fb120685e65674f3c17",
+  "pageVersion": "sha256:ae3a6289cbbed818111b51fd05ebacd808673c048b97d94897e67e6201cda780",
   "claims": [
     {
       "id": "claim_044cb0b7b9a74142bddf6c47ea66ca0f",
@@ -32,7 +32,7 @@
     },
     {
       "id": "claim_1c21adf812e34e8291baf59637124982",
-      "statement": "The agent tool loop runs up to MAX_TOOL_STEPS=50 within MAX_TURN_WALL_SEC=600s, executing read-only tools concurrently under ro_sem=asyncio.Semaphore(6) (420s timeout for python_repl, 150s for others) and mutating tools sequentially, isolating per-call state via harness.py ContextVar scratch, TurnLedger (including prompt_shown_refs from System 1), BeforeToolRegistry read_before_write_memory_hook (allowing 1-step supersede/merge on read or prompt-shown refs), and res#N output compaction.",
+      "statement": "The agent tool loop runs up to MAX_TOOL_STEPS=50 within MAX_TURN_WALL_SEC=600s, executing read-only tools concurrently under ro_sem=asyncio.Semaphore(6) (420s timeout for python_repl, 150s for others) and mutating tools sequentially, isolating per-call state via harness.py ContextVar scratch, TurnLedger (including prompt_shown_refs from System 1), BeforeToolRegistry read_before_write_memory_hook, and v9.4 res#N output compaction (keep_tail=max(6, last_round_tools), 36k threshold so fresh round outputs are never crushed before the LLM reads them).",
       "evidence": [
         {
           "resource": "repo://slavik_bot/harness.py#L15-L177",
@@ -43,8 +43,8 @@
           "version": "repo-lines-v1:sha256:e9882f9ce6973748b8cb6f23fc33f7a261a0af047a260c67b0a4b49feb97583c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhZWNjMDQ3NjdlNDA1Y2FjZmViODMwNjU5NDU1YzlhMTYzNjVlYmU1MTc3ZTVkODNhNDZhMjkwNGJmNjU5NDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkOTk0NTM3NmIwMDZjZmNjZjcwYzk1ZmZlZmFmM2QzYmE1Y2U2ZjEzNmEyYzFhZDI5M2I0NmYwNDNmZGZmZjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY2YzFlMzgzZmE2MjdkNTEwOWRhNGQ2ZDk4OGYzNDdhNTE1NTY4YmUzZmUyMjhhYTM2NjkzYWMyYzNiNTNmMzkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYwOWM0Y2IyYjEwMzhmNjFmZWQyOTExNGUxZjczOGY2YjBlYmQ5ODg3NzkwNWQ2MDE4ZGNjMDFkOGMzN2EyMjEifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L3090-L3280",
-          "version": "repo-lines-v1:sha256:26c10ae2780c20ae8735dec979a5461860a8120752aad5e7175695506e119570:eyJzZWxlY3RlZExpbmVDb3VudCI6MTkxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4NjMxYmNmNWZmMzIwMDk5NzM5ZmQ1MWQyOWRmNmNmMDlkNjBhZjc3ZGMxY2U1MDU4MDZiMWJmZDg0YzQ5YmJmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIyZGYxMDQ3OGIzMDg2YzJkMzRmMGU1YmUxZTE4NTE3OWVlNDg4MzU4ZDUwZjk5NDk5NmY0MThlOGYwY2UyYWFmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1ZTgwOGQxYjg3OWI2NmU4NGRiOGUyOTNhOThmZjgwZjIzZjQwN2E5MmQ3MTQwZDAwN2U3NjRjZGI4MDFjOGJjIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIyNTFkZmE2OGZhM2JiYWFjYWZmYjUxMzBhNWQzZDQ3MzVhNzcwZmJmNWNjOTUyOTI1MzRlOWRkY2NhYzdiODI4In0"
+          "resource": "repo://slavik_bot/tg_client.py#L3090-L3285",
+          "version": "repo-lines-v1:sha256:df827af42ee35abc063f2f533f3a2e7fff7e5b9b412250975f3a160912ca5fa6:eyJzZWxlY3RlZExpbmVDb3VudCI6MTk2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4NjMxYmNmNWZmMzIwMDk5NzM5ZmQ1MWQyOWRmNmNmMDlkNjBhZjc3ZGMxY2U1MDU4MDZiMWJmZDg0YzQ5YmJmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmZjM3YzdmNmFiYWEzYWY1MmM5NzkzY2I4YjhmM2MwYzcwYzY0MGIxYTBmZGQ3ZTM1NDc4NTA1NjY2YjU0MjI2IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1ZTgwOGQxYjg3OWI2NmU4NGRiOGUyOTNhOThmZjgwZjIzZjQwN2E5MmQ3MTQwZDAwN2U3NjRjZGI4MDFjOGJjIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5OTY0NmU1NTcxYmYwY2RhOWVmZDgxMmVjN2ExNzUzMTJjNzE3MGM0NWQzZmJiMjJlNzI2M2IxNjE4MzJkYjFkIn0"
         },
         {
           "resource": "repo://slavik_bot/tg_client.py#L88-L89",
@@ -61,7 +61,7 @@
           "version": "repo-lines-v1:sha256:35b422915e4e6bc93d4c45c57ce31dbcbca6c99d24eeb6445160a668c3009283:eyJzZWxlY3RlZExpbmVDb3VudCI6NDIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMzZjhhYjJhMTlhZDcyOTNjZTk3ZWU3ZjBlMThjNzYxNjllMmYxNzEzZmVhNzRkZmIwNmRlN2FiY2RkMGRjYzEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU0NTI2YWZkNzhlMmJiZGM0N2QwODZmNjliOTdhZjYwZTQ5MjAzZDNjNDlhMTAwMDNmNTQxNzEyODlmOTYxZTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3MDE0OWUwNjlhZDY3ZWNjZjQ3MzY0NmZmMWM3NTAwNTBkMzI5ZDExMDAxOGRjNTc2Njg3OGVhZmExZDYwN2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc0ZTI5ODRhZjI1Njk3Y2FhZDIzMjdiYzMyZWE3N2I3ZjU5ZjZiMDA3ZWQ5MmY2ZjBhOTY1MzUwNWNkNzI1ZDYifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L3510-L3685",
+          "resource": "repo://slavik_bot/tg_client.py#L3517-L3692",
           "version": "repo-lines-v1:sha256:d88fc93b3e5b0b858a66e06571096240954c022de3092391c3167cdffcf072bf:eyJzZWxlY3RlZExpbmVDb3VudCI6MTc2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3ZjE0OWMwYzlhOTU4YzFiOTA4MjcxOTcxN2M2NjBmZDFmYzA5MWI0NjRiMmFkMGE1YjJhZTVlZjk4NzNlODExIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJhODQ3YTA0ZDBiNWU2YTdhNDkyNGMzMDRmMTFlNmExNzRjN2M5YTU1M2VlMDIxZmE3YWJlZmUxZGE3ZDFmNmZkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1ZjgxYTVkYjQ5MDQ2YmIzZDI5NzI1MzFkZjk0Y2FmNDc5NGUyYmVhZjJhMjQ3N2NmYTllMGEwMjk4YTIzOGJmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlNmQyOTI0MWYzMDQ1YzQyMzEyYWJmYTk4YTMyYjZlODY1NDE1MzIwNDQyMTJmMTY1M2RmNjYzYTNjODFjNTFjIn0"
         }
       ]
@@ -115,7 +115,7 @@
           "version": "repo-lines-v1:sha256:6ef5b47c2cc59e3117bfa10b7c732e0943e26961dd369c8bde546ab78e69fa1d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyYWI1NmFjMGE4NjliZjgwOWVlZTFiZGRjZTM4OGFmMDc3YzlmYjM2NzI1MjFkYzdmYzk1ZTIwOWExMTc3Y2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1MzBjZWJlOWNiZmEyOTY2ZjZiNDBjMGMwMTc3NDQ4NWEwMDA1NzQ5MDdhMzUyZjFjYjczMjUxMzU2YzBkZjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI4ZmI1NmE0N2MzODM4NTBiMDZhYWM4YWU1ZDJkYTU2MGI0YWI2NjRlOWU1YWVjYmMxNGZhNTNmYzdlZjRlZDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYyNjI0OWZiN2RjMDczMjY2NmQyMjc0ODdiM2QyODE2NDRkYmZhYzA1ZDYwYjUyNmU1ZjEwOWI0Nzk3MDk2NTkifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L4081-L4210",
+          "resource": "repo://slavik_bot/tg_client.py#L4088-L4217",
           "version": "repo-lines-v1:sha256:bf6e01eda9ae3d11c075b8bac560d745f62268b3f9c412e483d10de9e75b53e0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJlMjgwNDFjZmMwNDc5YmU2NTQ5ZDJiZWMwOTE1YjE3NDU4ZTE0ODAxMGFjYjM1ODJhOGE1ODdlNmIxM2ZmOTZlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJiNzFjNTUyMWEzYzIyZGYwNWJiMTUyYTQwOTI4MzU4NmM3MTRhMzNmMDViMmEzZTUzOGQ1NzRmOTk1YzcyOTMyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI4ODNhZjkyMWI5OGVjMWJmNzQwY2IwODYyMzBhNDRiYmIwZThhYTE4ZmFhMTdmNGI5N2RiN2UzMzI5MzI1NGEyIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4Y2IyMTIwOThiMWZmMjI4ZjFkMDU5YzIwNzFkODkxMDdlMjBhY2RkZjEyNTRjNmExNTViNjVlMTcyNDEzMTM1In0"
         }
       ]
@@ -123,6 +123,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T15:16:21.767Z"
   }
 }

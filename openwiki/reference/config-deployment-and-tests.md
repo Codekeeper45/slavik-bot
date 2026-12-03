@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T14:05:23.831Z
+    at: 2026-12-03T15:16:21.767Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -51,7 +51,7 @@ sources:
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "antigravity", at: "2026-12-03T14:05:23.831Z" }
+generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -101,7 +101,7 @@ generated: { by: "antigravity", at: "2026-12-03T14:05:23.831Z" }
 | Директория / файл | Назначение |
 | :--- | :--- |
 | `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`), LLM/голос (`llm.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), инструменты и песочница (`tools.py`, `tool_domains/{schemas,analytics,memory_agency}.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py`), визуал (`ref_engine.py`, `art_pipeline.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py`), квоты (`quotas.py`), отправка (`burst_sender.py`, `typos.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость, честный скоринг и полигоны (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/{branch,mocks,suite,runner,job_manager}.py`, `diagnostics.py`, `time_parser.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
-| `benchmarks/cases/` | Расширяемый JSON-каталог **60 кейсов** Shadow Branch бенчмарка (`tier_a_regressions.json`, `tier_b_transfer.json`, `tier_c_frontier.json`, `implicit_tools.json` по 11 группам инструментов). |
+| `benchmarks/cases/` | Расширяемый JSON-каталог **154 кейсов** Shadow Branch бенчмарка (`tier_a_regressions.json`: 16, `field_trials_golden.json`: 58 реальных полевых испытаний Tier F, `tier_b_transfer.json`: 10, `tier_c_frontier.json`: 28 новых, `implicit_tools.json`: 42 по 11 группам инструментов · 100% покрытие всех 45/45 тулов). |
 | `skills/` | **19 Markdown-рецептов** (9 встроенных + 10 специализированных/одобренных); монтируется в Docker-песочницу как `/skills:ro`. |
 | `sandbox_image/` | 3 Dockerfile для многослойного образа `slavik-sandbox:v5` + единый скрипт сборки `scripts/build_sandbox.sh`. |
 | `scripts/` | 7 активных утилит оператора (авторизация Telegram, экзамен, Shadow-бенчмарк `run_shadow_bench.py`, Полигон AI Lab `run_omni_polygon.py`, ИИ-оценщик, офлайн-анализ поведения, единая сборка песочницы `build_sandbox.sh`) + `scripts/archive/` для исторических скриптов. |
@@ -133,7 +133,7 @@ flowchart LR
 | `scripts/auth_telegram.py` | Первичная интерактивная авторизация юзербота Telethon и создание файла сессии `data/slavik.session` (`python3 scripts/auth_telegram.py`). |
 | `scripts/run_slavik_exam.py` | Запуск «Экзамена Славика» (`deterministic` или `--live`, опционально `--save` в `eval_runs` и `--json`). |
 | `scripts/run_omni_polygon.py` | CLI 24-кейсового Полигона AI Lab (`chat_id = -1001000001526`): `list [--tier A\|B\|C] [--json]`, `export-prompts`, `record-verdict --file verdict.json [--no-snapshot]` для записи оценок ИИ-Экзаменатора в `eval_runs` (`mode="polygon"`). |
-| `scripts/run_shadow_bench.py` | CLI 60-кейсового **Shadow Branch Benchmark Engine** (тихий прогон в реальных чатах без следов в проде): `list`, `run --suite smoke\|regressions\|implicit\|frontier\|full --media-mode mock\|real --replay-mode case\|both\|at_msg_id\|at_tip --save`, `diff --run <id>`, `branches`, `cleanup`, `promote-trace --trace-id <id>`, `overlay-examiner --run-id <id> --file ...`. |
+| `scripts/run_shadow_bench.py` | CLI 154-кейсового **Shadow Branch Benchmark Engine** (тихий прогон в 9 реальных чатах без следов в проде): `list`, `run --suite smoke\|regressions\|field\|implicit\|frontier\|full --media-mode mock\|real --replay-mode case\|both\|at_msg_id\|at_tip --save`, `diff --run <id>`, `branches`, `cleanup`, `promote-trace --trace-id <id>`, `overlay-examiner --run-id <id> --file ...`. |
 | `scripts/ai_review_cli.py` | Замкнутый цикл ИИ-Оценщика Antigravity: `status`, `pack [--format md|json]`, `submit --file review.json`, `snapshot --note ...`. |
 | `scripts/analyze_behavior.py` | Офлайн-отчёт по поведению Славика из `slavik.db` + `slavik_events.jsonl` (вкл. `.gz`): `--hours 24`, `--chat-id ...` или разбор одного `--turn-id ...`. |
 | `scripts/build_sandbox.sh` | Воспроизводимая однокомандная сборка всех слоёв Docker-образа `slavik-sandbox:v5` (есть режим `--dry-run`). |
@@ -148,7 +148,7 @@ flowchart LR
 ### Особые тесты-стражи, о которых важно знать перед правками
 1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`lines 30-140`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет, что **каждый** вызов `self.<method>()` и каждый межмодульный вызов по 18 главным атрибутам (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`) существует и совпадает по сигнатуре.
 2. **`tests/test_v78_perf_and_timeouts.py::test_v78_raised_timeouts_and_config_defaults`:** проверяет числовые таймауты песочницы и хода, а также делает буквальную проверку исходного кода `SlavikUserbot._generate_and_send_reply` через `inspect.getsource()`.
-3. **Запуск офлайн-набора:** `.venv/bin/python -m pytest -o asyncio_mode=auto tests/ ...` — **157+ офлайн-тестов** (включая `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py` и новый `test_v93_shadow_bench.py` с проверкой герметичности веток, Time-Travel, DB State Diff, 24ч GC, моков и Матрицы регрессий) + **16/16** детерминированных кейсов «Экзамена Славика» проходят на 100%.
+3. **Запуск офлайн-набора:** `.venv/bin/python -m pytest -o asyncio_mode=auto tests/ ...` — **160+ офлайн-тестов** (включая `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py` и `test_v93_shadow_bench.py` с проверкой 154 кейсов, 45/45 тулов, герметичности веток, Time-Travel, DB State Diff, 24ч GC, моков, Матрицы регрессий, `check_image_safety` 429→`gpt-6.1-terra` и изоляции квот) + **16/16** детерминированных кейсов «Экзамена Славика» проходят на 100%.
 
 ---
 
@@ -174,7 +174,7 @@ flowchart LR
 | **Skills Forge** | Система черновиков `skill_drafts`, превращающая сложные успешные Python-решения в одобряемые владельцем рецепты `skills/*.md`. |
 | **Slavik Index, Runtime Index и Watermark** | Композитный индекс (`overall_index`, с v9.2 — `50/50` сплав рантайма и ИИ-Экзаменатора), чистый рантайм-балл 6 подсистем (`runtime_index`) и отметка `to_trace_id` последнего ревью ИИ-Экзаменатора (Antigravity). |
 | **Полигон AI Lab (`omni_polygon.py`)** | 24-кейсовый живой испытательный стенд (10 Tier A прямых исторических регрессий, 7 Tier B ловушек-аналогов, 7 Tier C новых сложных задач), который прогоняется в тестовом чате AI Lab и оценивается главным ИИ-Экзаменатором без штрафов за сарказм и характер. |
-| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять 60 задач (вкл. 11 групп косвенной активации тулов) в тихом режиме в реальных чатах (`at_msg_id` / `at_tip`), ловить `PASS→FAIL` регрессии и оставлять 0 следов в реальной памяти и Telegram. |
+| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять 154 задачи (16 регрессий, 58 полевых Golden-испытаний, 10 аналогов, 28 новых и 42 косвенных тула по 11 группам) в тихом режиме в 9 реальных чатах (`at_msg_id` / `at_tip`), ловить `PASS→FAIL` регрессии и оставлять 0 следов в реальной памяти и Telegram. |
 | **«Скорострел» и `strict_hard_limits`** | Анти-флуд ограничение параллельных запросов от одного участника (`2` / `4` для Owner) и жёсткий режим чата без VIP-множителей с учётом сообщений владельца в бюджете чата. |
 
 ---

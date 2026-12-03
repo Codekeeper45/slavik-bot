@@ -66,6 +66,7 @@ export async function renderExamsTab(container, uiState) {
   const suiteLabels = catalog?.suite_profiles || {
     smoke: "Smoke · Быстрый срез",
     regressions: "Исторические регрессии (Tier A)",
+    field: "Полевые испытания (Tier F)",
     implicit: "Косвенные тулы (11 групп)",
     frontier: "Аналоги + Сложные (B+C)",
     full: "Полный прогон",

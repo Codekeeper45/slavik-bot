@@ -32,14 +32,15 @@ TOOL_GROUPS: dict[str, str] = {
 }
 
 SUITE_PROFILES: dict[str, str] = {
-    "smoke": "Smoke · Быстрый срез (~10 ключевых кейсов)",
+    "smoke": "Smoke · Быстрый срез (~15–20 ключевых кейсов)",
     "regressions": "Исторические регрессии (Tier A · в родных чатах)",
+    "field": "Полевые испытания (Golden · Tier F · реальный опыт)",
     "implicit": "Косвенная активация инструментов (11 групп · Tier D)",
     "frontier": "Аналоги и новые сложные задачи (Tier B + C)",
-    "full": "Полный прогон всех кейсов (A + B + C + D)",
+    "full": "Полный прогон всех кейсов (A + B + C + D + F)",
 }
 
-TIER_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}
+TIER_ORDER = {"A": 0, "F": 1, "B": 2, "C": 3, "D": 4}
 
 
 def load_benchmark_cases(
@@ -78,6 +79,8 @@ def load_benchmark_cases(
             out = [c for c in out if "smoke" in (c.get("tags") or [])]
         elif s_norm == "regressions":
             out = [c for c in out if c["tier"] == "A" or "regressions" in (c.get("tags") or [])]
+        elif s_norm == "field":
+            out = [c for c in out if c["tier"] == "F" or "field" in (c.get("tags") or [])]
         elif s_norm == "implicit":
             out = [c for c in out if c["tier"] == "D" or "implicit" in (c.get("tags") or [])]
         elif s_norm == "frontier":

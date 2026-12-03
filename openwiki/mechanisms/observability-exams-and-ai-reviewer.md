@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Наблюдаемость, бенчмарки, Shadow-полигон и ИИ-Экзаменатор"
-description: "Сквозная система наблюдаемости и честного скоринга v8.7–v9.3: telemetry_scope и gzip-JSONL, биллинг ₽/$, честный Examiner-First скоринг эволюции (5 столпов + скан монолитов), Examiner-якорь Slavik Index, «Экзамен Славика» (16 det + 6 live), 60-кейсовый герметичный Shadow Branch Benchmark Engine в реальных чатах (24ч TTL GC, Матрица регрессий, 11 групп косвенных тулов), Полигон AI Lab и цикл ИИ-Экзаменатора (Antigravity)."
+description: "Сквозная система наблюдаемости и честного скоринга v8.7–v9.5: telemetry_scope и gzip-JSONL, биллинг ₽/$ (включая gpt-6.1-terra), честный Examiner-First скоринг эволюции (5 столпов + скан монолитов), Examiner-якорь Slavik Index, «Экзамен Славика» (16 det + 6 live), 154-кейсовый герметичный Shadow Branch Benchmark Engine в 9 реальных чатах (58 полевых Golden Tier F, 100% покрытие 45/45 тулов, 24ч TTL GC, Матрица регрессий), Полигон AI Lab и цикл ИИ-Экзаменатора (Antigravity)."
 tags:
   - telemetry
   - observability
@@ -13,7 +13,7 @@ tags:
   - diagnostics
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T14:05:23.831Z
+    at: 2026-12-03T15:16:21.767Z
 sources:
   - id: openwiki-source-8610a9e6344cc53b9dbe4b92
     resource: repo://scripts/ai_review_cli.py
@@ -53,7 +53,7 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "antigravity", at: "2026-12-03T14:05:23.831Z" }
+generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
 ---
 
 # Наблюдаемость, бенчмарки, Экзамен Славика, Полигон AI Lab и ИИ-Оценщик
@@ -109,7 +109,7 @@ flowchart TB
 ## Слой 2: Универсальный биллинг и детектор «нерациональности без ошибок» (`slavik_bot/pricing.py`)
 
 ### Учёт токенов и стоимости (`estimate_usage_cost`)
-- `DEFAULT_MODEL_PRICING` хранит тарифы USD за 1 млн токенов (`in`, `cached_in`, `out`) и `per_image` для генерации артов, а курс по умолчанию — `DEFAULT_USD_TO_RUB = 95.0`.
+- `DEFAULT_MODEL_PRICING` хранит тарифы USD за 1 млн токенов (`in`, `cached_in`, `out`) и `per_image` для генерации артов (в v9.5 добавлен явный тариф `gpt-6.1-terra`: `1.25 / 0.31 / 10.00`), а курс по умолчанию — `DEFAULT_USD_TO_RUB = 95.0`.
 - Тарифы и курс редактируются на лету через настройку `pricing_config_json` в админ-панели (`merge_pricing_config`).
 - `_lookup_model_rate` ищет точное совпадение, затем совпадение по семейству подстроки, затем эвристику по классу модели (`embed`, `decision`/`lite`, `image`, `flash`, `pro`/`sol`).
 - Каждый вызов `LLMClient` автоматически маршрутизируется в `model_usage_log` с определением подсистемы через `infer_subsystem_from_session()` (`main_llm`, `decision_1`, `chunk_scout`, `vision`, `image_safety`, `embeddings`, `memory_s2`, `art`, `audio`, `tts`, `skills`).
@@ -155,8 +155,8 @@ flowchart TB
 | **5. Живой отклик чата (`chat_experience`)** | `0.12` | `0.50 * позитив/(позитив+негатив) + 0.50 * баланс_(реакции+реплаи)_против_(негатив+2*самоудаления)` |
 | **6. Вектор, Рефы и Арт (`visual_search`)** | `0.08` | Среднее по активным: `vector_hit_rate / 70%`, `art_ok_rate`, `ref_exact_match_rate`, `safety_checks` |
 
-2. **Честная 5-столповая эволюция (`slavik_bot/evolution_scoring.py:26-389`):**
-   `compute_evolution_payload()` строит кривую развития от `v2.1` (`15.0`) через первый аудит `v8.8` (`57.2`) к текущему релизу `v9.2` (цель `v10.0 · 100`) по 5 строго измеримым столпам, где **ни один балл текущего релиза не задаётся вручную**:
+2. **Честная 5-столповая эволюция (`slavik_bot/evolution_scoring.py:26-397`):**
+   `compute_evolution_payload()` строит кривую развития от `v2.1` (`15.0`) через первый аудит `v8.8` (`57.2`) к текущему релизу `v9.5` (цель `v10.0 · 100`) по 5 строго измеримым столпам, где **ни один балл текущего релиза не задаётся вручную** (частичные shadow-прогоны `< 10` кейсов пропорционально масштабируются по покрытию `min(1.0, total_cases / 10.0)`):
 
 | Столп (`PILLAR_SPECS`) | Макс. | Источник данных | Почему нельзя «накрутить» |
 | :--- | :---: | :--- | :--- |
@@ -192,12 +192,18 @@ flowchart TB
 
 Вердикт главного ИИ-Экзаменатора (Antigravity) после прогона в AI Lab сохраняется через `record_polygon_verdict()` (`omni_polygon.py:460-545`), `scripts/run_omni_polygon.py record-verdict --file ...` или `POST /api/v2/telemetry/polygon/verdict` в `eval_runs` (`mode="polygon"`), автоматически снимает снапшот `omni_polygon#<id>` и открывает до **`15/25`** баллов столпа «Полигон и Тесты».
 
-### Герметичный Shadow Branch Benchmark Engine v9.3 (`slavik_bot/shadow_bench/*` + `benchmarks/cases/*.json`)
-В **v9.3** поверх полигона построен полноценный движок **тихого прогона в реальных чатах на изолированной ветке состояния** (без единого отправленного байта в Telegram и без следов в боевой БД):
-1. **Изоляция ветки (`shadow_bench/branch.py`):** атомарным `sqlite3.Connection.backup()` снимает срез боевой `data/slavik.db` в `data/shadow_branches/<run_id>/base.db` (работает параллельно с живым `slavik-bot.service`, не трогая Telethon `.session`). Каждый кейс получает собственную чистую копию `cases/<case>.db` с поддержкой двух режимов контекста: **`at_msg_id` (Time-Travel)** — откат чата до момента реального бага — и **`at_tip` (Live-Tip)** — вброс в текущий живой хвост со всей накопленной новой памятью (режим `--replay-mode both` гоняет исторические баги в обоих срезах). До и после кейса считается точный **`DB State Diff`** (`memory_items`, `memory_edges`, `entity_aliases`, `media_vault`, `agenda`, `chats`, `stickers` и др.). Все ветки автоматически удаляются через **24 часа** (`gc_expired_shadow_branches()` в `main.py`).
+### Герметичный Shadow Branch Benchmark Engine v9.3–v9.5 (`slavik_bot/shadow_bench/*` + `benchmarks/cases/*.json`)
+В **v9.3–v9.5** поверх полигона построен полноценный движок **тихого прогона в 9 реальных чатах на изолированной ветке состояния** (без единого отправленного байта в Telegram и без следов в боевой БД):
+1. **Изоляция ветки (`shadow_bench/branch.py`):** атомарным `sqlite3.Connection.backup()` снимает срез боевой `data/slavik.db` в `data/shadow_branches/<run_id>/base.db` (работает параллельно с живым `slavik-bot.service`, не трогая Telethon `.session`). Каждый кейс получает собственную чистую копию `cases/<case>.db` (удаляется сразу после снятия `DB State Diff`, удерживая ветку компактной) с поддержкой двух режимов контекста: **`at_msg_id` (Time-Travel)** — откат чата до момента реального бага — и **`at_tip` (Live-Tip)** — вброс в текущий живой хвост со всей накопленной новой памятью (режим `--replay-mode both` гоняет исторические баги в обоих срезах). Для арт-кейсов не-владельцев (вне `quotas_games_rbac`) `prepare_case_db(reset_quota_user_id=...)` изолированно очищает `usage_daily`/`usage_window`/`chat_budget_daily` только в shadow-копии, обеспечивая 100% детерминизм без подмены `is_owner`. До и после кейса считается точный **`DB State Diff`** (`memory_items`, `memory_edges`, `entity_aliases`, `media_vault`, `agenda`, `chats`, `stickers` и др.). Все ветки автоматически удаляются через **24 часа** (`gc_expired_shadow_branches()` в `main.py`).
 2. **Герметичные двойники (`shadow_bench/mocks.py`):** `ShadowTelegramClient` (чтение из SQLite + CoW `media_vault` + фикстуры, 100% перехват записей в `ShadowOutbox`, инъекция `ChatSendDocsForbiddenError`), `ShadowAntiBanSender` (реальный `render_telegram_html` без задержек), `ShadowArtPipeline` (`media_mode="mock"` — 0₽ захват точного промпта/рефов/ролей, `"real"` — полный рендер в `<branch>/artifacts/` перед релизом), `install_mock_voice_synthesis`, `ShadowStickerPackManager` (0 обращений к `@Stickers`), `ShadowDiagnosticsMonitor` (0 DM Owner), изолированный `SandboxManager(container_prefix="slavik-shadow-...")` и `isolated_shadow_telemetry`.
-3. **Расширяемый каталог из 60 кейсов (`benchmarks/cases/*.json` + `shadow_bench/suite.py`):** **10 Tier A** реальных исторических регрессий в родных чатах, **7 Tier B** ловушек-аналогов, **7 Tier C** сложных frontier-задач и **36 Tier D** задач на **косвенную активацию всех 11 групп инструментов (45 тулов)** в разных реальных чатах (включая RBAC-ловушки и анти-перетуловку с требованием 0 тулов). Любой новый баг из прода превращается в постоянный тест одной командой `scripts/run_shadow_bench.py promote-trace --trace-id <ID>`.
-4. **Авто-чеки, Матрица регрессий и оверлей ИИ-Экзаменатора (`shadow_bench/runner.py` + `shadow_bench/job_manager.py`):** запускается из CLI или напрямую из вкладки «Экзамены» в Web Panel (в отдельном дочернем процессе с live-прогрессом и отменой), собирает все метрики хода (`total_ms`, `recall_ms`, `llm_ms`, `tools_ms`, тулы, раунды, токены, ₽, аномалии, `ShadowOutbox`, `DB State Diff`), строит **Матрицу регрессий** относительно прошлого прогона (`regressions`, `fixed`, `still_broken`, `stable` + `Δ время / Δ тулы / Δ токены / Δ ₽`), генерирует `examiner_pack.md` для Antigravity и поддерживает наложение финальных оценок главного ИИ-Экзаменатора через `db.update_eval_run_examiner_overlay()` / `POST /api/v2/telemetry/shadow/runs/{run_id}/examiner`.
+3. **Расширяемый каталог из 154 кейсов (`benchmarks/cases/*.json` + `shadow_bench/suite.py`):**
+   - **16 Tier A** (`tier_a_regressions.json`) — реальные исторические регрессии в родных чатах;
+   - **58 Tier F** (`field_trials_golden.json`, профиль `field`) — золотая коллекция реальных полевых испытаний Славика из AI Lab и 9 живых чатов (креатив/песочница/TTS/видео/стикеры, история/аналитика/память/соц-действия, веб/канон-рефы/vision/фактчек);
+   - **10 Tier B** (`tier_b_transfer.json`) — ловушки-аналоги прошлых провалов;
+   - **28 Tier C** (`tier_c_frontier.json`) — новые сложные задачи (3-доменные цепочки, prompt-инъекции, часовые пояса/DST, омонимы, многоходовое уточнение ТЗ, математика/парсинг и тонкие negative controls);
+   - **42 Tier D** (`implicit_tools.json`) — **косвенная активация всех 11 групп инструментов (100% покрытие всех 45/45 тулов)**.
+   Любой новый баг из прода превращается в постоянный тест одной командой `scripts/run_shadow_bench.py promote-trace --trace-id <ID>`.
+4. **Авто-чеки, Матрица регрессий и оверлей ИИ-Экзаменатора (`shadow_bench/runner.py` + `shadow_bench/job_manager.py`):** запускается из CLI или напрямую из вкладки «Экзамены» в Web Panel (в отдельном дочернем процессе с live-прогрессом и отменой), проверяет `expected_tools_any`/`expected_tools_all`/`forbidden_tools`/`max_tool_calls`/`forbid_patterns`/`must_contain_any`/доставку файлов/войсов/артов и `DB State Diff`, строит **Матрицу регрессий** относительно прошлого прогона (`regressions`, `fixed`, `still_broken`, `stable` + `Δ время / Δ тулы / Δ токены / Δ ₽`), генерирует `examiner_pack.md` для Antigravity и поддерживает наложение финальных оценок главного ИИ-Экзаменатора через `db.update_eval_run_examiner_overlay()` / `POST /api/v2/telemetry/shadow/runs/{run_id}/examiner`.
 
 ---
 
