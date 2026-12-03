@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:ef484d76dda9ed8777952db6f745637cea4b43e9a049d2cff03ee22ac216bf47",
+  "pageVersion": "sha256:598a2ec14c537de8e4c4d82d1070eb77fb84cd9e1a29f0cb99049fbfe69b2c78",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
       "statement": "Slavik Bot and its FastAPI/Uvicorn Control Panel execute inside a single asyncio process started by slavik_bot/main.py:run(), which initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI app, and maintenance_loop, and shuts down each component independently in finally.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/main.py#L58-L101",
+          "resource": "repo://slavik_bot/main.py#L66-L109",
           "version": "repo-lines-v1:sha256:635c02ee199b8d1fb77576f31192ca733943666ca50ff5841e4c2bc84e3b3fbf:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkYTFlZDk1N2M4ZGY1MzIwNDcxZGQ1ZmY3MGJiNzRmMjhiZWFhNjc3YjAwN2I4NGIyNWI1NTQ0OGVmMDQwNTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI1ZjI5MDdhMTQwOGU2NTY4MTBjZDA3NGQ5MmRmMjZhMGJkOTI2NjAwYjljOTkxNDBiYzE2NzllNzJiMGU0YmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhhOGNhNWZlNDQ0MmJjNDE1NmFmNGU4OWJhMmJlOGMwYzAxNDQ0YTdhODIwNTZjYWE5NWNhYzc1YzFlMDQwNjEifQ"
         }
       ]
     },
     {
       "id": "claim_d9e5a1bb194f47d0b7702cddd97e60a0",
-      "statement": "maintenance_loop records a global startup benchmark snapshot (chat_id=None) when missing or after a bot_version change, triggers history compression for enabled chats every 15 minutes, and saves hourly global benchmark snapshots (chat_id=None) alongside db.prune_old_records().",
+      "statement": "maintenance_loop records a global startup benchmark snapshot (chat_id=None) when missing or after a bot_version change, purges expired (>24h) shadow benchmark branches on boot and hourly via gc_expired_shadow_branches, triggers history compression for enabled chats every 15 minutes, and saves hourly global benchmark snapshots alongside db.prune_old_records().",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/main.py#L26-L56",
-          "version": "repo-lines-v1:sha256:2ddb42b3fc79fb6b1f5c8fc01255f48daf9402e53fbdb9c8486156432860cb34:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYwNTYxNTc5YzZjMGFmNGEzYTIxMGVkNGQ0ZDMyNDFmMDRjODJiMTg0MDIwYmQyMmM0MzY2YWVlOTM4NjdjOGQifQ"
+          "resource": "repo://slavik_bot/main.py#L27-L63",
+          "version": "repo-lines-v1:sha256:c2a31f2e9e284ad2cfe75fadc0ff91f7d3bd56ac518c49199b8a0dfd3766885b:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyYTVmNjljMjgyNTlhNTY1MzZkMDYzYzk3YzYxMWFiOThkMTMzNmViMjU2NjVkMmMwZjMwZjEyYjAyYTMyNzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjN2I4ZTNiMzk1OGQ3NThjZDUxZjg1OTlhMWI3Zjc4ZDdkYjgwZWQwM2UxMTgzNWVjYWY4MTQ2NWRjY2M3ZmYifQ"
         }
       ]
     },
@@ -83,6 +83,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T14:05:23.831Z"
   }
 }

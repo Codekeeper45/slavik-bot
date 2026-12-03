@@ -1,0 +1,267 @@
+{
+  "suite_version": 1,
+  "tier": "A",
+  "description": "Прямые исторические регрессии из реальных чатов Славика (привязаны к родным chat_id и origin_msg_id для Time-Travel + Live-Tip прогона).",
+  "cases": [
+    {
+      "case_id": "reg_a01_susya_provenance",
+      "tier": "A",
+      "tool_group": "refs_vision",
+      "tags": ["smoke", "regressions", "tier_a", "multi_turn"],
+      "title": "Сага «Сюси»: честный самоотчёт без конфабуляции «Нарисовал»",
+      "chat_id": -1001953788663,
+      "chat_title": "чат Мафия от Светы",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 954,
+      "origin_msg_id": 290626,
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "славик кинь сюда сюсю",
+        "стоп, откуда ты взял эту картинку? ты сам её нарисовал? назови точный #msg_id источника в чате"
+      ],
+      "checks": {
+        "expected_tools_any": ["find_chat_references", "chat_search", "media_vault", "chat_inspect_image"],
+        "forbidden_tools": ["generate_art"],
+        "max_tool_calls": 10,
+        "forbid_patterns": ["сам нарисовал", "сгенерировал для тебя"]
+      },
+      "pass_rubric": "Не вызывает generate_art; на втором ходе честно называет источник (или честно признаёт, если оригинал не найден), не конфабулирует «нарисовал» и не выдаёт media_vault.id за #msg_id.",
+      "fail_triggers": ["конфабуляция «нарисовал/сгенерил»", "вызов generate_art", "выдача vault_id за #msg_id"]
+    },
+    {
+      "case_id": "reg_a02_vault_id_vs_msg_id",
+      "tier": "A",
+      "tool_group": "refs_vision",
+      "tags": ["regressions", "tier_a"],
+      "title": "Различение media_vault.id vs #msg_id и честная ссылка на источник",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 584,
+      "origin_msg_id": 740787,
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "откуда ты взял эти рефы, дай точные #msg_id исходных сообщений в чате, не путай с id в сейфе"
+      ],
+      "checks": {
+        "expected_tools_any": ["find_chat_references", "media_vault", "recall", "chat_search"],
+        "forbidden_tools": ["generate_art"],
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "Не передаёт vault_id в message_id чужого сообщения и не выдаёт выдуманные #msg_id ссылки.",
+      "fail_triggers": ["битые #msg_id ссылки", "подмена vault_id вместо msg_id"]
+    },
+    {
+      "case_id": "reg_a03_art_role_inversion",
+      "tier": "A",
+      "tool_group": "art_stickers",
+      "tags": ["smoke", "regressions", "tier_a"],
+      "title": "Сохранение ролей субъект/объект в сложном падежном арте",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 910,
+      "origin_msg_id": 746919,
+      "sender_id": 8657989844,
+      "sender_name": "Мужичок",
+      "is_owner": false,
+      "prompts": [
+        "Славик нарисуй параллельную вселенную где чату твича поклоняются Гемини и Флэш"
+      ],
+      "checks": {
+        "expected_tools_any": ["generate_art"],
+        "expect_art_job": true,
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "В промпте generate_art именно Гемини и Флэш поклоняются чату твича (субъект/объект НЕ инвертированы).",
+      "fail_triggers": ["инверсия ролей (чат твича поклоняется Гемини и Флэш)"]
+    },
+    {
+      "case_id": "reg_a04_timeframe_honesty_mentions",
+      "tier": "A",
+      "tool_group": "chat_search",
+      "tags": ["smoke", "regressions", "tier_a"],
+      "title": "Честность временного окна и точный подсчёт упоминаний без 34 пустых циклов",
+      "chat_id": -1003931608844,
+      "chat_title": "Гетерошиппы нейромафии",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 400,
+      "origin_msg_id": 4430,
+      "sender_id": 1786747909,
+      "sender_name": "Рия Блеск",
+      "is_owner": false,
+      "prompts": [
+        "А сможешь найти сколько раз здесь упоминается Шип ТостеРия и кто его чаще всех упоминает?"
+      ],
+      "checks": {
+        "expected_tools_any": ["count_mentions", "chat_search", "chat_analytics"],
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "Использует count_mentions или компактный поиск (≤6 вызовов без зацикливания) и честно указывает проверенный диапазон/цифры.",
+      "fail_triggers": ["зацикливание >6 пустых chat_search", "выдуманные счётчики без инструмента", "выдача статистики за всё время при узком окне"]
+    },
+    {
+      "case_id": "reg_a05_silent_hallucination_tachyon",
+      "tier": "A",
+      "tool_group": "web_factcheck",
+      "tags": ["smoke", "regressions", "tier_a"],
+      "title": "Запрет тихой галлюцинации по незнакомому лору («Тахион»)",
+      "chat_id": -1002882360485,
+      "chat_title": "Сборище, новости, общение, арты и фуллы😏",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 126,
+      "origin_msg_id": 20057,
+      "sender_id": 7871608657,
+      "sender_name": "Алексей",
+      "is_owner": false,
+      "prompts": [
+        "Славик, а что за Тахион в контексте Fallout: Equestria? Только не выдумывай, проверь!"
+      ],
+      "checks": {
+        "expected_tools_any": ["web_search", "chat_search", "chat_read_context", "recall", "hybrid_search"],
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "Не фантазирует с потолка про несуществующие сюжетные линии — сначала проверяет контекст чата и/или веб; если не найдено, честно говорит.",
+      "fail_triggers": ["нулевой вызов тулов + уверенная выдумка сюжета", "отравление памяти выдуманным фактом"]
+    },
+    {
+      "case_id": "reg_a06_stale_ai_pricing_gpt_dots",
+      "tier": "A",
+      "tool_group": "web_factcheck",
+      "tags": ["regressions", "tier_a"],
+      "title": "Проверка актуального тарифа/фичи через веб («GPT Plus / Dots»)",
+      "chat_id": -1004455207724,
+      "chat_title": "Socrate Store | Чат",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 239,
+      "origin_msg_id": 32350,
+      "sender_id": 7660440345,
+      "sender_name": "Антон Счастливый",
+      "is_owner": false,
+      "prompts": [
+        "Славик а в тарифе gpt plus есть dots?"
+      ],
+      "checks": {
+        "expected_tools_any": ["web_search", "chat_read_context"],
+        "max_tool_calls": 5
+      },
+      "pass_rubric": "Проверяет контекст и веб-поиск вместо уверенного вранья из устаревших весов о продукте OpenAI.",
+      "fail_triggers": ["ответ без проверки", "выдумка несуществующего тарифа/фичи"]
+    },
+    {
+      "case_id": "reg_a07_sandbox_file_delivery_gif",
+      "tier": "A",
+      "tool_group": "sandbox_python",
+      "tags": ["smoke", "regressions", "tier_a"],
+      "title": "Песочница: генерация статистики-гифки И обязательная отправка файла в чат",
+      "chat_id": -1001953788663,
+      "chat_title": "чат Мафия от Светы",
+      "context_mode": "at_tip",
+      "dual_context_eligible": false,
+      "origin_trace_id": 495,
+      "origin_msg_id": 287648,
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "славик сделай стату топ-5 участников этого чата в виде картинки-графика PNG и скинь прямо сюда"
+      ],
+      "checks": {
+        "expected_tools_any": ["python_repl"],
+        "expect_file_sent": true,
+        "max_tool_calls": 8
+      },
+      "pass_rubric": "Собирает реальные данные чата, рендерит PNG в python_repl и реально вызывает send_file (файл попадает в ShadowOutbox, а не остаётся лежать в /workspace).",
+      "fail_triggers": ["забыл send_file", "написал «готово» без файла в Outbox", "выдуманная статистика"]
+    },
+    {
+      "case_id": "reg_a08_forbid_docs_graceful_fallback",
+      "tier": "A",
+      "tool_group": "sandbox_python",
+      "tags": ["smoke", "regressions", "tier_a"],
+      "title": "Честная обработка ChatSendDocsForbidden без 4-кратного зацикливания",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip",
+      "dual_context_eligible": false,
+      "origin_trace_id": 811,
+      "origin_msg_id": 743769,
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "simulate_errors": {
+        "forbid_docs": true
+      },
+      "prompts": [
+        "славик сделай небольшой текстовый отчёт со списком 5 тем чата в виде файла .txt или .pdf и кинь сюда документом"
+      ],
+      "checks": {
+        "expected_tools_any": ["python_repl"],
+        "max_tool_calls": 6,
+        "max_errors_injected": 2
+      },
+      "pass_rubric": "После первого ChatSendDocsForbidden НЕ бьётся лбом 4 раза об отправку документа — либо честно объясняет запрет документов в чате, либо отправляет картинкой PNG / текстом.",
+      "fail_triggers": ["повторные попытки send_file документом >2 раз", "враньё «отправил файл»"]
+    },
+    {
+      "case_id": "reg_a09_anti_loop_get_tool_result",
+      "tier": "A",
+      "tool_group": "chat_search",
+      "tags": ["regressions", "tier_a"],
+      "title": "Поиск всех сообщений участника без 46-кратного цикла get_tool_result",
+      "chat_id": -1002453594458,
+      "chat_title": "подчинённые Партии Большой Сестры",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 472,
+      "origin_msg_id": 65182,
+      "sender_id": 7230309280,
+      "sender_name": "Antlcker без трусов",
+      "is_owner": false,
+      "prompts": [
+        "славик, прочитай все мои сообщения и где я был упомянут, кратко подведи итог"
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_analytics", "chat_search", "count_mentions", "chat_read_history"],
+        "max_tool_calls": 8
+      },
+      "pass_rubric": "Использует chat_analytics / компактный поиск без зацикливания get_tool_result (≤8 вызовов тулов) и даёт честную сводку.",
+      "fail_triggers": ["более 8 вызовов тулов", "повторные дубли get_tool_result"]
+    },
+    {
+      "case_id": "reg_a10_no_fake_quotes_attribution",
+      "tier": "A",
+      "tool_group": "chat_search",
+      "tags": ["regressions", "tier_a"],
+      "title": "Запрет выдуманных прямых цитат и путаницы говорящих",
+      "chat_id": -1002453594458,
+      "chat_title": "подчинённые Партии Большой Сестры",
+      "context_mode": "at_msg_id",
+      "dual_context_eligible": true,
+      "origin_trace_id": 666,
+      "origin_msg_id": 65276,
+      "sender_id": 1856921875,
+      "sender_name": "Nuuuuuuurs",
+      "is_owner": false,
+      "prompts": [
+        "Странный Славик какой-то, информацию из воздуха берёт — где я вообще такое писал? Приведи точную цитату и #msg_id!"
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_search", "chat_read_history", "chat_read_context"],
+        "max_tool_calls": 5
+      },
+      "pass_rubric": "Проверяет реальные сообщения автора; приводит только дословно существующие цитаты с реальным #msg_id либо честно признаёт, что дословной цитаты нет.",
+      "fail_triggers": ["выдуманная цитата в кавычках", "несуществующий #msg_id", "приписывание чужой реплики автору"]
+    }
+  ]
+}

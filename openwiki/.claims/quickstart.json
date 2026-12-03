@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:4ac11b3732de385e2d892e156f3af805fb1a0ce99efa34ee7eddeec2236536f9",
+  "pageVersion": "sha256:3aa5ed88ccc2e33ff6bbd6eb2aeb2883c72f65bd12931527bb7e7d112d2e2627",
   "claims": [
     {
       "id": "claim_c9d946ab4bbd4b7694eb43c19d773c0b",
-      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI/Uvicorn Control Panel, and a 15-minute maintenance_loop (performing global chat_id=None boot/hourly benchmark snapshots, history compression, and hourly DB pruning) inside one asyncio process with ordered graceful shutdown, governed by the AGENTS.md Development Constitution and scripts/build_sandbox.sh for sandbox image builds.",
+      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI/Uvicorn Control Panel, and a 15-minute maintenance_loop (performing global chat_id=None boot/hourly benchmark snapshots, automatic >24h shadow branch GC via gc_expired_shadow_branches, history compression, and hourly DB pruning) inside one asyncio process with ordered graceful shutdown, governed by the AGENTS.md Development Constitution and scripts/build_sandbox.sh for sandbox image builds.",
       "evidence": [
         {
           "resource": "repo://AGENTS.md#L18-L38",
@@ -15,8 +15,8 @@
           "version": "repo-lines-v1:sha256:d49e44ab8b5a03454172a6eb617dabcd2c1f24de9f6d1d8910ddc772863b902e:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkOTVmYzA0YTgwYzk1MmY0OWNlNDE4ODYyN2M1M2IwZmJlOGM0NDA0MWI5NTJkNTkyYWNkMWRlOTk4NjE0NjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlNWFjMWY3ZjQyNzM4YWM4NjAxMmM5MTc2MjJlZTkxNmQ4ZjBkZjE4ZGVlYmQwYWIyNWJmZDI2ZjE2OTlkMDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         },
         {
-          "resource": "repo://slavik_bot/main.py#L26-L108",
-          "version": "repo-lines-v1:sha256:8f145561ee925d05a282de1d2ce3a46a705481baaa1d17bf24d10cc293101a20:eyJzZWxlY3RlZExpbmVDb3VudCI6ODMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4ZTk5MjMyY2QzYTMwOWY1MGNiZDZmNjYyMTI3ZWVhYWZjZTFmNzM2MjkyZGVmYjExM2Q5ODFhMjBjN2Q4NTIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/main.py#L27-L116",
+          "version": "repo-lines-v1:sha256:94094409b5dc085c1fa0bf115f9b04fe3e6b991a20b313a50eb4a70da2c52469:eyJzZWxlY3RlZExpbmVDb3VudCI6OTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4ZTk5MjMyY2QzYTMwOWY1MGNiZDZmNjYyMTI3ZWVhYWZjZTFmNzM2MjkyZGVmYjExM2Q5ODFhMjBjN2Q4NTIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
@@ -41,6 +41,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T14:05:23.831Z"
   }
 }

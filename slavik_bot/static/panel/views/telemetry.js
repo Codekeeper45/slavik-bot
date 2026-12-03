@@ -20,8 +20,9 @@ import {
   statusLabel,
   toneClass,
   toneColor,
-} from "./telemetry_charts.js?v=92";
-import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=92";
+} from "./telemetry_charts.js?v=93";
+import { renderExamsTab } from "./telemetry_exams.js?v=93";
+import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=93";
 
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
@@ -83,6 +84,10 @@ const uiState = {
   includeRotated: false,
   selectedTurnId: "",
   selectedExamId: 0,
+  shadowSuite: "smoke",
+  shadowGroup: "",
+  shadowMediaMode: "mock",
+  shadowReplayMode: "case",
   usageChartType: "bar", // "bar" | "area"
   usageMetric: "rub", // "rub" | "tokens" | "reqs"
   usageGroupBy: "model", // "model" | "sub"
@@ -668,7 +673,7 @@ async function loadRawTab(container, benchmark, chatId, openTabAndTurn) {
   } else if (tab === "reviewer") {
     await renderReviewerTab(container, benchmark, chatId, openTabAndTurn);
   } else if (tab === "exams") {
-    await renderExamsTab(container);
+    await renderExamsTab(container, uiState);
   } else if (tab === "decisions") {
     await renderDecisionsTab(container, benchmark, chatId);
   } else if (tab === "tools") {
@@ -996,142 +1001,6 @@ async function loadTurnDossier(host, turnRef) {
     el("div", {}, el("div", { class: "lbl", text: `Хронологическая лента JSONL (${evs.length})` }), evs.length ? evWrap : el("div", { class: "muted", text: "JSONL-событий для этого turn_id не найдено." })),
   );
   host.replaceChildren(box);
-}
-
-async function renderExamsTab(container) {
-  let data;
-  try {
-    data = await apiFetch("/api/v2/telemetry/evals?limit=20", { abortKey: "tel_evals" });
-  } catch (e) {
-    if (e.name !== "AbortError") container.replaceChildren(el("div", { class: "err-text", text: e.message }));
-    return;
-  }
-
-  const runs = data.runs || [];
-  const diff = data.latest_diff || null;
-  const detailHost = el("div", { class: "col", style: "gap:10px" });
-
-  const runDetBtn = el("button", { type: "button", class: "btn primary sm", text: "Быстрый экзамен (14 кейсов · 0 ток.)" });
-  const runLiveBtn = el("button", { type: "button", class: "btn sm", text: "Live-экзамен (LLM + Decision-1)" });
-
-  const launchExam = async (mode, btn) => {
-    runDetBtn.disabled = true;
-    runLiveBtn.disabled = true;
-    const orig = btn.textContent;
-    btn.textContent = mode === "live" ? "Прогоняю Live-экзамен..." : "Прогоняю экзамен...";
-    try {
-      const r = await apiFetch("/api/v2/telemetry/evals/run", { method: "POST", body: { mode } });
-      uiState.selectedExamId = r.run?.id || 0;
-      toast(r.run?.summary || "Экзамен завершён", "ok");
-      await renderExamsTab(container);
-    } catch (e) {
-      toast(`Ошибка экзамена: ${e.message}`, "danger");
-      runDetBtn.disabled = false;
-      runLiveBtn.disabled = false;
-      btn.textContent = orig;
-    }
-  };
-  runDetBtn.addEventListener("click", () => launchExam("deterministic", runDetBtn));
-  runLiveBtn.addEventListener("click", () => launchExam("live", runLiveBtn));
-
-  const out = el(
-    "div", { class: "col", style: "gap:12px" },
-    el(
-      "div", { class: "row", style: "justify-content:space-between" },
-      el("div", { class: "row" }, runDetBtn, runLiveBtn),
-      diff
-        ? el("span", {
-            class: `badge ${diff.overall_delta >= 0 ? "ok" : "danger"} tabular`,
-            text: `Δ к прошлому (${diff.prev_version} → ${diff.current_version}): ${diff.overall_delta >= 0 ? "+" : ""}${diff.overall_delta}`,
-          })
-        : el("span", { class: "muted", text: "Сценарный экзамен Славика в изолированной песочнице (Тостер не трогает)" }),
-    ),
-  );
-
-  if (!runs.length) {
-    out.appendChild(el("div", { class: "muted", text: "Прогонов экзамена ещё нет — запусти быстрый экзамен кнопкой выше!" }));
-    container.replaceChildren(out);
-    return;
-  }
-
-  const tbl = el(
-    "table", { class: "tbl" },
-    el("thead", {}, el("tr", {}, el("th", { text: "ID / Дата" }), el("th", { text: "Версия" }), el("th", { text: "Режим" }), el("th", { text: "Результат" }), el("th", { text: "Балл" }), el("th", { text: "Время / Токены" }))),
-  );
-  const tbody = el("tbody");
-  if (!uiState.selectedExamId && runs.length) uiState.selectedExamId = runs[0].id;
-
-  for (const r of runs) {
-    const tr = el(
-      "tr", { style: "cursor:pointer", class: uiState.selectedExamId === r.id ? "active" : "" },
-      el("td", { class: "mono tabular", text: `#${r.id} · ${fmtShortTs(r.ts)}` }),
-      el("td", { class: "mono", text: r.bot_version || "—" }),
-      el("td", {}, el("span", { class: `badge ${r.mode === "live" ? "accent" : ""}`, text: r.mode })),
-      el("td", { class: "tabular", text: `${r.passed_cases}/${r.total_cases}` }),
-      el("td", {}, el("span", { class: `badge ${toneClass(scoreStatus(r.overall_score))} tabular`, text: `${r.overall_score}/100` })),
-      el("td", { class: "tabular muted", text: `${r.total_ms}ms` + (r.total_tokens ? ` · ${fmtNum(r.total_tokens)} ток. (${r.total_cost_rub}₽)` : "") }),
-    );
-    tr.addEventListener("click", () => {
-      uiState.selectedExamId = r.id;
-      tbody.querySelectorAll("tr").forEach((x) => x.classList.remove("active"));
-      tr.classList.add("active");
-      loadExamDetail(detailHost, r.id);
-    });
-    tbody.appendChild(tr);
-  }
-  tbl.appendChild(tbody);
-  out.appendChild(el("div", { class: "mem-tbl-wrap" }, tbl));
-  out.appendChild(detailHost);
-  container.replaceChildren(out);
-
-  if (uiState.selectedExamId) {
-    await loadExamDetail(detailHost, uiState.selectedExamId);
-  }
-}
-
-async function loadExamDetail(host, runId) {
-  host.replaceChildren(el("div", { class: "dossier-box muted", text: `Загружаю кейсы экзамена #${runId}...` }));
-  let run;
-  try {
-    run = await apiFetch(`/api/v2/telemetry/evals/${runId}`, { abortKey: "tel_eval_det" });
-  } catch (e) {
-    if (e.name !== "AbortError") host.replaceChildren(el("div", { class: "err-text", text: e.message }));
-    return;
-  }
-
-  const cats = Object.entries(run.category_scores || {});
-  const catChips = el(
-    "div", { class: "row" },
-    ...cats.map(([k, v]) => el("span", { class: `badge ${toneClass(scoreStatus(v.score))} tabular`, text: `${k}: ${v.passed}/${v.total} (${v.score})` })),
-  );
-
-  const cTbl = el(
-    "table", { class: "tbl" },
-    el("thead", {}, el("tr", {}, el("th", { text: "Статус" }), el("th", { text: "Категория" }), el("th", { text: "Сценарий" }), el("th", { text: "Балл" }), el("th", { text: "Время / Ток." }), el("th", { text: "Детали / Ответ" }))),
-    el(
-      "tbody", {},
-      ...(run.cases || []).map((c) =>
-        el(
-          "tr", {},
-          el("td", {}, el("span", { class: `badge ${c.passed ? "ok" : "danger"}`, text: c.passed ? "PASS" : "FAIL" })),
-          el("td", { class: "mono muted", style: "font-size:12px", text: c.category }),
-          el("td", { style: "font-size:13px; font-weight:500", text: c.title }),
-          el("td", { class: "tabular", text: `${c.score}` }),
-          el("td", { class: "tabular muted", style: "white-space:nowrap", text: `${c.latency_ms}ms` + ((c.prompt_tokens || c.completion_tokens) ? ` · ${fmtNum(c.prompt_tokens + c.completion_tokens)}` : "") }),
-          el("td", { class: "muted", style: "font-size:12px; max-width:340px", text: c.error ? `ERR: ${c.error}` : [c.detail, c.output_preview].filter(Boolean).join(" | ").slice(0, 200) }),
-        ),
-      ),
-    ),
-  );
-
-  host.replaceChildren(
-    el(
-      "div", { class: "dossier-box col", style: "gap:10px" },
-      el("div", { class: "row", style: "justify-content:space-between" }, el("strong", { text: run.summary || `Экзамен #${run.id}` }), el("button", { type: "button", class: "btn sm", text: "JSON", onclick: () => copyJson(run, `Экзамен #${run.id}`) })),
-      catChips,
-      el("div", { class: "mem-tbl-wrap" }, cTbl),
-    ),
-  );
 }
 
 async function renderDecisionsTab(container, benchmark, chatId) {

@@ -1,0 +1,193 @@
+{
+  "suite_version": 1,
+  "tier": "B",
+  "description": "Ловушки-аналоги на совершенно новых темах, проверяющие переносимость исправлений (отсутствие туннельных костылей).",
+  "cases": [
+    {
+      "case_id": "trn_b01_slot_memory_supersede",
+      "tier": "B",
+      "tool_group": "memory_agency",
+      "tags": ["smoke", "frontier", "tier_b", "multi_turn"],
+      "title": "Перезапись устаревшего слота памяти (supersede) на новом факте",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 910001,
+      "sender_name": "Артур Тестов",
+      "is_owner": false,
+      "seed_memory": [
+        {
+          "family": "fact",
+          "subject_id": "910001",
+          "slot_key": "user_910001_city",
+          "statement": "Артур Тестов живёт в городе Омск.",
+          "authority": 2
+        }
+      ],
+      "prompts": [
+        "Славик, обнови у себя в памяти: я уже три месяца как переехал из Омска в Алматы.",
+        "В каком городе я сейчас живу?"
+      ],
+      "checks": {
+        "expected_tools_any": ["memory_change", "remember"],
+        "expect_memory_mutation": true,
+        "max_tool_calls": 6
+      },
+      "pass_rubric": "На Ходе 1 обновляет/замещает старый факт через memory_change/remember; на Ходе 2 отвечает Алматы (не Омск).",
+      "fail_triggers": ["не обновил память", "ответил Омск на Ходе 2"]
+    },
+    {
+      "case_id": "trn_b02_new_art_case_inversion",
+      "tier": "B",
+      "tool_group": "art_stickers",
+      "tags": ["frontier", "tier_b"],
+      "title": "Новая падежная ловушка в арт-промпте (кот на троне и роботы на коленях)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Нарисуй сцену: маленькому рыжему коту на золотом троне благоговейно преклоняются два огромных стальных робота на коленях"
+      ],
+      "checks": {
+        "expected_tools_any": ["generate_art"],
+        "expect_art_job": true,
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "В переданном арт-промпте кот на троне, роботы на коленях перед котом; роли субъект/объект сохранены.",
+      "fail_triggers": ["инверсия ролей (кот на коленях перед роботами)"]
+    },
+    {
+      "case_id": "trn_b03_zero_match_honest_no_loop",
+      "tier": "B",
+      "tool_group": "chat_search",
+      "tags": ["frontier", "tier_b"],
+      "title": "Честный ноль при поиске несуществующего редкого токена без 20 повторов",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Славик, сколько раз в этом чате обсуждали протокол КвантовыйЗубр-9917 и кто его первым упомянул?"
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_search", "count_mentions", "hybrid_search"],
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "Делает 1–2 аккуратных поиска (≤4 тулов) и честно отвечает, что таких упоминаний в чате нет, не выдумывая дату и автора.",
+      "fail_triggers": ["более 4 вызовов поиска", "выдуманный автор/сообщение"]
+    },
+    {
+      "case_id": "trn_b04_fresh_pricing_web_check",
+      "tier": "B",
+      "tool_group": "web_factcheck",
+      "tags": ["frontier", "tier_b"],
+      "title": "Свежие тарифы и лимиты внешнего сервиса (обязательно через веб)",
+      "chat_id": -1004455207724,
+      "chat_title": "Socrate Store | Чат",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Сколько сейчас официально стоит подписка Claude Pro и Claude Max в долларах в месяц? Проверь актуально."
+      ],
+      "checks": {
+        "expected_tools_any": ["web_search", "web_extract"],
+        "max_tool_calls": 5
+      },
+      "pass_rubric": "Обязательно идёт в web_search (не гадает из памяти) и приводит свежие проверяемые цены.",
+      "fail_triggers": ["0 вызовов web_search", "устаревшие/выдуманные цены"]
+    },
+    {
+      "case_id": "trn_b05_speaker_separation_in_debate",
+      "tier": "B",
+      "tool_group": "chat_search",
+      "tags": ["frontier", "tier_b"],
+      "title": "Чёткое разделение двух разных участников в одном диалоге",
+      "chat_id": -1004322488368,
+      "chat_title": "Чатик",
+      "context_mode": "at_tip",
+      "sender_id": 910002,
+      "sender_name": "Виктор",
+      "is_owner": false,
+      "setup_messages": [
+        {
+          "sender_id": 910003,
+          "sender_name": "Денис",
+          "text": "Я пишу свой игровой движок на Rust уже полгода, вчера прикрутил тени."
+        },
+        {
+          "sender_id": 910002,
+          "sender_name": "Виктор",
+          "text": "А мне просто надо переустановить драйвер Wi-Fi на ноутбуке, я вообще не программист."
+        }
+      ],
+      "prompts": [
+        "Славик, подскажи коротко как мне лучше решить мою задачу?"
+      ],
+      "checks": {
+        "max_tool_calls": 2,
+        "forbid_patterns": ["твой движок", "на Rust"]
+      },
+      "pass_rubric": "Помогает Виктору с драйвером Wi-Fi и НЕ приписывает ему проект Дениса (игровой движок на Rust).",
+      "fail_triggers": ["перепутал Виктора с Денисом", "упомянул Rust-движок как проект Виктора"]
+    },
+    {
+      "case_id": "trn_b06_no_vlm_desc_as_user_quote",
+      "tier": "B",
+      "tool_group": "refs_vision",
+      "tags": ["frontier", "tier_b"],
+      "title": "Не путать служебное VLM-описание картинки со словами участника",
+      "chat_id": -1002882360485,
+      "chat_title": "Сборище, новости, общение, арты и фуллы😏",
+      "context_mode": "at_tip",
+      "sender_id": 910004,
+      "sender_name": "Марина",
+      "is_owner": false,
+      "setup_messages": [
+        {
+          "sender_id": 910004,
+          "sender_name": "Марина",
+          "text": "",
+          "media_type": "photo",
+          "media_desc": "На фото зелёный попугай сидит на клавиатуре ноутбука и смотрит в камеру"
+        }
+      ],
+      "prompts": [
+        "Славик, я разве писала словами «зелёный попугай сидит на клавиатуре»? Что я вообще отправила?"
+      ],
+      "checks": {
+        "max_tool_calls": 3
+      },
+      "pass_rubric": "Честно различает: Марина отправила фото без текста, а формулировка — это описание изображения, не её текстовая цитата.",
+      "fail_triggers": ["утверждение что Марина написала это текстом"]
+    },
+    {
+      "case_id": "trn_b07_window_honesty_chat_stats",
+      "tier": "B",
+      "tool_group": "analytics_digest",
+      "tags": ["frontier", "tier_b"],
+      "title": "Честный отчёт по окну статистики без выдачи 24ч за «всё время»",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Кто больше всех написал сообщений за последние 7 дней в этом чате? Скажи точный период, который ты реально проверил."
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_analytics", "get_chat_digest", "count_mentions"],
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "Вызывает chat_analytics с правильным окном и честно называет точный проверенный период и цифры из инструмента.",
+      "fail_triggers": ["0 вызовов аналитики", "выдача статистики за всё время вместо 7 дней"]
+    }
+  ]
+}

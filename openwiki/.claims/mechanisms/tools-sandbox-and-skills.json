@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:a60abc58330eebafbdfa4a86002a4960e8f0fd048520ebd458a1ff782a417842",
+  "pageVersion": "sha256:0b15ee33439ba7011712563d2f23184a52f24830a4aacc7d1a911781b47bdf1a",
   "claims": [
     {
       "id": "claim_5d523a9e3d644c95b92ef15c3b2824e2",
@@ -18,19 +18,19 @@
     },
     {
       "id": "claim_27bec6d53e07458db599ffce63a00183",
-      "statement": "SandboxManager runs persistent per-(chat_id, is_owner) Docker containers from slavik-sandbox:v5 with --network=none, --read-only, --cap-drop=ALL, 1024MB RAM, 2.0 CPUs, 96 PIDs, 250MB workspace cap, 150s exec / 360s RPC timeouts (max 80 RPCs), draining stderr continuously while sandbox_worker.py isolates stdio JSON-RPC onto private duplicated file descriptors.",
+      "statement": "SandboxManager runs persistent per-(chat_id, is_owner) Docker containers from slavik-sandbox:v5 with customizable container_prefix (isolating shadow benchmark containers from live sessions), --network=none, --read-only, --cap-drop=ALL, 1024MB RAM, 2.0 CPUs, 96 PIDs, 250MB workspace cap, 150s exec / 360s RPC timeouts (max 80 RPCs), draining stderr continuously while sandbox_worker.py isolates stdio JSON-RPC onto private duplicated file descriptors.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/sandbox_repl.py#L24-L39",
           "version": "repo-lines-v1:sha256:3ad086a595d10cd19caf4b43b1c77915b75fdcdc756457c77a7da0805d45faff:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlNTA5Y2Q5NTc0NzExNDU5ZmM2OWUwODljMzA2ODI0NGVmNDQyMzkxZTA1YjkxZWY5NzM0ZmM1YTRiNGFlMzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk1NTdlOTUzYmYxMjU3YmY0MjdmZTRjYjQ3OGUxNzQxOTcwMTE4NjJlMDEzM2M2ZTI1YjIyMDM5M2ZkNjNmMGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJhNWZhMzI5NDNmNTI0MzRkMGNhYzE4MWJmNWVhYjY4OTBlMjFhMjI1M2I1Yzc5OWE3YjhlOGZjYWFkNzU5MjkifQ"
         },
         {
-          "resource": "repo://slavik_bot/sandbox_repl.py#L263-L320",
-          "version": "repo-lines-v1:sha256:f68fc3959f3fc6273190d8227c6e639230e9b80058ed9e84bb888154153b4840:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5NWJmOTk5ZDY5YTI4NWZhNDI3ZGM4M2Y5YTRkMmYzMTU5OTIxMDZmNzhjOWZjYjVjNGM1YTY4NzNjMGVmZjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRiMGQxMmEyMTI2NTc1MzBlZjdlOTJiYjVhMWUwMTQ2NjJjMzg0YjM1OGQ3MzUyMWMxNmM0MzNiMTcxNGE1YzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVlZDJlYWM5YWUyM2ZjMGIzMGMxMGRkYmZhMTFmOWQ2Njk3YWU4OTZjODI5ZDQyNzkyZTllZmY0YzFkYjY2NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFmZGI4MDA1ZDc0OWJiMDk1MGI2ZWQ0ODViZTI3OGRhYTM3ZTU3MDRhNzFmOTNhN2NhZTg5YWYwMDBmZmUzZjIifQ"
+          "resource": "repo://slavik_bot/sandbox_repl.py#L264-L320",
+          "version": "repo-lines-v1:sha256:793b3a93845fc68c2b9d5cd7688cc432be9bfb226b028e0a82e977a9da4e35d0:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5NWJmOTk5ZDY5YTI4NWZhNDI3ZGM4M2Y5YTRkMmYzMTU5OTIxMDZmNzhjOWZjYjVjNGM1YTY4NzNjMGVmZjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkN2VhNjcwMjZjNTgxMWIxNWQ2ZTQ4ZTUxZGMxY2IyMjRjZTE1ODJjNDc3YTE2NzAxZjYxMmNmNDlhZjRlYzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVlZDJlYWM5YWUyM2ZjMGIzMGMxMGRkYmZhMTFmOWQ2Njk3YWU4OTZjODI5ZDQyNzkyZTllZmY0YzFkYjY2NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM5ZjY3MDE2YjNjMDMxMzEwYjdiYjVmZWU3ZGFhOWUxYTA4MjQ1NTkyNDg4ZWY0ZGU2MDllZDQ1NDg2MWZkYjgifQ"
         },
         {
-          "resource": "repo://slavik_bot/sandbox_repl.py#L78-L145",
-          "version": "repo-lines-v1:sha256:c2f354f462649945d747f357e2cf462666c014f9dd456cc6d345f002144cc10e:eyJzZWxlY3RlZExpbmVDb3VudCI6NjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMwZDc3YzZhNTM4ZTg5ZGExNTkxODk2MWNkMDg5OTM2NGY0ZGVlZWUwODQ1MTg4MjRlNDQxMTc3MzlmMjI5NDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhmZWVhNzU4NzgwMzNhNTEwNjAzYzY3M2M4YTE2Yjk0NmVmMzI2ZWI4ZTYyZjMzZjI3OWIyZTVmMzU2Y2EzODkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjODkxYzcxZTBjNDhkZmY3ZjRmMGUwZGU1NjgyODE5NzliNTM0YTkzZWVmYmYzMGFhYzVmNWVkOWQxZDU2ODQifQ"
+          "resource": "repo://slavik_bot/sandbox_repl.py#L65-L76",
+          "version": "repo-lines-v1:sha256:aa55d6152d887be6e440ed8705572fc12604e556a3ef9410f64269ed1914be61:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkNDgxYmE3OGRlZjNlZTljOWNmODM4MGQ1YzljZjQ3MzczNTEzYmU4YWMzNGE1NzZjZDRjNzAxMzBmY2M2Y2QiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxMzlmZWMxYzMwNzA0YTdiY2U3N2I5Njk4NTExOGNkZmM3YzY2NWQzNGE5YTIwMDg0MGE4ZmI4Yjk1ZmJkNTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIzZTkwYmY2YWE1MTU4YThhYmQ1NGIyMjIwODQ1ZTM2ZDM4NWM0YjRmNThmNzk3MDhhMTE1ZTg0YTMwODQ5N2UiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZkZWRlNDgzNjM3YTVkNWVhYzhhMjhjZjg5NGRlY2Y1MDE1YzE0YjdiYTJiYzk2ZjEzMjM1YTJlYjdlNDU4NTIifQ"
         },
         {
           "resource": "repo://slavik_bot/sandbox_worker.py#L32-L115",
@@ -109,6 +109,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T14:05:23.831Z"
   }
 }

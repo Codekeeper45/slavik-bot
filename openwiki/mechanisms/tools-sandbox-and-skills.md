@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Инструменты агента, Docker-песочница и навыки"
-description: "Архитектура ToolExecutor (45 инструментов в tool_domains/schemas.py, локальный chat_analytics, SQLite-first + Delta Backfill, read-only параллелизм, кэш и защита от дублей, res#N сжатие), изолированная Docker-песочница Python с JSON-RPC мостом, Skills Forge, игры чата, разбор ссылок, Pinterest, видео-мемы и SSRF-защита netguard."
+title: "Инструменты агента, Docker-песочница и навыки (Skills Forge)"
+description: "Архитектура ToolExecutor (45 инструментов в tool_domains/schemas.py, локальный chat_analytics, SQLite-first + Delta Backfill, read-only параллелизм, кэш и защита от дублей, res#N сжатие), изолированная Docker-песочница Python с JSON-RPC мостом и поддержкой container_prefix для shadow-веток, Skills Forge, игры чата, разбор ссылок, Pinterest, видео-мемы и SSRF-защита netguard."
 tags:
   - tools
   - sandbox
@@ -11,7 +11,7 @@ tags:
   - games
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T14:05:23.831Z
 sources:
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
