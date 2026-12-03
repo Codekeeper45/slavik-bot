@@ -74,6 +74,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         ttl_hours=float(args.ttl_hours or DEFAULT_BRANCH_TTL_HOURS),
         run_id=args.run_id or None,
         case_timeout_sec=float(args.timeout or 150.0),
+        concurrency=int(args.concurrency or 1),
     )
     if args.json:
         compact = {
@@ -232,7 +233,7 @@ def main() -> int:
     p_ls.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run", help="Запустить изолированный shadow-прогон в ветке")
-    p_run.add_argument("--suite", default="smoke", choices=["smoke", "regressions", "implicit", "frontier", "full"])
+    p_run.add_argument("--suite", default="smoke", choices=["smoke", "regressions", "field", "implicit", "frontier", "full"])
     p_run.add_argument("--tier", default=None)
     p_run.add_argument("--group", default=None)
     p_run.add_argument("--chat", type=int, default=None)
@@ -242,6 +243,7 @@ def main() -> int:
     p_run.add_argument("--replay-mode", default="case", choices=["case", "both", "at_msg_id", "at_tip"])
     p_run.add_argument("--ttl-hours", type=float, default=DEFAULT_BRANCH_TTL_HOURS)
     p_run.add_argument("--timeout", type=float, default=150.0)
+    p_run.add_argument("--concurrency", type=int, default=1)
     p_run.add_argument("--run-id", default=None)
     p_run.add_argument("--save", action="store_true")
     p_run.add_argument("--json", action="store_true")

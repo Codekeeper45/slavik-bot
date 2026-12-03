@@ -377,6 +377,7 @@ async def run_single_shadow_case(
     media_mode: str = "mock",
     fixtures_dir: Optional[Path] = None,
     case_timeout_sec: float = 150.0,
+    telemetry_already_isolated: bool = False,
 ) -> dict[str, Any]:
     """Execute one multi-turn benchmark case inside an isolated per-case DB clone of `branch`."""
     t0 = time.monotonic()
@@ -483,7 +484,9 @@ async def run_single_shadow_case(
 
         next_user_mid = int(prep["next_msg_id"])
         prompts = list(case.get("prompts") or [])
-        with isolated_shadow_telemetry(branch.root_dir):
+        import contextlib
+        tel_cm = contextlib.nullcontext() if telemetry_already_isolated else isolated_shadow_telemetry(branch.root_dir)
+        with tel_cm:
             for turn_idx, prompt_text in enumerate(prompts):
                 if turn_idx == 0 and context_mode == "at_msg_id" and origin_msg_id > 0:
                     cur_mid = origin_msg_id
@@ -725,6 +728,7 @@ async def run_shadow_benchmark(
     cases_dir: Optional[Path] = None,
     fixtures_dir: Optional[Path] = None,
     case_timeout_sec: float = 150.0,
+    concurrency: int = 1,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run an end-to-end hermetic Shadow Benchmark across real chats, persist results & keep 24h branch."""
@@ -772,38 +776,119 @@ async def run_shadow_benchmark(
     )
 
     t0_all = time.monotonic()
-    results: list[dict[str, Any]] = []
-    for idx, (case, eff_id, ctx_m) in enumerate(plan, 1):
-        prog = {
-            "run_id": branch.run_id,
-            "status": "running",
-            "completed": idx - 1,
-            "total": len(plan),
-            "current_case": eff_id,
-            "current_title": case.get("title") or eff_id,
-            "current_chat": case.get("chat_title") or str(case.get("chat_id")),
-            "passed_so_far": sum(1 for r in results if r["passed"]),
-            "elapsed_ms": int((time.monotonic() - t0_all) * 1000),
-            "updated_at": time.time(),
-        }
-        branch.write_progress(prog)
-        if on_progress:
-            try:
-                on_progress(prog)
-            except Exception:
-                pass
+    eff_conc = max(1, min(6, int(concurrency or 1)))
+    results_slots: list[Optional[dict[str, Any]]] = [None] * len(plan)
+    completed_count = 0
+    passed_count = 0
 
-        res = await run_single_shadow_case(
-            branch,
-            case,
-            settings,
-            effective_case_id=eff_id,
-            context_mode=ctx_m,
-            media_mode=media_m,
-            fixtures_dir=fixtures_dir or DEFAULT_FIXTURES_DIR,
-            case_timeout_sec=case_timeout_sec,
-        )
-        results.append(res)
+    with isolated_shadow_telemetry(branch.root_dir):
+        if eff_conc <= 1 or len(plan) <= 1:
+            for idx, (case, eff_id, ctx_m) in enumerate(plan, 1):
+                prog = {
+                    "run_id": branch.run_id,
+                    "status": "running",
+                    "completed": idx - 1,
+                    "total": len(plan),
+                    "current_case": eff_id,
+                    "current_title": case.get("title") or eff_id,
+                    "current_chat": case.get("chat_title") or str(case.get("chat_id")),
+                    "passed_so_far": passed_count,
+                    "elapsed_ms": int((time.monotonic() - t0_all) * 1000),
+                    "updated_at": time.time(),
+                }
+                branch.write_progress(prog)
+                if on_progress:
+                    try:
+                        on_progress(prog)
+                    except Exception:
+                        pass
+
+                res = await run_single_shadow_case(
+                    branch,
+                    case,
+                    settings,
+                    effective_case_id=eff_id,
+                    context_mode=ctx_m,
+                    media_mode=media_m,
+                    fixtures_dir=fixtures_dir or DEFAULT_FIXTURES_DIR,
+                    case_timeout_sec=case_timeout_sec,
+                    telemetry_already_isolated=True,
+                )
+                results_slots[idx - 1] = res
+                completed_count += 1
+                if res["passed"]:
+                    passed_count += 1
+        else:
+            # Interleave across different chats so parallel workers maximize throughput without contending on per-chat locks
+            sem = asyncio.Semaphore(eff_conc)
+            chat_locks: dict[int, asyncio.Lock] = {}
+
+            async def _run_indexed(slot_idx: int, case: dict[str, Any], eff_id: str, ctx_m: str) -> None:
+                nonlocal completed_count, passed_count
+                cid = int(case.get("chat_id") or 0)
+                c_lock = chat_locks.setdefault(cid, asyncio.Lock())
+                async with sem:
+                    async with c_lock:
+                        res = await run_single_shadow_case(
+                            branch,
+                            case,
+                            settings,
+                            effective_case_id=eff_id,
+                            context_mode=ctx_m,
+                            media_mode=media_m,
+                            fixtures_dir=fixtures_dir or DEFAULT_FIXTURES_DIR,
+                            case_timeout_sec=case_timeout_sec,
+                            telemetry_already_isolated=True,
+                        )
+                results_slots[slot_idx] = res
+                completed_count += 1
+                if res["passed"]:
+                    passed_count += 1
+                prog = {
+                    "run_id": branch.run_id,
+                    "status": "running",
+                    "completed": completed_count,
+                    "total": len(plan),
+                    "current_case": eff_id,
+                    "current_title": case.get("title") or eff_id,
+                    "current_chat": case.get("chat_title") or str(cid),
+                    "passed_so_far": passed_count,
+                    "elapsed_ms": int((time.monotonic() - t0_all) * 1000),
+                    "updated_at": time.time(),
+                }
+                branch.write_progress(prog)
+                if on_progress:
+                    try:
+                        on_progress(prog)
+                    except Exception:
+                        pass
+
+            # Round-robin order across chats to keep all workers busy
+            by_chat: dict[int, list[tuple[int, dict[str, Any], str, str]]] = {}
+            for s_idx, (case, eff_id, ctx_m) in enumerate(plan):
+                by_chat.setdefault(int(case.get("chat_id") or 0), []).append((s_idx, case, eff_id, ctx_m))
+            scheduled: list[tuple[int, dict[str, Any], str, str]] = []
+            queues = [list(v) for v in sorted(by_chat.values(), key=lambda q: -len(q))]
+            while any(queues):
+                for q in queues:
+                    if q:
+                        scheduled.append(q.pop(0))
+
+            branch.write_progress({
+                "run_id": branch.run_id,
+                "status": "running",
+                "completed": 0,
+                "total": len(plan),
+                "current_case": f"parallel x{eff_conc}",
+                "current_title": f"Параллельный прогон ({eff_conc} воркера по чатам)",
+                "current_chat": "9 чатов",
+                "passed_so_far": 0,
+                "elapsed_ms": 0,
+                "updated_at": time.time(),
+            })
+            await asyncio.gather(*(_run_indexed(s_i, c, eid, cm) for s_i, c, eid, cm in scheduled))
+
+    results: list[dict[str, Any]] = [r for r in results_slots if r is not None]
 
     total_ms = int((time.monotonic() - t0_all) * 1000)
     total_cases = len(results)
