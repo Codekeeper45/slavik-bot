@@ -143,14 +143,23 @@ HISTORICAL_MILESTONES: tuple[dict[str, Any], ...] = (
         "summary": "Первый аудит ИИ-Экзаменатора (67/100): вскрыты конфабуляции, STT, recall SLA и циклы тулов",
         "pillars": {"examiner_quality": 20.1, "benchmarks_exams": 8.8, "memory_search": 9.5, "architecture": 10.2, "efficiency_ops": 8.6},
     },
+    {
+        "version": "v9.5",
+        "axis_label": "9.5 Shadow",
+        "date": "03.12.2026",
+        "commit": "f8a12f0",
+        "major": True,
+        "summary": "Shadow Bench 154 кейса (141/154=91.6% verified, 45/45 тулов), переход на gpt-6.1-terra, MediaEgressGate 429-фоллбэк",
+        "pillars": {"examiner_quality": 25.2, "benchmarks_exams": 23.9, "memory_search": 13.0, "architecture": 10.8, "efficiency_ops": 12.9},
+    },
 )
 
 CURRENT_RELEASE_META: dict[str, Any] = {
-    "version": "v9.5",
-    "axis_label": "9.5",
+    "version": "v9.6",
+    "axis_label": "9.6 Speed",
     "date": "03.12.2026",
     "major": True,
-    "summary": "Shadow Bench 154 кейса (58 полевых Golden Tier F + 24 новые frontier/transfer, 45/45 тулов), MediaEgressGate 429→gpt-6.1-terra, канон-доставка send_web_image, анти-петля web_search и изоляция квот",
+    "summary": "Speed Engine (SQLite fast-path chat_recent ×3000, RO-пул System 1, WarmPool, Idle Sleep, Adaptive Effort + KV-Cache), 8 батч-тулов, 5 новых примитивов (50/50), декомпозиция tools.py и Omni-Gauntlet v2 (170 кейсов)",
 }
 
 

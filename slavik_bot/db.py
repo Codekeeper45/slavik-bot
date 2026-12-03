@@ -595,6 +595,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("turn_traces", "flags_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("turn_traces", "anomaly_score", "INTEGER NOT NULL DEFAULT 0"),
     ("turn_traces", "efficiency_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("turn_traces", "phases_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
 ]
 
@@ -637,9 +638,15 @@ class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.conn: Optional[aiosqlite.Connection] = None
+        self._ro_conn: Optional[aiosqlite.Connection] = None
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+
+    @property
+    def ro_conn(self) -> aiosqlite.Connection:
+        """Dedicated WAL read-only connection so heavy write transactions never stall hot reads."""
+        return self._ro_conn if self._ro_conn is not None else self.conn  # type: ignore[return-value]
 
     def register_extra_conn(self, conn: aiosqlite.Connection) -> None:
         if conn is not None and conn not in self._extra_conns:
@@ -656,6 +663,18 @@ class Database:
         await self._apply_migrations()
         await self._sync_vec_fts_rowids()
         await self.conn.commit()
+        if str(self.path) != ":memory:" and self.path.exists():
+            try:
+                ro = await aiosqlite.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+                ro.row_factory = aiosqlite.Row
+                await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+                await ro.execute("PRAGMA query_only = ON")
+                await ro.execute("PRAGMA busy_timeout = 5000")
+                await ro.execute("PRAGMA temp_store = MEMORY")
+                await ro.execute("PRAGMA cache_size = -8000")
+                self._ro_conn = ro
+            except Exception:
+                self._ro_conn = None
 
     async def _sync_vec_fts_rowids(self) -> None:
         """One-time migration ensuring vec_fts.rowid == vec_index.id (O(log N) updates, zero duplicates)."""
@@ -727,6 +746,12 @@ class Database:
             except Exception:
                 pass
         self._extra_conns.clear()
+        if self._ro_conn is not None:
+            try:
+                await self._ro_conn.close()
+            except Exception:
+                pass
+            self._ro_conn = None
         if self.conn:
             await self.conn.close()
             self.conn = None
@@ -972,13 +997,14 @@ class Database:
         When allow_partial=True, returns whatever local rows exist in [start_ts, end_ts) so callers can delta-backfill only the uncovered tail."""
         cid = int(chat_id)
         tid = int(thread_id or 0)
+        rc = self.ro_conn
         if tid > 0:
-            cur = await self.conn.execute(
+            cur = await rc.execute(
                 "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM messages WHERE chat_id = ? AND thread_id = ?",
                 (cid, tid),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await rc.execute(
                 "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM messages WHERE chat_id = ?",
                 (cid,),
             )
@@ -1002,13 +1028,63 @@ class Database:
             clauses.append("ts < ?")
             params.append(float(end_ts))
         params.append(lim)
-        rcur = await self.conn.execute(
+        rcur = await rc.execute(
             f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY ts DESC, msg_id DESC LIMIT ?",
             params,
         )
         rows = [dict(r) for r in await rcur.fetchall()]
         rows.reverse()
         return min_ts, max_ts, rows
+
+    async def get_local_recent_messages(
+        self,
+        chat_id: int,
+        *,
+        limit: int = 1000,
+        thread_id: int = 0,
+        sender_id: Optional[int] = None,
+        offset_id: int = 0,
+        min_id: int = 0,
+    ) -> tuple[Optional[float], int, list[dict[str, Any]]]:
+        """Fast lock-free local SQLite lookup for `period='recent'` (`chat_recent` fast-path).
+        Returns (latest_ts, total_local_count, chronological_rows)."""
+        cid = int(chat_id)
+        tid = int(thread_id or 0)
+        lim = max(1, min(15000, int(limit or 200)))
+        rc = self.ro_conn
+        b_clauses = ["chat_id = ?"]
+        b_params: list[Any] = [cid]
+        if tid > 0:
+            b_clauses.append("thread_id = ?")
+            b_params.append(tid)
+        cur_b = await rc.execute(
+            f"SELECT MAX(ts) AS max_ts, COUNT(*) AS cnt FROM messages WHERE {' AND '.join(b_clauses)}",
+            b_params,
+        )
+        brow = await cur_b.fetchone()
+        if not brow or not int(brow["cnt"] or 0):
+            return None, 0, []
+        max_ts = float(brow["max_ts"]) if brow["max_ts"] is not None else None
+        total_cnt = int(brow["cnt"] or 0)
+        clauses = list(b_clauses)
+        params: list[Any] = list(b_params)
+        if sender_id is not None and int(sender_id) > 0:
+            clauses.append("sender_id = ?")
+            params.append(int(sender_id))
+        if int(offset_id or 0) > 0:
+            clauses.append("msg_id < ?")
+            params.append(int(offset_id))
+        if int(min_id or 0) > 0:
+            clauses.append("msg_id > ?")
+            params.append(int(min_id))
+        params.append(lim)
+        rcur = await rc.execute(
+            f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY msg_id DESC LIMIT ?",
+            params,
+        )
+        rows = [dict(r) for r in await rcur.fetchall()]
+        rows.reverse()
+        return max_ts, total_cnt, rows
 
     async def get_chat_senders_cache(self, chat_id: int) -> dict[int, tuple[str, str]]:
         """Pre-seed (sender_name, sender_username) cache for a chat to skip redundant Telethon get_sender RPCs."""
@@ -2002,9 +2078,9 @@ class Database:
             if w in seen_w:
                 continue
             seen_w.add(w)
-            stem = w[:-1] if len(w) >= 6 else (w[:-1] if len(w) == 5 and w[-1] in "аяеиоуыюь" else w)
+            stem = w[:-1] if len(w) >= 6 else (w[:-1] if len(w) in (4, 5) and w[-1] in "аяеиоуыюь" else w)
             variants = [w]
-            if len(stem) >= 4 and stem not in variants:
+            if len(stem) >= 3 and stem not in variants:
                 variants.append(stem)
             lat = _db_ru_to_lat(w)
             if lat and lat != w and len(lat) >= 3:
@@ -2855,6 +2931,7 @@ class Database:
         flags: Optional[list[str]] = None,
         anomaly_score: int = 0,
         efficiency: Optional[dict[str, Any]] = None,
+        phases: Optional[dict[str, Any]] = None,
     ) -> int:
         async with self._write_lock:
             cur = await self.conn.execute(
@@ -2866,9 +2943,9 @@ class Database:
                     recall_json, decision_score, reasoning_preview, suppressed_reason,
                     llm_rounds, tool_calls_count, tool_errors_count, duplicate_tool_calls,
                     reasoning_tokens, recall_ms, llm_ms, tools_ms, cost_usd, cost_rub,
-                    bot_version, flags_json, anomaly_score, efficiency_json
+                    bot_version, flags_json, anomaly_score, efficiency_json, phases_json
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(), int(chat_id), int(user_id), int(trigger_msg_id), (model or "")[:80],
@@ -2897,6 +2974,7 @@ class Database:
                     json.dumps(list(flags or ()), ensure_ascii=False)[:600],
                     int(anomaly_score or 0),
                     json.dumps(efficiency or {}, ensure_ascii=False, default=str)[:1200],
+                    json.dumps(phases or {}, ensure_ascii=False, default=str)[:1200],
                 ),
             )
             await self.conn.commit()
@@ -2911,6 +2989,7 @@ class Database:
             ("recall_json", "recall", {}),
             ("flags_json", "flags", []),
             ("efficiency_json", "efficiency", {}),
+            ("phases_json", "phases", {}),
         ):
             try:
                 d[key] = json.loads(d.get(jcol) or json.dumps(fallback))
@@ -2941,7 +3020,7 @@ class Database:
             params.append(int(since_id))
         w_sql = ("WHERE " + " AND ".join(where)) if where else ""
         params.append(max(1, min(300, int(limit or 40))))
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             f"SELECT * FROM turn_traces {w_sql} ORDER BY id DESC LIMIT ?",
             params,
         )

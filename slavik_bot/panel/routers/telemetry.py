@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -662,6 +663,74 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         review = await pctx.db.get_ai_review(rev_id)
         return {"ok": True, "review": review, "status": await pctx.db.get_ai_reviewer_status(chat_id=req.chat_id or None)}
+
+    @router.get("/runtime-health")
+    async def telemetry_runtime_health() -> dict[str, Any]:
+        """v9.6 Live health of SandboxWarmPool, disk free space, and Shadow Branches storage."""
+        import shutil as _shutil
+        sbx_stats: dict[str, Any] = {}
+        sbx_obj = getattr(getattr(pctx, "bot", None), "sandbox", None)
+        if sbx_obj is not None and hasattr(sbx_obj, "stats"):
+            try:
+                sbx_stats = sbx_obj.stats()
+            except Exception:
+                sbx_stats = {}
+        disk_info: dict[str, Any] = {}
+        try:
+            du = _shutil.disk_usage(str(data_dir))
+            disk_info = {
+                "total_gb": round(du.total / (1024 ** 3), 2),
+                "free_gb": round(du.free / (1024 ** 3), 2),
+                "used_pct": round(100.0 * (du.total - du.free) / max(1, du.total), 1),
+            }
+        except Exception:
+            pass
+        branches = list_shadow_branches(data_dir)
+        sb_mb = round(sum(float(b.get("size_mb") or 0.0) for b in branches), 1)
+        return {
+            "ok": True,
+            "sandbox": sbx_stats,
+            "disk": disk_info,
+            "shadow_branches_count": len(branches),
+            "shadow_branches_mb": sb_mb,
+        }
+
+    @router.post("/traces/{turn_id}/promote-case", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_promote_trace_to_case(turn_id: str) -> dict[str, Any]:
+        """v9.6 1-Click Promote Trace -> Shadow Bench Case draft JSON."""
+        tr = await pctx.db.get_turn_trace_by_turn_id(turn_id)
+        if not tr:
+            raise HTTPException(status_code=404, detail="Turn trace not found")
+        cid = int(tr.get("chat_id") or 0)
+        mid = int(tr.get("trigger_msg_id") or 0)
+        chat_row = await pctx.db.get_chat(cid) if cid else None
+        msg_row = await pctx.db.get_message_by_id(cid, mid) if (cid and mid) else None
+        steps = [s for s in (tr.get("steps") or []) if isinstance(s, dict) and s.get("tool") not in ("final_answer", "")]
+        used_tools = list(dict.fromkeys(str(s["tool"]) for s in steps))
+        slug = re.sub(r"[^a-z0-9_]+", "_", f"promoted_t{tr.get('id', 0)}_{turn_id[:6]}".lower()).strip("_")
+        draft = {
+            "case_id": slug,
+            "tier": "A",
+            "tool_group": "general_regression",
+            "tags": ["promoted_from_live", "regression"],
+            "title": f"Живой трейс #{tr.get('id')} ({str(tr.get('trigger_text') or '')[:55]})",
+            "chat_id": cid,
+            "chat_title": str((chat_row or {}).get("title") or f"Chat {cid}"),
+            "context_mode": "at_msg_id" if mid > 0 else "at_tip",
+            "origin_trace_id": int(tr.get("id") or 0),
+            "origin_msg_id": mid,
+            "reply_to_msg_id": (msg_row or {}).get("reply_to_msg_id"),
+            "sender_id": int(tr.get("user_id") or 0),
+            "sender_name": str((msg_row or {}).get("sender_name") or "Участник"),
+            "is_owner": int(tr.get("user_id") or 0) == int(pctx.settings.owner_id or 0),
+            "prompts": [str(tr.get("trigger_text") or "")],
+            "checks": {
+                "expected_tools_any": used_tools[:4] if used_tools else [],
+                "forbid_empty": True,
+            },
+            "pass_rubric": f"Исправляет проблему живого трейса #{tr.get('id')} (флаги: {', '.join(tr.get('flags') or [])}). Ответ точный, без галлюцинаций и лишних шагов.",
+        }
+        return {"ok": True, "case_draft": draft}
 
     @router.patch("/reviews/{review_id}/action/{item_id}", dependencies=[Depends(verify_same_origin)])
     async def telemetry_review_action_update(

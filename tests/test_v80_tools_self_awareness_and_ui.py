@@ -64,12 +64,12 @@ def _make_tool_executor(db: Database, fake_client, chat_id: int = -1008001) -> T
 
 def test_1_all_44_tool_schemas_rewritten_and_within_budget():
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 45
-    assert len(set(names)) == 45
+    assert len(names) == 50
+    assert len(set(names)) == 50
     assert "chat_analytics" in names
 
     raw = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(raw) < 31500, f"TOOL_SCHEMAS too big: {len(raw)}"
+    assert len(raw) < 33000, f"TOOL_SCHEMAS too big: {len(raw)}"
 
     by_name = {t["function"]["name"]: t["function"]["description"] for t in TOOL_SCHEMAS}
     for name, desc in by_name.items():

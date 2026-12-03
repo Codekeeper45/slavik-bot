@@ -86,10 +86,12 @@ def test_h1_static_ast_signatures() -> None:
     errors: list[str] = []
     for py in sorted(root.glob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-        # Check self.* inside classes
+        # Check self.* inside classes (including inherited mixin methods from cls_map MRO)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
-                defined = cls_defs.get(node.name, set())
+                defined = set(cls_defs.get(node.name, set()))
+                if node.name in cls_map:
+                    defined |= set(dir(cls_map[node.name]))
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
                         if isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self":

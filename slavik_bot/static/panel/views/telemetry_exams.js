@@ -67,6 +67,7 @@ export async function renderExamsTab(container, uiState) {
     smoke: "Smoke · Быстрый срез",
     regressions: "Исторические регрессии (Tier A)",
     field: "Полевые испытания (Tier F)",
+    gauntlet: "Omni-Gauntlet v2 (Tier G)",
     implicit: "Косвенные тулы (11 групп)",
     frontier: "Аналоги + Сложные (B+C)",
     full: "Полный прогон",
@@ -331,7 +332,7 @@ export async function renderExamsTab(container, uiState) {
       uiState.selectedExamId = r.id;
       tbody.querySelectorAll("tr").forEach((x) => x.classList.remove("active"));
       tr.classList.add("active");
-      loadExamDetail(detailHost, r.id);
+      loadExamDetail(detailHost, r.id, runs);
     });
     tbody.appendChild(tr);
   }
@@ -341,17 +342,20 @@ export async function renderExamsTab(container, uiState) {
   container.replaceChildren(out);
 
   if (uiState.selectedExamId) {
-    await loadExamDetail(detailHost, uiState.selectedExamId);
+    await loadExamDetail(detailHost, uiState.selectedExamId, runs);
   }
 }
 
-async function loadExamDetail(host, runId) {
+async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
   host.replaceChildren(el("div", { class: "dossier-box muted", text: `Загружаю результаты прогона #${runId}...` }));
   let run, matrix, branchReport = null;
   try {
+    const matUrl = baselineId
+      ? `/api/v2/telemetry/shadow/matrix/${runId}?baseline_id=${encodeURIComponent(baselineId)}`
+      : `/api/v2/telemetry/shadow/matrix/${runId}`;
     [run, matrix] = await Promise.all([
       apiFetch(`/api/v2/telemetry/evals/${runId}`, { abortKey: "tel_eval_det" }),
-      apiFetch(`/api/v2/telemetry/shadow/matrix/${runId}`, { abortKey: "tel_eval_mat" }).catch(() => null),
+      apiFetch(matUrl, { abortKey: "tel_eval_mat" }).catch(() => null),
     ]);
     const bid = run?.meta?.branch_id;
     if (bid) {
@@ -425,19 +429,27 @@ async function loadExamDetail(host, runId) {
       }
       const files = rich.outbox?.files || [];
       if (files.length && branchId) {
-        bodyBits.push(
-          el(
-            "div", { class: "row", style: "gap:8px; flex-wrap:wrap" },
-            ...files.map((f) =>
-              el("a", {
-                href: `/api/v2/telemetry/shadow/branches/${encodeURIComponent(branchId)}/artifact/${encodeURIComponent(f.artifact)}`,
-                target: "_blank",
-                class: "badge accent",
-                text: `Артефакт: ${f.filename} (${fmtBytes(f.size_bytes)})`,
-              }),
-            ),
-          ),
-        );
+        const previewRow = el("div", { class: "row", style: "gap:10px; flex-wrap:wrap; align-items:flex-start" });
+        for (const f of files) {
+          const url = `/api/v2/telemetry/shadow/branches/${encodeURIComponent(branchId)}/artifact/${encodeURIComponent(f.artifact)}`;
+          const fnLow = String(f.filename || f.artifact || "").toLowerCase();
+          const itemBox = el("div", { class: "col", style: "gap:4px; max-width:260px" });
+          if (/\.(png|jpe?g|webp|gif)$/.test(fnLow)) {
+            itemBox.appendChild(el("a", { href: url, target: "_blank" }, el("img", { src: url, alt: f.filename, style: "max-width:240px; max-height:170px; border-radius:6px; border:1px solid var(--mem-border)" })));
+          } else if (/\.(ogg|mp3|wav|m4a)$/.test(fnLow)) {
+            itemBox.appendChild(el("audio", { src: url, controls: true, style: "max-width:240px; height:32px" }));
+          }
+          itemBox.appendChild(
+            el("a", {
+              href: url,
+              target: "_blank",
+              class: "badge accent",
+              text: `Артефакт: ${f.filename} (${fmtBytes(f.size_bytes)})`,
+            }),
+          );
+          previewRow.appendChild(itemBox);
+        }
+        bodyBits.push(previewRow);
       }
       if (rich.outbox?.art_jobs?.length) {
         bodyBits.push(el("pre", { class: "code-box", style: "max-height:140px", text: "Art Jobs:\n" + JSON.stringify(rich.outbox.art_jobs, null, 2) }));
@@ -482,6 +494,16 @@ async function loadExamDetail(host, runId) {
   }
 
   const headBtns = [el("button", { type: "button", class: "btn sm", text: "JSON", onclick: () => copyJson(branchReport || run, `Прогон #${run.id}`) })];
+  const otherRuns = (allRuns || []).filter((x) => x.id !== run.id && (x.mode === run.mode || x.mode === "shadow_bench"));
+  if (otherRuns.length) {
+    const cmpSel = el(
+      "select", { class: "inp mono", style: "font-size:12px; padding:3px 6px" },
+      el("option", { value: "", text: "Сравнить с: авто-база" }),
+      ...otherRuns.slice(0, 15).map((or) => el("option", { value: String(or.id), text: `vs #${or.id} (${or.bot_version || "?"} · ${or.overall_score})`, selected: baselineId && String(or.id) === String(baselineId) })),
+    );
+    cmpSel.addEventListener("change", () => loadExamDetail(host, runId, allRuns, cmpSel.value ? Number(cmpSel.value) : null));
+    headBtns.unshift(cmpSel);
+  }
   if (branchId && branchReport) {
     headBtns.unshift(
       el("button", {

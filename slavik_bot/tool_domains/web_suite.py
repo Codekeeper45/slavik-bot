@@ -1,0 +1,1068 @@
+from __future__ import annotations
+
+from ._shared import *  # noqa: F401,F403
+
+
+
+async def _call_safe_get(*a, **kw):
+    import slavik_bot.tools as _tmod
+    return await _tmod.safe_get(*a, **kw)
+
+class WebSuiteMixin:
+    async def _tavily_post(
+        self, endpoint: str, payload: dict[str, Any], *, timeout: float = 45.0
+    ) -> dict[str, Any]:
+        """POST to api.tavily.com/{endpoint} with Bearer auth (Pocket_bitik-style)."""
+        ep = str(endpoint or "").strip().lstrip("/").lower()
+        if ep not in ("search", "extract", "crawl", "map"):
+            raise ValueError(f"Неподдерживаемый эндпоинт Tavily: {ep!r} (допустимы: search, extract, crawl, map)")
+        key = (self.ctx.settings.tavily_api_key or "").strip()
+        if not key:
+            raise RuntimeError("TAVILY_API_KEY не настроен")
+        clean_payload = {k: v for k, v in (payload or {}).items() if k != "api_key" and v is not None}
+        async with httpx.AsyncClient(timeout=float(timeout)) as hc:
+            r = await hc.post(
+                f"{TAVILY_BASE_URL}/{ep}",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=clean_payload,
+            )
+        if r.status_code != 200:
+            detail = (r.text or "")[:240]
+            try:
+                j = r.json()
+                d = j.get("detail")
+                if isinstance(d, dict):
+                    detail = str(d.get("error") or d)[:240]
+                elif d:
+                    detail = str(d)[:240]
+            except Exception:
+                pass
+            raise RuntimeError(f"Tavily {ep} HTTP {r.status_code}: {detail}")
+        data = r.json()
+        return data if isinstance(data, dict) else {"results": data}
+
+    @staticmethod
+    def _clean_domains(domains: Any, *, limit: int = 12) -> list[str]:
+        if isinstance(domains, str):
+            domains = [x.strip() for x in domains.split(",")]
+        if not isinstance(domains, (list, tuple)):
+            return []
+        out: list[str] = []
+        for d in domains:
+            s = str(d or "").strip().lower()
+            s = re.sub(r"^https?://", "", s).split("/")[0].strip()
+            if s and "." in s and len(s) <= 120 and s not in out:
+                out.append(s)
+            if len(out) >= limit:
+                break
+        return out
+
+    async def _do_web_search(
+        self,
+        query: str,
+        topic: str = "general",
+        time_range: str = "",
+        max_results: int = 5,
+        search_depth: str = "basic",
+        include_images: bool = False,
+        include_domains: Optional[list[str]] = None,
+        exclude_domains: Optional[list[str]] = None,
+        include_raw_content: bool = False,
+    ) -> dict[str, Any]:
+        q = (query or "").strip()
+        if not q:
+            return {"error": "Пустой поисковый запрос"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        if include_images:
+            bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
+            if bad:
+                return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
+        n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
+        payload: dict[str, Any] = {
+            "query": q,
+            "topic": topic if topic in ("general", "news", "finance") else "general",
+            "search_depth": search_depth if search_depth in ("basic", "advanced") else "basic",
+            "max_results": n_res,
+            "include_answer": True,
+        }
+        inc_d = self._clean_domains(include_domains)
+        exc_d = self._clean_domains(exclude_domains)
+        if inc_d:
+            payload["include_domains"] = inc_d
+        if include_images:
+            payload["include_images"] = True
+            payload["include_image_descriptions"] = True
+            if not allow_nsfw:
+                for ad in _ADULT_EXCLUDE_DOMAINS:
+                    if ad not in exc_d:
+                        exc_d.append(ad)
+        if exc_d:
+            payload["exclude_domains"] = exc_d
+        if include_raw_content:
+            payload["include_raw_content"] = "markdown"
+        if time_range in ("day", "week", "month", "year"):
+            payload["time_range"] = time_range
+        data = await self._tavily_post("search", payload, timeout=40.0)
+        images_clean: list[dict[str, str]] = []
+        if include_images:
+            for item in (data.get("images") or []):
+                if isinstance(item, str):
+                    u, t, desc = item, "", ""
+                elif isinstance(item, dict):
+                    u = str(item.get("url") or "").strip()
+                    t = str(item.get("title") or "").strip()
+                    desc = str(item.get("description") or "").strip()
+                else:
+                    continue
+                if not u.startswith(("http://", "https://")):
+                    continue
+                u_low = u.lower()
+                if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
+                    continue
+                bad_i, _ = is_hard_banned_web_query_or_url(f"{u} {t} {desc}") if allow_nsfw else is_unsafe_web_query_or_url(f"{u} {t} {desc}")
+                if bad_i:
+                    continue
+                images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
+        results_clean: list[dict[str, Any]] = []
+        for item in (data.get("results") or [])[:WEB_SEARCH_MAX_RESULTS]:
+            row: dict[str, Any] = {
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "published_date": item.get("published_date", ""),
+                "score": round(float(item.get("score") or 0.0), 4),
+                "snippet": (item.get("content") or "")[:WEB_SEARCH_SNIPPET_CHARS],
+            }
+            if include_raw_content and item.get("raw_content"):
+                row["raw_content"] = str(item.get("raw_content") or "")[:5000]
+            results_clean.append(row)
+        return {
+            "query": q,
+            "answer": data.get("answer") or "",
+            "results": results_clean,
+            "images": images_clean[:8],
+            "response_time": data.get("response_time"),
+        }
+
+    async def _do_web_image_search(
+        self, query: str, max_results: int = 6, *, prefer_canon: bool = False
+    ) -> dict[str, Any]:
+        q = (query or "").strip()
+        if not q:
+            return {"error": "Пустой запрос для поиска картинок."}
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
+        if bad:
+            try:
+                await self.ctx.db.log_audit(
+                    chat_id=self.ctx.chat_id, user_id=self.ctx.sender_id,
+                    kind="image_safety", model="layer1_query_filter",
+                    summary=f"BLOCKED web_image_search q={q[:80]!r} ({reason})",
+                )
+            except Exception:
+                pass
+            return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason}). Откажи коротко в своём стиле."}
+        lim = max(1, min(8, int(max_results or 6)))
+        q_low = q.lower()
+        # Only launch an extra "fandom wiki" query when explicitly requested via prefer_canon=True
+        # (never sniff "canon" substring in "Canon EOS R5"!); still extract MediaWiki URLs opportunistically from any Tavily hit.
+        want_wiki = bool(prefer_canon)
+
+        if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
+            data, wiki_data = await asyncio.gather(
+                self._do_web_search(q, topic="general", max_results=lim, search_depth="basic", include_images=True),
+                self._do_web_search(f"{q} fandom wiki", topic="general", max_results=4, search_depth="basic", include_images=False),
+                return_exceptions=True,
+            )
+            if isinstance(data, BaseException):
+                data = {"error": str(data)}
+            if isinstance(wiki_data, BaseException):
+                wiki_data = {}
+        else:
+            data = await self._do_web_search(q, topic="general", max_results=lim, search_depth="basic", include_images=True)
+            wiki_data = {}
+
+        if isinstance(data, dict) and data.get("error") and not (isinstance(wiki_data, dict) and wiki_data.get("results")):
+            return data
+
+        # Extract official Fandom / Wiki.gg / Wikipedia / Miraheze canon infobox portraits & gallery URLs from any matched wiki page!
+        wiki_urls: list[tuple[str, str]] = []
+        seen_wu: set[str] = set()
+        wiki_bases_seen: list[str] = []
+        for src_d in (wiki_data, data):
+            if not isinstance(src_d, dict):
+                continue
+            for res_it in (src_d.get("results") or []):
+                ru = str((res_it or {}).get("url") or "").strip()
+                parsed_w = self._parse_mediawiki_url(ru) if ru else None
+                if parsed_w:
+                    if parsed_w[0] not in wiki_bases_seen:
+                        wiki_bases_seen.append(parsed_w[0])
+                    if ru not in seen_wu and len(wiki_urls) < 2:
+                        seen_wu.add(ru)
+                        wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
+
+        # Universal MediaWiki in-site search: if Tavily landed on a hub/overview wiki page,
+        # ask that wiki's own api.php?action=query&list=search with the cleaned query phrase and APPEND as extra candidate (never evict real Tavily hits!).
+        if wiki_bases_seen and (want_wiki or any(k in q_low for k in ("fandom", "wiki", "вики", "фандом"))):
+            from urllib.parse import quote, urlencode
+            _mw_stop = {
+                "site", "inurl", "intitle", "http", "https", "www", "com", "org", "net",
+                "fandom", "wiki", "вики", "фандом", "канон", "canon",
+            }
+            q_clean_mw = re.sub(r"\b(?:site|inurl|intitle):\S+", " ", q, flags=re.I)
+            q_clean_mw = re.sub(r"https?://\S+", " ", q_clean_mw, flags=re.I)
+            char_toks = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", q_clean_mw) if w.lower() not in _mw_stop]
+            sr_phrase = " ".join(char_toks[:4]).strip()
+            if sr_phrase:
+                # Prefer a non-Wikipedia fandom/wiki.gg/miraheze base if present, else first seen
+                base0 = next((b for b in wiki_bases_seen if "wikipedia.org" not in b), wiki_bases_seen[0])
+                already_has_exact = any(
+                    all(
+                        (tk.lower() in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
+                         or ru_to_lat(tk.lower()) in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower())
+                        for tk in char_toks[:2]
+                    )
+                    for wu, _ in wiki_urls
+                )
+                if not already_has_exact:
+                    try:
+                        # Try full phrase first; if 0 hits and >1 word, try the last word (often character name after franchise title!)
+                        search_attempts = [sr_phrase]
+                        if len(char_toks) >= 2:
+                            search_attempts.append(char_toks[-1])
+                            if char_toks[0] != char_toks[-1]:
+                                search_attempts.append(char_toks[0])
+                        for sr_q in search_attempts:
+                            sr_url = f"{base0}/api.php?" + urlencode({
+                                "action": "query", "list": "search", "srsearch": sr_q, "srlimit": 2, "format": "json"
+                            })
+                            rs = await _call_safe_get(sr_url, max_bytes=400_000, timeout=8.0)
+                            if rs.status_code != 200:
+                                continue
+                            sj = json.loads(rs.text())
+                            hits_sr = (((sj.get("query") or {}).get("search") or []) if isinstance(sj, dict) else [])
+                            added_any = False
+                            for sh in hits_sr[:1]:
+                                stitle = str((sh or {}).get("title") or "").strip()
+                                if stitle:
+                                    page_base = base0[:-2] if base0.endswith("/w") else base0
+                                    char_url = f"{page_base}/wiki/{quote(stitle.replace(' ', '_'), safe='/:()')}"
+                                    snip_sr = html_to_text(str((sh or {}).get("snippet") or ""), limit=320)
+                                    if char_url not in seen_wu and self._parse_mediawiki_url(char_url):
+                                        seen_wu.add(char_url)
+                                        wiki_urls.append((char_url, snip_sr))
+                                        added_any = True
+                            if added_any:
+                                break
+                    except Exception:
+                        pass
+
+        canon_wiki_pages: list[dict[str, Any]] = []
+        if wiki_urls:
+            mw_res = await asyncio.gather(
+                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls[:3]),
+                return_exceptions=True,
+            )
+            for (wu, snip), mr in zip(wiki_urls[:3], mw_res):
+                if isinstance(mr, dict) and (mr.get("main_image") or mr.get("gallery_images")):
+                    if not mr.get("appearance_hint") and snip:
+                        mr["appearance_hint"] = snip
+                    canon_wiki_pages.append(mr)
+
+        out_res: dict[str, Any] = {
+            "query": q,
+            "images": ((data.get("images") or []) if isinstance(data, dict) else [])[:lim],
+        }
+        if canon_wiki_pages:
+            out_res["canon_wiki_pages"] = canon_wiki_pages
+            out_res["hint"] = (
+                "Найдены КАНОНИЧНЫЕ страницы Fandom/Wiki! Сначала используй main_image / gallery_images из canon_wiki_pages "
+                "(прямые официальные URL для web_inspect_image и generate_art(ref_urls)) и сверяй внешность по appearance_hint."
+            )
+        return out_res
+
+    async def _fetch_and_verify_web_image(
+        self, url: str, *, context_hint: str = ""
+    ) -> tuple[bytes, str, str, dict[str, Any]]:
+        """3-layer SSRF-safe + Fail-Closed NSFW/Extremism/Gore/Shock verification for web images."""
+        u = str(url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            raise ValueError("Нужен прямой http/https URL изображения")
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        # Layer 1: URL & hint blocklist (SFW strict when allow_nsfw=0; universal red-lines always enforced!)
+        bad, reason = (
+            is_hard_banned_web_query_or_url(f"{u} {context_hint}")
+            if allow_nsfw else
+            is_unsafe_web_query_or_url(f"{u} {context_hint}")
+        )
+        if bad:
+            try:
+                await self.ctx.db.log_audit(
+                    chat_id=self.ctx.chat_id, user_id=self.ctx.sender_id,
+                    kind="image_safety", model="layer1_url_filter",
+                    summary=f"BLOCKED url={u[:100]!r} ({reason})",
+                )
+            except Exception:
+                pass
+            raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL/контекст заблокирован фильтром безопасности ({reason}).")
+
+        # Layer 2: SSRF-safe download + magic-byte validation
+        try:
+            r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0)
+        except SSRFError as e:
+            raise ValueError(f"URL заблокирован защитой SSRF: {e}") from None
+        r.raise_for_status()
+        raw = r.content
+        mime, ext = self._sniff_img_bytes(raw)
+        if not mime:
+            raise ValueError(
+                f"По этому URL не поддерживаемая картинка (content-type={r.content_type or 'unknown'}, ожидается JPG/PNG/WEBP/GIF)."
+            )
+
+        # Layer 3: Fail-closed multimodal safety gate (gemini-decision-1 + Vision backup)
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        verdict = await self.ctx.llm.check_image_safety(
+            raw,
+            mime_type=mime,
+            context_hint=context_hint,
+            vision_model=vis_mdl,
+            fallback_models=await self._search_fallback_models(),
+            allow_nsfw=allow_nsfw,
+        )
+        try:
+            await self.ctx.db.log_audit(
+                chat_id=self.ctx.chat_id, user_id=self.ctx.sender_id,
+                kind="image_safety", model=str(verdict.get("model") or "unknown"),
+                latency_ms=int(verdict.get("latency_ms") or 0),
+                summary=f"{'SAFE' if verdict.get('safe') else 'BLOCKED'} cat={verdict.get('category')} p={verdict.get('score')} url={u[:80]}",
+            )
+        except Exception:
+            pass
+        if not verdict.get("safe"):
+            raise PermissionError(
+                f"ОТКАЗ_ФИЛЬТРА: картинка не прошла проверку безопасности ({verdict.get('reason') or verdict.get('category')}). "
+                "Отправлять и сохранять такой контент запрещено."
+            )
+        return raw, mime, ext, verdict
+
+    async def _do_web_inspect_image(self, url: str, question: str = "") -> str:
+        raw, mime, _ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        q = (question or "").strip() or (
+            "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
+        )
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
+        return f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n" + (desc or "Не удалось описать картинку.")
+
+    async def _do_batch_web_inspect_images(self, urls: list[str], question: str = "") -> str:
+        """v9.6 Batch Web Vision: concurrently fetch & safety-check up to 6 URLs, compose 1 labeled contact sheet,
+        and inspect all of them in ONE Vision LLM call!"""
+        from .batch_helpers import build_labeled_contact_sheet
+
+        async def _one(idx: int, u: str) -> tuple[int, str, Optional[bytes], str]:
+            try:
+                raw, _mime, _ext, verdict = await self._fetch_and_verify_web_image(u, context_hint=question)
+                return idx, u, raw, f"OK ({verdict.get('model')}, риск={verdict.get('score')})"
+            except Exception as e:
+                return idx, u, None, f"ПРОПУЩЕНО: {str(e)[:140]}"
+
+        fetched = list(await asyncio.gather(*(_one(i, u) for i, u in enumerate(urls[:6], 1))))
+        labeled: list[tuple[str, bytes]] = []
+        manifest: list[str] = []
+        for idx, u, raw, st in fetched:
+            manifest.append(f"[{idx}] {u} — {st}")
+            if raw:
+                labeled.append((f"[{idx}] URL #{idx}", raw))
+        if not labeled:
+            return "Ни одна из веб-картинок не прошла загрузку/фильтр безопасности:\n" + "\n".join(manifest)
+        sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
+        if not sheet_bytes:
+            return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(manifest)
+        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+            "aux_model", self.ctx.settings.default_aux_model
+        )
+        base_q = (question or "").strip() or "Опиши каждое пронумерованное изображение [1]..[N]: кто/что изображено, стиль (канон/фанарт/скриншот/мем), качество и видимый текст."
+        q = (
+            f"Перед тобой контакт-лист с пронумерованными картинками [1]..[{len(labeled)}]. "
+            f"Дай краткий точный разбор ПО КАЖДОМУ номеру отдельно.\nЗадача: {base_q}"
+        )
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        desc = await self.ctx.llm.vision_describe(sheet_bytes, mime_type="image/jpeg", prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
+        return "Проверенные URL:\n" + "\n".join(manifest) + "\n\nРазбор Vision (1 вызов по контакт-листу):\n" + (desc or "Не удалось описать.")
+
+    async def _do_send_web_album(self, urls: list[str], caption: str = "") -> dict[str, Any]:
+        """v9.6 Batch Web Album: safety-verify 2..10 URLs concurrently and send as 1 native Telegram album."""
+        async def _one(u: str) -> tuple[str, Optional[bytes], str, str]:
+            try:
+                raw, _mime, ext, _v = await self._fetch_and_verify_web_image(u, context_hint=caption)
+                return u, raw, ext, ""
+            except Exception as e:
+                return u, None, "", str(e)[:120]
+
+        checked = list(await asyncio.gather(*(_one(u) for u in urls[:10])))
+        files: list[io.BytesIO] = []
+        ok_urls: list[str] = []
+        failed: list[dict[str, str]] = []
+        for idx, (u, raw, ext, err) in enumerate(checked, 1):
+            if raw:
+                bio = io.BytesIO(raw)
+                bio.name = f"web_album_{idx}.{ext or 'jpg'}"
+                files.append(bio)
+                ok_urls.append(u)
+            else:
+                failed.append({"url": u, "error": err})
+        if not files:
+            return {"ok": False, "error": "Ни одна картинка не прошла загрузку/фильтр безопасности.", "failed": failed}
+        self._consume_media_send()
+        cap = (caption or "").strip()[:900]
+        if len(files) == 1:
+            sent_id = await self.ctx.sender.send_file_safe(
+                self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
+                reply_to=self.ctx.msg_id, action="photo",
+                allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+            )
+            sent_ids = [sent_id] if sent_id else []
+        else:
+            sent_ids = await self.ctx.sender.send_album_safe(
+                self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
+                reply_to=self.ctx.msg_id, allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+            )
+        self.ctx.sent_media_in_turn = True
+        for sid in sent_ids:
+            if sid:
+                self.ctx.sent_msg_ids_in_turn.append(int(sid))
+        if sent_ids:
+            await self._record_bot_media(sent_ids[-1], "photo", f"веб-альбом ({len(ok_urls)} фото)", cap)
+        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(ok_urls), "failed": failed}
+
+    async def _do_save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{title} {tags} {note}")
+        await self._check_vault_quota(len(raw))
+        uid_hex = uuid.uuid4().hex[:10]
+        kind = "gif" if ext == "gif" else "photo"
+        dest = self.vault_dir / f"mv_{self.ctx.chat_id}_web_{uid_hex}.{ext}"
+        dest.write_bytes(raw)
+
+        vision_desc = ""
+        try:
+            vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+                "aux_model", self.ctx.settings.default_aux_model
+            )
+            vision_desc = await self.ctx.llm.vision_describe(
+                raw, mime_type=mime,
+                prompt="Кратко (1-2 предложения на русском) опиши, что изображено на картинке/меме.",
+                model=vis_mdl,
+                allow_nsfw=allow_nsfw,
+            )
+        except Exception as e:
+            log.debug("save_web_image vision_desc skipped: %s", e)
+
+        clean_title = (title or "").strip()[:120] or "Картинка из интернета"
+        clean_note = (note or "").strip()
+        src_note = f"{clean_note} [web: {url[:140]}]".strip() if clean_note else f"[web: {url[:140]}]"
+        # STRICT FAIL-CLOSED SAFETY GUARD BEFORE SAVING ANY IMAGE/GIF/STICKER TO VAULT!
+        if kind in ("photo", "sticker", "gif") and dest.is_file():
+            try:
+                chk_bytes = dest.read_bytes()
+                chk_mime = mime if mime.startswith("image/") else "image/jpeg"
+                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+                    "aux_model", self.ctx.settings.default_aux_model
+                )
+                verdict = await self.ctx.llm.check_image_safety(
+                    chk_bytes, mime_type=chk_mime, context_hint=f"{title} {tags} {note}", vision_model=vis_mdl, allow_nsfw=allow_nsfw
+                )
+                try:
+                    await self.ctx.db.log_audit(
+                        chat_id=self.ctx.chat_id, user_id=self.ctx.sender_id,
+                        kind="image_safety", model=str(verdict.get("model") or "unknown"),
+                        latency_ms=int(verdict.get("latency_ms") or 0),
+                        summary=f"VAULT {'SAFE' if verdict.get('safe') else 'BLOCKED'} cat={verdict.get('category')} p={verdict.get('score')} title={title[:50]!r}",
+                    )
+                except Exception:
+                    pass
+                if not verdict.get("safe"):
+                    dest.unlink(missing_ok=True)
+                    raise PermissionError(
+                        f"ОТКАЗ_ФИЛЬТРА: нельзя сохранять это изображение в сейф ({verdict.get('reason') or verdict.get('category')})."
+                    )
+            except PermissionError:
+                raise
+            except Exception as e_sf:
+                dest.unlink(missing_ok=True)
+                raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: не удалось проверить безопасность изображения ({e_sf}).")
+
+        if dest.is_file():
+            await self._check_vault_quota(dest.stat().st_size)
+        mid = await self.ctx.db.save_media_item(
+            chat_id=self.ctx.chat_id,
+            source_msg_id=0,
+            media_kind=kind,
+            title=clean_title,
+            tags=(tags or "").strip()[:200],
+            note=src_note[:300],
+            vision_desc=(vision_desc or "")[:300],
+            file_path=str(dest),
+            mime_type=mime,
+            added_by=self.ctx.sender_id,
+        )
+        return {
+            "ok": True,
+            "media_id": mid,
+            "kind": kind,
+            "title": clean_title,
+            "vision_desc": vision_desc,
+            "safety": {"safe": True, "model": verdict.get("model"), "score": verdict.get("score")},
+        }
+
+    async def _do_send_web_image(
+        self,
+        url: str,
+        caption: str = "",
+        *,
+        save_to_vault: bool = False,
+        title: str = "",
+        tags: str = "",
+    ) -> dict[str, Any]:
+        raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{caption} {title} {tags}")
+        self._consume_media_send()
+        cap = (caption or "").strip()[:900]
+        bio = io.BytesIO(raw)
+        bio.name = f"web_image.{ext}"
+        sent_id = await self.ctx.sender.send_file_safe(
+            self.ctx.client,
+            self.ctx.chat_id,
+            bio,
+            caption=cap or None,
+            reply_to=self.ctx.msg_id,
+            action="video" if ext == "gif" else "photo",
+            allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+        )
+        self.ctx.sent_media_in_turn = True
+        await self._record_bot_media(sent_id, "gif" if ext == "gif" else "photo", f"веб-картинка ({url[:100]})", cap)
+
+        saved_info: Optional[dict[str, Any]] = None
+        if save_to_vault:
+            await self._check_vault_quota(len(raw))
+            uid_hex = uuid.uuid4().hex[:10]
+            kind = "gif" if ext == "gif" else "photo"
+            dest = self.vault_dir / f"mv_{self.ctx.chat_id}_web_{uid_hex}.{ext}"
+            dest.write_bytes(raw)
+            vdesc = ""
+            try:
+                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+                    "aux_model", self.ctx.settings.default_aux_model
+                )
+                vdesc = await self.ctx.llm.vision_describe(
+                    raw, mime_type=mime,
+                    prompt="Кратко (1-2 предложения на русском) опиши, что изображено на картинке/меме.",
+                    model=vis_mdl,
+                )
+            except Exception:
+                pass
+            clean_title = (title or cap or "Картинка из интернета").strip()[:120]
+            mid = await self.ctx.db.save_media_item(
+                chat_id=self.ctx.chat_id,
+                source_msg_id=sent_id or 0,
+                media_kind=kind,
+                title=clean_title,
+                tags=(tags or "").strip()[:200],
+                note=f"[web: {url[:140]}]"[:300],
+                vision_desc=(vdesc or "")[:300],
+                file_path=str(dest),
+                mime_type=mime,
+                added_by=self.ctx.sender_id,
+            )
+            saved_info = {"media_id": mid, "title": clean_title, "vision_desc": vdesc}
+
+        return {
+            "ok": True,
+            "sent_msg_id": sent_id,
+            "safety": {"safe": True, "model": verdict.get("model"), "score": verdict.get("score")},
+            "saved": saved_info,
+        }
+
+    # Token-bounded demotion regex for generic wiki UI chrome (NEVER hard-deletes "Unicorn", "Jack_Sparrow", "Meredith"!)
+    _WIKI_DEMOTE_IMG_RE = re.compile(
+        r"(?<![a-zа-яё0-9])(?:пиктограмм\w*|pictogram|icon|logo|wordmark|badge|arrow|stub|flag|commons|edit|pencil|button|placeholder|avatar_default|discord|youtube|telegram|vk|twitter)(?![a-zа-яё0-9])",
+        re.I,
+    )
+    # Strictly universal character/infobox portrait hints (zero single-fandom/community hardcodes!)
+    _WIKI_BOOST_IMG_RE = re.compile(
+        r"(?<![a-zа-яё0-9])(?:portrait|infobox|render|full|canon|канон|sprite|stand|main|character|profile|model|artwork|official)(?![a-zа-яё0-9])",
+        re.I,
+    )
+    _WIKI_SKIP_NS_PREFIXES = (
+        "special:", "category:", "file:", "talk:", "user:", "template:", "help:", "mediawiki:", "module:",
+        "служебная:", "категория:", "файл:", "обсуждение:", "участник:", "шаблон:", "справка:",
+    )
+
+    @classmethod
+    def _parse_mediawiki_url(cls, url: str) -> Optional[tuple[str, str]]:
+        """Parse *.fandom.com, *.wiki.gg, *.wikipedia.org, *.miraheze.org /wiki/<Page> -> (api_base, page_title)."""
+        from urllib.parse import unquote, urlparse
+
+        try:
+            pu = urlparse(str(url or "").strip())
+        except Exception:
+            return None
+        if pu.scheme not in ("http", "https"):
+            return None
+        host = (pu.hostname or "").lower()
+        is_mw = (
+            host.endswith(".fandom.com")
+            or host.endswith(".wiki.gg")
+            or host.endswith(".wikipedia.org")
+            or host.endswith(".miraheze.org")
+        )
+        if not is_mw or "/wiki/" not in pu.path:
+            return None
+        prefix, page_raw = pu.path.split("/wiki/", 1)
+        page = unquote(page_raw).split("#", 1)[0].strip("/")
+        if not page or page.lower().startswith(cls._WIKI_SKIP_NS_PREFIXES):
+            return None
+        if host.endswith(".wikipedia.org") or host.endswith(".miraheze.org"):
+            api_base = f"{pu.scheme}://{host}/w"
+        else:
+            api_base = f"{pu.scheme}://{host}{prefix.rstrip('/')}"
+        return api_base, page
+
+    @classmethod
+    def _build_fandom_api_url(cls, url: str) -> Optional[str]:
+        """Rewrite *.fandom.com / *.wiki.gg / *.wikipedia.org / *.miraheze.org /wiki/<Page> to MediaWiki api.php?action=parse."""
+        from urllib.parse import quote
+
+        parsed = cls._parse_mediawiki_url(url)
+        if not parsed:
+            return None
+        api_base, page = parsed
+        return f"{api_base}/api.php?action=parse&page={quote(page, safe='/:()')}&prop=text|images&format=json&redirects=1"
+
+    async def _fetch_mediawiki_canon_images(
+        self, url: str, *, max_images: int = 8, include_extract: bool = False
+    ) -> dict[str, Any]:
+        """Extract direct downloadable canon infobox portrait + gallery image URLs from ANY Fandom/Wiki.gg/Wikipedia/Miraheze page."""
+        from urllib.parse import urlencode
+
+        parsed = self._parse_mediawiki_url(url)
+        if not parsed:
+            return {}
+        api_base, page = parsed
+        out: dict[str, Any] = {
+            "page_url": url,
+            "title": page.replace("_", " "),
+            "appearance_hint": "",
+            "main_image": None,
+            "gallery_images": [],
+        }
+        try:
+            props = "pageimages|images|extracts" if include_extract else "pageimages|images"
+            params: dict[str, Any] = {
+                "action": "query",
+                "titles": page,
+                "prop": props,
+                "piprop": "original|thumbnail",
+                "pithumbsize": 1024,
+                "imlimit": 200,
+                "redirects": 1,
+                "format": "json",
+            }
+            if include_extract:
+                params["exintro"] = 1
+                params["explaintext"] = 1
+                params["exchars"] = 520
+            q_url = f"{api_base}/api.php?{urlencode(params)}"
+            r1 = await _call_safe_get(q_url, max_bytes=1_500_000, timeout=12.0)
+            if r1.status_code != 200:
+                return {}
+            j1 = json.loads(r1.text())
+            pages = list(((j1.get("query") or {}).get("pages") or {}).values()) if isinstance(j1, dict) else []
+            if not pages or not isinstance(pages[0], dict) or pages[0].get("missing") is not None:
+                return {}
+            pg = pages[0]
+            out["title"] = str(pg.get("title") or out["title"])
+            if include_extract and pg.get("extract"):
+                out["appearance_hint"] = re.sub(r"\s+", " ", str(pg.get("extract") or "")).strip()[:480]
+
+            seen_urls: set[str] = set()
+            orig = pg.get("original") or pg.get("thumbnail") or {}
+            if isinstance(orig, dict) and str(orig.get("source") or "").startswith(("http://", "https://")):
+                src_u = str(orig["source"]).strip()
+                bad_u, _ = is_unsafe_web_query_or_url(src_u)
+                if not bad_u:
+                    seen_urls.add(src_u)
+                    out["main_image"] = {
+                        "name": src_u.rsplit("/", 1)[-1].split("?", 1)[0][:80],
+                        "url": src_u,
+                        "width": int(orig.get("width") or 0),
+                        "height": int(orig.get("height") or 0),
+                    }
+
+            cand_files: list[str] = []
+            for im in (pg.get("images") or []):
+                ft = str((im or {}).get("title") or "").strip()
+                if not ft:
+                    continue
+                low_ft = ft.lower()
+                # Skip strictly non-raster-image attachments (SVGs, audio, video, PDFs); keep GIFs & all PNG/JPG/WEBP!
+                if low_ft.endswith((".svg", ".ogg", ".mp3", ".mp4", ".webm", ".pdf")):
+                    continue
+                cand_files.append(ft)
+            # Sort: portrait/canon-named files first, neutral next, likely UI chrome demoted last (NEVER silently deleted!)
+            cand_files.sort(
+                key=lambda s: (
+                    2 if self._WIKI_DEMOTE_IMG_RE.search(s) else (0 if self._WIKI_BOOST_IMG_RE.search(s) else 1),
+                    len(s),
+                )
+            )
+            cand_files = cand_files[:20]
+
+            if cand_files:
+                ii_url = f"{api_base}/api.php?" + urlencode({
+                    "action": "query",
+                    "titles": "|".join(cand_files),
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime",
+                    "format": "json",
+                })
+                r2 = await _call_safe_get(ii_url, max_bytes=1_500_000, timeout=12.0)
+                if r2.status_code == 200:
+                    j2 = json.loads(r2.text())
+                    g_items: list[dict[str, Any]] = []
+                    for fpg in (((j2.get("query") or {}).get("pages") or {}).values() if isinstance(j2, dict) else []):
+                        if not isinstance(fpg, dict):
+                            continue
+                        inf_list = fpg.get("imageinfo") or []
+                        if not inf_list or not isinstance(inf_list[0], dict):
+                            continue
+                        inf = inf_list[0]
+                        iu = str(inf.get("url") or "").strip()
+                        imime = str(inf.get("mime") or "").lower()
+                        iw = int(inf.get("width") or 0)
+                        ih = int(inf.get("height") or 0)
+                        if not iu.startswith(("http://", "https://")) or iu in seen_urls:
+                            continue
+                        if not imime.startswith("image/") or "svg" in imime:
+                            continue
+                        if (iw and iw < 90) or (ih and ih < 90):
+                            continue
+                        bad_i, _ = is_unsafe_web_query_or_url(iu)
+                        if bad_i:
+                            continue
+                        seen_urls.add(iu)
+                        fname = str(fpg.get("title") or "").split(":", 1)[-1][:80]
+                        g_items.append({"name": fname, "url": iu, "width": iw, "height": ih})
+                    g_items.sort(
+                        key=lambda x: (
+                            2 if self._WIKI_DEMOTE_IMG_RE.search(x["name"]) else (0 if self._WIKI_BOOST_IMG_RE.search(x["name"]) else 1),
+                            -(int(x["width"]) * int(x["height"])),
+                        )
+                    )
+                    out["gallery_images"] = g_items[: max(1, int(max_images))]
+            return out if (out["main_image"] or out["gallery_images"]) else {}
+        except SSRFError:
+            return {}
+        except Exception as e:
+            log.debug("MediaWiki canon image fetch skipped for %s: %s", url[:80], e)
+            return {}
+
+    async def _do_fetch_url(self, url: str, *, _allow_tavily_fallback: bool = True) -> str:
+        """SSRF-safe smart fetch:
+        1) Auto-rewrites *.fandom.com / *.wiki.gg / *.wikipedia.org /wiki/<Page> to MediaWiki api.php
+           AND resolves direct downloadable canon infobox + gallery image URLs!
+        2) Direct SSRF-guarded HTTP GET (2 MB cap).
+        3) Auto-falls back to Tavily Extract on 403/429/503/Cloudflare/empty SPA pages."""
+        u = str(url or "").strip()
+        if not u:
+            raise ValueError("Пустой URL")
+
+        # 1. Fandom / Wiki.gg / Wikipedia MediaWiki API smart bypass + direct canon image URLs
+        mw_url = self._build_fandom_api_url(u)
+        if mw_url:
+            try:
+                rm, wiki_imgs = await asyncio.gather(
+                    _call_safe_get(mw_url, max_bytes=2_000_000, timeout=18.0),
+                    self._fetch_mediawiki_canon_images(u, max_images=8, include_extract=False),
+                    return_exceptions=True,
+                )
+                if isinstance(rm, SSRFError):
+                    raise rm
+                if not isinstance(rm, BaseException) and rm.status_code == 200:
+                    j = json.loads(rm.text())
+                    parse_obj = j.get("parse") if isinstance(j, dict) else None
+                    if isinstance(parse_obj, dict):
+                        raw_html = ((parse_obj.get("text") or {}).get("*") or "")
+                        title = str(parse_obj.get("title") or "")
+                        body_txt = html_to_text(raw_html, limit=4800)
+                        img_lines: list[str] = []
+                        if isinstance(wiki_imgs, dict) and wiki_imgs:
+                            mi = wiki_imgs.get("main_image")
+                            if isinstance(mi, dict) and mi.get("url"):
+                                dims = f" ({mi['width']}x{mi['height']})" if mi.get("width") else ""
+                                img_lines.append(f"★ КАНОНИЧНЫЙ ПОРТРЕТ (инфобокс){dims}: {mi['url']}")
+                            for gi in (wiki_imgs.get("gallery_images") or [])[:6]:
+                                dims = f" ({gi['width']}x{gi['height']})" if gi.get("width") else ""
+                                img_lines.append(f"• {gi['name']}{dims}: {gi['url']}")
+                        if not img_lines:
+                            imgs = [str(im) for im in (parse_obj.get("images") or [])[:10]]
+                            if imgs:
+                                img_lines.append("Изображения на странице: " + ", ".join(imgs))
+                        if body_txt or img_lines:
+                            hdr = f"[Wiki API: {title}]\n" if title else "[Wiki API]\n"
+                            tail = ("\n\nКАНОНИЧНЫЕ ИЗОБРАЖЕНИЯ СО СТРАНИЦЫ (прямые URL для web_inspect_image / generate_art(ref_urls)):\n" + "\n".join(img_lines)) if img_lines else ""
+                            # Budget body text FIRST so direct image URLs in `tail` are NEVER truncated mid-URL!
+                            body_budget = max(1200, 6500 - len(hdr) - len(tail) - 16)
+                            if len(body_txt) > body_budget:
+                                body_txt = body_txt[:body_budget].rstrip() + "…"
+                            return hdr + body_txt + tail
+            except SSRFError:
+                raise
+            except Exception as e:
+                log.debug("Fandom MediaWiki bypass skipped for %s: %s", u[:80], e)
+
+        # 2. Direct SSRF-guarded HTTP GET
+        need_fallback = False
+        fallback_reason = ""
+        try:
+            r = await _call_safe_get(u, max_bytes=2_000_000, timeout=18.0)
+        except SSRFError as e:
+            raise ValueError(f"URL заблокирован (разрешены только публичные http/https адреса): {e}") from None
+
+        if r.status_code in (401, 403, 429, 503):
+            need_fallback = True
+            fallback_reason = f"HTTP {r.status_code}"
+        else:
+            r.raise_for_status()
+            ct = r.content_type
+            if ct and not (ct.startswith("text/") or "json" in ct or "xml" in ct or "javascript" in ct):
+                return f"[{ct}, {len(r.content)} байт — не текстовая страница]"
+            raw = r.text()
+            txt = raw.strip()[:6000] if ("json" in ct or ct == "text/plain") else html_to_text(raw, limit=6000)
+            low_t = txt.lower()
+            is_cf_gate = (
+                "just a moment" in low_t
+                or "checking your browser" in low_t
+                or "enable javascript and cookies" in low_t
+                or ("text/html" in (ct or "") and len(txt.strip()) < 100)
+            )
+            if not is_cf_gate:
+                return txt + (" …[обрезано]" if r.truncated else "")
+            need_fallback = True
+            fallback_reason = "Cloudflare/JS-заглушка"
+
+        # 3. Auto-fallback to Tavily Extract on 403/429/Cloudflare/empty SPA
+        if need_fallback and _allow_tavily_fallback and self.ctx.settings.tavily_api_key:
+            try:
+                ext_res = await self._do_web_extract([u])
+                pages = ext_res.get("pages") or []
+                if pages and pages[0].get("content"):
+                    log.info("fetch_url auto-fallback to Tavily extract succeeded (%s) for %s", fallback_reason, u[:80])
+                    return f"[Извлечено через Tavily Extract после {fallback_reason}]\n" + str(pages[0]["content"])[:5800]
+            except Exception as fe:
+                log.debug("fetch_url Tavily fallback failed for %s: %s", u[:80], fe)
+
+        if r.status_code >= 400:
+            r.raise_for_status()
+        return txt
+
+    async def _do_web_extract(
+        self,
+        urls: list[str],
+        *,
+        extract_depth: str = "basic",
+        format: str = "markdown",
+        include_images: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(urls, str):
+            urls = [urls]
+        clean_urls: list[str] = []
+        for u in [str(x).strip() for x in (urls or []) if x][:WEB_EXTRACT_MAX_URLS]:
+            try:
+                await assert_public_url(u)
+                clean_urls.append(u)
+            except SSRFError:
+                continue
+        if not clean_urls:
+            return {"error": "Нет допустимых публичных URL"}
+        if self.ctx.settings.tavily_api_key:
+            try:
+                payload: dict[str, Any] = {
+                    "urls": clean_urls,
+                    "format": format if format in ("markdown", "text") else "markdown",
+                    "extract_depth": extract_depth if extract_depth in ("basic", "advanced") else "basic",
+                }
+                if include_images:
+                    payload["include_images"] = True
+                data = await self._tavily_post("extract", payload, timeout=90.0)
+                pages = []
+                for x in (data.get("results") or []):
+                    raw_c = (x.get("raw_content") or "").strip()
+                    pages.append({
+                        "url": x.get("url", ""),
+                        "title": x.get("title", ""),
+                        "content": raw_c[:WEB_EXTRACT_MAX_CHARS],
+                        "truncated": len(raw_c) > WEB_EXTRACT_MAX_CHARS,
+                    })
+                failed = [
+                    {"url": str(f.get("url") or ""), "error": str(f.get("error") or "failed")}
+                    for f in (data.get("failed_results") or [])
+                    if isinstance(f, dict)
+                ]
+                if pages or failed:
+                    return {"pages": pages, "failed": failed}
+            except Exception as e:
+                log.debug("Tavily extract fallback to HTTP: %s", e)
+        # Fallback direct HTTP (no recursive Tavily retry)
+        pages = []
+        failed_fb = []
+        for u in clean_urls[:3]:
+            try:
+                pages.append({"url": u, "content": await self._do_fetch_url(u, _allow_tavily_fallback=False)})
+            except Exception as e:
+                failed_fb.append({"url": u, "error": str(e)})
+        return {"pages": pages, "failed": failed_fb}
+
+    async def _do_web_crawl(
+        self, url: str, instructions: str = "", *, max_depth: int = 2, limit: int = WEB_CRAWL_MAX_PAGES
+    ) -> dict[str, Any]:
+        try:
+            await assert_public_url(url)
+        except SSRFError:
+            return {"error": "Недопустимый URL"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        lim = max(1, min(WEB_CRAWL_MAX_PAGES, int(limit or WEB_CRAWL_MAX_PAGES)))
+        depth = max(1, min(3, int(max_depth or 2)))
+        payload: dict[str, Any] = {
+            "url": url,
+            "max_depth": depth,
+            "limit": lim,
+        }
+        if (instructions or "").strip():
+            payload["instructions"] = instructions.strip()[:500]
+        data = await self._tavily_post("crawl", payload, timeout=120.0)
+        return {
+            "base_url": data.get("base_url") or url,
+            "pages": [
+                {
+                    "url": x.get("url", ""),
+                    "content": (x.get("raw_content") or "").strip()[:WEB_CRAWL_PAGE_CHARS],
+                    "truncated": len((x.get("raw_content") or "").strip()) > WEB_CRAWL_PAGE_CHARS,
+                }
+                for x in (data.get("results") or [])[:lim]
+            ],
+        }
+
+    async def _do_web_map(
+        self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = WEB_MAP_MAX_URLS
+    ) -> dict[str, Any]:
+        try:
+            await assert_public_url(url)
+        except SSRFError:
+            return {"error": "Недопустимый URL"}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        lim = max(1, min(WEB_MAP_MAX_URLS, int(limit or WEB_MAP_MAX_URLS)))
+        depth = max(1, min(3, int(max_depth or 2)))
+        payload: dict[str, Any] = {"url": url, "limit": lim, "max_depth": depth}
+        if (instructions or "").strip():
+            payload["instructions"] = instructions.strip()[:500]
+        data = await self._tavily_post("map", payload, timeout=75.0)
+        urls = []
+        for x in (data.get("results") or [])[:lim]:
+            urls.append(str(x.get("url") or "") if isinstance(x, dict) else str(x))
+        return {"base_url": data.get("base_url") or url, "urls": [u for u in urls if u]}
+
+    async def _do_tavily_api(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Direct raw Tavily Web Search API proxy for the isolated Python sandbox.
+        Keeps TAVILY_API_KEY strictly on the host while giving full API access (search/extract/crawl/map)
+        with SSRF validation, NSFW image guards, and bounded response payloads."""
+        ep = str(endpoint or "").strip().lstrip("/").lower()
+        if ep not in ("search", "extract", "crawl", "map"):
+            return {"error": f"Недопустимый эндпоинт Tavily: {ep!r}. Разрешены: search, extract, crawl, map."}
+        if not self.ctx.settings.tavily_api_key:
+            return {"error": "TAVILY_API_KEY не настроен"}
+        body = dict(payload) if isinstance(payload, dict) else {}
+        body.pop("api_key", None)
+
+        if ep == "search":
+            q = str(body.get("query") or "").strip()
+            if not q:
+                return {"error": "Поле query обязательно для tavily_api('search', ...)"}
+            body["query"] = q
+            body["max_results"] = max(1, min(10, int(body.get("max_results") or 5)))
+            if body.get("include_images"):
+                bad, reason = is_unsafe_web_query_or_url(q)
+                if bad:
+                    return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
+                exc_d = self._clean_domains(body.get("exclude_domains"))
+                for ad in _ADULT_EXCLUDE_DOMAINS:
+                    if ad not in exc_d:
+                        exc_d.append(ad)
+                body["exclude_domains"] = exc_d
+            timeout = 45.0
+        elif ep == "extract":
+            raw_urls = body.get("urls")
+            if isinstance(raw_urls, str):
+                raw_urls = [raw_urls]
+            clean_urls: list[str] = []
+            for u in [str(x).strip() for x in (raw_urls or []) if x][:WEB_EXTRACT_MAX_URLS]:
+                try:
+                    await assert_public_url(u)
+                    clean_urls.append(u)
+                except SSRFError:
+                    continue
+            if not clean_urls:
+                return {"error": "Нет допустимых публичных URL для extract"}
+            body["urls"] = clean_urls
+            body.setdefault("format", "markdown")
+            timeout = 90.0
+        elif ep == "crawl":
+            u = str(body.get("url") or "").strip()
+            try:
+                await assert_public_url(u)
+            except SSRFError:
+                return {"error": "Недопустимый URL для crawl"}
+            body["url"] = u
+            body["limit"] = max(1, min(WEB_CRAWL_MAX_PAGES, int(body.get("limit") or WEB_CRAWL_MAX_PAGES)))
+            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
+            timeout = 120.0
+        else:  # map
+            u = str(body.get("url") or "").strip()
+            try:
+                await assert_public_url(u)
+            except SSRFError:
+                return {"error": "Недопустимый URL для map"}
+            body["url"] = u
+            body["limit"] = max(1, min(50, int(body.get("limit") or WEB_MAP_MAX_URLS)))
+            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
+            timeout = 75.0
+
+        data = await self._tavily_post(ep, body, timeout=timeout)
+        # Filter unsafe image URLs if returned & cap huge raw_content fields for safe IPC transfer
+        if isinstance(data.get("images"), list):
+            safe_imgs = []
+            for im in data["images"]:
+                if isinstance(im, str):
+                    if im.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(im)[0]:
+                        safe_imgs.append(im)
+                elif isinstance(im, dict):
+                    u_i = str(im.get("url") or "")
+                    if u_i.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(
+                        f"{u_i} {im.get('title', '')} {im.get('description', '')}"
+                    )[0]:
+                        safe_imgs.append(im)
+            data["images"] = safe_imgs[:10]
+        if isinstance(data.get("results"), list):
+            for item in data["results"]:
+                if isinstance(item, dict) and isinstance(item.get("raw_content"), str) and len(item["raw_content"]) > 16000:
+                    item["raw_content"] = item["raw_content"][:16000] + "\n…[truncated_at_16k]"
+        return data
+

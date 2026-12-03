@@ -204,6 +204,10 @@ _HEAVY_LATENCY_TOOLS = frozenset({
     "web_map", "search_chat_history", "send_voice", "find_character_ref",
     "find_chat_references", "video_to_meme", "get_chat_digest",
 })
+_BATCHABLE_TOOLS = frozenset({
+    "chat_inspect_image", "web_inspect_image", "web_image_search", "web_search",
+    "chat_read_context", "fetch_url", "memory_open",
+})
 
 
 def evaluate_turn_anomalies(
@@ -262,6 +266,14 @@ def evaluate_turn_anomalies(
         flags.append("duplicate_tool_call")
         score += min(35, 22 + (dups - 1) * 8)
 
+    from collections import Counter as _Counter
+    _bt_counts = _Counter(t for t in tnames if t in _BATCHABLE_TOOLS)
+    _unbatched_extra = sum(cnt - 1 for cnt in _bt_counts.values() if cnt >= 3)
+    if _unbatched_extra > 0:
+        flags.append("unbatched_serial_calls")
+        score += min(20, 8 + _unbatched_extra * 3)
+    batching_eff_pct = round(100.0 * max(0, tcalls - _unbatched_extra) / max(1, tcalls), 1) if tcalls > 0 else 100.0
+
     if rounds >= 4 or tcalls >= 5:
         flags.append("high_steps")
         score += 15 if (rounds < 6 and tcalls < 8) else 25
@@ -308,6 +320,8 @@ def evaluate_turn_anomalies(
     efficiency = {
         "total_tokens": tot_tok,
         "effective_tokens": eff_tok,
+        "batching_efficiency_pct": batching_eff_pct,
+        "unbatched_extra_calls": _unbatched_extra,
         "cache_hit_pct": cache_pct,
         "reasoning_share_pct": round(100.0 * rt / ct, 1) if (ct > 0 and rt > 0) else 0.0,
         "tokens_per_char": round(tot_tok / max(1, final_text_len), 1) if final_text_len > 0 else 0.0,

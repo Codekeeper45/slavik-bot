@@ -564,6 +564,7 @@ class ShadowAntiBanSender(AntiBanSender):
         thread_id: int = 0,
         return_receipts: bool = False,
         valid_msg_ids: Optional[set[int]] = None,
+        already_typed_ms: int = 0,
     ) -> list:
         chunks = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst)
         sent_ids: list[int] = []

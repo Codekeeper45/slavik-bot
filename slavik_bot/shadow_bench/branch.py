@@ -152,7 +152,20 @@ class ShadowBranch:
     ) -> dict[str, Any]:
         """Clone `base.db` into an isolated per-case DB and optionally time-travel or seed state."""
         case_db = self.cases_dir / f"{_safe_slug(case_key)}.db"
-        shutil.copy2(self.base_db_path, case_db)
+        # v9.6 Speed Engine: prefer instant CoW reflink clone when filesystem supports it (Btrfs/XFS), fallback to copy2
+        _cloned_fast = False
+        try:
+            _rc_cp = subprocess.run(
+                ["cp", "--reflink=auto", str(self.base_db_path), str(case_db)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            _cloned_fast = (_rc_cp.returncode == 0 and case_db.is_file())
+        except Exception:
+            _cloned_fast = False
+        if not _cloned_fast:
+            shutil.copy2(self.base_db_path, case_db)
         conn = sqlite3.connect(str(case_db), timeout=15.0)
         conn.row_factory = sqlite3.Row
         trimmed_msgs = 0

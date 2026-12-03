@@ -36,7 +36,7 @@ def test_1_fish_defaults_tag_prep_and_budgets():
     assert txt2.startswith("[singing] ") and spd2 < 1.0
 
     raw_schemas = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(raw_schemas) < 31500, f"TOOL_SCHEMAS={len(raw_schemas)}"
+    assert len(raw_schemas) < 33000, f"TOOL_SCHEMAS={len(raw_schemas)}"
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     max_stickers = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "pk", "description": "x" * 90} for i in range(12)]
     assert len(build_static_system_prompt(p_slavik, {"allow_stickers": 1}, max_stickers)) <= 18500

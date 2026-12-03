@@ -124,10 +124,11 @@ class ChatGameManager:
             "шпион": "spy",
             "викторина": "quiz", "своя игра": "quiz", "квиз": "quiz",
             "кроп": "crop_guess", "угадай": "crop_guess", "угадайка": "crop_guess",
+            "шоу": "custom_show", "show": "custom_show", "кастом": "custom_show", "custom": "custom_show",
         }
         gt = aliases.get(gt, gt)
-        if gt not in ("danetki", "spy", "quiz", "crop_guess"):
-            return {"ok": False, "message": "Доступные игры: danetki (Данетки), spy (Шпион), quiz (Викторина), crop_guess (Угадай по кропу)."}
+        if gt not in ("danetki", "spy", "quiz", "crop_guess", "custom_show"):
+            return {"ok": False, "message": "Доступные игры: danetki (Данетки), spy (Шпион), quiz (Викторина), crop_guess (Угадай по кропу), custom_show (Авторское шоу)."}
 
         async with self._lock(chat_id):
             mdl = aux_model or self.llm.settings.default_aux_model
@@ -251,6 +252,29 @@ class ChatGameManager:
                     "game_type": gt,
                     "public_prompt": f"Викторина #{gid} (тема: {q_topic})!\nВопрос 1/{len(questions)} на {q0.get('points', 100)} очков:\n{q0['q']}",
                     "current_answer": q0["a"],
+                }
+
+            if gt == "custom_show":
+                show_topic = (topic or "Авторское чат-шоу").strip()
+                roster = [str(p).strip() for p in (players or []) if str(p).strip()][:16]
+                state = {
+                    "topic": show_topic,
+                    "players": roster,
+                    "round": 1,
+                    "round_scores": {},
+                    "starter": starter_name,
+                }
+                await _replace_prev()
+                gid = await self.db.create_game(chat_id, gt, state)
+                roster_line = f"\nУчастники: {', '.join(roster)}" if roster else ""
+                return {
+                    "ok": True,
+                    "game_id": gid,
+                    "game_type": gt,
+                    "public_prompt": (
+                        f"Запущено авторское шоу #{gid}: «{show_topic}»!{roster_line}\n"
+                        "Раунд 1 открыт — начисляй баллы через chat_game(action='action', move='award', user=..., points=...)."
+                    ),
                 }
 
             # crop_guess: validate file & generate crop BEFORE replacing any active game!

@@ -100,6 +100,7 @@ class DiagnosticsMonitor:
         flags: Optional[list[str]] = None,
         anomaly_score: int = 0,
         efficiency: Optional[dict[str, Any]] = None,
+        phases: Optional[dict[str, Any]] = None,
     ) -> int:
         return await self.db.save_turn_trace(
             chat_id=chat_id,
@@ -135,6 +136,7 @@ class DiagnosticsMonitor:
             flags=flags,
             anomaly_score=anomaly_score,
             efficiency=efficiency,
+            phases=phases,
         )
 
     def get_health_snapshot(self) -> dict[str, Any]:

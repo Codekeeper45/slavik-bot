@@ -61,7 +61,7 @@ from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
 from .pricing import estimate_usage_cost, evaluate_turn_anomalies, normalize_tool_signature
 from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
-from .llm import LLMClient
+from .llm import LLMClient, choose_adaptive_reasoning_effort
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines, name_match_score, normalize_owner_name
 from .memory_engine import MemoryEngine
@@ -228,6 +228,9 @@ class SlavikUserbot:
         self._auth_phone_hash: Optional[str] = None
         self._auth_phone: Optional[str] = None
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._active_turns_count: int = 0
+        self._last_turn_activity_ts: float = time.monotonic()
+        self._pending_sleep_chats: set[int] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         # Anti-flood "скорострел" tracker: (chat_id, user_id) -> {"count": int, "warned": bool}
         self._user_inflight: dict[tuple[int, int], dict[str, Any]] = {}
@@ -381,6 +384,14 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("Sandbox orphan cleanup skipped: %s", e)
         self.sandbox.start_reaper()
+        # v9.6 Speed Engine: pre-warm 1 standby Docker container (with numpy/matplotlib/PIL pre-imported)
+        try:
+            self.sandbox.start_warm_pool(1)
+        except Exception as e:
+            log.debug("Sandbox warm pool startup skipped: %s", e)
+        if not getattr(self, "_idle_sleep_started", False):
+            self._idle_sleep_started = True
+            self._spawn_bg(self._idle_sleep_scheduler())
         try:
             await self.sync_dialogs()
         except Exception as e:
@@ -422,6 +433,48 @@ class SlavikUserbot:
                         pass
         except Exception as e:
             log.debug("Channel pts prime skipped: %s", e)
+
+    async def _idle_sleep_scheduler(self) -> None:
+        """v9.6 Idle-Gated Daily Sleep Cycle: runs System-2 consolidation ONLY when no live turns have
+        been active for >=90s, eliminating live-turn SQLite/CliProxy contention."""
+        while True:
+            try:
+                await asyncio.sleep(45.0)
+                if self._active_turns_count > 0:
+                    continue
+                if (time.monotonic() - self._last_turn_activity_ts) < 90.0:
+                    continue
+                today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+                candidates = [0] + sorted(self._pending_sleep_chats)
+                for _sc in candidates:
+                    if self._active_turns_count > 0:
+                        break
+                    if self._sleep_days_mem.get(_sc) == today_s:
+                        self._pending_sleep_chats.discard(_sc)
+                        continue
+                    _db_key = f"sleep_done_{_sc}"
+                    _persisted = await self.db.get_setting(_db_key, "")
+                    if _persisted == today_s:
+                        self._sleep_days_mem[_sc] = today_s
+                        self._pending_sleep_chats.discard(_sc)
+                        continue
+                    try:
+                        await self.memory.consolidate_experiences(_sc)
+                        if _sc != 0:
+                            await self.memory_engine.consolidate_chat_system2(_sc)
+                        else:
+                            await self.memory_engine.recompute_chat_federation(
+                                bot_self_id=int(getattr(self.me, "id", 0) or 0)
+                            )
+                        await self.db.set_setting(_db_key, today_s)
+                        self._sleep_days_mem[_sc] = today_s
+                        self._pending_sleep_chats.discard(_sc)
+                    except Exception as se:
+                        log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.debug("Idle sleep scheduler error: %s", e)
 
     async def _channel_pts_keepalive(self) -> None:
         """Keep active supergroup update streams warm so Telegram never stalls updates into 60-90s Got difference gaps."""
@@ -852,11 +905,22 @@ class SlavikUserbot:
         if not (ok_tools & {"reminders", "schedule_followup", "python_repl"}):
             if re.search(r"\b(?:поставил|запланировал|создал)\s+напоминани\w*", low):
                 return "заявлена установка напоминания без вызова reminders"
+        if not (ok_tools & {"python_repl", "send_web_image", "generate_art", "video_to_meme"}):
+            if re.search(
+                r"\b(?:держи\s+(?:скрипт|файл|генератор|архив|документ)|"
+                r"(?:сейчас|щас|ща)\s+(?:сгенериру\w*|соберу|сдела\w*|напиш\w*)\s+(?:и\s+)?(?:скин\w*|пришл\w*|отправ\w*)\s+(?:файл|скрипт|архив|генератор)|"
+                r"(?:скинул|отправил|прислал)\s+(?:тебе\s+)?(?:файл|скрипт|генератор|архив|таблиц\w*|документ))\b",
+                low,
+            ):
+                return "заявлена отправка файла/скрипта без реального python_repl + send_file"
+        if not (ok_tools & {"chat_game", "telegram_poll", "python_repl"}):
+            if re.search(r"\b(?:запустил|стартовал|открыл)\s+(?:игр\w*|викторин\w*|шоу|опрос)\b", low):
+                return "заявлен запуск игры/шоу/опроса без вызова chat_game/telegram_poll"
         read_tools = {
             "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
             "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
             "web_search", "web_image_search", "fetch_url", "web_research",
-            "web_digest_link", "pinterest", "python_repl",
+            "web_digest_link", "pinterest", "python_repl", "chat_sql", "live_quote", "inspect_attachment",
         }
         if not (ok_tools & read_tools):
             if re.search(
@@ -2601,6 +2665,9 @@ class SlavikUserbot:
         trigger_reason: str = "",
     ) -> None:
         turn_id = uuid.uuid4().hex[:10]
+        _pre_t0 = time.monotonic()
+        self._active_turns_count = int(getattr(self, "_active_turns_count", 0) or 0) + 1
+        self._last_turn_activity_ts = _pre_t0
         _scope_cm = telemetry_scope(
             turn_id=turn_id,
             chat_id=int(chat_id),
@@ -2750,40 +2817,11 @@ class SlavikUserbot:
             # Never double-inject Slavik turns that are ALREADY in the live multi-turn assistant tail!
             recent_bot_turns = [bt for bt in raw_bt if int(bt.get("msg_id") or 0) not in live_tail_ids][:6]
 
-        # Daily Sleep Cycle: run sequentially in one background coroutine and persist sleep_done ONLY after completion!
-        today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
-
-        _sleep_inf = getattr(self, "_sleep_inflight", None)
-        if _sleep_inf is None:
-            _sleep_inf = set()
-            self._sleep_inflight = _sleep_inf
-
-        async def _run_sleep_cycle(scope_cid: int, day_str: str) -> None:
-            key_inf = (scope_cid, day_str)
-            try:
-                await self.memory.consolidate_experiences(scope_cid)
-                if scope_cid != 0:
-                    await self.memory_engine.consolidate_chat_system2(scope_cid)
-                else:
-                    await self.memory_engine.recompute_chat_federation(
-                        bot_self_id=int(getattr(self.me, "id", 0) or 0)
-                    )
-                await self.db.set_setting(f"sleep_done_{scope_cid}", day_str)
-                self._sleep_days_mem[scope_cid] = day_str
-            except Exception as se:
-                log.warning("Daily sleep cycle failed scope=%s: %s", scope_cid, se)
-            finally:
-                _sleep_inf.discard(key_inf)
-
-        for _sc in (0, int(chat_id)):
-            if self._sleep_days_mem.get(_sc) != today_s and (_sc, today_s) not in _sleep_inf:
-                _db_key = f"sleep_done_{_sc}"
-                _persisted = await self.db.get_setting(_db_key, "")
-                if _persisted == today_s:
-                    self._sleep_days_mem[_sc] = today_s
-                else:
-                    _sleep_inf.add((_sc, today_s))
-                    self._spawn_bg(_run_sleep_cycle(_sc, today_s))
+        # v9.6 Speed Engine: defer Daily Sleep Cycle to idle scheduler (never fight live turns for DB/LLM!)
+        # Shadow benchmark runs also stay 100% deterministic with zero surprise background consolidation storms.
+        if not str(trigger_reason or "").startswith("shadow_bench:"):
+            if hasattr(self, "_pending_sleep_chats"):
+                self._pending_sleep_chats.add(int(chat_id))
         # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
         forum_topics: list[dict[str, Any]] = []
         if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
@@ -3079,8 +3117,12 @@ class SlavikUserbot:
         grounding_retries = 0
 
         turn_t0 = time.monotonic()
+        pre_turn_db_ms = int((turn_t0 - _pre_t0) * 1000)
         tctx.turn_t0 = turn_t0
         tctx.max_turn_wall_sec = MAX_TURN_WALL_SEC
+        last_effort_chosen = str(effort or "low")
+        sandbox_boot_ms_total = 0
+        sender_pacing_ms = 0
         turn_tools = (
             TOOL_SCHEMAS
             if sandbox_allowed
@@ -3133,13 +3175,21 @@ class SlavikUserbot:
                                 + raw_c[-250:]
                             )
 
+                step_effort = choose_adaptive_reasoning_effort(
+                    effort,
+                    trigger_text,
+                    step=step,
+                    tool_names=tool_names,
+                    has_reply=bool(reply_to_id),
+                )
+                last_effort_chosen = step_effort
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
                     tools=None if last_step else turn_tools,
                     tool_choice="auto",
                     temperature=temp,
-                    reasoning_effort=effort,
+                    reasoning_effort=step_effort,
                     max_tokens=6144,
                     session_key=f"chat_{chat_id}",
                     allow_empty=tctx.ledger.has_user_facing_action(
@@ -3461,6 +3511,9 @@ class SlavikUserbot:
                     else:
                         seen_tool_sigs.add(tsig)
                     if fn == "python_repl":
+                        _sb_bms = int(getattr(self.sandbox, "_last_boot_ms", 0) or 0)
+                        if _sb_bms > 0 and sandbox_boot_ms_total == 0:
+                            sandbox_boot_ms_total = _sb_bms
                         py_code = str((item.get("parsed_args") or {}).get("code") or "")
                         if py_code.strip():
                             python_runs.append({
@@ -3719,7 +3772,28 @@ class SlavikUserbot:
             if chat_burst_cap > 0:
                 base_max_burst = min(base_max_burst, chat_burst_cap)
             eff_max_burst = 1 if is_tiny_reaction else base_max_burst
+            _send_t0 = time.monotonic()
+            _already_typed_ms = int(total_ms + total_tools_ms)
             try:
+                sent_receipts = await self.sender.send_burst(
+                    self.client,
+                    chat_id,
+                    final_text,
+                    reply_to=msg_id,
+                    burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
+                    max_burst=eff_max_burst,
+                    human_typos=bool(cur_chat.get("human_typos", 0)),
+                    quote_lookup=quote_lookup,
+                    chat_username=chat_un,
+                    auto_collapse=True,
+                    allow_tg_links=allow_links,
+                    thread_id=thread_id,
+                    return_receipts=True,
+                    valid_msg_ids=(valid_link_ids if cand_link_ids else None),
+                    already_typed_ms=_already_typed_ms,
+                )
+            except TypeError:
+                # Backwards-compat for unit-test monkeypatches of send_burst without already_typed_ms
                 sent_receipts = await self.sender.send_burst(
                     self.client,
                     chat_id,
@@ -3749,6 +3823,7 @@ class SlavikUserbot:
             except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                 err_txt = f"{type(ae).__name__}: {ae}"[:300]
                 await self._handle_chat_access_error(chat_id, str(cur_chat.get("title") or ""), ae)
+            sender_pacing_ms = int((time.monotonic() - _send_t0) * 1000)
             extra_out_n = len(sent_receipts) if tctx.sent_media_in_turn else max(0, len(sent_receipts) - 1)
             if extra_out_n > 0 and bool(cur_chat.get("strict_hard_limits")):
                 try:
@@ -3859,8 +3934,17 @@ class SlavikUserbot:
         reasoning_joined = "\n---\n".join(reasoning_parts)[:2000]
         effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:1200] if tctx.sent_texts_in_turn else "")
 
-        total_wall_ms = int((time.monotonic() - turn_t0) * 1000)
+        total_wall_ms = int((time.monotonic() - _pre_t0) * 1000)
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
+        turn_phases = {
+            "pre_turn_db_ms": max(0, pre_turn_db_ms - recall_ms_int),
+            "recall_ms": recall_ms_int,
+            "llm_ms": int(total_ms),
+            "tools_ms": int(total_tools_ms),
+            "sandbox_boot_ms": int(sandbox_boot_ms_total),
+            "sender_pacing_ms": int(sender_pacing_ms),
+            "effort": last_effort_chosen,
+        }
         bot_ver = get_bot_version()
         try:
             pcfg_turn = await self.db.get_pricing_config()
@@ -3929,6 +4013,7 @@ class SlavikUserbot:
                 "recall_ms": recall_ms_int,
                 "llm_ms": total_ms,
                 "tools_ms": total_tools_ms,
+                "phases": turn_phases,
                 "cost_usd": turn_cost_usd,
                 "cost_rub": turn_cost_rub,
                 "final_len": len(effective_final_preview),
@@ -3985,10 +4070,14 @@ class SlavikUserbot:
                 flags=turn_flags,
                 anomaly_score=turn_anomaly_score,
                 efficiency=turn_efficiency,
+                phases=turn_phases,
             )
             self._spawn_bg(self._maybe_notify_ai_reviewer())
         except Exception as e:
             log.debug("record_turn_trace skipped: %s", e)
+        finally:
+            self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
+            self._last_turn_activity_ts = time.monotonic()
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
         if not _is_silent_opt_out:

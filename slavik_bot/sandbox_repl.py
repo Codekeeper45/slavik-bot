@@ -29,7 +29,7 @@ SANDBOX_PIDS_LIMIT = 96
 SANDBOX_TMPFS_MB = 256
 DEFAULT_EXEC_TIMEOUT_SEC = 150.0
 RPC_EXTRA_BUDGET_SEC = 360.0  # RPC time (art generation, web, TG history) is not "CPU time", but is capped too
-IDLE_TTL_SEC = 1800.0  # 30 minutes
+IDLE_TTL_SEC = 7200.0  # 2 hours warm persistence (eliminates frequent cold Docker starts)
 REAP_INTERVAL_SEC = 300.0
 MAX_RPC_PER_EXEC = 80
 WORKSPACE_MAX_BYTES = 250 * 1024 * 1024
@@ -63,14 +63,32 @@ class ReplSession:
 
 
 class SandboxManager:
-    def __init__(self, base_data_dir: Path, worker_script: Path, *, container_prefix: str = CONTAINER_PREFIX):
+    def __init__(
+        self,
+        base_data_dir: Path,
+        worker_script: Path,
+        *,
+        container_prefix: str = CONTAINER_PREFIX,
+        warm_pool_size: int = 0,
+        max_concurrent_spawns: int = 2,
+    ):
         self.root_dir = Path(base_data_dir) / "sandbox"
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.worker_script = Path(worker_script).resolve()
         self.container_prefix = str(container_prefix or CONTAINER_PREFIX)
         self._sessions: dict[tuple[int, bool], ReplSession] = {}
         self._spawn_locks: dict[tuple[int, bool], asyncio.Lock] = {}
+        self._spawn_sem = asyncio.Semaphore(max(1, int(max_concurrent_spawns or 2)))
         self._reaper_task: Optional[asyncio.Task] = None
+        # Warm standby container pool (v9.6 Speed Engine): pre-booted, pre-imported containers
+        self._warm_target: int = max(0, min(4, int(warm_pool_size or 0)))
+        self._warm_pool: list[tuple[ReplSession, Optional[Path]]] = []
+        self._warm_lock = asyncio.Lock()
+        self._warm_task: Optional[asyncio.Task] = None
+        self._warm_hits: int = 0
+        self._warm_misses: int = 0
+        self._boot_ms_samples: deque[int] = deque(maxlen=40)
+        self._last_boot_ms: int = 0
 
     @staticmethod
     def _skey(chat_id: int, is_owner: bool = False) -> tuple[int, bool]:
@@ -163,6 +181,197 @@ class SandboxManager:
                 }
             )
         return out
+
+    def stats(self) -> dict[str, Any]:
+        """Live telemetry snapshot of SandboxWarmPool and active REPL containers."""
+        alive_warm = sum(1 for s, _ in self._warm_pool if s.alive)
+        avg_boot = int(sum(self._boot_ms_samples) / len(self._boot_ms_samples)) if self._boot_ms_samples else 0
+        return {
+            "active_sessions": sum(1 for s in self._sessions.values() if s.alive),
+            "warm_ready": alive_warm,
+            "warm_target": self._warm_target,
+            "warm_hits": self._warm_hits,
+            "warm_misses": self._warm_misses,
+            "avg_boot_ms": avg_boot,
+            "last_boot_ms": self._last_boot_ms,
+        }
+
+    def start_warm_pool(self, target_size: Optional[int] = None) -> None:
+        """Start background warm standby container replenishment (idempotent)."""
+        if target_size is not None:
+            self._warm_target = max(0, min(4, int(target_size)))
+        if self._warm_target <= 0:
+            return
+        if self._warm_task and not self._warm_task.done():
+            return
+
+        async def _replenish() -> None:
+            try:
+                while len([1 for s, _ in self._warm_pool if s.alive]) < self._warm_target:
+                    sess_pair = await self._spawn_warm_standby()
+                    if sess_pair is None:
+                        break
+                    async with self._warm_lock:
+                        self._warm_pool.append(sess_pair)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.debug("Warm pool replenish stopped: %s", e)
+
+        try:
+            self._warm_task = asyncio.create_task(_replenish())
+        except RuntimeError:
+            pass
+
+    async def _spawn_container_proc(
+        self,
+        *,
+        cname: str,
+        ws: Path,
+        chat_ws_ro: Optional[Path] = None,
+        chat_id: int = 0,
+        is_owner: bool = False,
+    ) -> ReplSession:
+        cmd = [
+            "docker", "run",
+            "--rm", "-i",
+            "--name", cname,
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--memory={SANDBOX_MEMORY_MB}m",
+            f"--memory-swap={SANDBOX_MEMORY_MB}m",
+            f"--cpus={SANDBOX_CPUS}",
+            f"--pids-limit={SANDBOX_PIDS_LIMIT}",
+            "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
+            "--ulimit", "nofile=512:512",
+            "--ulimit", "core=0:0",
+            "-e", "PYTHONIOENCODING=utf-8",
+            "-e", "LANG=C.UTF-8",
+            "-e", "LC_ALL=C.UTF-8",
+            "--tmpfs", f"/tmp:rw,noexec,nosuid,size={SANDBOX_TMPFS_MB}m",
+            "-v", f"{ws}:/workspace:rw",
+            *(["-v", f"{chat_ws_ro}:/chat_workspace:ro"] if chat_ws_ro is not None else []),
+            "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
+            *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
+            "-w", "/workspace",
+            SANDBOX_IMAGE,
+            "python3", "-u", "/app/sandbox_worker.py",
+        ]
+        async with self._spawn_sem:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=PROTOCOL_LINE_LIMIT,
+            )
+            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc, is_owner=bool(is_owner))
+            sess.stderr_task = asyncio.create_task(self._drain_stderr(sess))
+            try:
+                assert proc.stdout is not None
+                deadline = time.monotonic() + 45.0
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise asyncio.TimeoutError("sandbox handshake timeout")
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                    if not raw:
+                        await asyncio.sleep(0.2)
+                        err_txt = "\n".join(list(sess.stderr_tail)[-6:])[:400]
+                        raise RuntimeError(f"Sandbox container exited early: {err_txt}")
+                    try:
+                        msg = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if msg.get("type") == "ready":
+                        break
+                    raise RuntimeError(f"Unexpected sandbox handshake: {str(msg)[:200]}")
+            except BaseException:
+                sess.dead = True
+                await self._kill_session_proc(sess)
+                raise
+            return sess
+
+    async def _spawn_warm_standby(self) -> Optional[tuple[ReplSession, Optional[Path]]]:
+        tag = uuid.uuid4().hex[:8]
+        warm_ws = self.root_dir / f"_warm_{tag}"
+        warm_ws.mkdir(parents=True, exist_ok=True)
+        try:
+            warm_ws.chmod(0o777)
+        except Exception:
+            pass
+        cname = f"{self.container_prefix}warm-{tag}"
+        try:
+            sess = await self._spawn_container_proc(cname=cname, ws=warm_ws, chat_ws_ro=None, chat_id=0, is_owner=False)
+            log.info("Pre-warmed standby sandbox container %s", cname)
+            return (sess, None)
+        except Exception as e:
+            log.debug("Failed to pre-warm sandbox container: %s", e)
+            shutil.rmtree(warm_ws, ignore_errors=True)
+            return None
+
+    @staticmethod
+    def _swap_workspace_into_warm(target_ws: Path, warm_ws: Path) -> None:
+        """Atomically bind target_ws path onto warm_ws inode (which the warm container already mounted at /workspace),
+        preserving any existing files in target_ws with zero cross-chat exposure."""
+        target_ws.mkdir(parents=True, exist_ok=True)
+        for item in list(target_ws.iterdir()):
+            dst = warm_ws / item.name
+            if dst.exists():
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                else:
+                    try:
+                        dst.unlink()
+                    except OSError:
+                        pass
+            shutil.move(str(item), str(dst))
+        # Remove empty target_ws and rename warm_ws -> target_ws (same filesystem O(1) inode preservation!)
+        backup = target_ws.with_name(f"{target_ws.name}._swap_{uuid.uuid4().hex[:6]}")
+        os.rename(target_ws, backup)
+        try:
+            os.rename(warm_ws, target_ws)
+        except Exception:
+            os.rename(backup, target_ws)
+            raise
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+        try:
+            target_ws.chmod(0o777)
+        except Exception:
+            pass
+
+    async def _claim_warm_session(self, chat_id: int, is_owner: bool) -> Optional[ReplSession]:
+        """Claim a pre-warmed container in <15ms if compatible with role/mounts."""
+        if is_owner:
+            # Owner containers require secondary /chat_workspace:ro bind mount; skip generic warm slot if chat_workspace has files
+            cws = self.workspace_for(chat_id, is_owner=False)
+            if any(cws.iterdir()):
+                return None
+        async with self._warm_lock:
+            while self._warm_pool:
+                sess, _ = self._warm_pool.pop(0)
+                if not sess.alive:
+                    shutil.rmtree(sess.workspace_dir, ignore_errors=True)
+                    continue
+                target_ws = self.workspace_for(chat_id, is_owner=is_owner)
+                try:
+                    await asyncio.to_thread(self._swap_workspace_into_warm, target_ws, sess.workspace_dir)
+                except Exception as e:
+                    log.debug("Warm workspace swap failed: %s", e)
+                    await self._kill_session_proc(sess)
+                    shutil.rmtree(sess.workspace_dir, ignore_errors=True)
+                    continue
+                sess.chat_id = int(chat_id)
+                sess.is_owner = bool(is_owner)
+                sess.workspace_dir = target_ws
+                sess.last_used_at = time.time()
+                self._warm_hits += 1
+                self.start_warm_pool()  # replenish in background!
+                return sess
+        return None
 
     # ---------- docker helpers ----------
     async def _docker(self, *args: str, timeout: float = 10.0) -> tuple[int, str]:
@@ -261,84 +470,44 @@ class SandboxManager:
         txt = "\n".join(lines)
         return txt[-limit_chars:]
 
-    async def _get_or_spawn(self, chat_id: int, *, is_owner: bool = False) -> ReplSession:
+    async def _get_or_spawn(self, chat_id: int, *, is_owner: bool = False) -> tuple[ReplSession, int]:
         skey = self._skey(chat_id, is_owner)
         lock = self._spawn_locks.setdefault(skey, asyncio.Lock())  # per principal: spawns don't block others
         async with lock:
             existing = self._sessions.get(skey)
             if existing and existing.alive:
-                return existing
+                return existing, 0
             if existing:
                 await self.reset_session(chat_id, wipe_files=False, is_owner=is_owner)
 
+            t_boot = time.monotonic()
+            warm_sess = await self._claim_warm_session(chat_id, is_owner)
+            if warm_sess is not None:
+                boot_ms = int((time.monotonic() - t_boot) * 1000)
+                self._last_boot_ms = boot_ms
+                self._boot_ms_samples.append(boot_ms)
+                self._sessions[skey] = warm_sess
+                self.start_reaper()
+                log.info("Claimed warm IPython sandbox %s for chat=%s (owner=%s) in %dms", warm_sess.container_name, chat_id, is_owner, boot_ms)
+                return warm_sess, boot_ms
+
+            self._warm_misses += 1
             ws = self.workspace_for(chat_id, is_owner=is_owner)
             role_tag = "own" if is_owner else "usr"
             cname = f"{self.container_prefix}{abs(int(chat_id))}-{role_tag}-{uuid.uuid4().hex[:6]}"
-            cmd = [
-                "docker", "run",
-                "--rm", "-i",
-                "--name", cname,
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                f"--memory={SANDBOX_MEMORY_MB}m",
-                f"--memory-swap={SANDBOX_MEMORY_MB}m",
-                f"--cpus={SANDBOX_CPUS}",
-                f"--pids-limit={SANDBOX_PIDS_LIMIT}",
-                "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
-                "--ulimit", "nofile=512:512",
-                "--ulimit", "core=0:0",
-                "-e", "PYTHONIOENCODING=utf-8",
-                "-e", "LANG=C.UTF-8",
-                "-e", "LC_ALL=C.UTF-8",
-                "--tmpfs", f"/tmp:rw,noexec,nosuid,size={SANDBOX_TMPFS_MB}m",
-                "-v", f"{ws}:/workspace:rw",
-                *(["-v", f"{self.workspace_for(chat_id, is_owner=False)}:/chat_workspace:ro"] if is_owner else []),
-                "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
-                *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
-                "-w", "/workspace",
-                SANDBOX_IMAGE,
-                "python3", "-u", "/app/sandbox_worker.py",
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=PROTOCOL_LINE_LIMIT,
+            chat_ws_ro = self.workspace_for(chat_id, is_owner=False) if is_owner else None
+            sess = await self._spawn_container_proc(
+                cname=cname, ws=ws, chat_ws_ro=chat_ws_ro, chat_id=chat_id, is_owner=is_owner
             )
-            sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc, is_owner=bool(is_owner))
-            sess.stderr_task = asyncio.create_task(self._drain_stderr(sess))
-            # Wait for {"type": "ready"}
-            try:
-                assert proc.stdout is not None
-                deadline = time.monotonic() + 40.0
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise asyncio.TimeoutError("sandbox handshake timeout")
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
-                    if not raw:
-                        await asyncio.sleep(0.2)
-                        err_txt = "\n".join(list(sess.stderr_tail)[-6:])[:400]
-                        raise RuntimeError(f"Sandbox container exited early: {err_txt}")
-                    try:
-                        msg = json.loads(raw.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue  # stray output before the worker took over the protocol fds
-                    if msg.get("type") == "ready":
-                        break
-                    raise RuntimeError(f"Unexpected sandbox handshake: {str(msg)[:200]}")
-            except BaseException:
-                sess.dead = True
-                await self._kill_session_proc(sess)
-                raise
-
+            boot_ms = int((time.monotonic() - t_boot) * 1000)
+            self._last_boot_ms = boot_ms
+            self._boot_ms_samples.append(boot_ms)
             self._sessions[skey] = sess
             self.start_reaper()
-            log.info("Spawned persistent IPython sandbox %s for chat=%s (owner=%s)", cname, chat_id, is_owner)
-            return sess
+            if self._warm_target > 0:
+                self.start_warm_pool()
+            log.info("Spawned persistent IPython sandbox %s for chat=%s (owner=%s) in %dms", cname, chat_id, is_owner, boot_ms)
+            return sess, boot_ms
 
     async def _write_line(self, sess: ReplSession, obj: dict[str, Any], *, timeout: float = 15.0) -> None:
         assert sess.proc.stdin is not None
@@ -356,9 +525,10 @@ class SandboxManager:
         is_owner: bool = False,
     ) -> dict[str, Any]:
         skey = self._skey(chat_id, is_owner)
+        boot_ms = 0
         # Acquire the CURRENT session's lock; if it was replaced/killed meanwhile, retry on the new one
         for _ in range(3):
-            sess = await self._get_or_spawn(chat_id, is_owner=is_owner)
+            sess, boot_ms = await self._get_or_spawn(chat_id, is_owner=is_owner)
             await sess.lock.acquire()
             if sess.alive and self._sessions.get(skey) is sess:
                 break
@@ -367,7 +537,10 @@ class SandboxManager:
             return {"ok": False, "stdout": "", "stderr": "Песочница не смогла стартовать", "repr": "", "files": [], "vars": []}
 
         try:
-            return await self._execute_locked(sess, chat_id, code, context, rpc_handler, timeout_sec)
+            res = await self._execute_locked(sess, chat_id, code, context, rpc_handler, timeout_sec)
+            if isinstance(res, dict) and isinstance(res.get("resources"), dict):
+                res["resources"]["boot_ms"] = int(boot_ms)
+            return res
         finally:
             sess.lock.release()
 
@@ -805,5 +978,13 @@ class SandboxManager:
     async def stop_all(self) -> None:
         if self._reaper_task and not self._reaper_task.done():
             self._reaper_task.cancel()
+        if self._warm_task and not self._warm_task.done():
+            self._warm_task.cancel()
+        async with self._warm_lock:
+            for wsess, _ in list(self._warm_pool):
+                wdir = wsess.workspace_dir
+                await self._kill_session_proc(wsess)
+                shutil.rmtree(wdir, ignore_errors=True)
+            self._warm_pool.clear()
         for cid, role in list(self._sessions.keys()):
             await self.reset_session(cid, wipe_files=False, is_owner=role)

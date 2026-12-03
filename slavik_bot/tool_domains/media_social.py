@@ -1,0 +1,666 @@
+from __future__ import annotations
+
+from ._shared import *  # noqa: F401,F403
+
+
+class MediaSocialMixin:
+    async def _detect_media_meta(self, msg) -> tuple[str, str, str]:
+        """Return (media_kind, ext, mime_type) for a Telethon message."""
+        if isinstance(msg.media, MessageMediaPhoto):
+            return "photo", "jpg", "image/jpeg"
+        if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
+            doc = msg.media.document
+            mime = doc.mime_type or "application/octet-stream"
+            attrs = doc.attributes or []
+            if any(isinstance(a, DocumentAttributeSticker) for a in attrs):
+                ext = "webp" if "webp" in mime else ("tgs" if "tgsticker" in mime else "webm")
+                return "sticker", ext, mime
+            if any(isinstance(a, DocumentAttributeAnimated) for a in attrs) or mime == "image/gif":
+                ext = "mp4" if "mp4" in mime else "gif"
+                return "gif", ext, mime
+            if any(isinstance(a, DocumentAttributeVideo) for a in attrs) or mime.startswith("video/"):
+                return "video", "mp4", mime
+            if any(isinstance(a, DocumentAttributeAudio) for a in attrs) or mime.startswith("audio/"):
+                ext = "ogg" if "ogg" in mime else "mp3"
+                return "voice", ext, mime
+            if mime.startswith("image/"):
+                ext = "png" if "png" in mime else ("webp" if "webp" in mime else "jpg")
+                return "photo", ext, mime
+            fname_attr = next((a for a in attrs if isinstance(a, DocumentAttributeFilename)), None)
+            ext = Path(fname_attr.file_name).suffix.lstrip(".") if fname_attr and fname_attr.file_name else "bin"
+            return "document", ext or "bin", mime
+        return "document", "bin", "application/octet-stream"
+
+    async def _do_save_media(
+        self, source: int | str, title: str, tags: str = "", note: str = ""
+    ) -> dict[str, Any]:
+        uid_hex = uuid.uuid4().hex[:10]
+        src_msg_id = 0
+        vision_desc = ""
+
+        if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
+            src_msg_id = int(source)
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=src_msg_id)
+            if not msg or not msg.media:
+                raise ValueError(f"В сообщении #{src_msg_id} нет медиа")
+            kind, ext, mime = await self._detect_media_meta(msg)
+            f_sz = _msg_file_size(msg)
+            if f_sz > MAX_FILE_BYTES:
+                raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")
+            await self._check_vault_quota(f_sz)
+            ext = _safe_fname(ext, "bin")[:8]
+            dest = self.vault_dir / f"mv_{self.ctx.chat_id}_{src_msg_id}_{uid_hex}.{ext}"
+            saved_p = await self.ctx.client.download_media(msg, file=str(dest))
+            if not saved_p or not Path(saved_p).is_file():
+                raise RuntimeError("Не удалось скачать медиа из Telegram")
+            dest = Path(saved_p)
+            if dest.stat().st_size > MAX_FILE_BYTES:
+                dest.unlink(missing_ok=True)
+                raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")
+            try:
+                await self._check_vault_quota(dest.stat().st_size)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
+
+            # Vision auto-description for images/stickers/video thumbnails
+            try:
+                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
+                    "aux_model", self.ctx.settings.default_aux_model
+                )
+                if kind in ("photo", "sticker") and mime in ("image/jpeg", "image/png", "image/webp"):
+                    vision_desc = await self.ctx.llm.vision_describe(
+                        dest.read_bytes(), mime_type=mime,
+                        prompt="Кратко (1-2 предложения) опиши что на картинке/меме и какая эмоция.",
+                        model=vis_mdl,
+                    )
+                elif kind in ("gif", "video"):
+                    pre_vid = dest.read_bytes() if dest.exists() and dest.stat().st_size <= 16_000_000 else None
+                    thumb, t_mime = await download_best_visual(
+                        self.ctx.client, msg, max_bytes=16_000_000, preloaded_video=pre_vid
+                    )
+                    if thumb:
+                        vision_desc = await self.ctx.llm.vision_describe(
+                            thumb, mime_type=t_mime or "image/png",
+                            prompt="Кратко (1 предложение) опиши этот кадр из гифки/видео.",
+                            model=vis_mdl,
+                        )
+            except Exception as e:
+                log.debug("save_media vision description skipped: %s", e)
+        else:
+            src_fp, data = self._read_ws_file(str(source))
+            await self._check_vault_quota(len(data))
+            ext = _safe_fname(src_fp.suffix.lstrip(".").lower(), "bin")[:8]
+            kind = "photo" if ext in ("jpg", "jpeg", "png", "webp") else ("gif" if ext == "gif" else ("video" if ext in ("mp4", "webm") else ("voice" if ext in ("ogg", "mp3") else "document")))
+            mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif", "mp4": "video/mp4", "ogg": "audio/ogg"}.get(ext, "application/octet-stream")
+            dest = self.vault_dir / f"mv_{self.ctx.chat_id}_ws_{uid_hex}.{ext}"
+            dest.write_bytes(data)
+
+        try:
+            mid = await self.ctx.db.save_media_item(
+                chat_id=self.ctx.chat_id,
+                source_msg_id=src_msg_id,
+                media_kind=kind,
+                title=title.strip()[:120] or f"Медиа #{src_msg_id}",
+                tags=tags.strip()[:200],
+                note=note.strip()[:300],
+                vision_desc=(vision_desc or "")[:300],
+                file_path=str(dest),
+                mime_type=mime,
+                added_by=self.ctx.sender_id,
+            )
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        return {"ok": True, "media_id": mid, "kind": kind, "title": title, "vision_desc": vision_desc}
+
+    _UNSET = object()
+
+    async def _record_bot_media(
+        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Any = _UNSET
+    ) -> None:
+        if not sent_id:
+            return
+        try:
+            sid_i = int(sent_id)
+            if sid_i > 0 and sid_i not in self.ctx.sent_msg_ids_in_turn:
+                self.ctx.sent_msg_ids_in_turn.append(sid_i)
+        except Exception:
+            pass
+        try:
+            me = await self.ctx.client.get_me()
+            me_id = me.id if me else 0
+            me_un = (getattr(me, "username", "") or "") if me else ""
+            resolved_reply = self.ctx.msg_id if reply_to is self._UNSET else (int(reply_to) if reply_to else None)
+            tid = int(self.ctx.thread_id or 0)
+            cap_clean = (caption or "").strip()
+            md_clean = (media_desc or "")[:360]
+            await self.ctx.db.save_message(
+                chat_id=self.ctx.chat_id,
+                msg_id=int(sent_id),
+                sender_id=me_id,
+                sender_name=self.ctx.settings.bot_name,
+                sender_username=me_un,
+                reply_to_msg_id=resolved_reply,
+                text=cap_clean,
+                media_type=media_type,
+                media_desc=md_clean,
+                is_bot=True,
+                max_keep=self.ctx.settings.max_stored_msgs_per_chat,
+                thread_id=tid,
+            )
+            if self.ctx.vec_mem is not None and (cap_clean or md_clean):
+                async def _idx_bot_media() -> None:
+                    try:
+                        await self.ctx.vec_mem.index_single_message(
+                            chat_id=self.ctx.chat_id,
+                            msg_id=int(sent_id),
+                            author=self.ctx.settings.bot_name,
+                            text=cap_clean,
+                            media_desc=md_clean,
+                            thread_id=tid,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    asyncio.create_task(_idx_bot_media())
+                except RuntimeError:
+                    pass
+        except Exception as e:
+            log.debug("Failed to record bot media #%s: %s", sent_id, e)
+
+    async def _do_reply_to_message(
+        self,
+        *,
+        message_id: Any = None,
+        target_user: str = "",
+        text: str = "",
+        quote_text: str = "",
+    ) -> dict[str, Any]:
+        """Send a reply DIRECTLY targeting another message (#msg_id, 'replied', or latest msg of target_user/admin).
+        Strictly blocks replying to Slavik's own bot message and supports anonymous/channel chat admins."""
+        c = self.ctx
+        txt = str(text or "").strip()[:3800]
+        if not txt:
+            raise ValueError("Пустой текст для реплая")
+
+        me_id = 0
+        if c.client is not None:
+            try:
+                me_obj = await c.client.get_me()
+                me_id = int(me_obj.id) if me_obj else 0
+            except Exception:
+                me_id = 0
+
+        async def _is_bot_msg(mid_chk: int) -> bool:
+            if mid_chk <= 0:
+                return False
+            is_own_fn = getattr(c.sender, "is_own_message", None)
+            if callable(is_own_fn) and is_own_fn(c.chat_id, mid_chk):
+                return True
+            row_chk = await c.db.get_message_by_id(c.chat_id, mid_chk)
+            if row_chk is not None:
+                if row_chk.get("is_bot"):
+                    return True
+                if me_id and int(row_chk.get("sender_id") or 0) == me_id:
+                    return True
+                return False
+            if c.client is not None:
+                try:
+                    tm_c = await c.client.get_messages(c.chat_id, ids=mid_chk)
+                    if tm_c and me_id and int(getattr(tm_c, "sender_id", 0) or 0) == me_id:
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        target_id = 0
+        raw_mid = str(message_id or "").strip().lstrip("#").lower()
+        if raw_mid.isdigit() and int(raw_mid) > 0:
+            target_id = int(raw_mid)
+        elif raw_mid in ("replied", "reply", "parent", "реплай", "") and not (target_user or "").strip():
+            # Check what the requester replied to!
+            cur = await c.client.get_messages(c.chat_id, ids=c.msg_id) if c.client else None
+            if cur and getattr(cur, "reply_to", None) and cur.reply_to.reply_to_msg_id:
+                target_id = int(cur.reply_to.reply_to_msg_id)
+            else:
+                row_cur = await c.db.get_message_by_id(c.chat_id, c.msg_id)
+                if row_cur and row_cur.get("reply_to_msg_id"):
+                    target_id = int(row_cur["reply_to_msg_id"])
+
+        # Fallback: find latest message by target_user (including 'админ' / anonymous chat admin / linked channel!)
+        if not target_id and (target_user or "").strip():
+            tu = target_user.strip()
+            tu_low = tu.lower()
+            is_admin_req = bool(
+                re.search(
+                    r"^(?:админ\w*|admin\w*|модер\w*|владелец\s+чат\w*|создател\w*\s+чат\w*|канал\w*|чат\s+админ\w*)$",
+                    tu_low,
+                )
+            )
+            recent = await c.db.get_recent_messages(c.chat_id, limit=160)
+            if is_admin_req:
+                admin_ids: set[int] = set()
+                try:
+                    adms = await self._do_chat_members(admins_only=True, limit=30)
+                    for a in adms:
+                        uid_a = int(a.get("user_id") or 0)
+                        if uid_a and uid_a != me_id and not a.get("is_bot"):
+                            admin_ids.add(uid_a)
+                except Exception:
+                    pass
+                # Prefer non-requester admin / anonymous admin (sender_id <= 0) / channel post in recent DB!
+                for m_r in reversed(recent):
+                    if m_r.get("is_bot"):
+                        continue
+                    sid_r = int(m_r.get("sender_id") or 0)
+                    sn_low = str(m_r.get("sender_name") or "").lower()
+                    if sid_r <= 0 or "админ" in sn_low or "канал" in sn_low or (sid_r in admin_ids and sid_r != c.sender_id):
+                        target_id = int(m_r["msg_id"])
+                        break
+                if not target_id and admin_ids:
+                    for m_r in reversed(recent):
+                        if not m_r.get("is_bot") and int(m_r.get("sender_id") or 0) in admin_ids:
+                            target_id = int(m_r["msg_id"])
+                            break
+                if not target_id and c.client:
+                    try:
+                        live_rows, _ = await self._fetch_tg_history(period="recent", limit=80, parallel=False)
+                        for lr in reversed(live_rows):
+                            if lr.get("is_bot"):
+                                continue
+                            sid_l = int(lr.get("sender_id") or 0)
+                            sn_l = str(lr.get("sender_name") or "").lower()
+                            if sid_l <= 0 or "админ" in sn_l or "канал" in sn_l or (sid_l in admin_ids and sid_l != c.sender_id):
+                                target_id = int(lr["msg_id"])
+                                break
+                    except Exception:
+                        pass
+            else:
+                for m_r in reversed(recent):
+                    if m_r.get("is_bot"):
+                        continue
+                    if name_match_score(tu, m_r.get("sender_name") or "", m_r.get("sender_username") or "") >= 0.72:
+                        target_id = int(m_r["msg_id"])
+                        break
+                if not target_id:
+                    hits = await self._do_chat_search(sender=tu, limit=5)
+                    if hits:
+                        target_id = int(hits[-1]["msg_id"])
+
+        # Hard guard: NEVER reply to Slavik's OWN message!
+        if target_id and await _is_bot_msg(target_id):
+            recent_cands = await c.db.get_recent_messages(c.chat_id, limit=40)
+            cand_lines = []
+            for mr in reversed(recent_cands):
+                if mr.get("is_bot") or int(mr.get("msg_id") or 0) == int(c.msg_id):
+                    continue
+                sid_c = int(mr.get("sender_id") or 0)
+                sn_c = "Админ чата [анонимный]" if sid_c == 0 else (mr.get("sender_name") or str(sid_c))
+                cand_lines.append(f"#{mr['msg_id']} от {sn_c}: {(mr.get('text') or '[медиа]')[:60]}")
+                if len(cand_lines) >= 5:
+                    break
+            hint = (" Недавние сообщения других участников/админов:\n" + "\n".join(cand_lines)) if cand_lines else ""
+            return {
+                "ok": False,
+                "error": (
+                    f"ОТКАЗ: сообщение #{target_id} принадлежит тебе самому (Славику) — нельзя реплаить на самого себя! "
+                    "Выбери #msg_id нужного участника или вызови reply_to_message(target_user='админ', text=...). "
+                    + hint
+                ),
+            }
+
+        if c.reply_calls_in_turn >= 3:
+            return {
+                "ok": False,
+                "error": "СТОП: лимит точечных реплаев за один ход (3) исчерпан — не засыпай чат серией реплаев, объедини оставшееся в один итоговый ответ!",
+            }
+
+        if not target_id:
+            return {
+                "ok": False,
+                "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search (или передай target_user='админ').",
+            }
+
+        # Hard guard: NEVER use reply_to_message just to answer the current trigger message (final_answer already replies to it!)
+        if int(target_id) == int(c.msg_id) and not str(quote_text or "").strip():
+            return {
+                "ok": False,
+                "error": (
+                    f"ОТКАЗ: сообщение #{target_id} — это и есть текущий триггер! Твой обычный финальный ответ и так автоматически уйдёт реплаем на #{target_id}. "
+                    "НЕ вызывай reply_to_message для ответа текущему отправителю — просто напиши свой ответ обычным текстом!"
+                ),
+            }
+
+        self._consume_media_send()
+        # Strip any accidental [reply #id] tags inside text so raw tags NEVER leak into Telegram!
+        txt = re.sub(r"\[\s*reply\s*#?\s*\d+\s*\]\s*", "", txt, flags=re.I).strip()
+        qt = str(quote_text or "").strip()[:240]
+        if qt:
+            # Strip inline [quote: ...] from txt so we never double-wrap quote tags
+            txt = strip_quote_tags(txt)
+            payload = f"[quote #{target_id}: {qt}] {txt}"
+        else:
+            payload = txt
+        if not strip_quote_tags(payload):
+            return {"ok": False, "error": "После очистки служебных тегов текст ответа оказался пустым."}
+        tgt_txt = ""
+        tgt_row = await c.db.get_message_by_id(c.chat_id, target_id)
+        if tgt_row and tgt_row.get("text"):
+            tgt_txt = str(tgt_row["text"])
+        else:
+            try:
+                tm = await c.client.get_messages(c.chat_id, ids=target_id)
+                if tm:
+                    tgt_txt = tm.raw_text or ""
+            except Exception:
+                pass
+        ql = {target_id: tgt_txt} if tgt_txt else {}
+        chat_bcap = int(c.chat.get("max_burst_override") or 0)
+        rep_max_burst = 1 if chat_bcap == 1 else (min(2, chat_bcap) if chat_bcap > 0 else 2)
+        already_rep = bool(c.replied_in_turn)
+        partial_err: Optional[Exception] = None
+        try:
+            receipts = await c.sender.send_burst(
+                c.client,
+                c.chat_id,
+                payload,
+                reply_to=target_id,
+                burst_enabled=("||" in txt and rep_max_burst > 1),
+                max_burst=rep_max_burst,
+                quote_lookup=ql,
+                chat_username=str(c.chat.get("username") or ""),
+                auto_collapse=True,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
+                return_receipts=True,
+            )
+        except PartialSendError as pse:
+            receipts = list(pse.receipts or [])
+            partial_err = pse.cause
+        norm_rc = [
+            rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": target_id}
+            for rc in (receipts or [])
+        ]
+        sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+        delivered_texts: list[str] = []
+        for rc in norm_rc:
+            rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+            if rc_txt:
+                delivered_texts.append(rc_txt)
+            await self._record_bot_media(
+                int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
+            )
+        if sent_ids:
+            c.reply_calls_in_turn += 1
+            extra_cnt = len(sent_ids) if already_rep else max(0, len(sent_ids) - 1)
+            if extra_cnt > 0 and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
+                try:
+                    await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=extra_cnt)
+                except Exception:
+                    pass
+            c.sent_media_in_turn = True
+            c.replied_in_turn = True
+            if target_id == c.msg_id:
+                c.replied_to_trigger_in_turn = True
+            else:
+                c.replied_to_other_in_turn = True
+            c.sent_texts_in_turn.append(" ".join(delivered_texts) if delivered_texts else strip_quote_tags(txt))
+        if partial_err is not None:
+            return {
+                "ok": False,
+                "partial": True,
+                "replied_to_msg_id": target_id,
+                "sent_msg_ids": sent_ids,
+                "error": (
+                    f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено в чат (#{sent_ids}) — "
+                    f"НЕ повторяй уже отправленную часть! Причина обрыва: {type(partial_err).__name__}: {str(partial_err)[:140]}"
+                ),
+            }
+        return {
+            "ok": bool(sent_ids),
+            "replied_to_msg_id": target_id,
+            "sent_msg_ids": sent_ids,
+            "note": (
+                f"Ответ УЖЕ отправлен ПРЯМЫМ реплаем на сообщение #{target_id}! "
+                "НЕ дублируй текст и НЕ пиши роботский отчёт вроде «Ответ отправлен реплаем» — "
+                "верни пустой ответ (или, если просил другой человек, можешь коротко черкнуть ему живое «(готово)»)."
+            ),
+        }
+
+    async def _do_send_saved_media(self, media_id: int, caption: str = "") -> dict[str, Any]:
+        item = await self._get_visible_media(int(media_id))
+        if not item:
+            return {"ok": False, "error": f"Медиа #{media_id} не найдено в сейфе этого чата"}
+        fp = Path(item["file_path"])
+        if not fp.is_file():
+            return {"ok": False, "error": "Файл на диске отсутствует"}
+        kind = item.get("media_kind") or "document"
+        mime = (item.get("mime_type") or "").lower()
+        if (kind in ("photo", "sticker", "gif", "video") or mime.startswith(("image/", "video/"))) and not self.ctx.chat.get("allow_nsfw", 0):
+            await self._assert_media_safe(fp.read_bytes(), mime=mime, label=f"saved #{media_id}")
+        self._consume_media_send()
+        action = "record-audio" if kind == "voice" else ("video" if kind in ("video", "gif") else "photo")
+        sent_id = await self.ctx.sender.send_file_safe(
+            self.ctx.client,
+            self.ctx.chat_id,
+            str(fp),
+            caption=(caption.strip() or None),
+            reply_to=self.ctx.msg_id,
+            voice_note=(kind == "voice"),
+            action=action,
+            allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+            thread_id=self.ctx.thread_id,
+        )
+        await self.ctx.db.bump_media_use(int(media_id))
+        await self._record_bot_media(sent_id, kind, f"Из медиа-сейфа #{media_id}: {item.get('title', '')}", caption=caption)
+        self.ctx.sent_media_in_turn = True
+        return {"ok": True, "sent_msg_id": sent_id, "title": item["title"]}
+
+    async def _do_video_to_meme(
+        self,
+        *,
+        message_id: int = 0,
+        output_format: str = "gif",
+        subtitle_text: str = "auto",
+        top_text: str = "",
+        start_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        add_to_pack: bool = True,
+        emoji: str = "😂",
+        circle_mask: Optional[bool] = None,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Turn a Telegram circle (video_note), video, or GIF into a subtitled animated GIF or WEBM video sticker."""
+        c = self.ctx
+        fmt = (output_format or "gif").strip().lower()
+        if fmt not in ("gif", "video_sticker"):
+            fmt = "video_sticker" if "stick" in fmt or "стик" in fmt or "webm" in fmt else "gif"
+
+        mid = int(message_id or 0) or int(c.reply_to_id or 0)
+        if not mid:
+            recent_m = await c.db.get_recent_messages(c.chat_id, limit=30, thread_id=(c.thread_id or None))
+            for rm in reversed(recent_m):
+                mt = str(rm.get("media_type") or "").lower()
+                if mt in ("кружок", "видео", "гифка", "video_note", "video", "gif"):
+                    mid = int(rm["msg_id"])
+                    break
+        if not mid:
+            return {"ok": False, "error": "Не нашёл кружок или видео в чате — ответь реплаем на нужный кружок/видео или укажи #message_id."}
+
+        m = await c.client.get_messages(c.chat_id, ids=mid)
+        if not m or not getattr(m, "media", None):
+            return {"ok": False, "error": f"В сообщении #{mid} нет видео/кружка."}
+        is_vnote = bool(getattr(m, "video_note", None))
+        doc = getattr(getattr(m, "media", None), "document", None)
+        mime_src = (getattr(doc, "mime_type", None) or "").lower() if doc else ""
+        if not is_vnote and not getattr(m, "video", None) and not getattr(m, "gif", None) and not mime_src.startswith("video/") and mime_src != "image/gif":
+            return {"ok": False, "error": f"Сообщение #{mid} — не видео и не кружок (mime={mime_src or 'unknown'})."}
+
+        raw_vid = await self._download_msg_media(m, max_bytes=18_000_000, thumb=False)
+        if not raw_vid:
+            return {"ok": False, "error": f"Не удалось скачать видео из #{mid}."}
+
+        # Resolve subtitles: explicit text vs 'none' vs 'auto' (DB cached transcript or fresh clip STT!)
+        sub_raw = (subtitle_text if subtitle_text is not None else "auto").strip()
+        resolved_sub = ""
+        sub_source = "none"
+        if sub_raw.lower() in ("none", "нет", "без текста", "-"):
+            resolved_sub = ""
+        elif sub_raw and sub_raw.lower() != "auto":
+            resolved_sub = clean_subtitle_text(sub_raw)
+            sub_source = "custom"
+        else:
+            # 1) Check cached auto-transcription in DB when starting from beginning
+            db_msg = await c.db.get_message_by_id(c.chat_id, mid)
+            cached_desc = str((db_msg or {}).get("media_desc") or "")
+            if float(start_sec or 0.0) <= 0.1 and "расшифровка" in cached_desc.lower():
+                resolved_sub = clean_subtitle_text(cached_desc)
+                if resolved_sub:
+                    sub_source = "db_transcript"
+            # 2) Otherwise extract OGG audio from the clip window and transcribe via STT!
+            if not resolved_sub:
+                try:
+                    clip_dur = float(duration_sec or 0.0)
+                    if clip_dur <= 0:
+                        clip_dur = 6.0 if fmt == "video_sticker" else 10.0
+                    ogg = await extract_clip_audio_ogg(raw_vid, start_sec=float(start_sec or 0.0), duration_sec=clip_dur)
+                    if ogg:
+                        aud_mdl = c.chat.get("audio_model_override") or c.settings.default_audio_model
+                        tr = (await c.llm.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_mdl) or "").strip()
+                        resolved_sub = clean_subtitle_text(tr)
+                        if resolved_sub:
+                            sub_source = "stt"
+                except Exception as stt_e:
+                    log.warning("video_to_meme STT skipped msg=#%s: %s", mid, stt_e)
+
+        eff_circle = bool(is_vnote) if circle_mask is None else bool(circle_mask)
+        if fmt == "video_sticker":
+            built = await build_subtitled_video_sticker(
+                raw_vid,
+                subtitle_text=resolved_sub,
+                top_text=top_text,
+                start_sec=float(start_sec or 0.0),
+                duration_sec=float(duration_sec or 0.0),
+                circle_mask=eff_circle,
+            )
+            out_bytes = built["bytes"]
+            # Always safety-check before public sticker pack or non-NSFW chat
+            if add_to_pack or not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(out_bytes, mime="video/webm", label=f"vsticker_{mid}")
+
+            em = (emoji or "😂").strip()[:8] or "😂"
+            desc = (resolved_sub or top_text or f"Видео-стикер из #{mid}")[:160]
+            pack_info: Optional[dict[str, Any]] = None
+            pack_err = ""
+            if add_to_pack and c.sticker_pack is not None:
+                try:
+                    pack_info = await c.sticker_pack.add_video_sticker(
+                        c.client, out_bytes, emoji=em, description=desc,
+                    )
+                except Exception as pe:
+                    pack_err = public_error(pe)
+                    log.warning("add_video_sticker failed msg=#%s: %s", mid, pe)
+
+            self._consume_media_send()
+            if pack_info and pack_info.get("input_doc") is not None:
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, pack_info["input_doc"],
+                    reply_to=c.msg_id, action="typing", thread_id=c.thread_id,
+                )
+                await self._record_bot_media(sent_id, "sticker", f"Видео-стикер из #{mid}: {desc}")
+                c.sent_media_in_turn = True
+                emit_event(
+                    "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+                    turn_id=c.turn_id, ok=True,
+                    data={"format": "video_sticker", "in_pack": True, "pack": pack_info["pack_short"], "size": built["size_bytes"], "sub_src": sub_source},
+                )
+                return {
+                    "ok": True,
+                    "format": "video_sticker",
+                    "sent_msg_id": sent_id,
+                    "subtitle": resolved_sub,
+                    "subtitle_source": sub_source,
+                    "duration": built["duration"],
+                    "size_kb": round(built["size_bytes"] / 1024.0, 1),
+                    "in_pack": True,
+                    "pack_title": pack_info["pack_title"],
+                    "pack_url": pack_info["pack_url"],
+                    "pack_count": pack_info["count"],
+                }
+
+            # Fallback: send standalone .webm video sticker directly (never claim it's in the pack!)
+            bio = io.BytesIO(out_bytes)
+            bio.name = "sticker.webm"
+            attrs = [
+                DocumentAttributeVideo(
+                    duration=max(1, int(round(built["duration"]))),
+                    w=int(built["width"]),
+                    h=int(built["height"]),
+                    supports_streaming=False,
+                ),
+                DocumentAttributeSticker(alt=em, stickerset=InputStickerSetEmpty()),
+                DocumentAttributeFilename(file_name="sticker.webm"),
+            ]
+            sent_id = await c.sender.send_file_safe(
+                c.client, c.chat_id, bio,
+                reply_to=c.msg_id, action="typing", attributes=attrs, thread_id=c.thread_id,
+            )
+            await self._record_bot_media(sent_id, "sticker", f"Видео-стикер (без пака) из #{mid}: {desc}")
+            c.sent_media_in_turn = True
+            emit_event(
+                "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+                turn_id=c.turn_id, ok=True,
+                data={"format": "video_sticker", "in_pack": False, "pack_err": pack_err[:120], "size": built["size_bytes"], "sub_src": sub_source},
+            )
+            return {
+                "ok": True,
+                "format": "video_sticker",
+                "sent_msg_id": sent_id,
+                "subtitle": resolved_sub,
+                "subtitle_source": sub_source,
+                "duration": built["duration"],
+                "size_kb": round(built["size_bytes"] / 1024.0, 1),
+                "in_pack": False,
+                "pack_note": (f"Отправил отдельным видео-стикером (в пак залить не вышло: {pack_err})" if pack_err else "Отправил отдельным видео-стикером (без добавления в пак)."),
+            }
+
+        # GIF meme output
+        built = await build_subtitled_gif(
+            raw_vid,
+            subtitle_text=resolved_sub,
+            top_text=top_text,
+            start_sec=float(start_sec or 0.0),
+            duration_sec=float(duration_sec or 5.5),
+            circle_safe=eff_circle,
+        )
+        out_bytes = built["bytes"]
+        if not c.chat.get("allow_nsfw", 0):
+            await self._assert_media_safe(out_bytes, mime="image/gif", label=f"vgif_{mid}")
+        self._consume_media_send()
+        bio = io.BytesIO(out_bytes)
+        bio.name = "meme.gif"
+        cap_txt = (caption or "").strip() or None
+        sent_id = await c.sender.send_file_safe(
+            c.client, c.chat_id, bio,
+            caption=cap_txt, reply_to=c.msg_id, action="video",
+            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)), thread_id=c.thread_id,
+        )
+        await self._record_bot_media(sent_id, "gif", f"GIF с субтитрами из #{mid}: {resolved_sub or top_text}", caption=(cap_txt or ""))
+        c.sent_media_in_turn = True
+        emit_event(
+            "video_to_meme", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid,
+            turn_id=c.turn_id, ok=True,
+            data={"format": "gif", "size": built["size_bytes"], "duration": built["duration"], "sub_src": sub_source},
+        )
+        return {
+            "ok": True,
+            "format": "gif",
+            "sent_msg_id": sent_id,
+            "subtitle": resolved_sub,
+            "subtitle_source": sub_source,
+            "duration": built["duration"],
+            "size_kb": round(built["size_bytes"] / 1024.0, 1),
+        }
+
+    # ---------- Host-Side RPC Handler for Persistent IPython Sandbox ----------
