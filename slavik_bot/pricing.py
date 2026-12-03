@@ -170,6 +170,8 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "image_safety"
     if "scout" in sk or "search_fallback" in sk:
         return "chunk_scout"
+    if "style_coach" in sk:
+        return "style_coach"
     if "decision" in sk or "context_ai" in sk:
         return "decision_1"
     if "embed" in sk:

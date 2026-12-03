@@ -572,6 +572,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "allow_context_ai", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "context_reply_threshold", "REAL NOT NULL DEFAULT 0.68"),
     ("chats", "context_reply_cooldown_sec", "INTEGER NOT NULL DEFAULT 25"),
+    ("chats", "context_ai_condition", "TEXT NOT NULL DEFAULT ''"),
     ("turn_traces", "turn_id", "TEXT NOT NULL DEFAULT ''"),
     ("turn_traces", "trigger_kind", "TEXT NOT NULL DEFAULT 'direct'"),
     ("turn_traces", "trigger_text", "TEXT NOT NULL DEFAULT ''"),
@@ -830,6 +831,7 @@ class Database:
             # v7.0+ per-chat combinable reply triggers (mentions + random % + context_ai via Gemini Decision-1)
             "reply_mode", "allow_mentions", "allow_context_ai",
             "context_reply_threshold", "context_reply_cooldown_sec",
+            "context_ai_condition",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not await self.get_chat(chat_id):

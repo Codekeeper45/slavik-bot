@@ -62,6 +62,13 @@ from .pricing import estimate_usage_cost, evaluate_turn_anomalies, normalize_too
 from .fish_voice import FishVoiceCatalog
 from .games import ChatGameManager
 from .llm import LLMClient, choose_adaptive_reasoning_effort
+from .style_coach import (
+    DEFAULT_CONTEXT_AI_CONDITION,
+    DEFAULT_STYLE_COACH_INTENSITY,
+    DEFAULT_STYLE_COACH_MODEL,
+    format_style_coach_tail_block,
+    generate_style_coach_hint,
+)
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines, name_match_score, normalize_owner_name
 from .memory_engine import MemoryEngine
@@ -1694,27 +1701,48 @@ class SlavikUserbot:
                 f"Последние реплики:\n" + ("\n".join(lines[-9:]) if lines else "(тихо)") + "\n\n"
                 f"[НОВОЕ СООБЩЕНИЕ] {sender_name}: {latest_body}"
             )
-            q_map = {
-                "should_reply": {
-                    "type": "noul",
-                    "instructions": (
-                        "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте содержательный повод живому участнику Славику "
-                        "вклиниться прямо сейчас и принести в разговор что-то НОВОЕ (факт, аргумент, мнение, поворот темы)?"
-                    ),
-                    "criteria": {
-                        "true": (
-                            "Новое сообщение поднимает предметную тему, спор, открытый вопрос в чат, новость или "
-                            "продолжает недавний диалог со Славиком — и Славик может реально дополнить беседу новой мыслью, "
-                            "фактом, контраргументом или неожиданным углом."
+            custom_cond = str(chat.get("context_ai_condition") or "").strip()[:1200]
+            use_custom_cond = bool(custom_cond and custom_cond != DEFAULT_CONTEXT_AI_CONDITION.strip())
+            if use_custom_cond:
+                q_map = {
+                    "should_reply": {
+                        "type": "noul",
+                        "instructions": (
+                            "Оцени по условию владельца чата ниже, должен ли живой участник Славик "
+                            "вмешаться в беседу прямо сейчас на [НОВОЕ СООБЩЕНИЕ]:\n"
+                            f"{custom_cond}"
                         ),
-                        "false": (
-                            "Участники общаются строго 1-на-1 между собой, кидают односложную реакцию / короткий коммент "
-                            "под мемом или видео без темы для развития, Славик только что говорил или единственное, что тут "
-                            "можно сделать — поддакнуть и пересказать чужую фразу другими словами."
-                        ),
-                    },
+                        "criteria": {
+                            "true": f"Ситуация в чате и [НОВОЕ СООБЩЕНИЕ] соответствует условию вмешательства: {custom_cond[:600]}",
+                            "false": (
+                                "Условие вмешательства владельца не выполнено, реплика не требует участия Славика "
+                                "или беседа идёт строго мимо заданного правила."
+                            ),
+                        },
+                    }
                 }
-            }
+            else:
+                q_map = {
+                    "should_reply": {
+                        "type": "noul",
+                        "instructions": (
+                            "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте содержательный повод живому участнику Славику "
+                            "вклиниться прямо сейчас и принести в разговор что-то НОВОЕ (факт, аргумент, мнение, поворот темы)?"
+                        ),
+                        "criteria": {
+                            "true": (
+                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос в чат, новость или "
+                                "продолжает недавний диалог со Славиком — и Славик может реально дополнить беседу новой мыслью, "
+                                "фактом, контраргументом или неожиданным углом."
+                            ),
+                            "false": (
+                                "Участники общаются строго 1-на-1 между собой, кидают односложную реакцию / короткий коммент "
+                                "под мемом или видео без темы для развития, Славик только что говорил или единственное, что тут "
+                                "можно сделать — поддакнуть и пересказать чужую фразу другими словами."
+                            ),
+                        },
+                    }
+                }
             res = await self.llm.decision_evaluate(
                 state=state_str,
                 questions=q_map,
@@ -1753,6 +1781,7 @@ class SlavikUserbot:
                             "sender_name": sender_name[:60],
                             "raw_ans": ans,
                             "input_tokens": in_tok,
+                            "custom_condition_used": use_custom_cond,
                         },
                     )
                 except Exception as e_dl:
@@ -2955,8 +2984,11 @@ class SlavikUserbot:
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
         stable_world_block = ""
         s1_res = None
-        try:
-            s1_res = await self.memory_engine.recall_system1(
+        style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
+        _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+
+        async def _run_s1_recall():
+            return await self.memory_engine.recall_system1(
                 chat_id=chat_id,
                 query=recall_query,
                 sender_id=sender_id,
@@ -2964,13 +2996,67 @@ class SlavikUserbot:
                 focused_user_ids=focused_uids,
                 owner_id=int(self.settings.owner_id or 0),
             )
-            stable_world_block = s1_res.stable_world_block or ""
-            if s1_res.rendered_dynamic_block:
-                dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
-            for _sref in (getattr(s1_res, "shown_refs", None) or ()):
-                tctx.ledger.prompt_shown_refs.add(str(_sref))
+
+        async def _run_style_coach():
+            if not _sc_enabled or not hasattr(self.llm, "chat_complete"):
+                return style_coach_res
+            _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+            _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+            _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
+            return await generate_style_coach_hint(
+                self.llm,
+                chat_id=chat_id,
+                chat_title=str(chat.get("title") or chat_id),
+                sender_name=sender_name,
+                trigger_text=trigger_text,
+                recent_msgs=recent,
+                model=_sc_mdl,
+                intensity=_sc_int,
+                custom_prompt=_sc_prm,
+                trigger_kind=trigger_kind,
+                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                is_owner=eff_is_owner,
+                reply_preview=reply_block[:240] if reply_block else "",
+                timeout=4.5,
+            )
+
+        try:
+            _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
+            if not isinstance(_s1_out, BaseException) and _s1_out is not None:
+                s1_res = _s1_out
+                stable_world_block = s1_res.stable_world_block or ""
+                if s1_res.rendered_dynamic_block:
+                    dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
+            elif isinstance(_s1_out, BaseException):
+                log.debug("Memory3 System 1 recall skipped: %s", _s1_out)
+            if isinstance(_sc_out, dict):
+                style_coach_res = _sc_out
+                if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                    _sc_block = format_style_coach_tail_block(
+                        str(style_coach_res["hint"]),
+                        intensity=str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY),
+                    )
+                    if _sc_block:
+                        dyn_ctx = dyn_ctx + "\n\n" + _sc_block
+                if _sc_enabled:
+                    emit_event(
+                        "style_coach",
+                        chat_id=chat_id,
+                        user_id=sender_id,
+                        msg_id=msg_id,
+                        turn_id=turn_id,
+                        ms=int(style_coach_res.get("latency_ms") or 0),
+                        ok=bool(style_coach_res.get("ok")),
+                        echo_info=False,
+                        data={
+                            "model": style_coach_res.get("model") or "",
+                            "intensity": style_coach_res.get("intensity") or "",
+                            "error": style_coach_res.get("error") or "",
+                            "hint_preview": str(style_coach_res.get("hint") or "")[:360],
+                        },
+                    )
         except Exception as m3_e:
-            log.debug("Memory3 System 1 recall skipped: %s", m3_e)
+            log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
 
         assembled = assemble_chat_messages(
             static_sys=static_sys,
@@ -3096,6 +3182,8 @@ class SlavikUserbot:
         tctx.ledger.turn_id = turn_id
         tctx.ledger.prefix_hash = assembled.prefix_hash
         tctx.ledger.dynamic_hash = assembled.dynamic_hash
+        for _sref in (getattr(s1_res, "shown_refs", None) or ()):
+            tctx.ledger.prompt_shown_refs.add(str(_sref))
         executor = ToolExecutor(tctx)
 
         final_text = ""
@@ -3939,6 +4027,7 @@ class SlavikUserbot:
         turn_phases = {
             "pre_turn_db_ms": max(0, pre_turn_db_ms - recall_ms_int),
             "recall_ms": recall_ms_int,
+            "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),
             "sandbox_boot_ms": int(sandbox_boot_ms_total),
