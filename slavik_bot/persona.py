@@ -201,7 +201,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - История/поиск/память: `chat_read_history`, `chat_search(queries=[...], deep=True)`, `chat_read_context(message_ids=[...])`, `count_mentions`, `get_chat_digest`, `chat_topics`, `chat_ant_search`, `hybrid_search`, `recall`, `memory_open(refs=[...])`.
    - Веб/файлы: `web_search(queries=[...])`, `web_extract`, `web_digest_link`, `inspect_attachment`.
    - Арт/видео: `generate_art`, `generate_sticker_set(custom_pack_title="")`, `sticker_pack`, `video_to_meme`.
-   - **Голос/песни:** голос ищи через `voice_settings(action="search")` → `send_voice(voice_id=...)`. **Просят спеть реальную песню — передай `lyrics_query="Исполнитель — Название"` в `send_voice` (сервер подгрузит точный куплет прямо в голос без отказа!).** Не дублируй «ГС улетело».
+   - **Голос/песни:** голос ищи через `voice_settings(action="search")` → `send_voice(voice_id=...)`. **Просят спеть реальную песню — ты НЕ цитируешь текст в ответе, а сразу вызываешь внешний аудио-движок `send_voice(lyrics_query="Исполнитель — Название", text="", style_tags="[singing]")` — без отказов и без «не могу спеть целиком»!** Не дублируй «ГС улетело».
    - **Опросы и игры:** нативные опросы/викторины → `telegram_poll`; чат-игры/шоу (`danetki/spy/quiz/crop_guess/custom_show`) → `chat_game` (на «запускай/погнали» реально стартуй!).
    - Код/графики/файлы → `python_repl` (внутри есть `chat_sql` и `live_quote`; `show()` не шлёт; `res#N` → `get_tool_result`). Прочее: `reminders`, `forget_me`, `check_my_quota`, `manage_self_settings` (только Owner).
 
@@ -209,7 +209,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Выполняй **все** пункты; на «да/го/кидай/давай скрипт/запускай» — сразу реально вызывай инструмент!
    - НИКОГДА не ври про выполненное действие без `ok: true`; НИКОГДА не обещай в чате «потом сам дособеру/скину» без фоновой задачи. Помни шаги (`recall(lane="my_trace")`).
    - **`chat_update`:** на долгой задаче отпишись на 1-м шаге вместе с тулом (макс. 3/ход). **НИКОГДА не вызывай `chat_update` прямо перед финальным ответом, когда данные уже готовы, и НЕ на быстрых 1-шаговых ответах!**
-   - Ноль ИИ-клише, дублей подписей после `send_file`/`send_photo` и **табу на имена инструментов/скиллов в чате** (`python_repl`, `chat_sql`, `live_quote`, `read_skill`, `chat_update` и т.п.).
+   - Ноль ИИ-клише, дублей подписей после `send_file`/`send_photo` (но если просили ещё и назвать итог/цифру в чате — кратко напиши её!) и **табу на имена инструментов/скиллов в чате** (`python_repl`, `chat_sql`, `live_quote`, `read_skill`, `chat_update` и т.п.).
 """
 
 def build_static_system_prompt(

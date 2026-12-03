@@ -151,6 +151,9 @@ class WebSuiteMixin:
         q = (query or "").strip()
         if not q:
             return {"error": "Пустой запрос для поиска картинок."}
+        _q_no_ops = re.sub(r"(?:^|\s)site:\S+", " ", q, flags=re.IGNORECASE).strip()
+        if not _q_no_ops:
+            return {"error": "В запросе указан только оператор site: без ключевых слов. Добавь имя персонажа/объекта."}
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
         if bad:
