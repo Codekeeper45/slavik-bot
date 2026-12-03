@@ -2205,6 +2205,7 @@ dialog.ax-dialog::backdrop {
             <div class="ax-field">
               <label class="ax-label" for="setEffort">Reasoning Effort</label>
               <select id="setEffort" class="ax-select">
+                <option value="auto">auto (адаптивный v9.6)</option>
                 <option value="none">none (макс. скорость)</option>
                 <option value="low">low (быстро + умно)</option>
                 <option value="medium">medium (баланс)</option>
@@ -2239,6 +2240,38 @@ dialog.ax-dialog::backdrop {
           <div class="ax-grid-2" style="margin-top:14px">
             <div class="ax-field"><label class="ax-label" for="setAliases">Триггер-имена (через запятую)</label><input id="setAliases" class="ax-input"></div>
             <div class="ax-field"><label class="ax-label" for="setArtStyle">Дефолтный стиль-префикс для артов</label><input id="setArtStyle" class="ax-input" placeholder="напр.: expressive anime illustration, clean lines"></div>
+          </div>
+
+          <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--line)">
+            <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+              <div>
+                <div style="font-weight:700;font-size:15px">Второй скрытый слой — LLM-подсказчик стиля</div>
+                <div style="font-size:12.5px;color:var(--ink-2)">Читает беседу параллельно и незаметно подсказывает основной модели угол атаки, несогласие, дерзость и живые примеры заходов (не ломая KV-кэш). Управляется только здесь.</div>
+              </div>
+              <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStyleCoachEnabled"> Включён</label>
+            </div>
+            <div class="ax-grid-2" style="margin-top:8px">
+              <div class="ax-field">
+                <label class="ax-label" for="setStyleCoachModel">Модель второго слоя</label>
+                <select id="setStyleCoachModel" class="ax-select"></select>
+              </div>
+              <div class="ax-field">
+                <label class="ax-label" for="setStyleCoachIntensity">Градус дерзости / токсичности</label>
+                <select id="setStyleCoachIntensity" class="ax-select">
+                  <option value="soft">soft (мягкая ирония без канцелярита)</option>
+                  <option value="balanced">balanced (уверенный характер + поддёвки)</option>
+                  <option value="sharp">sharp (дерзкий, спорит, острый язык)</option>
+                  <option value="spicy">spicy (макс. дерзость и острая токсичность)</option>
+                </select>
+              </div>
+            </div>
+            <div class="ax-field" style="margin-top:10px">
+              <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
+                <label class="ax-label" for="setStyleCoachPrompt" style="margin:0">Директива подсказчика (можно переписать под себя)</label>
+                <button type="button" class="ax-btn secondary sm" onclick="resetDefaultStyleCoachPrompt()">Сбросить к дефолту</button>
+              </div>
+              <textarea id="setStyleCoachPrompt" class="ax-input" rows="4" style="resize:vertical;line-height:1.42"></textarea>
+            </div>
           </div>
 
           <div style="margin-top:18px">
@@ -2548,6 +2581,8 @@ function numRowHtml(id, label, value, { min = 0, max = 999999, step = 1, unit = 
 // ---- State ----
 let MODELS = [];
 let GLOBAL_CFG = {};
+let DEFAULT_CONTEXT_AI_CONDITION = '';
+let DEFAULT_STYLE_COACH_PROMPT = '';
 let VOICES = { gemini: [], edge: [], grok: [] };
 let PERSONAS = [];
 let CHATS = [];
@@ -3373,11 +3408,21 @@ async function loadAll(notify = false) {
   // Global Settings dropdowns (categorized by capability)
   const cfg = st.settings || {};
   GLOBAL_CFG = cfg;
+  DEFAULT_CONTEXT_AI_CONDITION = st.default_context_ai_condition || '';
+  DEFAULT_STYLE_COACH_PROMPT = st.default_style_coach_prompt || '';
   document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
   document.getElementById('sbModel').innerHTML = modelOptionsHtml('', { kind: 'chat', emptyLabel: '(по умолчанию)' });
-  document.getElementById('setEffort').value = cfg.reasoning_effort || 'low';
+  document.getElementById('setEffort').value = cfg.reasoning_effort || 'auto';
+  const scEl = document.getElementById('setStyleCoachModel');
+  if (scEl) scEl.innerHTML = modelOptionsHtml(cfg.style_coach_model || st.default_style_coach_model || 'opencode-go/glm-5.3-flash', { kind: 'chat' });
+  const scEn = document.getElementById('setStyleCoachEnabled');
+  if (scEn) scEn.checked = String(cfg.style_coach_enabled || '0') === '1';
+  const scInt = document.getElementById('setStyleCoachIntensity');
+  if (scInt) scInt.value = cfg.style_coach_intensity || st.default_style_coach_intensity || 'sharp';
+  const scPrm = document.getElementById('setStyleCoachPrompt');
+  if (scPrm) scPrm.value = (cfg.style_coach_prompt && cfg.style_coach_prompt.trim()) ? cfg.style_coach_prompt : DEFAULT_STYLE_COACH_PROMPT;
   document.getElementById('setTtsProv').value = cfg.tts_provider || 'fish';
   refreshGlobalVoiceSelect(cfg.tts_voice || '');
   refreshPersonaVoiceSelect();
@@ -3610,7 +3655,14 @@ function renderChats() {
                 ${numRowHtml(`ccthr_${cid}`, 'Порог Decision-1', ctxThrPct, { min: 40, max: 95, step: 2, unit: '%', onInput: `refreshReplyModeSummary(${cid})` })}
                 ${numRowHtml(`cccd_${cid}`, 'Кулдаун оценки', ctxCd, { min: 5, max: 3600, step: 5, unit: 'с' })}
               </div>
-              <div class="reply-mode-desc">Gemini Decision-1 читает последние 10 реплик чата и сам оценивает, уместно ли Славику органично включиться в разговор.</div>
+              <div class="reply-mode-desc">Gemini Decision-1 читает последние 10 реплик чата и по условию ниже оценивает, нужно ли Славику вмешаться в беседу.</div>
+              <div style="margin-top:8px">
+                <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
+                  <label for="cccond_${cid}" style="font-size:12px;color:var(--ink-2);font-weight:600">Условие вмешательства Decision-1</label>
+                  <button type="button" class="ax-btn secondary sm" style="padding:2px 8px;font-size:11px" onclick="resetChatDecisionCondition(${cid})">Сбросить</button>
+                </div>
+                <textarea id="cccond_${cid}" class="ax-input" rows="4" style="width:100%;font-size:12.5px;line-height:1.38;resize:vertical;text-align:left">${esc((c.context_ai_condition && c.context_ai_condition.trim()) ? c.context_ai_condition : DEFAULT_CONTEXT_AI_CONDITION)}</textarea>
+              </div>
               <label class="reply-mode-toggle">
                 <span>Включить ответы по контексту</span>
                 <input type="checkbox" role="switch" class="ax-switch" id="cctx_${cid}" ${allowCtxAi ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'context_ai')">
@@ -3877,6 +3929,7 @@ async function saveChat(id) {
       spontaneous_chance: Number((sponPct / 100).toFixed(3)),
       context_reply_threshold: Number((ctxThrPct / 100).toFixed(3)),
       context_reply_cooldown_sec: Math.round(ctxCd),
+      context_ai_condition: (document.getElementById('cccond_' + id)?.value || '').trim(),
       strict_hard_limits: document.getElementById('cstr_' + id).checked ? 1 : 0,
       silent_on_limit: document.getElementById('csil_' + id).checked ? 1 : 0,
       allow_progress_updates: document.getElementById('cprg_' + id).checked ? 1 : 0,
@@ -4025,11 +4078,25 @@ async function saveSettings() {
         art_style_prefix: document.getElementById('setArtStyle').value,
         visual_qa_enabled: document.getElementById('setVqa').checked ? '1' : '0',
         web_refs_enabled: document.getElementById('setWebRefs').checked ? '1' : '0',
+        style_coach_enabled: document.getElementById('setStyleCoachEnabled')?.checked ? '1' : '0',
+        style_coach_model: document.getElementById('setStyleCoachModel')?.value || 'opencode-go/glm-5.3-flash',
+        style_coach_intensity: document.getElementById('setStyleCoachIntensity')?.value || 'sharp',
+        style_coach_prompt: (document.getElementById('setStyleCoachPrompt')?.value || '').trim(),
       },
     }),
   });
   toast('Глобальные настройки сохранены', 'success');
   loadAll();
+}
+
+function resetDefaultStyleCoachPrompt() {
+  const el = document.getElementById('setStyleCoachPrompt');
+  if (el) el.value = DEFAULT_STYLE_COACH_PROMPT || '';
+}
+
+function resetChatDecisionCondition(cid) {
+  const el = document.getElementById('cccond_' + cid);
+  if (el) el.value = DEFAULT_CONTEXT_AI_CONDITION || '';
 }
 
 async function searchFish() {

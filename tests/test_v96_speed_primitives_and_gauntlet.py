@@ -354,3 +354,92 @@ def test_v96_omni_gauntlet_catalog_integrity():
     assert all(c["tier"] == "G" for c in g_cases)
     assert any(c.get("dynamic_seed") for c in g_cases)
     assert all(isinstance(c.get("target_par"), dict) for c in g_cases)
+
+
+# 11. Custom Decision-1 Condition & Hidden Second-Layer Style Coach (v9.6.4)
+@pytest.mark.asyncio
+async def test_v96_custom_decision_condition_and_hidden_style_coach(tmp_path):
+    from slavik_bot.pricing import infer_subsystem_from_session
+    from slavik_bot.style_coach import (
+        DEFAULT_CONTEXT_AI_CONDITION,
+        DEFAULT_STYLE_COACH_MODEL,
+        format_style_coach_tail_block,
+        generate_style_coach_hint,
+    )
+
+    assert infer_subsystem_from_session("style_coach_-100195") == "style_coach"
+
+    # DB column & update_chat persistence for context_ai_condition
+    db = Database(tmp_path / "coach.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(-100999, title="CoachChat", chat_type="supergroup")
+        await db.update_chat(-100999, allow_context_ai=1, context_ai_condition="Вмешивайся только в споры про Rust и Linux.")
+        row = await db.get_chat(-100999)
+        assert row["context_ai_condition"] == "Вмешивайся только в споры про Rust и Linux."
+    finally:
+        await db.close()
+
+    # Hidden Style Coach: passes GLM model + reasoning_effort=none + allow_fallback=False, and fails open on error
+    seen_calls = []
+
+    class FakeLLM:
+        async def chat_complete(self, **kwargs):
+            seen_calls.append(kwargs)
+            return {
+                "content": "1. Не поддакивай — уколи за пафос.\n2. Тон: сухой сарказм.\n3. Заход: «Ну да, звучит мощно, если не смотреть на цифры».",
+                "model": kwargs.get("model"),
+            }
+
+    res = await generate_style_coach_hint(
+        FakeLLM(),
+        chat_id=-100999,
+        chat_title="CoachChat",
+        sender_name="Вася",
+        trigger_text="Python самый быстрый язык в мире!",
+        recent_msgs=[{"sender_name": "Вася", "text": "Питон рвёт Си"}],
+        model=DEFAULT_STYLE_COACH_MODEL,
+        intensity="sharp",
+    )
+    assert res["ok"] is True
+    assert "сарказм" in res["hint"]
+    assert seen_calls[0]["model"] == "opencode-go/glm-5.3-flash"
+    assert seen_calls[0]["reasoning_effort"] == "none"
+    assert seen_calls[0]["allow_fallback"] is False
+    assert seen_calls[0]["session_key"] == "style_coach_-100999"
+
+    tail_block = format_style_coach_tail_block(res["hint"], intensity="sharp")
+    assert "СКРЫТАЯ РЕЖИССУРА СТИЛЯ" in tail_block and "градус=sharp" in tail_block
+
+    # Fail-open guarantee: broken LLM never raises
+    class FailingLLM:
+        async def chat_complete(self, **kwargs):
+            raise RuntimeError("429 upstream")
+
+    res_fail = await generate_style_coach_hint(
+        FailingLLM(),
+        chat_id=-100999,
+        chat_title="CoachChat",
+        sender_name="Вася",
+        trigger_text="привет",
+        recent_msgs=[],
+    )
+    assert res_fail["ok"] is False and res_fail["hint"] == ""
+    assert len(DEFAULT_CONTEXT_AI_CONDITION) > 80
+
+
+# 12. Web Panel Contract: Style Coach Strictly Global-Only + Decision-1 Condition Per Chat
+def test_v96_web_ui_global_only_style_coach_and_chat_decision_condition():
+    html = (Path(__file__).resolve().parent.parent / "slavik_bot" / "web_ui.html").read_text(encoding="utf-8")
+    # Global AI Models card has style coach controls + auto reasoning effort
+    assert 'id="setStyleCoachEnabled"' in html
+    assert 'id="setStyleCoachModel"' in html
+    assert 'id="setStyleCoachIntensity"' in html
+    assert 'id="setStyleCoachPrompt"' in html
+    assert '<option value="auto">' in html
+    # Chat card Decision-1 pane has per-chat editable condition
+    assert 'id="cccond_${cid}"' in html
+    # Strictly global-only: NO per-chat or per-persona style_coach override controls!
+    assert "style_coach_override" not in html
+    assert html.count('id="setStyleCoachModel"') == 1
+    assert html.count('id="setStyleCoachEnabled"') == 1

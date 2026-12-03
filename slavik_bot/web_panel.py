@@ -17,6 +17,13 @@ from .db import Database
 from .llm import LLMClient
 from .netguard import SSRFError, safe_get
 from .quotas import DEFAULT_TIER_SPECS, TIER_SPECS, today_str
+from .style_coach import (
+    DEFAULT_CONTEXT_AI_CONDITION,
+    DEFAULT_STYLE_COACH_INTENSITY,
+    DEFAULT_STYLE_COACH_MODEL,
+    DEFAULT_STYLE_COACH_PROMPT,
+    VALID_STYLE_COACH_INTENSITIES,
+)
 from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
@@ -73,6 +80,7 @@ class ChatUpdateReq(BaseModel):
     allow_context_ai: Optional[int] = None
     context_reply_threshold: Optional[float] = None
     context_reply_cooldown_sec: Optional[int] = None
+    context_ai_condition: Optional[str] = None
 
 
 class TierSpecsReq(BaseModel):
@@ -336,6 +344,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             ),
             "agenda": await db.list_agenda(limit=15),
             "settings": await db.get_all_settings(),
+            "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
+            "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
+            "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
+            "default_style_coach_intensity": DEFAULT_STYLE_COACH_INTENSITY,
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
@@ -461,6 +473,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "chat_model", "aux_model", "image_model", "tts_provider", "tts_voice",
             "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "web_refs_enabled",
+            # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
+            "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
         }
         for k, v in req.values.items():
             if k not in allowed:
@@ -468,8 +482,15 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             sv = str(v).strip()
             if k == "tts_provider" and sv and sv.lower() not in ("fish", "gemini", "edge", "grok"):
                 raise HTTPException(status_code=400, detail=f"Некорректный tts_provider: {sv}")
-            if k == "reasoning_effort" and sv and sv.lower() not in ("none", "minimal", "low", "medium", "high"):
+            if k == "reasoning_effort" and sv and sv.lower() not in ("auto", "none", "minimal", "low", "medium", "high"):
                 raise HTTPException(status_code=400, detail=f"Некорректный reasoning_effort: {sv}")
+            if k == "style_coach_intensity" and sv and sv.lower() not in VALID_STYLE_COACH_INTENSITIES:
+                raise HTTPException(status_code=400, detail=f"Некорректный style_coach_intensity: {sv}")
+            if k == "style_coach_enabled":
+                v = "1" if sv in ("1", "true", "yes", "on") else "0"
+            elif k == "style_coach_prompt":
+                sv_p = sv[:1800]
+                v = "" if sv_p == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_p
             await db.set_setting(k, str(v))
         return {"ok": True, "settings": await db.get_all_settings()}
 
@@ -514,6 +535,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             fields["context_reply_threshold"] = max(0.40, min(0.95, float(fields["context_reply_threshold"])))
         if "context_reply_cooldown_sec" in fields:
             fields["context_reply_cooldown_sec"] = max(5, min(3600, int(fields["context_reply_cooldown_sec"])))
+        if "context_ai_condition" in fields:
+            cc_s = str(fields["context_ai_condition"] or "").strip()[:1200]
+            fields["context_ai_condition"] = "" if cc_s == DEFAULT_CONTEXT_AI_CONDITION.strip() else cc_s
         if "max_burst_override" in fields:
             fields["max_burst_override"] = max(0, min(5, int(fields["max_burst_override"])))
         if "active_hours" in fields:
