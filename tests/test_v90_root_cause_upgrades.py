@@ -451,30 +451,85 @@ def test_w4_w5_speaker_separation_compact_schemas_and_time_parser():
     assert compute_next_recurrence(ts_p, "daily") is not None
 
 
-def test_w5_evolution_scoring_and_clean_panel_without_action_plans():
+@pytest.mark.asyncio
+async def test_w5_evolution_scoring_and_clean_panel_without_action_plans():
     from pathlib import Path
-    from slavik_bot.evolution_scoring import PILLAR_SPECS, compute_evolution_payload
+    from slavik_bot.evolution_scoring import PILLAR_SPECS, compute_evolution_payload, inspect_codebase_architecture
+    from slavik_bot.omni_polygon import POLYGON_CASES, list_polygon_cases, record_polygon_verdict
 
     assert sum(p["max"] for p in PILLAR_SPECS) == 100.0
-    base = compute_evolution_payload()
-    assert len(base["points"]) >= 10
-    assert base["first_version"] == "v2.1"
-    assert base["delta_from_start"] > 50.0
-    assert len(base["pillars"]) == 5
-    assert abs(sum(p["score"] for p in base["pillars"]) - base["current"]["score"]) <= 0.2
+    assert [p["key"] for p in PILLAR_SPECS] == [
+        "examiner_quality",
+        "benchmarks_exams",
+        "memory_search",
+        "architecture",
+        "efficiency_ops",
+    ]
 
-    # Live regression (failed exam + slow recall) visibly dips latest milestone score
-    degraded = compute_evolution_payload(
-        live_benchmark={
-            "subsystems": [
-                {"key": "core_llm", "metrics": {"turns": 20, "errors": 3, "cache_hit_pct": 30.0}},
-                {"key": "memory_graph", "metrics": {"recalls": 20, "p95_ms": 220.0}},
-            ]
-        },
-        latest_eval={"status": "done", "overall_score": 75.0},
+    # Real codebase architecture scan detects monoliths honestly (zero free 15/15)
+    arch = inspect_codebase_architecture()
+    assert 0.0 < arch["score"] < 15.0
+    assert arch["monoliths"] and arch["monolith_penalty"] > 0.0
+
+    # Without polygon run & with 67/100 AI Examiner score, overall is honestly well below 80 (not inflated to 95!)
+    base = compute_evolution_payload(
+        latest_eval={"status": "done", "overall_score": 100.0},
+        latest_review={"overall_score": 67.0, "bot_version": "old"},
     )
-    assert degraded["current"]["score"] < base["current"]["score"]
-    assert len(degraded["current"]["live_adjustments"]) >= 3
+    assert len(base["points"]) >= 12
+    assert base["first_version"] == "v2.1"
+    assert 45.0 <= base["current"]["score"] <= 75.0
+    assert base["current"]["pillars"]["examiner_quality"] == 20.1
+    assert base["current"]["pillars"]["benchmarks_exams"] == 10.0  # 0/15 without polygon!
+
+    # Passing AI Lab Polygon + higher AI Examiner score genuinely raises score
+    upgraded = compute_evolution_payload(
+        latest_eval={"status": "done", "overall_score": 100.0},
+        latest_polygon_eval={"status": "done", "overall_score": 88.0},
+        latest_review={"overall_score": 86.0, "bot_version": "cur"},
+    )
+    assert upgraded["current"]["score"] > base["current"]["score"] + 15.0
+    assert upgraded["current"]["pillars"]["benchmarks_exams"] > 22.0
+
+    # Async generate_art short confirmation no longer triggers false heavy_tools_short_reply
+    art_flags, _, _ = evaluate_turn_anomalies(
+        tool_names=["find_chat_references", "chat_inspect_image", "generate_art"],
+        tool_calls_count=3,
+        prompt_tokens=10_000,
+        cached_tokens=8_000,
+        completion_tokens=40,
+        total_ms=12_000,
+        final_text_len=24,
+        llm_rounds=2,
+        sent_media_or_voice=False,
+    )
+    assert "heavy_tools_short_reply" not in art_flags
+
+    # AI Lab Polygon has 24 cases across Tiers A (10), B (7), C (7) and persists cleanly to eval_runs
+    assert len(POLYGON_CASES) == 24
+    assert len(list_polygon_cases("A")) == 10
+    assert len(list_polygon_cases("B")) == 7
+    assert len(list_polygon_cases("C")) == 7
+    assert len({c["case_id"] for c in POLYGON_CASES}) == 24
+
+    with tempfile.TemporaryDirectory() as td:
+        db = Database(Path(td) / "poly.db")
+        await db.connect()
+        try:
+            saved = await record_polygon_verdict(
+                db,
+                case_results=[
+                    {"case_id": "poly_a01_susya_provenance", "passed": True, "score": 100.0},
+                    {"case_id": "poly_c02_epistemic_calibration_triad", "passed": False, "score": 40.0, "error": "invented pg 19.4"},
+                ],
+                examiner="antigravity",
+                drop_snapshot=False,
+            )
+            assert saved["mode"] == "polygon"
+            assert saved["passed_cases"] == 1 and saved["total_cases"] == 2
+            assert saved["overall_score"] == 70.0
+        finally:
+            await db.close()
 
     # Reviewer UI no longer renders cluttered 'План улучшений' action checklist
     rev_js = Path("slavik_bot/static/panel/views/telemetry_reviewer.js").read_text(encoding="utf-8")

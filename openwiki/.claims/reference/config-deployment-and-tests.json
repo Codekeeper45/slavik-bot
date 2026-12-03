@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:0abd474fab6548f352f366834f3764808b65ba789183d178e1238b179c3ba45d",
+  "pageVersion": "sha256:f22328bc41baa2ab260c63965ed1932659f64e22cd4847995834fccea7ee685e",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -101,10 +101,24 @@
           "version": "repo-lines-v1:sha256:aae3714a87c10d3034f01bacd8b1af9fc96dc3e17445e3a9ba053825c3b71251:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3NjA0NTU4YmVlZmM5OTM0ZWIxYjhhYzE5NDdhZDM5MzU1YWNhNjU4MjllYWMyMzNmYzVkMzYxNzc3OTA1OGJhIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0YmE3MDQ4Y2I1NDYzZjIzZDg1Y2Q4ZTdlYThiZWQ5NTJkNGZlMjUzMGYxMzI4NjUyYmY0N2IxODM4MjRiMTI0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
+    },
+    {
+      "id": "claim_9c120b0ff513462386e3c15dd7a41185",
+      "statement": "scripts/run_omni_polygon.py provides list, export-prompts, and record-verdict commands for the 24-case AI Lab Test Polygon, while tests/test_v90_root_cause_upgrades.py verifies the honest Examiner-First 5-pillar scoring, live codebase monolith audit (inspect_codebase_architecture), async generate_art exemption from heavy_tools_short_reply, and AI Lab Polygon verdict persistence into eval_runs.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/run_omni_polygon.py#L1-L123",
+          "version": "repo-lines-v1:sha256:d93d78d92d4d2c19b792210980bc3dc6a7d9d4fddb54f8b2279fef7e228b937d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkNjgyY2JkYjRjOGIwNzUxOGJmNDg2YzU4OTkwZmMzOTE3ODNhYTIwYTkxNmJmYjI3YWQyMTFlYjFkNWMzNjQyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmYjY0ZTkyMDAwYTE5Y2EzODU5M2E0ZTZhMGJhYzc3MDk2ZDFlOTg2OTQ5YTNiNjI4MjZiN2NlYTRmNzNkOWU5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://tests/test_v90_root_cause_upgrades.py#L454-L538",
+          "version": "repo-lines-v1:sha256:cc5b0e054096e4bdc7986e44e5f01d2f3880635933c25aa1ac4e331cffd927aa:eyJzZWxlY3RlZExpbmVDb3VudCI6ODUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkOTk0MmRlYjdkYmFiYzExNGIxYzQ4ZDAyZGE0NjM4NmU5YWNhNTE1YTUyZmI3YjNjNDEyZGM2Mjc5MjFiMDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMxODIwMmVhODQzMDU2MTA5NzM1MTllMjliMjRjOGMxYmE5MTgyYzQ5MDEzM2YzMGYzMWViYmM1YWE0NzdlMDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYxYTg5MWM5NGYyOWRjNjBmZTJhYjI4YzM5ZjYzMmE5MTg2ZWI2YTI1NWJjODkxZGFhMDEzODUwNzQ2NjIyYjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T13:25:46.383Z"
   }
 }

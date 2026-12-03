@@ -512,7 +512,7 @@ export function buildEvolutionSvgChart(evolution) {
     ttl.textContent =
       `${c.p.version} (${c.p.date} · ${c.p.commit}) — ${c.p.score}/100 [${c.p.rank?.label || ""}]\n` +
       `${c.p.summary}\n` +
-      `Возможности ${pl.capabilities ?? 0}/22 · Архитектура ${pl.architecture ?? 0}/20 · Память ${pl.memory_search ?? 0}/20 · Надёжность ${pl.reliability ?? 0}/20 · Эффективность ${pl.efficiency ?? 0}/18`;
+      `ИИ-Экзаменатор ${pl.examiner_quality ?? 0}/30 · Полигон/Тесты ${pl.benchmarks_exams ?? 0}/25 · Память ${pl.memory_search ?? 0}/15 · Архитектура ${pl.architecture ?? 0}/15 · Опс ${pl.efficiency_ops ?? 0}/15`;
     dot.appendChild(ttl);
     svg.appendChild(dot);
   }

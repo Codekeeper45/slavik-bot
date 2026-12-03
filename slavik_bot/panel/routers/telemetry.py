@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from ...benchmark_suite import run_slavik_exam
 from ...evolution_scoring import compute_evolution_payload
+from ...omni_polygon import polygon_summary_metadata, record_polygon_verdict
 from ...telemetry import get_bot_version, get_telemetry
 from ...telemetry_analytics import (
     build_review_pack,
@@ -63,6 +64,17 @@ class AIReviewSubmitReq(BaseModel):
 
 class ActionItemStatusReq(BaseModel):
     status: str = "done"  # open | done | ignored
+
+
+class PolygonVerdictReq(BaseModel):
+    cases: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    bot_version: str = ""
+    examiner: str = "antigravity"
+    total_ms: int = 0
+    total_tokens: int = 0
+    total_cost_rub: float = 0.0
+    drop_snapshot: bool = True
 
 
 def build_router(pctx: PanelContext) -> APIRouter:
@@ -284,7 +296,13 @@ def build_router(pctx: PanelContext) -> APIRouter:
         saved = await pctx.db.set_pricing_config(patch)
         return {"ok": True, "pricing": saved}
 
-    # ---- v8.8 / v9.0: Version Evolution Scoring & Historical Slavik Index Trend Snapshots ----
+    # ---- v8.8 / v9.1: Examiner-First Evolution Scoring, AI Lab Polygon & Trend Snapshots ----
+
+    async def _split_latest_evals() -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        runs = await pctx.db.list_eval_runs(limit=30)
+        det_run = next((r for r in runs if str(r.get("mode") or "") == "deterministic"), None)
+        poly_run = next((r for r in runs if str(r.get("mode") or "") in ("polygon", "live")), None)
+        return det_run, poly_run
 
     @router.get("/evolution")
     async def telemetry_evolution(
@@ -292,13 +310,36 @@ def build_router(pctx: PanelContext) -> APIRouter:
         hours: float = 24.0,
     ) -> dict[str, Any]:
         bench = await compute_benchmark_payload(pctx.db, chat_id=chat_id, hours=hours)
-        evals = await pctx.db.list_eval_runs(limit=1)
+        det_eval, poly_eval = await _split_latest_evals()
         reviews = await pctx.db.list_ai_reviews(chat_id=chat_id, limit=1)
         return compute_evolution_payload(
             live_benchmark=bench,
-            latest_eval=(evals[0] if evals else None),
+            latest_eval=det_eval,
+            latest_polygon_eval=poly_eval,
             latest_review=(reviews[0] if reviews else None),
         )
+
+    @router.get("/polygon")
+    async def telemetry_polygon() -> dict[str, Any]:
+        meta = polygon_summary_metadata()
+        _, poly_eval = await _split_latest_evals()
+        meta["latest_run"] = poly_eval
+        return meta
+
+    @router.post("/polygon/verdict", dependencies=[Depends(verify_same_origin)])
+    async def telemetry_polygon_verdict(req: PolygonVerdictReq) -> dict[str, Any]:
+        run = await record_polygon_verdict(
+            pctx.db,
+            case_results=req.cases,
+            summary=req.summary,
+            bot_version=req.bot_version,
+            examiner=req.examiner,
+            total_ms=req.total_ms,
+            total_tokens=req.total_tokens,
+            total_cost_rub=req.total_cost_rub,
+            drop_snapshot=req.drop_snapshot,
+        )
+        return {"ok": True, "run": run}
 
     @router.get("/snapshots")
     async def telemetry_snapshots(
@@ -314,14 +355,15 @@ def build_router(pctx: PanelContext) -> APIRouter:
         if any(int(s.get("turns_count") or 0) > 0 for s in snaps):
             snaps = [
                 s for s in snaps
-                if int(s.get("turns_count") or 0) > 0 or s.get("ai_review_score") is not None
+                if int(s.get("turns_count") or 0) > 0 or str(s.get("note") or "").startswith("ai_review#")
             ]
         reviews = await pctx.db.list_ai_reviews(chat_id=chat_id, limit=40)
-        evals = await pctx.db.list_eval_runs(limit=1)
+        det_eval, poly_eval = await _split_latest_evals()
         bench = await compute_benchmark_payload(pctx.db, chat_id=(None if cid == 0 else cid), hours=24.0)
         evolution = compute_evolution_payload(
             live_benchmark=bench,
-            latest_eval=(evals[0] if evals else None),
+            latest_eval=det_eval,
+            latest_polygon_eval=poly_eval,
             latest_review=(reviews[0] if reviews else None),
         )
         return {

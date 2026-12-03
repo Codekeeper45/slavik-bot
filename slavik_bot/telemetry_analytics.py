@@ -199,11 +199,19 @@ async def compute_benchmark_payload(
     avg_tools_ms = round(sum(int(t.get("tools_ms") or 0) for t in turns) / max(1, n_turns), 1) if n_turns else 0.0
 
     if n_turns > 0:
+        high_anom_cnt = sum(
+            1 for t in turns
+            if (t.get("error") or "").strip() or int(t.get("anomaly_score") or 0) >= 25
+        )
         succ_r = (n_turns - err_turns) / n_turns
+        anom_r = max(0.0, 1.0 - (high_anom_cnt / max(1, n_turns)) * 1.15)
         cache_r = min(1.0, cache_pct / 65.0) if tot_pt > 0 else 0.75
         lat_r = 1.0 if p50_ms <= 4500 else max(0.0, 1.0 - (p50_ms - 4500.0) / 22000.0)
         fall_r = max(0.0, 1.0 - (fb_cnt / max(1, n_turns)) * 1.5)
-        core_score: Optional[float] = round(100.0 * (0.45 * succ_r + 0.25 * cache_r + 0.20 * lat_r + 0.10 * fall_r), 1)
+        core_score: Optional[float] = round(
+            100.0 * (0.35 * succ_r + 0.20 * anom_r + 0.20 * cache_r + 0.15 * lat_r + 0.10 * fall_r),
+            1,
+        )
         if err_turns / n_turns >= 0.10:
             alerts.append({"level": "danger", "subsystem": "Ядро и LLM", "msg": f"Высокий процент ошибок ходов: {err_turns}/{n_turns} ({round(100*err_turns/n_turns,1)}%)"})
         if tot_pt > 5000 and cache_pct < 35.0:
@@ -558,12 +566,24 @@ async def compute_benchmark_payload(
     active_subs = [s for s in subsystems if s["score"] is not None]
     if active_subs:
         w_sum = sum(float(s["weight"]) for s in active_subs)
-        overall_index: Optional[float] = round(
+        runtime_index: Optional[float] = round(
             sum(float(s["score"]) * float(s["weight"]) for s in active_subs) / max(1e-6, w_sum),
             1,
         )
     else:
-        overall_index = None
+        runtime_index = None
+
+    reviewer_status = await db.get_ai_reviewer_status(chat_id=chat_id) if db.conn is not None else {}
+    last_rev = reviewer_status.get("last_review") if isinstance(reviewer_status, dict) else None
+    examiner_score: Optional[float] = (
+        float(last_rev["overall_score"])
+        if isinstance(last_rev, dict) and last_rev.get("overall_score") is not None
+        else None
+    )
+    if runtime_index is not None and examiner_score is not None:
+        overall_index: Optional[float] = round(0.50 * runtime_index + 0.50 * examiner_score, 1)
+    else:
+        overall_index = runtime_index
 
     confidence = "high" if n_turns >= 20 else ("medium" if n_turns >= 5 else "low")
 
@@ -607,13 +627,13 @@ async def compute_benchmark_payload(
         for b in buckets
     ]
 
-    reviewer_status = await db.get_ai_reviewer_status(chat_id=chat_id) if db.conn is not None else {}
-
     return {
         "chat_id": chat_id,
         "hours": h,
         "bot_version": get_bot_version(),
         "overall_index": overall_index,
+        "runtime_index": runtime_index,
+        "examiner_score": examiner_score,
         "grade": grade_for(overall_index),
         "status": status_for(overall_index),
         "confidence": confidence,

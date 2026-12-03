@@ -20,8 +20,8 @@ import {
   statusLabel,
   toneClass,
   toneColor,
-} from "./telemetry_charts.js?v=91";
-import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=91";
+} from "./telemetry_charts.js?v=92";
+import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=92";
 
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
@@ -347,8 +347,14 @@ function renderBenchmarkSection(host, b, usage) {
     el(
       "div",
       { class: "col", style: "gap:4px; align-items:center" },
-      el("span", { class: `badge ${toneClass(b.status)}`, text: `Авто · ${statusLabel(b.status)}` }),
-      el("span", { class: "muted", style: "font-size:11.5px", text: `${b.active_subsystems || 0}/6 · ${confLabel(b.confidence)}` }),
+      el("span", { class: `badge ${toneClass(b.status)}`, text: b.examiner_score != null ? `Сводный · ${statusLabel(b.status)}` : `Авто · ${statusLabel(b.status)}` }),
+      el("span", {
+        class: "muted tabular",
+        style: "font-size:11.5px",
+        text: b.runtime_index != null && b.examiner_score != null
+          ? `Runtime: ${b.runtime_index} · ${b.active_subsystems || 0}/6`
+          : `${b.active_subsystems || 0}/6 · ${confLabel(b.confidence)}`,
+      }),
     ),
   );
 

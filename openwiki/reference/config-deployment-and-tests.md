@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
-title: "Конфигурация, структура репозитория, тесты и словарь терминов"
-description: "Уровень 4: переменные окружения Settings (без секретов), карта директорий, слои Docker-образов песочницы, CLI-скрипты, тестовая база с жёсткими контрактами и полный словарь терминов Slavik Bot."
+title: "Конфигурация, деплой, CLI-утилиты и тестовая база"
+description: "Уровень 4: переменные окружения Settings (без секретов), карта директорий, слои Docker-образов песочницы, CLI-скрипты (включая Полигон AI Lab), тестовая база с жёсткими контрактами и полный словарь терминов Slavik Bot."
 tags:
   - reference
   - config
@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T13:25:46.383Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -29,6 +29,8 @@ sources:
     resource: repo://scripts/auth_telegram.py
   - id: openwiki-source-98102ef5b50e11199f5ff580
     resource: repo://scripts/build_sandbox.sh
+  - id: openwiki-source-d0259806d7934bf10ae6ea3e
+    resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-2f38195307cd9aaac1f44bd6
     resource: repo://scripts/run_slavik_exam.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
@@ -43,7 +45,7 @@ sources:
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
   - id: openwiki-source-498f2316aad080cb291fdedd
     resource: repo://tests/test_v90_root_cause_upgrades.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T13:25:46.383Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -92,10 +94,10 @@ generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
 
 | Директория / файл | Назначение |
 | :--- | :--- |
-| `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`), LLM/голос (`llm.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), инструменты и песочница (`tools.py`, `tool_domains/{schemas,analytics,memory_agency}.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py`), визуал (`ref_engine.py`, `art_pipeline.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py`), квоты (`quotas.py`), отправка (`burst_sender.py`, `typos.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость и расписания (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `benchmark_suite.py`, `diagnostics.py`, `time_parser.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
+| `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`), LLM/голос (`llm.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), инструменты и песочница (`tools.py`, `tool_domains/{schemas,analytics,memory_agency}.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py`), визуал (`ref_engine.py`, `art_pipeline.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py`), квоты (`quotas.py`), отправка (`burst_sender.py`, `typos.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость, честный скоринг и полигон (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `diagnostics.py`, `time_parser.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
 | `skills/` | **19 Markdown-рецептов** (9 встроенных + 10 специализированных/одобренных); монтируется в Docker-песочницу как `/skills:ro`. |
 | `sandbox_image/` | 3 Dockerfile для многослойного образа `slavik-sandbox:v5` + единый скрипт сборки `scripts/build_sandbox.sh`. |
-| `scripts/` | 5 активных утилит оператора (авторизация Telegram, экзамен, ИИ-оценщик, офлайн-анализ поведения, единая сборка песочницы `build_sandbox.sh`) + `scripts/archive/` для исторических скриптов. |
+| `scripts/` | 6 активных утилит оператора (авторизация Telegram, экзамен, Полигон AI Lab `run_omni_polygon.py`, ИИ-оценщик, офлайн-анализ поведения, единая сборка песочницы `build_sandbox.sh`) + `scripts/archive/` для исторических скриптов. |
 | `tests/` | **36 тестовых файлов `test_*.py`** + 4 скрипта живых прогонов (`eval_golden.py`, `eval_slavik_arena.py`, `eval_slavik_finals.py`, `stress_test_all_tools_live.py`). |
 | `PRODUCT.md`, `DESIGN.md` | Спецификация продукта и дизайн-система **Slavik Minimalist Control Surface** (Light Paper / Dark Graphite). |
 | `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и **Конституция разработки Slavik Bot** (`AGENTS.md:18-38`: 6 законов против туннельных костылей и правила поддержки OpenWiki). |
@@ -123,6 +125,7 @@ flowchart LR
 | :--- | :--- |
 | `scripts/auth_telegram.py` | Первичная интерактивная авторизация юзербота Telethon и создание файла сессии `data/slavik.session` (`python3 scripts/auth_telegram.py`). |
 | `scripts/run_slavik_exam.py` | Запуск «Экзамена Славика» (`deterministic` или `--live`, опционально `--save` в `eval_runs` и `--json`). |
+| `scripts/run_omni_polygon.py` | CLI 24-кейсового Полигона AI Lab (`chat_id = -1001000001526`): `list [--tier A\|B\|C] [--json]`, `export-prompts`, `record-verdict --file verdict.json [--no-snapshot]` для записи оценок ИИ-Экзаменатора в `eval_runs` (`mode="polygon"`). |
 | `scripts/ai_review_cli.py` | Замкнутый цикл ИИ-Оценщика Antigravity: `status`, `pack [--format md|json]`, `submit --file review.json`, `snapshot --note ...`. |
 | `scripts/analyze_behavior.py` | Офлайн-отчёт по поведению Славика из `slavik.db` + `slavik_events.jsonl` (вкл. `.gz`): `--hours 24`, `--chat-id ...` или разбор одного `--turn-id ...`. |
 | `scripts/build_sandbox.sh` | Воспроизводимая однокомандная сборка всех слоёв Docker-образа `slavik-sandbox:v5` (есть режим `--dry-run`). |
@@ -132,12 +135,12 @@ flowchart LR
 
 ## Тестовая база и жёсткие архитектурные контракты (`tests/`)
 
-В `tests/` собраны **36 файлов `test_*.py`** (+ 4 скрипта живых прогонов), покрывающих эволюцию бота от v2 до v9.0: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_federation_and_window.py`, `test_v60_graph_dense.py`), Панель v2 (`test_v55_panel_v2.py`, `test_v70_ui_decision_tiers.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_video_vision_and_container_env.py`), Fish Audio (`test_v81_fish_s21_pro_free.py`), наблюдаемость v8.8 (`test_v87_observability_and_feedback.py`, `test_v88_metrics_exams_and_reviewer.py`), регрессионный пакет P1-фиксов (`test_v89_openwiki_p1_fixes.py`: 18+ `MediaEgressGate`, изоляция кэша `:nsfw=1`, `_validate_safe_regex`, конкурентные записи под `_write_lock` и CSRF `/api/*`) и комплексный пакет v9.0 (`test_v90_root_cause_upgrades.py`: честная наблюдаемость, кэш-калибровка `token_burn`, прямой STT + circuit breaker, SLA памяти `<50ms`, дедуп/`merge`/`resolve_loop`, `chat_analytics`, SQLite-first + Delta Backfill, `media_id` в `chat_inspect_image`, компактные 45 схем).
+В `tests/` собраны **36 файлов `test_*.py`** (+ 4 скрипта живых прогонов), покрывающих эволюцию бота от v2 до v9.2: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_federation_and_window.py`, `test_v60_graph_dense.py`), Панель v2 (`test_v55_panel_v2.py`, `test_v70_ui_decision_tiers.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_video_vision_and_container_env.py`), Fish Audio (`test_v81_fish_s21_pro_free.py`), наблюдаемость v8.8 (`test_v87_observability_and_feedback.py`, `test_v88_metrics_exams_and_reviewer.py`), регрессионный пакет P1-фиксов (`test_v89_openwiki_p1_fixes.py`: 18+ `MediaEgressGate`, изоляция кэша `:nsfw=1`, `_validate_safe_regex`, конкурентные записи под `_write_lock` и CSRF `/api/*`) и комплексный пакет v9.0–v9.2 (`test_v90_root_cause_upgrades.py`: честная наблюдаемость, кэш-калибровка `token_burn` и освобождение async-артов от `heavy_tools_short_reply`, прямой STT + circuit breaker, SLA памяти `<50ms`, дедуп/`merge`/`resolve_loop`, `chat_analytics`, SQLite-first + Delta Backfill, `media_id` в `chat_inspect_image`, компактные 45 схем, Examiner-First 5-столповый скоринг, `inspect_codebase_architecture`, 24 кейса Полигона AI Lab и `record_polygon_verdict`).
 
 ### Особые тесты-стражи, о которых важно знать перед правками
 1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`lines 30-140`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет, что **каждый** вызов `self.<method>()` и каждый межмодульный вызов по 18 главным атрибутам (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`) существует и совпадает по сигнатуре.
 2. **`tests/test_v78_perf_and_timeouts.py::test_v78_raised_timeouts_and_config_defaults`:** проверяет числовые таймауты песочницы и хода, а также делает буквальную проверку исходного кода `SlavikUserbot._generate_and_send_reply` через `inspect.getsource()`.
-3. **Запуск офлайн-набора:** `.venv/bin/python -m pytest -o asyncio_mode=auto tests/ ...` — **151 офлайн-тест** (включая `test_v89_openwiki_p1_fixes.py` и `test_v90_root_cause_upgrades.py`) + **16/16** детерминированных кейсов «Экзамена Славика» проходят на 100%.
+3. **Запуск офлайн-набора:** `.venv/bin/python -m pytest -o asyncio_mode=auto tests/ ...` — **152 офлайн-теста** (включая `test_v89_openwiki_p1_fixes.py` и `test_v90_root_cause_upgrades.py`) + **16/16** детерминированных кейсов «Экзамена Славика» проходят на 100%.
 
 ---
 
@@ -161,7 +164,8 @@ flowchart LR
 | **TurnLedger и `res#N`** | Журнал хода в `harness.py` (все чтения/записи/отправки) и компактные хэндлы `res#1`, `res#2` для сжатых длинных выводов инструментов. |
 | **IP pinning (`netguard.py`)** | Техника anti-SSRF: отправка HTTP-запроса напрямую на заранее проверенный публичный IP с сохранением `Host` и TLS SNI против DNS-rebinding атак. |
 | **Skills Forge** | Система черновиков `skill_drafts`, превращающая сложные успешные Python-решения в одобряемые владельцем рецепты `skills/*.md`. |
-| **Slavik Index и Watermark** | Композитный индекс здоровья бота (`0..100`) по 6 подсистемам и отметка `to_trace_id` последнего ревью ИИ-Оценщика (Antigravity). |
+| **Slavik Index, Runtime Index и Watermark** | Композитный индекс (`overall_index`, с v9.2 — `50/50` сплав рантайма и ИИ-Экзаменатора), чистый рантайм-балл 6 подсистем (`runtime_index`) и отметка `to_trace_id` последнего ревью ИИ-Экзаменатора (Antigravity). |
+| **Полигон AI Lab (`omni_polygon.py`)** | 24-кейсовый живой испытательный стенд (10 Tier A прямых исторических регрессий, 7 Tier B ловушек-аналогов, 7 Tier C новых сложных задач), который прогоняется в тестовом чате AI Lab и оценивается главным ИИ-Экзаменатором без штрафов за сарказм и характер. |
 | **«Скорострел» и `strict_hard_limits`** | Анти-флуд ограничение параллельных запросов от одного участника (`2` / `4` для Owner) и жёсткий режим чата без VIP-множителей с учётом сообщений владельца в бюджете чата. |
 
 ---

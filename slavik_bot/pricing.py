@@ -298,7 +298,8 @@ def evaluate_turn_anomalies(
         flags.append("wasted_autonomy")
         score += 15
 
-    if tcalls >= 3 and final_text_len < 120 and not sent_media_or_voice and not error:
+    has_async_art = bool(set(tnames) & {"generate_art", "generate_sticker_set"})
+    if tcalls >= 3 and final_text_len < 120 and not sent_media_or_voice and not has_async_art and not error:
         flags.append("heavy_tools_short_reply")
         score += 15
 
