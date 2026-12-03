@@ -260,6 +260,9 @@ class ShadowTelegramClient:
         search: Optional[str] = None,
         offset_date: Any = None,
         reply_to: Optional[int] = None,
+        from_user: Any = None,
+        filter: Any = None,
+        **_extra: Any,
     ) -> Any:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
@@ -299,6 +302,27 @@ class ShadowTelegramClient:
             if reply_to and int(reply_to) > 0:
                 wheres.append("thread_id=?")
                 params.append(int(reply_to))
+            if from_user is not None:
+                if isinstance(from_user, int):
+                    wheres.append("sender_id=?")
+                    params.append(int(from_user))
+                elif hasattr(from_user, "id") and getattr(from_user, "id", None) is not None:
+                    wheres.append("sender_id=?")
+                    params.append(int(getattr(from_user, "id")))
+                elif isinstance(from_user, str) and from_user.strip():
+                    fu = from_user.strip().lstrip("@").lower()
+                    wheres.append("(LOWER(sender_username)=? OR LOWER(sender_name) LIKE ?)")
+                    params.extend([fu, f"%{fu}%"])
+            if filter is not None:
+                fname = type(filter).__name__.lower() if not isinstance(filter, type) else filter.__name__.lower()
+                if "photo" in fname:
+                    wheres.append("media_type='photo'")
+                elif "video" in fname:
+                    wheres.append("media_type IN ('video','video_note','animation')")
+                elif "voice" in fname or "audio" in fname:
+                    wheres.append("media_type IN ('voice','audio')")
+                elif "document" in fname:
+                    wheres.append("media_type IN ('document','sticker','animation','file')")
             if offset_date is not None:
                 ts_d = offset_date.timestamp() if hasattr(offset_date, "timestamp") else float(offset_date)
                 wheres.append("ts <= ?")

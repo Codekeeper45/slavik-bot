@@ -54,6 +54,8 @@ SAFE_ART_SUFFIX = (
 CHAT_FALLBACK_BUDGET_SEC = 150.0
 SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
 EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+# Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
+_OPENCODE_429_UNTIL: float = 0.0
 
 
 UNSAFE_WEB_EXTRA_PATTERNS = [
@@ -456,7 +458,10 @@ class LLMClient:
         timeout: float = 25.0,
     ) -> list[list[float]]:
         """Batch embed texts via OpenCode Go gemini-embedding-2 (Matryoshka 768d vectors)."""
+        global _OPENCODE_429_UNTIL
         if not texts or not self.settings.opencode_go_api_key:
+            return []
+        if time.monotonic() < _OPENCODE_429_UNTIL:
             return []
         clean_in = [str(t or "")[:3000] for t in texts]
         base_model = (model or "gemini-embedding-2").split("/", 1)[-1].strip() or "gemini-embedding-2"
@@ -472,6 +477,9 @@ class LLMClient:
             json=payload,
             timeout=timeout,
         )
+        if r.status_code == 429:
+            _OPENCODE_429_UNTIL = time.monotonic() + 600.0
+            self._opencode_429_until = _OPENCODE_429_UNTIL
         r.raise_for_status()
         body = r.json()
         data = body.get("data") or []
@@ -498,8 +506,11 @@ class LLMClient:
         allow_fallback: bool = True,
     ) -> dict[str, Any]:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions via OpenCode Go SystemOne API."""
+        global _OPENCODE_429_UNTIL
         if not self.settings.opencode_go_api_key:
             raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
+        if time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0)):
+            raise RuntimeError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
         t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
         candidates = [base_model]
@@ -559,6 +570,10 @@ class LLMClient:
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
+                if r.status_code == 429:
+                    _OPENCODE_429_UNTIL = time.monotonic() + 600.0
+                    self._opencode_429_until = _OPENCODE_429_UNTIL
+                    break
             except Exception as e:
                 last_err = e
                 log.warning("SystemOne %s failed: %s", cand, e)
@@ -1234,7 +1249,10 @@ class LLMClient:
         # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame
         # (skipped briefly during an active OpenCode Go 429 cooldown so image checks don't stall on quota errors).
         now_m = time.monotonic()
-        opencode_rate_limited = now_m < float(getattr(self, "_opencode_429_until", 0.0) or 0.0)
+        opencode_rate_limited = now_m < max(
+            float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
+            _OPENCODE_429_UNTIL,
+        )
         if self.settings.opencode_go_api_key and not opencode_rate_limited:
             try:
                 worst_scores: dict[str, float] = {k: 0.0 for k in q_map}
