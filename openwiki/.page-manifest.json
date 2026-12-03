@@ -30,11 +30,11 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/mechanisms/observability-exams-and-ai-reviewer.md": {
-      "pageVersion": "sha256:de4bf1bae2b98fec68112b0f43e300d861a1e5c9da1cf3d70669153f494faf84",
+      "pageVersion": "sha256:a180bc73b2ed3d36be1028e407875c10745834f1f82d10b20e47b4353f9b0f5c",
       "completedBy": "antigravity",
-      "completedRunId": "ee3e4ae9-37e2-4d6a-b966-4d162ebd692e",
-      "gitHead": "e4d148bfb45168678cf142a1db14f7a0b9cff60e",
-      "sourceFingerprint": "sha256:48112d3084164246ee9d82f7313b8d1ad04f1f39917dbe4c01ace1b7d1db1a87"
+      "completedRunId": "385b945a-65d2-45fa-9997-b14dc985eed7",
+      "gitHead": "9ec3b565dba38da60c749c60b85a2acd0e9365da",
+      "sourceFingerprint": "sha256:db9b2a1a897930f25e2e14d152db4117550ce73631b3d8da33545493710c59d7"
     },
     "/openwiki/mechanisms/quotas-and-antiabuse.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -79,11 +79,11 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/reference/config-deployment-and-tests.md": {
-      "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
-      "sourceFingerprint": "sha256:32d3b0766d99153cd8799b6a758787b94b8d20029b06c86ec37838e35a3a561d",
-      "pageVersion": "sha256:0abd474fab6548f352f366834f3764808b65ba789183d178e1238b179c3ba45d",
+      "pageVersion": "sha256:f22328bc41baa2ab260c63965ed1932659f64e22cd4847995834fccea7ee685e",
       "completedBy": "antigravity",
-      "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
+      "completedRunId": "385b945a-65d2-45fa-9997-b14dc985eed7",
+      "gitHead": "9ec3b565dba38da60c749c60b85a2acd0e9365da",
+      "sourceFingerprint": "sha256:db9b2a1a897930f25e2e14d152db4117550ce73631b3d8da33545493710c59d7"
     },
     "/openwiki/reference/database-and-state.md": {
       "gitHead": "8d49af5403573f45fa354c02cde6c9ea55dc3ce8",
@@ -93,11 +93,11 @@
       "completedRunId": "3407648f-8a29-49a6-a0a7-20ca1735566a"
     },
     "/openwiki/reference/web-panel-and-api.md": {
-      "pageVersion": "sha256:d9484190d77a0a598801f3106b08868c668b9cac0539781dab96d0329691b4d5",
+      "pageVersion": "sha256:606205d92290c3328743c3ea11d49a832635b187dd0e00fa90664c6a124c320e",
       "completedBy": "antigravity",
-      "completedRunId": "ee3e4ae9-37e2-4d6a-b966-4d162ebd692e",
-      "gitHead": "e4d148bfb45168678cf142a1db14f7a0b9cff60e",
-      "sourceFingerprint": "sha256:48112d3084164246ee9d82f7313b8d1ad04f1f39917dbe4c01ace1b7d1db1a87"
+      "completedRunId": "385b945a-65d2-45fa-9997-b14dc985eed7",
+      "gitHead": "9ec3b565dba38da60c749c60b85a2acd0e9365da",
+      "sourceFingerprint": "sha256:db9b2a1a897930f25e2e14d152db4117550ce73631b3d8da33545493710c59d7"
     }
   }
 }
