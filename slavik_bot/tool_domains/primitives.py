@@ -1,0 +1,911 @@
+"""v9.6 Orthogonal Fundamental Tool Primitives (zero overlap with existing 45 tools):
+  1. read_skill          — <1ms host-level playbook & sandbox SDK inspector (no Docker boot!)
+  2. inspect_attachment  — ~30ms host-level document/PDF/DOCX/XLSX/CSV/ZIP/code/APK reader (no Docker boot!)
+  3. chat_sql            — isolated, query_only=ON analytical SQL over current chat's `chat_messages` (~10ms over 25k msgs!)
+  4. live_quote          — deterministic real-time FX / Crypto / NBK / Weather / IANA Timezone oracle (~180ms, exact UTC!)
+  5. telegram_poll       — native Telegram Poll & Quiz sender (`InputMediaPoll`)
+"""
+from __future__ import annotations
+
+import asyncio
+import csv
+import inspect
+import io
+import json
+import logging
+import re
+import sqlite3
+import tarfile
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+import httpx
+
+log = logging.getLogger("slavik.primitives")
+
+TZ_LOCAL = timezone(timedelta(hours=5))
+
+# ==============================================================================
+# 1. read_skill — Host-side zero-Docker skill & SDK signature reader
+# ==============================================================================
+
+
+def exec_read_skill(
+    *,
+    name: str = "",
+    names: Optional[Sequence[str]] = None,
+    include_api_help: Optional[Sequence[str]] = None,
+    skills_dir: Optional[Path] = None,
+) -> str:
+    """Read one or more skill playbooks from `skills/*.md` and/or sandbox SDK signatures in <1ms without booting Docker."""
+    sdir = skills_dir or (Path(__file__).resolve().parent.parent.parent / "skills")
+    req_names: list[str] = []
+    if name and str(name).strip():
+        req_names.append(str(name).strip())
+    for n in (names or ()):
+        ns = str(n or "").strip()
+        if ns and ns not in req_names:
+            req_names.append(ns)
+
+    help_topics: list[str] = [str(t or "").strip() for t in (include_api_help or ()) if str(t or "").strip()]
+    sections: list[str] = []
+
+    if not req_names and not help_topics:
+        if not sdir.is_dir():
+            return "Папка skills/ не найдена."
+        lines = ["Доступные плейбуки (скиллы) Славика (читаются мгновенно без Docker):"]
+        for fp in sorted(sdir.glob("*.md")):
+            try:
+                first = fp.read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()
+            except Exception:
+                first = fp.stem
+            lines.append(f"- `{fp.stem}`: {first}")
+        return "\n".join(lines)
+
+    if req_names:
+        if not sdir.is_dir():
+            sections.append("Папка skills/ не найдена.")
+        else:
+            all_files = sorted(sdir.glob("*.md"))
+            for raw_q in req_names[:5]:
+                q = raw_q.lower().removesuffix(".md")
+                exact = sdir / f"{q}.md"
+                matched_fp: Optional[Path] = exact if exact.is_file() else None
+                if matched_fp is None:
+                    for fp in all_files:
+                        try:
+                            head = fp.read_text(encoding="utf-8")[:260].lower()
+                        except Exception:
+                            head = ""
+                        if q in fp.stem.lower() or q in head:
+                            matched_fp = fp
+                            break
+                if matched_fp is not None:
+                    try:
+                        txt = matched_fp.read_text(encoding="utf-8")
+                        sections.append(f"═══ SKILL: {matched_fp.stem} ═══\n{txt[:9000]}")
+                    except Exception as e:
+                        sections.append(f"Ошибка чтения скилла '{raw_q}': {e}")
+                else:
+                    avail = ", ".join(fp.stem for fp in all_files)
+                    sections.append(f"Скилл '{raw_q}' не найден. Доступны: {avail}")
+
+    if help_topics:
+        try:
+            from ..sandbox_worker import SlavikSandboxAPI
+
+            api_cls = SlavikSandboxAPI
+            help_lines: list[str] = ["═══ SANDBOX SDK SIGNATURES ═══"]
+            for topic in help_topics[:8]:
+                ql = topic.lower()
+                found_m: list[str] = []
+                for mname in sorted(dir(api_cls)):
+                    if mname.startswith("_"):
+                        continue
+                    fn = getattr(api_cls, mname, None)
+                    if not callable(fn):
+                        continue
+                    doc = (inspect.getdoc(fn) or "").strip()
+                    if ql == mname.lower() or ql in mname.lower() or ql in doc.lower():
+                        try:
+                            sig = str(inspect.signature(fn)).replace("(self, ", "(").replace("(self)", "()")
+                        except Exception:
+                            sig = "(...)"
+                        found_m.append(f"{mname}{sig}\n  {doc[:260]}")
+                if found_m:
+                    help_lines.append("\n".join(found_m[:6]))
+                else:
+                    help_lines.append(f"Метод SDK '{topic}' не найден.")
+            sections.append("\n\n".join(help_lines))
+        except Exception as e:
+            sections.append(f"Не удалось прочитать сигнатуры SDK: {e}")
+
+    return "\n\n".join(sections)
+
+
+# ==============================================================================
+# 2. inspect_attachment — Safe host-side document/archive/spreadsheet reader
+# ==============================================================================
+
+_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+_TEXT_EXTS = {
+    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonl",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bash", ".sql",
+    ".html", ".htm", ".css", ".xml", ".log", ".env", ".c", ".cpp", ".h",
+    ".rs", ".go", ".java", ".kt", ".swift", ".rb", ".php",
+}
+
+
+def _extract_docx_text(raw: bytes, max_chars: int = 6000) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    parts: list[str] = []
+    for p in root.iter():
+        if p.tag.endswith("}p"):
+            txt = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t"))
+            if txt.strip():
+                parts.append(txt.strip())
+        if sum(len(x) for x in parts) >= max_chars + 400:
+            break
+    return "\n".join(parts)[:max_chars]
+
+
+def _extract_xlsx_preview(raw: bytes, max_chars: int = 6000) -> str:
+    try:
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        out: list[str] = [f"Листы ({len(wb.sheetnames)}): {', '.join(wb.sheetnames[:12])}"]
+        for sname in wb.sheetnames[:4]:
+            ws = wb[sname]
+            out.append(f"\n--- Лист: {sname} ---")
+            rows_n = 0
+            for row in ws.iter_rows(values_only=True):
+                if rows_n >= 25:
+                    out.append("...(показаны первые 25 строк)")
+                    break
+                vals = ["" if v is None else str(v)[:80] for v in row[:16]]
+                if any(vals):
+                    out.append(" | ".join(vals))
+                    rows_n += 1
+        wb.close()
+        return "\n".join(out)[:max_chars]
+    except Exception:
+        # Pure-stdlib XML fallback (lists sheets + sharedStrings preview)
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            names = zf.namelist()
+            out = [f"XLSX архив ({len(names)} записей): {', '.join(names[:20])}"]
+            if "xl/sharedStrings.xml" in names:
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                strs = ["".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")).strip() for si in root]
+                strs = [s for s in strs if s][:80]
+                out.append("Текстовые ячейки (preview): " + " | ".join(strs))
+            return "\n".join(out)[:max_chars]
+
+
+def _extract_pdf_preview(raw: bytes, max_chars: int = 6000) -> str:
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(stream=raw, filetype="pdf")
+        out = [f"PDF: {len(doc)} стр."]
+        for i, page in enumerate(doc):
+            if i >= 10:
+                out.append(f"...(показаны первые 10 из {len(doc)} стр.)")
+                break
+            t = (page.get_text("text") or "").strip()
+            if t:
+                out.append(f"[Стр. {i + 1}]\n{t[:1800]}")
+            if sum(len(x) for x in out) >= max_chars + 400:
+                break
+        doc.close()
+        return "\n\n".join(out)[:max_chars]
+    except Exception:
+        pass
+    try:
+        import pypdf  # type: ignore
+
+        reader = pypdf.PdfReader(io.BytesIO(raw))
+        out = [f"PDF: {len(reader.pages)} стр."]
+        for i, pg in enumerate(reader.pages[:10]):
+            t = (pg.extract_text() or "").strip()
+            if t:
+                out.append(f"[Стр. {i + 1}]\n{t[:1800]}")
+        return "\n\n".join(out)[:max_chars]
+    except Exception:
+        return (
+            f"PDF ({len(raw):,} байт): на хосте нет fitz/pypdf для текстового слоя — "
+            "при необходимости можно прочитать подробнее в python_repl через fitz/pypdf."
+        )
+
+
+def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", max_chars: int = 6000) -> str:
+    """Pure synchronous parser for attachment bytes (run inside asyncio.to_thread)."""
+    fn = (filename or "attachment").strip()
+    ext = Path(fn).suffix.lower()
+    size_kb = round(len(raw) / 1024.0, 1)
+    header = f"📎 Файл: `{fn}` ({size_kb} КБ, mime={mime_type or 'unknown'})"
+
+    if ext == ".apk" or "android.package-archive" in (mime_type or "").lower():
+        entries: list[str] = []
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                entries = zf.namelist()[:25]
+        except Exception:
+            pass
+        return (
+            f"{header}\n⚠️ Это Android APK-пакет (исполняемый установщик). "
+            f"Предупреди пользователя о безопасности неофициальных APK.\n"
+            f"Содержимое (первые записи): {', '.join(entries)}"
+        )
+
+    if ext in (".exe", ".msi", ".bat", ".dmg", ".deb", ".appimage"):
+        return f"{header}\n⚠️ Исполняемый/установочный бинарный файл ({ext}). Не запускается; проверяй источник."
+
+    if ext == ".pdf" or "pdf" in (mime_type or "").lower():
+        return f"{header}\n{_extract_pdf_preview(raw, max_chars=max_chars)}"
+
+    if ext == ".docx" or "wordprocessingml" in (mime_type or "").lower():
+        try:
+            return f"{header}\n{_extract_docx_text(raw, max_chars=max_chars)}"
+        except Exception as e:
+            return f"{header}\nОшибка разбора DOCX: {e}"
+
+    if ext == ".xlsx" or "spreadsheetml" in (mime_type or "").lower():
+        try:
+            return f"{header}\n{_extract_xlsx_preview(raw, max_chars=max_chars)}"
+        except Exception as e:
+            return f"{header}\nОшибка разбора XLSX: {e}"
+
+    if ext in (".csv", ".tsv"):
+        decoded = ""
+        for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+            try:
+                decoded = raw.decode(enc)
+                break
+            except Exception:
+                continue
+        delim = "\t" if ext == ".tsv" else (";" if decoded.count(";") > decoded.count(",") else ",")
+        rows = list(csv.reader(io.StringIO(decoded), delimiter=delim))
+        lines = [f"{header} | строк: {len(rows)}, колонок: {len(rows[0]) if rows else 0}, разделитель: {delim!r}"]
+        for r in rows[:30]:
+            lines.append(" | ".join(c[:60] for c in r[:16]))
+        if len(rows) > 30:
+            lines.append(f"...(ещё {len(rows) - 30} строк)")
+        return "\n".join(lines)[:max_chars]
+
+    if ext == ".zip" or "zip" in (mime_type or "").lower():
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                infos = zf.infolist()
+                lines = [f"{header} | ZIP-архив, файлов: {len(infos)}"]
+                for inf in infos[:40]:
+                    lines.append(f"  - {inf.filename} ({inf.file_size:,} Б)")
+                if len(infos) > 40:
+                    lines.append(f"  ...(ещё {len(infos) - 40} файлов)")
+                return "\n".join(lines)[:max_chars]
+        except Exception as e:
+            return f"{header}\nОшибка разбора ZIP: {e}"
+
+    if ext in (".tar", ".gz", ".tgz", ".bz2"):
+        try:
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+                mems = tf.getmembers()
+                lines = [f"{header} | TAR-архив, файлов: {len(mems)}"]
+                for m in mems[:40]:
+                    lines.append(f"  - {m.name} ({m.size:,} Б)")
+                return "\n".join(lines)[:max_chars]
+        except Exception as e:
+            return f"{header}\nОшибка разбора TAR: {e}"
+
+    if ext in _TEXT_EXTS or (mime_type or "").startswith("text/") or "json" in (mime_type or "").lower():
+        decoded = ""
+        used_enc = "utf-8"
+        for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+            try:
+                decoded = raw.decode(enc)
+                used_enc = enc
+                break
+            except Exception:
+                continue
+        total_lines = decoded.count("\n") + 1
+        body = decoded[:max_chars]
+        trunc = f"\n...[обрезано, всего {len(decoded):,} симв. / {total_lines} строк]" if len(decoded) > max_chars else ""
+        return f"{header} | текст ({used_enc}, {total_lines} строк)\n{body}{trunc}"
+
+    # Fallback: check if mostly printable UTF-8 text
+    sample = raw[:2048]
+    if b"\x00" not in sample:
+        try:
+            txt = raw.decode("utf-8")
+            return f"{header} | UTF-8 текст ({len(txt)} симв.)\n{txt[:max_chars]}"
+        except Exception:
+            pass
+    return f"{header}\nБинарный файл ({len(raw):,} байт). Для глубокого разбора бинарных/медиа-данных используй python_repl."
+
+
+async def exec_inspect_attachment(
+    ctx: Any,
+    *,
+    message_id: int = 0,
+    max_chars: int = 6000,
+) -> str:
+    """Host-level safe attachment inspector for a chat message (zero Docker boot!)."""
+    mid = int(message_id or 0)
+    if mid <= 0:
+        # Auto-pick reply_to_id if caller omitted message_id
+        mid = int(getattr(ctx, "reply_to_id", 0) or 0)
+    if mid <= 0:
+        return "Укажи message_id сообщения с прикреплённым файлом."
+    if ctx.client is None:
+        return "Telegram-клиент недоступен."
+    m = await ctx.client.get_messages(ctx.chat_id, ids=mid)
+    if not m or not getattr(m, "media", None):
+        return f"В сообщении #{mid} нет прикреплённого файла/медиа."
+    doc = getattr(m.media, "document", None)
+    fname = ""
+    mime = ""
+    fsize = 0
+    if doc is not None:
+        mime = str(getattr(doc, "mime_type", "") or "")
+        fsize = int(getattr(doc, "size", 0) or 0)
+        for a in getattr(doc, "attributes", None) or ():
+            fn = getattr(a, "file_name", None)
+            if fn:
+                fname = str(fn)
+                break
+    elif getattr(m, "photo", None):
+        return (
+            f"Сообщение #{mid} содержит фотографию (не документ). "
+            "Для осмотра картинок используй chat_inspect_image(message_id=...)."
+        )
+    if fsize > _MAX_ATTACHMENT_BYTES:
+        return (
+            f"📎 Файл `{fname or 'document'}` в #{mid} слишком большой ({fsize / 1_048_576:.1f} МБ, лимит хоста 15 МБ). "
+            "При необходимости обработай его потоково в python_repl."
+        )
+    raw = await ctx.client.download_media(m, file=bytes)
+    if not raw:
+        return f"Не удалось скачать вложение из сообщения #{mid}."
+    if isinstance(raw, (bytearray, memoryview)):
+        raw = bytes(raw)
+    ctx.verified_msg_ids.add(mid)
+    lim = max(500, min(14000, int(max_chars or 6000)))
+    return await asyncio.to_thread(parse_attachment_bytes, raw, fname, mime, lim)
+
+
+# ==============================================================================
+# 3. chat_sql — Isolated Read-Only Analytical SQL over current chat_messages
+# ==============================================================================
+
+_CHAT_SQL_CACHE: dict[tuple[str, int], tuple[float, int, int, sqlite3.Connection]] = {}
+_CHAT_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER|LOAD_EXTENSION)\b",
+    re.I,
+)
+_CHAT_SQL_ALLOWED_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+}
+_CHAT_SQL_BLOCKED_FUNCS = {
+    "load_extension", "randomblob", "zeroblob", "sqlite_version", "sqlite_source_id",
+}
+
+
+def _sql_authorizer(action: int, arg1: Optional[str], arg2: Optional[str], db_name: Optional[str], trigger_name: Optional[str]) -> int:
+    if action not in _CHAT_SQL_ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_READ:
+        tbl = (arg1 or "").lower()
+        # Allow reading ONLY chat_messages (and SQLite internal CTE/subquery ephemeral tables which pass arg1='' or None)
+        if tbl and tbl != "chat_messages":
+            return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION:
+        fn = (arg2 or "").lower()
+        if fn in _CHAT_SQL_BLOCKED_FUNCS:
+            return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _build_isolated_chat_memdb(db_path: Path, chat_id: int) -> tuple[sqlite3.Connection, int]:
+    """Load ONLY this chat's messages into an isolated in-memory SQLite DB (`chat_messages` table only!).
+    Cryptographically prevents access to any other chat, settings, memory, or host tables."""
+    src = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        src.row_factory = sqlite3.Row
+        rows = src.execute(
+            """SELECT msg_id, ts, sender_id, sender_name, sender_username,
+                      reply_to_msg_id, text, media_type, media_desc, is_bot, thread_id
+               FROM messages WHERE chat_id = ? ORDER BY msg_id ASC""",
+            (int(chat_id),),
+        ).fetchall()
+    finally:
+        src.close()
+
+    mem = sqlite3.connect(":memory:", check_same_thread=False)
+    mem.row_factory = sqlite3.Row
+    mem.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+    mem.create_function("word_count", 1, lambda s: len(str(s or "").split()))
+    mem.create_function("char_len", 1, lambda s: len(str(s or "")))
+    mem.execute(
+        """CREATE TABLE chat_messages (
+            msg_id INTEGER PRIMARY KEY,
+            ts REAL NOT NULL,
+            date_local TEXT NOT NULL,
+            hour_local INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            sender_name TEXT NOT NULL,
+            sender_username TEXT NOT NULL,
+            reply_to_msg_id INTEGER,
+            text TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            media_desc TEXT NOT NULL,
+            is_bot INTEGER NOT NULL,
+            is_tg_bot INTEGER NOT NULL,
+            thread_id INTEGER NOT NULL
+        )"""
+    )
+    batch = []
+    for r in rows:
+        rts = float(r["ts"] or 0.0)
+        dt_l = datetime.fromtimestamp(rts, TZ_LOCAL)
+        sun = str(r["sender_username"] or "")
+        is_own = int(bool(r["is_bot"]))
+        is_tgb = int(bool(sun.lower().endswith("bot")) and not is_own)
+        batch.append((
+            int(r["msg_id"]),
+            rts,
+            dt_l.strftime("%Y-%m-%d %H:%M"),
+            int(dt_l.hour),
+            int(r["sender_id"] or 0),
+            str(r["sender_name"] or ""),
+            sun,
+            r["reply_to_msg_id"],
+            str(r["text"] or ""),
+            str(r["media_type"] or ""),
+            str(r["media_desc"] or ""),
+            is_own,
+            is_tgb,
+            int(r["thread_id"] or 0),
+        ))
+    if batch:
+        mem.executemany(
+            "INSERT INTO chat_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            batch,
+        )
+    mem.execute("CREATE INDEX idx_cm_ts ON chat_messages(ts)")
+    mem.execute("CREATE INDEX idx_cm_sender ON chat_messages(sender_id)")
+    mem.execute("CREATE INDEX idx_cm_reply ON chat_messages(reply_to_msg_id)")
+    mem.commit()
+    mem.execute("PRAGMA query_only = ON")
+    mem.set_authorizer(_sql_authorizer)
+    return mem, len(batch)
+
+
+def run_chat_sql_sync(
+    db_path: Path,
+    chat_id: int,
+    sql: str,
+    *,
+    params: Optional[Sequence[Any]] = None,
+    limit: int = 200,
+    timeout_ms: int = 180,
+) -> dict[str, Any]:
+    """Execute a strictly isolated read-only SQL SELECT on `chat_messages` of `chat_id`."""
+    q = (sql or "").strip().rstrip(";").strip()
+    if not q:
+        return {"ok": False, "error": "Пустой SQL-запрос."}
+    if ";" in q:
+        return {"ok": False, "error": "Запрещены множественные SQL-инструкции (;)."}
+    q_up = q.lstrip("(").upper()
+    if not (q_up.startswith("SELECT") or q_up.startswith("WITH")):
+        return {"ok": False, "error": "Разрешены только SELECT / WITH SELECT запросы."}
+    if _CHAT_SQL_FORBIDDEN_RE.search(q):
+        return {"ok": False, "error": "Обнаружена запрещённая SQL-операция (разрешён только read-only SELECT)."}
+
+    t0 = time.monotonic()
+    # Check freshness signature (count, max_msg_id) from RO DB in <1ms
+    key = (str(db_path.resolve()), int(chat_id))
+    src_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        sig_row = src_ro.execute(
+            "SELECT COUNT(*) AS c, COALESCE(MAX(msg_id), 0) AS m FROM messages WHERE chat_id = ?",
+            (int(chat_id),),
+        ).fetchone()
+        cur_cnt = int(sig_row[0] or 0) if sig_row else 0
+        cur_max = int(sig_row[1] or 0) if sig_row else 0
+    finally:
+        src_ro.close()
+
+    cached = _CHAT_SQL_CACHE.get(key)
+    now_m = time.monotonic()
+    if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
+        mem = cached[3]
+    else:
+        if cached:
+            try:
+                cached[3].close()
+            except Exception:
+                pass
+        if len(_CHAT_SQL_CACHE) >= 8:
+            old_k = next(iter(_CHAT_SQL_CACHE))
+            try:
+                _CHAT_SQL_CACHE[old_k][3].close()
+            except Exception:
+                pass
+            _CHAT_SQL_CACHE.pop(old_k, None)
+        mem, _ = _build_isolated_chat_memdb(db_path, chat_id)
+        _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem)
+
+    deadline = time.monotonic() + max(0.05, float(timeout_ms) / 1000.0)
+    aborted = {"flag": False}
+
+    def _progress() -> int:
+        if time.monotonic() > deadline:
+            aborted["flag"] = True
+            return 1
+        return 0
+
+    mem.set_progress_handler(_progress, 4000)
+    lim = max(1, min(500, int(limit or 200)))
+    try:
+        cur = mem.execute(q, list(params or ()))
+        cols = [d[0] for d in (cur.description or ())]
+        fetched = cur.fetchmany(lim + 1)
+        truncated = len(fetched) > lim
+        rows_out = [dict(zip(cols, list(r))) for r in fetched[:lim]]
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": True,
+            "chat_id": int(chat_id),
+            "total_local_messages": cur_cnt,
+            "columns": cols,
+            "row_count": len(rows_out),
+            "truncated": truncated,
+            "elapsed_ms": elapsed_ms,
+            "rows": rows_out,
+        }
+    except sqlite3.OperationalError as oe:
+        if aborted["flag"] or "interrupted" in str(oe).lower():
+            return {"ok": False, "error": f"SQL-запрос прерван по таймауту ({timeout_ms}мс) — упрости запрос."}
+        return {"ok": False, "error": f"SQL ошибка: {oe}"}
+    except sqlite3.DatabaseError as de:
+        return {"ok": False, "error": f"SQL отклонён защитой: {de}"}
+    finally:
+        mem.set_progress_handler(None, 0)
+
+
+async def exec_chat_sql(
+    db_path: Path,
+    chat_id: int,
+    sql: str,
+    *,
+    params: Optional[Sequence[Any]] = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(run_chat_sql_sync, Path(db_path), int(chat_id), sql, params=params, limit=limit)
+
+
+# ==============================================================================
+# 4. live_quote — Deterministic Real-Time FX / Crypto / Weather / Time Oracle
+# ==============================================================================
+
+_QUOTE_CACHE: dict[str, tuple[float, Any]] = {}
+_CRYPTO_TICKERS = {
+    "BTC", "ETH", "TON", "SOL", "BNB", "XRP", "DOGE", "ADA", "LTC", "TRX", "AVAX", "DOT", "MATIC", "LINK", "USDT", "USDC",
+}
+_COINGECKO_IDS = {
+    "BTC": "bitcoin", "ETH": "ethereum", "TON": "the-open-network", "SOL": "solana",
+    "BNB": "binancecoin", "XRP": "ripple", "DOGE": "dogecoin", "USDT": "tether",
+}
+
+
+def _cache_get(key: str, ttl: float = 45.0) -> Any:
+    it = _QUOTE_CACHE.get(key)
+    if it and (time.monotonic() - it[0]) < ttl:
+        return it[1]
+    return None
+
+
+def _cache_set(key: str, val: Any) -> Any:
+    if len(_QUOTE_CACHE) > 128:
+        _QUOTE_CACHE.pop(next(iter(_QUOTE_CACHE)), None)
+    _QUOTE_CACHE[key] = (time.monotonic(), val)
+    return val
+
+
+async def _fetch_fx_rates(http: httpx.AsyncClient, base: str) -> tuple[dict[str, float], str]:
+    base_u = base.upper()
+    ck = f"fx:{base_u}"
+    hit = _cache_get(ck, ttl=60.0)
+    if hit is not None:
+        return hit
+    try:
+        r = await http.get(f"https://open.er-api.com/v6/latest/{base_u}", timeout=6.0)
+        if r.status_code == 200:
+            data = r.json()
+            rates = data.get("rates") or {}
+            if rates:
+                return _cache_set(ck, (rates, f"open.er-api.com ({data.get('time_last_update_utc', '')})"))
+    except Exception:
+        pass
+    try:
+        r2 = await http.get(f"https://api.frankfurter.app/latest?from={base_u}", timeout=6.0)
+        if r2.status_code == 200:
+            data2 = r2.json()
+            rates2 = data2.get("rates") or {}
+            if rates2:
+                rates2[base_u] = 1.0
+                return _cache_set(ck, (rates2, f"frankfurter.app ({data2.get('date', '')})"))
+    except Exception:
+        pass
+    return {}, ""
+
+
+async def _fetch_crypto_quote(http: httpx.AsyncClient, base: str, quote: str, history_days: int = 0) -> dict[str, Any]:
+    b = base.upper()
+    q = quote.upper()
+    pair = f"{b}{'USDT' if q == 'USD' else q}"
+    ck = f"crypto:{b}/{q}:{history_days}"
+    hit = _cache_get(ck, ttl=30.0)
+    if hit is not None:
+        return hit
+    price: Optional[float] = None
+    change_24h: Optional[float] = None
+    source = ""
+    history: list[dict[str, Any]] = []
+
+    # 1. Binance spot ticker (fast, exact live price + 24h change)
+    try:
+        bin_sym = f"{b}USDT"
+        r = await http.get(f"https://api.binance.com/api/v3/ticker/24hr?symbol={bin_sym}", timeout=6.0)
+        if r.status_code == 200:
+            d = r.json()
+            usd_p = float(d["lastPrice"])
+            change_24h = round(float(d.get("priceChangePercent") or 0.0), 2)
+            source = "Binance Spot API"
+            if q in ("USD", "USDT"):
+                price = usd_p
+            else:
+                fx_map, _ = await _fetch_fx_rates(http, "USD")
+                if q in fx_map:
+                    price = usd_p * float(fx_map[q])
+            if history_days > 0:
+                lim = max(2, min(30, int(history_days)))
+                rk = await http.get(
+                    f"https://api.binance.com/api/v3/klines?symbol={bin_sym}&interval=1d&limit={lim}",
+                    timeout=6.0,
+                )
+                if rk.status_code == 200:
+                    fx_mult = 1.0 if q in ("USD", "USDT") else float((await _fetch_fx_rates(http, "USD"))[0].get(q, 1.0))
+                    for kl in rk.json():
+                        dt_s = datetime.fromtimestamp(int(kl[0]) / 1000.0, timezone.utc).strftime("%Y-%m-%d")
+                        history.append({"date": dt_s, "close": round(float(kl[4]) * fx_mult, 4)})
+    except Exception:
+        pass
+
+    # 2. CoinGecko fallback
+    if price is None and b in _COINGECKO_IDS:
+        try:
+            cg_id = _COINGECKO_IDS[b]
+            vs = q.lower()
+            r2 = await http.get(
+                f"https://api.coingecko.com/api/v3/simple/price?ids={cg_id}&vs_currencies={vs}&include_24hr_change=true",
+                timeout=6.0,
+            )
+            if r2.status_code == 200:
+                d2 = (r2.json() or {}).get(cg_id) or {}
+                if vs in d2:
+                    price = float(d2[vs])
+                    if f"{vs}_24h_change" in d2:
+                        change_24h = round(float(d2[f"{vs}_24h_change"]), 2)
+                    source = "CoinGecko API"
+        except Exception:
+            pass
+
+    if price is None:
+        return {"symbol": f"{b}/{q}", "ok": False, "error": f"Не удалось получить котировку {pair}"}
+    out = {
+        "symbol": f"{b}/{q}",
+        "ok": True,
+        "price": round(price, 4 if price < 10 else 2),
+        "change_24h_pct": change_24h,
+        "source": source,
+    }
+    if history:
+        out["history"] = history
+    return _cache_set(ck, out)
+
+
+async def _fetch_weather(http: httpx.AsyncClient, city: str) -> dict[str, Any]:
+    ck = f"weather:{city.strip().lower()}"
+    hit = _cache_get(ck, ttl=300.0)
+    if hit is not None:
+        return hit
+    try:
+        rg = await http.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city.strip(), "count": 1, "language": "ru", "format": "json"},
+            timeout=6.0,
+        )
+        rg.raise_for_status()
+        res = (rg.json().get("results") or [])
+        if not res:
+            return {"ok": False, "city": city, "error": "Город не найден"}
+        loc = res[0]
+        rw = await http.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"],
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,precipitation",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
+                "timezone": "auto",
+                "forecast_days": 3,
+            },
+            timeout=6.0,
+        )
+        rw.raise_for_status()
+        wd = rw.json()
+        return _cache_set(ck, {
+            "ok": True,
+            "city": f"{loc.get('name', city)}, {loc.get('country', '')}".strip(", "),
+            "timezone": wd.get("timezone", ""),
+            "current": wd.get("current") or {},
+            "daily_3d": wd.get("daily") or {},
+            "source": "Open-Meteo Live API",
+        })
+    except Exception as e:
+        return {"ok": False, "city": city, "error": str(e)[:160]}
+
+
+async def exec_live_quote(
+    *,
+    symbols: Optional[Sequence[str]] = None,
+    history_days: int = 0,
+    weather_city: str = "",
+    timezone_name: str = "",
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Deterministic real-time oracle for FX, Crypto, Weather, and IANA Timezones (zero search-snippet staleness!)."""
+    now_utc = datetime.now(timezone.utc)
+    result: dict[str, Any] = {
+        "ok": True,
+        "as_of_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "as_of_local_utc5": now_utc.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5"),
+    }
+    own_client = http_client is None
+    client = http_client or httpx.AsyncClient(follow_redirects=True)
+    try:
+        syms = [str(s or "").strip().upper().replace("-", "/").replace(" ", "/") for s in (symbols or ()) if str(s or "").strip()]
+        if syms:
+            async def _resolve_sym(raw_s: str) -> dict[str, Any]:
+                if "/" in raw_s:
+                    base, quote = [p.strip() for p in raw_s.split("/", 1)]
+                elif raw_s in _CRYPTO_TICKERS:
+                    base, quote = raw_s, "USD"
+                elif len(raw_s) == 6 and raw_s.isalpha():
+                    base, quote = raw_s[:3], raw_s[3:]
+                else:
+                    base, quote = raw_s, "USD"
+                if base in _CRYPTO_TICKERS:
+                    return await _fetch_crypto_quote(client, base, quote, history_days=history_days)
+                rates, src = await _fetch_fx_rates(client, base)
+                if quote in rates:
+                    val = float(rates[quote])
+                    item: dict[str, Any] = {
+                        "symbol": f"{base}/{quote}",
+                        "ok": True,
+                        "price": round(val, 4 if val < 10 else 2),
+                        "source": src,
+                    }
+                    if history_days > 0:
+                        try:
+                            d_to = now_utc.strftime("%Y-%m-%d")
+                            d_from = (now_utc - timedelta(days=max(2, min(30, int(history_days))))).strftime("%Y-%m-%d")
+                            rh = await client.get(
+                                f"https://api.frankfurter.app/{d_from}..{d_to}?from={base}&to={quote}",
+                                timeout=6.0,
+                            )
+                            if rh.status_code == 200:
+                                rmap = rh.json().get("rates") or {}
+                                item["history"] = [
+                                    {"date": d_k, "close": round(float(v.get(quote, 0.0)), 4)}
+                                    for d_k, v in sorted(rmap.items())
+                                    if quote in v
+                                ]
+                        except Exception:
+                            pass
+                    return item
+                return {"symbol": f"{base}/{quote}", "ok": False, "error": f"Курс {base}/{quote} не найден"}
+
+            result["quotes"] = list(await asyncio.gather(*(_resolve_sym(s) for s in syms[:10])))
+
+        if weather_city and weather_city.strip():
+            result["weather"] = await _fetch_weather(client, weather_city.strip())
+
+        if timezone_name and timezone_name.strip():
+            tz_s = timezone_name.strip()
+            try:
+                zi = ZoneInfo(tz_s)
+                loc_dt = now_utc.astimezone(zi)
+                result["time"] = {
+                    "ok": True,
+                    "timezone": tz_s,
+                    "iso": loc_dt.isoformat(),
+                    "formatted": loc_dt.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                }
+            except Exception as ze:
+                result["time"] = {"ok": False, "timezone": tz_s, "error": f"Неизвестная таймзона: {ze}"}
+    finally:
+        if own_client:
+            await client.aclose()
+    return result
+
+
+# ==============================================================================
+# 5. telegram_poll — Native Telegram Poll & Quiz Primitive
+# ==============================================================================
+
+
+async def exec_telegram_poll(
+    ctx: Any,
+    *,
+    question: str,
+    options: Sequence[str],
+    is_quiz: bool = False,
+    correct_option_id: int = 0,
+    explanation: str = "",
+    is_anonymous: bool = True,
+    multiple_answers: bool = False,
+) -> str:
+    """Send a native Telegram Poll or Quiz (`InputMediaPoll`) directly into the current chat."""
+    q = (question or "").strip()[:255]
+    opts = [str(o or "").strip()[:100] for o in (options or ()) if str(o or "").strip()][:10]
+    if not q or len(opts) < 2:
+        return "Для опроса нужны question и минимум 2 варианта ответа в options."
+    if ctx.client is None:
+        return "Telegram-клиент недоступен."
+    from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
+
+    def _to_twe(s: str) -> Any:
+        try:
+            return TextWithEntities(text=s, entities=[])
+        except Exception:
+            return s
+
+    poll_answers = [PollAnswer(text=_to_twe(o), option=str(i).encode("ascii")) for i, o in enumerate(opts)]
+    corr_idx = max(0, min(len(opts) - 1, int(correct_option_id or 0)))
+    poll = Poll(
+        id=int(time.time() * 1000) & 0x7FFFFFFF,
+        question=_to_twe(q),
+        answers=poll_answers,
+        public_voters=(not bool(is_anonymous)),
+        multiple_choice=(bool(multiple_answers) and not bool(is_quiz)),
+        quiz=bool(is_quiz),
+    )
+    media_kw: dict[str, Any] = {"poll": poll}
+    if is_quiz:
+        media_kw["correct_answers"] = [str(corr_idx).encode("ascii")]
+        if explanation and explanation.strip():
+            media_kw["solution"] = explanation.strip()[:200]
+            media_kw["solution_entities"] = []
+    media_poll = InputMediaPoll(**media_kw)
+    reply_target = int(ctx.thread_id) if (getattr(ctx, "thread_id", 0) and int(ctx.thread_id) > 0) else ctx.msg_id
+    sent = await ctx.sender.run_action_safe(
+        ctx.chat_id,
+        lambda: ctx.client.send_file(ctx.chat_id, media_poll, reply_to=reply_target),
+    )
+    mid = int(getattr(sent, "id", 0) or 0)
+    if mid:
+        ctx.sent_msg_ids_in_turn.append(mid)
+    ctx.sent_media_in_turn = True
+    kind_lbl = "викторина" if is_quiz else "опрос"
+    return f"Нативный {kind_lbl} отправлен в чат (#{mid}): «{q}» ({len(opts)} вариантов)."

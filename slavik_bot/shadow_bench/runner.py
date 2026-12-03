@@ -381,6 +381,33 @@ async def run_single_shadow_case(
 ) -> dict[str, Any]:
     """Execute one multi-turn benchmark case inside an isolated per-case DB clone of `branch`."""
     t0 = time.monotonic()
+    # 1. Dynamic seeded case substitution (anti-memorization parametric tasks!)
+    if case.get("dynamic_seed"):
+        import random as _rnd
+        _rgen = _rnd.Random(f"{branch.run_id}:{effective_case_id}")
+        _sn = _rgen.randint(4, 17)
+        _sp = _rgen.choice([350, 420, 580, 640, 750, 890, 1150])
+        _stot = round(_sn * _sp * 1.12, 2)
+        _sub_map = {
+            "{SEED_N}": str(_sn),
+            "{SEED_PRICE}": str(_sp),
+            "{SEED_TOTAL}": f"{_stot:.2f}",
+            "{SEED_TOTAL_INT}": str(int(round(_stot))),
+        }
+
+        def _apply_sub(val: Any) -> Any:
+            if isinstance(val, str):
+                for k_s, v_s in _sub_map.items():
+                    val = val.replace(k_s, v_s)
+                return val
+            if isinstance(val, list):
+                return [_apply_sub(x) for x in val]
+            if isinstance(val, dict):
+                return {k: _apply_sub(v) for k, v in val.items()}
+            return val
+
+        case = _apply_sub(dict(case))
+
     chat_id = int(case["chat_id"])
     sender_id = int(case.get("sender_id") or settings.owner_id)
     sender_name = str(case.get("sender_name") or ("Owner" if case.get("is_owner") else "Участник"))
@@ -517,6 +544,7 @@ async def run_single_shadow_case(
                         sender_username=sender_username,
                         trigger_text=str(prompt_text),
                         is_dm=False,
+                        reply_to_id=(int(case["reply_to_msg_id"]) if (turn_idx == 0 and case.get("reply_to_msg_id")) else None),
                         is_owner=is_owner,
                         trigger_kind=str(case.get("trigger_kind") or "direct"),
                         trigger_reason=f"shadow_bench:{effective_case_id}",
@@ -583,6 +611,20 @@ async def run_single_shadow_case(
         turn_records.append({"error": run_error, "steps": [], "flags": ["error"], "anomaly_score": 35})
 
     outbox_dict = outbox.to_dict()
+    # v9.6 Structural + optional VLM Artifact QA (catches blank PNGs, broken XLSX/DOCX/PDF!)
+    artifact_qa: dict[str, Any] = {"checked": 0, "all_ok": True, "items": []}
+    if outbox_dict.get("files"):
+        try:
+            from .artifact_qa import run_outbox_artifact_qa
+            artifact_qa = await run_outbox_artifact_qa(
+                branch.artifacts_dir,
+                outbox_dict,
+                llm=None,
+                visual_qa_prompt=str((case.get("checks") or {}).get("visual_qa_prompt") or ""),
+            )
+        except Exception as _aqe:
+            artifact_qa = {"checked": 0, "all_ok": True, "error": str(_aqe)[:140], "items": []}
+
     auto_eval = evaluate_shadow_case_checks(
         case,
         tools_called=tools_called,
@@ -590,6 +632,11 @@ async def run_single_shadow_case(
         state_diff=state_diff,
         turn_records=turn_records,
     )
+    if artifact_qa.get("checked") and not artifact_qa.get("all_ok"):
+        bad_issues = [f"{it['file']}:{','.join(it.get('issues') or ())}" for it in artifact_qa.get("items") or () if not it.get("ok")]
+        auto_eval["failed_rules"].append(f"artifact_qa_failed({'; '.join(bad_issues[:3])})")
+        auto_eval["passed"] = False
+        auto_eval["score"] = round(min(float(auto_eval["score"]), 55.0), 1)
 
     wall_ms = int((time.monotonic() - t0) * 1000)
     pt = sum(int(t.get("prompt_tokens") or 0) for t in turn_records)
@@ -605,6 +652,22 @@ async def run_single_shadow_case(
     tools_ms = sum(int(t.get("tools_ms") or 0) for t in turn_records)
     all_flags = sorted({str(f) for t in turn_records for f in (t.get("flags") or [])})
     max_anom = max((int(t.get("anomaly_score") or 0) for t in turn_records), default=0)
+
+    # v9.6 Target-Par Efficiency Metric (never cuts AI step limits — measures speed & batching quality!)
+    par_cfg = case.get("target_par") if isinstance(case.get("target_par"), dict) else None
+    par_eff: Optional[dict[str, Any]] = None
+    if par_cfg:
+        par_r = max(1, int(par_cfg.get("rounds") or 2))
+        par_t = max(0, int(par_cfg.get("tools") or 1))
+        par_ms = max(1000, int(par_cfg.get("latency_ms") or 15000))
+        r_ratio = min(1.0, par_r / max(1, rounds)) if rounds > 0 else 1.0
+        t_ratio = 1.0 if len(tools_called) <= par_t else max(0.2, par_t / max(1, len(tools_called)))
+        m_ratio = min(1.0, par_ms / max(1, llm_ms + tools_ms + recall_ms))
+        par_eff = {
+            "par_score": round(100.0 * (0.35 * r_ratio + 0.35 * t_ratio + 0.30 * m_ratio), 1),
+            "target": par_cfg,
+            "actual": {"rounds": rounds, "tools": len(tools_called), "turn_ms": llm_ms + tools_ms + recall_ms},
+        }
 
     out_texts = [str(m.get("text") or "").strip() for m in outbox_dict["messages"] if str(m.get("text") or "").strip()]
     preview_parts = list(out_texts)
@@ -661,6 +724,8 @@ async def run_single_shadow_case(
         "anomaly_flags": all_flags,
         "anomaly_score": max_anom,
         "auto_checks": auto_eval,
+        "artifact_qa": artifact_qa,
+        "par_efficiency": par_eff,
         "outbox": outbox_dict,
         "state_diff": state_diff,
         "detail": " · ".join(detail_bits)[:600],

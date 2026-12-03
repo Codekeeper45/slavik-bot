@@ -1,0 +1,1240 @@
+from __future__ import annotations
+
+from ._shared import *  # noqa: F401,F403
+
+
+class SandboxBridgeMixin:
+    async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
+        """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
+        permission flags and quotas as the direct tools (no bypass via python_repl)."""
+        c = self.ctx
+        args = args if isinstance(args, dict) else {}
+        if method == "web_search":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_search(
+                str(args.get("query") or ""),
+                topic=str(args.get("topic") or "general"),
+                time_range=str(args.get("time_range") or ""),
+                max_results=int(args.get("max_results") or 5),
+                search_depth=str(args.get("search_depth") or "basic"),
+                include_images=bool(args.get("include_images", False)),
+                include_domains=args.get("include_domains"),
+                exclude_domains=args.get("exclude_domains"),
+                include_raw_content=bool(args.get("include_raw_content", False)),
+            )
+        if method == "web_image_search":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_image_search(
+                str(args.get("query") or ""),
+                max_results=int(args.get("max_results") or 6),
+                prefer_canon=bool(args.get("prefer_canon", False)),
+            )
+        if method == "web_inspect_image":
+            c.used_research_in_turn = True
+            return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
+        if method == "send_web_image":
+            return await self._do_send_web_image(
+                str(args.get("url") or ""),
+                caption=str(args.get("caption") or ""),
+                save_to_vault=bool(args.get("save_to_vault", False)),
+                title=str(args.get("title") or ""),
+                tags=str(args.get("tags") or ""),
+            )
+        if method == "save_web_image":
+            return await self._do_save_web_image(
+                str(args.get("url") or ""),
+                title=str(args.get("title") or "Картинка из интернета"),
+                tags=str(args.get("tags") or ""),
+                note=str(args.get("note") or ""),
+            )
+        if method == "web_extract":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_extract(
+                args.get("urls") or [],
+                extract_depth=str(args.get("extract_depth") or "basic"),
+                format=str(args.get("format") or "markdown"),
+                include_images=bool(args.get("include_images", False)),
+            )
+        if method == "web_crawl":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_crawl(
+                str(args.get("url") or ""),
+                str(args.get("instructions") or ""),
+                max_depth=int(args.get("max_depth") or 2),
+                limit=int(args.get("limit") or WEB_CRAWL_MAX_PAGES),
+            )
+        if method == "web_map":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_web_map(
+                str(args.get("url") or ""),
+                instructions=str(args.get("instructions") or ""),
+                max_depth=int(args.get("max_depth") or 2),
+                limit=int(args.get("limit") or WEB_MAP_MAX_URLS),
+            )
+        if method == "tavily_api":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_tavily_api(
+                str(args.get("endpoint") or ""),
+                args.get("payload") if isinstance(args.get("payload"), dict) else {},
+            )
+        if method == "fetch_url":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            c.used_research_in_turn = True
+            return await self._do_fetch_url(str(args.get("url") or ""))
+
+        if method == "chat_topics":
+            return await self._do_list_forum_topics(limit=int(args.get("limit") or 40))
+
+        if method == "chat_search":
+            req_l = max(1, min(2000, int(args.get("limit") or 100)))
+            return await self._do_chat_search(
+                query=str(args.get("query") or ""),
+                queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                before_id=int(args.get("before_id") or 0),
+                min_id=int(args.get("min_id") or 0),
+                reverse=bool(args.get("reverse", False)),
+                deep=bool(args.get("deep", False)) or (req_l > 150),
+                max_return=req_l,
+                sender=str(args.get("sender") or ""),
+                media_filter=str(args.get("media_filter") or "all"),
+                limit=req_l,
+                date_from=str(args.get("date_from") or ""),
+                date_to=str(args.get("date_to") or ""),
+                period=str(args.get("period") or ""),
+                exact=bool(args.get("exact", False)),
+                case_sensitive=bool(args.get("case_sensitive", False)),
+                regex=bool(args.get("regex", False)),
+                topic_ids=args.get("topic_ids"),
+            )
+        if method == "count_mentions":
+            return await self._do_count_mentions(
+                query=str(args.get("query") or ""),
+                queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
+                topic_ids=args.get("topic_ids", "all"),
+                sender=str(args.get("sender") or ""),
+                max_scan=int(args.get("max_scan") or 3000),
+            )
+        if method == "check_my_quota":
+            return await self._do_check_my_quota(target_user=str(args.get("target_user") or "sender"))
+        if method == "chat_context":
+            return await self._do_chat_read_context(
+                int(args.get("msg_id") or 0),
+                before=int(args.get("before") or 8),
+                after=int(args.get("after") or 8),
+            )
+        if method == "chat_semantic_search":
+            self._consume_rpc_budget("semantic", non_owner_max=2)
+            return await self._do_chat_ant_search(
+                str(args.get("query") or ""),
+                int(args.get("limit") or 600),
+                period=str(args.get("period") or "recent").strip(),
+                date_from=str(args.get("date_from") or ""),
+                date_to=str(args.get("date_to") or ""),
+                sender=str(args.get("sender") or ""),
+                topic_ids=args.get("topic_ids"),
+            )
+
+        if method == "vision":
+            self._consume_rpc_budget("vision", non_owner_max=5)
+            return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
+
+        if method == "llm":
+            self._consume_rpc_budget("llm", non_owner_max=5)
+            # Never honor arbitrary model selection from sandbox code (defense-in-depth cost/privilege control)
+            mdl = c.chat.get("aux_model_override") or await c.db.get_setting(
+                "aux_model", c.settings.default_aux_model
+            )
+            try:
+                temp = max(0.0, min(1.5, float(args.get("temperature") or 0.4)))
+            except (TypeError, ValueError):
+                temp = 0.4
+            res = await c.llm.chat_complete(
+                [{"role": "user", "content": str(args.get("prompt") or "")[:14000]}],
+                model=mdl,
+                temperature=temp,
+                reasoning_effort="none",
+                max_tokens=1200,
+                session_key=f"sandbox_llm_{c.chat_id}",
+            )
+            return (res.get("content") or "").strip()
+
+        if method == "generate_image":
+            if not c.chat.get("allow_art", 1):
+                raise RuntimeError("Генерация картинок выключена в этом чате")
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("Пустой промпт для картинки")
+            if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
+                raise RuntimeError("Запрос заблокирован NSFW-фильтром")
+            # Validate cheap things BEFORE consuming the art quota
+            q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
+            if not q.allowed:
+                raise RuntimeError(q.warning_text or "Лимит картинок исчерпан")
+            ref_paths: list[Path] = []
+            tmp_refs: list[Path] = []
+            for rf in (args.get("refs") or [])[:4]:
+                if isinstance(rf, int) or (isinstance(rf, str) and rf.isdigit()):
+                    item = await self._get_visible_media(int(rf))
+                    if item and Path(item["file_path"]).is_file():
+                        ref_paths.append(Path(item["file_path"]))
+                else:
+                    try:
+                        p, data = self._read_ws_file(str(rf))
+                    except Exception:
+                        continue
+                    # Host-private copy: the art job never touches a sandbox-controlled path again
+                    c.settings.cache_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = c.settings.cache_dir / f"ref_{uuid.uuid4().hex[:10]}{_safe_fname(p.suffix.lower(), '')[:6]}"
+                    tmp.write_bytes(data)
+                    tmp_refs.append(tmp)
+                    ref_paths.append(tmp)
+            try:
+                img_bytes, mime = await c.art.generate_sync(
+                    client=c.client,
+                    chat=c.chat,
+                    user_id=c.sender_id,
+                    user_name=c.sender_name,
+                    raw_request=prompt,
+                    extra_ref_paths=ref_paths,
+                    use_prompt_master=bool(args.get("use_prompt_master", True)),
+                )
+            finally:
+                for p in tmp_refs:
+                    p.unlink(missing_ok=True)
+            ext = "png" if "png" in mime else "jpg"
+            fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            safe_write_workspace(dest, img_bytes, root=self._ws_root())
+            return f"/workspace/{dest.name}"
+
+        if method == "download_chat_media":
+            mid = int(args.get("msg_id") or 0)
+            msg = await c.client.get_messages(c.chat_id, ids=mid)
+            if not msg or not msg.media:
+                raise ValueError(f"В сообщении #{mid} нет медиа")
+            _, ext, _ = await self._detect_media_meta(msg)
+            raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
+            fname = _safe_fname(args.get("filename"), f"msg_{mid}.{_safe_fname(ext, 'bin')[:8]}")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            safe_write_workspace(dest, raw, root=self._ws_root())
+            return f"/workspace/{dest.name}"
+
+        if method == "download_avatar":
+            uref = args.get("user_ref", "sender")
+            uid, _, _ = await self._resolve_user(uref)
+            buf = io.BytesIO()
+            res = await c.client.download_profile_photo(uid, file=buf)
+            if not res or not buf.getvalue():
+                raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
+            fname = _safe_fname(args.get("filename"), f"avatar_{uid}.jpg")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
+            return f"/workspace/{dest.name}"
+
+        if method in ("send_photo", "send_file"):
+            fp, data = self._read_ws_file(str(args.get("path") or ""))
+            cap = str(args.get("caption") or "").strip()[:1000] or None
+            is_voice = bool(args.get("voice_note", False))
+            if is_voice and not c.chat.get("allow_voice", 1):
+                raise RuntimeError("Голосовые выключены в этом чате")
+            # Validate voice_note bytes strictly (audio-only containers: Ogg Opus/Vorbis without video, MP3, FLAC, RIFF..WAVE — NEVER RIFF..AVI/WEBP!)
+            is_real_audio = is_voice and (
+                (data[:4] == b"OggS" and b"theora" not in data[:512].lower() and b"\x80theora" not in data[:512])
+                or data[:3] == b"ID3"
+                or data[:4] == b"fLaC"
+                or (data[:4] == b"RIFF" and data[8:12] == b"WAVE")
+            )
+            if is_voice and not is_real_audio:
+                is_voice = False
+            f_sha = hashlib.sha256(data).hexdigest()
+            if f_sha in c.sent_file_hashes_in_turn:
+                return {
+                    "ok": False,
+                    "already_sent": True,
+                    "error": f"Файл '{fp.name}' с таким же содержимым УЖЕ отправлен в этом ходе! НЕ дублируй отправку.",
+                }
+            if not is_voice and not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(data, label=f"repl:{fp.name}")
+            img_mime = ""
+            if not is_voice:
+                if data[:8] == b"\x89PNG\r\n\x1a\n":
+                    img_mime = "image/png"
+                elif data[:3] == b"\xff\xd8\xff":
+                    img_mime = "image/jpeg"
+                elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    img_mime = "image/webp"
+            is_gif_video = (
+                method == "send_file"
+                and not is_voice
+                and bool(args.get("as_gif", False))
+                and ((len(data) >= 8 and data[4:8] == b"ftyp") or fp.suffix.lower() in (".mp4", ".mov", ".m4v"))
+            )
+            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime) and (not is_gif_video)
+            if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
+                return {
+                    "ok": False,
+                    "docs_forbidden": True,
+                    "error": (
+                        "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
+                        "НЕ вызывай send_file повторно и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                    ),
+                }
+            # Check budget BEFORE sending, consume ONLY AFTER Telegram accepts the upload!
+            self._check_media_send_budget()
+            bio = io.BytesIO(data)
+            custom_fn = str(args.get("filename") or "").strip()
+            bio.name = _safe_fname(custom_fn or fp.name, "file.bin")
+            act = "record-audio" if is_voice else ("video" if is_gif_video else ("photo" if method == "send_photo" else "document"))
+            try:
+                _send_kw: dict[str, Any] = {
+                    "caption": cap,
+                    "reply_to": c.msg_id,
+                    "voice_note": is_voice,
+                    "action": act,
+                    "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
+                    "thread_id": c.thread_id,
+                }
+                if is_gif_video:
+                    # In Telethon, nosound_video=True PREVENTS Telegram from treating silent MP4 as a GIF!
+                    # Passing nosound_video=False + DocumentAttributeAnimated() delivers a true auto-looping inline GIF.
+                    _send_kw["nosound_video"] = False
+                    _send_kw["supports_streaming"] = True
+                    _send_kw["attributes"] = [DocumentAttributeAnimated()]
+                sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+            except Exception as send_err:
+                err_sig = f"{type(send_err).__name__}: {send_err}".lower()
+                if any(k in err_sig for k in ("chatsenddocsforbidden", "chat_send_docs_forbidden", "send_docs", "send documents")):
+                    self.mark_chat_docs_forbidden(c.chat_id)
+                    return {
+                        "ok": False,
+                        "docs_forbidden": True,
+                        "error": (
+                            "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
+                            "НЕ повторяй send_file и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                        ),
+                    }
+                if any(k in err_sig for k in ("chatsendmediaforbidden", "chat_send_media_forbidden", "chatsendphotosforbidden")):
+                    return {
+                        "ok": False,
+                        "media_forbidden": True,
+                        "error": f"В этом чате Telegram запретил отправку данного типа медиа ({type(send_err).__name__}). Ответь текстом.",
+                    }
+                raise
+            self._record_media_send()
+            mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
+            if img_mime and mtype == "document":
+                mtype = "photo"
+            saved_desc = f"Создано в python_repl ({bio.name})"
+            await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+            # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
+            if img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
+                async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
+                    try:
+                        vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
+                            "aux_model", c.settings.default_aux_model
+                        )
+                        vis_s = (
+                            await asyncio.wait_for(
+                                c.llm.vision_describe(
+                                    _raw,
+                                    mime_type=_mime,
+                                    prompt=(
+                                        "Кратко и точно опиши картинку/график на русском (2–3 предложения): "
+                                        "заголовок, тип сцены/графика, текст на картинке и ключевые детали."
+                                    ),
+                                    model=vis_mdl,
+                                ),
+                                timeout=15.0,
+                            )
+                            or ""
+                        ).strip()
+                        if vis_s:
+                            await c.db.update_message_media_desc(c.chat_id, _sid, f"Создано в python_repl ({_bname}): {vis_s[:650]}")
+                    except Exception as ve:
+                        log.debug("Async auto-vision for repl %s skipped: %s", _bname, ve)
+
+                try:
+                    asyncio.create_task(_bg_describe_sent())
+                except Exception:
+                    pass
+            already_sent_media = bool(c.sent_media_in_turn or c.replied_in_turn or c.sent_texts_in_turn)
+            c.sent_media_in_turn = True
+            c.sent_file_hashes_in_turn.add(f_sha)
+            c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
+            if sent_id:
+                c.verified_msg_ids.add(int(sent_id))
+                record_call_effect("sent_media_ids", [int(sent_id)])
+                # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
+                if c.memory_engine is not None:
+                    try:
+                        ws_path_s = str(args.get("path") or f"/workspace/{fp.name}")[:300]
+                        full_recipe = "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000] if c.repl_code_history else c.last_repl_code
+                        await c.memory_engine.record_artifact_version(
+                            chat_id=c.chat_id,
+                            artifact_key=fp.stem[:64] or "artifact",
+                            file_path=ws_path_s,
+                            recipe_code=full_recipe,
+                            msg_id=int(sent_id),
+                            meta={"filename": bio.name, "media_type": mtype, "bytes": len(data), "owner_only": bool(c.is_owner)},
+                        )
+                    except Exception as ae:
+                        log.warning("record_artifact_version failed: %s", ae)
+            if cap:
+                c.sent_media_caption_in_turn = True
+                c.sent_texts_in_turn.append(cap)
+            if already_sent_media and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
+                try:
+                    await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=1)
+                except Exception:
+                    pass
+            ret_obj: dict[str, Any] = {"ok": True, "sent_msg_id": sent_id}
+            if cap:
+                ret_obj["note"] = "Файл с подписью УЖЕ отправлен в чат — НЕ дублируй подпись вторым текстовым сообщением!"
+            return ret_obj
+
+        if method == "list_artifacts":
+            if c.memory_engine is None:
+                return []
+            return await c.memory_engine.list_artifact_versions(
+                c.chat_id,
+                artifact_key=str(args.get("key") or ""),
+                limit=max(1, min(50, int(args.get("limit") or 15))),
+                include_owner_only=bool(c.is_owner),
+            )
+
+        if method == "load_artifact_code":
+            if c.memory_engine is None:
+                return {"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}
+            art_row = await c.memory_engine.get_artifact_version(
+                c.chat_id, args.get("key_or_id"), include_owner_only=bool(c.is_owner)
+            )
+            if not art_row:
+                return {"ok": False, "error": f"Артефакт '{args.get('key_or_id')}' не найден"}
+            return {"ok": True, **art_row}
+
+        if method == "list_chat_sticker_packs":
+            lim = max(1, min(80, int(args.get("limit") or 40)))
+            scan_msgs = max(100, min(1500, int(args.get("scan_messages") or 600)))
+            q_sp = str(args.get("query") or "").strip()
+            if c.ref_engine is not None:
+                return await c.ref_engine.discover_chat_sticker_packs(
+                    c.client, c.chat_id, query=q_sp, max_packs=lim, scan_recent=scan_msgs
+                )
+            return []
+
+        if method == "download_sticker_pack":
+            sname = str(args.get("short_name") or "").strip()
+            if not sname or c.client is None:
+                return {"ok": False, "error": "Нужен short_name стикерпака"}
+            lim = max(1, min(200, int(args.get("limit") or 200)))
+            out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
+            ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
+            if ws_dir is None:
+                return {"ok": False, "error": "Sandbox workspace unavailable"}
+            ws_real = ws_dir.resolve()
+            dest_dir = ws_real / out_sub
+            if dest_dir.is_symlink():
+                return {"ok": False, "error": "Refused symlink destination directory"}
+            dest_dir.mkdir(parents=False, exist_ok=True)
+            if dest_dir.resolve().parent != ws_real:
+                return {"ok": False, "error": "Destination escapes sandbox workspace"}
+            if c.ref_engine is not None:
+                cache_root = c.settings.db_path.parent / "sticker_packs"
+                dl = await c.ref_engine.download_sticker_pack_cached(c.client, sname, cache_root=cache_root, limit=lim)
+                if not dl.get("ok"):
+                    return dl
+                dir_fd = os.open(str(dest_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                items_ws: list[dict[str, Any]] = []
+                try:
+                    for st in (dl.get("stickers") or []):
+                        src_p = Path(str(st["abs_path"]))
+                        rel_fn = str(st["filename"])
+                        if not src_p.is_file() or (dest_dir / rel_fn).is_symlink():
+                            continue
+                        try:
+                            st_e = os.stat(rel_fn, dir_fd=dir_fd, follow_symlinks=False)
+                            exists_ok = st_e.st_size > 0
+                        except FileNotFoundError:
+                            exists_ok = False
+                        if not exists_ok:
+                            fd_w = os.open(rel_fn, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dir_fd)
+                            try:
+                                os.write(fd_w, src_p.read_bytes())
+                            finally:
+                                os.close(fd_w)
+                        items_ws.append({
+                            "index": int(st["index"]),
+                            "doc_id": int(st["doc_id"]),
+                            "emoji": st.get("emoji", ""),
+                            "mime": st.get("mime", ""),
+                            "path": f"/workspace/{out_sub}/{rel_fn}",
+                        })
+                finally:
+                    os.close(dir_fd)
+                return {
+                    "ok": True,
+                    "short_name": dl["short_name"],
+                    "title": dl["title"],
+                    "total_in_pack": dl["total_in_pack"],
+                    "downloaded": len(items_ws),
+                    "dir": f"/workspace/{out_sub}",
+                    "stickers": items_ws,
+                }
+            return {"ok": False, "error": "RefEngine unavailable"}
+
+        if method == "send_voice":
+            return {
+                "ok": True,
+                "result": await self._do_send_voice(
+                    str(args.get("text") or ""),
+                    str(args.get("voice_id") or ""),
+                    style=str(args.get("style") or ""),
+                    scene=str(args.get("scene") or ""),
+                    pace=str(args.get("pace") or ""),
+                    accent=str(args.get("accent") or ""),
+                ),
+            }
+
+        if method == "send_sticker":
+            return {"result": await self._send_sticker_by_id(int(args.get("doc_id") or 0))}
+
+        if method == "send_sticker_file":
+            if not c.chat.get("allow_stickers", 1):
+                raise RuntimeError("Стикеры выключены в этом чате")
+            fp, data = self._read_ws_file(str(args.get("path") or ""), max_bytes=2_000_000)
+            if fp.suffix.lower() != ".webp" and not (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+                raise ValueError("Стикер должен быть в формате .webp (512x512). Используй make_sticker_webp().")
+            if not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(data, mime="image/webp", label=f"sticker:{fp.name}")
+            self._consume_media_send()
+            pack_doc = None
+            pack_url = ""
+            if c.sticker_pack is not None and not c.chat.get("allow_nsfw", 0):
+                try:
+                    pres = await c.sticker_pack.add_sticker(
+                        c.client, data, emoji="😎", description=f"Стикер из python_repl ({fp.name})", convert_die_cut=False
+                    )
+                    pack_doc = pres.get("input_doc")
+                    pack_url = pres.get("pack_url") or ""
+                except Exception as pe:
+                    log.debug("Auto-add repl sticker to pack skipped: %s", pe)
+            if pack_doc is not None:
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, pack_doc, reply_to=c.msg_id, action="typing",
+                )
+            else:
+                bio = io.BytesIO(data)
+                bio.name = "sticker.webp"
+                attrs = [
+                    DocumentAttributeSticker(alt="😎", stickerset=InputStickerSetEmpty()),
+                    DocumentAttributeFilename(file_name="sticker.webp"),
+                ]
+                sent_id = await c.sender.send_file_safe(
+                    c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs,
+                )
+            await self._record_bot_media(sent_id, "sticker", f"Стикер из python_repl ({fp.name})")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id, "pack_url": pack_url}
+
+        if method == "react":
+            return {"ok": True, "result": await self._do_react(int(args.get("msg_id") or c.msg_id), str(args.get("emoji") or "👍"))}
+
+        if method == "delete_my_message":
+            mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
+            return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1), str(args.get("query") or ""))}
+
+        if method == "send_quote":
+            txt = str(args.get("text") or "").strip()[:3800]
+            if not txt:
+                raise ValueError("Пустой текст сообщения")
+            self._consume_media_send()
+            rt = int(args.get("reply_to") or c.msg_id)
+            qt = str(args.get("quote_text") or "").strip()[:240]
+            payload = f"[quote #{rt}: {qt}] {txt}" if qt else txt
+            tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
+            ql = {rt: (tgt_row.get("text") or "")} if tgt_row else {}
+            partial_err: Optional[Exception] = None
+            try:
+                receipts = await c.sender.send_burst(
+                    c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
+                    quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
+                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                    thread_id=c.thread_id,
+                    return_receipts=True,
+                )
+            except PartialSendError as pse:
+                receipts = list(pse.receipts or [])
+                partial_err = pse.cause
+            norm_rc = [
+                rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": txt, "reply_to": rt}
+                for rc in (receipts or [])
+            ]
+            sent_ids = [int(rc["msg_id"]) for rc in norm_rc if rc.get("msg_id")]
+            delivered_texts: list[str] = []
+            for rc in norm_rc:
+                rc_txt = strip_quote_tags(str(rc.get("text") or ""))
+                if rc_txt:
+                    delivered_texts.append(rc_txt)
+                await self._record_bot_media(int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"))
+            if sent_ids:
+                c.sent_media_in_turn = True
+                c.replied_in_turn = True
+                if rt == c.msg_id:
+                    c.replied_to_trigger_in_turn = True
+                else:
+                    c.replied_to_other_in_turn = True
+                c.sent_texts_in_turn.append(" ".join(delivered_texts) if delivered_texts else strip_quote_tags(txt))
+            if partial_err is not None:
+                return {
+                    "ok": False,
+                    "partial": True,
+                    "sent_msg_ids": sent_ids,
+                    "error": (
+                        f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено (#{sent_ids}) — "
+                        f"НЕ повторяй отправленное! ({type(partial_err).__name__}: {str(partial_err)[:140]})"
+                    ),
+                }
+            return {
+                "ok": bool(sent_ids),
+                "sent_msg_ids": sent_ids,
+                "note": "Сообщение УЖЕ отправлено в чат — НЕ дублируй этот текст в финальном ответе!",
+            }
+
+        if method == "pinterest_search":
+            return await get_pinterest_client().search_pins(
+                str(args.get("query") or ""), max_results=int(args.get("max_results") or 6)
+            )
+
+        if method == "pinterest_board":
+            raw_b = str(args.get("board_or_url") or args.get("board") or args.get("url") or "").strip()
+            if parse_board_ref(raw_b):
+                return await get_pinterest_client().fetch_board(raw_b, max_results=int(args.get("max_results") or 10))
+            return await get_pinterest_client().fetch_pin(raw_b)
+
+        if method == "reply_to_message":
+            return await self._do_reply_to_message(
+                message_id=args.get("message_id"),
+                target_user=str(args.get("target_user") or ""),
+                text=str(args.get("text") or ""),
+                quote_text=str(args.get("quote_text") or ""),
+            )
+
+        if method == "find_chat_references":
+            q_r = str(args.get("query") or "").strip()
+            snd_r = str(args.get("sender") or "").strip()
+            mk_r = str(args.get("media_kind") or "all").strip().lower()
+            lim_r = max(1, min(8, int(args.get("limit") or 5)))
+            hits_r = await c.art.find_chat_visual_refs(
+                c.client, c.chat_id, q_r, sender_hint=snd_r, media_kind=mk_r, limit=lim_r, download=False, min_prob=0.30,
+                include_self_generated=bool(args.get("include_self_generated", True)),
+                appearance=str(args.get("appearance") or "").strip(),
+                verify_canon=bool(args.get("verify_canon", False)),
+                ref_type=str(args.get("ref_type") or "any").strip().lower(),
+            )
+            if args.get("topic_ids"):
+                thits = await self._do_chat_search(
+                    query=q_r, sender=snd_r, media_filter=("photo" if mk_r == "photo" else "all"),
+                    limit=20, topic_ids=args.get("topic_ids"),
+                )
+                seen_m = {int(h.get("msg_id") or 0) for h in hits_r if h.get("source") != "vault"}
+                for th in thits:
+                    if th.get("media_type") and int(th["msg_id"]) not in seen_m:
+                        seen_m.add(int(th["msg_id"]))
+                        hits_r.append({
+                            "source": "chat_topic",
+                            "msg_id": int(th["msg_id"]),
+                            "kind": th["media_type"],
+                            "label": f"[{th.get('topic_title') or 'раздел'}] {th.get('sender')}: {(th.get('text') or '')[:90]}",
+                            "prob": 0.75,
+                        })
+            return hits_r[:lim_r + 4]
+
+        if method == "chat_read_history":
+            mode = str(args.get("mode") or "oldest").strip().lower()
+            lim = max(1, min(1500, int(args.get("limit") or 30)))
+            df = str(args.get("date_from") or "").strip()
+            dt_ = str(args.get("date_to") or "").strip()
+            per = str(args.get("period") or "").strip()
+            after_id = int(args.get("after_id") or 0)
+            before_id = int(args.get("before_id") or 0)
+            snd_f = str(args.get("sender") or "").strip()
+            inc_srv = bool(args.get("include_service", False))
+            order = str(args.get("order") or "").strip().lower()
+            rev = (mode == "oldest") or (mode == "range" and ((order == "oldest") or (bool(df) and not dt_ and order != "newest")))
+            rows, _ = await self._fetch_tg_history(
+                period=(per or ("recent" if not df and not dt_ else "")),
+                date_from=df,
+                date_to=dt_,
+                limit=lim,
+                offset_id=before_id,
+                min_id=after_id,
+                reverse=rev,
+                sender=snd_f,
+                parallel=(not rev and lim >= 400),
+                include_service=inc_srv,
+                topic_ids=args.get("topic_ids"),
+            )
+            return rows
+
+        if method == "edit_my_message":
+            mid = int(args.get("msg_id") or 0)
+            new_txt = str(args.get("text") or "").strip()[:4000]
+            if not mid or not new_txt:
+                raise ValueError("Нужны msg_id и непустой text")
+            me = await c.client.get_me()
+            if not me:
+                raise RuntimeError("Не удалось определить свой аккаунт")
+            m = await c.client.get_messages(c.chat_id, ids=mid)
+            if not m or getattr(m, "sender_id", None) != me.id:
+                raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
+            if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
+                raise PermissionError("Редактировать старые сообщения (>30 мин) может только Owner")
+            edit_html, edit_pm = render_telegram_html(
+                new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1))
+            )
+            await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
+            await c.db.update_message_text(c.chat_id, mid, new_txt)
+            await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
+            return {"ok": True, "msg_id": mid}
+
+        if method == "send_poll":
+            from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
+            q_txt = str(args.get("question") or "").strip()[:255]
+            raw_opts = [str(o).strip()[:100] for o in (args.get("options") or []) if str(o).strip()]
+            if not q_txt or len(raw_opts) < 2:
+                raise ValueError("Для опроса нужен вопрос и минимум 2 варианта ответа")
+            raw_opts = raw_opts[:10]
+            self._consume_media_send()
+            is_quiz = args.get("quiz_correct_index") is not None
+            multi = bool(args.get("multiple_choice", False)) and not is_quiz
+            anon = bool(args.get("anonymous", False))
+            answers = [PollAnswer(text=TextWithEntities(opt, []), option=str(i).encode("ascii")) for i, opt in enumerate(raw_opts)]
+            poll = Poll(
+                id=0,
+                question=TextWithEntities(q_txt, []),
+                answers=answers,
+                hash=0,
+                public_voters=not anon,
+                multiple_choice=multi,
+                quiz=is_quiz,
+            )
+            correct = None
+            if is_quiz:
+                ci = int(args["quiz_correct_index"])
+                if not (0 <= ci < len(raw_opts)):
+                    raise ValueError(f"quiz_correct_index должен быть от 0 до {len(raw_opts) - 1}")
+                correct = [ci]
+            expl = str(args.get("explanation") or "").strip()[:200] or None
+            media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl)
+            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=c.msg_id))
+            sent_id = sent_msg.id if sent_msg else None
+            await self._record_bot_media(sent_id, "poll", f"Опрос: {q_txt} ({', '.join(raw_opts[:4])})", caption=q_txt)
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id}
+
+        if method == "send_album":
+            raw_paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()][:4]
+            if len(raw_paths) < 2:
+                raise ValueError("Для альбома нужно 2..4 файла в /workspace")
+            cap = str(args.get("caption") or "").strip()[:1000] or None
+            bios: list[io.BytesIO] = []
+            names: list[str] = []
+            for rp in raw_paths:
+                fp, data = self._read_ws_file(rp)
+                if not c.chat.get("allow_nsfw", 0):
+                    await self._assert_media_safe(data, label=f"album:{fp.name}")
+                b = io.BytesIO(data)
+                b.name = _safe_fname(fp.name, "img.png")
+                bios.append(b)
+                names.append(b.name)
+            self._consume_media_send()
+            ids = await c.sender.send_album_safe(
+                c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.thread_id,
+            )
+            for idx_a, aid in enumerate(ids):
+                await self._record_bot_media(
+                    aid, "photo", f"Альбом ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'img'})",
+                    caption=(cap or "") if idx_a == 0 else "",
+                )
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_ids": ids}
+
+        if method == "send_dice":
+            from telethon.tl.types import InputMediaDice
+            em = str(args.get("emoji") or "🎲").strip()
+            if em not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
+                em = "🎲"
+            self._consume_media_send()
+            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=c.msg_id))
+            val = getattr(getattr(sent, "media", None), "value", None)
+            sent_id = sent.id if sent else None
+            await self._record_bot_media(sent_id, "dice", f"{em} выпало {val}", caption="")
+            c.sent_media_in_turn = True
+            return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val}
+
+        if method == "chat_sql":
+            from .primitives import exec_chat_sql
+            db_p = getattr(c.db, "path", None) if c.db is not None else None
+            if not db_p or str(db_p) == ":memory:":
+                return {"ok": False, "error": "Локальная файловая БД недоступна для chat_sql."}
+            return await exec_chat_sql(
+                Path(db_p),
+                c.chat_id,
+                str(args.get("sql") or ""),
+                params=args.get("params") if isinstance(args.get("params"), list) else None,
+                limit=int(args.get("limit") or 200),
+            )
+
+        if method == "live_quote":
+            from .primitives import exec_live_quote
+            http_c = getattr(c.llm, "_http", None) if c.llm is not None else None
+            return await exec_live_quote(
+                symbols=args.get("symbols") if isinstance(args.get("symbols"), list) else None,
+                history_days=int(args.get("history_days") or 0),
+                weather_city=str(args.get("weather_city") or ""),
+                timezone_name=str(args.get("timezone") or ""),
+                http_client=http_c,
+            )
+
+        if method == "chat_recent":
+            lim = max(1, min(15000, int(args.get("limit") or 50)))
+            off = int(args.get("offset_id") or 0)
+            mid_f = int(args.get("min_id") or 0)
+            rev = bool(args.get("reverse", False))
+            snd = str(args.get("sender") or "").strip()
+            ckey = json.dumps(["chat_recent", lim, off, mid_f, rev, snd, args.get("topic_ids")], ensure_ascii=False, sort_keys=True, default=str)
+            if ckey in c.tg_history_cache:
+                return [dict(r) for r in c.tg_history_cache[ckey]]
+            rows, _ = await self._fetch_tg_history(
+                period="recent", limit=lim, offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
+                topic_ids=args.get("topic_ids"),
+            )
+            if rows and len(c.tg_history_cache) < 12:
+                c.tg_history_cache[ckey] = [dict(r) for r in rows]
+            return rows
+
+        if method == "chat_oldest":
+            lim = max(1, min(2000, int(args.get("limit") or 30)))
+            after_id = int(args.get("after_id") or args.get("min_id") or 0)
+            snd = str(args.get("sender") or "").strip()
+            inc_srv = bool(args.get("include_service", False))
+            rows, _ = await self._fetch_tg_history(
+                period="recent", limit=lim, min_id=after_id, reverse=True, sender=snd, include_service=inc_srv,
+                topic_ids=args.get("topic_ids"),
+            )
+            return rows
+
+        if method == "chat_history_by_date":
+            per = str(args.get("period") or "").strip()
+            df = str(args.get("date_from") or "").strip()
+            dt_ = str(args.get("date_to") or "").strip()
+            if not per and not df and not dt_:
+                per = "yesterday"
+            lim = max(10, min(15000, int(args.get("max_messages") or 2000)))
+            off = int(args.get("offset_id") or 0)
+            mid_f = int(args.get("min_id") or 0)
+            rev = bool(args.get("reverse", False))
+            snd = str(args.get("sender") or "").strip()
+            ckey = json.dumps(["chat_history_by_date", per, df, dt_, lim, off, mid_f, rev, snd, args.get("topic_ids")], ensure_ascii=False, sort_keys=True, default=str)
+            if ckey in c.tg_history_cache:
+                return [dict(r) for r in c.tg_history_cache[ckey]]
+            rows, _ = await self._fetch_tg_history(
+                period=per, date_from=df, date_to=dt_, limit=lim,
+                offset_id=off, min_id=mid_f, reverse=rev, sender=snd, parallel=True,
+                topic_ids=args.get("topic_ids"),
+            )
+            if rows and len(c.tg_history_cache) < 12:
+                c.tg_history_cache[ckey] = [dict(r) for r in rows]
+            return rows
+
+        if method == "chat_get_message":
+            mid = int(args.get("msg_id") or 0)
+            if not mid:
+                raise ValueError("Нужен msg_id")
+            m = await c.client.get_messages(c.chat_id, ids=mid)
+            if not m:
+                return {"found": False, "msg_id": mid}
+            sid_m, sname, suname = await self._extract_tg_sender(m)
+            reacts = []
+            if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
+                for rr in m.reactions.results[:12]:
+                    reacts.append({"emoji": getattr(rr.reaction, "emoticon", None) or "custom", "count": int(rr.count or 0)})
+            return {
+                "found": True,
+                "msg_id": int(m.id),
+                "date": m.date.isoformat() if m.date else "",
+                "sender_id": sid_m,
+                "sender_name": sname[:64],
+                "username": suname,
+                "topic_id": self._msg_topic_id(m),
+                "text": (m.raw_text or "")[:3000],
+                "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
+                "quote_text": (getattr(m.reply_to, "quote_text", None) or "") if m.reply_to else "",
+                "forwarded": bool(getattr(m, "fwd_from", None)),
+                "has_media": bool(m.media),
+                "media_kind": ("photo" if m.photo else ("voice" if m.voice else ("sticker" if m.sticker else ("video" if m.video else (type(m.media).__name__ if m.media else ""))))),
+                "reactions": reacts,
+            }
+
+        if method == "chat_pinned":
+            from telethon.tl.types import InputMessagesFilterPinned
+            lim = max(1, min(15, int(args.get("limit") or 10)))
+            msgs = await c.client.get_messages(c.chat_id, limit=lim, filter=InputMessagesFilterPinned())
+            res_p = []
+            for m in (msgs or []):
+                if not m:
+                    continue
+                res_p.append({
+                    "msg_id": int(m.id),
+                    "date": m.date.isoformat() if m.date else "",
+                    "sender_id": int(m.sender_id or 0),
+                    "text": (m.raw_text or "")[:1200],
+                    "has_media": bool(m.media),
+                })
+            return res_p
+
+        if method == "chat_info":
+            ent = await c.client.get_entity(c.chat_id)
+            about = ""
+            p_cnt = getattr(ent, "participants_count", None)
+            try:
+                from telethon.tl.functions.channels import GetFullChannelRequest
+                from telethon.tl.types import Channel
+                if isinstance(ent, Channel):
+                    full = await c.client(GetFullChannelRequest(ent))
+                    about = (getattr(full.full_chat, "about", "") or "")[:600]
+                    p_cnt = getattr(full.full_chat, "participants_count", p_cnt)
+            except Exception:
+                pass
+            return {
+                "chat_id": int(c.chat_id),
+                "title": getattr(ent, "title", None) or c.chat.get("title") or "",
+                "username": getattr(ent, "username", "") or "",
+                "about": about,
+                "participants_count": p_cnt,
+                "rights": {
+                    "allow_art": bool(c.chat.get("allow_art", 1)),
+                    "allow_voice": bool(c.chat.get("allow_voice", 1)),
+                    "allow_stickers": bool(c.chat.get("allow_stickers", 1)),
+                    "allow_reactions": bool(c.chat.get("allow_reactions", 1)),
+                    "allow_proactive": bool(c.chat.get("allow_proactive", 0)),
+                    "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
+                },
+                "limits": {
+                    "user_daily_msg_limit": int(c.chat.get("user_daily_msg_limit") or 10),
+                    "user_daily_art_limit": int(c.chat.get("user_daily_art_limit") or 2),
+                    "daily_msg_limit": int(c.chat.get("daily_msg_limit") or 50),
+                    "daily_art_limit": int(c.chat.get("daily_art_limit") or 10),
+                },
+            }
+
+        if method == "chat_members":
+            return await self._do_chat_members(
+                query=str(args.get("query") or ""),
+                limit=int(args.get("limit") or 50),
+                admins_only=bool(args.get("admins_only", False)),
+            )
+
+        if method == "chat_admins":
+            return await self._do_chat_members(limit=int(args.get("limit") or 50), admins_only=True)
+
+        if method == "get_user_info":
+            uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
+            bio = ""
+            is_premium = False
+            is_bot = False
+            has_avatar = False
+            status_name = ""
+            try:
+                from telethon.tl.functions.users import GetFullUserRequest
+                fu = await c.client(GetFullUserRequest(uid))
+                bio = (getattr(fu.full_user, "about", "") or "")[:400]
+                u_obj = next((u for u in (getattr(fu, "users", None) or []) if int(u.id) == uid), None)
+                if u_obj:
+                    is_premium = bool(getattr(u_obj, "premium", False))
+                    is_bot = bool(getattr(u_obj, "bot", False))
+                    has_avatar = bool(getattr(u_obj, "photo", None))
+                    st = getattr(u_obj, "status", None)
+                    status_name = type(st).__name__.replace("UserStatus", "").lower() if st else ""
+                    fn = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip()
+                    if fn:
+                        dname = fn
+                    if getattr(u_obj, "username", None):
+                        uname = u_obj.username
+            except Exception:
+                pass
+            facts_u = [r["statement"] for r in await c.memory_engine.get_active_facts_for_user(c.chat_id, uid, limit=12)] if c.memory_engine else []
+            port_u = await c.memory_engine.get_user_portrait(c.chat_id, uid) if c.memory_engine else None
+            sub = await c.db.get_subscription(c.chat_id, uid) or {}
+            return {
+                "user_id": uid,
+                "display_name": dname,
+                "username": uname,
+                "bio": bio,
+                "is_premium": is_premium,
+                "is_bot": is_bot,
+                "has_avatar": has_avatar,
+                "status": status_name,
+                "facts": facts_u,
+                "portrait": (port_u.get("portrait") if port_u else ""),
+                "respect": int(port_u.get("respect") or 0) if port_u else 0,
+                "trust": int(port_u.get("trust") or 0) if port_u else 0,
+                "friction": int(port_u.get("friction") or 0) if port_u else 0,
+                "tier": sub.get("tier", "free"),
+            }
+
+        if method == "fetch_file":
+            self._consume_rpc_budget("web", non_owner_max=6)
+            url = str(args.get("url") or "").strip()
+            allow_nsfw_f = bool(c.chat.get("allow_nsfw", 0))
+            bad_u, reason_u = is_hard_banned_web_query_or_url(url) if allow_nsfw_f else is_unsafe_web_query_or_url(url)
+            if bad_u:
+                raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_u}).")
+            ir = await safe_get(url, max_bytes=15 * 1024 * 1024, timeout=22.0)
+            ir.raise_for_status()
+            if ir.truncated:
+                raise RuntimeError("Файл превышает лимит 15 МБ")
+            if self._sniff_img_bytes(ir.content)[0]:
+                await self._assert_media_safe(ir.content, mime=ir.content_type, label=f"fetch:{url[:70]}")
+            ext = mimetypes.guess_extension(ir.content_type) or ".bin"
+            if ir.content_type == "image/jpeg":
+                ext = ".jpg"
+            fname = _safe_fname(args.get("filename"), f"web_{uuid.uuid4().hex[:8]}{ext}")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            safe_write_workspace(dest, ir.content, root=self._ws_root())
+            return f"/workspace/{dest.name}"
+
+        if method == "transcribe_audio":
+            tgt = args.get("target")
+            if isinstance(tgt, int) or (isinstance(tgt, str) and tgt.strip().lstrip("#").isdigit()):
+                mid = int(str(tgt).strip().lstrip("#"))
+                m = await c.client.get_messages(c.chat_id, ids=mid)
+                if not m or not m.media:
+                    raise ValueError(f"В сообщении #{mid} нет аудио/голосового")
+                raw = await self._download_msg_media(m, max_bytes=8 * 1024 * 1024)
+                mime = getattr(getattr(m, "file", None), "mime_type", None) or "audio/ogg"
+            else:
+                fp, raw = self._read_ws_file(str(tgt or ""), max_bytes=8 * 1024 * 1024)
+                mime = mimetypes.guess_type(fp.name)[0] or "audio/ogg"
+            aud_mdl = c.chat.get("audio_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            return await c.llm.transcribe_audio(raw, mime_type=mime, model=aud_mdl)
+
+        if method == "list_stickers":
+            q = str(args.get("query") or "").strip().lower()
+            lim = max(1, min(40, int(args.get("limit") or 25)))
+            all_st = await c.db.list_stickers(approved_only=True)
+            if q:
+                all_st = [
+                    s for s in all_st
+                    if q in f"{s.get('alt_emoji','')} {s.get('description','')} {s.get('mood_tags','')} {s.get('pack_short','')} {s.get('pack_title','')}".lower()
+                ]
+            return [
+                {"doc_id": int(s["doc_id"]), "emoji": s.get("alt_emoji", ""), "desc": s.get("description", ""), "mood": s.get("mood_tags", ""), "pack": s.get("pack_short", "")}
+                for s in all_st[:lim]
+            ]
+
+        if method == "search_palace":
+            q = str(args.get("query") or "").strip()
+            lim = max(1, min(30, int(args.get("limit") or 10)))
+            if c.memory_engine is None:
+                return []
+            s1 = await c.memory_engine.recall_system1(chat_id=c.chat_id, query=q or "память", sender_id=c.sender_id, thread_id=c.thread_id)
+            return [{"id": x["id"], "family": x["family"], "kind": x["kind"], "statement": x["statement"]} for x in s1.facts_situations[:lim]]
+
+        if method == "save_palace":
+            hall = str(args.get("hall") or "facts").strip().lower()
+            quote = str(args.get("quote") or "").strip()[:400]
+            if not quote or c.memory_engine is None:
+                raise ValueError("Пустой текст для памяти")
+            from ..memory_engine import AuthorityTier
+            fam = "culture" if hall == "memes" else ("situation" if hall == "events" else "atomic")
+            kind = "open_loop" if hall == "open_loops" else ("meme" if hall == "memes" else hall)
+            kws = [x.strip() for x in str(args.get("keywords") or "").split() if len(x.strip()) >= 2][:8]
+            sal = max(1, min(10, int(args.get("salience") or 6)))
+            res_p = await c.memory_engine.upsert_memory_item(
+                chat_id=c.chat_id, family=fam, kind=kind, statement=quote, associative_cues=kws,
+                title=(quote[:64] if fam == "situation" else ""),
+                salience=sal, provenance="self_asserted" if c.is_owner else "peer_report",
+                authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else AuthorityTier.PEER_ASSERTION),
+                source_msg_id=int(c.msg_id or 0),
+                share_scope=("local" if kind == "open_loop" else "federated"),
+            )
+            return {"ok": bool(res_p.get("ok")), "id": res_p.get("id"), "family": fam, "kind": kind}
+
+        if method == "schedule_followup":
+            return await self._do_schedule_followup(
+                about=str(args.get("about") or ""),
+                when=str(args.get("when") or ""),
+                delay_minutes=int(args.get("delay_minutes") or 0),
+                target_user=str(args.get("target_user") or ""),
+            )
+
+        if method == "hybrid_search":
+            if c.vec_mem is None:
+                raise RuntimeError("Гибридный индекс памяти ещё не инициализирован")
+            q = str(args.get("query") or "").strip()
+            raw_k = args.get("kinds")
+            kinds = [str(k) for k in raw_k] if isinstance(raw_k, list) and raw_k else None
+            lim = max(1, min(20, int(args.get("limit") or 10)))
+            sel_t, _ = await self._resolve_topic_ids(args.get("topic_ids"))
+            if sel_t is None:
+                eff_tid = c.thread_id or None
+            elif len(sel_t) == 0:
+                eff_tid = None
+            elif len(sel_t) == 1:
+                eff_tid = sel_t[0]
+            else:
+                sub = await asyncio.gather(
+                    *(c.vec_mem.hybrid_search(c.chat_id, q, kinds=kinds, thread_id=ts_, limit=max(4, lim // len(sel_t) + 2)) for ts_ in sel_t[:5]),
+                    return_exceptions=True,
+                )
+                merged_h, seen_k = [], set()
+                for sr in sub:
+                    if isinstance(sr, dict):
+                        for hh in (sr.get("hits") or []):
+                            hk = (str(hh.get("kind") or ""), int(hh.get("ref_id") or 0))
+                            if hk not in seen_k:
+                                seen_k.add(hk)
+                                merged_h.append(hh)
+                merged_h.sort(
+                    key=lambda x: (
+                        float(x["decision_p"]) if x.get("decision_p") is not None else -1.0,
+                        float(x.get("cosine") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                return {"hits": merged_h[:lim], "meta": {"multi_topic": True, "topics": sel_t[:5]}}
+            return await c.vec_mem.hybrid_search(
+                c.chat_id, q, kinds=kinds, thread_id=eff_tid, limit=lim
+            )
+
+        if method == "web_digest_link":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            return await digest_link(
+                c.llm,
+                str(args.get("url") or ""),
+                focus=str(args.get("focus") or ""),
+                aux_model=aux_mdl,
+                tavily_api_key=c.settings.tavily_api_key,
+            )
+
+        if method == "get_tool_result":
+            rk = str(args.get("ref_key") or "").strip()
+            if rk not in c.tool_results:
+                avail = ", ".join(sorted(c.tool_results.keys())) or "пусто"
+                raise KeyError(f"Хэндл '{rk}' не найден (доступны: {avail})")
+            return c.tool_results[rk]
+
+        if method == "propose_skill":
+            if c.skills_forge is None:
+                raise RuntimeError("SkillsForge не инициализирован")
+            return await c.skills_forge.create_draft(
+                slug=str(args.get("slug") or ""),
+                title=str(args.get("title") or ""),
+                description=str(args.get("description") or ""),
+                code_recipe=str(args.get("code_recipe") or ""),
+                source_chat_id=c.chat_id,
+                proposed_by=c.sender_id,
+            )
+
+        if method == "video_to_meme":
+            return await self._do_video_to_meme(
+                message_id=int(args.get("message_id") or 0),
+                output_format=str(args.get("output_format") or "gif"),
+                subtitle_text=("auto" if args.get("subtitle_text") is None else str(args.get("subtitle_text"))),
+                top_text=str(args.get("top_text") or ""),
+                start_sec=float(args.get("start_sec") or 0.0),
+                duration_sec=float(args.get("duration_sec") or 0.0),
+                add_to_pack=bool(args.get("add_to_pack", True)),
+                emoji=str(args.get("emoji") or "😂"),
+                circle_mask=(None if args.get("circle_mask") is None else bool(args.get("circle_mask"))),
+                caption=str(args.get("caption") or ""),
+            )
+
+        if method == "manage_self_settings":
+            # Security boundary: privileged owner settings/blacklist changes are NEVER callable from sandbox code!
+            raise PermissionError("ОТКАЗ: manage_self_settings запрещён из python_repl — используй прямой инструмент manage_self_settings.")
+
+        if method == "save_media":
+            return await self._do_save_media(
+                args.get("source"),
+                title=str(args.get("title") or "Медиа"),
+                tags=str(args.get("tags") or ""),
+                note=str(args.get("note") or ""),
+            )
+
+        if method == "list_media":
+            return await c.db.search_media_vault(
+                str(args.get("query") or ""), limit=max(1, min(40, int(args.get("limit") or 20))), chat_id=c.chat_id
+            )
+
+        if method == "send_saved_media":
+            return await self._do_send_saved_media(int(args.get("media_id") or 0), str(args.get("caption") or ""))
+
+        if method == "remember_user":
+            return await self._do_remember_user(args.get("target", "sender"), str(args.get("fact") or ""))
+
+        if method == "get_dossier":
+            uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
+            facts_u = [r["statement"] for r in await c.memory_engine.get_active_facts_for_user(c.chat_id, uid, limit=20)] if c.memory_engine else []
+            port_u = await c.memory_engine.get_user_portrait(c.chat_id, uid) if c.memory_engine else None
+            return {
+                "user_id": uid,
+                "display_name": dname,
+                "username": uname,
+                "facts": facts_u,
+                "portrait": (port_u.get("portrait") if port_u else ""),
+                "respect": int(port_u.get("respect") or 0) if port_u else 0,
+                "trust": int(port_u.get("trust") or 0) if port_u else 0,
+                "friction": int(port_u.get("friction") or 0) if port_u else 0,
+            }
+
+        if method == "save_memory":
+            title = str(args.get("title") or "").strip()[:160]
+            content = str(args.get("content") or "").strip()[:2000]
+            aliases = str(args.get("aliases") or "").strip()[:300]
+            if not title or not content:
+                raise ValueError("Нужны title и content")
+            scope = self._memory_scope(args.get("scope"))
+            raw_slug = str(args.get("slug") or "").strip() or f"mem_{uuid.uuid4().hex[:8]}"
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_slug)[:64]
+            await self._guard_lore_overwrite(slug, scope)
+            img_path = ""
+            if args.get("image_path"):
+                src_fp, data = self._read_ws_file(str(args["image_path"]))
+                ext = _safe_fname(src_fp.suffix.lstrip(".").lower(), "jpg")[:5]
+                if ext not in ("jpg", "jpeg", "png", "webp"):
+                    raise ValueError("Картинка для памяти должна быть jpg/png/webp")
+                await self._assert_media_safe(data, label=f"lore:{slug}")
+                fdir = c.settings.db_path.parent / "fandom"
+                fdir.mkdir(parents=True, exist_ok=True)
+                dst = fdir / f"{slug}.{ext}"
+                dst.write_bytes(data)
+                img_path = str(dst)
+            await c.db.upsert_lore(slug, title, aliases, content, img_path, scope)
+            return {"ok": True, "slug": slug, "scope": scope}
+
+        if method == "search_memory":
+            q = str(args.get("query") or "")
+            mem_hits: list[dict[str, Any]] = []
+            if c.memory_engine is not None and q.strip():
+                s1 = await c.memory_engine.recall_system1(chat_id=c.chat_id, query=q, sender_id=c.sender_id, thread_id=c.thread_id)
+                mem_hits = [{"id": x["id"], "family": x["family"], "kind": x["kind"], "statement": x["statement"]} for x in s1.facts_situations[:8]]
+            return {
+                "lore": await c.db.search_lore(q, limit=6, chat_id=c.chat_id),
+                "media": await c.db.search_media_vault(q, limit=6, chat_id=c.chat_id),
+                "memory": mem_hits,
+            }
+
+        raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
+
+    # ---------- Shared guarded actions (direct tools + sandbox RPC) ----------

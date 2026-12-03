@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import httpx
 
@@ -56,6 +56,46 @@ SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
 EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
+
+_COMPLEX_REASONING_RE = re.compile(
+    r"(?:докажи|формул|теорем|архитектур|оптимиз|код|скрипт|python|sql|график|диаграмм|таблиц|excel|pdf|docx|"
+    r"gif|анимац|игр[уае]|html|разбер|сравни|проанализир|статистик|расследован|почему\s+не\s+работает|баг|дебаг|"
+    r"курс|инфографик|подробн|пошагов|аудит|рефактор|проверь\s+все|напиши\s+программ)",
+    re.I,
+)
+
+
+def choose_adaptive_reasoning_effort(
+    configured: Optional[str],
+    trigger_text: str = "",
+    *,
+    step: int = 0,
+    tool_names: Sequence[str] = (),
+    has_reply: bool = False,
+) -> str:
+    """v9.6 Adaptive reasoning_effort router: keeps quick banter snappy while giving complex
+    code/math/research/multi-tool synthesis full medium/high reasoning depth."""
+    cfg = str(configured or "").strip().lower()
+    if cfg in ("none", "off", "low", "medium", "high"):
+        return cfg
+    txt = (trigger_text or "").strip()
+    is_complex = bool(_COMPLEX_REASONING_RE.search(txt)) or len(txt) >= 180 or ("\n" in txt and len(txt) >= 90)
+    if step == 0:
+        if is_complex:
+            return "medium"
+        if len(txt) <= 75 and not has_reply and "?" not in txt:
+            return "none"
+        return "low"
+    heavy_tools = {"python_repl", "web_extract", "web_crawl", "chat_sql", "inspect_attachment", "chat_ant_search"}
+    if any(t in heavy_tools for t in tool_names) or len(tool_names) >= 4 or is_complex:
+        return "medium"
+    return "low"
+
+
+def _cliproxy_session_id(session_key: str) -> str:
+    if not session_key:
+        return "ses_slavik_global"
+    return "ses_slavik_" + hashlib.sha256(session_key.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 UNSAFE_WEB_EXTRA_PATTERNS = [
@@ -418,8 +458,10 @@ class LLMClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    def _cliproxy_headers(self) -> dict[str, str]:
+    def _cliproxy_headers(self, session_key: str = "") -> dict[str, str]:
         h = {"Content-Type": "application/json"}
+        if session_key:
+            h["x-session-id"] = _cliproxy_session_id(session_key)
         if self.settings.cliproxy_api_key:
             h["Authorization"] = f"Bearer {self.settings.cliproxy_api_key}"
         return h
@@ -445,7 +487,7 @@ class LLMClient:
             )
         return (
             self.settings.cliproxy_base_url,
-            self._cliproxy_headers(),
+            self._cliproxy_headers(session_key=session_key),
             model_spec,
         )
 
@@ -607,12 +649,16 @@ class LLMClient:
         fallback_models: Optional[list[str]] = None,
     ) -> tuple[list[tuple[int, float]], str, int]:
         """Alternative non-Google LLM chunk scorer when SystemOne (gemini-decision-1) rejects NSFW/spicy content (HTTP 400) or fails.
-        Tries aux_model -> Slavik's main chat_model; if even the main model refuses, gives up cleanly."""
+        Tries fast CliProxy models (gpt-6-luna / gpt-6.1-terra) & aux/chat models, skipping 429-cooled OpenCode Go."""
         cands: list[str] = []
-        for m in [*(fallback_models or ()), self.settings.default_aux_model, self.settings.default_chat_model]:
+        opencode_cooled = time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0))
+        for m in [*(fallback_models or ()), "gpt-6-luna", self.settings.default_aux_model, self.settings.default_chat_model, "gpt-6.1-terra"]:
             ms = str(m or "").strip()
-            if ms and "decision" not in ms.lower() and ms not in cands:
-                cands.append(ms)
+            if not ms or "decision" in ms.lower() or ms in cands:
+                continue
+            if opencode_cooled and ms.startswith("opencode-go/"):
+                continue
+            cands.append(ms)
 
         state_parts = [f"=== CHUNK {idx} ===\n{txt[:3200]}" for idx, txt in items]
         prompt = (
@@ -835,6 +881,11 @@ class LLMClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
+            if session_key and not mdl_spec.startswith("opencode-go/"):
+                # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
+                _sk_id = _cliproxy_session_id(session_key)
+                payload["prompt_cache_key"] = _sk_id
+                payload["user"] = _sk_id
             if tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = tool_choice
@@ -852,10 +903,16 @@ class LLMClient:
                 r = await self._http.post(
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                 )
-                if r.status_code == 400 and "reasoning_effort" in payload:
+                if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
                     body_low = (r.text or "").lower()
-                    if any(w in body_low for w in ("reasoning", "effort", "unknown", "unsupported", "unrecognized", "invalid")):
+                    stripped_any = False
+                    if "prompt_cache_key" in payload and any(w in body_low for w in ("prompt_cache_key", "unknown", "unsupported", "unrecognized", "extra_forbidden", "additional properties")):
+                        payload.pop("prompt_cache_key", None)
+                        stripped_any = True
+                    if "reasoning_effort" in payload and any(w in body_low for w in ("reasoning", "effort", "unknown", "unsupported", "unrecognized", "invalid")):
                         payload.pop("reasoning_effort", None)
+                        stripped_any = True
+                    if stripped_any:
                         r = await self._http.post(
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )

@@ -495,6 +495,79 @@ function renderBenchmarkSection(host, b, usage) {
     );
   }
   host.appendChild(subGrid);
+
+  // --- v9.6 Speed, Waterfall, SLA Tiers, KV-Cache by Model, Runtime Health & Chat Vibe ---
+  const v96Grid = el("div", { class: "grid-2", style: "margin-top:12px" });
+
+  // Card 1: SLA Latency Tiers & Batching Efficiency
+  const slaCard = el("div", { class: "card col", style: "gap:8px" });
+  const batchPct = eff.batching_efficiency_pct != null ? `${eff.batching_efficiency_pct}%` : "100%";
+  slaCard.appendChild(
+    el(
+      "div", { class: "row", style: "justify-content:space-between" },
+      el("strong", { text: "SLA скорости по типам ходов (p50 / p90 / p95)" }),
+      el("span", { class: "badge ok tabular", text: `Batching ${batchPct}` }),
+    ),
+  );
+  const wf = b.waterfall_avg_ms || {};
+  slaCard.appendChild(
+    el("div", {
+      class: "muted tabular",
+      style: "font-size:12px",
+      text: `Средний Waterfall: PreDB ${wf.pre_turn_db_ms || 0}ms · Recall ${wf.recall_ms || 0}ms · LLM ${wf.llm_ms || 0}ms · Tools ${wf.tools_ms || 0}ms · SandboxBoot ${wf.sandbox_boot_ms || 0}ms · Sender ${wf.sender_pacing_ms || 0}ms`,
+    }),
+  );
+  for (const tier of b.sla_tiers || []) {
+    const tone = tier.status === "ok" ? "ok" : tier.status === "warn" ? "warn" : tier.status === "breach" ? "danger" : "";
+    slaCard.appendChild(
+      el(
+        "div", { class: "row", style: "justify-content:space-between; font-size:12.5px" },
+        el("span", { text: `${tier.label} (n=${tier.samples}, цель ≤${(tier.target_ms / 1000).toFixed(1)}s)` }),
+        el("span", { class: `badge ${tone} tabular`, text: tier.samples ? `${tier.p50_ms} / ${tier.p90_ms} / ${tier.p95_ms}ms · ${tier.avg_cost_rub}₽` : "нет данных" }),
+      ),
+    );
+  }
+  v96Grid.appendChild(slaCard);
+
+  // Card 2: KV-Cache Hit Rate by Model + Live SandboxWarmPool / Disk Health
+  const cacheCard = el("div", { class: "card col", style: "gap:8px" });
+  const healthBadge = el("span", { class: "badge mono", text: "WarmPool: загрузка…" });
+  cacheCard.appendChild(
+    el(
+      "div", { class: "row", style: "justify-content:space-between" },
+      el("strong", { text: "KV-Cache по моделям & Среда" }),
+      healthBadge,
+    ),
+  );
+  const cModels = b.cache_by_model || [];
+  if (cModels.length) {
+    for (const cm of cModels.slice(0, 5)) {
+      cacheCard.appendChild(
+        el(
+          "div", { class: "row", style: "justify-content:space-between; font-size:12.5px" },
+          el("span", { class: "mono", text: `${cm.model} (${cm.turns})` }),
+          el("span", { class: "tabular muted", text: `cache ${cm.cache_hit_pct}% · LLM ${cm.avg_llm_ms}ms · ${cm.cost_rub}₽` }),
+        ),
+      );
+    }
+  } else {
+    cacheCard.appendChild(el("div", { class: "muted", style: "font-size:12.5px", text: "Нет вызовов моделей за период." }));
+  }
+  const vibeList = b.chat_vibe || [];
+  if (vibeList.length) {
+    const vSum = vibeList.slice(0, 3).map((v) => `${v.chat_id}: ${v.vibe_score}% (+${v.pos}/💬${v.replies}/-${v.neg})`).join(" · ");
+    cacheCard.appendChild(el("div", { class: "muted tabular", style: "font-size:11.5px; margin-top:4px", text: `Chat Vibe: ${vSum}` }));
+  }
+  apiFetch("/api/v2/telemetry/runtime-health")
+    .then((rh) => {
+      const sb = rh.sandbox || {};
+      const dk = rh.disk || {};
+      healthBadge.textContent = `WarmPool ${sb.warm_ready ?? 0}/${sb.warm_target ?? 0} (boot ${sb.avg_boot_ms ?? 0}ms) · Disk ${dk.free_gb ?? "?"}GB (${dk.used_pct ?? "?"}%)`;
+      healthBadge.className = `badge ${Number(dk.used_pct || 0) >= 88 ? "warn" : "ok"} mono`;
+    })
+    .catch(() => { healthBadge.textContent = "WarmPool: n/a"; });
+  v96Grid.appendChild(cacheCard);
+  host.appendChild(v96Grid);
 }
 
 function renderChartsSection(host, usage, reloadFn) {
@@ -844,6 +917,16 @@ async function loadTurnDossier(host, turnRef) {
   const tr = dos.trace || {};
   const copyBtn = el("button", { type: "button", class: "btn sm", text: "Копировать досье JSON" });
   copyBtn.addEventListener("click", () => copyJson(dos, `Досье ${dos.turn_id}`));
+  const promoteBtn = el("button", { type: "button", class: "btn sm", text: "В кейс бенчмарка" });
+  promoteBtn.addEventListener("click", async () => {
+    try {
+      const res = await apiFetch(`/api/v2/telemetry/traces/${encodeURIComponent(dos.turn_id)}/promote-case`, { method: "POST" });
+      await copyJson(res.case_draft || res, `Черновик кейса ${dos.turn_id}`);
+      toast("Черновик кейса скопирован в буфер (готов для benchmarks/cases/)", "ok");
+    } catch (e) {
+      toast(`Ошибка экспорта кейса: ${e.message}`, "danger");
+    }
+  });
 
   const flags = Array.isArray(tr.flags) ? tr.flags : [];
   const box = el(
@@ -858,19 +941,30 @@ async function loadTurnDossier(host, turnRef) {
         el("span", { class: "badge accent", text: tr.trigger_kind || "direct" }),
         el("span", { class: "badge", text: tr.model || "—" }),
         tr.bot_version ? el("span", { class: "badge mono", text: tr.bot_version }) : null,
+        (tr.phases && tr.phases.effort) ? el("span", { class: "badge mono", text: `effort:${tr.phases.effort}` }) : null,
         tr.anomaly_score ? el("span", { class: `badge ${tr.anomaly_score >= 40 ? "danger" : "warn"}`, text: `anomaly ${tr.anomaly_score}/100` }) : el("span", { class: "badge ok", text: "clean" }),
         tr.decision_score != null ? el("span", { class: "badge ok", text: `Decision-1: ${Number(tr.decision_score).toFixed(3)}` }) : null,
       ),
-      copyBtn,
+      el("div", { class: "row", style: "gap:6px" }, promoteBtn, copyBtn),
     ),
   );
 
-  // Phase timing & resource breakdown bar
+  // v9.6 Full 6-Phase Waterfall bar
+  const ph = tr.phases && typeof tr.phases === "object" ? tr.phases : {};
   const wall = Math.max(1, Number(tr.total_ms || 0));
-  const pRec = Math.round((Number(tr.recall_ms || 0) / wall) * 100);
-  const pLlm = Math.round((Number(tr.llm_ms || 0) / wall) * 100);
-  const pTools = Math.round((Number(tr.tools_ms || 0) / wall) * 100);
-  const pOther = Math.max(0, 100 - pRec - pLlm - pTools);
+  const msPre = Number(ph.pre_turn_db_ms || 0);
+  const msRec = Number(ph.recall_ms ?? tr.recall_ms ?? 0);
+  const msLlm = Number(ph.llm_ms ?? tr.llm_ms ?? 0);
+  const msBoot = Number(ph.sandbox_boot_ms || 0);
+  const msTools = Math.max(0, Number(ph.tools_ms ?? tr.tools_ms ?? 0) - msBoot);
+  const msSend = Number(ph.sender_pacing_ms || 0);
+  const pPre = Math.round((msPre / wall) * 100);
+  const pRec = Math.round((msRec / wall) * 100);
+  const pLlm = Math.round((msLlm / wall) * 100);
+  const pBoot = Math.round((msBoot / wall) * 100);
+  const pTools = Math.round((msTools / wall) * 100);
+  const pSend = Math.round((msSend / wall) * 100);
+  const pOther = Math.max(0, 100 - pPre - pRec - pLlm - pBoot - pTools - pSend);
 
   box.appendChild(
     el(
@@ -881,10 +975,13 @@ async function loadTurnDossier(host, turnRef) {
         el("span", { class: "tabular muted", text: `Раундов: ${tr.llm_rounds || 0} · Тулов: ${tr.tool_calls_count || 0} (ошибок ${tr.tool_errors_count || 0}, дублей ${tr.duplicate_tool_calls || 0}) · Всего: ${tr.total_ms || 0}ms` }),
       ),
       el(
-        "div", { class: "phase-bar", title: `Recall ${tr.recall_ms || 0}ms (${pRec}%) · LLM ${tr.llm_ms || 0}ms (${pLlm}%) · Tools ${tr.tools_ms || 0}ms (${pTools}%) · Остальное ${pOther}%` },
+        "div", { class: "phase-bar", title: `PreDB ${msPre}ms · Recall ${msRec}ms · LLM ${msLlm}ms · Boot ${msBoot}ms · Tools ${msTools}ms · Sender ${msSend}ms · Прочее ${pOther}%` },
+        el("span", { style: `width:${pPre}%; background:#6366F1` }),
         el("span", { style: `width:${pRec}%; background:#10B981` }),
         el("span", { style: `width:${pLlm}%; background:#2952FF` }),
+        el("span", { style: `width:${pBoot}%; background:#EC4899` }),
         el("span", { style: `width:${pTools}%; background:#F59E0B` }),
+        el("span", { style: `width:${pSend}%; background:#14B8A6` }),
         el("span", { style: `width:${pOther}%; background:var(--mem-border-strong)` }),
       ),
       flags.length ? el("div", {}, ...flags.map((f) => el("span", { class: "flag-pill", text: f }))) : null,

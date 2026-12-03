@@ -133,8 +133,31 @@ async def handle_memory_tool(
     if name == "memory_open":
         if c.memory_engine is None:
             return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
-        ref_s = str(args.get("ref") or "").strip()
+        refs_in: list[str] = []
+        if isinstance(args.get("refs"), list):
+            for rf in args.get("refs"):
+                s = str(rf or "").strip()
+                if s and s not in refs_in:
+                    refs_in.append(s)
+        ref_single = str(args.get("ref") or "").strip()
+        if ref_single and ref_single not in refs_in:
+            refs_in.insert(0, ref_single)
         view_s = str(args.get("view") or "summary").strip().lower()
+        if len(refs_in) >= 2:
+            import asyncio as _asyncio
+            results_o = list(
+                await _asyncio.gather(
+                    *(c.memory_engine.memory_open(chat_id=c.chat_id, ref=rf, view=view_s) for rf in refs_in[:6])
+                )
+            )
+            read_r: list[str] = []
+            for rf, res_o in zip(refs_in[:6], results_o):
+                if isinstance(res_o, dict) and res_o.get("ok"):
+                    read_r.extend([rf, str(res_o.get("id") or "")])
+            if read_r:
+                record_call_effect("read_refs", read_r)
+            return wrap_untrusted("детали записей памяти (batch)", json.dumps({"ok": True, "items": results_o}, ensure_ascii=False))
+        ref_s = refs_in[0] if refs_in else ""
         res_o = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=ref_s, view=view_s)
         if res_o.get("ok"):
             record_call_effect("read_refs", [ref_s, str(res_o.get("id") or "")])

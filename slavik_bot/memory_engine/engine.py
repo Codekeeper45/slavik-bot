@@ -257,6 +257,8 @@ class MemoryEngine:
     ) -> None:
         self.db = db
         self._own_conn: Optional[aiosqlite.Connection] = None
+        self._own_ro_conn: Optional[aiosqlite.Connection] = None
+        self._null_refresh_inflight: set[tuple[str, str]] = set()
         self.local_dense = local_dense or LocalStaticDenseIndex()
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
@@ -376,6 +378,13 @@ class MemoryEngine:
     def conn(self):
         return self._own_conn if self._own_conn is not None else self.db.conn
 
+    @property
+    def ro_conn(self):
+        """Lock-free WAL read-only connection so System 2 writes never stall recall_system1."""
+        if self._own_ro_conn is not None:
+            return self._own_ro_conn
+        return getattr(self.db, "ro_conn", None) or self.conn
+
     async def ensure_schema(self) -> None:
         if self._schema_ready:
             return
@@ -394,6 +403,21 @@ class MemoryEngine:
                 self._own_conn = own
                 if hasattr(self.db, "register_extra_conn"):
                     self.db.register_extra_conn(own)
+                try:
+                    p_obj = Path(db_path)
+                    if p_obj.exists():
+                        ro = await aiosqlite.connect(f"{p_obj.resolve().as_uri()}?mode=ro", uri=True)
+                        ro.row_factory = aiosqlite.Row
+                        await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+                        await ro.execute("PRAGMA query_only = ON")
+                        await ro.execute("PRAGMA busy_timeout = 5000")
+                        await ro.execute("PRAGMA temp_store = MEMORY")
+                        await ro.execute("PRAGMA cache_size = -8000")
+                        self._own_ro_conn = ro
+                        if hasattr(self.db, "register_extra_conn"):
+                            self.db.register_extra_conn(ro)
+                except Exception:
+                    self._own_ro_conn = None
             await self.conn.executescript(MEMORY3_DDL)
             # Safe idempotent migration for pre-federation memory_items tables
             cur_cols = await self.conn.execute("PRAGMA table_info(memory_items)")
@@ -436,7 +460,7 @@ class MemoryEngine:
         for scope, lbl in ((0, "global"), (int(chat_id), f"chat:{int(chat_id)}")):
             if scope == int(chat_id) and int(chat_id) == 0 and lbl != "global":
                 continue
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT mode, config_json, policy_ver, updated_at FROM memory_policy WHERE scope_chat_id = ?",
                 (scope,),
             )
@@ -2046,11 +2070,36 @@ class MemoryEngine:
             c_rev, c_ts, c_sz, c_max = cached
             if c_rev == rev_sig:
                 return c_max
-            # For large live corpora (>= 60 active items), null quantiles barely move on 1..24 item writes;
-            # reuse calibrated null distribution for up to 10 min / 25 rev bumps to keep recall_system1 < 50ms!
-            if corpus_size >= 60 and c_sz >= 60 and abs(rev_sig - c_rev) < 25 and (now_m - c_ts) < 600.0:
+            # For large live corpora (>= 60 active items), return calibrated null distribution immediately
+            # (stale-while-revalidate!) and trigger an async background refresh if expired so recall_system1 stays <20ms!
+            if corpus_size >= 60 and c_sz >= 60:
+                if abs(rev_sig - c_rev) >= 25 or (now_m - c_ts) >= 600.0:
+                    rkey = (scope_key, lane)
+                    if rkey not in self._null_refresh_inflight:
+                        self._null_refresh_inflight.add(rkey)
+                        async def _bg_refresh_null() -> None:
+                            try:
+                                await self._compute_null_maxima(scopes, scope_key, lane, rev_sig, corpus_size)
+                            except Exception:
+                                pass
+                            finally:
+                                self._null_refresh_inflight.discard(rkey)
+                        try:
+                            asyncio.get_running_loop().create_task(_bg_refresh_null())
+                        except Exception:
+                            self._null_refresh_inflight.discard(rkey)
                 return c_max
+        return await self._compute_null_maxima(scopes, scope_key, lane, rev_sig, corpus_size)
 
+    async def _compute_null_maxima(
+        self,
+        scopes: tuple[int, ...],
+        scope_key: str,
+        lane: str,
+        rev_sig: int,
+        corpus_size: int,
+    ) -> list[float]:
+        now_m = time.monotonic()
         maxima: list[float] = []
         if lane == "lexical":
             # Evaluate held-out no-answer probes over the EXACT SAME scope union (post-federation calibration).
@@ -2063,7 +2112,7 @@ class MemoryEngine:
                     raw_scores.append(0.0)
                     continue
                 try:
-                    cur = await self.conn.execute(
+                    cur = await self.ro_conn.execute(
                         """SELECT (-bm25(memory_fts_v3, 0.0, 6.0, 3.0, 1.0)) AS s
                            FROM memory_fts_v3
                            WHERE memory_fts_v3 MATCH ?
@@ -2115,7 +2164,7 @@ class MemoryEngine:
         cached = self.local_dense.get_cached(cid)
         if cached and cached[0] == rev:
             return
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """SELECT id, statement, associative_cues FROM memory_items
                WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
                ORDER BY authored_at DESC LIMIT 2500""",
@@ -2147,7 +2196,7 @@ class MemoryEngine:
         if cached_el and cached_el[0] == rev_sig and cached_el[1] == self._fence_rev:
             return dict(cached_el[2])
         if not peers:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 """SELECT m.*
                    FROM memory_items m
                    WHERE m.scope_chat_id = ?
@@ -2166,7 +2215,7 @@ class MemoryEngine:
             res_map = {int(r["id"]): dict(r) for r in await cur.fetchall()}
         else:
             ph = ",".join("?" for _ in peers)
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"""SELECT m.*
                     FROM memory_items m
                     WHERE m.status IN ('active', 'cooling')
@@ -2243,7 +2292,7 @@ class MemoryEngine:
             if int(fuid or 0) > 0:
                 mentioned_uids.add(int(fuid))
         ph_sc = ",".join("?" for _ in allowed_scopes)
-        cur_al = await self.conn.execute(
+        cur_al = await self.ro_conn.execute(
             f"SELECT alias_norm, user_id FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND (valid_to IS NULL OR valid_to > ?)",
             (*allowed_scopes, time.time()),
         )
@@ -2266,7 +2315,7 @@ class MemoryEngine:
         fts_match = _build_multi_scope_fts_match(allowed_scopes, query)
         if fts_match and eligible_ids:
             try:
-                cur_fts = await self.conn.execute(
+                cur_fts = await self.ro_conn.execute(
                     """SELECT item_id, (-bm25(memory_fts_v3, 0.0, 6.0, 3.0, 1.0)) AS score
                        FROM memory_fts_v3
                        WHERE memory_fts_v3 MATCH ?
@@ -2419,7 +2468,7 @@ class MemoryEngine:
             pd_by_id: dict[int, dict[str, Any]] = {}
             if portrait_item_ids:
                 ph_pd = ",".join("?" for _ in portrait_item_ids)
-                c_pd = await self.conn.execute(
+                c_pd = await self.ro_conn.execute(
                     f"SELECT * FROM portrait_details WHERE item_version_id IN ({ph_pd})",
                     portrait_item_ids,
                 )
@@ -2439,7 +2488,7 @@ class MemoryEngine:
             missing_p_uids = [u for u in mentioned_uids if u not in portraits_by_uid and speaker_facts_by_uid.get(u)]
             if missing_p_uids:
                 ph_mu = ",".join("?" for _ in missing_p_uids)
-                c_al_u = await self.conn.execute(
+                c_al_u = await self.ro_conn.execute(
                     f"SELECT user_id, display FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND user_id IN ({ph_mu})",
                     (*allowed_scopes, *missing_p_uids),
                 )
@@ -2463,10 +2512,24 @@ class MemoryEngine:
                         "is_federated": all(x["is_federated"] for x in speaker_facts_by_uid[uid_f]),
                         "source_chat_title": "",
                     }
+        q_sig_toks = {t for t in q_toks if len(t) >= 4}
         for uid_f, flist in speaker_facts_by_uid.items():
-            flist.sort(key=lambda x: (1 if x["is_federated"] else 0, -x["pinned"], -x["salience"], -x["id"]))
+            for fx in flist:
+                f_toks = {t for t in _TOKEN_RE.findall(_norm_alias(fx["statement"])) if len(t) >= 4}
+                fx["_q_overlap"] = len(q_sig_toks & f_toks) if q_sig_toks else 0
+            flist.sort(key=lambda x: (-int(x["_q_overlap"] > 0), -x["_q_overlap"], 1 if x["is_federated"] else 0, -x["pinned"], -x["salience"], -x["id"]))
             if uid_f in portraits_by_uid:
-                top_f = flist[:5]
+                relevant_f = [x for x in flist if x["_q_overlap"] > 0 or x["pinned"]][:5]
+                if len(relevant_f) < 2:
+                    # Keep at most 2 high-salience background facts when off-topic to prevent prompt noise
+                    seen_fids = {x["id"] for x in relevant_f}
+                    for x in flist:
+                        if x["id"] not in seen_fids:
+                            relevant_f.append(x)
+                            seen_fids.add(x["id"])
+                            if len(relevant_f) >= 2:
+                                break
+                top_f = relevant_f[:5]
                 portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in top_f]
                 portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
                 portraits_by_uid[uid_f]["fact_versions"] = [int(x.get("version_num") or 1) for x in top_f]

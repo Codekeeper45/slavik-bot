@@ -19,8 +19,14 @@ TOP_N = 20
 OUT_PATH = "/workspace/chat_activity_donuts.png"
 TITLE = "Активность чата · последние сообщения"
 
-# msgs — список словарей вида {"sender_name": str, "text": str}
-# (получается через chat_recent / chat_history в вашем пайплайне)
+# --- Быстрое получение данных за ~10 мс через chat_sql (вместо медленной выгрузки 6000 словарей!) ---
+# Можно взять агрегат по последним N сообщениям прямо в SQL:
+# res = chat_sql("""
+#   WITH last_n AS (SELECT sender_name, text FROM chat_messages WHERE is_tg_bot=0 ORDER BY msg_id DESC LIMIT 6000)
+#   SELECT sender_name, COUNT(*) AS msgs, SUM(char_len(text)) AS chars, SUM(word_count(text)) AS words
+#   FROM last_n WHERE sender_name != '' GROUP BY sender_name ORDER BY msgs DESC LIMIT 20
+# """)
+# Или, если нужны сырые сообщения (например с фильтрацией по датам/топикам): msgs = chat_recent(limit=6000) (использует быстрый SQLite fast-path!)
 
 def clean_nick(name: str, max_len: int = 22) -> str:
     """Используй встроенный clean_plot_label() (с настоящей проверкой глифов DejaVuSans и NFKC!)."""

@@ -627,6 +627,107 @@ async def compute_benchmark_payload(
         for b in buckets
     ]
 
+    # --- v9.6 Extended Telemetry Intelligence: Waterfall, KV-Cache by Model, SLA Tiers, Batching, Memory Precision & Chat Vibe ---
+    wf_sums: dict[str, int] = {
+        "pre_turn_db_ms": 0, "recall_ms": 0, "llm_ms": 0, "tools_ms": 0, "sandbox_boot_ms": 0, "sender_pacing_ms": 0
+    }
+    wf_cnt = 0
+    unbatched_turns = 0
+    batch_eff_vals: list[float] = []
+    model_cache_map: dict[str, dict[str, Any]] = {}
+    sla_buckets: dict[str, list[dict[str, Any]]] = {"banter_0tool": [], "lookup_light": [], "heavy_sandbox": []}
+    mem_admitted_tot = 0
+    mem_with_recall = 0
+    for t in turns:
+        ph = t.get("phases") if isinstance(t.get("phases"), dict) else {}
+        if ph:
+            wf_cnt += 1
+            for pk in wf_sums:
+                wf_sums[pk] += max(0, int(ph.get(pk) or 0))
+        eff_d = t.get("efficiency") if isinstance(t.get("efficiency"), dict) else {}
+        t_flags = t.get("flags") if isinstance(t.get("flags"), list) else []
+        if "unbatched_serial_calls" in t_flags:
+            unbatched_turns += 1
+        if eff_d.get("batching_efficiency_pct") is not None:
+            batch_eff_vals.append(float(eff_d["batching_efficiency_pct"]))
+        mdl_k = str(t.get("model") or "unknown")
+        mc = model_cache_map.setdefault(mdl_k, {"model": mdl_k, "turns": 0, "prompt_tokens": 0, "cached_tokens": 0, "llm_ms_sum": 0, "cost_rub": 0.0})
+        mc["turns"] += 1
+        mc["prompt_tokens"] += int(t.get("prompt_tokens") or 0)
+        mc["cached_tokens"] += int(t.get("cached_tokens") or 0)
+        mc["llm_ms_sum"] += int(t.get("llm_ms") or 0)
+        mc["cost_rub"] = round(mc["cost_rub"] + float(t.get("cost_rub") or 0.0), 4)
+        # SLA tier bucketing
+        tc_n = int(t.get("tool_calls_count") or 0)
+        step_tools = [str(s.get("tool") or "") for s in (t.get("steps") or []) if isinstance(s, dict)]
+        is_heavy = any(tn in ("python_repl", "generate_art", "generate_sticker_set", "video_to_meme") for tn in step_tools)
+        b_key = "heavy_sandbox" if is_heavy else ("banter_0tool" if tc_n == 0 else "lookup_light")
+        sla_buckets[b_key].append({"ms": int(t.get("total_ms") or 0), "rub": float(t.get("cost_rub") or 0.0)})
+        rc_d = t.get("recall") if isinstance(t.get("recall"), dict) else {}
+        adm_ids = rc_d.get("admitted_ids") or []
+        if adm_ids:
+            mem_with_recall += 1
+            mem_admitted_tot += len(adm_ids)
+
+    waterfall_avg_ms = {k: int(round(v / max(1, wf_cnt))) for k, v in wf_sums.items()} if wf_cnt else {
+        "pre_turn_db_ms": 0, "recall_ms": avg_recall_ms, "llm_ms": avg_llm_ms, "tools_ms": avg_tools_ms, "sandbox_boot_ms": 0, "sender_pacing_ms": 0
+    }
+    cache_by_model = sorted(
+        [
+            {
+                "model": v["model"],
+                "turns": v["turns"],
+                "cache_hit_pct": round(100.0 * v["cached_tokens"] / max(1, v["prompt_tokens"]), 1) if v["prompt_tokens"] else 0.0,
+                "avg_llm_ms": int(round(v["llm_ms_sum"] / max(1, v["turns"]))),
+                "cost_rub": round(v["cost_rub"], 2),
+            }
+            for v in model_cache_map.values()
+        ],
+        key=lambda x: -x["turns"],
+    )[:10]
+    _sla_targets = {"banter_0tool": 3500, "lookup_light": 9000, "heavy_sandbox": 28000}
+    _sla_labels = {"banter_0tool": "0-тул общение", "lookup_light": "Поиск / аналитика", "heavy_sandbox": "Песочница / медиа"}
+    sla_tiers = []
+    for sk in ("banter_0tool", "lookup_light", "heavy_sandbox"):
+        arr_m = [float(x["ms"]) for x in sla_buckets[sk]]
+        tgt = _sla_targets[sk]
+        p50_v = int(round(percentile(arr_m, 50))) if arr_m else 0
+        p90_v = int(round(percentile(arr_m, 90))) if arr_m else 0
+        p95_v = int(round(percentile(arr_m, 95))) if arr_m else 0
+        avg_r = round(sum(x["rub"] for x in sla_buckets[sk]) / max(1, len(arr_m)), 2) if arr_m else 0.0
+        st_v = "idle" if not arr_m else ("ok" if p50_v <= tgt else ("warn" if p50_v <= tgt * 1.6 else "breach"))
+        sla_tiers.append({
+            "key": sk, "label": _sla_labels[sk], "samples": len(arr_m), "target_ms": tgt,
+            "p50_ms": p50_v, "p90_ms": p90_v, "p95_ms": p95_v, "avg_cost_rub": avg_r, "status": st_v,
+        })
+
+    # Per-chat Vibe Pulse
+    vibe_by_cid: dict[int, dict[str, int]] = {}
+    for fb in feedback:
+        fcid = int(fb.get("chat_id") or 0)
+        vb = vibe_by_cid.setdefault(fcid, {"pos": 0, "neg": 0, "replies": 0, "deletes": 0})
+        fk = str(fb.get("feedback_kind") or "")
+        if fk == "reaction":
+            if fb.get("sentiment") in ("positive", "funny"):
+                vb["pos"] += 1
+            elif fb.get("sentiment") == "negative":
+                vb["neg"] += 1
+        elif fk == "reply_to_bot":
+            vb["replies"] += 1
+        elif fk == "bot_msg_deleted":
+            vb["deletes"] += 1
+    chat_vibe = sorted(
+        [
+            {
+                "chat_id": k,
+                **v,
+                "vibe_score": round(100.0 * (v["pos"] + v["replies"]) / max(1, v["pos"] + v["replies"] + v["neg"] + v["deletes"] * 2), 1),
+            }
+            for k, v in vibe_by_cid.items()
+        ],
+        key=lambda x: -(x["pos"] + x["replies"] + x["neg"]),
+    )[:12]
+
     return {
         "chat_id": chat_id,
         "hours": h,
@@ -648,7 +749,17 @@ async def compute_benchmark_payload(
             "avg_tools_ms": avg_tools_ms,
             "total_tokens": tot_pt + tot_ct,
             "total_cost_rub": tot_rub,
+            "batching_efficiency_pct": round(sum(batch_eff_vals) / len(batch_eff_vals), 1) if batch_eff_vals else 100.0,
+            "unbatched_turns": unbatched_turns,
         },
+        "waterfall_avg_ms": waterfall_avg_ms,
+        "cache_by_model": cache_by_model,
+        "sla_tiers": sla_tiers,
+        "memory_precision": {
+            "turns_with_recall": mem_with_recall,
+            "avg_admitted_per_turn": round(mem_admitted_tot / max(1, mem_with_recall), 2) if mem_with_recall else 0.0,
+        },
+        "chat_vibe": chat_vibe,
         "subsystems": subsystems,
         "top_tools": top_tools,
         "event_counts": dict(ev_counts.most_common(30)),

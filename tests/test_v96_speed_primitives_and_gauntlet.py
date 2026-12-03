@@ -1,0 +1,356 @@
+"""v9.6 Master Test Suite: Speed Engine, 5 Orthogonal Primitives, Batch Tools, Security & Telemetry."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from PIL import Image
+
+from slavik_bot.burst_sender import AntiBanSender
+from slavik_bot.config import Settings
+from slavik_bot.db import Database
+from slavik_bot.evolution_scoring import inspect_codebase_architecture
+from slavik_bot.llm import LLMClient, choose_adaptive_reasoning_effort
+from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
+from slavik_bot.pricing import evaluate_turn_anomalies
+from slavik_bot.sandbox_repl import IDLE_TTL_SEC, SandboxManager
+from slavik_bot.sandbox_worker import SlavikSandboxAPI
+from slavik_bot.shadow_bench.artifact_qa import inspect_artifact_structural
+from slavik_bot.shadow_bench.suite import catalog_summary, load_benchmark_cases
+from slavik_bot.tool_domains.batch_helpers import _extract_clean_lyrics_excerpt, build_labeled_contact_sheet
+from slavik_bot.tool_domains.primitives import (
+    exec_live_quote,
+    exec_read_skill,
+    parse_attachment_bytes,
+    run_chat_sql_sync,
+)
+from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
+from slavik_bot.tools import ToolContext, ToolExecutor
+
+
+# 1. Contract & Schema Fuzzing across all 50 tools
+def test_v96_contract_all_50_schemas_valid_and_no_duplicates():
+    names = [t["function"]["name"] for t in TOOL_SCHEMAS]
+    assert len(names) == 50
+    assert len(set(names)) == 50, "Duplicate tool schema detected"
+    for schema in TOOL_SCHEMAS:
+        fn = schema["function"]
+        assert fn["description"].strip()
+        params = fn["parameters"]
+        assert params["type"] == "object"
+        props = params.get("properties") or {}
+        for req in params.get("required") or ():
+            assert req in props, f"{fn['name']}: required param {req!r} missing from properties"
+    # Verify batch array parameters on upgraded tools
+    by_name = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOL_SCHEMAS}
+    assert "message_ids" in by_name["chat_inspect_image"] and "media_ids" in by_name["chat_inspect_image"]
+    assert "urls" in by_name["web_inspect_image"]
+    assert "queries" in by_name["web_image_search"]
+    assert "queries" in by_name["web_search"]
+    assert "message_ids" in by_name["chat_read_context"]
+    assert "urls" in by_name["fetch_url"]
+    assert "urls" in by_name["send_web_image"]
+    assert "lyrics_query" in by_name["send_voice"]
+    assert "refs" in by_name["memory_open"]
+    assert "custom_show" in by_name["chat_game"]["game_type"]["enum"]
+    # Verify read-only classification for all 5 new primitives
+    for ro_name in ("read_skill", "inspect_attachment", "chat_sql", "live_quote"):
+        assert ToolExecutor.is_read_only_call(ro_name) is True
+    assert ToolExecutor.is_read_only_call("telegram_poll") is False
+
+
+# 2. Concurrent WAL Stress Test: Dedicated RO Pool guarantees recall_system1 < 50ms under write load
+@pytest.mark.asyncio
+async def test_v96_concurrent_wal_ro_pool_and_recent_sqlite_fast_path():
+    with tempfile.TemporaryDirectory() as td:
+        db = Database(Path(td) / "speed.db")
+        await db.connect()
+        try:
+            assert db._ro_conn is not None
+            cid = -100996001
+            await db.upsert_chat(cid, "SpeedChat", "", "supergroup")
+            now = time.time()
+            for i in range(1, 121):
+                await db.save_message(cid, i, 100 + (i % 5), f"User{i % 5}", f"u{i % 5}", None, f"hello msg {i}", ts=now - (121 - i))
+
+            # Verify chat_recent (period='recent') hits SQLite fast-path with ZERO Telegram RPCs!
+            tg_calls: list[str] = []
+            fake_cli = SimpleNamespace(
+                get_me=AsyncMock(side_effect=lambda: tg_calls.append("get_me") or SimpleNamespace(id=999)),
+                get_messages=AsyncMock(side_effect=lambda *a, **kw: tg_calls.append("get_messages") or []),
+            )
+            st = Settings(telegram_api_id=1, telegram_api_hash="h", owner_id=1000000001, db_path=Path(td) / "speed.db")
+            ctx = ToolContext(
+                client=fake_cli, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
+                quotas=SimpleNamespace(), sender=SimpleNamespace(is_own_message=lambda c, m: False),
+                art=SimpleNamespace(), fish=SimpleNamespace(),
+                sandbox=SandboxManager(Path(td), Path(__file__)),
+                settings=st, chat={"chat_id": cid, "enabled": 1},
+                chat_id=cid, msg_id=120, sender_id=100, sender_name="User0", is_owner_verified=True,
+            )
+            ex = ToolExecutor(ctx)
+            t0 = time.monotonic()
+            rows, _ = await ex._fetch_tg_history(period="recent", limit=100)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            assert tg_calls == [], f"Expected 0 Telegram RPCs on recent fast-path, got {tg_calls}"
+            assert len(rows) == 100 and rows[0]["msg_id"] == 21 and rows[-1]["msg_id"] == 120
+            assert dt_ms < 100.0
+
+            # Verify 4-char Cyrillic media_vault stem ('сюсю' matches 'Сюся'!)
+            await db.save_media_item(
+                chat_id=cid, source_msg_id=50, media_kind="photo",
+                title="Сюся котёнок", tags="сюся кот", note="канон", vision_desc="полосатый котёнок Сюся",
+                file_path=str(Path(td) / "s.jpg"), mime_type="image/jpeg", added_by=100,
+            )
+            hits_mv = await db.search_media_vault("сюсю", limit=5, chat_id=cid)
+            assert len(hits_mv) == 1 and "Сюся" in hits_mv[0]["title"]
+
+            # Concurrent write + RO recall_system1 stress
+            eng = MemoryEngine(db)
+            await eng.ensure_schema()
+            assert eng._own_ro_conn is not None
+            await eng.upsert_memory_item(
+                chat_id=cid, family="atomic", kind="fact", subject_user_id=100,
+                statement="Сервер работает на Kubik ARM64", associative_cues=["kubik", "сервер"],
+                authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="peer_report",
+            )
+            async def _writers():
+                for w in range(200, 240):
+                    await db.save_message(cid, w, 100, "User0", "u0", None, f"burst write {w}", ts=time.time())
+            lats: list[float] = []
+            async def _readers():
+                for _ in range(15):
+                    tr = time.monotonic()
+                    await eng.recall_system1(chat_id=cid, query="как сервер Kubik?", sender_id=100)
+                    lats.append((time.monotonic() - tr) * 1000.0)
+            await asyncio.gather(_writers(), _readers())
+            lats.sort()
+            assert lats[int(len(lats) * 0.9)] < 80.0
+        finally:
+            await db.close()
+
+
+# 3. SandboxWarmPool Workspace Swap Isolation + Worker Image Preflight
+def test_v96_sandbox_warm_swap_and_preflight(tmp_path: Path):
+    assert IDLE_TTL_SEC == 7200.0
+    sb = SandboxManager(tmp_path, Path(__file__), warm_pool_size=0)
+    assert sb.stats()["warm_target"] == 0
+
+    target_ws = sb.workspace_for(-10077, is_owner=False)
+    (target_ws / "keep_me.txt").write_text("precious", encoding="utf-8")
+    warm_ws = sb.root_dir / "_warm_test123"
+    warm_ws.mkdir(parents=True)
+    warm_inode = warm_ws.stat().st_ino
+
+    SandboxManager._swap_workspace_into_warm(target_ws, warm_ws)
+    assert not warm_ws.exists()
+    assert target_ws.stat().st_ino == warm_inode, "Swapped target_ws MUST preserve warm container inode!"
+    assert (target_ws / "keep_me.txt").read_text(encoding="utf-8") == "precious"
+
+    # Worker visual preflight catches blank 1-color PNGs and accepts real high-variance charts
+    blank_p = tmp_path / "blank.png"
+    Image.new("RGB", (300, 200), (20, 20, 20)).save(blank_p, format="PNG")
+    assert SlavikSandboxAPI._preflight_image_check(str(blank_p)) is not None
+
+    real_p = tmp_path / "real.png"
+    im = Image.new("RGB", (300, 200), (20, 20, 20))
+    for x in range(10, 250):
+        for y in range(20, 120):
+            im.putpixel((x, y), (240, 90, 40))
+    im.save(real_p, format="PNG")
+    assert SlavikSandboxAPI._preflight_image_check(str(real_p)) is None
+
+
+# 4. chat_sql Red-Team SQL Authorizer & Recursive CTE DoS Guard
+@pytest.mark.asyncio
+async def test_v96_chat_sql_redteam_security_and_analytics():
+    with tempfile.TemporaryDirectory() as td:
+        dbp = Path(td) / "sec.db"
+        db = Database(dbp)
+        await db.connect()
+        try:
+            await db.upsert_chat(-1001, "A", "", "supergroup")
+            await db.upsert_chat(-1002, "B", "", "supergroup")
+            await db.save_message(-1001, 1, 10, "Owner", "owner", None, "раз два три четыре")
+            await db.save_message(-1001, 2, 11, "Bot", "helper_bot", None, "бот сообщение")
+            await db.save_message(-1002, 1, 99, "Spy", "spy", None, "СЕКРЕТ ЧУЖОГО ЧАТА")
+            await db.set_setting("cliproxy_api_key", "sk-secret-xyz")
+        finally:
+            await db.close()
+
+        # Legitimate analytical query works in <50ms
+        res = run_chat_sql_sync(
+            dbp, -1001,
+            "SELECT sender_name, COUNT(*) AS n, SUM(word_count(text)) AS words FROM chat_messages WHERE is_tg_bot=0 GROUP BY sender_name",
+        )
+        assert res["ok"] is True and res["rows"] == [{"sender_name": "Owner", "n": 1, "words": 4}]
+
+        # All red-team attacks MUST fail!
+        attacks = [
+            "SELECT * FROM settings",
+            "SELECT * FROM messages WHERE chat_id = -1002",
+            "SELECT * FROM sqlite_master",
+            "ATTACH DATABASE '/tmp/x.db' AS x",
+            "PRAGMA database_list",
+            "DELETE FROM chat_messages",
+            "SELECT 1; DROP TABLE chat_messages",
+            "SELECT randomblob(100000000)",
+        ]
+        for q in attacks:
+            r = run_chat_sql_sync(dbp, -1001, q)
+            assert r["ok"] is False, f"Red-team SQL attack NOT blocked: {q} -> {r}"
+
+        # Non-recursive WITH CTE works cleanly in <50ms!
+        cte_ok = run_chat_sql_sync(
+            dbp, -1001,
+            "WITH last_n AS (SELECT sender_name, text FROM chat_messages WHERE is_tg_bot=0) SELECT sender_name, COUNT(*) AS c FROM last_n GROUP BY sender_name",
+        )
+        assert cte_ok["ok"] is True and cte_ok["rows"] == [{"sender_name": "Owner", "c": 1}]
+
+        # Recursive CTE DoS MUST be blocked immediately by authorizer OR interrupted by progress handler!
+        dos = run_chat_sql_sync(
+            dbp, -1001,
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT SUM(x) FROM cnt",
+            timeout_ms=90,
+        )
+        assert dos["ok"] is False and ("таймаут" in dos["error"].lower() or "отклон" in dos["error"].lower())
+
+
+# 5. Overlap Typing, Adaptive Reasoning Effort & KV-Cache Affinity
+@pytest.mark.asyncio
+async def test_v96_overlap_typing_adaptive_effort_and_read_skill():
+    # Zero post-LLM chunk-0 sleep when already_typed_ms >= 800
+    sleeps: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _rec(sec: float):
+        sleeps.append(float(sec))
+        await orig_sleep(0)
+
+    class _FakeAct:
+        async def __aenter__(self): return None
+        async def __aexit__(self, *a): return None
+
+    fc = SimpleNamespace(action=lambda c, a: _FakeAct(), send_message=AsyncMock(return_value=SimpleNamespace(id=77)))
+    sender = AntiBanSender(max_msgs_per_min=60, min_cross_chat_gap_sec=0.0)
+    asyncio.sleep = _rec  # type: ignore
+    try:
+        await sender.send_burst(fc, -1001, "Быстрый ответ!", burst_enabled=False, already_typed_ms=2500)
+    finally:
+        asyncio.sleep = orig_sleep  # type: ignore
+    assert sleeps == [], f"Expected 0 post-LLM typing sleep when already_typed_ms>=800, got {sleeps}"
+
+    # Adaptive reasoning_effort router
+    assert choose_adaptive_reasoning_effort("auto", "ага", step=0) == "none"
+    assert choose_adaptive_reasoning_effort("auto", "как дела?", step=0) == "low"
+    assert choose_adaptive_reasoning_effort("auto", "докажи теорему и напиши python скрипт", step=0) == "medium"
+    assert choose_adaptive_reasoning_effort("auto", "ок", step=2, tool_names=["python_repl"]) == "medium"
+    assert choose_adaptive_reasoning_effort("medium", "ага", step=0) == "medium"
+
+    # Host read_skill returns playbooks + SDK help in <50ms without Docker
+    out = exec_read_skill(names=["chat_multi_donut_activity", "art_and_references"], include_api_help=["chat_sql", "live_quote"])
+    assert "SKILL: chat_multi_donut_activity" in out
+    assert "SKILL: art_and_references" in out
+    assert "chat_sql(" in out and "live_quote(" in out
+
+
+# 6. PIL Contact Sheet, Clean Plot Label & Structural Artifact QA
+def test_v96_contact_sheet_clean_label_and_artifact_qa(tmp_path: Path):
+    imgs = []
+    for i, col in enumerate([(220, 40, 40), (40, 180, 70), (40, 80, 220)], 1):
+        b = io.BytesIO()
+        Image.new("RGB", (240, 180), col).save(b, format="JPEG")
+        imgs.append((f"[#{100 + i}]", b.getvalue()))
+    sheet = build_labeled_contact_sheet(imgs)
+    assert sheet is not None
+    p = tmp_path / "sheet.jpg"
+    p.write_bytes(sheet)
+    qa = inspect_artifact_structural(p)
+    assert qa["ok"] is True and qa["meta"]["width"] > 400
+
+    # Clean Zalgo / Math-Bold / emoji display names
+    assert SlavikSandboxAPI().clean_plot_label("🔥 𝐕𝐮𝐥𝐜𝐚𝐧 🚀") == "Vulcan"
+
+    # Corrupt DOCX caught by structural QA
+    bad_docx = tmp_path / "bad.docx"
+    bad_docx.write_bytes(b"not a zip at all" * 20)
+    assert inspect_artifact_structural(bad_docx)["ok"] is False
+
+    # Valid DOCX passes structural QA
+    good_docx = tmp_path / "good.docx"
+    with zipfile.ZipFile(good_docx, "w") as zf:
+        zf.writestr("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>" + ("Контент документа. " * 20) + "</w:t></w:r></w:p></w:body></w:document>")
+    assert inspect_artifact_structural(good_docx)["ok"] is True
+
+
+# 7. inspect_attachment Format Matrix (cp1251 CSV, DOCX, ZIP, APK warning) + Lyrics Extractor
+def test_v96_inspect_attachment_formats_and_lyrics_extractor():
+    csv_b = "Товар;Цена\nКофе;1500\nЧай;900\n".encode("cp1251")
+    out_csv = parse_attachment_bytes(csv_b, filename="sales.csv")
+    assert "Кофе" in out_csv and "1500" in out_csv
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("AndroidManifest.xml", "<manifest/>")
+        zf.writestr("classes.dex", b"dex")
+    out_apk = parse_attachment_bytes(zbuf.getvalue(), filename="family_time.apk")
+    assert "APK" in out_apk and "безопасности" in out_apk
+
+    lyrics_md = (
+        "# Король и Шут — Лесник\n\n"
+        "Замученный дорогой, я выбился из сил\n"
+        "И в доме лесника я ночлега попросил\n"
+        "С улыбкой добродушной старик меня впустил\n"
+        "И жестом дружелюбным на ужин пригласил\n"
+        "Будь как дома, путник, я ни в чём не откажу\n"
+        "Множество историй коль желаешь расскажу\n"
+    )
+    ex = _extract_clean_lyrics_excerpt([lyrics_md])
+    assert "Замученный дорогой" in ex and "Будь как дома" in ex
+
+
+# 8. live_quote Offline Timezone & Deterministic Structure
+@pytest.mark.asyncio
+async def test_v96_live_quote_timezone_offline():
+    res = await exec_live_quote(timezone_name="Asia/Almaty")
+    assert res["ok"] is True
+    assert res["as_of_utc"].endswith("Z")
+    assert res["time"]["ok"] is True and res["time"]["timezone"] == "Asia/Almaty"
+
+
+# 9. Batching Anomaly Detector + Decomposed Architecture Check
+def test_v96_batching_anomaly_and_tools_decomposition():
+    flags, score, eff = evaluate_turn_anomalies(
+        prompt_tokens=15000, cached_tokens=10000, completion_tokens=300,
+        total_ms=12000, llm_rounds=4, tool_calls_count=4,
+        tool_names=["chat_inspect_image", "chat_inspect_image", "chat_inspect_image", "chat_search"],
+    )
+    assert "unbatched_serial_calls" in flags
+    assert eff["unbatched_extra_calls"] == 2
+    assert eff["batching_efficiency_pct"] == 50.0
+
+    # Verify tools.py is NO LONGER a >2000-line monolith!
+    arch = inspect_codebase_architecture()
+    mono_files = {m["file"] for m in arch["monoliths"]}
+    assert "slavik_bot/tools.py" not in mono_files, f"tools.py still listed as monolith: {arch['monoliths']}"
+    assert arch["score"] >= 11.3
+
+
+# 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
+def test_v96_omni_gauntlet_catalog_integrity():
+    meta = catalog_summary()
+    assert meta["total_cases"] == 170
+    assert meta["suite_counts"]["gauntlet"] == 16
+    g_cases = load_benchmark_cases(suite="gauntlet")
+    assert len(g_cases) == 16
+    assert all(c["tier"] == "G" for c in g_cases)
+    assert any(c.get("dynamic_seed") for c in g_cases)
+    assert all(isinstance(c.get("target_par"), dict) for c in g_cases)

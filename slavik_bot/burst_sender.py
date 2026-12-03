@@ -664,12 +664,25 @@ class AntiBanSender:
         self.max_msgs_per_min = max_msgs_per_min
         self.min_cross_chat_gap_sec = min_cross_chat_gap_sec
         self._lock = asyncio.Lock()
+        self._chat_locks: dict[int, asyncio.Lock] = {}
         self._recent_ts: deque[float] = deque()
         self._last_chat_id: Optional[int] = None
         self._last_send_ts: float = 0.0
         self._flood_until: float = 0.0
         # Bounded registry of our own outgoing message ids (reaction attribution, deletion awareness)
         self._own_msgs: "OrderedDict[tuple[int, int], float]" = OrderedDict()
+
+    def _chat_lock(self, chat_id: int) -> asyncio.Lock:
+        cid = int(chat_id)
+        lk = self._chat_locks.get(cid)
+        if lk is None:
+            if len(self._chat_locks) > 256:
+                # Prune unlocked idle locks
+                for k in [k for k, v in self._chat_locks.items() if not v.locked()][:128]:
+                    self._chat_locks.pop(k, None)
+            lk = asyncio.Lock()
+            self._chat_locks[cid] = lk
+        return lk
 
     # ---- own-message registry ----
     def _remember_own(self, chat_id: int, msg_id: Optional[int]) -> None:
@@ -813,6 +826,7 @@ class AntiBanSender:
         thread_id: int = 0,
         return_receipts: bool = False,
         valid_msg_ids: Optional[set[int]] = None,
+        already_typed_ms: int = 0,
     ) -> list:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
@@ -822,7 +836,7 @@ class AntiBanSender:
             return []
         sent_ids: list[int] = []
         receipts: list[dict] = []
-        async with self._lock:
+        async with self._chat_lock(chat_id):
             for idx, raw_chunk in enumerate(parts):
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
                     raw_chunk, reply_to, quote_lookup=quote_lookup
@@ -867,22 +881,26 @@ class AntiBanSender:
                     or len(re.findall(r'href="https?://|(?<!")https?://', chunk)) >= 2
                 )
                 try:
-                    await self._wait_rate_limit(chat_id)
+                    async with self._lock:
+                        await self._wait_rate_limit(chat_id)
                 except Exception as e:
                     if return_receipts and receipts:
                         raise PartialSendError(receipts, e) from e
                     raise
-                # Snappy human typing cue: LLM already took several seconds, so keep chunk #0 brief
+                # v9.6 Overlap Typing: if live typing pulse already ran >=800ms during LLM/tools, fire chunk #0 immediately!
                 plain_chunk = strip_html_tags(chunk) if eff_pm == "html" else chunk
-                if idx == 0:
-                    typing_sec = min(0.7, max(0.2, len(plain_chunk) * 0.006 + random.uniform(0.1, 0.25)))
+                if idx == 0 and int(already_typed_ms or 0) >= 800:
+                    typing_sec = 0.0
+                elif idx == 0:
+                    typing_sec = min(0.65, max(0.18, len(plain_chunk) * 0.005 + random.uniform(0.08, 0.2)))
                 else:
-                    typing_sec = min(1.3, max(0.4, len(plain_chunk) * 0.012 + random.uniform(0.15, 0.4)))
-                try:
-                    async with client.action(chat_id, "typing"):
-                        await asyncio.sleep(typing_sec)
-                except Exception:
-                    await asyncio.sleep(min(0.8, typing_sec))
+                    typing_sec = min(0.95, max(0.25, len(plain_chunk) * 0.009 + random.uniform(0.1, 0.25)))
+                if typing_sec > 0.0:
+                    try:
+                        async with client.action(chat_id, "typing"):
+                            await asyncio.sleep(typing_sec)
+                    except Exception:
+                        await asyncio.sleep(min(0.6, typing_sec))
 
                 # Keep burst chunks 2..N inside the same Telegram Forum Topic!
                 fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
@@ -959,7 +977,7 @@ class AntiBanSender:
                     },
                 )
                 if idx + 1 < len(parts):
-                    await asyncio.sleep(random.uniform(0.2, 0.45))
+                    await asyncio.sleep(random.uniform(0.15, 0.35))
         return receipts if return_receipts else sent_ids
 
     async def send_file_safe(

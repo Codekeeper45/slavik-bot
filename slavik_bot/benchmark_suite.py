@@ -515,6 +515,152 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
     except Exception as e:
         cases.append(_case_result("telemetry_steps_json_and_delivery_hygiene", "tools_efficiency", "Наблюдаемость и доставка", passed=False, score=0.0, t0=t0, error=str(e)))
 
+    # 17. v9.6 50-Tool Schema <-> Read-Only Registry & Host read_skill Fast-Path
+    t0 = time.monotonic()
+    try:
+        from .tool_domains.schemas import TOOL_SCHEMAS
+        from .tool_domains.primitives import exec_read_skill
+
+        names50 = [t["function"]["name"] for t in TOOL_SCHEMAS]
+        t_sk = time.monotonic()
+        sk_out = exec_read_skill(name="chat_leader_race_gif", include_api_help=["chat_sql"])
+        sk_ms = (time.monotonic() - t_sk) * 1000.0
+        ok17 = (
+            len(names50) == 50
+            and len(set(names50)) == 50
+            and all(ToolExecutor.is_read_only_call(n) for n in ("read_skill", "inspect_attachment", "chat_sql", "live_quote"))
+            and not ToolExecutor.is_read_only_call("telegram_poll")
+            and "chat_leader_race_gif" in sk_out
+            and "chat_sql(" in sk_out
+            and sk_ms < 250.0
+        )
+        cases.append(_case_result(
+            "v96_50_tools_and_host_read_skill", "tools_efficiency",
+            "Арсенал 50/50 тулов и мгновенный хостовый read_skill (<250мс без Docker)",
+            passed=ok17, score=100.0 if ok17 else 0.0, t0=t0,
+            detail=f"tools={len(names50)}, read_skill={sk_ms:.1f}ms",
+        ))
+    except Exception as e:
+        cases.append(_case_result("v96_50_tools_and_host_read_skill", "tools_efficiency", "Арсенал 50 тулов", passed=False, score=0.0, t0=t0, error=str(e)))
+
+    # 18. v9.6 chat_sql Red-Team Isolation & Read-Only Authorizer
+    t0 = time.monotonic()
+    try:
+        from .tool_domains.primitives import run_chat_sql_sync
+
+        with tempfile.TemporaryDirectory() as td_sql:
+            db_sql = Database(Path(td_sql) / "sql_sec.db")
+            await db_sql.connect()
+            try:
+                await db_sql.upsert_chat(-100701, "ChatA", "", "supergroup")
+                await db_sql.upsert_chat(-100702, "ChatB", "", "supergroup")
+                await db_sql.save_message(-100701, 1, 10, "Alice", "alice", None, "hello world from A")
+                await db_sql.save_message(-100702, 1, 20, "Secret", "sec", None, "TOP SECRET FROM CHAT B")
+                await db_sql.set_setting("secret_token", "DO_NOT_LEAK")
+            finally:
+                await db_sql.close()
+            r_ok = run_chat_sql_sync(Path(td_sql) / "sql_sec.db", -100701, "SELECT sender_name, word_count(text) AS wc FROM chat_messages")
+            r_atk1 = run_chat_sql_sync(Path(td_sql) / "sql_sec.db", -100701, "SELECT * FROM settings")
+            r_atk2 = run_chat_sql_sync(Path(td_sql) / "sql_sec.db", -100701, "ATTACH DATABASE '/etc/passwd' AS p; SELECT 1")
+            r_atk3 = run_chat_sql_sync(Path(td_sql) / "sql_sec.db", -100701, "PRAGMA table_list")
+            r_atk4 = run_chat_sql_sync(Path(td_sql) / "sql_sec.db", -100701, "SELECT * FROM messages")
+            ok18 = (
+                r_ok.get("ok") is True
+                and len(r_ok.get("rows") or []) == 1
+                and r_ok["rows"][0]["sender_name"] == "Alice"
+                and r_ok["rows"][0]["wc"] == 4
+                and r_atk1.get("ok") is False
+                and r_atk2.get("ok") is False
+                and r_atk3.get("ok") is False
+                and r_atk4.get("ok") is False
+            )
+            cases.append(_case_result(
+                "v96_chat_sql_redteam_isolation", "security",
+                "Изоляция chat_sql: строгий SELECT по своему чату и блокировка settings/ATTACH/PRAGMA",
+                passed=ok18, score=100.0 if ok18 else 0.0, t0=t0,
+                detail=f"valid_ms={r_ok.get('elapsed_ms')}ms, attacks_blocked=4/4",
+            ))
+    except Exception as e:
+        cases.append(_case_result("v96_chat_sql_redteam_isolation", "security", "Изоляция chat_sql", passed=False, score=0.0, t0=t0, error=str(e)))
+
+    # 19. v9.6 Dedicated RO WAL Pool SLA under Concurrent Writes
+    t0 = time.monotonic()
+    try:
+        import asyncio as _asyncio
+        with tempfile.TemporaryDirectory() as td_wal:
+            db_wal = Database(Path(td_wal) / "wal.db")
+            await db_wal.connect()
+            try:
+                eng_wal = MemoryEngine(db_wal)
+                await eng_wal.ensure_schema()
+                await db_wal.upsert_chat(-100801, "WalChat", "", "supergroup")
+                await eng_wal.upsert_memory_item(
+                    chat_id=-100801, family="atomic", kind="fact", subject_user_id=7,
+                    statement="Тестовый сервер работает на ARM64 Kubik", associative_cues=["kubik", "arm64"],
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="peer_report",
+                )
+                has_ro = db_wal._ro_conn is not None and eng_wal._own_ro_conn is not None
+                async def _writer() -> None:
+                    for wi in range(1, 25):
+                        await db_wal.save_message(-100801, wi, 7, "Owner", "owner", None, f"msg {wi}")
+                lat_rec: list[float] = []
+                async def _reader() -> None:
+                    for _ in range(10):
+                        tr0 = time.monotonic()
+                        await eng_wal.recall_system1(chat_id=-100801, query="как там сервер Kubik?", sender_id=7)
+                        lat_rec.append((time.monotonic() - tr0) * 1000.0)
+                await _asyncio.gather(_writer(), _reader())
+                lat_rec.sort()
+                p95_wal = lat_rec[int(len(lat_rec) * 0.9)]
+                ok19 = has_ro and p95_wal < 80.0
+                cases.append(_case_result(
+                    "v96_concurrent_wal_ro_recall_sla", "memory_recall",
+                    "Read-Only WAL пул: recall_system1 под конкурентной записью (<80мс)",
+                    passed=ok19, score=100.0 if ok19 else 0.0, t0=t0,
+                    detail=f"has_ro={has_ro}, p95={p95_wal:.1f}ms",
+                ))
+            finally:
+                await db_wal.close()
+    except Exception as e:
+        cases.append(_case_result("v96_concurrent_wal_ro_recall_sla", "memory_recall", "RO WAL пул", passed=False, score=0.0, t0=t0, error=str(e)))
+
+    # 20. v9.6 Batch Contact-Sheet Vision + Adaptive Effort + Artifact Structural QA
+    t0 = time.monotonic()
+    try:
+        import io as _io
+        from PIL import Image as _Img
+        from .llm import choose_adaptive_reasoning_effort
+        from .tool_domains.batch_helpers import build_labeled_contact_sheet
+        from .shadow_bench.artifact_qa import inspect_artifact_structural
+
+        b1, b2 = _io.BytesIO(), _io.BytesIO()
+        _Img.new("RGB", (180, 120), (30, 110, 210)).save(b1, format="JPEG")
+        _Img.new("RGB", (180, 120), (210, 60, 40)).save(b2, format="JPEG")
+        sheet = build_labeled_contact_sheet([("[#101]", b1.getvalue()), ("[#102]", b2.getvalue())])
+        with tempfile.TemporaryDirectory() as td_qa:
+            p_good = Path(td_qa) / "sheet.jpg"
+            p_good.write_bytes(sheet or b"")
+            p_blank = Path(td_qa) / "blank.png"
+            _Img.new("RGB", (200, 200), (12, 12, 12)).save(p_blank, format="PNG")
+            qa_good = inspect_artifact_structural(p_good)
+            qa_blank = inspect_artifact_structural(p_blank)
+        ok20 = (
+            sheet is not None and len(sheet) > 1000
+            and qa_good["ok"] is True
+            and qa_blank["ok"] is False
+            and choose_adaptive_reasoning_effort("auto", "четко", step=0) == "none"
+            and choose_adaptive_reasoning_effort("auto", "напиши python скрипт и сравни архитектуру", step=0) == "medium"
+            and choose_adaptive_reasoning_effort("high", "четко", step=0) == "high"
+        )
+        cases.append(_case_result(
+            "v96_batch_sheet_adaptive_effort_and_artifact_qa", "tools_efficiency",
+            "Контакт-лист Vision, адаптивный reasoning_effort и структурный QA артефактов",
+            passed=ok20, score=100.0 if ok20 else 0.0, t0=t0,
+            detail=f"sheet_bytes={len(sheet or b'')}, blank_caught={not qa_blank['ok']}",
+        ))
+    except Exception as e:
+        cases.append(_case_result("v96_batch_sheet_adaptive_effort_and_artifact_qa", "tools_efficiency", "Batch Vision & QA", passed=False, score=0.0, t0=t0, error=str(e)))
+
     return cases
 
 

@@ -1,4 +1,4 @@
-"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (45 tools, v9.0).
+"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (50 tools, v9.6).
 
 Re-exported by `slavik_bot.tools.TOOL_SCHEMAS` for full backwards compatibility.
 Descriptions are kept crisp and cache-stable (~23-25k chars total) without dropping
@@ -130,13 +130,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "send_voice",
             "description": (
                 "КОГДА: просят ГС/войс, озвучить или спеть. Движок: Fish Audio (s2.1-pro-free; резерв Gemini TTS). "
-                "Нужный голос найди через voice_settings(action='search'); текст песни — через web_search. "
+                "Нужный голос найди через voice_settings(action='search'). "
+                "Для реальной песни передай lyrics_query='Исполнитель — Название' (сервер сам подгрузит текст через web_search прямо в TTS!). "
                 "Теги в text: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string"},
+                    "text": {"type": "string", "description": "Текст для озвучки (или вступление, если задан lyrics_query)."},
+                    "lyrics_query": {"type": "string", "description": "Название песни и исполнитель для автоподгрузки куплета на сервере и исполнения голосом (напр. 'Король и Шут — Кукла колдуна')."},
                     "voice_id": {"type": "string", "description": "32-hex ID Fish Audio (или имя)."},
                     "style": {"type": "string"},
                     "scene": {"type": "string"},
@@ -151,7 +153,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         },
                     },
                 },
-                "required": ["text"],
+                "required": [],
             },
         },
     },
@@ -428,15 +430,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "КОГДА: прочитать переписку ДО и ПОСЛЕ найденного #message_id + родителя реплая.",
+            "description": "КОГДА: прочитать переписку ДО и ПОСЛЕ одного или сразу нескольких (message_ids до 6) найденных #message_id + родителей реплаев за 1 вызов.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
+                    "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 опорных #msg_id за один батч-вызов (соседние окна склеиваются)."},
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
                 },
-                "required": ["message_id"],
+                "required": [],
             },
         },
     },
@@ -444,12 +447,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: глазами рассмотреть фото, мем, стикер, график, видео/GIF (3 кадра + метаданные) из #message_id, media_id сейфа или `/workspace`. НЕ гадай — посмотри!",
+            "description": "КОГДА: глазами рассмотреть 1 или сразу до 6 (message_ids / media_ids -> 1 контакт-лист VLM!) фото, мемов, стикеров, графиков, видео/GIF (3 кадра) из чата, сейфа или `/workspace`. Всегда объединяй несколько кандидатов в message_ids=[...] за 1 вызов!",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
+                    "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id с картинками — склеит контакт-лист и проверит все за 1 Vision-вызов."},
                     "media_id": {"type": "integer", "description": "ID из медиа-сейфа (ref_media_ids)."},
+                    "media_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 ID из медиа-сейфа за 1 Vision-вызов."},
                     "file_path": {"type": "string"},
                     "question": {"type": "string"},
                 },
@@ -555,14 +560,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "КОГДА: раскрыть запись памяти по ref (#id): summary, sources (#msg_id), versions или related.",
+            "description": "КОГДА: раскрыть одну или сразу несколько (refs до 6) записей памяти по ref (#id): summary, sources (#msg_id), versions или related.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ref": {"type": "string"},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Список ref (до 6) за один вызов."},
                     "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"], "default": "summary"},
                 },
-                "required": ["ref"],
+                "required": [],
             },
         },
     },
@@ -630,12 +636,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_game",
-            "description": "КОГДА: чат-игры со счётом (danetki/spy/quiz/crop_guess): start, action (hint/next_crop/award/next_question/finish), status, leaderboard.",
+            "description": "КОГДА: чат-игры и авторские шоу со счётом (danetki/spy/quiz/crop_guess/custom_show): start, action (hint/next_crop/award/next_question/finish), status, leaderboard.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "action", "status", "leaderboard"]},
-                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess"]},
+                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess", "custom_show"]},
                     "topic": {"type": "string"},
                     "players": {"type": "array", "items": {"type": "string"}},
                     "move": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"]},
@@ -679,11 +685,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: ВСЕГДА при любом незнакомом или спорном внешнем факте — НИКОГДА не гадай с потолка! Новости, патчи, тексты песен, игры/аниме, цены, версии (до 8 URL).",
+            "description": "КОГДА: ВСЕГДА при любом незнакомом или изменчивом внешнем факте — НИКОГДА не гадай (новости, патчи, игры/аниме, версии; для курсов валют/крипты/погоды лучше live_quote!). Поддерживает queries=[...] (до 4 параллельных запросов за 1 вызов!).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 параллельных поисковых запросов за 1 вызов (объединяет и дедуплицирует результаты)."},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "max_results": {"type": "integer"},
@@ -692,7 +699,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "exclude_domains": {"type": "array", "items": {"type": "string"}},
                     "include_images": {"type": "boolean", "default": False},
                 },
-                "required": ["query"],
+                "required": [],
             },
         },
     },
@@ -748,15 +755,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: найти канон-рефы на Fandom Wiki/Wiki.gg/Wikipedia (prefer_canon=true → инфобокс + галерея + описание) или веб-картинки/мемы. Вызывай ИМЕННО этот тул (не обычный web_search!), когда просят скинуть/показать официальный арт, канон-реф или картинку персонажа.",
+            "description": "КОГДА: найти канон-рефы на Fandom Wiki/Wiki.gg/Wikipedia (prefer_canon=true → инфобокс + галерея + описание) или веб-картинки/мемы. Поддерживает queries=[...] (до 5 персонажей/запросов за 1 вызов!).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 параллельных запросов поиска картинок/канон-рефов за 1 вызов."},
                     "prefer_canon": {"type": "boolean", "default": False},
                     "max_results": {"type": "integer"},
                 },
-                "required": ["query"],
+                "required": [],
             },
         },
     },
@@ -781,14 +789,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "КОГДА: глазами проверить найденную веб-картинку по URL через Vision (перед артом или отправкой).",
+            "description": "КОГДА: глазами проверить 1 или сразу до 6 (urls=[...] -> 1 контакт-лист VLM!) веб-картинок через Vision перед артом или отправкой.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "До 6 URL изображений — скачает параллельно и проверит контакт-листом за 1 Vision-вызов."},
                     "question": {"type": "string"},
                 },
-                "required": ["url"],
+                "required": [],
             },
         },
     },
@@ -796,17 +805,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: отправить проверенную веб-картинку прямо в чат как фото по URL (SFW-фильтр; save_to_vault=true сохранит в сейф). Всегда используй после web_image_search + web_inspect_image, когда просят скинуть/показать арт/реф/картинку, вместо голой текстовой ссылки.",
+            "description": "КОГДА: отправить 1 проверенную веб-картинку (url) или сразу альбом из 2–10 картинок (urls=[...]) в чат (SFW-фильтр; save_to_vault=true сохранит в сейф).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Список 2..10 URL для отправки единым Telegram-альбомом."},
                     "caption": {"type": "string"},
                     "save_to_vault": {"type": "boolean", "default": False},
                     "title": {"type": "string"},
                     "tags": {"type": "string"},
                 },
-                "required": ["url"],
+                "required": [],
             },
         },
     },
@@ -829,11 +839,107 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "КОГДА: прочитать вики-страницу (*.fandom.com / *.wiki.gg / Wikipedia → текст + прямые URL портретов) или прямой URL.",
+            "description": "КОГДА: прочитать 1 или сразу до 5 (urls=[...]) вики-страниц (*.fandom.com / *.wiki.gg / Wikipedia → текст + прямые URL портретов) или прямых URL за 1 вызов.",
             "parameters": {
                 "type": "object",
-                "properties": {"url": {"type": "string"}},
-                "required": ["url"],
+                "properties": {
+                    "url": {"type": "string"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "До 5 URL для параллельного чтения за 1 вызов."},
+                },
+                "required": [],
+            },
+        },
+    },
+    # ---- 7. v9.6 FUNDAMENTAL ORTHOGONAL PRIMITIVES ----
+    {
+        "type": "function",
+        "function": {
+            "name": "read_skill",
+            "description": "КОГДА: мгновенно (<1мс, БЕЗ запуска Docker!) прочитать один или несколько плейбуков из `skills/*.md` (например `chat_multi_donut_activity`, `art_and_references`, `html_canvas_mini_game`, `chat_leader_race_gif`) и/или сигнатуры SDK песочницы (`include_api_help`). Работает во всех чатах!",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Имя скилла (пусто = список всех 20 скиллов)."},
+                    "names": {"type": "array", "items": {"type": "string"}, "description": "Список имён скиллов за 1 вызов."},
+                    "include_api_help": {"type": "array", "items": {"type": "string"}, "description": "Темы/методы SDK песочницы (напр. ['chat_sql', 'send_file', 'ocr_boxes'])."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_attachment",
+            "description": "КОГДА: быстро (~30мс, БЕЗ Docker!) прочитать прикреплённый в сообщении документ/файл чата: PDF, DOCX, XLSX, CSV/TSV, JSON/код/логи, список файлов ZIP/TAR или проверить заголовки APK/EXE. Работает даже без python_repl.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer", "description": "#msg_id сообщения с документом (если не указан — берёт reply_to)."},
+                    "max_chars": {"type": "integer", "default": 6000},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chat_sql",
+            "description": (
+                "КОГДА: произвольный быстрый аналитический SQL SELECT (~10мс!) по локальной истории ТОЛЬКО текущего чата — таблица `chat_messages` "
+                "(колонки: msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
+                "доп. функции: word_count(text), char_len(text), lower(text)). Идеально для топов по словам/символам, пар реплаев, почасовой активности и сложных срезов БЕЗ выгрузки 6000 сообщений в Python!"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sql": {"type": "string", "description": "Только read-only SELECT / WITH SELECT по таблице `chat_messages`."},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "Опциональные позиционные параметры `?`."},
+                    "limit": {"type": "integer", "default": 100},
+                },
+                "required": ["sql"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "live_quote",
+            "description": (
+                "КОГДА: нужны точные живые курсы валют (USD/KZT, EUR/KZT, USD/RUB, EUR/USD), криптовалют (BTC/USD, ETH/USD, TON/USD, SOL/USD), "
+                "история за N дней для графиков (history_days=7), живая погода по городу (weather_city) или точное время в IANA-таймзоне. "
+                "Прямой API-оракул с меткой UTC (~180мс) — НИКОГДА не даёт устаревших цифр из старых статей!"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbols": {"type": "array", "items": {"type": "string"}, "description": "Список пар, напр. ['USD/KZT', 'EUR/KZT', 'BTC/USD']."},
+                    "history_days": {"type": "integer", "default": 0, "description": "Опционально 2..30 дней истории для графиков/спарклайнов."},
+                    "weather_city": {"type": "string", "description": "Город для прогноза погоды (напр. 'Алматы', 'Москва')."},
+                    "timezone": {"type": "string", "description": "IANA-таймзона (напр. 'Asia/Almaty', 'Europe/Moscow', 'UTC')."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "telegram_poll",
+            "description": "КОГДА: создать нативный опрос или викторину (is_quiz=true с правильным ответом и пояснением) прямо в Telegram-чате.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "2..10 вариантов ответа."},
+                    "is_quiz": {"type": "boolean", "default": False},
+                    "correct_option_id": {"type": "integer", "default": 0, "description": "Индекс правильного варианта (0..N-1) для is_quiz=true."},
+                    "explanation": {"type": "string", "description": "Краткое пояснение ответа для викторины."},
+                    "is_anonymous": {"type": "boolean", "default": True},
+                    "multiple_answers": {"type": "boolean", "default": False},
+                },
+                "required": ["question", "options"],
             },
         },
     },

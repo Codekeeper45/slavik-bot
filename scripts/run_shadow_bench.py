@@ -233,7 +233,7 @@ def main() -> int:
     p_ls.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run", help="Запустить изолированный shadow-прогон в ветке")
-    p_run.add_argument("--suite", default="smoke", choices=["smoke", "regressions", "field", "implicit", "frontier", "full"])
+    p_run.add_argument("--suite", default="smoke", choices=["smoke", "regressions", "field", "gauntlet", "implicit", "frontier", "full"])
     p_run.add_argument("--tier", default=None)
     p_run.add_argument("--group", default=None)
     p_run.add_argument("--chat", type=int, default=None)

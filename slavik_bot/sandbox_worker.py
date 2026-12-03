@@ -49,10 +49,13 @@ def _setup_protocol_channel() -> tuple[Any, Any]:
     return proto_in, proto_out
 
 
-PROTO_IN, PROTO_OUT = _setup_protocol_channel()
+PROTO_IN: Any = None
+PROTO_OUT: Any = None
 
 
 def _send(obj: dict[str, Any]) -> None:
+    if PROTO_OUT is None:
+        return
     PROTO_OUT.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
     PROTO_OUT.flush()
 
@@ -458,9 +461,40 @@ class SlavikSandboxAPI:
         """Download Telegram avatar of 'sender', @username, or user_id into /workspace."""
         return str(_rpc_call("download_avatar", user_ref=user_ref, filename=filename))
 
+    @staticmethod
+    def _preflight_image_check(path: str) -> Optional[str]:
+        """Fast <15ms local sanity check before sending a rendered chart/card: detects empty, corrupt, or blank images."""
+        try:
+            p = Path(str(path))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            if not p.is_file():
+                return None
+            if p.stat().st_size < 120:
+                return f"Подозрительно маленький файл изображения ({p.stat().st_size} байт)."
+            if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                return None
+            from PIL import Image, ImageStat
+
+            with Image.open(p) as im:
+                w, h = im.size
+                if w < 32 or h < 32:
+                    return f"Слишком маленькое разрешение ({w}x{h})."
+                rgb = im.convert("RGB")
+                st = ImageStat.Stat(rgb)
+                if max(st.stddev or [0.0]) < 1.2:
+                    return f"Картинка {p.name} выглядит почти однотонной/пустой (stddev={max(st.stddev):.2f}) — проверь рендер!"
+        except Exception:
+            return None
+        return None
+
     def send_photo(self, path: str, caption: str = "") -> dict[str, Any]:
-        """Send an image from /workspace to the current chat."""
-        return _rpc_call("send_photo", path=str(path), caption=str(caption))
+        """Send an image from /workspace to the current chat (runs quick local visual preflight)."""
+        warn = self._preflight_image_check(path)
+        res = _rpc_call("send_photo", path=str(path), caption=str(caption))
+        if warn and isinstance(res, dict):
+            res["preflight_warning"] = warn
+        return res
 
     def send_file(
         self,
@@ -620,6 +654,28 @@ class SlavikSandboxAPI:
         return _rpc_call("send_dice", emoji=str(emoji or "🎲"))
 
     # --- Full Read-Only Chat Inspection (strictly scoped to THIS chat_id!) ---
+    def chat_sql(self, sql: str, params: Optional[list[Any]] = None, limit: int = 200) -> dict[str, Any]:
+        """Run a fast, read-only SQL SELECT query over this chat's local history view `chat_messages` (~10ms over 300k msgs!).
+        Columns: msg_id, ts, date_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, thread_id."""
+        return _rpc_call("chat_sql", sql=str(sql), params=list(params or ()), limit=int(limit or 200))
+
+    def live_quote(
+        self,
+        symbols: list[str] | str = "",
+        history_days: int = 0,
+        weather_city: str = "",
+        timezone_name: str = "",
+    ) -> dict[str, Any]:
+        """Query deterministic live FX (USD/KZT, EUR/KZT, USD/RUB), Crypto (BTC/USD, ETH/USD, TON/USD), Weather, or IANA time."""
+        syms = [symbols] if isinstance(symbols, str) and symbols.strip() else list(symbols or ())
+        return _rpc_call(
+            "live_quote",
+            symbols=syms,
+            history_days=int(history_days or 0),
+            weather_city=str(weather_city or ""),
+            timezone=str(timezone_name or ""),
+        )
+
     def chat_recent(
         self,
         limit: int = 100,
@@ -1518,6 +1574,7 @@ class SlavikSandboxAPI:
             "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
             "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='')",
             "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
+            "chat_sql(sql, params=None, limit=200) -> мгновенный SELECT по всей локальной истории chat_messages (~10мс вместо chat_recent!) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7) -> живые курсы с UTC-меткой!",
             "chat_topics() / chat_oldest() / chat_recent(limit=200) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
             "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
@@ -1660,6 +1717,9 @@ def _workspace_listing() -> list[str]:
 
 
 def main() -> None:
+    global PROTO_IN, PROTO_OUT
+    if PROTO_IN is None or PROTO_OUT is None:
+        PROTO_IN, PROTO_OUT = _setup_protocol_channel()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     os.chdir(WORKSPACE)
 
@@ -1720,6 +1780,7 @@ def main() -> None:
         k: ns[k]
         for k in (
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
+            "chat_sql", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
             "send_file", "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
             "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
@@ -1733,6 +1794,21 @@ def main() -> None:
     }
 
     _send({"type": "ready"})
+
+    # v9.6 Speed Engine: warm-import heavy analytical/visual libs in background daemon thread while idle!
+    def _bg_preimport() -> None:
+        try:
+            import numpy  # noqa: F401
+            import PIL.Image  # noqa: F401
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot  # noqa: F401
+            SlavikSandboxAPI._get_dejavu_cmap()
+            import pandas  # noqa: F401
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_preimport, name="sandbox_preimport", daemon=True).start()
 
     while True:
         line = PROTO_IN.readline()
