@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:f41fe4a9ecc57a18a1b10676badb2c7de1ef3a9db1f8a9d703823d1d6defd894",
+  "pageVersion": "sha256:3a69c04e061dfebccc5aad82c5cc355f869c77144b21bde7fa9b83f7c386b27c",
   "claims": [
     {
       "id": "claim_670c373e813c489789bd4656f78e62b1",
-      "statement": "tests/test_audit_fixes.py::test_h1_static_ast_signatures parses all slavik_bot/*.py modules via AST and validates every self.* call and cross-module method call signature against inspect.signature across 18 core subsystem attributes.",
+      "statement": "tests/test_audit_fixes.py::test_h1_static_ast_signatures parses all slavik_bot/*.py modules via AST and validates self.* calls (including inherited mixin methods via MRO) and cross-module method call signatures across 18 core subsystem attributes.",
       "evidence": [
         {
-          "resource": "repo://tests/test_audit_fixes.py#L30-L135",
-          "version": "repo-lines-v1:sha256:a2bc9099b086e27988f677219585588bf783fb5f995d96a2adfc92132e31f4c8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxZWQ1MDI5ZDNlMTU2YmEwMTZlNWVhOThmYzdiNGY4ZDJmMTE2OTdmNmNiYmUwZjk0YzNkZWNlNDRjNTllYTE2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJhMmIzNGMwMDk1YmMxZTE3NGRjMGY2Nzc0Yjg0MTI2M2I4MDlkM2E2MDFmZjBiMWViMGU2MWYyNTJlMDRhODlkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIyMmM1ZTAzNjc1MDEyYjFmZWM4NDYxNDQ4ZDAzMjY5ODkwODFkMjhmYjY5M2RhYjQ3MWE5ZTcxYjg1MDVjNjk5In0"
+          "resource": "repo://tests/test_audit_fixes.py#L30-L140",
+          "version": "repo-lines-v1:sha256:efc12131238fba2dbc953898cd7674e8872a557c56090b5c5839bbcb3446c7d5:eyJzZWxlY3RlZExpbmVDb3VudCI6MTExLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxZWQ1MDI5ZDNlMTU2YmEwMTZlNWVhOThmYzdiNGY4ZDJmMTE2OTdmNmNiYmUwZjk0YzNkZWNlNDRjNTllYTE2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI1YzdhMGYxMGJmZjhjMGZkYWE4NzcwYjM4MjgzNDA3OThkM2FjM2QxNmZhN2QxNjJkYmMwMGU5OTZmYTRiNDk4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJhMmIzNGMwMDk1YmMxZTE3NGRjMGY2Nzc0Yjg0MTI2M2I4MDlkM2E2MDFmZjBiMWViMGU2MWYyNTJlMDRhODlkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIxZDY3Mzk4YTA2ODVhOWNhN2ZmNTU5ZjliY2U3NzBmZDk3MGY0NzRiMzkxN2FlOWY0NTEyN2I3MzkwMGM1YjRlIn0"
         }
       ]
     },
@@ -24,15 +24,15 @@
     },
     {
       "id": "claim_83039d2931c54346ae1d978ab3ab664b",
-      "statement": "ToolExecutor._validate_safe_regex rejects patterns over 80 chars, nested quantifiers/backreferences, adjacent unbounded wildcards (_REDOS_ADJACENT_WILDCARD_RE), and more than 3 unbounded quantifiers, aligning ReDoS safety with test_search_and_avatars.py::test_exact_and_regex.",
+      "statement": "ChatHistoryToolsMixin._validate_safe_regex rejects patterns over 80 chars, nested quantifiers/backreferences, adjacent unbounded wildcards (_REDOS_ADJACENT_WILDCARD_RE), and more than 3 unbounded quantifiers.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tools.py#L158-L160",
-          "version": "repo-lines-v1:sha256:0c1e5bce6806144903ed822e3431fb24e5b4ebeefe49b83cf0b62fc34d137f13:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNTQyMDE5MWRmZjlkYzViOGNjN2QyZDhlMWMzNzRlODgxYTUyZWY5Njk3ZDVmN2EzZjVjODQ2NGM0ODAxMWNjYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDNmNGZjYTIyYjVhMTExMDQzN2U1OWI5NGU3NTUyNWY1OTdlYTJlY2IxODdkODA0NDZhMmY2YTBhNDlhZGU1NCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTQwN2E2NzMwNWExOWE2Y2U4Y2IxYjJmZGIxNTA4OTE1YjMxZGIwMDI5MmZjMTBmYjEzMjgyODhhZjUyNjk5NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzA3ODcyOTI3N2FhNjg1YzhiOTk1ZTJmZjFiNDU5NmQ3MzQ5N2U5ZjUxMDU4NTE1NTU5NjcwYTU3NmJlN2E1OCJ9"
+          "resource": "repo://slavik_bot/tool_domains/_shared.py#L155-L162",
+          "version": "repo-lines-v1:sha256:f274f459337904337577c5cfab326f6611bb064837ad9e487b4b2a9388aa463e:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODM4NTE2ZmQ5MGRkY2MzMmEyNTc3ZjRjMDA4OTE2MTU5ZWUwMjUwODQ3ODExNjg4NmE5ODRlZmZiZDgxMWYyYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiM2E4OTk4ZjY0ZDE0YTdkNGFhYjUxYjliMDQ2NDhjYjM4NGI2MjM5Mzk4NDNiNTkzMWFhNmJiNmQ1ZjZkYjNlZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDk0YTAyZjI5ZjEyNWVjYTEwMjA0ZWMwN2IwZGIzNzk4NzEyMjM3NjkxNDdiMmNlZmRkNDI4YWYwMzRkMDQ3NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDY3MjAwOGU2NTk5YzJmZGNjYjc5MzlhMjczNWU1YzM4MWU0OTk2ZGU0OTQzMTMwOTQ1N2UxNjFmNGFlMWYzMSJ9"
         },
         {
-          "resource": "repo://slavik_bot/tools.py#L1822-L1847",
-          "version": "repo-lines-v1:sha256:b585d6d5a29925dcfa0793670c9b993886617136c07dde8126b7a3e9fe9b0e3d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwOGU0ZDFiMGE3Mjg1Y2Y3ZDYzZWRmOGE5MmMxYWI1Nzg1YTFkYzZmMTI0MTRlOTJiNzg0MjcxMzBhZmNkYTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMjMyMTIzOGYyYjkzMjUyMjM1MzlkOTY2ZTQzYmU3MDM0MGJjMTAyNTMyMzEwMGQzZDhmNDMzZjRhNTQzNDYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRjZjJmZGY5ZjNmOGM3N2U1ZGNjYWNjY2M3MDIwN2Y4YzgzOTg1OWI1YWJkOThjNmE5ZDVkNDI3YmI4MTJiN2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJlNDU3NDA5ZTE0ODdjZjIyMTNiOTE2M2QzYmJkZTM1NjNjMDFjYzg3YTlmNWQ5YmJjODJlNjhmOGU5ZjgyNzgifQ"
+          "resource": "repo://slavik_bot/tool_domains/chat_history.py#L114-L135",
+          "version": "repo-lines-v1:sha256:0a3155c6570977ab691917c0e5abcf3dd4feb8536a87aab41a981e9d0c437012:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwOGU0ZDFiMGE3Mjg1Y2Y3ZDYzZWRmOGE5MmMxYWI1Nzg1YTFkYzZmMTI0MTRlOTJiNzg0MjcxMzBhZmNkYTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk1NzgwNWMzZmU3YWM2MzA3NGY2OWNkYjI1YjlhY2Q3YTg2NzkyZGZlNTQwODE4YWM0Zjg3NjRiNDllN2QxNGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRjZjJmZGY5ZjNmOGM3N2U1ZGNjYWNjY2M3MDIwN2Y4YzgzOTg1OWI1YWJkOThjNmE5ZDVkNDI3YmI4MTJiN2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1MjAzMDZiMTZhN2JhOGYzNmI3NDQwN2JmNWM1NzhjMmRiNzRkMDY5YzcyYjk3MjM2MmJlMTNkZDU5MjUwYzQifQ"
         },
         {
           "resource": "repo://tests/test_v89_openwiki_p1_fixes.py#L140-L147",
@@ -73,10 +73,24 @@
           "version": "repo-lines-v1:sha256:4056374371bd6410b75e6a1bfc829f81f120fa01c6e55f63f24a4d032ec5a616:eyJzZWxlY3RlZExpbmVDb3VudCI6NDAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc2MDQ1NThiZWVmYzk5MzRlYjFiOGFjMTk0N2FkMzkzNTVhY2E2NTgyOWVhYzIzM2ZjNWQzNjE3Nzc5MDU4YmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkOTk0MmRlYjdkYmFiYzExNGIxYzQ4ZDAyZGE0NjM4NmU5YWNhNTE1YTUyZmI3YjNjNDEyZGM2Mjc5MjFiMDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk2MjM1MzgyYmNjZTczODhmNTU3YWQ5ZjkwNTExNDMwODM0M2JmODJjNDJhNDc5ZmJhMTY5YjUyMGZhNzY2MjAifQ"
         }
       ]
+    },
+    {
+      "id": "claim_f402ca284e0746dbb72891ca3c21c393",
+      "statement": "In v9.6, slavik_bot/tools.py was decomposed from 8,434 to 1,380 lines into domain modules under slavik_bot/tool_domains/, removing tools.py from the >2,000-line monolith list in inspect_codebase_architecture() (leaving 7 monoliths and raising architecture score to 11.3/15).",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/evolution_scoring.py#L1-L90",
+          "version": "repo-lines-v1:sha256:bf8d7041511bd99de78c575151bf748da63abcef98cbde97e14d40cba7e3c375:eyJzZWxlY3RlZExpbmVDb3VudCI6OTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3NWQyNjcxY2RlNWIxMmE4NDQ3NDJmNGY4ZmRiMGY4YzU2MzZlOWM4ZWM2NjlhMjA1MTliYzUwZTFjMjZkNzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFkMDc2MDcwZTVlOTkyOWJjOWZkMzNkMGQ1ZWVkYTRiYTU3ZmJhZmI5ZmU0ZWVmYmEzNjQ4MzUzYTUyMDQ0YzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA1YzFmZTY5ZDY5ZTk1Nzc1NTNkNWNmODRkYmI3ZWM2NjM3NmRmZmE5ODhkNDhiM2NjOGJiMmQ4NjAwOTk4OGIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L1-L80",
+          "version": "repo-lines-v1:sha256:7f8220cd732de9e7834ca91d26b6e30caaa02f4d6fb7ebc2f4674df0c97d97fe:eyJzZWxlY3RlZExpbmVDb3VudCI6ODAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUzODRiZmRiMmRmMzgwYjY1NTdjYzdhNzFkMTY4OTE0MTViY2NhYTg3Njk5NDA2ZTIzNmY3NTJjNjQxNTM4OWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjNWI0ZWUwZGYwY2YxYjdhN2FjNjYyNWUyNTFiZWVjNWRhNDNmMDRhODI3N2IzMGM1NDM1YTEzNDIxODFiNzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU2ZjRmZDRhYjNlMmZlNDJlMmQ4YjJmZTY5NDNlNjBjMjljNjhiMmEzZmFlZTIyZGVlNDFkNTM1OTdmZGYxNTMifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T11:11:35.314Z"
+    "at": "2026-12-03T18:57:47.960Z"
   }
 }
