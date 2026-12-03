@@ -303,9 +303,15 @@ def compute_evolution_payload(
     poly_pts = 0.0
     if latest_polygon_eval and str(latest_polygon_eval.get("status") or "") == "done":
         poly_sc = max(0.0, min(100.0, float(latest_polygon_eval.get("overall_score") or 0.0)))
-        poly_pts = round(15.0 * poly_sc / 100.0, 1)
+        tot_c = int(latest_polygon_eval.get("total_cases") or 0)
+        # Coverage scaling: a tiny 2-3 case spot-check cannot unlock all 15 pts; >=10 cases unlocks full weight
+        cov = min(1.0, tot_c / 10.0) if tot_c > 0 else 1.0
+        poly_pts = round(15.0 * (poly_sc / 100.0) * cov, 1)
         m_lbl = "Shadow-бенчмарк" if str(latest_polygon_eval.get("mode") or "") == "shadow_bench" else "Полигон AI Lab"
-        notes.append(f"{m_lbl} {poly_sc:.0f}%")
+        if tot_c > 0 and tot_c < 10:
+            notes.append(f"{m_lbl} {poly_sc:.0f}% ({tot_c}/10 кейсов — частичный охват)")
+        else:
+            notes.append(f"{m_lbl} {poly_sc:.0f}%")
     else:
         notes.append("Shadow-бенчмарк / Полигон не пройден (0/15)")
     bench_pts = _clamp_pillar("benchmarks_exams", det_pts + poly_pts)

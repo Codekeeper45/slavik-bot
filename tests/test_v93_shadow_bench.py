@@ -322,7 +322,8 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
                 evo = client.get("/api/v2/telemetry/evolution", headers=headers)
                 assert evo.status_code == 200
                 pillars = {p["key"]: p["score"] for p in evo.json()["pillars"]}
-                assert pillars["benchmarks_exams"] >= 15.0  # Unlocked the 15/25 shadow_bench score!
+                # 2-case partial run earns proportional coverage (2/10 * 15 = 3.0 pts) — cannot game full 15/25!
+                assert 2.5 <= pillars["benchmarks_exams"] <= 4.0
 
                 br = client.get("/api/v2/telemetry/shadow/branches", headers=headers)
                 assert br.status_code == 200
