@@ -97,7 +97,7 @@ async def generate_style_coach_hint(
     allow_nsfw: bool = False,
     is_owner: bool = False,
     reply_preview: str = "",
-    timeout: float = 4.5,
+    timeout: float = 8.0,
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
 

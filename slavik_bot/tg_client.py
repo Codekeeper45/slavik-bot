@@ -3017,7 +3017,7 @@ class SlavikUserbot:
                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                 is_owner=eff_is_owner,
                 reply_preview=reply_block[:240] if reply_block else "",
-                timeout=4.5,
+                timeout=8.0,
             )
 
         try:
