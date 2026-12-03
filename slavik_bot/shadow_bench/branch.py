@@ -176,10 +176,14 @@ class ShadowBranch:
             # Ensure target chat exists in the shadow DB (for synthetic/offline tests or brand-new chats)
             row_c = conn.execute("SELECT chat_id, title FROM chats WHERE chat_id=?", (int(chat_id),)).fetchone()
             if not row_c:
-                conn.execute(
-                    "INSERT INTO chats(chat_id, title, chat_type, enabled, allow_voice, allow_stickers, allow_media) VALUES(?, ?, 'supergroup', 1, 1, 1, 1)",
-                    (int(chat_id), f"Shadow Chat {chat_id}"),
-                )
+                _c_cols = {r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
+                _ins = {"chat_id": int(chat_id), "title": f"Shadow Chat {chat_id}", "chat_type": "supergroup", "enabled": 1}
+                for _opt in ("allow_voice", "allow_stickers", "allow_art", "allow_media"):
+                    if _opt in _c_cols:
+                        _ins[_opt] = 1
+                _k = ", ".join(_ins.keys())
+                _q = ", ".join("?" for _ in _ins)
+                conn.execute(f"INSERT INTO chats({_k}) VALUES({_q})", tuple(_ins.values()))
             else:
                 conn.execute("UPDATE chats SET enabled=1 WHERE chat_id=?", (int(chat_id),))
 
