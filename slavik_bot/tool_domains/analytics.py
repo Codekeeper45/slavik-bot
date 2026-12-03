@@ -345,6 +345,7 @@ async def run_chat_analytics(
 
     # --- Chat-wide overview mode ---
     author_stats: dict[int, dict[str, Any]] = {}
+    author_hourly: dict[int, Counter[int]] = {}
     hourly_all: Counter[int] = Counter()
     daily_all: Counter[str] = Counter()
     media_all: Counter[str] = Counter()
@@ -366,8 +367,11 @@ async def run_chat_analytics(
                 "chars": 0,
                 "replies": 0,
                 "media": 0,
+                "night_msgs": 0,
+                "morning_msgs": 0,
             }
             author_stats[uid_r] = st_a
+            author_hourly[uid_r] = Counter()
         st_a["name"] = dn_r
         if un_r:
             st_a["username"] = un_r
@@ -389,10 +393,24 @@ async def run_chat_analytics(
             st_a["media"] += 1
             media_all[mt] += 1
         dt_l = datetime.fromtimestamp(float(r.get("ts") or 0.0), TZ_LOCAL)
-        hourly_all[dt_l.hour] += 1
+        hr = dt_l.hour
+        hourly_all[hr] += 1
+        author_hourly[uid_r][hr] += 1
+        if 0 <= hr < 6:
+            st_a["night_msgs"] += 1
+        elif 6 <= hr < 12:
+            st_a["morning_msgs"] += 1
         daily_all[dt_l.strftime("%Y-%m-%d")] += 1
 
     total_n = len(rows)
+
+    def _peak_hr_str(uid_k: int) -> str:
+        hc = author_hourly.get(uid_k)
+        if not hc:
+            return ""
+        h_top, h_cnt = hc.most_common(1)[0]
+        return f"{h_top:02d}:00 ({h_cnt})"
+
     ranked_authors = sorted(author_stats.values(), key=lambda x: (-x["msgs"], -x["words"]))[:top_k]
     top_authors_out = [
         {
@@ -405,8 +423,38 @@ async def run_chat_analytics(
             "avg_words": round(a["words"] / max(1, a["msgs"]), 1),
             "reply_pct": round(100.0 * a["replies"] / max(1, a["msgs"]), 1),
             "media": a["media"],
+            "night_msgs_00_05": a["night_msgs"],
+            "night_pct": round(100.0 * a["night_msgs"] / max(1, a["msgs"]), 1),
+            "peak_hour": _peak_hr_str(a["user_id"]),
         }
         for a in ranked_authors
+    ]
+
+    # Pre-computed night owls (00:00–05:59) & early birds (06:00–11:59) so 1 single call answers rhythm questions!
+    night_pool = [a for a in author_stats.values() if a["night_msgs"] > 0]
+    night_pool.sort(key=lambda x: (-x["night_msgs"], -(x["night_msgs"] / max(1, x["msgs"]))))
+    night_owls_out = [
+        {
+            "name": a["name"],
+            "night_msgs_00_05": a["night_msgs"],
+            "total_msgs": a["msgs"],
+            "night_pct": round(100.0 * a["night_msgs"] / max(1, a["msgs"]), 1),
+            "peak_hour": _peak_hr_str(a["user_id"]),
+        }
+        for a in night_pool[:6]
+    ]
+
+    morning_pool = [a for a in author_stats.values() if a["morning_msgs"] > 0]
+    morning_pool.sort(key=lambda x: (-x["morning_msgs"], -(x["morning_msgs"] / max(1, x["msgs"]))))
+    early_birds_out = [
+        {
+            "name": a["name"],
+            "morning_msgs_06_11": a["morning_msgs"],
+            "total_msgs": a["msgs"],
+            "morning_pct": round(100.0 * a["morning_msgs"] / max(1, a["msgs"]), 1),
+            "peak_hour": _peak_hr_str(a["user_id"]),
+        }
+        for a in morning_pool[:5]
     ]
 
     res_chat: dict[str, Any] = {
@@ -419,17 +467,19 @@ async def run_chat_analytics(
         "total_messages": total_n,
         "bots_excluded": bots_excluded,
         "unique_authors": len(author_stats),
+        "time_rhythm_utc5": {
+            "active_days": len(daily_all),
+            "peak_hours": [f"{h:02d}:00 ({cnt})" for h, cnt in hourly_all.most_common(4)],
+            "night_owls_00_05": night_owls_out,
+            "early_birds_06_11": early_birds_out,
+            "hourly": {f"{h:02d}": hourly_all.get(h, 0) for h in range(24)},
+            "daily_last_14": [{"date": d, "msgs": c_d} for d, c_d in sorted(daily_all.items())[-14:]],
+        },
         "top_authors": top_authors_out,
         "top_interactions": [
             {"from": a, "to": b, "replies": cnt}
             for (a, b), cnt in reply_pairs.most_common(8)
         ],
-        "time_rhythm_utc5": {
-            "active_days": len(daily_all),
-            "peak_hours": [f"{h:02d}:00 ({cnt})" for h, cnt in hourly_all.most_common(4)],
-            "hourly": {f"{h:02d}": hourly_all.get(h, 0) for h in range(24)},
-            "daily_last_14": [{"date": d, "msgs": c_d} for d, c_d in sorted(daily_all.items())[-14:]],
-        },
         "media_breakdown": dict(media_all.most_common(10)),
         "top_words": [{"word": w, "count": c_w} for w, c_w in words_all.most_common(20)],
     }

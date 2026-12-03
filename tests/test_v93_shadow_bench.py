@@ -39,20 +39,64 @@ from slavik_bot.shadow_bench import (
 from slavik_bot.web_panel import create_app
 
 
-def test_shadow_catalog_60_cases_and_all_11_tool_groups():
+def test_shadow_catalog_72_cases_and_100pct_45_tools_coverage():
+    from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
+
     meta = catalog_summary()
-    assert meta["total_cases"] == 60
-    assert meta["tier_counts"] == {"A": 10, "B": 7, "C": 7, "D": 36}
+    assert meta["total_cases"] == 72
+    assert meta["tier_counts"] == {"A": 16, "B": 7, "C": 7, "D": 42}
     assert len(meta["tool_groups"]) == len(TOOL_GROUPS) == 11
     for g in meta["tool_groups"]:
         assert g["count"] >= 2, f"Tool group {g['key']} should have >=2 cases, got {g['count']}"
 
     all_cases = load_benchmark_cases(suite="full")
-    assert len({c["case_id"] for c in all_cases}) == 60
-    assert len(load_benchmark_cases(suite="smoke")) >= 9
-    assert len(load_benchmark_cases(suite="regressions")) == 10
-    assert len(load_benchmark_cases(suite="implicit")) == 36
+    assert len({c["case_id"] for c in all_cases}) == 72
+    assert len(load_benchmark_cases(suite="smoke")) >= 10
+    assert len(load_benchmark_cases(suite="regressions")) == 16
+    assert len(load_benchmark_cases(suite="implicit")) == 42
     assert len(load_benchmark_cases(suite="frontier")) == 14
+
+    # 100% coverage of all 45 agent tools across the living benchmark catalog!
+    all_tools = {t["function"]["name"] for t in TOOL_SCHEMAS}
+    covered: set[str] = set()
+    for c in all_cases:
+        ch = c.get("checks") or {}
+        for item in (ch.get("expected_tools_any") or []) + (ch.get("expected_tools_all") or []) + (ch.get("forbidden_tools") or []):
+            for part in str(item).split("|"):
+                covered.add(part.strip())
+    assert all_tools.issubset(covered), f"Uncovered tools: {sorted(all_tools - covered)}"
+
+
+@pytest.mark.asyncio
+async def test_chat_analytics_single_call_night_owls_and_early_birds():
+    from datetime import datetime, timedelta, timezone
+    from slavik_bot.tool_domains.analytics import run_chat_analytics
+
+    tz5 = timezone(timedelta(hours=5))
+    with tempfile.TemporaryDirectory() as td:
+        db = Database(Path(td) / "an.db")
+        await db.connect()
+        try:
+            cid = -100555666
+            await db.upsert_chat(cid, "Аналитика", "supergroup")
+            # Night owl Claire writes at 02:00 UTC+5; Early bird Alex writes at 08:00 UTC+5
+            t_night = datetime(2026, 12, 2, 2, 15, tzinfo=tz5).timestamp()
+            t_morn = datetime(2026, 12, 2, 8, 30, tzinfo=tz5).timestamp()
+            for i in range(6):
+                await db.save_message(cid, 100 + i, 10, "Клэр", "claire", None, f"Ночной пост {i}", ts=t_night + i * 60)
+            for i in range(5):
+                await db.save_message(cid, 200 + i, 20, "Алекс", "alex", None, f"Утренний пост {i}", ts=t_morn + i * 60)
+
+            res = await run_chat_analytics(db, cid, chat_title="Аналитика", period_label="7d")
+            rhythm = res["time_rhythm_utc5"]
+            assert rhythm["night_owls_00_05"][0]["name"] == "Клэр"
+            assert rhythm["night_owls_00_05"][0]["night_msgs_00_05"] == 6
+            assert rhythm["night_owls_00_05"][0]["night_pct"] == 100.0
+            assert rhythm["early_birds_06_11"][0]["name"] == "Алекс"
+            assert rhythm["early_birds_06_11"][0]["morning_msgs_06_11"] == 5
+            assert all("night_msgs_00_05" in a and "peak_hour" in a for a in res["top_authors"])
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
@@ -305,7 +349,7 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
             headers = {"Authorization": "Bearer tok_shadow_test"}
             with TestClient(app) as client:
                 cat = client.get("/api/v2/telemetry/shadow/catalog", headers=headers)
-                assert cat.status_code == 200 and cat.json()["total_cases"] == 60
+                assert cat.status_code == 200 and cat.json()["total_cases"] == 72
 
                 mat_r = client.get(f"/api/v2/telemetry/shadow/matrix/{r2}", headers=headers)
                 assert mat_r.status_code == 200
