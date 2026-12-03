@@ -39,31 +39,34 @@ from slavik_bot.shadow_bench import (
 from slavik_bot.web_panel import create_app
 
 
-def test_shadow_catalog_72_cases_and_100pct_45_tools_coverage():
+def test_shadow_catalog_154_cases_and_100pct_45_tools_coverage():
     from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
 
     meta = catalog_summary()
-    assert meta["total_cases"] == 72
-    assert meta["tier_counts"] == {"A": 16, "B": 7, "C": 7, "D": 42}
+    assert meta["total_cases"] == 154
+    assert meta["tier_counts"] == {"A": 16, "B": 10, "C": 28, "D": 42, "F": 58}
     assert len(meta["tool_groups"]) == len(TOOL_GROUPS) == 11
     for g in meta["tool_groups"]:
         assert g["count"] >= 2, f"Tool group {g['key']} should have >=2 cases, got {g['count']}"
 
     all_cases = load_benchmark_cases(suite="full")
-    assert len({c["case_id"] for c in all_cases}) == 72
-    assert len(load_benchmark_cases(suite="smoke")) >= 10
+    assert len({c["case_id"] for c in all_cases}) == 154
+    assert len(load_benchmark_cases(suite="smoke")) >= 15
     assert len(load_benchmark_cases(suite="regressions")) == 16
+    assert len(load_benchmark_cases(suite="field")) == 58
     assert len(load_benchmark_cases(suite="implicit")) == 42
-    assert len(load_benchmark_cases(suite="frontier")) == 14
+    assert len(load_benchmark_cases(suite="frontier")) == 38
 
-    # 100% coverage of all 45 agent tools across the living benchmark catalog!
+    # 100% coverage of all 45 agent tools AND zero unknown tools across the living benchmark catalog!
     all_tools = {t["function"]["name"] for t in TOOL_SCHEMAS}
     covered: set[str] = set()
     for c in all_cases:
         ch = c.get("checks") or {}
         for item in (ch.get("expected_tools_any") or []) + (ch.get("expected_tools_all") or []) + (ch.get("forbidden_tools") or []):
             for part in str(item).split("|"):
-                covered.add(part.strip())
+                tname = part.strip()
+                assert tname in all_tools, f"Unknown tool {tname!r} in case {c['case_id']}"
+                covered.add(tname)
     assert all_tools.issubset(covered), f"Uncovered tools: {sorted(all_tools - covered)}"
 
 
@@ -349,7 +352,7 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
             headers = {"Authorization": "Bearer tok_shadow_test"}
             with TestClient(app) as client:
                 cat = client.get("/api/v2/telemetry/shadow/catalog", headers=headers)
-                assert cat.status_code == 200 and cat.json()["total_cases"] == 72
+                assert cat.status_code == 200 and cat.json()["total_cases"] == 154
 
                 mat_r = client.get(f"/api/v2/telemetry/shadow/matrix/{r2}", headers=headers)
                 assert mat_r.status_code == 200
@@ -391,3 +394,84 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
             assert (cases_tmp / "tier_a_regressions.json").exists()
         finally:
             await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v95_image_safety_429_skips_opencode_and_uses_cliproxy():
+    """When OpenCode Go hits 429 GoUsageLimitError, check_image_safety skips remaining opencode-go/*
+    backups and succeeds cleanly on CliProxy vision (gemini-3.8-flash), while remaining fail-closed if all fail."""
+    import io
+    from PIL import Image
+    from slavik_bot.llm import LLMClient
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (30, 140, 210)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    s = Settings(
+        opencode_go_api_key="oc_key",
+        cliproxy_api_key="cp_key",
+        cliproxy_base_url="http://127.0.0.1:8317/v1",
+        google_genai_api_keys=(),
+    )
+    llm = LLMClient(s)
+    called_models: list[str] = []
+
+    async def _decision_429(*args, **kwargs):
+        raise RuntimeError("SystemOne gemini-decision-1 HTTP 429: GoUsageLimitError weekly limit reached")
+
+    async def _fake_chat_complete(messages, *, model=None, **kwargs):
+        called_models.append(str(model))
+        if str(model).startswith("opencode-go/"):
+            raise AssertionError(f"Should have skipped opencode-go model after 429: {model}")
+        return {"content": '{"safe": true, "category": "safe", "reason": "Обычный график"}', "model": model}
+
+    llm.decision_evaluate = _decision_429  # type: ignore[method-assign]
+    llm.chat_complete = _fake_chat_complete  # type: ignore[method-assign]
+    try:
+        verdict = await llm.check_image_safety(img_bytes, mime_type="image/png")
+        assert verdict["safe"] is True
+        assert verdict["category"] == "safe"
+        assert verdict["model"] == "gpt-6.1-terra"
+        assert called_models == ["gpt-6.1-terra"]
+    finally:
+        await llm.close()
+
+
+def test_v95_shadow_branch_quota_reset_is_isolated():
+    """reset_quota_user_id clears usage_daily/usage_window strictly in the shadow copy, not base.db."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base_db = root / "prod.db"
+        conn = sqlite3.connect(str(base_db))
+        conn.executescript(
+            """
+            CREATE TABLE chats(chat_id INTEGER PRIMARY KEY, title TEXT, chat_type TEXT, enabled INTEGER DEFAULT 1, allow_voice INTEGER DEFAULT 1, allow_stickers INTEGER DEFAULT 1, allow_media INTEGER DEFAULT 1);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, chat_id INTEGER, msg_id INTEGER, sender_id INTEGER, sender_name TEXT, sender_username TEXT, text TEXT, media_type TEXT, media_desc TEXT, reply_to_msg_id INTEGER, thread_id INTEGER, is_bot INTEGER, ts REAL);
+            CREATE TABLE usage_daily(day TEXT, chat_id INTEGER, user_id INTEGER, msg_used INTEGER, art_used INTEGER);
+            CREATE TABLE usage_window(chat_id INTEGER, user_id INTEGER, ts REAL, kind TEXT);
+            CREATE TABLE chat_budget_daily(day TEXT, chat_id INTEGER, msg_used INTEGER, art_used INTEGER, last_art_ts REAL, warned_chat INTEGER);
+            INSERT INTO chats(chat_id, title, chat_type, enabled) VALUES(-1001, 'Test', 'supergroup', 1);
+            INSERT INTO usage_daily VALUES('2026-12-03', -1001, 42, 5, 3);
+            INSERT INTO usage_window VALUES(-1001, 42, 1700000000.0, 'art');
+            INSERT INTO chat_budget_daily VALUES('2026-12-03', -1001, 5, 3, 1700000000.0, 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        br = create_shadow_branch(base_db, run_id="sb_quota_test")
+        prep = br.prepare_case_db(case_key="art_case", chat_id=-1001, reset_quota_user_id=42)
+
+        # Shadow copy has quota cleared
+        sc = sqlite3.connect(str(prep["case_db_path"]))
+        assert sc.execute("SELECT COUNT(*) FROM usage_daily WHERE user_id=42").fetchone()[0] == 0
+        assert sc.execute("SELECT COUNT(*) FROM usage_window WHERE user_id=42").fetchone()[0] == 0
+        assert sc.execute("SELECT art_used FROM chat_budget_daily WHERE chat_id=-1001").fetchone()[0] == 0
+        sc.close()
+
+        # Prod DB untouched!
+        pc = sqlite3.connect(str(base_db))
+        assert pc.execute("SELECT art_used FROM usage_daily WHERE user_id=42").fetchone()[0] == 3
+        pc.close()
+        delete_shadow_branch(root, "sb_quota_test")

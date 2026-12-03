@@ -748,7 +748,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: найти канон-рефы на Fandom Wiki/Wiki.gg/Wikipedia (prefer_canon=true → инфобокс + галерея + описание) или веб-картинки/мемы.",
+            "description": "КОГДА: найти канон-рефы на Fandom Wiki/Wiki.gg/Wikipedia (prefer_canon=true → инфобокс + галерея + описание) или веб-картинки/мемы. Вызывай ИМЕННО этот тул (не обычный web_search!), когда просят скинуть/показать официальный арт, канон-реф или картинку персонажа.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -796,7 +796,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: отправить проверенную веб-картинку в чат по URL (SFW-фильтр; save_to_vault=true сохранит в сейф).",
+            "description": "КОГДА: отправить проверенную веб-картинку прямо в чат как фото по URL (SFW-фильтр; save_to_vault=true сохранит в сейф). Всегда используй после web_image_search + web_inspect_image, когда просят скинуть/показать арт/реф/картинку, вместо голой текстовой ссылки.",
             "parameters": {
                 "type": "object",
                 "properties": {

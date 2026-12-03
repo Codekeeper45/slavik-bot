@@ -7814,12 +7814,17 @@ class ToolExecutor:
                     for idx_im, im in enumerate(data["images"], 1):
                         lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
                 rem_ws = max(0, 6 - c.web_searches_in_turn)
+                nudge = ""
+                if c.web_searches_in_turn >= 3:
+                    nudge = (
+                        f" [Выполнено {c.web_searches_in_turn}/6 веб-поисков в этом ходе (осталось {rem_ws}): "
+                        "не крути однотипные запросы впустую — синтезируй ответ из уже собранного или прямо и честно скажи, "
+                        "что точного совпадения в сети не нашлось!]"
+                    )
                 if lines:
-                    tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/кода нужной страницы вызови web_extract!)"
-                    if rem_ws <= 2:
-                        tail_note += f" [Осталось веб-поисков в этом ходе: {rem_ws} — не зацикливайся, если точного совпадения нет, ответь честно!]"
+                    tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/кода нужной страницы вызови web_extract!)" + nudge
                     lines.append(tail_note)
-                return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено (осталось поисков в ходе: {rem_ws})."
+                return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{q_str}»: ничего не найдено.{nudge}"
 
             if name == "web_image_search":
                 if c.web_searches_in_turn >= 8:

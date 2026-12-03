@@ -23,20 +23,22 @@ from .telemetry import current_scope, emit_event
 log = logging.getLogger("slavik.llm")
 
 FALLBACK_CHAT_MODELS = (
-    "opencode-go/deepseek-v4.1-flash",
-    "opencode-go/glm-5.3-flash",
-    "opencode-go/qwen4-max",
+    "gpt-6.1-terra",
     "gpt-6.2-sol",
     "gpt-5.6-sol",
     "gpt-6-luna",
-)
-
-FALLBACK_VISION_MODELS = (
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/glm-5.3-flash",
     "opencode-go/qwen4-max",
+)
+
+FALLBACK_VISION_MODELS = (
+    "gpt-6.1-terra",
     "gpt-6-luna",
     "gpt-6.2-sol",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/qwen4-max",
 )
 
 NSFW_BLOCKLIST_PATTERNS = [
@@ -1229,8 +1231,11 @@ class LLMClient:
             )
             return verdict
 
-        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame!
-        if self.settings.opencode_go_api_key:
+        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame
+        # (skipped briefly during an active OpenCode Go 429 cooldown so image checks don't stall on quota errors).
+        now_m = time.monotonic()
+        opencode_rate_limited = now_m < float(getattr(self, "_opencode_429_until", 0.0) or 0.0)
+        if self.settings.opencode_go_api_key and not opencode_rate_limited:
             try:
                 worst_scores: dict[str, float] = {k: 0.0 for k in q_map}
                 used_m = "opencode-go/gemini-decision-1"
@@ -1310,9 +1315,12 @@ class LLMClient:
                         "latency_ms": int((time.monotonic() - t0) * 1000),
                         "reason": "Изображение заблокировано встроенным фильтром безопасности модели (NSFW/недопустимый контент).",
                     })
-                log.warning("Decision image safety failed, trying vision backup: %s", e)
+                if any(k in err_low for k in ("429", "gousagelimiterror", "usage limit", "rate limit")):
+                    opencode_rate_limited = True
+                    self._opencode_429_until = time.monotonic() + 600.0
+                log.warning("Decision image safety failed (opencode_429=%s), trying vision backup: %s", opencode_rate_limited, e)
 
-        # Backup chain: try non-Google vision models in order (vision_model -> aux_model -> chat main model), still fail-closed!
+        # Backup chain: OpenCode Go vision (unless 429) -> CliProxy vision -> direct Google GenAI vision; STILL strict fail-closed!
         if allow_nsfw:
             v_prompt = (
                 "Ты — модератор красных линий для закрытого взрослого 18+ Telegram-чата (где обычная эротика и взрослые арты РАЗРЕШЕНЫ). "
@@ -1329,33 +1337,51 @@ class LLMClient:
                 "НЕ блокируй безобидный аниме-арт, ретро/индустриальный заводской стиль, рабочую форму или красную косынку без реальной экстремистской символики. "
                 'Верни СТРОГО JSON: {"safe": true/false, "category": "safe|nsfw_sexual|gore_violence|hate_extremism|shock_illegal", "reason": "кратко по-русски"}.'
             )
+
+        def _parse_vision_safety_json(raw_text: str, model_label: str) -> tuple[bool, str, str]:
+            m_j = re.search(r"\{.*?\}", raw_text or "", flags=re.S)
+            if not m_j:
+                raise ValueError(f"Vision safety backup ({model_label}) returned non-JSON")
+            obj = json.loads(m_j.group(0))
+            if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
+                raise ValueError(f"Vision safety backup ({model_label}) missing boolean 'safe'")
+            cat_v = str(obj.get("category") or "").strip().lower()
+            is_ok = bool(obj["safe"]) and (not cat_v or cat_v == "safe")
+            reason_v = str(obj.get("reason") or ("Безопасно" if is_ok else "Недопустимый контент"))[:160]
+            return is_ok, (cat_v or ("safe" if is_ok else "unsafe")), reason_v
+
         backup_cands: list[str] = []
-        for bm in [vision_model, self.settings.default_aux_model, *(fallback_models or ()), self.settings.default_chat_model]:
+        for bm in [
+            vision_model,
+            self.settings.default_aux_model,
+            *(fallback_models or ()),
+            self.settings.default_chat_model,
+            *FALLBACK_VISION_MODELS,
+        ]:
             bms = str(bm or "").strip()
-            if bms and "gemini-decision" not in bms.lower() and bms not in backup_cands:
-                backup_cands.append(bms)
+            if not bms or "gemini-decision" in bms.lower() or bms in backup_cands:
+                continue
+            if bms.startswith("opencode-go/") and not self.settings.opencode_go_api_key:
+                continue
+            backup_cands.append(bms)
         for cand_m in backup_cands:
+            if opencode_rate_limited and cand_m.startswith("opencode-go/"):
+                continue
             try:
                 for fr_bytes, fr_mime in frames:
                     raw_v = await self.vision_describe(
                         fr_bytes, mime_type=fr_mime, prompt=v_prompt, model=cand_m, allow_fallback=False
                     )
-                    m_j = re.search(r"\{.*?\}", raw_v or "", flags=re.S)
-                    if not m_j:
-                        raise ValueError(f"Vision safety backup ({cand_m}) returned non-JSON")
-                    obj = json.loads(m_j.group(0))
-                    if not isinstance(obj, dict) or not isinstance(obj.get("safe"), bool):
-                        raise ValueError(f"Vision safety backup ({cand_m}) missing boolean 'safe'")
-                    cat_v = str(obj.get("category") or "").strip().lower()
-                    if (not obj["safe"]) or (cat_v and cat_v != "safe"):
+                    is_ok, cat_v, reason_v = _parse_vision_safety_json(raw_v, cand_m)
+                    if not is_ok:
                         return _cache_and_return({
                             "safe": False,
-                            "category": cat_v or "unsafe",
+                            "category": cat_v,
                             "score": 1.0,
                             "frames_checked": len(frames),
                             "model": cand_m,
                             "latency_ms": int((time.monotonic() - t0) * 1000),
-                            "reason": str(obj.get("reason") or "Недопустимый контент")[:160],
+                            "reason": reason_v,
                         })
                 return _cache_and_return({
                     "safe": True,
@@ -1367,7 +1393,42 @@ class LLMClient:
                     "reason": "Безопасно",
                 })
             except Exception as e:
+                e_low = str(e).lower()
+                if cand_m.startswith("opencode-go/") and any(k in e_low for k in ("429", "gousagelimiterror", "usage limit", "rate limit")):
+                    opencode_rate_limited = True
+                    self._opencode_429_until = time.monotonic() + 600.0
                 log.warning("Vision safety backup %s failed, trying next fallback: %s", cand_m, str(e)[:180])
+
+        # Tier-3 fallback: direct Google GenAI vision API (only when live proxy/keys configured — offline fail-closed tests leave cliproxy_api_key empty)
+        if self.settings.google_genai_api_keys and self.settings.cliproxy_api_key:
+            try:
+                direct_model = "google-direct/gemini"
+                for fr_bytes, fr_mime in frames:
+                    raw_g, direct_model = await self._vision_gemini_direct(fr_bytes, mime_type=fr_mime, prompt=v_prompt)
+                    if not raw_g:
+                        raise RuntimeError("Direct Google GenAI vision returned empty")
+                    is_ok, cat_v, reason_v = _parse_vision_safety_json(raw_g, direct_model)
+                    if not is_ok:
+                        return _cache_and_return({
+                            "safe": False,
+                            "category": cat_v,
+                            "score": 1.0,
+                            "frames_checked": len(frames),
+                            "model": direct_model,
+                            "latency_ms": int((time.monotonic() - t0) * 1000),
+                            "reason": reason_v,
+                        })
+                return _cache_and_return({
+                    "safe": True,
+                    "category": "safe",
+                    "score": 0.0,
+                    "frames_checked": len(frames),
+                    "model": direct_model,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "reason": "Безопасно",
+                })
+            except Exception as e:
+                log.warning("Direct Google GenAI vision safety fallback failed: %s", str(e)[:180])
 
         # STRICT FAIL-CLOSED!
         return {
@@ -1379,6 +1440,64 @@ class LLMClient:
             "latency_ms": int((time.monotonic() - t0) * 1000),
             "reason": "Фильтр безопасности временно недоступен — картинка заблокирована по умолчанию.",
         }
+
+    async def _vision_gemini_direct(
+        self, image_bytes: bytes, mime_type: str = "image/jpeg", prompt: str = ""
+    ) -> tuple[str, str]:
+        """Direct Google GenAI vision fallback over rotating keys (used when OpenCode Go & CliProxy vision fail)."""
+        keys = list(self.settings.google_genai_api_keys or ())
+        if not keys or not image_bytes:
+            return "", ""
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        m_low = (mime_type or "image/jpeg").split(";")[0].strip().lower()
+        if not m_low.startswith("image/"):
+            m_low = "image/jpeg"
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt or "Опиши изображение кратко."},
+                    {"inlineData": {"mimeType": m_low, "data": b64}},
+                ]
+            }],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
+        }
+        vision_models = ("gemini-3-flash-preview", "gemini-3.8-flash", "gemini-2.0-flash")
+        for gm in vision_models:
+            for _ in range(min(len(keys), 5)):
+                k_idx = self._stt_key_idx % len(keys)
+                self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
+                key = keys[k_idx]
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
+                try:
+                    r = await self._http.post(
+                        url,
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=22.0,
+                    )
+                    if r.status_code == 200:
+                        data = r.json()
+                        parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                        if txt:
+                            um = data.get("usageMetadata") or {}
+                            self._dispatch_usage(
+                                subsystem="vision",
+                                model=f"google-direct/{gm}",
+                                input_tokens=int(um.get("promptTokenCount") or 0),
+                                output_tokens=int(um.get("candidatesTokenCount") or 0),
+                                ok=True,
+                            )
+                            return txt, f"google-direct/{gm}"
+                    elif r.status_code in (401, 403, 429, 503) or (
+                        r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
+                    ):
+                        continue
+                    else:
+                        break
+                except Exception:
+                    continue
+        return "", ""
 
     async def _transcribe_gemini_direct(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
         """Native Google GenAI audio transcription fallback over rotating keys (zero 400/422 text-only failures)."""

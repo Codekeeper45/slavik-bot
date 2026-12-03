@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:dd1f8c3ee25a29cc17c0c010ef3c1c41acccb61f95b24f1a4b1a348ebfe14911",
+  "pageVersion": "sha256:f45c9161c60df2c76d5a666fa4512824129d31aef7be9a73a9a77de08d4ba342",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -118,25 +118,25 @@
     },
     {
       "id": "claim_f007b52eebc2439f9ab5d2bb2cd8765c",
-      "statement": "scripts/run_shadow_bench.py provides list, run, diff, branches, cleanup, promote-trace, and overlay-examiner commands over the extensible 60-case JSON catalog loaded by slavik_bot/shadow_bench/suite.py, while tests/test_v93_shadow_bench.py verifies hermetic DB isolation, Time-Travel slicing, DB State Diff, 24h TTL GC, shadow mocks, regression matrices, and /api/v2/telemetry/shadow/* endpoints.",
+      "statement": "scripts/run_shadow_bench.py provides list, run, diff, branches, cleanup, promote-trace, and overlay-examiner commands over the 154-case JSON catalog (including the 58-case Tier F field suite and 45/45 tool coverage) loaded by slavik_bot/shadow_bench/suite.py, while tests/test_v93_shadow_bench.py verifies catalog integrity, hermetic DB isolation, Time-Travel slicing, shadow quota reset isolation, DB State Diff, 24h TTL GC, check_image_safety 429->gpt-6.1-terra fallback, and /api/v2/telemetry/shadow/* endpoints.",
       "evidence": [
         {
           "resource": "repo://scripts/run_shadow_bench.py#L1-L294",
           "version": "repo-lines-v1:sha256:e7deb89c1fac74991926302e21de7ade29666bd1a5eaeb6c3f5911feadec9cea:eyJzZWxlY3RlZExpbmVDb3VudCI6Mjk0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkNjgyY2JkYjRjOGIwNzUxOGJmNDg2YzU4OTkwZmMzOTE3ODNhYTIwYTkxNmJmYjI3YWQyMTFlYjFkNWMzNjQyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmYjY0ZTkyMDAwYTE5Y2EzODU5M2E0ZTZhMGJhYzc3MDk2ZDFlOTg2OTQ5YTNiNjI4MjZiN2NlYTRmNzNkOWU5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
-          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L218",
-          "version": "repo-lines-v1:sha256:d13bc50f990ab4caaed949ffa5127c80d672e90c6c00a440626212bfb404bb2c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjE4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L221",
+          "version": "repo-lines-v1:sha256:832969b210335be881b4eea6c7e40e277024df00e743a72e7f6362ae9eaa2bd7:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
-          "resource": "repo://tests/test_v93_shadow_bench.py#L1-L348",
-          "version": "repo-lines-v1:sha256:3cdd3714b049837d4aaa407ba2fb335e1d7df269648534e1e020cce640c837ab:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQ4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJjMWQ0ZWI5ZDhiMGQ2Y2IxOTE1MjQxY2Q5NzM4YzhlNjM2OTA3NWEwZmExMzM1YWQyMGFkMzBjZmVhNDU5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NjAxMjdjNDk1ZDI1ZTkxYWZhYTk4ZTAwZTdiMjY2ZjAwYjQyNzg4YmI5NjdmMTEyNjdhNTMzMDM1ZWY0OGEwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://tests/test_v93_shadow_bench.py#L1-L477",
+          "version": "repo-lines-v1:sha256:606e08b3e6c64d3d67f36008c3856dc29f6a4d7ca7d1d7d2f646101b300975e7:eyJzZWxlY3RlZExpbmVDb3VudCI6NDc3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJjMWQ0ZWI5ZDhiMGQ2Y2IxOTE1MjQxY2Q5NzM4YzhlNjM2OTA3NWEwZmExMzM1YWQyMGFkMzBjZmVhNDU5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwZDRhODczNjQ2ZTViNTczZDJhMDIxMDYyMzAzMjRhYTk5ZGE5MDdlOGViOTM1ZGNlNWMxZDZiMTE2ODk0NWZmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T14:05:23.831Z"
+    "at": "2026-12-03T15:16:21.767Z"
   }
 }

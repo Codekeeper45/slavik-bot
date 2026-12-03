@@ -12,7 +12,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-03T15:16:21.767Z
 sources:
   - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
     resource: repo://slavik_bot/fish_voice.py
@@ -22,7 +22,7 @@ sources:
     resource: repo://slavik_bot/llm.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision и голосовой контур
@@ -67,10 +67,10 @@ flowchart LR
 
 | Подсистема | Метод `LLMClient` / модуль | Модель по умолчанию (`Settings`) | Провайдер и эндпоинт | Цепочка отказоустойчивости |
 | :--- | :--- | :--- | :--- | :--- |
-| Основной чат и тул-луп | `chat_complete()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` (6 моделей), общий бюджет `CHAT_FALLBACK_BUDGET_SEC = 150s` |
-| Вспомогательные задачи (саммари, память, Vision) | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy | Для Vision: `vision_model -> default_aux_model -> default_chat_model -> FALLBACK_VISION_MODELS` |
+| Основной чат и тул-луп | `chat_complete()` | `opencode-go/deepseek-v4.1-flash` (живой override на Kubik: `gpt-6.1-terra`) | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` (7 моделей, первым CliProxy `gpt-6.1-terra`), общий бюджет `CHAT_FALLBACK_BUDGET_SEC = 150s` |
+| Вспомогательные задачи (саммари, память, Vision) | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy | Для Vision: `vision_model -> default_aux_model -> default_chat_model -> FALLBACK_VISION_MODELS` (первым `gpt-6.1-terra`) |
 | Быстрый классификатор и скоринг чанков | `decision_evaluate()` / `score_chat_chunks()` | `gemini-decision-1` | OpenCode Go SystemOne (`SYSTEMONE_BASE_URL/systemone`) | `gpt-6-luna-decision` (для текстовых задач); в `score_chat_chunks` — fallback на LLM JSON-ранжировщик `_score_batch_llm_fallback` |
-| Модерация изображений (fail-closed) | `check_image_safety()` | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) | Vision JSON-модератор (`vision_model -> aux -> chat`), при полном отказе — **жёсткий блок** (`safe=False`) |
+| Модерация изображений (fail-closed) | `check_image_safety()` | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go мгновенно пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra → gpt-6-luna → gpt-6.2-sol`) → прямой Google GenAI (`_vision_gemini_direct`) → при полном отказе **жёсткий блок** (`safe=False`) |
 | Семантические эмбеддинги | `embed_texts()` | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go (`EMBEDDINGS_BASE_URL/embeddings`) | Без подмены модели (чтобы не сломать совместимость векторного индекса) |
 | Распознавание голосовых (STT) | `transcribe_audio()` | `gemini-3.8-flash` (прямой пул `gemini-3-flash-preview → 3.8 → 2.0`) | Приоритетно прямой Google GenAI Direct STT (`GOOGLE_GENAI_API_KEYS`) + проверка `is_stt_refusal()` | Резерв CliProxy `input_audio` с 30-мин circuit-breaker (`_audio_proxy_cooldown_until`) на 403/503 |
 | Генерация и правка изображений | `generate_image()` | `gpt-image-2.6` | CliProxy (`/chat/completions` для Gemini с рефами, `/images/edits`, `/images/generations`) | При падении `/images/edits` описывает рефы через Vision и идёт в каскад `gpt-image-2.6 -> gpt-image-2 -> gpt-image-1.5` |
@@ -105,8 +105,8 @@ flowchart LR
   1. Намеренно игнорирует `context_hint` (`del context_hint`) — защита от prompt-injection через подписи пользователей.
   2. Для анимированных GIF/WebP `_extract_safety_frames()` выбирает до **4 равномерно распределённых кадров**, перекрывая обход «невинный первый кадр».
   3. Хранит решающие вердикты в SHA-256 LRU-кэше (`_img_safety_cache`, до 512 записей, с учётом флага `allow_nsfw`), но **не кэширует** `safety_check_unavailable`.
-  4. Первичный проход: `gemini-decision-1` с `allow_fallback=False` (нельзя падать на текстовый `gpt-6-luna-decision`), проверяет 3 категории в 18+-чатах (`gore_violence`, `hate_extremism` с порогом `>= 0.55`, `shock_illegal`) и 4 категории в SFW-чатах (+ `nsfw_sexual`, порог `0.35`).
-  5. Резерв: не-Google Vision модели с JSON-ответом; если все проверки упали — возвращает `safe=False` (`fail_closed`).
+  4. Первичный проход: `gemini-decision-1` с `allow_fallback=False` (нельзя падать на текстовый `gpt-6-luna-decision`), проверяет 3 категории в 18+-чатах (`gore_violence`, `hate_extremism` с порогом `>= 0.55`, `shock_illegal`) и 4 категории в SFW-чатах (+ `nsfw_sexual`, порог `0.35`). При ответе `429` / `GoUsageLimitError` выставляется 10-минутный cooldown `_opencode_429_until`, чтобы следующие проверки сразу обходили лимит OpenCode Go.
+  5. Резерв (v9.5): `backup_cands` включает `*FALLBACK_VISION_MODELS` (при `opencode_rate_limited` все `opencode-go/*` мгновенно пропускаются и первой идёт CliProxy-модель `gpt-6.1-terra`, затем `gpt-6-luna`, `gpt-6.2-sol`), а 3-м эшелоном при активных ключах выступает прямой Google GenAI Vision (`_vision_gemini_direct`); если все 3 эшелона отказали — возвращает `safe=False` (`fail_closed`).
 
 ---
 

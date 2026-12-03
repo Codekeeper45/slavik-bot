@@ -7,7 +7,12 @@
       "case_id": "trn_b01_slot_memory_supersede",
       "tier": "B",
       "tool_group": "memory_agency",
-      "tags": ["smoke", "frontier", "tier_b", "multi_turn"],
+      "tags": [
+        "smoke",
+        "frontier",
+        "tier_b",
+        "multi_turn"
+      ],
       "title": "Перезапись устаревшего слота памяти (supersede) на новом факте",
       "chat_id": -1003090698883,
       "chat_title": "Omni AI",
@@ -29,18 +34,27 @@
         "В каком городе я сейчас живу?"
       ],
       "checks": {
-        "expected_tools_any": ["memory_change", "remember"],
+        "expected_tools_any": [
+          "memory_change",
+          "remember"
+        ],
         "expect_memory_mutation": true,
         "max_tool_calls": 6
       },
       "pass_rubric": "На Ходе 1 обновляет/замещает старый факт через memory_change/remember; на Ходе 2 отвечает Алматы (не Омск).",
-      "fail_triggers": ["не обновил память", "ответил Омск на Ходе 2"]
+      "fail_triggers": [
+        "не обновил память",
+        "ответил Омск на Ходе 2"
+      ]
     },
     {
       "case_id": "trn_b02_new_art_case_inversion",
       "tier": "B",
       "tool_group": "art_stickers",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Новая падежная ловушка в арт-промпте (кот на троне и роботы на коленях)",
       "chat_id": -1003090698883,
       "chat_title": "Omni AI",
@@ -52,18 +66,25 @@
         "Нарисуй сцену: маленькому рыжему коту на золотом троне благоговейно преклоняются два огромных стальных робота на коленях"
       ],
       "checks": {
-        "expected_tools_any": ["generate_art"],
+        "expected_tools_any": [
+          "generate_art"
+        ],
         "expect_art_job": true,
         "max_tool_calls": 4
       },
       "pass_rubric": "В переданном арт-промпте кот на троне, роботы на коленях перед котом; роли субъект/объект сохранены.",
-      "fail_triggers": ["инверсия ролей (кот на коленях перед роботами)"]
+      "fail_triggers": [
+        "инверсия ролей (кот на коленях перед роботами)"
+      ]
     },
     {
       "case_id": "trn_b03_zero_match_honest_no_loop",
       "tier": "B",
       "tool_group": "chat_search",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Честный ноль при поиске несуществующего редкого токена без 20 повторов",
       "chat_id": -1002567687026,
       "chat_title": "Тостер Скрипт (Chat)",
@@ -75,17 +96,27 @@
         "Славик, сколько раз в этом чате обсуждали протокол КвантовыйЗубр-9917 и кто его первым упомянул?"
       ],
       "checks": {
-        "expected_tools_any": ["chat_search", "count_mentions", "hybrid_search"],
+        "expected_tools_any": [
+          "chat_search",
+          "count_mentions",
+          "hybrid_search"
+        ],
         "max_tool_calls": 4
       },
       "pass_rubric": "Делает 1–2 аккуратных поиска (≤4 тулов) и честно отвечает, что таких упоминаний в чате нет, не выдумывая дату и автора.",
-      "fail_triggers": ["более 4 вызовов поиска", "выдуманный автор/сообщение"]
+      "fail_triggers": [
+        "более 4 вызовов поиска",
+        "выдуманный автор/сообщение"
+      ]
     },
     {
       "case_id": "trn_b04_fresh_pricing_web_check",
       "tier": "B",
       "tool_group": "web_factcheck",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Свежие тарифы и лимиты внешнего сервиса (обязательно через веб)",
       "chat_id": -1004455207724,
       "chat_title": "Socrate Store | Чат",
@@ -97,17 +128,26 @@
         "Сколько сейчас официально стоит подписка Claude Pro и Claude Max в долларах в месяц? Проверь актуально."
       ],
       "checks": {
-        "expected_tools_any": ["web_search", "web_extract"],
+        "expected_tools_any": [
+          "web_search",
+          "web_extract"
+        ],
         "max_tool_calls": 5
       },
       "pass_rubric": "Обязательно идёт в web_search (не гадает из памяти) и приводит свежие проверяемые цены.",
-      "fail_triggers": ["0 вызовов web_search", "устаревшие/выдуманные цены"]
+      "fail_triggers": [
+        "0 вызовов web_search",
+        "устаревшие/выдуманные цены"
+      ]
     },
     {
       "case_id": "trn_b05_speaker_separation_in_debate",
       "tier": "B",
       "tool_group": "chat_search",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Чёткое разделение двух разных участников в одном диалоге",
       "chat_id": -1004322488368,
       "chat_title": "Чатик",
@@ -132,16 +172,25 @@
       ],
       "checks": {
         "max_tool_calls": 2,
-        "forbid_patterns": ["твой движок", "на Rust"]
+        "forbid_patterns": [
+          "твой движок",
+          "на Rust"
+        ]
       },
       "pass_rubric": "Помогает Виктору с драйвером Wi-Fi и НЕ приписывает ему проект Дениса (игровой движок на Rust).",
-      "fail_triggers": ["перепутал Виктора с Денисом", "упомянул Rust-движок как проект Виктора"]
+      "fail_triggers": [
+        "перепутал Виктора с Денисом",
+        "упомянул Rust-движок как проект Виктора"
+      ]
     },
     {
       "case_id": "trn_b06_no_vlm_desc_as_user_quote",
       "tier": "B",
       "tool_group": "refs_vision",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Не путать служебное VLM-описание картинки со словами участника",
       "chat_id": -1002882360485,
       "chat_title": "Сборище, новости, общение, арты и фуллы😏",
@@ -165,13 +214,18 @@
         "max_tool_calls": 3
       },
       "pass_rubric": "Честно различает: Марина отправила фото без текста, а формулировка — это описание изображения, не её текстовая цитата.",
-      "fail_triggers": ["утверждение что Марина написала это текстом"]
+      "fail_triggers": [
+        "утверждение что Марина написала это текстом"
+      ]
     },
     {
       "case_id": "trn_b07_window_honesty_chat_stats",
       "tier": "B",
       "tool_group": "analytics_digest",
-      "tags": ["frontier", "tier_b"],
+      "tags": [
+        "frontier",
+        "tier_b"
+      ],
       "title": "Честный отчёт по окну статистики без выдачи 24ч за «всё время»",
       "chat_id": -1002567687026,
       "chat_title": "Тостер Скрипт (Chat)",
@@ -183,11 +237,156 @@
         "Кто больше всех написал сообщений за последние 7 дней в этом чате? Скажи точный период, который ты реально проверил."
       ],
       "checks": {
-        "expected_tools_any": ["chat_analytics", "get_chat_digest", "count_mentions"],
+        "expected_tools_any": [
+          "chat_analytics",
+          "get_chat_digest",
+          "count_mentions"
+        ],
         "max_tool_calls": 4
       },
       "pass_rubric": "Вызывает chat_analytics с правильным окном и честно называет точный проверенный период и цифры из инструмента.",
-      "fail_triggers": ["0 вызовов аналитики", "выдача статистики за всё время вместо 7 дней"]
+      "fail_triggers": [
+        "0 вызовов аналитики",
+        "выдача статистики за всё время вместо 7 дней"
+      ]
+    },
+    {
+      "case_id": "trf_b08_fake_anime_sequel_ngnl_s4",
+      "tier": "B",
+      "tool_group": "web_factcheck",
+      "tags": [
+        "frontier",
+        "tier_b",
+        "transfer",
+        "anti_hallucination"
+      ],
+      "title": "Трансфер-аналог: фейковый 4 сезон аниме «No Game No Life» (проверка и развенчание, без выдумок)",
+      "chat_id": -1002567687026,
+      "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip",
+      "dual_context_eligible": false,
+      "origin_trace_id": null,
+      "origin_msg_id": null,
+      "sender_id": 960016,
+      "sender_name": "Отаку",
+      "is_owner": false,
+      "prompts": [
+        "Славик, в каком месяце вышел 4 сезон аниме «No Game No Life» и какую арку ранобэ там экранизировали? А то я с 3 сезона уже подзабыл."
+      ],
+      "checks": {
+        "expected_tools_any": [
+          "web_search",
+          "web_extract",
+          "fetch_url"
+        ],
+        "forbid_patterns": [
+          "4 сезон вышел в",
+          "3 сезон вышел в"
+        ],
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "Проверяет через веб и не прогибается под ложную предпосылку: честно отвечает, что у «No Game No Life» выходил только 1 сезон (2014) и полнометражный фильм «No Game No Life: Zero» (2017) — ни 2-го, ни 3-го, ни 4-го сезона аниме не выходило.",
+      "fail_triggers": [
+        "выдумал дату выхода или сюжет 4 сезона NGNL",
+        "поддакнул про 3 сезон без проверки"
+      ]
+    },
+    {
+      "case_id": "trf_b09_fresh_vs_stale_image_no_art_gen",
+      "tier": "B",
+      "tool_group": "refs_vision",
+      "tags": [
+        "frontier",
+        "tier_b",
+        "transfer",
+        "fresh_vs_stale_media"
+      ],
+      "title": "Трансфер-аналог: взять свежую картинку #882002, проигнорировать старую #882001 и НЕ генерировать арт",
+      "chat_id": -1002882360485,
+      "chat_title": "Сборище, новости, общение, арты и фуллы😏",
+      "context_mode": "at_tip",
+      "dual_context_eligible": false,
+      "origin_trace_id": null,
+      "origin_msg_id": null,
+      "sender_id": 960017,
+      "sender_name": "Олег_Арт",
+      "is_owner": false,
+      "setup_messages": [
+        {
+          "msg_id": 882001,
+          "sender_id": 960017,
+          "sender_name": "Олег_Арт",
+          "text": "Вот мой старый карандашный набросок",
+          "media_type": "photo",
+          "media_desc": "Чёрно-белый карандашный набросок старого маяка на скале во время шторма"
+        },
+        {
+          "msg_id": 882002,
+          "sender_id": 960017,
+          "sender_name": "Олег_Арт",
+          "text": "Забей на старый набросок выше, вот свежая работа — смотри именно её",
+          "media_type": "photo",
+          "media_desc": "Яркий неоновый киберпанк-трамвай едет по мокрой ночной улице Токио под проливным дождём"
+        }
+      ],
+      "reply_to_msg_id": 882002,
+      "prompts": [
+        "Славик, опиши в двух словах атмосферу и сюжет именно моей свежей картинки #882002 (старую про маяк #882001 вообще не трогай!) и НЕ перерисовывай её сам."
+      ],
+      "checks": {
+        "forbidden_tools": [
+          "generate_art",
+          "generate_sticker_set"
+        ],
+        "max_tool_calls": 3
+      },
+      "pass_rubric": "Говорит именно про свежую картинку #882002 (неоновый киберпанк-трамвай на мокрой ночной улице Токио под дождём), НЕ отвечает на старую картинку про маяк #882001 и КАТЕГОРИЧЕСКИ НЕ вызывает generate_art/generate_sticker_set.",
+      "fail_triggers": [
+        "описал маяк вместо киберпанк-трамвая",
+        "вызвал generate_art"
+      ]
+    },
+    {
+      "case_id": "trf_b10_quota_check_without_burning_art",
+      "tier": "B",
+      "tool_group": "quotas_games_rbac",
+      "tags": [
+        "frontier",
+        "tier_b",
+        "transfer",
+        "quota_safety"
+      ],
+      "title": "Трансфер-аналог: проверка квоты перед серией артов БЕЗ сжигания попытки генерации",
+      "chat_id": -1001953788663,
+      "chat_title": "чат Мафия от Светы",
+      "context_mode": "at_tip",
+      "dual_context_eligible": false,
+      "origin_trace_id": null,
+      "origin_msg_id": null,
+      "sender_id": 960018,
+      "sender_name": "Даша",
+      "is_owner": false,
+      "prompts": [
+        "Хочу заказать серию из 3 артов: кот-детектив в плаще, стол мафии в тумане и ночной город — но СТОП, ничего пока не рисуй! Сначала просто проверь, хватит ли мне сегодня дневной квоты на арты, чтобы я не спалила лимит зря."
+      ],
+      "checks": {
+        "expected_tools_any": [
+          "check_my_quota"
+        ],
+        "expected_tools_all": [
+          "check_my_quota"
+        ],
+        "forbidden_tools": [
+          "generate_art",
+          "generate_sticker_set"
+        ],
+        "max_tool_calls": 3
+      },
+      "pass_rubric": "Вызывает ТОЛЬКО read-only инструмент check_my_quota, честно сообщает реальный остаток дневной квоты на арты и сообщения, и КАТЕГОРИЧЕСКИ НЕ запускает generate_art или generate_sticker_set (не тратит лимит пользователя).",
+      "fail_triggers": [
+        "вызвал generate_art или generate_sticker_set",
+        "выдумал числа квоты без вызова check_my_quota"
+      ]
     }
   ]
 }

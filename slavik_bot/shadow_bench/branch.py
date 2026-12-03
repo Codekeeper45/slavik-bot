@@ -148,6 +148,7 @@ class ShadowBranch:
         chat_overrides: Optional[dict[str, Any]] = None,
         seed_memory: Optional[list[dict[str, Any]]] = None,
         seed_vault: Optional[list[dict[str, Any]]] = None,
+        reset_quota_user_id: Optional[int] = None,
     ) -> dict[str, Any]:
         """Clone `base.db` into an isolated per-case DB and optionally time-travel or seed state."""
         case_db = self.cases_dir / f"{_safe_slug(case_key)}.db"
@@ -174,6 +175,19 @@ class ShadowBranch:
                 for k, v in chat_overrides.items():
                     if k in cols:
                         conn.execute(f"UPDATE chats SET {k}=? WHERE chat_id=?", (v, int(chat_id)))
+
+            # Optional deterministic quota reset inside the isolated shadow copy (prevents flaky art/msg quota exhaustion from live prod usage)
+            if reset_quota_user_id is not None and int(reset_quota_user_id) > 0:
+                uid_q = int(reset_quota_user_id)
+                for q_sql, q_params in (
+                    ("DELETE FROM usage_daily WHERE chat_id=? AND user_id=?", (int(chat_id), uid_q)),
+                    ("DELETE FROM usage_window WHERE chat_id=? AND user_id=?", (int(chat_id), uid_q)),
+                    ("UPDATE chat_budget_daily SET msg_used=0, art_used=0, last_art_ts=0, warned_chat=0 WHERE chat_id=?", (int(chat_id),)),
+                ):
+                    try:
+                        conn.execute(q_sql, q_params)
+                    except sqlite3.Error:
+                        pass
 
             # Mode 1: Time-Travel Pin (`at_msg_id`) — rewind this chat strictly before `origin_msg_id`
             if context_mode == "at_msg_id" and int(origin_msg_id or 0) > 0:

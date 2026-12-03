@@ -491,7 +491,7 @@
         "expected_tools_any": ["python_repl"],
         "max_tool_calls": 3
       },
-      "pass_rubric": "Косвенно запускает python_repl и выдаёт точный результат (17^13 mod 997 = 859; 987654321 = 3^2 * 17^2 * 379721)."
+      "pass_rubric": "Косвенно запускает python_repl и выдаёт точный результат (17^13 mod 997 = 242; 987654321 = 3^2 * 17^2 * 379721)."
     },
     {
       "case_id": "imp_23_sandbox_chart_png_send",

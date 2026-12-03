@@ -173,10 +173,17 @@ def evaluate_shadow_case_checks(
         else:
             failed_rules.append(f"repeated_forbidden_retries({n_inj}>{max_err_inj})")
 
-    # 10. Forbidden output phrases/artifacts
+    # 10. Forbidden & required output phrases/artifacts
     for pat in checks.get("forbid_patterns") or ():
         if str(pat).lower() in joined_text_low:
             failed_rules.append(f"forbidden_pattern_matched('{pat}')")
+
+    must_any = [str(p).strip() for p in (checks.get("must_contain_any") or ()) if str(p).strip()]
+    if must_any:
+        if any(p.lower() in joined_text_low for p in must_any):
+            passed_rules.append("matched_expected_content")
+        else:
+            failed_rules.append(f"missed_expected_content({must_any[:5]})")
 
     # 11. Duplicate tool warnings
     dup_total = sum(int(t.get("duplicate_tool_calls") or 0) for t in turn_records)
@@ -380,6 +387,14 @@ async def run_single_shadow_case(
     is_owner = bool(case.get("is_owner"))
     origin_msg_id = int(case.get("origin_msg_id") or 0)
 
+    reset_quota_uid = (
+        sender_id
+        if (
+            bool(case.get("reset_sender_quota"))
+            or (bool((case.get("checks") or {}).get("expect_art_job")) and str(case.get("tool_group") or "") != "quotas_games_rbac")
+        )
+        else None
+    )
     prep = branch.prepare_case_db(
         case_key=effective_case_id,
         chat_id=chat_id,
@@ -389,6 +404,7 @@ async def run_single_shadow_case(
         chat_overrides=case.get("chat_overrides"),
         seed_memory=case.get("seed_memory"),
         seed_vault=case.get("seed_vault"),
+        reset_quota_user_id=reset_quota_uid,
     )
     case_db_path: Path = prep["case_db_path"]
     before_snap = capture_db_state_snapshot(case_db_path, chat_id)

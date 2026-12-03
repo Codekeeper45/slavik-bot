@@ -34,6 +34,7 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-2.5-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
     "gemini-2.5-pro": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
     "gpt-6.2-sol": {"in": 1.75, "cached_in": 0.44, "out": 14.00},
+    "gpt-6.1-terra": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
     "gpt-5.6-sol": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
     "gpt-6-luna": {"in": 0.25, "cached_in": 0.06, "out": 2.00},
     # Image generation models (per_image in USD)
