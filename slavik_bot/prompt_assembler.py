@@ -172,15 +172,18 @@ def assemble_chat_messages(
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
-        mdesc = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()[:320]
+        raw_md = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()
+        md_cap = 950 if raw_md.startswith("Сгенерированный ") else 360
+        mdesc = raw_md[:md_cap]
+        mid_tag = f"[#{m['msg_id']}] " if (m.get("msg_id") and raw_md.startswith("Сгенерированный ")) else ""
         if txt and mdesc:
-            return f"{txt} [{mtype or 'медиа'}: {mdesc}]"
+            return f"{mid_tag}{txt} [{mtype or 'медиа'}: {mdesc}]"
         if txt:
             return txt
         if mdesc:
-            return f"[отправил {mtype or 'медиа'}: {mdesc}]"
+            return f"{mid_tag}[отправил {mtype or 'медиа'}: {mdesc}]"
         if mtype:
-            return f"[отправил {mtype}]"
+            return f"{mid_tag}[отправил {mtype}]"
         return ""
 
     # Group tail chronologically into alternating user / assistant turns with exact original msg_id provenance

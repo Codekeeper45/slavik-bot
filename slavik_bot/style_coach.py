@@ -65,12 +65,15 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "2. Тон и градус: дерзость, сухой сарказм, ехидство или лёгкая токсичность строго под градус момента "
     "(если просят сделать файл, график, поиск или код — не мешай работе, просто задай живую дерзкую подачу результата без канцелярских извинений).\n"
     "3. 2 коротких живых примера формулировок/заходов (по 1 фразе) в голосе Славика — без ИИ-клише, "
-    "без морализаторства и без «отличный вопрос / полностью согласен».\n"
+    "без морализаторства и без «отличный вопрос / полностью согласен». Если момент идеально просит эмодзи-реакцию "
+    "(🤡/🔥/🤣/🗿/🤨/👀) или меткий стикер/мем — коротко подскажи и это.\n"
     "Пиши строго по-русски, сверхкомпактно (до 320 символов), без вступлений и мета-комментариев."
 )
 
 
 def _compact_recent_dialogue(recent_msgs: Sequence[dict[str, Any]], max_items: int = 12) -> str:
+    from .tool_domains.batch_helpers import format_reactions_inline
+
     lines: list[str] = []
     for r in list(recent_msgs or [])[-max_items:]:
         who = "Славик (я)" if r.get("is_bot") else str(r.get("sender_name") or "Участник")[:36]
@@ -82,8 +85,10 @@ def _compact_recent_dialogue(recent_msgs: Sequence[dict[str, Any]], max_items: i
             txt = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc'))[:110]}]"
         elif not txt and r.get("media_type"):
             txt = f"[{r.get('media_type')}]"
-        if txt:
-            lines.append(f"{tag}{who}: {txt[:200]}")
+        rx_s = format_reactions_inline(r.get("reactions_json") or r.get("reactions"))
+        rx_tail = f" [реакции: {rx_s[:65]}]" if rx_s else ""
+        if txt or rx_tail:
+            lines.append(f"{tag}{who}: {txt[:200]}{rx_tail}")
     return "\n".join(lines) if lines else "(история пуста)"
 
 
