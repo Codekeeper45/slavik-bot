@@ -24,6 +24,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
+from telethon import utils as tl_utils
+from telethon.errors import FloodWaitError
 from telethon.tl.functions.messages import GetStickerSetRequest
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
@@ -243,6 +245,84 @@ def format_poll_media_desc(snap: dict[str, Any]) -> str:
     return f"{kind}: «{snap.get('question', '')}»" + (f" [{opts_s}]" if opts_s else "")
 
 
+def extract_poll_update_snapshot(
+    upd: Any,
+    *,
+    prev: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Extract normalized poll update fields from Telethon `UpdateMessagePoll` for `db.upsert_chat_poll`."""
+    pid = str(getattr(upd, "poll_id", "") or "")
+    if not pid:
+        return None
+    poll = getattr(upd, "poll", None)
+    results = getattr(upd, "results", None)
+    if poll is None and results is None:
+        return None
+    q_txt = _clean_one_line(_tl_text(getattr(poll, "question", "")), 240) if poll is not None else ""
+    is_quiz = bool(getattr(poll, "quiz", False)) if poll is not None else bool((prev or {}).get("is_quiz"))
+    closed = bool(getattr(poll, "closed", False)) if poll is not None else bool((prev or {}).get("closed"))
+    res_by_opt: dict[bytes, tuple[int, bool]] = {}
+    total_voters = (
+        int(getattr(results, "total_voters", 0) or 0)
+        if results is not None
+        else int((prev or {}).get("total_voters") or 0)
+    )
+    if results is not None:
+        for rv in (getattr(results, "results", None) or []):
+            ob = bytes(getattr(rv, "option", b"") or b"")
+            res_by_opt[ob] = (int(getattr(rv, "voters", 0) or 0), bool(getattr(rv, "correct", False)))
+
+    opts: Optional[list[dict[str, Any]]] = None
+    if poll is not None:
+        opts = []
+        for ans in (getattr(poll, "answers", None) or [])[:12]:
+            ob = bytes(getattr(ans, "option", b"") or b"")
+            cnt, corr = res_by_opt.get(ob, (0, False))
+            opts.append({
+                "text": _clean_one_line(_tl_text(getattr(ans, "text", "")), 100),
+                "option_b64": base64.b64encode(ob).decode("ascii"),
+                "voters": cnt,
+                "correct": corr,
+            })
+    elif results is not None:
+        prev_opts = list((prev or {}).get("options") or [])
+        if prev_opts:
+            opts = []
+            for po in prev_opts:
+                ob_s = str(po.get("option_b64") or "")
+                try:
+                    ob_raw = base64.b64decode(ob_s) if ob_s else b""
+                except Exception:
+                    ob_raw = b""
+                if ob_raw in res_by_opt:
+                    cnt, corr = res_by_opt[ob_raw]
+                elif total_voters == 0 or res_by_opt:
+                    # Telegram omits zero-voter options in PollResults.results (including after retracting all votes)
+                    cnt, corr = 0, bool(po.get("correct"))
+                else:
+                    cnt, corr = int(po.get("voters") or 0), bool(po.get("correct"))
+                opts.append({"text": po.get("text", ""), "option_b64": ob_s, "voters": cnt, "correct": corr})
+        elif res_by_opt:
+            opts = [
+                {
+                    "text": "",
+                    "option_b64": base64.b64encode(ob).decode("ascii"),
+                    "voters": cnt,
+                    "correct": corr,
+                }
+                for ob, (cnt, corr) in res_by_opt.items()
+            ]
+
+    return {
+        "poll_id": pid,
+        "question": q_txt,
+        "is_quiz": is_quiz,
+        "closed": closed,
+        "total_voters": total_voters,
+        "options": opts,
+    }
+
+
 class ContextEnrichmentEngine:
     """Cohesive manager for all 10 Telegram-native context enrichments."""
 
@@ -256,6 +336,9 @@ class ContextEnrichmentEngine:
         self._stickerset_cache: dict[str, tuple[str, str]] = {}  # key -> (short_name, title)
         self._profile_sem = asyncio.Semaphore(2)
         self._profile_inflight: set[int] = set()
+        self._profile_fail_until: dict[int, float] = {}
+        self._avatar_fail_until: dict[int, float] = {}
+        self._flood_until: float = 0.0
         self._bg_tasks: set[asyncio.Task] = set()
 
     def _spawn(self, coro) -> None:
@@ -402,7 +485,8 @@ class ContextEnrichmentEngine:
             return []
         key = (int(chat_id), int(thread_id or 0))
         now = time.monotonic()
-        if not force and (now - self._pin_sync_ts.get(key, 0.0)) < PIN_TTL_SEC:
+        last = self._pin_sync_ts.get(key)
+        if not force and last is not None and (now - last) < PIN_TTL_SEC:
             return []
         self._pin_sync_ts[key] = now
         try:
@@ -441,6 +525,7 @@ class ContextEnrichmentEngine:
             await self.db.replace_chat_pins(int(chat_id), int(thread_id or 0), pins)
             return pins
         except Exception as e:
+            self._pin_sync_ts[key] = now - PIN_TTL_SEC + 120.0
             log.debug("refresh_chat_pins skipped chat=%s: %s", chat_id, e)
             return []
 
@@ -449,7 +534,8 @@ class ContextEnrichmentEngine:
         if not client or int(chat_id) >= 0:
             return 0
         now = time.monotonic()
-        if not force and (now - self._admin_sync_ts.get(int(chat_id), 0.0)) < ADMIN_TTL_SEC:
+        last = self._admin_sync_ts.get(int(chat_id))
+        if not force and last is not None and (now - last) < ADMIN_TTL_SEC:
             return 0
         self._admin_sync_ts[int(chat_id)] = now
         updated = 0
@@ -458,6 +544,7 @@ class ContextEnrichmentEngine:
                 client.get_participants(int(chat_id), filter=ChannelParticipantsAdmins(), limit=50),
                 timeout=4.0,
             )
+            admin_entries: list[tuple[int, str, str]] = []
             for u in (admins or []):
                 uid = int(getattr(u, "id", 0) or 0)
                 if uid <= 0 or getattr(u, "bot", False):
@@ -465,9 +552,15 @@ class ContextEnrichmentEngine:
                 part = getattr(u, "participant", None)
                 role = "creator" if isinstance(part, ChannelParticipantCreator) else ("admin" if isinstance(part, ChannelParticipantAdmin) else "admin")
                 rank = _clean_one_line(getattr(part, "rank", "") or "", 56)
-                await self.db.touch_chat_member_activity(int(chat_id), uid, role=role, custom_title=rank)
-                updated += 1
+                admin_entries.append((uid, role, rank))
+            if hasattr(self.db, "sync_chat_admins"):
+                updated = await self.db.sync_chat_admins(int(chat_id), admin_entries)
+            else:
+                for uid, role, rank in admin_entries:
+                    await self.db.touch_chat_member_activity(int(chat_id), uid, role=role, custom_title=rank)
+                    updated += 1
         except Exception as e:
+            self._admin_sync_ts[int(chat_id)] = now - ADMIN_TTL_SEC + 120.0
             log.debug("refresh_chat_admins skipped chat=%s: %s", chat_id, e)
         return updated
 
@@ -510,13 +603,21 @@ class ContextEnrichmentEngine:
         try:
             prev = await self.db.get_user_context_profile(user_id) or {}
             now = time.time()
+            now_m = time.monotonic()
+            if now_m < self._flood_until:
+                return
             cur_photo = getattr(sender_entity, "photo", None) if sender_entity is not None else None
             cur_pid = str(getattr(cur_photo, "photo_id", "") or "") if cur_photo is not None else ""
             prev_pid = str(prev.get("photo_id") or "")
             stale = (now - float(prev.get("profile_synced_at") or 0.0)) >= PROFILE_TTL_SEC
             photo_changed = bool(cur_pid and cur_pid != prev_pid)
+            photo_removed = bool(sender_entity is not None and not cur_pid and prev_pid)
             need_avatar_vis = bool(cur_pid and (photo_changed or not str(prev.get("avatar_desc") or "").strip()))
-            if not stale and not photo_changed and not need_avatar_vis:
+            prof_backed_off = now_m < self._profile_fail_until.get(user_id, 0.0)
+            av_backed_off = now_m < self._avatar_fail_until.get(user_id, 0.0)
+            want_prof_rpc = bool((stale or not prev) and not prof_backed_off)
+            want_av_rpc = bool(need_avatar_vis and not av_backed_off)
+            if not want_prof_rpc and not want_av_rpc and not photo_removed:
                 return
 
             async with self._profile_sem:
@@ -524,19 +625,25 @@ class ContextEnrichmentEngine:
                 if ent is None:
                     try:
                         ent = await asyncio.wait_for(client.get_entity(user_id), timeout=3.0)
+                    except FloodWaitError as fw:
+                        self._flood_until = max(self._flood_until, time.monotonic() + float(getattr(fw, "seconds", 30) or 30) + 5.0)
+                        return
                     except Exception:
+                        self._profile_fail_until[user_id] = time.monotonic() + 1800.0
                         ent = None
                 if ent is None or getattr(ent, "bot", False):
                     return
                 if not cur_pid:
                     cur_pid = str(getattr(getattr(ent, "photo", None), "photo_id", "") or "")
                     photo_changed = bool(cur_pid and cur_pid != prev_pid)
+                    photo_removed = bool(not cur_pid and prev_pid)
                     need_avatar_vis = bool(cur_pid and (photo_changed or not str(prev.get("avatar_desc") or "").strip()))
+                    want_av_rpc = bool(need_avatar_vis and time.monotonic() >= self._avatar_fail_until.get(user_id, 0.0))
 
                 bio: Optional[str] = None
                 birthday: Optional[str] = None
                 personal_ch: Optional[str] = None
-                if stale or not prev:
+                if want_prof_rpc:
                     try:
                         fu = await asyncio.wait_for(client(GetFullUserRequest(ent)), timeout=4.0)
                         fuser = getattr(fu, "full_user", None)
@@ -564,13 +671,21 @@ class ContextEnrichmentEngine:
                             personal_ch = pc_label
                         else:
                             personal_ch = ""
+                        self._profile_fail_until.pop(user_id, None)
+                    except FloodWaitError as fw:
+                        self._flood_until = max(self._flood_until, time.monotonic() + float(getattr(fw, "seconds", 30) or 30) + 5.0)
+                        self._profile_fail_until[user_id] = time.monotonic() + 1800.0
                     except Exception as fe:
+                        self._profile_fail_until[user_id] = time.monotonic() + 1800.0
                         log.debug("GetFullUserRequest skipped uid=%s: %s", user_id, fe)
 
                 av_desc: Optional[str] = None
-                if not cur_pid and prev_pid:
+                eff_photo_id: Optional[str] = cur_pid
+                if photo_removed:
                     av_desc = ""
-                elif need_avatar_vis and self.llm is not None:
+                    eff_photo_id = ""
+                    self._avatar_fail_until.pop(user_id, None)
+                elif want_av_rpc and self.llm is not None:
                     try:
                         raw_av = await asyncio.wait_for(client.download_profile_photo(ent, file=bytes), timeout=5.0)
                         if raw_av and len(raw_av) <= 6_000_000:
@@ -587,8 +702,26 @@ class ContextEnrichmentEngine:
                             )
                             if vd and vd.strip():
                                 av_desc = _clean_one_line(vd, 220)
+                                self._avatar_fail_until.pop(user_id, None)
+                            else:
+                                self._avatar_fail_until[user_id] = time.monotonic() + 1800.0
+                        else:
+                            # Private/unavailable or >6MB avatar — back off for 30m instead of burning RPCs every msg
+                            self._avatar_fail_until[user_id] = time.monotonic() + 1800.0
+                    except FloodWaitError as fw:
+                        self._flood_until = max(self._flood_until, time.monotonic() + float(getattr(fw, "seconds", 30) or 30) + 5.0)
+                        self._avatar_fail_until[user_id] = time.monotonic() + 1800.0
                     except Exception as ave:
+                        self._avatar_fail_until[user_id] = time.monotonic() + 1800.0
                         log.debug("Participant avatar vision skipped uid=%s: %s", user_id, ave)
+                    # Do NOT advance photo_id/avatar_changed_at if Vision failed on a new avatar (prevents locking stale desc!)
+                    if photo_changed and av_desc is None:
+                        eff_photo_id = None
+                elif photo_changed:
+                    eff_photo_id = None
+
+                if bio is None and av_desc is None and not photo_removed:
+                    return
 
                 dn = display_name or f"{getattr(ent, 'first_name', '') or ''} {getattr(ent, 'last_name', '') or ''}".strip()
                 un = username or str(getattr(ent, "username", "") or "")
@@ -599,7 +732,7 @@ class ContextEnrichmentEngine:
                     bio=bio,
                     birthday=birthday,
                     personal_channel=personal_ch,
-                    photo_id=cur_pid,
+                    photo_id=eff_photo_id,
                     avatar_desc=av_desc,
                     mark_synced=(bio is not None),
                 )
@@ -614,53 +747,27 @@ class ContextEnrichmentEngine:
         if not pid:
             return
         poll = getattr(upd, "poll", None)
-        results = getattr(upd, "results", None)
         prev = await self.db.get_chat_poll_by_id(pid)
         if not prev and poll is None:
             return
         cid = int((prev or {}).get("chat_id") or 0)
+        mid = int((prev or {}).get("msg_id") or 0)
+        if cid == 0 and getattr(upd, "peer", None) is not None:
+            try:
+                cid = int(tl_utils.get_peer_id(upd.peer))
+            except Exception:
+                cid = 0
+        if mid == 0:
+            mid = int(getattr(upd, "msg_id", 0) or 0)
         if cid == 0:
             return
-        q_txt = _clean_one_line(_tl_text(getattr(poll, "question", "")), 240) if poll is not None else ""
-        is_quiz = bool(getattr(poll, "quiz", False)) if poll is not None else bool((prev or {}).get("is_quiz"))
-        closed = bool(getattr(poll, "closed", False)) if poll is not None else bool((prev or {}).get("closed"))
-        res_by_opt: dict[bytes, tuple[int, bool]] = {}
-        total_voters = int(getattr(results, "total_voters", 0) or 0) if results is not None else int((prev or {}).get("total_voters") or 0)
-        if results is not None:
-            for rv in (getattr(results, "results", None) or []):
-                ob = bytes(getattr(rv, "option", b"") or b"")
-                res_by_opt[ob] = (int(getattr(rv, "voters", 0) or 0), bool(getattr(rv, "correct", False)))
-        opts: Optional[list[dict[str, Any]]] = None
-        if poll is not None:
-            opts = []
-            for ans in (getattr(poll, "answers", None) or [])[:12]:
-                ob = bytes(getattr(ans, "option", b"") or b"")
-                cnt, corr = res_by_opt.get(ob, (0, False))
-                opts.append({
-                    "text": _clean_one_line(_tl_text(getattr(ans, "text", "")), 100),
-                    "option_b64": base64.b64encode(ob).decode("ascii"),
-                    "voters": cnt,
-                    "correct": corr,
-                })
-        elif res_by_opt:
-            prev_opts = list((prev or {}).get("options") or [])
-            opts = []
-            for po in prev_opts:
-                ob_s = str(po.get("option_b64") or "")
-                try:
-                    ob_raw = base64.b64decode(ob_s) if ob_s else b""
-                except Exception:
-                    ob_raw = b""
-                cnt, corr = res_by_opt.get(ob_raw, (int(po.get("voters") or 0), bool(po.get("correct"))))
-                opts.append({"text": po.get("text", ""), "option_b64": ob_s, "voters": cnt, "correct": corr})
+        snap = extract_poll_update_snapshot(upd, prev=prev)
+        if not snap:
+            return
         await self.db.upsert_chat_poll(
-            poll_id=pid,
             chat_id=cid,
-            question=q_txt,
-            is_quiz=is_quiz,
-            closed=closed,
-            total_voters=total_voters,
-            options=opts,
+            msg_id=mid,
+            **snap,
         )
 
     async def handle_poll_vote_update(self, upd: Any) -> None:
@@ -764,9 +871,11 @@ class ContextEnrichmentEngine:
 
         if allow_bg_refresh and client is not None and not is_dm and cid < 0:
             now_m = time.monotonic()
-            if (now_m - self._pin_sync_ts.get((cid, tid), 0.0)) >= PIN_TTL_SEC:
+            last_pin = self._pin_sync_ts.get((cid, tid))
+            if last_pin is None or (now_m - last_pin) >= PIN_TTL_SEC:
                 self._spawn(self.refresh_chat_pins(client, cid, tid))
-            if (now_m - self._admin_sync_ts.get(cid, 0.0)) >= ADMIN_TTL_SEC:
+            last_adm = self._admin_sync_ts.get(cid)
+            if last_adm is None or (now_m - last_adm) >= ADMIN_TTL_SEC:
                 self._spawn(self.refresh_chat_admins(client, cid))
 
         pins, profiles, roles, polls, edits, calls = await asyncio.gather(

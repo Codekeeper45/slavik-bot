@@ -45,10 +45,50 @@ NSFW_BLOCKLIST_PATTERNS = [
     r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|sexually\s+explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
     r"\b(порно\w*|гол(?:ая|ый|ые|ых|ую|ым|ой)\b|обнаж[её]н\w*|эротик\w*|секс(?:уальн\w*|а|ом|е)?\b|хента\w*|фетиш\w*|интимн\w*|раздет\w*|генитал\w*|сиськ\w*|(?:половой|мужской|голый)\s+член\w*|пизд\w*|расчлен\w*)",
 ]
-SAFE_ART_SUFFIX = (
-    " Style guidelines: clean, expressive, safe-for-work illustration suitable for a public group chat. "
-    "Strictly NO nudity, NO sexualized poses, NO suggestive clothing, NO fetish content, NO gore."
+
+
+class ImageModelSafetyRefusal(ValueError):
+    """Raised when the upstream image-generation model itself blocks a request via its built-in safety filter."""
+
+
+_UPSTREAM_IMG_SAFETY_RE = re.compile(
+    r"(?:IMAGE_SAFETY|PROHIBITED_CONTENT|BLOCKED_REASON|SAFETY_BLOCK|"
+    r"content_policy_violation|moderation_blocked|safety\s+system|safety\s+filter|"
+    r"violates?\s+(?:our\s+)?(?:content|usage|safety)\s+polic|rejected\s+as\s+a\s+result\s+of\s+our\s+safety)",
+    re.I,
 )
+
+
+def _detect_image_safety_refusal(
+    *,
+    status_code: int = 200,
+    body_text: str = "",
+    payload: Optional[dict[str, Any]] = None,
+) -> str:
+    """Inspect upstream image-model HTTP/JSON response and return safety refusal reason if model blocked it."""
+    if isinstance(payload, dict):
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            code_s = str(err_obj.get("code") or err_obj.get("type") or "")
+            msg_s = str(err_obj.get("message") or "")
+            comb = f"{code_s} {msg_s}".strip()
+            if _UPSTREAM_IMG_SAFETY_RE.search(comb):
+                return comb[:200]
+        for ch in (payload.get("choices") or []):
+            if not isinstance(ch, dict):
+                continue
+            fr = str(ch.get("finish_reason") or "").strip()
+            if fr and _UPSTREAM_IMG_SAFETY_RE.search(fr):
+                return f"finish_reason={fr}"
+            msg = ch.get("message") or {}
+            if not (msg.get("images") or []):
+                ct = msg.get("content")
+                ct_txt = ct if isinstance(ct, str) else ""
+                if ct_txt and (_UPSTREAM_IMG_SAFETY_RE.search(ct_txt) or is_policy_refusal(ct_txt)):
+                    return ct_txt.strip()[:200]
+    if status_code in (400, 403, 422, 451) and body_text and _UPSTREAM_IMG_SAFETY_RE.search(body_text):
+        return body_text.strip()[:200]
+    return ""
 
 
 CHAT_FALLBACK_BUDGET_SEC = 150.0
@@ -1724,7 +1764,7 @@ class LLMClient:
 
         if ref_images and "gemini" in mdl:
             content: list[dict[str, Any]] = [{"type": "text", "text": safe_prompt}]
-            for raw_bytes, mime in ref_images[:4]:
+            for raw_bytes, mime in ref_images[:6]:
                 b64 = base64.b64encode(raw_bytes).decode("ascii")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
             body = {"model": mdl, "messages": [{"role": "user", "content": content}], "modalities": ["image", "text"]}
@@ -1735,8 +1775,12 @@ class LLMClient:
                     json=body,
                     timeout=httpx.Timeout(180.0, connect=15.0),
                 )
-                if r.is_success:
+                rj: Optional[dict[str, Any]] = None
+                try:
                     rj = r.json()
+                except Exception:
+                    rj = None
+                if r.is_success and isinstance(rj, dict):
                     parsed = await self._extract_chat_image(rj)
                     if parsed:
                         iu = rj.get("usage") or {}
@@ -1750,13 +1794,30 @@ class LLMClient:
                             ok=True,
                         )
                         return parsed
+                ref_reason = _detect_image_safety_refusal(
+                    status_code=r.status_code, body_text=(r.text or "")[:600], payload=rj
+                )
+                if ref_reason:
+                    log.warning("Image model %s safety refusal (with %d refs): %s", mdl, min(6, len(ref_images)), ref_reason)
+                    self._dispatch_usage(
+                        subsystem="art",
+                        model=mdl,
+                        latency_ms=int((time.monotonic() - t0_img) * 1000),
+                        ok=False,
+                        error="image_model_safety_refusal",
+                    )
+                    raise ImageModelSafetyRefusal(f"Модель генерации ({mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
+                if not r.is_success:
+                    log.warning("Gemini ref image gen HTTP %s on %s: %s", r.status_code, mdl, (r.text or "")[:240])
+            except ImageModelSafetyRefusal:
+                raise
             except Exception as e:
                 log.warning("Gemini ref image gen failed on %s: %s", mdl, e)
 
         if ref_images and "gpt-image" in mdl:
             try:
                 files = []
-                for idx, (raw_bytes, mime) in enumerate(ref_images[:4]):
+                for idx, (raw_bytes, mime) in enumerate(ref_images[:6]):
                     ext = "png" if "png" in mime else "jpg"
                     files.append(("image[]", (f"ref_{idx}.{ext}", raw_bytes, mime)))
                 hdr_auth = {"Authorization": f"Bearer {self.settings.cliproxy_api_key}"} if self.settings.cliproxy_api_key else {}
@@ -1767,8 +1828,13 @@ class LLMClient:
                     files=files,
                     timeout=httpx.Timeout(180.0, connect=15.0),
                 )
-                if r_ed.is_success:
-                    out = await self._extract_images_api(r_ed.json())
+                r_ed_j: Optional[dict[str, Any]] = None
+                try:
+                    r_ed_j = r_ed.json()
+                except Exception:
+                    r_ed_j = None
+                if r_ed.is_success and isinstance(r_ed_j, dict):
+                    out = await self._extract_images_api(r_ed_j)
                     if out:
                         self._dispatch_usage(
                             subsystem="art",
@@ -1778,6 +1844,23 @@ class LLMClient:
                             ok=True,
                         )
                         return out
+                ref_reason = _detect_image_safety_refusal(
+                    status_code=r_ed.status_code, body_text=(r_ed.text or "")[:600], payload=r_ed_j
+                )
+                if ref_reason:
+                    log.warning("Image model %s /images/edits safety refusal: %s", mdl, ref_reason)
+                    self._dispatch_usage(
+                        subsystem="art",
+                        model=mdl,
+                        latency_ms=int((time.monotonic() - t0_img) * 1000),
+                        ok=False,
+                        error="image_model_safety_refusal",
+                    )
+                    raise ImageModelSafetyRefusal(f"Модель генерации ({mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
+                if not r_ed.is_success:
+                    log.warning("/images/edits HTTP %s on %s: %s", r_ed.status_code, mdl, (r_ed.text or "")[:240])
+            except ImageModelSafetyRefusal:
+                raise
             except Exception as e:
                 log.warning("/images/edits failed on %s, enriching prompt via vision: %s", mdl, e)
 
@@ -1795,6 +1878,7 @@ class LLMClient:
             if ref_descs:
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
+        last_safety_reason = ""
         for imdl in [mdl] + [m for m in ("gpt-image-2.6", "gpt-image-2", "gpt-image-1.5") if m != mdl]:
             try:
                 r2 = await self._http.post(
@@ -1803,8 +1887,13 @@ class LLMClient:
                     json={"model": imdl, "prompt": safe_prompt, "n": 1},
                     timeout=httpx.Timeout(180.0, connect=15.0),
                 )
-                if r2.is_success:
-                    out = await self._extract_images_api(r2.json())
+                r2_j: Optional[dict[str, Any]] = None
+                try:
+                    r2_j = r2.json()
+                except Exception:
+                    r2_j = None
+                if r2.is_success and isinstance(r2_j, dict):
+                    out = await self._extract_images_api(r2_j)
                     if out:
                         self._dispatch_usage(
                             subsystem="art",
@@ -1814,10 +1903,39 @@ class LLMClient:
                             ok=True,
                         )
                         return out
+                ref_reason = _detect_image_safety_refusal(
+                    status_code=r2.status_code, body_text=(r2.text or "")[:600], payload=r2_j
+                )
+                if ref_reason:
+                    last_safety_reason = ref_reason
+                    log.warning("Image model %s /images/generations safety refusal: %s", imdl, ref_reason)
+                    if imdl == mdl:
+                        self._dispatch_usage(
+                            subsystem="art",
+                            model=imdl,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=False,
+                            error="image_model_safety_refusal",
+                        )
+                        raise ImageModelSafetyRefusal(f"Модель генерации ({imdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
+                    continue
+                if not r2.is_success:
+                    log.warning("Image gen HTTP %s via %s: %s", r2.status_code, imdl, (r2.text or "")[:240])
+            except ImageModelSafetyRefusal:
+                raise
             except Exception as e:
                 log.warning("Image gen via %s failed: %s", imdl, e)
                 continue
 
+        if last_safety_reason:
+            self._dispatch_usage(
+                subsystem="art",
+                model=mdl,
+                latency_ms=int((time.monotonic() - t0_img) * 1000),
+                ok=False,
+                error="image_model_safety_refusal",
+            )
+            raise ImageModelSafetyRefusal(f"Модель генерации отклонила запрос своим фильтром безопасности ({last_safety_reason[:120]})")
         self._dispatch_usage(
             subsystem="art",
             model=mdl,
@@ -1925,6 +2043,7 @@ class LLMClient:
         pace: str = "",
         accent: str = "",
         speakers: Optional[list[dict[str, str]]] = None,
+        meta_out: Optional[dict[str, str]] = None,
     ) -> bytes:
         from .fish_voice import is_fish_voice_id
 
@@ -1992,8 +2111,12 @@ class LLMClient:
                 if not r.content or len(r.content) < 64:
                     raise RuntimeError(f"Fish Audio returned empty/too-short body ({len(r.content or b'')} bytes)")
                 if r.content[:4] == b"OggS":
+                    if isinstance(meta_out, dict):
+                        meta_out.update({"provider": "fish", "model": fish_model, "voice": vc or "default"})
                     log.info("Fish Audio TTS OK: model=%s voice=%s bytes=%d (native opus)", fish_model, vc or "default", len(r.content))
                     return r.content
+                if isinstance(meta_out, dict):
+                    meta_out.update({"provider": "fish", "model": fish_model, "voice": vc or "default"})
                 raw_audio = r.content
                 ext = "ogg"
             except Exception as e:
@@ -2012,6 +2135,8 @@ class LLMClient:
                     accent=accent,
                     speakers=speakers,
                 )
+                if isinstance(meta_out, dict):
+                    meta_out.update({"provider": "gemini", "model": str(mdl or "gemini-tts"), "voice": str(v_lbl or vc or "Puck")})
                 log.info("Gemini TTS OK: model=%s voice=%s bytes=%d", mdl, v_lbl, len(ogg))
                 return ogg
             except Exception as e:
@@ -2031,6 +2156,8 @@ class LLMClient:
                 r.raise_for_status()
                 if not r.content or len(r.content) < 64:
                     raise RuntimeError("Grok TTS returned empty audio")
+                if isinstance(meta_out, dict):
+                    meta_out.update({"provider": "grok", "model": "grok-voice-tts-1.0", "voice": vc or "leo"})
                 raw_audio = r.content
                 ext = "mp3"
             except Exception as e:
@@ -2045,6 +2172,8 @@ class LLMClient:
                     voice=resolve_gemini_voice(vc or "Puck")["name"],
                     style=eff_style, scene=scene, pace=pace, accent=accent, speakers=speakers,
                 )
+                if isinstance(meta_out, dict):
+                    meta_out.update({"provider": "gemini", "model": str(mdl or "gemini-tts"), "voice": str(v_lbl or "Puck"), "fallback": "1"})
                 log.info("%s->Gemini TTS fallback OK: model=%s voice=%s", prov, mdl, v_lbl)
                 return ogg
             except Exception as ge:
@@ -2078,6 +2207,8 @@ class LLMClient:
                     if len(buf) > 400:
                         raw_audio = bytes(buf)
                         ext = "mp3"
+                        if isinstance(meta_out, dict):
+                            meta_out.update({"provider": "edge", "model": "edge-tts", "voice": ev, "fallback": "1" if prov != "edge" else "0"})
                         break
                 except Exception as ee:
                     last_err = ee

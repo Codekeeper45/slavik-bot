@@ -541,7 +541,10 @@ class SandboxBridgeMixin:
             return {"ok": True, "sent_msg_id": sent_id, "pack_url": pack_url}
 
         if method == "react":
-            return {"ok": True, "result": await self._do_react(int(args.get("msg_id") or c.msg_id), str(args.get("emoji") or "👍"))}
+            _r_rem = bool(args.get("remove", False))
+            _r_em = "" if _r_rem else str(args.get("emoji") or "👍")
+            _r_out = await self._do_react(int(args.get("msg_id") or c.msg_id), _r_em, remove=_r_rem)
+            return {"ok": not str(_r_out).startswith(("Ошибка", "ОТКАЗ")), "result": _r_out}
 
         if method == "delete_my_message":
             mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None

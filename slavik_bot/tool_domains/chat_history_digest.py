@@ -1,0 +1,371 @@
+"""Chat digest & Decision-1 semantic ant-search extracted from `chat_history.py` to keep domain modules well below 2,000 lines."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import datetime
+from typing import Any, Optional
+
+from ..memory import name_match_score
+from ..telemetry import emit_event
+from ._shared import TZ_LOCAL, _sanitize_llm_msg_ids
+
+log = logging.getLogger("slavik.tools")
+
+
+async def run_chat_digest(
+    executor: Any,
+    period: str = "recent",
+    limit: int = 120,
+    *,
+    date_from: str = "",
+    date_to: str = "",
+    focus: str = "",
+    topic_ids: Any = None,
+) -> str:
+    start_dt, end_dt, _ = executor._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+    rows, label = await executor._fetch_tg_history(period=period, date_from=date_from, date_to=date_to, limit=limit, topic_ids=topic_ids)
+    if not rows:
+        db_rows = await executor.ctx.db.get_recent_messages(executor.ctx.chat_id, limit=min(250, int(limit or 120)))
+        if start_dt is not None or end_dt is not None:
+            s_ts = start_dt.timestamp() if start_dt else 0.0
+            e_ts = end_dt.timestamp() if end_dt else float("inf")
+            rows = [r for r in db_rows if s_ts <= float(r.get("ts") or 0) < e_ts]
+        else:
+            rows = db_rows
+        if not rows:
+            return f"За период «{label}» в этом чате сообщений не найдено."
+
+    formatted: list[str] = []
+    for r in rows:
+        tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+        who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
+        tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
+        txt = (r.get("text") or "").replace("\n", " ").strip()
+        mk = r.get("media_kind") or r.get("media_type") or ""
+        md = (r.get("media_desc") or "").replace("\n", " ").strip()[:220]
+        if md:
+            m_tag = f" [{mk or 'медиа'}: {md}]"
+        else:
+            m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
+        if txt or m_tag:
+            formatted.append(f"[#{r['msg_id']} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip())
+
+    if not formatted:
+        return f"За период «{label}» нет текстовых сообщений."
+
+    joined_all = "\n".join(formatted)
+    if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
+        return f"Реальная история чата из Telegram ({label}, всего {len(formatted)} сообщ.):\n" + joined_all
+
+    chunks: list[str] = []
+    cur_buf: list[str] = []
+    cur_len = 0
+    chunk_char_cap = 8000 if focus.strip() else 16000
+    for line in formatted:
+        if cur_len + len(line) > chunk_char_cap and cur_buf:
+            chunks.append("\n".join(cur_buf))
+            cur_buf = []
+            cur_len = 0
+        cur_buf.append(line)
+        cur_len += len(line) + 1
+    if cur_buf:
+        chunks.append("\n".join(cur_buf))
+
+    use_chunks = chunks[:6]
+    scout_note = ""
+    if focus.strip() and len(chunks) > 3:
+        try:
+            scored, smeta = await executor.ctx.llm.score_chat_chunks(
+                chunks, focus.strip(), model="gemini-decision-1", fallback_models=await executor._search_fallback_models()
+            )
+            picked = [idx for idx, prob in scored if prob >= 0.25][:5] or [idx for idx, _ in scored[:3]]
+            picked.sort()
+            use_chunks = [chunks[i] for i in picked]
+            scout_note = f" (отбор по фокусу «{focus.strip()}» через {smeta['model']}: {len(use_chunks)}/{len(chunks)} кусков)"
+        except Exception as e:
+            log.warning("Digest focus scout fallback: %s", e)
+
+    aux_mdl = executor.ctx.chat.get("aux_model_override") or await executor.ctx.db.get_setting(
+        "aux_model", executor.ctx.settings.default_aux_model
+    )
+    n_ch = len(use_chunks)
+
+    async def _summarize_chunk(idx_c: int, ch_txt: str) -> str:
+        focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
+        chunk_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", ch_txt)}
+        p_prompt = (
+            f"Сделай подробную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}».{focus_clause}\n"
+            "Укажи: ключевые темы/события по хронологии, кто участвовал (точные имена), мемы, споры, арты, договорённости, интересные цитаты и #msg_id. "
+            "Используй ТОЛЬКО реальные #msg_id из лога ниже — НИКОГДА не выдумывай и не угадывай номера сообщений! Ничего не выдумывай, опирайся строго на лог.\n\n"
+            + ch_txt
+        )
+        try:
+            res = await executor.ctx.llm.chat_complete(
+                [{"role": "user", "content": p_prompt}],
+                model=aux_mdl,
+                temperature=0.15,
+                reasoning_effort="none",
+                max_tokens=900,
+                session_key="chat_digest",
+            )
+            body = (res.get("content") or "").strip()
+            if body:
+                body, dropped_ids = _sanitize_llm_msg_ids(body, chunk_valid_ids)
+                if dropped_ids:
+                    emit_event(
+                        "aux_hallucinated_msg_ids",
+                        chat_id=executor.ctx.chat_id,
+                        turn_id=executor.ctx.turn_id,
+                        ok=False,
+                        data={"tool": "get_chat_digest", "chunk": idx_c, "dropped_ids": dropped_ids[:12]},
+                    )
+                return f"--- Часть {idx_c}/{n_ch} ---\n" + body
+        except Exception as e:
+            log.warning("Digest chunk %d/%d failed: %s", idx_c, n_ch, e)
+        lines_ch = ch_txt.splitlines()
+        snippet = "\n".join(lines_ch[:15] + (["..."] + lines_ch[-15:] if len(lines_ch) > 30 else lines_ch[15:]))
+        return f"--- Часть {idx_c}/{n_ch} (фрагмент) ---\n" + snippet
+
+    partials = list(await asyncio.gather(*(_summarize_chunk(i, ch) for i, ch in enumerate(use_chunks, 1))))
+    first_tm = rows[0].get("date_local") or ""
+    last_tm = rows[-1].get("date_local") or ""
+    return (
+        f"Полная сводка реальной истории чата из Telegram за «{label}»{scout_note} "
+        f"(прочитано {len(formatted)} сообщений, с {first_tm} по {last_tm}):\n\n"
+        + "\n\n".join(partials)
+    )
+
+
+async def run_chat_ant_search(
+    executor: Any,
+    query: str,
+    limit: int = 600,
+    period: str = "recent",
+    *,
+    date_from: str = "",
+    date_to: str = "",
+    sender: str = "",
+    topic_ids: Any = None,
+) -> str:
+    """Gemini Decision 1 Scout + deep extractor over up to 1500 real Telegram messages + all-time server & vector candidates!"""
+    lim = max(50, min(1500, int(limit or 600)))
+    start_dt, end_dt, _ = executor._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+    rows, label = await executor._fetch_tg_history(
+        period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True, topic_ids=topic_ids
+    )
+    if not rows:
+        db_rows = await executor.ctx.db.get_recent_messages(executor.ctx.chat_id, limit=min(250, lim))
+        if start_dt is not None or end_dt is not None:
+            s_ts = start_dt.timestamp() if start_dt else 0.0
+            e_ts = end_dt.timestamp() if end_dt else float("inf")
+            rows = [r for r in db_rows if s_ts <= float(r.get("ts") or 0) < e_ts]
+        else:
+            rows = db_rows
+
+    if period in ("", "recent") and not date_from and not date_to and (query or "").strip():
+        existing_ids = {int(r["msg_id"]) for r in rows}
+        extra_rows: list[dict[str, Any]] = []
+        kw_toks = [
+            t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", query)
+            if t.lower() not in ("когда", "какие", "какой", "какая", "сколько", "можно", "чтобы", "очень", "просто", "вообще", "здесь", "были", "было", "этом", "чате", "истории", "найди", "поищи", "скажи")
+        ][:3]
+        if kw_toks:
+            try:
+                srv_hits = await executor._do_chat_search(
+                    queries=kw_toks, sender=sender, limit=40, max_return=40,
+                )
+                for sh in srv_hits:
+                    mid = int(sh["msg_id"])
+                    if mid not in existing_ids:
+                        existing_ids.add(mid)
+                        extra_rows.append({
+                            "msg_id": mid,
+                            "ts": float(sh.get("ts") or 0),
+                            "date_local": sh.get("date_local") or "",
+                            "sender_id": int(sh.get("sender_id") or 0),
+                            "sender_name": sh.get("sender") or "",
+                            "sender_username": sh.get("username") or "",
+                            "text": sh.get("text") or "",
+                            "media_type": sh.get("media_type") or "",
+                            "media_desc": sh.get("media_desc") or "",
+                            "is_bot": False,
+                        })
+            except Exception as e:
+                log.debug("ant_search all-time server blend skipped: %s", e)
+        if executor.ctx.vec_mem is not None:
+            try:
+                vres = await executor.ctx.vec_mem.hybrid_search(executor.ctx.chat_id, query, kinds=["msg"], limit=15)
+                for vh in (vres.get("hits") or []):
+                    mid = int(vh.get("ref_id") or 0)
+                    if mid and mid not in existing_ids:
+                        existing_ids.add(mid)
+                        extra_rows.append({
+                            "msg_id": mid,
+                            "ts": float(vh.get("ts") or 0),
+                            "date_local": vh.get("date_local") or "",
+                            "sender_id": 0,
+                            "sender_name": vh.get("author") or "",
+                            "sender_username": "",
+                            "text": vh.get("text") or "",
+                            "media_type": "",
+                            "media_desc": "",
+                            "is_bot": False,
+                        })
+            except Exception as e:
+                log.debug("ant_search vector blend skipped: %s", e)
+        if extra_rows:
+            rows = sorted(extra_rows + rows, key=lambda x: int(x["msg_id"]))
+            label = f"{label} + {len(extra_rows)} давних кандидатов из всей истории"
+
+    if sender.strip() and rows:
+        uid_f: Optional[int] = None
+        try:
+            uid_f, _, _ = await executor._resolve_user(sender.strip())
+        except Exception:
+            uid_f = None
+        rows = [
+            r for r in rows
+            if (uid_f and int(r.get("sender_id") or 0) == uid_f)
+            or name_match_score(sender.strip(), r.get("sender_name") or "", r.get("sender_username") or "") >= 0.72
+        ]
+
+    if not rows:
+        return f"За период «{label}»{f' от {sender}' if sender.strip() else ''} доступных сообщений не найдено."
+
+    formatted: list[str] = []
+    for r in rows:
+        tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+        who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
+        txt = (r.get("text") or "").replace("\n", " ").strip()
+        mk = r.get("media_kind") or r.get("media_type") or ""
+        md = (r.get("media_desc") or "").replace("\n", " ").strip()[:220]
+        if md:
+            m_tag = f" [{mk or 'медиа'}: {md}]"
+        else:
+            m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
+        if txt or m_tag:
+            formatted.append(f"[#{r['msg_id']} {tm}] {who}:{m_tag} {txt[:280]}".strip())
+
+    if not formatted:
+        return f"За период «{label}» текстовых сообщений не найдено."
+
+    win_size = 25
+    step = 22
+    chunks: list[str] = []
+    for i in range(0, len(formatted), step):
+        seg = formatted[i : i + win_size]
+        if seg:
+            chunks.append("\n".join(seg))
+        if i + win_size >= len(formatted):
+            break
+
+    selected_blocks: list[str] = []
+    scout_header = ""
+    try:
+        scored, smeta = await executor.ctx.llm.score_chat_chunks(
+            chunks, query, model="gemini-decision-1", fallback_models=await executor._search_fallback_models()
+        )
+        try:
+            await executor.ctx.db.log_audit(
+                chat_id=executor.ctx.chat_id,
+                user_id=executor.ctx.sender_id,
+                kind="decision_scout",
+                model=smeta["model"],
+                prompt_tokens=smeta["input_tokens"],
+                completion_tokens=0,
+                latency_ms=smeta["latency_ms"],
+                summary=f"q={query[:60]!r} period={label} chunks={len(chunks)} top_p={smeta['top_prob']}",
+            )
+        except Exception:
+            pass
+
+        picked_indices = [idx for idx, prob in scored if prob >= 0.28][:5]
+        if not picked_indices and scored and scored[0][1] >= 0.14:
+            picked_indices = [idx for idx, _ in scored[:3]]
+
+        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", query.lower())]
+        if q_toks and len(picked_indices) < 6:
+            for ci, ctxt in enumerate(chunks):
+                if ci in picked_indices:
+                    continue
+                clow = ctxt.lower()
+                if any(tk in clow for tk in q_toks):
+                    picked_indices.append(ci)
+                    if len(picked_indices) >= 6:
+                        break
+
+        if not picked_indices:
+            return (
+                f"Разведчик {smeta['model']} просканировал {len(formatted)} сообщений за «{label}» "
+                f"({len(chunks)} окон, макс. релевантность {smeta['top_prob']:.2f}) — по запросу «{query}» ничего не найдено."
+            )
+
+        prob_by_idx = dict(scored)
+        picked_indices.sort()
+        for ci in picked_indices:
+            selected_blocks.append(f"=== Релевантный фрагмент #{ci+1} (вероятность {prob_by_idx.get(ci, 0.0):.2f}) ===\n{chunks[ci]}")
+        scout_header = (
+            f"Разведчик {smeta['model']} проверил {len(formatted)} сообщений ({len(chunks)} окон за {smeta['latency_ms']} мс) "
+            f"за «{label}» и отобрал {len(picked_indices)} лучших фрагментов (макс. p={smeta['top_prob']:.2f}):\n\n"
+        )
+    except Exception as e:
+        log.warning("Gemini Decision 1 scout fallback to aux_model: %s", e)
+        buf_lines = formatted[-180:]
+        selected_blocks = ["\n".join(buf_lines)]
+        scout_header = f"Поиск по {len(buf_lines)} сообщениям за «{label}»:\n\n"
+
+    aux_mdl = executor.ctx.chat.get("aux_model_override") or await executor.ctx.db.get_setting(
+        "aux_model", executor.ctx.settings.default_aux_model
+    )
+    blocks_payload = "\n\n".join(selected_blocks)[:34000]
+    ant_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", blocks_payload)}
+    prompt = (
+        f"Перед тобой отобранные фрагменты реального Telegram-чата за «{label}».\n"
+        f"Задача: найди и точно выпиши ВСЕ релевантные сообщения по запросу: «{query}».\n"
+        "Для каждого пункта укажи: [#msg_id YYYY-MM-DD HH:MM], точного автора и точную суть/цитату (до 12 пунктов, строго по фактам из текста). "
+        "Используй ТОЛЬКО реальные #msg_id из фрагментов ниже — НИКОГДА не выдумывай номера сообщений! "
+        "Если в фрагментах реально нет ответа на запрос — честно напиши «Ничего не найдено».\n\n"
+        + blocks_payload
+    )
+    from ..llm import is_policy_refusal
+    fb_chain = [aux_mdl]
+    for fm in await executor._search_fallback_models():
+        if fm not in fb_chain:
+            fb_chain.append(fm)
+    ext_txt = ""
+    last_ext_err: Optional[Exception] = None
+    for ext_m in fb_chain:
+        try:
+            res = await executor.ctx.llm.chat_complete(
+                [{"role": "user", "content": prompt}],
+                model=ext_m,
+                temperature=0.1,
+                reasoning_effort="none",
+                max_tokens=850,
+                session_key="ant_search",
+                allow_fallback=False,
+            )
+            cand_txt = (res.get("content") or "").strip()
+            if cand_txt and not is_policy_refusal(cand_txt, is_error=False):
+                ext_txt = cand_txt
+                break
+            log.warning("ant_search extractor %s refused/empty, trying next fallback", ext_m)
+        except Exception as e_ext:
+            last_ext_err = e_ext
+            log.warning("ant_search extractor %s failed (%s), trying next fallback", ext_m, str(e_ext)[:140])
+    if not ext_txt:
+        if last_ext_err is not None:
+            return scout_header + "Поиск по этим фрагментам отклонён фильтром моделей (включая основную) — значит не судьба."
+        return scout_header + "Ничего не найдено"
+    ext_txt, dropped_ant = _sanitize_llm_msg_ids(ext_txt, ant_valid_ids)
+    if dropped_ant:
+        emit_event(
+            "aux_hallucinated_msg_ids",
+            chat_id=executor.ctx.chat_id,
+            turn_id=executor.ctx.turn_id,
+            ok=False,
+            data={"tool": "chat_ant_search", "dropped_ids": dropped_ant[:12]},
+        )
+    return scout_header + ext_txt

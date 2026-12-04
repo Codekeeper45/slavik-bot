@@ -28,7 +28,7 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
-from .llm import LLMClient, is_nsfw_prompt, is_unsafe_web_query_or_url
+from .llm import ImageModelSafetyRefusal, LLMClient
 from .telemetry import emit_event, get_bot_version
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
@@ -55,12 +55,10 @@ def _user_facing_error(e: BaseException) -> str:
     """Short, leak-free, natural Russian reason for a public chat (no raw safety tags / URLs / stack details)."""
     msg = str(e) or ""
     low = msg.lower()
-    if isinstance(e, ValueError) and ("nsfw" in low or "заблок" in low or "фильтр" in low):
-        if "nsfw" in low:
-            return "чат публичный, фильтр такое не пропустит"
-        if "hate_extremism" in low:
-            return "фильтр перестраховался на этом варианте — переформулируй чуть мягче или скинь референс"
-        return "фильтр безопасности завернул генерацию — попробуй описать сцену чуть мягче"
+    if isinstance(e, ImageModelSafetyRefusal):
+        return "модель генерации сама отклонила запрос своим фильтром безопасности — попробуй переформулировать чуть мягче"
+    if isinstance(e, ValueError) and ("заблок" in low or "фильтр" in low):
+        return "фильтр безопасности отклонил этот вариант — попробуй переформулировать чуть мягче"
     if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)):
         return "генератор не ответил вовремя"
     if isinstance(e, httpx.HTTPError):
@@ -1564,31 +1562,9 @@ class ArtPipeline:
 
             has_explicit_visual_refs = bool(ref_images)
 
-            # 2. Sender avatar (trust agent + Prompt Master structured decision — no regex override!)
+            # 2 & 3. Resolve participant list BEFORE stamping sender avatar so 2+ character scenes stamp ALL avatars consistently!
             from .tool_domains.batch_helpers import stamp_avatar_reference_banner
             _want_sender_av = bool(include_sender_avatar or plan.get("include_sender_avatar"))
-            _stamp_avatars = bool(edit_mode or (len(participant_names or []) + (1 if _want_sender_av else 0)) >= 2)
-            if _want_sender_av and len(ref_images) < 6:
-                av = await self._fetch_avatar(client, job.user_id)
-                if av:
-                    _sender_un = ""
-                    try:
-                        _u_ent = await client.get_entity(job.user_id) if client else None
-                        _sender_un = str(getattr(_u_ent, "username", "") or "")
-                    except Exception:
-                        _sender_un = ""
-                    if _stamp_avatars:
-                        _lbl_s = f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name
-                        av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_s)
-                    ref_images.append(av)
-                    _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
-                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}{_hdr_note}")
-                    ref_sources.append(f"аватар {job.user_name}")
-                    ref_entries.append({"kind": "avatar", "name": job.user_name, "username": _sender_un})
-                    seen_uids.add(job.user_id)
-
-            # 3. Mentioned chat participants' avatars (trust explicit participant_names + Prompt Master;
-            # only exclude bot from unrequested auto-scan!)
             me_uid = 0
             try:
                 me_o = await client.get_me() if client else None
@@ -1603,8 +1579,26 @@ class ArtPipeline:
                     if nm_a not in all_pnames:
                         all_pnames.append(nm_a)
 
-            if len(all_pnames) >= 2:
-                _stamp_avatars = True
+            _stamp_avatars = bool(edit_mode or (len(all_pnames) + (1 if _want_sender_av else 0)) >= 2)
+
+            if _want_sender_av and len(ref_images) < 6:
+                av = await self._fetch_avatar(client, job.user_id)
+                if av:
+                    _sender_un = ""
+                    try:
+                        _u_ent = await client.get_entity(job.user_id) if client else None
+                        _sender_un = str(getattr(_u_ent, "username", "") or "")
+                    except Exception:
+                        _sender_un = ""
+                    if _stamp_avatars:
+                        _lbl_s = f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name
+                        av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_s, orig_mime=av[1])
+                    ref_images.append(av)
+                    _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
+                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}{_hdr_note}")
+                    ref_sources.append(f"аватар {job.user_name}")
+                    ref_entries.append({"kind": "avatar", "name": job.user_name, "username": _sender_un})
+                    seen_uids.add(job.user_id)
 
             for pname in all_pnames[:6]:
                 if len(ref_images) >= 6:
@@ -1616,7 +1610,7 @@ class ArtPipeline:
                     if av:
                         if _stamp_avatars:
                             _lbl_p = f"{name_r} (@{uname_r})" if uname_r else name_r
-                            av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_p)
+                            av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_p, orig_mime=av[1])
                         ref_images.append(av)
                         _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
                         ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r}{_hdr_note} — preserve their recognizable appearance/face/character style from this avatar!")
@@ -2200,7 +2194,7 @@ class ArtPipeline:
                     break
                 it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
                 if it and it.get("file_path") and Path(it["file_path"]).is_file():
-                    rb = Path(it["file_path"]).read_bytes()
+                    rb = await asyncio.to_thread(Path(it["file_path"]).read_bytes)
                     sn = _sniff_image_mime(rb)
                     if sn:
                         ref_images.append((rb, sn))
