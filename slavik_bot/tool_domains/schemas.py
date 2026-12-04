@@ -261,14 +261,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "КОГДА: поставить эмодзи-реакцию на #message_id (или используй быстрый тег [react: 🔥] / [react #id: 🤡] прямо в ответе).",
+            "description": "КОГДА: поставить (emoji) или снять (remove=true) свою эмодзи-реакцию на #message_id. Быстрый тег в ответе: [react: 🔥] / [react #id: 🤡] / [react #id: remove].",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
                     "emoji": {"type": "string"},
+                    "remove": {"type": "boolean"},
                 },
-                "required": ["message_id", "emoji"],
+                "required": ["message_id"],
             },
         },
     },

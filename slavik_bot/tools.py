@@ -635,15 +635,28 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         if existing and existing.get("scope") != scope and not self.ctx.is_owner:
             raise PermissionError(f"Запись '{slug}' принадлежит другой области памяти — выбери другой slug")
 
-    async def _do_react(self, msg_id: int, emoji: str) -> str:
-        from .tool_domains.batch_helpers import normalize_tg_reaction_emoji
+    async def _do_react(self, msg_id: int, emoji: str = "", *, remove: bool = False) -> str:
+        from .tool_domains.batch_helpers import is_reaction_remove_token, normalize_tg_reaction_emoji
 
         c = self.ctx
         if not c.chat.get("allow_reactions", 1):
             return "Реакции выключены в этом чате."
         self._consume_rpc_budget("react", non_owner_max=4, owner_max=8)
-        em = normalize_tg_reaction_emoji((emoji or "👍").strip()[:8] or "👍")
         mid = int(msg_id or c.msg_id)
+        if remove or is_reaction_remove_token(emoji):
+            await c.sender.run_action_safe(
+                c.chat_id,
+                lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[])),
+                remember_own=False,
+            )
+            if c.db is not None and hasattr(c.db, "remove_bot_reaction"):
+                try:
+                    await c.db.remove_bot_reaction(chat_id=c.chat_id, msg_id=mid)
+                except Exception:
+                    pass
+            emit_event("reaction_removed", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={})
+            return f"Своя реакция с сообщения #{mid} снята."
+        em = normalize_tg_reaction_emoji((emoji or "👍").strip()[:8] or "👍")
         try:
             await c.sender.run_action_safe(
                 c.chat_id,

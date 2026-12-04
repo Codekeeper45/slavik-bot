@@ -594,6 +594,14 @@ def normalize_tg_reaction_emoji(raw_emoji: str) -> str:
     return "🔥"
 
 
+_REACTION_REMOVE_TOKENS = frozenset({"", "remove", "none", "clear", "unreact", "delete", "убрать", "снять", "удали", "удалить", "-"})
+
+
+def is_reaction_remove_token(val: str) -> bool:
+    """Return True when a reaction token explicitly requests removing Slavik's own reaction."""
+    return (val or "").strip().lower() in _REACTION_REMOVE_TOKENS
+
+
 _INLINE_REACT_RE = re.compile(
     r"\[\s*react(?:\s+#?(\d+))?\s*:\s*([^\[\]\r\n]{1,14}?)\s*\]",
     flags=re.I,
@@ -601,7 +609,10 @@ _INLINE_REACT_RE = re.compile(
 
 
 def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[tuple[int, str]]]:
-    """Strip inline `[react: 🔥]` / `[react #123: 🤡]` tags from LLM reply and return `(clean_text, [(msg_id, emoji)])`."""
+    """Strip inline `[react: 🔥]` / `[react #123: 🤡]` / `[react #123: remove]` tags from LLM reply.
+
+    Returns `(clean_text, [(msg_id, emoji_or_empty_for_remove)])`.
+    """
     if not text or "react" not in text.lower():
         return text or "", []
     found: list[tuple[int, str]] = []
@@ -611,10 +622,9 @@ def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[
         raw_id = m.group(1)
         raw_em = (m.group(2) or "").strip()
         mid = int(raw_id) if (raw_id and raw_id.isdigit() and int(raw_id) > 0) else int(default_msg_id or 0)
-        # Take first token / grapheme cluster
-        em_tok = raw_em.split()[0][:8] if raw_em.split() else ""
+        em_tok = raw_em.split()[0][:10] if raw_em.split() else ""
         if mid > 0 and em_tok:
-            norm_em = normalize_tg_reaction_emoji(em_tok)
+            norm_em = "" if is_reaction_remove_token(em_tok) else normalize_tg_reaction_emoji(em_tok)
             if (mid, norm_em) not in seen and len(found) < 2:
                 seen.add((mid, norm_em))
                 found.append((mid, norm_em))
