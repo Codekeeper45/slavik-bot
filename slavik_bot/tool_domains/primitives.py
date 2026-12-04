@@ -925,6 +925,14 @@ async def exec_telegram_poll(
     mid = int(getattr(sent, "id", 0) or 0)
     if mid:
         ctx.sent_msg_ids_in_turn.append(mid)
+    if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
+        try:
+            from ..context_enrichment import extract_poll_snapshot
+            psnap = extract_poll_snapshot(sent, int(ctx.chat_id), int(getattr(ctx, "thread_id", 0) or 0))
+            if psnap:
+                await ctx.db.upsert_chat_poll(**psnap)
+        except Exception:
+            pass
     ctx.sent_media_in_turn = True
     kind_lbl = "викторина" if is_quiz else "опрос"
     return f"Нативный {kind_lbl} отправлен в чат (#{mid}): «{q}» ({len(opts)} вариантов)."

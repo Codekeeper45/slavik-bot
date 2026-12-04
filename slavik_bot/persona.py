@@ -341,6 +341,7 @@ def build_dynamic_context_block(
     recent_reactions: Optional[list[dict[str, Any]]] = None,
     matched_stickers: Optional[list[dict[str, Any]]] = None,
     sticker_packs_summary: str = "",
+    enrichment_bundle: Optional[dict[str, Any]] = None,
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached."""
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M (UTC+5)")
@@ -509,6 +510,15 @@ def build_dynamic_context_block(
                 "\n### ЖИВЫЕ РЕАКЦИИ В ЧАТЕ (кто какие реакции поставил на твои сообщения и на сообщения других участников)\n"
                 + "\n".join(rx_lines)
             )
+    if enrichment_bundle:
+        from .context_enrichment import render_enrichment_blocks
+        parts.extend(
+            render_enrichment_blocks(
+                enrichment_bundle,
+                owner_id=owner_id,
+                sender_id=sender_id,
+            )
+        )
     if sandbox_status and sandbox_status.strip():
         parts.append(
             "\n### СРЕДА ПЕСОЧНИЦЫ (python_repl — реальные квоты и текущий статус твоего контейнера; "

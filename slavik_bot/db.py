@@ -557,6 +557,86 @@ CREATE TABLE IF NOT EXISTS message_reactions (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_reactions_chat_msg ON message_reactions(chat_id, msg_id);
 CREATE INDEX IF NOT EXISTS idx_msg_reactions_chat_ts ON message_reactions(chat_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS chat_pins (
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    msg_id INTEGER NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT '',
+    pinned_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, thread_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_pins_chat ON chat_pins(chat_id, thread_id, msg_id DESC);
+
+CREATE TABLE IF NOT EXISTS user_context_profiles (
+    user_id INTEGER PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    birthday TEXT NOT NULL DEFAULT '',
+    personal_channel TEXT NOT NULL DEFAULT '',
+    photo_id TEXT NOT NULL DEFAULT '',
+    prev_photo_id TEXT NOT NULL DEFAULT '',
+    avatar_desc TEXT NOT NULL DEFAULT '',
+    avatar_changed_at REAL NOT NULL DEFAULT 0,
+    profile_synced_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS chat_member_roles (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    custom_title TEXT NOT NULL DEFAULT '',
+    last_seen_ts REAL NOT NULL DEFAULT 0,
+    prev_seen_ts REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_member_roles_chat ON chat_member_roles(chat_id, role);
+
+CREATE TABLE IF NOT EXISTS chat_polls (
+    poll_id TEXT PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    question TEXT NOT NULL DEFAULT '',
+    is_quiz INTEGER NOT NULL DEFAULT 0,
+    closed INTEGER NOT NULL DEFAULT 0,
+    total_voters INTEGER NOT NULL DEFAULT 0,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    voters_json TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_chat_polls_chat_ts ON chat_polls(chat_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS message_edits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    sender_id INTEGER NOT NULL DEFAULT 0,
+    sender_name TEXT NOT NULL DEFAULT '',
+    old_text TEXT NOT NULL DEFAULT '',
+    new_text TEXT NOT NULL DEFAULT '',
+    edited_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_msg_edits_chat_ts ON message_edits(chat_id, edited_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_group_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    event_kind TEXT NOT NULL DEFAULT '',
+    actor_name TEXT NOT NULL DEFAULT '',
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_group_calls_chat_ts ON chat_group_calls(chat_id, ts DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -4475,3 +4555,413 @@ class Database:
             scored.append((sc, r))
         scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
         return [r for _, r in scored[: max(1, min(40, int(limit or 16)))]]
+
+    # ---- v9.7.0 Context Enrichment Storage (10 Sources) ----
+    async def replace_chat_pins(self, chat_id: int, thread_id: int, pins: Sequence[dict[str, Any]]) -> None:
+        cid, tid = int(chat_id), int(thread_id or 0)
+        now = time.time()
+        async with self._write_lock:
+            await self.conn.execute("DELETE FROM chat_pins WHERE chat_id = ? AND thread_id = ?", (cid, tid))
+            for p in list(pins or ())[:10]:
+                mid = int(p.get("msg_id") or 0)
+                if mid <= 0:
+                    continue
+                await self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO chat_pins(chat_id, thread_id, msg_id, sender_name, text, media_type, pinned_at, updated_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid, tid, mid,
+                        str(p.get("sender_name") or "")[:48],
+                        str(p.get("text") or "")[:500],
+                        str(p.get("media_type") or "")[:32],
+                        float(p.get("pinned_at") or now),
+                        now,
+                    ),
+                )
+            await self.conn.commit()
+
+    async def list_chat_pins(self, chat_id: int, thread_id: int = 0, limit: int = 4) -> list[dict[str, Any]]:
+        cid, tid = int(chat_id), int(thread_id or 0)
+        lim = max(1, min(10, int(limit or 4)))
+        if tid > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM chat_pins WHERE chat_id = ? AND thread_id IN (?, 0) ORDER BY CASE WHEN thread_id = ? THEN 0 ELSE 1 END, msg_id DESC LIMIT ?",
+                (cid, tid, tid, lim),
+            )
+        else:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM chat_pins WHERE chat_id = ? AND thread_id = 0 ORDER BY msg_id DESC LIMIT ?",
+                (cid, lim),
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_user_context_profile(self, user_id: int) -> Optional[dict[str, Any]]:
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return None
+        cur = await self.ro_conn.execute("SELECT * FROM user_context_profiles WHERE user_id = ?", (uid,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_user_context_profiles(self, user_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        uids = [int(u) for u in user_ids if int(u or 0) > 0][:20]
+        if not uids:
+            return {}
+        ph = ",".join("?" for _ in uids)
+        cur = await self.ro_conn.execute(f"SELECT * FROM user_context_profiles WHERE user_id IN ({ph})", uids)
+        return {int(r["user_id"]): dict(r) for r in await cur.fetchall()}
+
+    async def upsert_user_context_profile(
+        self,
+        *,
+        user_id: int,
+        display_name: str = "",
+        username: str = "",
+        bio: Optional[str] = None,
+        birthday: Optional[str] = None,
+        personal_channel: Optional[str] = None,
+        photo_id: Optional[str] = None,
+        avatar_desc: Optional[str] = None,
+        mark_synced: bool = False,
+    ) -> dict[str, Any]:
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return {}
+        now = time.time()
+        async with self._write_lock:
+            cur = await self.conn.execute("SELECT * FROM user_context_profiles WHERE user_id = ?", (uid,))
+            prev = dict(await cur.fetchone() or {})
+            old_pid = str(prev.get("photo_id") or "")
+            new_pid = old_pid if photo_id is None else str(photo_id or "")
+            prev_pid = str(prev.get("prev_photo_id") or "")
+            av_chg = float(prev.get("avatar_changed_at") or 0.0)
+            if photo_id is not None and old_pid and new_pid and new_pid != old_pid:
+                prev_pid = old_pid
+                av_chg = now
+            row_vals = {
+                "user_id": uid,
+                "display_name": (display_name or str(prev.get("display_name") or ""))[:64],
+                "username": (username.lstrip("@") if username else str(prev.get("username") or ""))[:48],
+                "bio": str(prev.get("bio") or "") if bio is None else str(bio)[:220],
+                "birthday": str(prev.get("birthday") or "") if birthday is None else str(birthday)[:24],
+                "personal_channel": str(prev.get("personal_channel") or "") if personal_channel is None else str(personal_channel)[:100],
+                "photo_id": new_pid[:64],
+                "prev_photo_id": prev_pid[:64],
+                "avatar_desc": str(prev.get("avatar_desc") or "") if avatar_desc is None else str(avatar_desc)[:260],
+                "avatar_changed_at": av_chg,
+                "profile_synced_at": now if mark_synced else float(prev.get("profile_synced_at") or 0.0),
+                "updated_at": now,
+            }
+            await self.conn.execute(
+                """
+                INSERT INTO user_context_profiles(
+                    user_id, display_name, username, bio, birthday, personal_channel,
+                    photo_id, prev_photo_id, avatar_desc, avatar_changed_at, profile_synced_at, updated_at
+                ) VALUES(:user_id, :display_name, :username, :bio, :birthday, :personal_channel,
+                         :photo_id, :prev_photo_id, :avatar_desc, :avatar_changed_at, :profile_synced_at, :updated_at)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    username=excluded.username,
+                    bio=excluded.bio,
+                    birthday=excluded.birthday,
+                    personal_channel=excluded.personal_channel,
+                    photo_id=excluded.photo_id,
+                    prev_photo_id=excluded.prev_photo_id,
+                    avatar_desc=excluded.avatar_desc,
+                    avatar_changed_at=excluded.avatar_changed_at,
+                    profile_synced_at=excluded.profile_synced_at,
+                    updated_at=excluded.updated_at
+                """,
+                row_vals,
+            )
+            await self.conn.commit()
+            return row_vals
+
+    async def touch_chat_member_activity(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        role: Optional[str] = None,
+        custom_title: Optional[str] = None,
+        seen_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        cid, uid = int(chat_id), int(user_id or 0)
+        if uid <= 0:
+            return {}
+        now = float(seen_ts or time.time())
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM chat_member_roles WHERE chat_id = ? AND user_id = ?", (cid, uid)
+            )
+            prev = dict(await cur.fetchone() or {})
+            old_last = float(prev.get("last_seen_ts") or 0.0)
+            old_prev = float(prev.get("prev_seen_ts") or 0.0)
+            # Only advance prev_seen_ts when gap >= 2h so return-after-absence stays visible for the session
+            if seen_ts is not None:
+                if old_last > 0 and (now - old_last) >= 7200.0:
+                    new_prev = old_last
+                else:
+                    new_prev = old_prev
+                new_last = max(now, old_last)
+            else:
+                new_last = old_last
+                new_prev = old_prev
+            eff_role = str(prev.get("role") or "member") if role is None else str(role)[:24]
+            eff_title = str(prev.get("custom_title") or "") if custom_title is None else str(custom_title)[:64]
+            await self.conn.execute(
+                """
+                INSERT INTO chat_member_roles(chat_id, user_id, role, custom_title, last_seen_ts, prev_seen_ts, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    role=excluded.role,
+                    custom_title=excluded.custom_title,
+                    last_seen_ts=excluded.last_seen_ts,
+                    prev_seen_ts=excluded.prev_seen_ts,
+                    updated_at=excluded.updated_at
+                """,
+                (cid, uid, eff_role, eff_title, new_last, new_prev, time.time()),
+            )
+            await self.conn.commit()
+            return {"chat_id": cid, "user_id": uid, "role": eff_role, "custom_title": eff_title, "last_seen_ts": new_last, "prev_seen_ts": new_prev}
+
+    async def get_chat_member_roles(self, chat_id: int, user_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        uids = [int(u) for u in user_ids if int(u or 0) > 0][:20]
+        if not uids:
+            return {}
+        ph = ",".join("?" for _ in uids)
+        cur = await self.ro_conn.execute(
+            f"SELECT * FROM chat_member_roles WHERE chat_id = ? AND user_id IN ({ph})",
+            [int(chat_id), *uids],
+        )
+        return {int(r["user_id"]): dict(r) for r in await cur.fetchall()}
+
+    async def upsert_chat_poll(
+        self,
+        *,
+        poll_id: str,
+        chat_id: int,
+        msg_id: int = 0,
+        thread_id: int = 0,
+        question: str = "",
+        is_quiz: bool = False,
+        closed: bool = False,
+        total_voters: int = 0,
+        options: Optional[Sequence[dict[str, Any]]] = None,
+        voter_update: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        pid = str(poll_id or "").strip()
+        if not pid:
+            return {}
+        now = time.time()
+        async with self._write_lock:
+            cur = await self.conn.execute("SELECT * FROM chat_polls WHERE poll_id = ?", (pid,))
+            prev = dict(await cur.fetchone() or {})
+            eff_cid = int(chat_id or prev.get("chat_id") or 0)
+            if eff_cid == 0:
+                return {}
+            eff_mid = int(msg_id or prev.get("msg_id") or 0)
+            eff_tid = int(thread_id or prev.get("thread_id") or 0)
+            eff_q = (question or str(prev.get("question") or ""))[:260]
+            eff_quiz = 1 if (is_quiz or prev.get("is_quiz")) else 0
+            eff_closed = 1 if closed else int(prev.get("closed") or 0)
+            try:
+                prev_opts = json.loads(prev.get("options_json") or "[]")
+            except Exception:
+                prev_opts = []
+            if options is not None:
+                # Merge option text from previous record when UpdateMessagePoll sends results without poll text
+                text_by_b64 = {str(o.get("option_b64") or ""): str(o.get("text") or "") for o in prev_opts if isinstance(o, dict)}
+                merged_opts: list[dict[str, Any]] = []
+                for o in list(options)[:12]:
+                    ob = str(o.get("option_b64") or "")
+                    txt = str(o.get("text") or text_by_b64.get(ob) or "")[:120]
+                    merged_opts.append({
+                        "text": txt,
+                        "option_b64": ob,
+                        "voters": int(o.get("voters") or 0),
+                        "correct": bool(o.get("correct")),
+                    })
+                eff_opts = merged_opts
+            else:
+                eff_opts = prev_opts
+            try:
+                voters = json.loads(prev.get("voters_json") or "[]")
+                if not isinstance(voters, list):
+                    voters = []
+            except Exception:
+                voters = []
+            if isinstance(voter_update, dict) and int(voter_update.get("uid") or 0) > 0:
+                v_uid = int(voter_update["uid"])
+                voters = [v for v in voters if int(v.get("uid") or 0) != v_uid]
+                if voter_update.get("options"):
+                    voters.append({
+                        "uid": v_uid,
+                        "name": str(voter_update.get("name") or "")[:40],
+                        "options": [str(x)[:80] for x in voter_update["options"][:4]],
+                    })
+                voters = voters[-25:]
+            eff_tot = max(int(total_voters or 0), int(prev.get("total_voters") or 0) if options is None else 0, sum(int(o.get("voters") or 0) for o in eff_opts if not eff_quiz))
+            if options is not None and total_voters >= 0:
+                eff_tot = int(total_voters)
+            await self.conn.execute(
+                """
+                INSERT INTO chat_polls(poll_id, chat_id, msg_id, thread_id, question, is_quiz, closed, total_voters, options_json, voters_json, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(poll_id) DO UPDATE SET
+                    chat_id=excluded.chat_id,
+                    msg_id=CASE WHEN excluded.msg_id > 0 THEN excluded.msg_id ELSE chat_polls.msg_id END,
+                    question=CASE WHEN excluded.question != '' THEN excluded.question ELSE chat_polls.question END,
+                    is_quiz=MAX(chat_polls.is_quiz, excluded.is_quiz),
+                    closed=excluded.closed,
+                    total_voters=excluded.total_voters,
+                    options_json=excluded.options_json,
+                    voters_json=excluded.voters_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    pid, eff_cid, eff_mid, eff_tid, eff_q, eff_quiz, eff_closed, eff_tot,
+                    json.dumps(eff_opts, ensure_ascii=False)[:4000],
+                    json.dumps(voters, ensure_ascii=False)[:3000],
+                    now,
+                ),
+            )
+            await self.conn.commit()
+            return {"poll_id": pid, "chat_id": eff_cid, "msg_id": eff_mid, "question": eff_q, "options": eff_opts, "voters": voters, "total_voters": eff_tot, "closed": bool(eff_closed)}
+
+    async def get_chat_poll_by_id(self, poll_id: str) -> Optional[dict[str, Any]]:
+        cur = await self.ro_conn.execute("SELECT * FROM chat_polls WHERE poll_id = ?", (str(poll_id or ""),))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["options"] = json.loads(d.get("options_json") or "[]")
+        except Exception:
+            d["options"] = []
+        try:
+            d["voters"] = json.loads(d.get("voters_json") or "[]")
+        except Exception:
+            d["voters"] = []
+        return d
+
+    async def list_recent_chat_polls(self, chat_id: int, limit: int = 2, max_age_sec: float = 172800.0) -> list[dict[str, Any]]:
+        cutoff = time.time() - max_age_sec
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM chat_polls WHERE chat_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+            (int(chat_id), cutoff, max(1, min(6, int(limit or 2)))),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["options"] = json.loads(d.get("options_json") or "[]")
+            except Exception:
+                d["options"] = []
+            try:
+                d["voters"] = json.loads(d.get("voters_json") or "[]")
+            except Exception:
+                d["voters"] = []
+            out.append(d)
+        return out
+
+    async def record_message_edit(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        sender_id: int,
+        sender_name: str,
+        old_text: str,
+        new_text: str,
+    ) -> None:
+        ot = (old_text or "").strip()
+        nt = (new_text or "").strip()
+        if not ot or ot == nt:
+            return
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO message_edits(chat_id, msg_id, sender_id, sender_name, old_text, new_text, edited_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(chat_id), int(msg_id), int(sender_id or 0), str(sender_name or "")[:48], ot[:400], nt[:400], time.time()),
+            )
+            # Keep table bounded per chat (latest 60 edits)
+            await self.conn.execute(
+                """
+                DELETE FROM message_edits WHERE chat_id = ? AND id NOT IN (
+                    SELECT id FROM message_edits WHERE chat_id = ? ORDER BY id DESC LIMIT 60
+                )
+                """,
+                (int(chat_id), int(chat_id)),
+            )
+            await self.conn.commit()
+
+    async def list_recent_message_edits(self, chat_id: int, limit: int = 5, max_age_sec: float = 21600.0) -> list[dict[str, Any]]:
+        cutoff = time.time() - max_age_sec
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM message_edits WHERE chat_id = ? AND edited_at >= ? ORDER BY edited_at DESC LIMIT ?",
+            (int(chat_id), cutoff, max(1, min(10, int(limit or 5)))),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    async def record_group_call_event(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int = 0,
+        event_kind: str,
+        actor_name: str = "",
+        participants: Optional[Sequence[str]] = None,
+        duration_sec: int = 0,
+        title: str = "",
+        ts: Optional[float] = None,
+    ) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO chat_group_calls(chat_id, msg_id, event_kind, actor_name, participants_json, duration_sec, title, ts)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(chat_id),
+                    int(msg_id or 0),
+                    str(event_kind or "")[:24],
+                    str(actor_name or "")[:48],
+                    json.dumps([str(p)[:40] for p in (participants or [])[:12]], ensure_ascii=False),
+                    int(duration_sec or 0),
+                    str(title or "")[:120],
+                    float(ts or time.time()),
+                ),
+            )
+            await self.conn.execute(
+                """
+                DELETE FROM chat_group_calls WHERE chat_id = ? AND id NOT IN (
+                    SELECT id FROM chat_group_calls WHERE chat_id = ? ORDER BY id DESC LIMIT 25
+                )
+                """,
+                (int(chat_id), int(chat_id)),
+            )
+            await self.conn.commit()
+
+    async def list_recent_group_calls(self, chat_id: int, limit: int = 3, max_age_sec: float = 172800.0) -> list[dict[str, Any]]:
+        cutoff = time.time() - max_age_sec
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM chat_group_calls WHERE chat_id = ? AND ts >= ? ORDER BY ts DESC LIMIT ?",
+            (int(chat_id), cutoff, max(1, min(8, int(limit or 3)))),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["participants"] = json.loads(d.get("participants_json") or "[]")
+            except Exception:
+                d["participants"] = []
+            out.append(d)
+        out.reverse()
+        return out
