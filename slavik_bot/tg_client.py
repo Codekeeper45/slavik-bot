@@ -3428,11 +3428,10 @@ class SlavikUserbot:
         style_coach_block = ""
         style_coach_echo = ""
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+        _sc_extra_ctx = ""
 
-        # 1) Run fast Memory3 System 1 recall FIRST (~35ms) so GLM 5.3 Flash StyleCoach ALSO sees
-        #    user portraits, local jokes, open loops & active situations from Memory 3.0!
-        try:
-            s1_res = await self.memory_engine.recall_system1(
+        async def _run_s1_recall():
+            return await self.memory_engine.recall_system1(
                 chat_id=chat_id,
                 query=recall_query,
                 sender_id=sender_id,
@@ -3440,60 +3439,64 @@ class SlavikUserbot:
                 focused_user_ids=focused_uids,
                 owner_id=int(self.settings.owner_id or 0),
             )
-            if s1_res is not None:
+
+        async def _run_style_coach():
+            nonlocal _sc_extra_ctx
+            if not _sc_enabled or not hasattr(self.llm, "chat_complete"):
+                return style_coach_res
+            _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+            _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+            _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
+            _sc_extra_ctx = build_style_coach_context(
+                chat_custom_note=str(chat.get("custom_note") or ""),
+                self_profile=self_prof,
+                summary_row=summary_row,
+                matched_lore=lore_hits,
+                enrichment_bundle=enrichment_bundle,
+                recent_art_generations=recent_art_gens,
+                recent_reactions=recent_react_rows,
+                meme_hits=meme_hits,
+                owner_id=int(self.settings.owner_id or 0),
+                sender_id=sender_id,
+                reply_to_msg_id=reply_to_id,
+                include_profiles=False,
+            )
+            return await generate_style_coach_hint(
+                self.llm,
+                chat_id=chat_id,
+                chat_title=str(chat.get("title") or chat_id),
+                sender_name=sender_name,
+                trigger_text=trigger_text,
+                recent_msgs=recent,
+                model=_sc_mdl,
+                intensity=_sc_int,
+                custom_prompt=_sc_prm,
+                trigger_kind=trigger_kind,
+                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                allow_reactions=bool(chat.get("allow_reactions", 1)),
+                is_owner=eff_is_owner,
+                reply_preview=reply_block[:400] if reply_block else "",
+                extra_context=_sc_extra_ctx,
+                timeout=12.0,
+            )
+
+        try:
+            _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
+            if not isinstance(_s1_out, BaseException) and _s1_out is not None:
+                s1_res = _s1_out
                 stable_world_block = s1_res.stable_world_block or ""
                 if s1_res.rendered_dynamic_block:
                     dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
-        except Exception as s1_e:
-            log.debug("Memory3 System 1 recall skipped: %s", s1_e)
-
-        # 2) Feed full rich chat/memory/enrichment/media context into GLM 5.3 Flash StyleCoach
-        if _sc_enabled and hasattr(self.llm, "chat_complete"):
-            try:
-                _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-                _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
-                _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
-                _sc_extra_ctx = build_style_coach_context(
-                    chat_custom_note=str(chat.get("custom_note") or ""),
-                    self_profile=self_prof,
-                    summary_row=summary_row,
-                    memory_stable_block=stable_world_block,
-                    memory_dynamic_block=(s1_res.rendered_dynamic_block if s1_res is not None else ""),
-                    matched_lore=lore_hits,
-                    enrichment_bundle=enrichment_bundle,
-                    recent_art_generations=recent_art_gens,
-                    recent_reactions=recent_react_rows,
-                    meme_hits=meme_hits,
-                    matched_stickers=matched_stickers,
-                    owner_id=int(self.settings.owner_id or 0),
-                    sender_id=sender_id,
-                    reply_to_msg_id=reply_to_id,
-                )
-                _sc_out = await generate_style_coach_hint(
-                    self.llm,
-                    chat_id=chat_id,
-                    chat_title=str(chat.get("title") or chat_id),
-                    sender_name=sender_name,
-                    trigger_text=trigger_text,
-                    recent_msgs=recent,
-                    model=_sc_mdl,
-                    intensity=_sc_int,
-                    custom_prompt=_sc_prm,
-                    trigger_kind=trigger_kind,
-                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                    allow_reactions=bool(chat.get("allow_reactions", 1)),
-                    is_owner=eff_is_owner,
-                    reply_preview=reply_block[:900] if reply_block else "",
-                    extra_context=_sc_extra_ctx,
-                    timeout=12.0,
-                )
-                if isinstance(_sc_out, dict):
-                    style_coach_res = _sc_out
-                    if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                        _sc_hint_txt = str(style_coach_res["hint"])
-                        _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                        style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
-                        style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+            elif isinstance(_s1_out, BaseException):
+                log.debug("Memory3 System 1 recall skipped: %s", _s1_out)
+            if isinstance(_sc_out, dict):
+                style_coach_res = _sc_out
+                if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                    _sc_hint_txt = str(style_coach_res["hint"])
+                    _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
+                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                    style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                if _sc_enabled:
                     emit_event(
                         "style_coach",
                         chat_id=chat_id,
@@ -3511,8 +3514,8 @@ class SlavikUserbot:
                             "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                         },
                     )
-            except Exception as sc_e:
-                log.debug("StyleCoach pre-turn step skipped: %s", sc_e)
+        except Exception as m3_e:
+            log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
 
         assembled = assemble_chat_messages(
             static_sys=static_sys,
@@ -4250,9 +4253,14 @@ class SlavikUserbot:
         ):
             if not err_txt:
                 try:
+                    _fix_prompt = (
+                        "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл."
+                        if ok_tool_names
+                        else f"Ответь коротко и живо обычным текстом без технических тегов (включая [SILENT]) по сообщению #{msg_id} («{clean_trig[:140]}»)."
+                    )
                     messages.append({
                         "role": "user",
-                        "content": "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл.",
+                        "content": _fix_prompt,
                     })
                     res_fix = await self.llm.chat_complete(
                         messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=3072, session_key=f"chat_{chat_id}",

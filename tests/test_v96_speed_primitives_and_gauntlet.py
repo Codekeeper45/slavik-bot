@@ -409,7 +409,7 @@ async def test_v96_custom_decision_condition_and_hidden_style_coach(tmp_path):
     assert seen_calls[0]["session_key"] == "style_coach_-100999"
 
     tail_block = format_style_coach_tail_block(res["hint"], intensity="sharp")
-    assert "ГЛАВНЫЙ РЕЧЕВОЙ КАМЕРТОН" in tail_block and "градус=sharp" in tail_block
+    assert "СКРЫТАЯ РЕЖИССУРА СТИЛЯ" in tail_block and "градус=sharp" in tail_block
 
     # Fail-open guarantee: broken LLM never raises
     class FailingLLM:
@@ -595,15 +595,12 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
         chat_custom_note="Дружеский стёб приветствуется",
         self_profile={"avatar_desc": "Аниме-блондинка с бантом"},
         summary_row={"rolling_summary": "Спорили про GTA IV", "daily_pulse": "Утром чинили реакции"},
-        memory_stable_block="Макс обожает подкалывать Славика",
-        memory_dynamic_block="Недавно чинили реакции в Схроне Ум",
         matched_lore=[{"title": "Схрон Ум", "content": "Секретная тема Сборища"}],
         meme_hits=[{"id": 7, "title": "Мем с котом"}],
-        matched_stickers=[{"alt_emoji": "🤡", "pack_short": "clown_pack", "description": "клоун"}],
     )
     assert "Дружеский стёб" in rich_ctx
     assert "Аниме-блондинка" in rich_ctx
-    assert "ПАМЯТЬ 3.0" in rich_ctx and "Макс обожает" in rich_ctx
+    assert "Спорили про GTA IV" in rich_ctx
     assert "Схрон Ум" in rich_ctx and "Мем с котом" in rich_ctx
 
     out = await generate_style_coach_hint(
@@ -616,20 +613,20 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
         extra_context=rich_ctx,
     )
     assert out["ok"] is True
-    assert captured["max_tokens"] >= 1024
+    assert captured["max_tokens"] == 700
     sys_p = captured["messages"][0]["content"]
     usr_p = captured["messages"][1]["content"]
     assert "кризисный авто-тормоз" in sys_p.lower()
     assert "UTC+5" in sys_p and "UTC+5" in usr_p
     assert "Автор: Алексей" in usr_p
     assert "ОТВЕЧАЕШЬ ИМЕННО" not in usr_p
-    assert "БОГАТЫЙ КОНТЕКСТ ЧАТА" in usr_p and "Макс обожает" in usr_p
+    assert "Контекст чата:" in usr_p and "Спорили про GTA IV" in usr_p
     assert "ночное небо" in usr_p
 
     tail_b = format_style_coach_tail_block(out["hint"], intensity="sharp")
-    assert "ГЛАВНЫЙ РЕЧЕВОЙ КАМЕРТОН" in tail_b and "БЕРИ ЗА ОСНОВУ ОТСЮДА" in tail_b
+    assert "СКРЫТАЯ РЕЖИССУРА СТИЛЯ" in tail_b and "формулируй САМ" in tail_b
     echo_b = format_style_coach_post_tool_echo(out["hint"], intensity="sharp")
-    assert "Камертон голоса Славика" in echo_b and "спокойно поддержи" in echo_b
+    assert "Тон ответа (sharp" in echo_b and "спокойно поддержи" in echo_b
 
 
 # 15. Pocket Bitik Art Reference Attribution Caption & Restored Web Links (v9.6.7)
@@ -881,6 +878,22 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     last_u = asm_sc.messages[-1]["content"]
     assert last_u.endswith("Подколи Макса сухо.")
     assert last_u.index("REPLY_BLOCK") < last_u.index("### СКРЫТАЯ РЕЖИССУРА СТИЛЯ")
+
+    # 5c) Scunthorpe safety filter regression: Russian word boundaries prevent blocking benign substrings
+    # like "круглолицых" (contains "лоли"), "скриншота"/"ваншота" (contains "шота"), "труппа", "унисекс", "cp"
+    from slavik_bot.llm import is_hard_banned_web_query_or_url, is_nsfw_prompt, is_unsafe_web_query_or_url
+    for safe_txt in (
+        "Таблица-тирлист мультяшных круглолицых персонажей шоу Тостера Нейромафия",
+        "Возьми цвета из скриншота и сделай постер без ваншота",
+        "Театральная труппа на сцене в стиле унисекс худи",
+        "Linux команда cp для копирования файлов, богиня Isis",
+        "Strictly NO gore, без расчленёнки, мультяшный стиль",
+    ):
+        assert is_hard_banned_web_query_or_url(safe_txt)[0] is False, f"False hard-ban on {safe_txt!r}"
+        assert is_unsafe_web_query_or_url(safe_txt)[0] is False, f"False unsafe-web on {safe_txt!r}"
+        assert is_nsfw_prompt(safe_txt) is False, f"False nsfw on {safe_txt!r}"
+    for banned_txt in ("лоли арт", "шота манга", "свастика флаг", "трупы на полу", "child porn"):
+        assert is_hard_banned_web_query_or_url(banned_txt)[0] is True, f"Missed real ban on {banned_txt!r}"
 
     # 6) Inline reaction tag extraction & avatar banner stamping
     clean_txt, ir = extract_inline_reactions("[react: 💀] [react #22425: 😂] Ну ты и выдал, Kito", 22426)
