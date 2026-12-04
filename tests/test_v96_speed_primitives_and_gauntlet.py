@@ -600,3 +600,46 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
     assert "КРИЗИСНЫЙ АВТО-ТОРМОЗ" in sys_p
     assert "UTC+5" in sys_p and "UTC+5" in usr_p
     assert "ОТВЕЧАЕШЬ ИМЕННО: Алексей" in usr_p
+
+
+# 15. Pocket Bitik Art Reference Attribution Caption & Restored Web Links (v9.6.7)
+def test_v967_pocket_bitik_art_refs_caption_and_web_links_restored():
+    from slavik_bot.burst_sender import render_telegram_html
+    from slavik_bot.persona import QUOTE_STYLE_RULES
+    from slavik_bot.tool_domains.batch_helpers import format_art_refs_caption
+
+    # 1) Web links rule restored in persona.py
+    assert "факты из поиска подкрепляй кликабельными `[Название](URL)`" in QUOTE_STYLE_RULES
+    assert "палит бота" not in QUOTE_STYLE_RULES
+
+    # 2) Pocket Bitik-style caption renders clickable chat links, web links, and avatars cleanly
+    entries = [
+        {"kind": "chat_msg", "msg_id": 742310, "label": "Тая"},
+        {"kind": "vault", "media_id": 12, "source_msg_id": 740112, "title": "Колобок"},
+        {"kind": "web_url", "url": "https://static.wikia.nocookie.net/toster/images/a.png"},
+        {"kind": "web_url", "url": "https://i.pinimg.com/736x/abc.jpg"},
+        {"kind": "avatar", "name": "Owner", "username": "owner"},
+        {"kind": "avatar", "name": "Kalorij", "username": "member04"},
+    ]
+    cap_md = format_art_refs_caption(
+        entries,
+        chat_id=-1001000001504,
+        chat_username="TosterScriptChat",
+        allow_tg_links=True,
+        as_html=False,
+    )
+    assert "Из чата:" in cap_md and "https://t.me/TosterScriptChat/742310" in cap_md and "740112" in cap_md
+    assert "Из интернета:" in cap_md and "[fandom.com](https://static.wikia.nocookie.net/toster/images/a.png)" in cap_md
+    assert "[pinterest.com](https://i.pinimg.com/736x/abc.jpg)" in cap_md
+    assert "Аватарки:" in cap_md and "Owner (@owner)" in cap_md and "Kalorij (@member04)" in cap_md
+    rendered_html, pm = render_telegram_html(cap_md, allow_tg_links=True)
+    assert pm == "html"
+    assert '<a href="https://t.me/TosterScriptChat/742310">' in rendered_html
+    assert '<a href="https://static.wikia.nocookie.net/toster/images/a.png">fandom.com</a>' in rendered_html
+
+    # 3) Respects allow_tg_links=False (no t.me links leaked!)
+    cap_no_tg = format_art_refs_caption(entries, chat_id=-1001000001504, chat_username="TosterScriptChat", allow_tg_links=False)
+    assert "t.me/" not in cap_no_tg and "#742310" in cap_no_tg
+
+    # 4) Empty refs fallback
+    assert "Без референсов" in format_art_refs_caption([], chat_id=-1001000001504)
