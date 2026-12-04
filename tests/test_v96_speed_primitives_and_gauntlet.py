@@ -409,7 +409,7 @@ async def test_v96_custom_decision_condition_and_hidden_style_coach(tmp_path):
     assert seen_calls[0]["session_key"] == "style_coach_-100999"
 
     tail_block = format_style_coach_tail_block(res["hint"], intensity="sharp")
-    assert "СКРЫТАЯ РЕЖИССУРА СТИЛЯ" in tail_block and "градус=sharp" in tail_block
+    assert "ГЛАВНЫЙ РЕЧЕВОЙ КАМЕРТОН" in tail_block and "градус=sharp" in tail_block
 
     # Fail-open guarantee: broken LLM never raises
     class FailingLLM:
@@ -577,7 +577,13 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
     finally:
         await db.close()
 
-    # 2) StyleCoach passes current UTC+5 date, generous max_tokens (>=1024), crisis brake & exact speaker marker
+    # 2) StyleCoach passes current UTC+5 date, generous max_tokens (>=1024), rich extra_context, crisis brake & neutral author tag
+    from slavik_bot.style_coach import (
+        build_style_coach_context,
+        format_style_coach_post_tool_echo,
+        format_style_coach_tail_block,
+    )
+
     captured = {}
 
     class CapLLM:
@@ -585,13 +591,29 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
             captured.update(kw)
             return {"content": "Угол: спокойно поддержи без сарказма.", "model": kw.get("model")}
 
+    rich_ctx = build_style_coach_context(
+        chat_custom_note="Дружеский стёб приветствуется",
+        self_profile={"avatar_desc": "Аниме-блондинка с бантом"},
+        summary_row={"rolling_summary": "Спорили про GTA IV", "daily_pulse": "Утром чинили реакции"},
+        memory_stable_block="Макс обожает подкалывать Славика",
+        memory_dynamic_block="Недавно чинили реакции в Схроне Ум",
+        matched_lore=[{"title": "Схрон Ум", "content": "Секретная тема Сборища"}],
+        meme_hits=[{"id": 7, "title": "Мем с котом"}],
+        matched_stickers=[{"alt_emoji": "🤡", "pack_short": "clown_pack", "description": "клоун"}],
+    )
+    assert "Дружеский стёб" in rich_ctx
+    assert "Аниме-блондинка" in rich_ctx
+    assert "ПАМЯТЬ 3.0" in rich_ctx and "Макс обожает" in rich_ctx
+    assert "Схрон Ум" in rich_ctx and "Мем с котом" in rich_ctx
+
     out = await generate_style_coach_hint(
         CapLLM(),
         chat_id=-100777,
         chat_title="Сборище",
         sender_name="Алексей",
         trigger_text="У нас ПВО работает, окно трясёт",
-        recent_msgs=[{"msg_id": 22100, "sender_name": "Алексей", "text": "Дроны летят"}],
+        recent_msgs=[{"msg_id": 22100, "ts": 1796357249.0, "sender_name": "Алексей", "text": "Дроны летят", "media_type": "photo", "media_desc": "ночное небо"}],
+        extra_context=rich_ctx,
     )
     assert out["ok"] is True
     assert captured["max_tokens"] >= 1024
@@ -601,6 +623,13 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
     assert "UTC+5" in sys_p and "UTC+5" in usr_p
     assert "Автор: Алексей" in usr_p
     assert "ОТВЕЧАЕШЬ ИМЕННО" not in usr_p
+    assert "БОГАТЫЙ КОНТЕКСТ ЧАТА" in usr_p and "Макс обожает" in usr_p
+    assert "ночное небо" in usr_p
+
+    tail_b = format_style_coach_tail_block(out["hint"], intensity="sharp")
+    assert "ГЛАВНЫЙ РЕЧЕВОЙ КАМЕРТОН" in tail_b and "БЕРИ ЗА ОСНОВУ ОТСЮДА" in tail_b
+    echo_b = format_style_coach_post_tool_echo(out["hint"], intensity="sharp")
+    assert "Камертон голоса Славика" in echo_b and "спокойно поддержи" in echo_b
 
 
 # 15. Pocket Bitik Art Reference Attribution Caption & Restored Web Links (v9.6.7)
