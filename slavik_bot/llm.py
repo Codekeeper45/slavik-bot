@@ -1717,14 +1717,9 @@ class LLMClient:
         model: Optional[str] = None,
         allow_nsfw: bool = False,
     ) -> tuple[bytes, str]:
-        hard_ban, hard_reason = is_hard_banned_web_query_or_url(prompt)
-        if hard_ban:
-            raise ValueError(f"Запрещённый контент заблокирован фильтром ({hard_reason})")
-        if not allow_nsfw and is_nsfw_prompt(prompt):
-            raise ValueError("NSFW/неприемлемый контент для публичного чата заблокирован фильтром")
-
         mdl = model or self.settings.default_image_model
-        safe_prompt = prompt.strip() if allow_nsfw else (prompt.strip() + SAFE_ART_SUFFIX)
+        # Rely strictly on the image-generation model's own built-in safety filters (no local regex/suffix gate).
+        safe_prompt = prompt.strip()
         t0_img = time.monotonic()
 
         if ref_images and "gemini" in mdl:

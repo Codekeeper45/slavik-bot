@@ -244,8 +244,6 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
-                if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
-                    return "ОТКАЗ: запрос не проходит NSFW-фильтр чата. Откажи коротко в своём стиле."
                 # Anti-duplicate active background art guard (prevents spawning 3 duplicate jobs on "ну и где?")
                 active_jobs = c.art.get_active_jobs(c.chat_id)
                 if active_jobs:
@@ -394,8 +392,6 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание стикер-сета."
-                if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
-                    return "ОТКАЗ: запрос не проходит NSFW-фильтр чата."
                 active_jobs_s = c.art.get_active_jobs(c.chat_id)
                 if active_jobs_s and ((not c.is_owner and int(active_jobs_s[-1].get("age_sec") or 0) < 90) or int(active_jobs_s[-1].get("age_sec") or 0) < 40):
                     aj = active_jobs_s[-1]
