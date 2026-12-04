@@ -170,8 +170,6 @@ class SandboxBridgeMixin:
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Пустой промпт для картинки")
-            if not c.chat.get("allow_nsfw", 0) and is_nsfw_prompt(prompt):
-                raise RuntimeError("Запрос заблокирован NSFW-фильтром")
             # Validate cheap things BEFORE consuming the art quota
             q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
             if not q.allowed:

@@ -128,11 +128,12 @@ async def test_2_art_pipeline_enforces_redline_gate_in_18plus_chats(tmp_path: Pa
         gate = MediaEgressGate(db, llm)  # type: ignore[arg-type]
         art = ArtPipeline(settings=settings, db=db, llm=llm, sender=SimpleNamespace(), media_gate=gate)  # type: ignore[arg-type]
 
-        with pytest.raises(ValueError, match="фильтром безопасности"):
-            await art.generate_sync(
-                client=None, chat=chat, user_id=1000000001, user_name="Owner", raw_request="art test"
-            )
-        assert seen_gate_calls == [{"allow_nsfw": True}]
+        # Image generation relies strictly on the image model's own built-in safety filters (no local media_gate block)
+        out_bytes, out_mime = await art.generate_sync(
+            client=None, chat=chat, user_id=1000000001, user_name="Owner", raw_request="art test"
+        )
+        assert len(out_bytes) > 0 and out_mime == "image/png"
+        assert seen_gate_calls == []
     finally:
         await db.close()
 
