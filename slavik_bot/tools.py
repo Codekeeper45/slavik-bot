@@ -1067,6 +1067,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         pace: str = "",
         accent: str = "",
         speakers: Optional[list[dict[str, str]]] = None,
+        lyrics_source_url: str = "",
     ) -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
@@ -1162,13 +1163,26 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
         style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
         prov_tag = f"Fish Audio {c.settings.fish_audio_model}" if prov == "fish" else prov
-        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_display}{style_tag}): {txt[:180]}")
+        src_tag = f" | источник: {lyrics_source_url[:90]}" if lyrics_source_url else ""
+        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_display}{style_tag}{src_tag}): {txt[:500]}")
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
+        echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={voice_display} ({voice})"]
+        if eff_style:
+            echo_bits.append(f"style={eff_style[:50]}")
+        if scene:
+            echo_bits.append(f"scene={scene[:40]}")
+        if pace:
+            echo_bits.append(f"pace={pace[:30]}")
+        if accent:
+            echo_bits.append(f"accent={accent[:30]}")
+        if lyrics_source_url:
+            echo_bits.append(f"lyrics_source={lyrics_source_url[:100]}")
         return (
-            f"Голосовое отправлено ({prov_tag} | голос: {voice_display}{style_tag}). "
+            f"Голосовое отправлено ({' | '.join(echo_bits)}).\n"
+            f"Фактически озвученный текст: «{txt[:600]}»\n"
             "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс») и не дублируй сказанное текстом — "
-            "если в запросе не было отдельных текстовых вопросов, верни пустой финальный ответ."
+            "если в запросе не было отдельных текстовых вопросов и озвученный текст/параметры выше корректны, верни пустой финальный ответ."
         )
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:
@@ -1275,7 +1289,11 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 f"Стикер {match.get('alt_emoji','')} из пака «{match.get('pack_title') or match.get('pack_short') or ''}»: {str(match.get('description') or '')[:120]}",
             )
         c.sent_media_in_turn = True
-        return f"Стикер {match['alt_emoji']} (из пака «{match.get('pack_title') or match.get('pack_short')}») отправлен."
+        st_desc = str(match.get("description") or match.get("mood_tags") or "")[:90]
+        return (
+            f"Стикер отправлен (msg_id=#{sent_sid or 0} | doc_id={eff_doc_id} | {match['alt_emoji']} | "
+            f"пак=«{match.get('pack_title') or match.get('pack_short')}» | описание: «{st_desc}»)."
+        )
 
     # ---------- Main Direct Tool Dispatcher ----------
     _ART_STYLE_CAPS = frozenset({

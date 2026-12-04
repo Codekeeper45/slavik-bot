@@ -77,41 +77,141 @@ def build_labeled_contact_sheet(
 
 _LYRICS_NOISE_LINE_RE = re.compile(
     r"^(?:http|www\.|©|copyright|embed|you might also like|see .* live|get tickets|"
-    r"перевод|аккорды|похожие песни|подписаться|поделиться|слушать|скачать|текст песни|lyrics\s*$|"
-    r"\[(?:verse|chorus|куплет|припев|бридж|интро|аутро|outro|intro|bridge|pre-chorus)[^\]]*\]$)",
+    r"home|search|sign\s+in|log\s+in|register|menu|alphabet|artists?|albums?|charts?|top\s+\d+|"
+    r"privacy\s+policy|terms\s+of|cookies?|contact\s+us|about\s+us|skip\s+to|"
+    r"главная|поиск|исполнител|альбом|новинки|рейтинг|войти|регистрация|правообладател|обратная\s+связь|"
+    r"перевод(?:\s+песни)?|текст\s+и\s+перевод|добавить\s+текст|комментарии|читать\s+далее|смотреть\s+клип|"
+    r"аккорды|похожие\s+песни|подписаться|поделиться|слушать|скачать|текст\s+песни|lyrics\s*$)",
     re.I,
 )
+_LYRICS_SECTION_HDR_RE = re.compile(
+    r"^(?:\[?(?:verse|chorus|куплет|припев|бридж|интро|аутро|outro|intro|bridge|pre-chorus)[^\]]*\]?:?|"
+    r"текст\s+песни\b.*|lyrics\b.*)$",
+    re.I,
+)
+_LYRICS_MARKDOWN_OR_URL_RE = re.compile(
+    r"\]\s*\(|!\[|https?://|www\.|<[a-z/][^>]*>|/[a-z0-9_.-]+/[a-z0-9_.-]+|\.(?:html?|php|aspx|jpg|png|webp|svg|css|js)\b",
+    re.I,
+)
+_WORD_TOK_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{2,}")
 
 
-def _extract_clean_lyrics_excerpt(raw_pages: Sequence[str], *, max_chars: int = 420) -> str:
-    """Extract a clean, singable 4-10 line verse/chorus excerpt from raw lyrics markdown/HTML text."""
+def _extract_clean_lyrics_excerpt(
+    raw_pages: Sequence[str],
+    *,
+    song_query: str = "",
+    max_chars: int = 420,
+) -> str:
+    """Extract a clean, singable 4-10 line verse/chorus excerpt from raw lyrics markdown/HTML text.
+
+    Strictly rejects Markdown links (`[A](/alphabet/litA)`), navigation menus, URLs, HTML tags,
+    and 1-2 word link lists so TTS never sings website chrome.
+    """
+    q_words = {w.lower() for w in _WORD_TOK_RE.findall(song_query or "") if len(w) >= 3}
     best_block: list[str] = []
+    best_score: float = -1e9
+
+    def _score_block(blk: list[str], *, after_hdr: bool, page_has_q: bool) -> float:
+        if len(blk) < 4:
+            return -1e9
+        word_counts = [len(_WORD_TOK_RE.findall(ln)) for ln in blk]
+        avg_w = sum(word_counts) / float(len(blk))
+        if avg_w < 2.8:
+            return -1e9  # menus / artist lists / alphabet bars have ~1-2 words per line
+        dash_lines = sum(1 for ln in blk if " - " in ln or " — " in ln)
+        if dash_lines >= max(3, int(len(blk) * 0.55)):
+            return -1e9  # "Artist - Track" sidebar list
+        sc = 0.0
+        if after_hdr:
+            sc += 35.0
+        if page_has_q:
+            sc += 18.0
+        sc += min(len(blk), 12) * 8.0
+        sc += min(avg_w, 9.0) * 6.0
+        sweet = sum(1 for ln in blk if 18 <= len(ln) <= 78)
+        sc += sweet * 4.0
+        # Penalize repetitive Title Case nav lists
+        tc_lines = sum(1 for ln in blk if sum(1 for w in ln.split() if w[:1].isupper()) >= max(2, len(ln.split())))
+        if tc_lines >= int(len(blk) * 0.75) and avg_w < 4.5:
+            sc -= 40.0
+        return sc
+
     for page in raw_pages:
         if not page:
             continue
-        lines = [re.sub(r"[#*_`>]+", "", ln).strip() for ln in page.splitlines()]
+        page_low = page.lower()
+        page_has_q = bool(q_words and sum(1 for w in q_words if w in page_low) >= min(2, len(q_words)))
         cur_block: list[str] = []
-        for ln in lines:
-            if not ln or len(ln) > 110 or _LYRICS_NOISE_LINE_RE.match(ln):
+        cur_after_hdr = False
+        pending_hdr = False
+        for raw_ln in page.splitlines():
+            s_raw = raw_ln.strip()
+            # Reject raw markdown links / images / HTML / URLs / path crumbs BEFORE stripping brackets!
+            if (
+                not s_raw
+                or _LYRICS_MARKDOWN_OR_URL_RE.search(s_raw)
+                or s_raw.startswith(("- [", "* [", "+ [", "• [", "|"))
+                or s_raw.count("|") >= 2
+                or s_raw.count(" / ") >= 2
+                or "»" in s_raw
+                or "›" in s_raw
+            ):
                 if len(cur_block) >= 4:
-                    # Prefer lyrical blocks with medium line lengths (12..72 chars)
-                    if len(cur_block) > len(best_block):
+                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
+                    if sc > best_score:
+                        best_score = sc
                         best_block = list(cur_block)
-                        if len(best_block) >= 8:
-                            break
                 cur_block = []
+                cur_after_hdr = False
                 continue
-            # Skip navigation links / menu crumbs
-            if ln.count("|") >= 2 or ln.count(" / ") >= 2 or "http://" in ln or "https://" in ln:
+            ln = re.sub(r"[#*_`>]+", "", s_raw).strip()
+            if _LYRICS_SECTION_HDR_RE.match(ln):
+                if len(cur_block) >= 4:
+                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
+                    if sc > best_score:
+                        best_score = sc
+                        best_block = list(cur_block)
+                cur_block = []
+                cur_after_hdr = False
+                pending_hdr = True
                 continue
-            if sum(1 for ch in ln if ch.isalpha()) >= 6:
+            if (
+                not ln
+                or len(ln) > 105
+                or "[" in ln
+                or "]" in ln
+                or "{" in ln
+                or "}" in ln
+                or _LYRICS_NOISE_LINE_RE.match(ln)
+            ):
+                if len(cur_block) >= 4:
+                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
+                    if sc > best_score:
+                        best_score = sc
+                        best_block = list(cur_block)
+                cur_block = []
+                cur_after_hdr = False
+                continue
+            if len(_WORD_TOK_RE.findall(ln)) >= 2 and sum(1 for ch in ln if ch.isalpha()) >= 8:
+                if not cur_block and pending_hdr:
+                    cur_after_hdr = True
+                    pending_hdr = False
                 cur_block.append(ln)
-        if len(cur_block) >= 4 and len(cur_block) > len(best_block):
-            best_block = list(cur_block)
-        if len(best_block) >= 8:
-            break
+            else:
+                if len(cur_block) >= 4:
+                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
+                    if sc > best_score:
+                        best_score = sc
+                        best_block = list(cur_block)
+                cur_block = []
+                cur_after_hdr = False
+        if len(cur_block) >= 4:
+            sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
+            if sc > best_score:
+                best_score = sc
+                best_block = list(cur_block)
 
-    if not best_block:
+    if not best_block or best_score <= 0:
         return ""
     out_lines: list[str] = []
     total = 0
@@ -123,19 +223,21 @@ def _extract_clean_lyrics_excerpt(raw_pages: Sequence[str], *, max_chars: int = 
     return "\n".join(out_lines)
 
 
-async def resolve_lyrics_for_voice(executor: Any, song_query: str, *, max_chars: int = 420) -> str:
-    """Server-side song lyrics lookup for `send_voice(lyrics_query=...)`.
-    Finds real song lyrics via Tavily search+extract directly in the tool layer so main GPT chat models
-    never refuse to emit verbatim copyrighted lyrics tokens."""
+async def resolve_lyrics_for_voice_detailed(
+    executor: Any, song_query: str, *, max_chars: int = 420
+) -> tuple[str, str]:
+    """Server-side verified song lyrics lookup returning `(clean_lyrics, source_url)`.
+
+    Fail-closed: returns `("", "")` rather than website menus/markdown links.
+    """
     q = (song_query or "").strip()
     if not q:
-        return ""
-    search_q = f"{q} текст песни lyrics"
+        return "", ""
+    search_q = f"{q} lyrics текст песни"
     try:
-        # Use Tavily directly via executor's existing web search client / helper
         t_key = str(getattr(executor.ctx.settings, "tavily_api_key", "") or "").strip()
         if not t_key:
-            return ""
+            return "", ""
         http = executor.ctx.llm._http
         r = await http.post(
             "https://api.tavily.com/search",
@@ -143,29 +245,32 @@ async def resolve_lyrics_for_voice(executor: Any, song_query: str, *, max_chars:
                 "api_key": t_key,
                 "query": search_q,
                 "topic": "general",
-                "max_results": 5,
+                "max_results": 6,
                 "search_depth": "basic",
                 "include_raw_content": "markdown",
             },
             timeout=12.0,
         )
         if r.status_code != 200:
-            return ""
+            return "", ""
         results = (r.json() or {}).get("results") or []
-        pages: list[str] = []
+        best_excerpt = ""
+        best_url = ""
         urls_to_extract: list[str] = []
         for item in results:
+            u = str(item.get("url") or "").strip()
             rc = str(item.get("raw_content") or "")
-            if len(rc) >= 120:
-                pages.append(rc)
-            elif item.get("url"):
-                urls_to_extract.append(str(item["url"]))
             snippet = str(item.get("content") or "")
-            if len(snippet) >= 80:
-                pages.append(snippet)
-        excerpt = _extract_clean_lyrics_excerpt(pages, max_chars=max_chars)
-        if excerpt:
-            return excerpt
+            cand_pages = [p for p in (rc, snippet) if len(p) >= 80]
+            if cand_pages:
+                ex = _extract_clean_lyrics_excerpt(cand_pages, song_query=q, max_chars=max_chars)
+                if ex and len(ex) > len(best_excerpt):
+                    best_excerpt = ex
+                    best_url = u
+            if u and len(rc) < 180:
+                urls_to_extract.append(u)
+        if best_excerpt:
+            return best_excerpt, best_url
         if urls_to_extract:
             re_ext = await http.post(
                 "https://api.tavily.com/extract",
@@ -173,13 +278,20 @@ async def resolve_lyrics_for_voice(executor: Any, song_query: str, *, max_chars:
                 timeout=12.0,
             )
             if re_ext.status_code == 200:
-                ext_pages = [str(it.get("raw_content") or "") for it in ((re_ext.json() or {}).get("results") or ())]
-                excerpt = _extract_clean_lyrics_excerpt(ext_pages, max_chars=max_chars)
-                if excerpt:
-                    return excerpt
+                for it in (re_ext.json() or {}).get("results") or ():
+                    u = str(it.get("url") or "").strip()
+                    ex = _extract_clean_lyrics_excerpt([str(it.get("raw_content") or "")], song_query=q, max_chars=max_chars)
+                    if ex:
+                        return ex, u
     except Exception as e:
         log.debug("resolve_lyrics_for_voice failed for %r: %s", q, e)
-    return ""
+    return "", ""
+
+
+async def resolve_lyrics_for_voice(executor: Any, song_query: str, *, max_chars: int = 420) -> str:
+    """Backwards-compatible wrapper returning clean verified lyrics text (or empty string)."""
+    ex, _ = await resolve_lyrics_for_voice_detailed(executor, song_query, max_chars=max_chars)
+    return ex
 
 
 async def deep_binary_search_oldest_user_msgs(
