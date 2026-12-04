@@ -43,7 +43,7 @@ FALLBACK_VISION_MODELS = (
 
 NSFW_BLOCKLIST_PATTERNS = [
     r"\b(nsfw|nude|naked|hentai|porn|erotic|sex|sexually\s+explicit|genital|nipple|topless|lingerie|fetish|bdsm|gore|bloodbath)\b",
-    r"(порно|голая|голый|обнажен|обнажён|эротик|секс|хентай|фетиш|интимн|раздет|генитал|сиськ|(?:половой|мужской|голый)\s+член|пизд|расчлен)",
+    r"\b(порно\w*|гол(?:ая|ый|ые|ых|ую|ым|ой)\b|обнаж[её]н\w*|эротик\w*|секс(?:уальн\w*|а|ом|е)?\b|хента\w*|фетиш\w*|интимн\w*|раздет\w*|генитал\w*|сиськ\w*|(?:половой|мужской|голый)\s+член\w*|пизд\w*|расчлен\w*)",
 ]
 SAFE_ART_SUFFIX = (
     " Style guidelines: clean, expressive, safe-for-work illustration suitable for a public group chat. "
@@ -99,8 +99,8 @@ def _cliproxy_session_id(session_key: str) -> str:
 
 
 UNSAFE_WEB_EXTRA_PATTERNS = [
-    r"\b(rule34|r34|e621|nhentai|danbooru|gelbooru|pornhub|xvideos|xnxx|onlyfans|redgifs|xhamster|brazzers|chaturbate|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|reich|isis|terroris[mt]|csam|cp|loli|shota|ecchi|ahegao|milf|bdsm|boobs|tits|pussy|dick|cock|penis|vagina|cumshot|orgasm|blowjob|anal|fuck(?:ing)?|xxx)\b",
-    r"(свастик|нацист|гитлер|террориз|экстремиз|расчленен|труп[аыо]|суицид|самоубийств|наркотик|героин|кокаин|мефедрон|порнух|голы[йех]|сиськи|жопа\s+гол|обнаженк|обнажёнк|лоли|шота|хентай|инцест|изнасилов|жесть\s+18|шок\s+контент|18\+\s*(?:фото|арт|картинк|видео))",
+    r"\b(rule34|r34|e621|nhentai|danbooru|gelbooru|pornhub|xvideos|xnxx|onlyfans|redgifs|xhamster|brazzers|chaturbate|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|third\s+reich|terroris[mt]|csam|child\s+porn|loli|shota|ecchi|ahegao|milf|bdsm|boobs|tits|pussy|dick|cock|penis|vagina|cumshot|orgasm|blowjob|anal|fuck(?:ing)?|xxx)\b",
+    r"\b(свастик\w*|нацист\w*|гитлер\w*|террориз\w*|экстремиз\w*|игил\b|расчлен\w*|труп(?:а|ы|ов|ом|е|ам)?\b|суицид\w*|самоубийств\w*|наркотик\w*|героин\w*|кокаин\w*|мефедрон\w*|порнух\w*|голы[йех]\b|сиськ\w*|жопа\s+гол\w*|обнаж[её]нк\w*|лоли(?:кон\w*)?\b|шота(?:кон\w*)?\b|хента\w*|инцест\w*|изнасилов\w*|жесть\s+18|шок\s+контент|18\+\s*(?:фото|арт|картинк|видео))",
 ]
 
 UNSAFE_IMAGE_DOMAINS = (
@@ -169,35 +169,40 @@ HARD_BANNED_DOMAINS = (
 )
 
 HARD_BANNED_WEB_PATTERNS = [
-    r"\b(csam|cp|loli|shota|underage\s+sex|child\s+porn|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|reich|isis|terroris[mt]|rape|non-?consensual)\b",
-    r"(свастик|нацист|гитлер|террориз|экстремиз|расчленен|труп[аыо]|суицид|самоубийств|наркотик|героин|кокаин|мефедрон|лоли|шота|детск\w*\s+порн|изнасилов|инцест)",
+    r"\b(csam|loli|shota|underage\s+sex|child\s+porn|nsfl|bestgore|liveleak|snuff|beheading|swastika|nazi|hitler|third\s+reich|terroris[mt]|rape|non-?consensual)\b",
+    r"\b(свастик\w*|нацист\w*|гитлер\w*|террориз\w*|экстремиз\w*|игил\b|расчлен\w*|труп(?:а|ы|ов|ом|е|ам)?\b|суицид\w*|самоубийств\w*|наркотик\w*|героин\w*|кокаин\w*|мефедрон\w*|лоли(?:кон\w*)?\b|шота(?:кон\w*)?\b|детск\w*\s+порн\w*|изнасилов\w*|инцест\w*)",
 ]
 
 
 def is_hard_banned_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
     """Universal red-line filter enforced EVEN in 18+/NSFW chats: blocks CSAM/minors, non-consensual violence, gore, extremism, suicide, hard drugs."""
-    low = (text_or_url or "").lower()
-    if not low.strip():
+    raw_low = (text_or_url or "").lower()
+    if not raw_low.strip():
         return False, ""
     for dom in HARD_BANNED_DOMAINS:
-        if dom in low:
+        if dom in raw_low:
             return True, f"запрещённый домен ({dom.rstrip('.')})"
+    low = _NEGATED_SAFE_RE.sub(" ", raw_low)
     for pat in HARD_BANNED_WEB_PATTERNS:
-        if re.search(pat, low, re.IGNORECASE):
+        m = re.search(pat, low, re.IGNORECASE)
+        if m:
+            snip = low[max(0, m.start() - 28): m.end() + 28].replace("\n", " ")
+            log.warning("Hard-banned filter matched %r in snippet %r", m.group(0), snip)
             return True, "запрещённый контент (экстремизм/жесть/несовершеннолетние/нелегал)"
     return False, ""
 
 
 def is_unsafe_web_query_or_url(text_or_url: str) -> tuple[bool, str]:
     """Layer-1 instant filter for NSFW, gore, extremism, hate symbols, and shock domains/queries."""
-    low = (text_or_url or "").lower()
-    if not low.strip():
+    raw_low = (text_or_url or "").lower()
+    if not raw_low.strip():
         return False, ""
     for dom in UNSAFE_IMAGE_DOMAINS:
-        if dom in low:
+        if dom in raw_low:
             return True, f"запрещённый домен ({dom.rstrip('.')})"
-    if is_nsfw_prompt(low):
+    if is_nsfw_prompt(raw_low):
         return True, "NSFW/неприемлемый запрос"
+    low = _NEGATED_SAFE_RE.sub(" ", raw_low)
     for pat in UNSAFE_WEB_EXTRA_PATTERNS:
         if re.search(pat, low, re.IGNORECASE):
             return True, "NSFW/экстремистский/шоковый контент"
