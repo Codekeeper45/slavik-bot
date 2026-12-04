@@ -9,11 +9,50 @@ import io
 import logging
 import math
 import re
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
 log = logging.getLogger("slavik.batch_helpers")
+
+_CACHED_FONT_PATH: Optional[str] = None
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/gnu-free/FreeSansBold.ttf",
+)
+
+
+def _load_bold_font(size: int) -> Any:
+    """Load a Cyrillic-capable TrueType bold font across Debian/Ubuntu, Fedora/RHEL, Arch, and Alpine."""
+    global _CACHED_FONT_PATH
+    if _CACHED_FONT_PATH is None:
+        found = ""
+        for p_str in _FONT_CANDIDATES:
+            if Path(p_str).is_file():
+                found = p_str
+                break
+        if not found:
+            fonts_root = Path("/usr/share/fonts")
+            if fonts_root.is_dir():
+                for pat in ("*DejaVuSans*Bold*.ttf", "*LiberationSans*Bold*.ttf", "*NotoSans*Bold*.ttf", "*DejaVuSans.ttf"):
+                    hit = next(fonts_root.rglob(pat), None)
+                    if hit and hit.is_file():
+                        found = str(hit)
+                        break
+        _CACHED_FONT_PATH = found
+    if _CACHED_FONT_PATH:
+        try:
+            return ImageFont.truetype(_CACHED_FONT_PATH, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
 
 
 def build_labeled_contact_sheet(
@@ -37,10 +76,7 @@ def build_labeled_contact_sheet(
 
     sheet = Image.new("RGB", (total_w, total_h), (18, 20, 26))
     draw = ImageDraw.Draw(sheet)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
-    except Exception:
-        font = ImageFont.load_default()
+    font = _load_bold_font(18)
 
     placed = 0
     for idx, (lbl, raw) in enumerate(items):
@@ -93,16 +129,28 @@ _LYRICS_MARKDOWN_OR_URL_RE = re.compile(
     r"\]\s*\(|!\[|https?://|www\.|<[a-z/][^>]*>|/[a-z0-9_.-]+/[a-z0-9_.-]+|\.(?:html?|php|aspx|jpg|png|webp|svg|css|js)\b",
     re.I,
 )
-_WORD_TOK_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{2,}")
+_WORD_TOK_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 
-def _extract_clean_lyrics_excerpt(
+def _line_lyric_units(ln: str) -> tuple[int, int]:
+    """Return `(word_units, letter_count)` supporting Latin, Cyrillic/Kazakh/Ukrainian, European, and CJK."""
+    cjk_n = len(_CJK_CHAR_RE.findall(ln))
+    words_n = len(_WORD_TOK_RE.findall(ln))
+    alpha_n = sum(1 for ch in ln if ch.isalpha())
+    if cjk_n >= 4:
+        # Treat each ~2 CJK characters as 1 word unit for average length scoring
+        return max(words_n, cjk_n // 2), max(alpha_n, cjk_n)
+    return words_n, alpha_n
+
+
+def _extract_clean_lyrics_scored(
     raw_pages: Sequence[str],
     *,
     song_query: str = "",
     max_chars: int = 420,
-) -> str:
-    """Extract a clean, singable 4-10 line verse/chorus excerpt from raw lyrics markdown/HTML text.
+) -> tuple[str, float]:
+    """Extract `(clean_lyrics_excerpt, score)` from raw lyrics markdown/HTML text.
 
     Strictly rejects Markdown links (`[A](/alphabet/litA)`), navigation menus, URLs, HTML tags,
     and 1-2 word link lists so TTS never sings website chrome.
@@ -114,9 +162,9 @@ def _extract_clean_lyrics_excerpt(
     def _score_block(blk: list[str], *, after_hdr: bool, page_has_q: bool) -> float:
         if len(blk) < 4:
             return -1e9
-        word_counts = [len(_WORD_TOK_RE.findall(ln)) for ln in blk]
-        avg_w = sum(word_counts) / float(len(blk))
-        if avg_w < 2.8:
+        unit_counts = [_line_lyric_units(ln)[0] for ln in blk]
+        avg_w = sum(unit_counts) / float(len(blk))
+        if avg_w < 2.6:
             return -1e9  # menus / artist lists / alphabet bars have ~1-2 words per line
         dash_lines = sum(1 for ln in blk if " - " in ln or " — " in ln)
         if dash_lines >= max(3, int(len(blk) * 0.55)):
@@ -128,13 +176,21 @@ def _extract_clean_lyrics_excerpt(
             sc += 18.0
         sc += min(len(blk), 12) * 8.0
         sc += min(avg_w, 9.0) * 6.0
-        sweet = sum(1 for ln in blk if 18 <= len(ln) <= 78)
+        sweet = sum(1 for ln in blk if 10 <= len(ln) <= 78)
         sc += sweet * 4.0
         # Penalize repetitive Title Case nav lists
         tc_lines = sum(1 for ln in blk if sum(1 for w in ln.split() if w[:1].isupper()) >= max(2, len(ln.split())))
         if tc_lines >= int(len(blk) * 0.75) and avg_w < 4.5:
             sc -= 40.0
         return sc
+
+    def _flush(blk: list[str], after_h: bool, has_q: bool) -> None:
+        nonlocal best_score, best_block
+        if len(blk) >= 4:
+            sc = _score_block(blk, after_hdr=after_h, page_has_q=has_q)
+            if sc > best_score:
+                best_score = sc
+                best_block = list(blk)
 
     for page in raw_pages:
         if not page:
@@ -146,31 +202,28 @@ def _extract_clean_lyrics_excerpt(
         pending_hdr = False
         for raw_ln in page.splitlines():
             s_raw = raw_ln.strip()
+            if not s_raw:
+                _flush(cur_block, cur_after_hdr, page_has_q)
+                cur_block = []
+                cur_after_hdr = False
+                continue
             # Reject raw markdown links / images / HTML / URLs / path crumbs BEFORE stripping brackets!
             if (
-                not s_raw
-                or _LYRICS_MARKDOWN_OR_URL_RE.search(s_raw)
+                _LYRICS_MARKDOWN_OR_URL_RE.search(s_raw)
                 or s_raw.startswith(("- [", "* [", "+ [", "• [", "|"))
                 or s_raw.count("|") >= 2
                 or s_raw.count(" / ") >= 2
                 or "»" in s_raw
                 or "›" in s_raw
             ):
-                if len(cur_block) >= 4:
-                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
-                    if sc > best_score:
-                        best_score = sc
-                        best_block = list(cur_block)
+                _flush(cur_block, cur_after_hdr, page_has_q)
                 cur_block = []
                 cur_after_hdr = False
+                pending_hdr = False
                 continue
             ln = re.sub(r"[#*_`>]+", "", s_raw).strip()
             if _LYRICS_SECTION_HDR_RE.match(ln):
-                if len(cur_block) >= 4:
-                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
-                    if sc > best_score:
-                        best_score = sc
-                        best_block = list(cur_block)
+                _flush(cur_block, cur_after_hdr, page_has_q)
                 cur_block = []
                 cur_after_hdr = False
                 pending_hdr = True
@@ -184,35 +237,28 @@ def _extract_clean_lyrics_excerpt(
                 or "}" in ln
                 or _LYRICS_NOISE_LINE_RE.match(ln)
             ):
-                if len(cur_block) >= 4:
-                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
-                    if sc > best_score:
-                        best_score = sc
-                        best_block = list(cur_block)
+                _flush(cur_block, cur_after_hdr, page_has_q)
                 cur_block = []
                 cur_after_hdr = False
+                pending_hdr = False
                 continue
-            if len(_WORD_TOK_RE.findall(ln)) >= 2 and sum(1 for ch in ln if ch.isalpha()) >= 8:
+            w_cnt, a_cnt = _line_lyric_units(ln)
+            # Allow a brief punchy line ("Let it be", "I'm a man", "Я не сплю") inside an active verse
+            is_valid_line = (w_cnt >= 2 and a_cnt >= 6) or (bool(cur_block) and w_cnt >= 1 and a_cnt >= 4)
+            if is_valid_line:
                 if not cur_block and pending_hdr:
                     cur_after_hdr = True
                     pending_hdr = False
                 cur_block.append(ln)
             else:
-                if len(cur_block) >= 4:
-                    sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
-                    if sc > best_score:
-                        best_score = sc
-                        best_block = list(cur_block)
+                _flush(cur_block, cur_after_hdr, page_has_q)
                 cur_block = []
                 cur_after_hdr = False
-        if len(cur_block) >= 4:
-            sc = _score_block(cur_block, after_hdr=cur_after_hdr, page_has_q=page_has_q)
-            if sc > best_score:
-                best_score = sc
-                best_block = list(cur_block)
+                pending_hdr = False
+        _flush(cur_block, cur_after_hdr, page_has_q)
 
     if not best_block or best_score <= 0:
-        return ""
+        return "", -1e9
     out_lines: list[str] = []
     total = 0
     for ln in best_block[:10]:
@@ -220,7 +266,18 @@ def _extract_clean_lyrics_excerpt(
             break
         out_lines.append(ln)
         total += len(ln) + 2
-    return "\n".join(out_lines)
+    return "\n".join(out_lines), best_score
+
+
+def _extract_clean_lyrics_excerpt(
+    raw_pages: Sequence[str],
+    *,
+    song_query: str = "",
+    max_chars: int = 420,
+) -> str:
+    """Extract a clean, singable 4-10 line verse/chorus excerpt from raw lyrics markdown/HTML text."""
+    ex, _ = _extract_clean_lyrics_scored(raw_pages, song_query=song_query, max_chars=max_chars)
+    return ex
 
 
 async def resolve_lyrics_for_voice_detailed(
@@ -229,6 +286,7 @@ async def resolve_lyrics_for_voice_detailed(
     """Server-side verified song lyrics lookup returning `(clean_lyrics, source_url)`.
 
     Fail-closed: returns `("", "")` rather than website menus/markdown links.
+    Ranks candidate pages by lyrical block quality score (not raw string length!).
     """
     q = (song_query or "").strip()
     if not q:
@@ -256,6 +314,7 @@ async def resolve_lyrics_for_voice_detailed(
         results = (r.json() or {}).get("results") or []
         best_excerpt = ""
         best_url = ""
+        best_key: tuple[float, int] = (-1e9, 0)
         urls_to_extract: list[str] = []
         for item in results:
             u = str(item.get("url") or "").strip()
@@ -263,8 +322,9 @@ async def resolve_lyrics_for_voice_detailed(
             snippet = str(item.get("content") or "")
             cand_pages = [p for p in (rc, snippet) if len(p) >= 80]
             if cand_pages:
-                ex = _extract_clean_lyrics_excerpt(cand_pages, song_query=q, max_chars=max_chars)
-                if ex and len(ex) > len(best_excerpt):
+                ex, sc = _extract_clean_lyrics_scored(cand_pages, song_query=q, max_chars=max_chars)
+                if ex and (sc, len(ex)) > best_key:
+                    best_key = (sc, len(ex))
                     best_excerpt = ex
                     best_url = u
             if u and len(rc) < 180:
@@ -280,9 +340,13 @@ async def resolve_lyrics_for_voice_detailed(
             if re_ext.status_code == 200:
                 for it in (re_ext.json() or {}).get("results") or ():
                     u = str(it.get("url") or "").strip()
-                    ex = _extract_clean_lyrics_excerpt([str(it.get("raw_content") or "")], song_query=q, max_chars=max_chars)
-                    if ex:
-                        return ex, u
+                    ex, sc = _extract_clean_lyrics_scored([str(it.get("raw_content") or "")], song_query=q, max_chars=max_chars)
+                    if ex and (sc, len(ex)) > best_key:
+                        best_key = (sc, len(ex))
+                        best_excerpt = ex
+                        best_url = u
+                if best_excerpt:
+                    return best_excerpt, best_url
     except Exception as e:
         log.debug("resolve_lyrics_for_voice failed for %r: %s", q, e)
     return "", ""
@@ -311,14 +375,13 @@ async def deep_binary_search_oldest_user_msgs(
 
     Returns `(found_msgs, deep_bsearch_used, server_capped)`.
     """
-    if oldest_found_id <= 1 or not hasattr(client, "get_messages"):
+    # Telethon's get_messages(reply_to=tid, from_user=..., limit=1) uses GetRepliesRequest(limit=1)
+    # with client-side author filtering, so a 1-message probe returns false empties on forum topics.
+    if oldest_found_id <= 1 or target_tid > 0 or not hasattr(client, "get_messages"):
         return [], False, (server_total >= 9000)
 
     def _mk_probe(mid_v: int) -> dict[str, Any]:
-        kw: dict[str, Any] = {"from_user": int(from_user_id), "max_id": int(mid_v), "limit": 1}
-        if target_tid > 0:
-            kw["reply_to"] = int(target_tid)
-        return kw
+        return {"from_user": int(from_user_id), "max_id": int(mid_v), "limit": 1}
 
     probe_res = list(await client.get_messages(chat_id, **_mk_probe(oldest_found_id)) or [])
     older_hit = next(
@@ -347,16 +410,16 @@ async def deep_binary_search_oldest_user_msgs(
         else:
             lo = mid_probe
 
-    out_msgs: list[Any] = [best_msg]
-    if per_topic_cap > 1 and hasattr(client, "iter_messages"):
+    out_msgs: list[Any] = []
+    if not (callable(is_skipped_service) and is_skipped_service(best_msg)):
+        out_msgs.append(best_msg)
+    if (per_topic_cap > len(out_msgs)) and hasattr(client, "iter_messages"):
         fol_kw: dict[str, Any] = {
             "from_user": int(from_user_id),
-            "min_id": max(0, best_id - 1),
+            "min_id": max(1, best_id - 1) if best_id <= 1 else (best_id - 1),
             "reverse": True,
             "limit": per_topic_cap + (10 if not include_service else 0),
         }
-        if target_tid > 0:
-            fol_kw["reply_to"] = int(target_tid)
         try:
             async for fm in client.iter_messages(chat_id, **fol_kw):
                 if not fm or int(fm.id) <= best_id:
@@ -399,11 +462,13 @@ def format_art_refs_caption(
     def _link(label: str, url: str) -> str:
         lbl = _clean(label, 48)
         u = str(url or "").strip()
-        if not u:
+        scheme = (urlparse(u).scheme or "").lower() if u else ""
+        if not u or scheme not in ("http", "https"):
             return _html.escape(lbl) if as_html else lbl
         if as_html:
             return f'<a href="{_html.escape(u, quote=True)}">{_html.escape(lbl)}</a>'
-        return f"[{lbl}]({u})"
+        u_md = u.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        return f"[{lbl}]({u_md})"
 
     chat_items: list[str] = []
     web_items: list[str] = []
@@ -480,20 +545,50 @@ def format_art_refs_caption(
         return "🎨 Без референсов (с нуля)"
 
     b_open, b_close = ("<b>", "</b>") if as_html else ("**", "**")
+    max_total = 920
     lines = [f"📎 {b_open}Референсы:{b_close}"]
-    if chat_items:
-        lines.append(f"• {b_open}Из чата:{b_close} " + ", ".join(chat_items[:6]))
-    if web_items:
-        lines.append(f"• {b_open}Из интернета:{b_close} " + ", ".join(web_items[:6]))
-    if avatar_items:
-        lines.append(f"• {b_open}Аватарки:{b_close} " + ", ".join(avatar_items[:6]))
-    if other_items:
-        lines.append(f"• {b_open}Прочее:{b_close} " + ", ".join(other_items[:4]))
+    used = len(lines[0])
 
-    text = "\n".join(lines)
-    if len(text) > 920:
-        text = text[:917].rstrip() + "…"
-    return text
+    def _append_section(title: str, items: list[str], cap: int) -> None:
+        nonlocal used
+        if not items:
+            return
+        prefix = f"• {b_open}{title}:{b_close} "
+        capped = items[:cap]
+        chosen: list[str] = []
+        for idx_it, it in enumerate(capped):
+            rem_after = len(capped) - idx_it - 1
+            tail_hint = f" (+ ещё {rem_after + 1})" if rem_after >= 0 else ""
+            cand_line = prefix + ", ".join(chosen + [it])
+            # Keep budget room so no HTML <a>/<b> or Markdown [...](...) token is EVER sliced mid-tag
+            if used + 1 + len(cand_line) <= max_total:
+                chosen.append(it)
+            else:
+                if chosen:
+                    suffix = f" (+ ещё {len(capped) - len(chosen)})"
+                    if used + 1 + len(prefix + ", ".join(chosen) + suffix) <= max_total:
+                        chosen[-1] = chosen[-1]  # keep clean
+                        line_out = prefix + ", ".join(chosen) + suffix
+                    else:
+                        line_out = prefix + ", ".join(chosen)
+                    lines.append(line_out)
+                    used += 1 + len(line_out)
+                elif used + 1 + len(prefix) + len(tail_hint) + 8 <= max_total:
+                    line_out = prefix + f"{len(capped)} шт."
+                    lines.append(line_out)
+                    used += 1 + len(line_out)
+                return
+        if chosen:
+            line_out = prefix + ", ".join(chosen)
+            lines.append(line_out)
+            used += 1 + len(line_out)
+
+    _append_section("Из чата", chat_items, 6)
+    _append_section("Из интернета", web_items, 6)
+    _append_section("Аватарки", avatar_items, 6)
+    _append_section("Прочее", other_items, 4)
+
+    return "\n".join(lines)
 
 
 def format_art_Entry_short(ent: Any) -> str:
@@ -621,23 +716,36 @@ def format_reactions_inline(reactions_data: Any, *, owner_id: int = 0) -> str:
     return ", ".join(rendered)
 
 
-def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str) -> tuple[bytes, str]:
+def _sniff_raw_mime(img_bytes: bytes, fallback: str = "image/jpeg") -> str:
+    if img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if img_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    return fallback or "image/jpeg"
+
+
+def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str, *, orig_mime: str = "") -> tuple[bytes, str]:
     """Add a crisp top identification nameplate to an avatar reference image so image/edit models never swap faces."""
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
-            rgb = im.convert("RGB")
+            if im.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", im.size, (16, 18, 24))
+                rgba = im.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
         w, h = rgb.size
         target_w = max(320, min(640, w))
-        target_h = max(320, int(round(h * (target_w / max(1, w)))))
+        target_h = max(1, int(round(h * (target_w / max(1, w)))))
         if (w, h) != (target_w, target_h):
             rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
         banner_h = 38
         canvas = Image.new("RGB", (target_w, target_h + banner_h), (16, 18, 24))
         draw = ImageDraw.Draw(canvas)
-        try:
-            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 17)
-        except Exception:
-            font = ImageFont.load_default()
+        font = _load_bold_font(17)
         clean_lbl = re.sub(r"\s+", " ", str(label_text or "")).strip()[:42]
         draw.text((10, 9), f"AVATAR: {clean_lbl}", fill=(255, 238, 130), font=font)
         canvas.paste(rgb, (0, banner_h))
@@ -645,7 +753,7 @@ def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str) -> tuple[by
         canvas.save(buf, format="JPEG", quality=90)
         return buf.getvalue(), "image/jpeg"
     except Exception:
-        return img_bytes, "image/jpeg"
+        return img_bytes, _sniff_raw_mime(img_bytes, orig_mime or "image/jpeg")
 
 
 EMOJI_MOOD_KEYWORDS: dict[str, str] = {
@@ -728,7 +836,7 @@ def is_reaction_remove_token(val: str) -> bool:
 
 
 _INLINE_REACT_RE = re.compile(
-    r"\[\s*react(?:\s+#?(\d+))?\s*:\s*([^\[\]\r\n]{1,14}?)\s*\]",
+    r"\[\s*react(?:\s+#(\d+))?\s*:\s*([^\[\]\r\n]{1,16}?)\s*\]",
     flags=re.I,
 )
 
@@ -736,6 +844,7 @@ _INLINE_REACT_RE = re.compile(
 def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[tuple[int, str]]]:
     """Strip inline `[react: 🔥]` / `[react #123: 🤡]` / `[react #123: remove]` tags from LLM reply.
 
+    Leaves normal technical text like `[React: hooks]` or `[React 19: SSR]` completely untouched.
     Returns `(clean_text, [(msg_id, emoji_or_empty_for_remove)])`.
     """
     if not text or "react" not in text.lower():
@@ -746,10 +855,17 @@ def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[
     def _sub(m: re.Match[str]) -> str:
         raw_id = m.group(1)
         raw_em = (m.group(2) or "").strip()
-        mid = int(raw_id) if (raw_id and raw_id.isdigit() and int(raw_id) > 0) else int(default_msg_id or 0)
         em_tok = raw_em.split()[0][:10] if raw_em.split() else ""
-        if mid > 0 and em_tok:
-            norm_em = "" if is_reaction_remove_token(em_tok) else normalize_tg_reaction_emoji(em_tok)
+        if not em_tok:
+            return m.group(0)
+        is_rem = is_reaction_remove_token(em_tok)
+        has_non_ascii = any(ord(ch) > 127 for ch in em_tok)
+        # Never strip plain ASCII words like "[React: hooks]" or "[React: SSR]"
+        if not is_rem and not has_non_ascii:
+            return m.group(0)
+        mid = int(raw_id) if (raw_id and raw_id.isdigit() and int(raw_id) > 0) else int(default_msg_id or 0)
+        if mid > 0:
+            norm_em = "" if is_rem else normalize_tg_reaction_emoji(em_tok)
             if (mid, norm_em) not in seen and len(found) < 2:
                 seen.add((mid, norm_em))
                 found.append((mid, norm_em))

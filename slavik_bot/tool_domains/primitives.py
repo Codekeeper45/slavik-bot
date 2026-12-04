@@ -16,6 +16,7 @@ import logging
 import re
 import sqlite3
 import tarfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -384,7 +385,8 @@ async def exec_inspect_attachment(
 # 3. chat_sql — Isolated Read-Only Analytical SQL over current chat_messages
 # ==============================================================================
 
-_CHAT_SQL_CACHE: dict[tuple[str, int], tuple[float, int, int, sqlite3.Connection]] = {}
+_CHAT_SQL_CACHE: dict[tuple[str, int], tuple[float, int, int, sqlite3.Connection, threading.Lock]] = {}
+_CHAT_SQL_LOCK = threading.Lock()
 _CHAT_SQL_FORBIDDEN_RE = re.compile(
     r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER|LOAD_EXTENSION)\b",
     re.I,
@@ -534,65 +536,74 @@ def run_chat_sql_sync(
     finally:
         src_ro.close()
 
-    cached = _CHAT_SQL_CACHE.get(key)
     now_m = time.monotonic()
-    if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
-        mem = cached[3]
-    else:
-        if cached:
+    evicted_conns: list[tuple[sqlite3.Connection, threading.Lock]] = []
+    with _CHAT_SQL_LOCK:
+        cached = _CHAT_SQL_CACHE.get(key)
+        if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
+            mem, entry_lock = cached[3], cached[4]
+        else:
+            if cached:
+                evicted_conns.append((cached[3], cached[4]))
+            if len(_CHAT_SQL_CACHE) >= 8:
+                old_k = next(iter(_CHAT_SQL_CACHE))
+                old_entry = _CHAT_SQL_CACHE.pop(old_k, None)
+                if old_entry and old_entry is not cached:
+                    evicted_conns.append((old_entry[3], old_entry[4]))
+            mem, _ = _build_isolated_chat_memdb(db_path, chat_id)
+            entry_lock = threading.Lock()
+            _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem, entry_lock)
+
+    for old_mem, old_lock in evicted_conns:
+        with old_lock:
             try:
-                cached[3].close()
+                old_mem.close()
             except Exception:
                 pass
-        if len(_CHAT_SQL_CACHE) >= 8:
-            old_k = next(iter(_CHAT_SQL_CACHE))
-            try:
-                _CHAT_SQL_CACHE[old_k][3].close()
-            except Exception:
-                pass
-            _CHAT_SQL_CACHE.pop(old_k, None)
-        mem, _ = _build_isolated_chat_memdb(db_path, chat_id)
-        _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem)
 
-    deadline = time.monotonic() + max(0.05, float(timeout_ms) / 1000.0)
-    aborted = {"flag": False}
-
-    def _progress() -> int:
-        if time.monotonic() > deadline:
-            aborted["flag"] = True
-            return 1
-        return 0
-
-    mem.set_progress_handler(_progress, 4000)
     lim = max(1, min(500, int(limit or 200)))
-    try:
-        cur = mem.execute(q, list(params or ()))
-        cols = [d[0] for d in (cur.description or ())]
-        fetched = cur.fetchmany(lim + 1)
-        truncated = len(fetched) > lim
-        rows_out = [dict(zip(cols, list(r))) for r in fetched[:lim]]
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        return {
-            "ok": True,
-            "chat_id": int(chat_id),
-            "total_local_messages": cur_cnt,
-            "min_msg_id": cur_min,
-            "max_msg_id": cur_max,
-            "db_span_utc5": db_span_utc5,
-            "columns": cols,
-            "row_count": len(rows_out),
-            "truncated": truncated,
-            "elapsed_ms": elapsed_ms,
-            "rows": rows_out,
-        }
-    except sqlite3.OperationalError as oe:
-        if aborted["flag"] or "interrupted" in str(oe).lower():
-            return {"ok": False, "error": f"SQL-запрос прерван по таймауту ({timeout_ms}мс) — упрости запрос."}
-        return {"ok": False, "error": f"SQL ошибка: {oe}"}
-    except sqlite3.DatabaseError as de:
-        return {"ok": False, "error": f"SQL отклонён защитой: {de}"}
-    finally:
-        mem.set_progress_handler(None, 0)
+    with entry_lock:
+        deadline = time.monotonic() + max(0.05, float(timeout_ms) / 1000.0)
+        aborted = {"flag": False}
+
+        def _progress() -> int:
+            if time.monotonic() > deadline:
+                aborted["flag"] = True
+                return 1
+            return 0
+
+        mem.set_progress_handler(_progress, 4000)
+        try:
+            cur = mem.execute(q, list(params or ()))
+            cols = [d[0] for d in (cur.description or ())]
+            fetched = cur.fetchmany(lim + 1)
+            truncated = len(fetched) > lim
+            rows_out = [dict(zip(cols, list(r))) for r in fetched[:lim]]
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "ok": True,
+                "chat_id": int(chat_id),
+                "total_local_messages": cur_cnt,
+                "min_msg_id": cur_min,
+                "max_msg_id": cur_max,
+                "db_span_utc5": db_span_utc5,
+                "columns": cols,
+                "row_count": len(rows_out),
+                "truncated": truncated,
+                "elapsed_ms": elapsed_ms,
+                "rows": rows_out,
+            }
+        except sqlite3.OperationalError as oe:
+            if aborted["flag"] or "interrupted" in str(oe).lower():
+                return {"ok": False, "error": f"SQL-запрос прерван по таймауту ({timeout_ms}мс) — упрости запрос."}
+            return {"ok": False, "error": f"SQL ошибка: {oe}"}
+        except sqlite3.DatabaseError as de:
+            return {"ok": False, "error": f"SQL отклонён защитой: {de}"}
+        finally:
+            try:
+                mem.set_progress_handler(None, 0)
+            except Exception:
+                pass
 
 
 async def exec_chat_sql(
@@ -890,10 +901,38 @@ async def exec_telegram_poll(
         else:
             act = "create"
 
+    async def _load_chat_polls(limit_p: int = 10) -> Optional[list[dict[str, Any]]]:
+        db_obj = getattr(ctx, "db", None)
+        if db_obj is None:
+            return None
+        if hasattr(db_obj, "list_active_polls"):
+            return list(await db_obj.list_active_polls(int(ctx.chat_id), limit=limit_p) or [])
+        if hasattr(db_obj, "list_recent_chat_polls"):
+            return list(await db_obj.list_recent_chat_polls(int(ctx.chat_id), limit=limit_p, max_age_sec=604800.0) or [])
+        return None
+
+    async def _persist_poll_updates(upd_res: Any, mid_v: int) -> None:
+        db_obj = getattr(ctx, "db", None)
+        if db_obj is None or not hasattr(db_obj, "upsert_chat_poll"):
+            return
+        try:
+            from ..context_enrichment import extract_poll_update_snapshot
+
+            for u_item in (getattr(upd_res, "updates", None) or [upd_res]):
+                pid_u = str(getattr(u_item, "poll_id", "") or "")
+                if not pid_u or (getattr(u_item, "results", None) is None and getattr(u_item, "poll", None) is None):
+                    continue
+                prev_p = await db_obj.get_chat_poll_by_id(pid_u) if hasattr(db_obj, "get_chat_poll_by_id") else None
+                up_snap = extract_poll_update_snapshot(u_item, prev=prev_p)
+                if up_snap:
+                    await db_obj.upsert_chat_poll(chat_id=int(ctx.chat_id), msg_id=mid_v, **up_snap)
+        except Exception as pe:
+            log.debug("Failed to persist poll update chat=%s msg=%s: %s", ctx.chat_id, mid_v, pe)
+
     if act == "list":
-        if getattr(ctx, "db", None) is None or not hasattr(ctx.db, "list_active_polls"):
+        polls = await _load_chat_polls(limit_p=10)
+        if polls is None:
             return "Список опросов недоступен."
-        polls = await ctx.db.list_active_polls(int(ctx.chat_id), limit=6)
         if not polls:
             return "Активных опросов в этом чате в базе нет."
         out_l = []
@@ -926,9 +965,9 @@ async def exec_telegram_poll(
                     live_msg = cand_msg
             except Exception:
                 pass
-        if mid <= 0 and getattr(ctx, "db", None) is not None and hasattr(ctx.db, "list_active_polls"):
+        if mid <= 0:
             try:
-                active_p = await ctx.db.list_active_polls(int(ctx.chat_id), limit=5)
+                active_p = await _load_chat_polls(limit_p=8) or []
                 for pl in active_p:
                     if not pl.get("closed") and int(pl.get("msg_id") or 0) > 0:
                         mid = int(pl["msg_id"])
@@ -961,8 +1000,19 @@ async def exec_telegram_poll(
                 if isinstance(opt_b, str):
                     opt_b = opt_b.encode("utf-8")
                 answers.append((idx_a, _ans_text(getattr(ans, "text", "")), bytes(opt_b)))
-        elif getattr(ctx, "db", None) is not None and hasattr(ctx.db, "list_active_polls"):
-            for pl in await ctx.db.list_active_polls(int(ctx.chat_id), limit=12):
+            # Ensure pre-existing poll is seeded in chat_polls before voting/retracting
+            if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
+                try:
+                    from ..context_enrichment import extract_poll_snapshot
+
+                    seed_snap = extract_poll_snapshot(live_msg, int(ctx.chat_id), int(getattr(ctx, "thread_id", 0) or 0))
+                    if seed_snap:
+                        await ctx.db.upsert_chat_poll(**seed_snap)
+                except Exception:
+                    pass
+        else:
+            cached_polls = await _load_chat_polls(limit_p=16) or []
+            for pl in cached_polls:
                 if int(pl.get("msg_id") or 0) == mid:
                     poll_q = str(pl.get("question") or "")
                     poll_closed = bool(pl.get("closed"))
@@ -988,11 +1038,12 @@ async def exec_telegram_poll(
         if is_retract:
             if poll_quiz:
                 return f"В викторине #{mid} («{poll_q}») Telegram не позволяет отменить отданный голос."
-            await ctx.sender.run_action_safe(
+            upd_ret = await ctx.sender.run_action_safe(
                 ctx.chat_id,
                 lambda: ctx.client(SendVoteRequest(peer=ctx.chat_id, msg_id=mid, options=[])),
                 remember_own=False,
             )
+            await _persist_poll_updates(upd_ret, mid)
             return f"Голос в опросе #{mid} («{poll_q}») отменён (options=[])."
 
         raw_sels = vote_options if isinstance(vote_options, (list, tuple)) else ([vote_options] if vote_options is not None else [])
@@ -1002,19 +1053,28 @@ async def exec_telegram_poll(
             if isinstance(sel, bool) or sel is None:
                 continue
             matched: Optional[tuple[int, str, bytes]] = None
-            if isinstance(sel, int) or (isinstance(sel, str) and sel.strip().isdigit()):
-                si = int(sel)
+            if isinstance(sel, int):
                 for tup in answers:
-                    if tup[0] == si:
+                    if tup[0] == sel:
                         matched = tup
                         break
             else:
-                s_low = str(sel).strip().lower()
+                s_raw = str(sel).strip()
+                s_low = s_raw.lower()
                 if s_low:
+                    # 1. Exact option text match FIRST (handles numeric answers like "2026" or "2"!)
                     for tup in answers:
                         if tup[1].lower() == s_low:
                             matched = tup
                             break
+                    # 2. 0-based integer index fallback if string is pure digits
+                    if matched is None and s_raw.isdigit():
+                        si = int(s_raw)
+                        for tup in answers:
+                            if tup[0] == si:
+                                matched = tup
+                                break
+                    # 3. Substring match fallback
                     if matched is None:
                         for tup in answers:
                             if s_low in tup[1].lower():
@@ -1039,17 +1099,7 @@ async def exec_telegram_poll(
             lambda: ctx.client(SendVoteRequest(peer=ctx.chat_id, msg_id=mid, options=opt_bytes_list)),
             remember_own=False,
         )
-        # Persist updated poll results if Telegram returned UpdateMessagePoll in Updates
-        if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
-            try:
-                from ..context_enrichment import extract_poll_update_snapshot
-                for u_item in (getattr(upd_res, "updates", None) or [upd_res]):
-                    if getattr(u_item, "poll_id", None) is not None and getattr(u_item, "results", None) is not None:
-                        up_snap = extract_poll_update_snapshot(u_item)
-                        if up_snap:
-                            await ctx.db.upsert_chat_poll(chat_id=int(ctx.chat_id), msg_id=mid, **up_snap)
-            except Exception:
-                pass
+        await _persist_poll_updates(upd_res, mid)
 
         chosen_lbls = ", ".join(f"[{i}] «{t}»" for i, t, _ in chosen)
         raw_codes = [b.decode("ascii", errors="replace") for b in opt_bytes_list]

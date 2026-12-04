@@ -491,7 +491,8 @@ class SlavikUserbot:
                     continue
                 if (time.monotonic() - self._last_turn_activity_ts) < 90.0:
                     continue
-                if self.client and self.authorized and (time.monotonic() - float(getattr(self, "_last_sticker_sync_ts", 0.0) or 0.0)) > 21600.0:
+                _last_st_ts = getattr(self, "_last_sticker_sync_ts", None)
+                if self.client and self.authorized and (_last_st_ts is None or (time.monotonic() - float(_last_st_ts)) > 21600.0):
                     self._last_sticker_sync_ts = time.monotonic()
                     try:
                         await self.sync_account_stickers(describe_with_vision=True)
@@ -549,7 +550,12 @@ class SlavikUserbot:
                 await self.art.drain_active_jobs(timeout=25.0)
             except Exception as e:
                 log.warning("Art drain on stop failed: %s", e)
-        all_tasks = list(self._bg_tasks) + list(getattr(self.commands, "_auto_del_tasks", set())) + list(getattr(self.art, "_tasks", set()))
+        all_tasks = (
+            list(self._bg_tasks)
+            + list(getattr(self.commands, "_auto_del_tasks", set()))
+            + list(getattr(self.art, "_tasks", set()))
+            + list(getattr(getattr(self, "enrichment", None), "_bg_tasks", set()))
+        )
         for t in all_tasks:
             t.cancel()
         if all_tasks:
@@ -722,15 +728,17 @@ class SlavikUserbot:
                     prev = {}
             avatar_desc = str(prev.get("avatar_desc") or "").strip()
             need_vis = force_vision or (bool(photo_id) and (prev.get("photo_id") != photo_id or not avatar_desc))
+            vis_ok = False
             if not photo_id:
                 avatar_desc = "аватарка не установлена"
+                vis_ok = True
             elif need_vis:
                 try:
                     raw_av = await self.client.download_profile_photo(me, file=bytes)
                     if raw_av:
                         cache_dir = self.settings.db_path.parent / "cache"
                         cache_dir.mkdir(parents=True, exist_ok=True)
-                        (cache_dir / f"self_avatar_{uid}.jpg").write_bytes(raw_av)
+                        await asyncio.to_thread((cache_dir / f"self_avatar_{uid}.jpg").write_bytes, raw_av)
                         vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                         v_txt = await self.llm.vision_describe(
                             raw_av,
@@ -740,14 +748,17 @@ class SlavikUserbot:
                         )
                         if v_txt and v_txt.strip():
                             avatar_desc = re.sub(r"\s+", " ", v_txt).strip()[:260]
+                            vis_ok = True
                 except Exception as av_e:
                     log.debug("Self-avatar vision skipped: %s", av_e)
+            # Only advance persisted photo_id if Vision succeeded (prevents locking stale avatar_desc on transient error!)
+            eff_photo_id = photo_id if (not need_vis or vis_ok) else str(prev.get("photo_id") or "")
             prof = {
                 "user_id": uid,
                 "name": fn,
                 "username": un,
                 "bio": bio[:180],
-                "photo_id": photo_id,
+                "photo_id": eff_photo_id,
                 "avatar_desc": avatar_desc,
                 "updated_at": time.time(),
             }
@@ -768,14 +779,27 @@ class SlavikUserbot:
         self._last_sticker_sync_ts = time.monotonic()
         existing_rows = await self.db.list_stickers(approved_only=False)
         existing_desc_map = {int(r["doc_id"]): str(r.get("description") or "") for r in existing_rows}
+        seen_doc_ids: set[int] = set()
         packs_synced = 0
         stickers_synced = 0
         vision_budget = 8 if describe_with_vision else 0
 
-        async def _ingest_doc(doc: Any, p_short: str, p_title: str, alt_hint: str = "", bonus_tag: str = "") -> None:
+        async def _ingest_doc(
+            doc: Any,
+            p_short: str,
+            p_title: str,
+            alt_hint: str = "",
+            bonus_tag: str = "",
+            *,
+            skip_if_seen: bool = False,
+        ) -> None:
             nonlocal stickers_synced, vision_budget
             if not doc or not getattr(doc, "id", None):
                 return
+            did_i = int(doc.id)
+            if skip_if_seen and did_i in seen_doc_ids:
+                return
+            seen_doc_ids.add(did_i)
             alt = alt_hint
             for attr in (getattr(doc, "attributes", None) or []):
                 if isinstance(attr, DocumentAttributeSticker) and getattr(attr, "alt", ""):
@@ -784,8 +808,12 @@ class SlavikUserbot:
                         ss = getattr(attr, "stickerset", None)
                         p_short = str(getattr(ss, "short_name", "") or "")
             m_tags = enrich_sticker_mood_tags(alt, f"{p_title} {bonus_tag}".strip())
-            prev_desc = existing_desc_map.get(int(doc.id), "")
-            generic_prev = (not prev_desc) or prev_desc.startswith(p_title) or prev_desc.startswith("Стикер ")
+            prev_desc = existing_desc_map.get(did_i, "")
+            generic_prev = (
+                (not prev_desc)
+                or (bool(p_title) and prev_desc.startswith(p_title))
+                or prev_desc.startswith(("Стикер ", "Избранные стикеры", "Недавние стикеры"))
+            )
             desc = prev_desc if (prev_desc and not generic_prev) else f"{p_title or p_short or 'Стикер'} ({alt or '🎭'})"
             if vision_budget > 0 and generic_prev and (getattr(doc, "mime_type", "") or "") == "image/webp":
                 vision_budget -= 1
@@ -804,7 +832,7 @@ class SlavikUserbot:
                 except Exception:
                     pass
             await self.db.upsert_sticker(
-                doc_id=int(doc.id),
+                doc_id=did_i,
                 access_hash=int(doc.access_hash),
                 file_reference_b64=base64.b64encode(getattr(doc, "file_reference", b"") or b"").decode("ascii"),
                 pack_short=p_short or "account_fav",
@@ -815,7 +843,10 @@ class SlavikUserbot:
                 mime_type=getattr(doc, "mime_type", None) or "image/webp",
                 approved=1,
                 added_by=int(self.settings.owner_id or 0),
+                preserve_rejected=True,
+                preserve_existing_meta=True,
             )
+            existing_desc_map[did_i] = desc
             stickers_synced += 1
 
         # 1. All installed sticker sets on the account
@@ -844,7 +875,7 @@ class SlavikUserbot:
         except Exception as ae:
             log.debug("GetAllStickersRequest skipped: %s", ae)
 
-        # 2. Favorited & recently used stickers on the account
+        # 2. Favorited & recently used stickers on the account (skip docs already synced with real pack metadata!)
         for req_obj, tag_lbl, p_lbl in (
             (GetFavedStickersRequest(hash=0), "избранное любимый", "Избранные стикеры"),
             (GetRecentStickersRequest(hash=0, attached=False), "недавние частые", "Недавние стикеры"),
@@ -852,7 +883,7 @@ class SlavikUserbot:
             try:
                 r_res = await self.client(req_obj)
                 for doc in (getattr(r_res, "stickers", None) or [])[:16]:
-                    await _ingest_doc(doc, "", p_lbl, "", bonus_tag=tag_lbl)
+                    await _ingest_doc(doc, "", p_lbl, "", bonus_tag=tag_lbl, skip_if_seen=True)
             except Exception:
                 pass
 
@@ -2250,7 +2281,7 @@ class SlavikUserbot:
             em_c = getattr(getattr(r_cnt, "reaction", None), "emoticon", None) or "custom"
             c_val = int(getattr(r_cnt, "count", 0) or 0)
             if em_c and c_val > 0:
-                counts_map[str(em_c)] = c_val
+                counts_map[str(em_c)] = counts_map.get(str(em_c), 0) + c_val
 
         recent_r = getattr(upd.reactions, "recent_reactions", None) or []
         peer_list: list[dict[str, Any]] = []
@@ -3016,11 +3047,12 @@ class SlavikUserbot:
         )
         if commit and getattr(msg, "reactions", None) and hasattr(self.db, "upsert_message_reactions"):
             try:
-                c_map = {
-                    (getattr(getattr(rc, "reaction", None), "emoticon", None) or "custom"): int(rc.count or 0)
-                    for rc in (getattr(msg.reactions, "results", None) or [])[:10]
-                    if int(getattr(rc, "count", 0) or 0) > 0
-                }
+                c_map: dict[str, int] = {}
+                for rc in (getattr(msg.reactions, "results", None) or [])[:10]:
+                    cv = int(getattr(rc, "count", 0) or 0)
+                    if cv > 0:
+                        ck = str(getattr(getattr(rc, "reaction", None), "emoticon", None) or "custom")
+                        c_map[ck] = c_map.get(ck, 0) + cv
                 p_lst = []
                 for pr in (getattr(msg.reactions, "recent_reactions", None) or [])[:10]:
                     p_u = int(getattr(getattr(pr, "peer_id", None), "user_id", 0) or 0)
@@ -3458,7 +3490,6 @@ class SlavikUserbot:
                 meme_hits=meme_hits,
                 owner_id=int(self.settings.owner_id or 0),
                 sender_id=sender_id,
-                reply_to_msg_id=reply_to_id,
                 include_profiles=False,
             )
             return await generate_style_coach_hint(
@@ -3475,13 +3506,19 @@ class SlavikUserbot:
                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                 allow_reactions=bool(chat.get("allow_reactions", 1)),
                 is_owner=eff_is_owner,
+                owner_id=int(self.settings.owner_id or 0),
                 reply_preview=reply_block[:400] if reply_block else "",
                 extra_context=_sc_extra_ctx,
                 timeout=12.0,
             )
 
+        pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
         try:
             _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
+            if isinstance(_s1_out, asyncio.CancelledError):
+                raise _s1_out
+            if isinstance(_sc_out, asyncio.CancelledError):
+                raise _sc_out
             if not isinstance(_s1_out, BaseException) and _s1_out is not None:
                 s1_res = _s1_out
                 stable_world_block = s1_res.stable_world_block or ""
@@ -3514,6 +3551,22 @@ class SlavikUserbot:
                             "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                         },
                     )
+            elif isinstance(_sc_out, BaseException):
+                log.warning("StyleCoach pre-turn error: %s", _sc_out)
+                if _sc_enabled:
+                    emit_event(
+                        "style_coach",
+                        chat_id=chat_id,
+                        user_id=sender_id,
+                        msg_id=msg_id,
+                        turn_id=turn_id,
+                        ms=0,
+                        ok=False,
+                        echo_info=False,
+                        data={"error": f"{type(_sc_out).__name__}: {str(_sc_out)[:140]}"},
+                    )
+        except asyncio.CancelledError:
+            raise
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
 
@@ -4121,10 +4174,14 @@ class SlavikUserbot:
         final_text = self._clean_final_text(final_text)
         from .tool_domains.batch_helpers import extract_inline_reactions
         final_text, inline_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+        _ir_known_ids = {int(msg_id or 0)} | {int(m.get("msg_id") or 0) for m in (recent or []) if m.get("msg_id")} | set(tctx.verified_msg_ids)
+        if reply_to_id and int(reply_to_id) > 0:
+            _ir_known_ids.add(int(reply_to_id))
+        _ir_max_id = max(_ir_known_ids, default=int(msg_id or 0))
         sent_inline_reaction = False
         if inline_reacts and bool((tctx.chat or chat).get("allow_reactions", 1)) and self.client is not None:
             for _ir_mid, _ir_em in inline_reacts[:2]:
-                if _ir_mid <= 0:
+                if _ir_mid <= 0 or (_ir_max_id > 0 and _ir_mid > _ir_max_id):
                     continue
                 _this_ir_ok = False
                 _ir_is_remove = (_ir_em == "")
@@ -4240,10 +4297,17 @@ class SlavikUserbot:
         elif re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
             # Never leak literal "[SILENT]" into chat (e.g. direct trigger or autonomous turn that already ran tools)
             final_text = ""
+        _autonomous_no_tool_silent = bool(
+            trigger_kind in ("context_ai", "spontaneous")
+            and not ok_tool_names
+            and (bool(inline_reacts) or bool(err_txt))
+        )
         if (
             not final_text
             and not _is_silent_opt_out
+            and not _autonomous_no_tool_silent
             and not sent_inline_reaction
+            and not tctx.ledger.has_reaction()
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_ack_in_turn
@@ -4258,10 +4322,16 @@ class SlavikUserbot:
                         if ok_tool_names
                         else f"Ответь коротко и живо обычным текстом без технических тегов (включая [SILENT]) по сообщению #{msg_id} («{clean_trig[:140]}»)."
                     )
-                    messages.append({
-                        "role": "user",
-                        "content": _fix_prompt,
-                    })
+                    if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+                        messages[-1] = {
+                            "role": "user",
+                            "content": messages[-1]["content"] + "\n\n" + _fix_prompt,
+                        }
+                    else:
+                        messages.append({
+                            "role": "user",
+                            "content": _fix_prompt,
+                        })
                     res_fix = await self.llm.chat_complete(
                         messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=3072, session_key=f"chat_{chat_id}",
                     )
@@ -4270,9 +4340,12 @@ class SlavikUserbot:
                     total_ct += int(res_fix.get("completion_tokens") or 0)
                     total_ms += int(res_fix.get("latency_ms") or 0)
                     final_text = self._clean_final_text(res_fix.get("content") or "")
+                    final_text, _ = extract_inline_reactions(final_text, int(msg_id or 0))
+                    if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+                        final_text = ""
                 except Exception as e_fix:
                     log.warning("Post-empty clean retry failed: %s", e_fix)
-            if not final_text:
+            if not final_text and trigger_kind not in ("context_ai", "spontaneous"):
                 final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!
@@ -4557,7 +4630,7 @@ class SlavikUserbot:
         total_wall_ms = int((time.monotonic() - _pre_t0) * 1000)
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
         turn_phases = {
-            "pre_turn_db_ms": max(0, pre_turn_db_ms - recall_ms_int),
+            "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
             "recall_ms": recall_ms_int,
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
             "llm_ms": int(total_ms),

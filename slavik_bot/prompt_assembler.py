@@ -168,19 +168,14 @@ def assemble_chat_messages(
             txt = txt[:1190] + "…"
         return f"[#{m['msg_id']} {dt}] {who}{re_part}:{media_part} {txt}".strip()
 
-    latest_gen_art_mid = 0
-    for _m_art in tail:
-        if _m_art.get("is_bot") and str(_m_art.get("media_desc") or "").strip().startswith("Сгенерированный "):
-            latest_gen_art_mid = max(latest_gen_art_mid, int(_m_art.get("msg_id") or 0))
-
     def _fmt_one_bot_msg(m: dict[str, Any]) -> str:
         txt = (m.get("text") or "").strip()
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
         raw_md = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()
-        _is_latest_art = bool(raw_md.startswith("Сгенерированный ") and int(m.get("msg_id") or 0) == latest_gen_art_mid)
-        md_cap = 950 if _is_latest_art else 320
+        # Constant per-message cap preserves 100% KV-cache prefix stability even when newer arts arrive
+        md_cap = 650 if raw_md.startswith("Сгенерированный ") else 320
         mdesc = raw_md[:md_cap]
         mid_tag = f"[#{m['msg_id']}] " if (m.get("msg_id") and raw_md.startswith("Сгенерированный ")) else ""
         if txt and mdesc:

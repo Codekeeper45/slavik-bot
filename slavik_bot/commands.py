@@ -464,12 +464,13 @@ class CommandHandler:
                 msg_id=event.id,
                 data={"source": "cmd_delete_own", "msg_ids": targets, "is_owner": eff_owner},
             )
-            try:
-                from telethon.tl.functions.messages import SendReactionRequest
-                from telethon.tl.types import ReactionEmoji
-                await client(SendReactionRequest(peer=chat_id, msg_id=event.id, reaction=[ReactionEmoji(emoticon="👌")]))
-            except Exception:
-                pass
+            if bool(chat_cfg.get("allow_reactions", 1)):
+                try:
+                    from telethon.tl.functions.messages import SendReactionRequest
+                    from telethon.tl.types import ReactionEmoji
+                    await client(SendReactionRequest(peer=chat_id, msg_id=event.id, reaction=[ReactionEmoji(emoticon="👌")]))
+                except Exception:
+                    pass
         except Exception as e:
             await self.sender.send_burst(
                 client, chat_id, f"Не вышло удалить: {esc_html(public_error(e))}",

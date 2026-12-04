@@ -836,6 +836,9 @@ class Database:
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_media_ts ON messages(chat_id, media_type, ts DESC)"
         )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_reactions ON messages(chat_id, msg_id DESC) WHERE reactions_json != ''"
+        )
         # Backfill structured source_kind='generated' for pre-v8.3 legacy generated vault rows
         try:
             await self.conn.execute(
@@ -1753,23 +1756,38 @@ class Database:
         mime_type: str = "image/webp",
         approved: int = 1,
         added_by: int = 0,
+        preserve_rejected: bool = True,
+        preserve_existing_meta: bool = False,
     ) -> None:
+        approved_expr = (
+            "CASE WHEN stickers.approved = 0 THEN 0 ELSE excluded.approved END"
+            if preserve_rejected
+            else "excluded.approved"
+        )
+        if preserve_existing_meta:
+            ps_expr = "CASE WHEN stickers.pack_short != '' AND stickers.pack_short != 'account_fav' THEN stickers.pack_short ELSE excluded.pack_short END"
+            pt_expr = "CASE WHEN stickers.pack_title != '' AND stickers.pack_title NOT IN ('Избранные стикеры', 'Недавние стикеры', 'Избранные аккаунта') THEN stickers.pack_title ELSE excluded.pack_title END"
+            mt_expr = "CASE WHEN stickers.mood_tags != '' THEN stickers.mood_tags ELSE excluded.mood_tags END"
+        else:
+            ps_expr = "CASE WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END"
+            pt_expr = "CASE WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END"
+            mt_expr = "CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END"
         async with self._write_lock:
             await self.conn.execute(
-                """
+                f"""
                 INSERT INTO stickers
                 (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at)
                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_id) DO UPDATE SET
                     access_hash=excluded.access_hash,
                     file_reference_b64=excluded.file_reference_b64,
-                    pack_short=CASE WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END,
-                    pack_title=CASE WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END,
+                    pack_short={ps_expr},
+                    pack_title={pt_expr},
                     alt_emoji=CASE WHEN excluded.alt_emoji != '' THEN excluded.alt_emoji ELSE stickers.alt_emoji END,
                     description=CASE WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END,
-                    mood_tags=CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END,
+                    mood_tags={mt_expr},
                     mime_type=excluded.mime_type,
-                    approved=excluded.approved
+                    approved={approved_expr}
                 """,
                 (
                     doc_id, access_hash, file_reference_b64, pack_short, pack_title,
@@ -4269,6 +4287,20 @@ class Database:
         }
 
     # ---- v9.6.8: Generated Art Metadata & Live Message Reactions ----
+    @staticmethod
+    def _dumps_bounded_list(items: Sequence[Any], max_chars: int, *, drop_oldest: bool = False) -> str:
+        """Serialize a JSON array guaranteeing valid JSON <= max_chars (never slices mid-JSON!)."""
+        lst = list(items or [])
+        while lst:
+            raw = json.dumps(lst, ensure_ascii=False, default=str)
+            if len(raw) <= max_chars:
+                return raw
+            if drop_oldest:
+                lst.pop(0)
+            else:
+                lst.pop()
+        return "[]"
+
     async def save_art_generation(
         self,
         *,
@@ -4287,8 +4319,10 @@ class Database:
     ) -> None:
         if int(msg_id or 0) <= 0:
             return
-        refs_s = json.dumps(list(refs or []), ensure_ascii=False, default=str)[:8000]
-        parts_s = json.dumps([str(p) for p in (participants or []) if str(p).strip()], ensure_ascii=False)[:2000]
+        refs_s = self._dumps_bounded_list(list(refs or []), 8000, drop_oldest=False)
+        parts_s = self._dumps_bounded_list(
+            [str(p) for p in (participants or []) if str(p).strip()], 2000, drop_oldest=False
+        )
         async with self._write_lock:
             await self.conn.execute(
                 """
@@ -4416,13 +4450,46 @@ class Database:
                 )
                 await self.conn.commit()
                 return {"counts": {}, "peers": []}
+            incoming_peers = list(peers or ())[:20]
+            has_incoming_bot_self = any(bool(p.get("is_bot_self")) for p in incoming_peers)
+            removed_bot_emojis: list[str] = []
+            if counts is None and has_incoming_bot_self:
+                # Changing Slavik's single reaction replaces prior is_bot_self=1 row(s) cleanly
+                bcur = await self.conn.execute(
+                    "SELECT emoji FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                    (cid, mid),
+                )
+                removed_bot_emojis = [str(r["emoji"] or "") for r in await bcur.fetchall() if str(r["emoji"] or "")]
+                await self.conn.execute(
+                    "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                    (cid, mid),
+                )
             if replace_peers and peers is not None:
                 # Replace non-bot peer entries when Telegram sends a fresh recent_reactions snapshot
                 await self.conn.execute(
                     "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 0",
                     (cid, mid),
                 )
-            for idx_p, p in enumerate(list(peers or ())[:20]):
+                if has_incoming_bot_self:
+                    await self.conn.execute(
+                        "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                        (cid, mid),
+                    )
+                elif counts is not None:
+                    # Prune stale is_bot_self=1 rows whose emoji no longer exists in Telegram's authoritative counts
+                    live_ems = {str(k).strip()[:16] for k, v in counts.items() if str(k).strip() and int(v or 0) > 0}
+                    if not live_ems:
+                        await self.conn.execute(
+                            "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                            (cid, mid),
+                        )
+                    else:
+                        ph_em = ",".join("?" for _ in live_ems)
+                        await self.conn.execute(
+                            f"DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1 AND emoji NOT IN ({ph_em})",
+                            [cid, mid, *live_ems],
+                        )
+            for idx_p, p in enumerate(incoming_peers):
                 uid = int(p.get("uid") or p.get("user_id") or 0)
                 em = str(p.get("emoji") or "").strip()[:16]
                 if not em:
@@ -4465,7 +4532,7 @@ class Database:
                     if str(k).strip() and int(v or 0) > 0:
                         merged_counts[str(k).strip()[:16]] = int(v)
             else:
-                # Preserve previous counts if caller only added a single reaction (e.g. bot's own _do_react)
+                # Preserve previous counts if caller only added/changed a single reaction (e.g. bot's own _do_react)
                 mcur = await self.conn.execute(
                     "SELECT reactions_json FROM messages WHERE chat_id = ? AND msg_id = ?",
                     (cid, mid),
@@ -4479,11 +4546,19 @@ class Database:
                                 merged_counts[str(k)] = int(v)
                     except Exception:
                         pass
+                for rem_em in removed_bot_emojis:
+                    if rem_em in merged_counts:
+                        nv = int(merged_counts[rem_em]) - 1
+                        if nv <= 0:
+                            merged_counts.pop(rem_em, None)
+                        else:
+                            merged_counts[rem_em] = nv
             peer_tally: dict[str, int] = {}
             for sp in stored_peers:
                 peer_tally[sp["emoji"]] = peer_tally.get(sp["emoji"], 0) + 1
             for em_k, p_cnt in peer_tally.items():
-                merged_counts[em_k] = max(merged_counts.get(em_k, 0), p_cnt)
+                if counts is None or em_k in merged_counts:
+                    merged_counts[em_k] = max(merged_counts.get(em_k, 0), p_cnt)
             summary_obj = {"counts": merged_counts, "peers": stored_peers[:18]}
             summary_json = json.dumps(summary_obj, ensure_ascii=False) if (merged_counts or stored_peers) else ""
             await self.conn.execute(
@@ -4720,6 +4795,8 @@ class Database:
             if photo_id is not None and old_pid and new_pid and new_pid != old_pid:
                 prev_pid = old_pid
                 av_chg = now
+            elif photo_id == "" and old_pid:
+                av_chg = 0.0
             row_vals = {
                 "user_id": uid,
                 "display_name": (display_name or str(prev.get("display_name") or ""))[:64],
@@ -4807,6 +4884,59 @@ class Database:
             await self.conn.commit()
             return {"chat_id": cid, "user_id": uid, "role": eff_role, "custom_title": eff_title, "last_seen_ts": new_last, "prev_seen_ts": new_prev}
 
+    async def sync_chat_admins(
+        self,
+        chat_id: int,
+        admins: Sequence[tuple[int, str, str]],
+    ) -> int:
+        """Atomically upsert current chat admins/creators and demote any removed admins in one transaction."""
+        cid = int(chat_id)
+        now = time.time()
+        clean_entries: list[tuple[int, str, str]] = []
+        active_uids: list[int] = []
+        for uid_raw, role_raw, title_raw in list(admins or ()):
+            uid = int(uid_raw or 0)
+            if uid <= 0:
+                continue
+            r_val = str(role_raw or "admin")[:24]
+            t_val = str(title_raw or "")[:64]
+            clean_entries.append((uid, r_val, t_val))
+            active_uids.append(uid)
+        async with self._write_lock:
+            for uid, r_val, t_val in clean_entries:
+                await self.conn.execute(
+                    """
+                    INSERT INTO chat_member_roles(chat_id, user_id, role, custom_title, last_seen_ts, prev_seen_ts, updated_at)
+                    VALUES(?, ?, ?, ?, 0.0, 0.0, ?)
+                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                        role=excluded.role,
+                        custom_title=excluded.custom_title,
+                        updated_at=excluded.updated_at
+                    """,
+                    (cid, uid, r_val, t_val, now),
+                )
+            if active_uids:
+                ph = ",".join("?" for _ in active_uids)
+                await self.conn.execute(
+                    f"""
+                    UPDATE chat_member_roles
+                    SET role = 'member', custom_title = '', updated_at = ?
+                    WHERE chat_id = ? AND role IN ('admin', 'creator') AND user_id NOT IN ({ph})
+                    """,
+                    [now, cid, *active_uids],
+                )
+            else:
+                await self.conn.execute(
+                    """
+                    UPDATE chat_member_roles
+                    SET role = 'member', custom_title = '', updated_at = ?
+                    WHERE chat_id = ? AND role IN ('admin', 'creator')
+                    """,
+                    (now, cid),
+                )
+            await self.conn.commit()
+        return len(clean_entries)
+
     async def get_chat_member_roles(self, chat_id: int, user_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
         uids = [int(u) for u in user_ids if int(u or 0) > 0][:20]
         if not uids:
@@ -4883,9 +5013,10 @@ class Database:
                         "options": [str(x)[:80] for x in voter_update["options"][:4]],
                     })
                 voters = voters[-25:]
-            eff_tot = max(int(total_voters or 0), int(prev.get("total_voters") or 0) if options is None else 0, sum(int(o.get("voters") or 0) for o in eff_opts if not eff_quiz))
             if options is not None and total_voters >= 0:
                 eff_tot = int(total_voters)
+            else:
+                eff_tot = max(int(total_voters or 0), int(prev.get("total_voters") or 0))
             await self.conn.execute(
                 """
                 INSERT INTO chat_polls(poll_id, chat_id, msg_id, thread_id, question, is_quiz, closed, total_voters, options_json, voters_json, updated_at)
@@ -4903,8 +5034,8 @@ class Database:
                 """,
                 (
                     pid, eff_cid, eff_mid, eff_tid, eff_q, eff_quiz, eff_closed, eff_tot,
-                    json.dumps(eff_opts, ensure_ascii=False)[:4000],
-                    json.dumps(voters, ensure_ascii=False)[:3000],
+                    self._dumps_bounded_list(eff_opts, 4000, drop_oldest=False),
+                    self._dumps_bounded_list(voters, 3000, drop_oldest=True),
                     now,
                 ),
             )
@@ -4931,7 +5062,28 @@ class Database:
         cutoff = time.time() - max_age_sec
         cur = await self.ro_conn.execute(
             "SELECT * FROM chat_polls WHERE chat_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
-            (int(chat_id), cutoff, max(1, min(6, int(limit or 2)))),
+            (int(chat_id), cutoff, max(1, min(20, int(limit or 2)))),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                d["options"] = json.loads(d.get("options_json") or "[]")
+            except Exception:
+                d["options"] = []
+            try:
+                d["voters"] = json.loads(d.get("voters_json") or "[]")
+            except Exception:
+                d["voters"] = []
+            out.append(d)
+        return out
+
+    async def list_active_polls(self, chat_id: int, limit: int = 10, max_age_sec: float = 604800.0) -> list[dict[str, Any]]:
+        """List recent polls in a chat (open polls ordered first) for telegram_poll(action='list'|'vote')."""
+        cutoff = time.time() - max_age_sec
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM chat_polls WHERE chat_id = ? AND updated_at >= ? ORDER BY closed ASC, updated_at DESC LIMIT ?",
+            (int(chat_id), cutoff, max(1, min(20, int(limit or 10)))),
         )
         out: list[dict[str, Any]] = []
         for r in await cur.fetchall():

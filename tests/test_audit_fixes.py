@@ -33,10 +33,12 @@ def test_h1_static_ast_signatures() -> None:
     cls_map: dict[str, type] = {}
     cls_defs: dict[str, set[str]] = {}
 
-    for py in sorted(root.glob("*.py")):
+    py_files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+    for py in py_files:
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         if py.name != "__init__.py":
-            mname = "slavik_bot." + py.stem
+            rel_parts = py.relative_to(root).with_suffix("").parts
+            mname = "slavik_bot." + ".".join(rel_parts)
             mod = importlib.import_module(mname)
             for name, obj in inspect.getmembers(mod, inspect.isclass):
                 if obj.__module__ == mname:
@@ -81,10 +83,11 @@ def test_h1_static_ast_signatures() -> None:
         "skills_forge": "SkillsForge",
         "sticker_pack": "SlavikStickerPackManager",
         "diag": "DiagnosticsMonitor",
+        "enrichment": "ContextEnrichmentEngine",
     }
 
     errors: list[str] = []
-    for py in sorted(root.glob("*.py")):
+    for py in py_files:
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         # Check self.* inside classes (including inherited mixin methods from cls_map MRO)
         for node in ast.walk(tree):
@@ -92,6 +95,8 @@ def test_h1_static_ast_signatures() -> None:
                 defined = set(cls_defs.get(node.name, set()))
                 if node.name in cls_map:
                     defined |= set(dir(cls_map[node.name]))
+                    if node.name.endswith("Mixin") and "ToolExecutor" in cls_map and cls_map[node.name] in cls_map["ToolExecutor"].__mro__:
+                        defined |= set(dir(cls_map["ToolExecutor"]))
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
                         if isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self":
@@ -125,7 +130,9 @@ def test_h1_static_ast_signatures() -> None:
                 continue
             try:
                 sig = inspect.signature(fn)
-                sig.bind(*([None] * (1 + len(node.args))), **{kw.arg: None for kw in node.keywords})
+                raw_attr = inspect.getattr_static(cls, meth, None)
+                extra_self = 0 if isinstance(raw_attr, staticmethod) else 1
+                sig.bind(*([None] * (extra_self + len(node.args))), **{kw.arg: None for kw in node.keywords})
             except TypeError as te:
                 errors.append(f"{py}:{node.lineno} bad sig {cname}.{meth}: {te}")
 

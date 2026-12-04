@@ -640,7 +640,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
 
         c = self.ctx
         if not c.chat.get("allow_reactions", 1):
-            return "Реакции выключены в этом чате."
+            return "ОТКАЗ: Реакции выключены в этом чате."
         self._consume_rpc_budget("react", non_owner_max=4, owner_max=8)
         mid = int(msg_id or c.msg_id)
         if remove or is_reaction_remove_token(emoji):
@@ -1073,8 +1073,9 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         if not c.chat.get("allow_voice", 1):
             return "Голосовые сообщения отключены в этом чате."
         txt = normalize_owner_name((text or "").strip())
-        if not txt:
-            raise ValueError("Пустой текст для голосового")
+        speakable_txt = re.sub(r"\[[^\]]*\]", " ", txt).strip()
+        if not txt or not speakable_txt:
+            raise ValueError("Пустой произносимый текст для голосового")
         p_voice = str((c.persona or {}).get("voice_id") or "").strip()
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
         explicit_v = (voice_id or "").strip()
@@ -1147,27 +1148,49 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             prov = global_prov or "edge"
             voice = raw_voice or DEFAULT_FISH_VOICE_ID
 
-        ogg = await c.llm.synthesize_voice_ogg(
-            txt,
-            provider=prov,
-            voice=voice,
-            style=eff_style,
-            scene=scene,
-            pace=pace,
-            accent=accent,
-            speakers=speakers,
-        )
+        tts_meta: dict[str, str] = {}
+        try:
+            ogg = await c.llm.synthesize_voice_ogg(
+                txt,
+                provider=prov,
+                voice=voice,
+                style=eff_style,
+                scene=scene,
+                pace=pace,
+                accent=accent,
+                speakers=speakers,
+                meta_out=tts_meta,
+            )
+        except TypeError:
+            ogg = await c.llm.synthesize_voice_ogg(
+                txt,
+                provider=prov,
+                voice=voice,
+                style=eff_style,
+                scene=scene,
+                pace=pace,
+                accent=accent,
+                speakers=speakers,
+            )
         self._consume_media_send()
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
-        sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio")
+        sent_id = await c.sender.send_file_safe(
+            c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio", thread_id=c.thread_id
+        )
+        eff_prov = tts_meta.get("provider") or prov
+        eff_model = tts_meta.get("model") or (c.settings.fish_audio_model if eff_prov == "fish" else eff_prov)
+        eff_voice_id = tts_meta.get("voice") or voice
+        eff_voice_disp = voice_display if (eff_prov == prov and eff_voice_id == voice) else eff_voice_id
+        fb_tag = " [fallback]" if tts_meta.get("fallback") == "1" else ""
         style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
-        prov_tag = f"Fish Audio {c.settings.fish_audio_model}" if prov == "fish" else prov
+        prov_tag = (f"Fish Audio {eff_model}" if eff_prov == "fish" else f"{eff_prov} ({eff_model})") + fb_tag
         src_tag = f" | источник: {lyrics_source_url[:90]}" if lyrics_source_url else ""
-        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_display}{style_tag}{src_tag}): {txt[:500]}")
+        desc_txt = f"{txt[:500]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 500 else txt
+        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {eff_voice_disp}{style_tag}{src_tag}): {desc_txt}")
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
-        echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={voice_display} ({voice})"]
+        echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={eff_voice_disp} ({eff_voice_id})"]
         if eff_style:
             echo_bits.append(f"style={eff_style[:50]}")
         if scene:
@@ -1178,9 +1201,10 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             echo_bits.append(f"accent={accent[:30]}")
         if lyrics_source_url:
             echo_bits.append(f"lyrics_source={lyrics_source_url[:100]}")
+        spoken_echo = f"{txt[:600]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 600 else txt
         return (
             f"Голосовое отправлено ({' | '.join(echo_bits)}).\n"
-            f"Фактически озвученный текст: «{txt[:600]}»\n"
+            f"Фактически переданный в синтезатор текст: «{spoken_echo}»\n"
             "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс») и не дублируй сказанное текстом — "
             "если в запросе не было отдельных текстовых вопросов и озвученный текст/параметры выше корректны, верни пустой финальный ответ."
         )
@@ -1223,40 +1247,64 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             cands = await c.db.search_stickers(query=query, emoji=emoji, pack=pack, limit=6)
             if cands:
                 match = cands[0]
-        # On-demand live Telegram pack lookup if `pack` short_name was specified and isn't in SQLite yet
+        # On-demand live Telegram pack lookup ONLY for installed account packs (or explicit owner request)
+        # to prevent unvetted arbitrary public packs from bypassing moderation or polluting global stickers!
         if not match and pack.strip() and c.client is not None:
-            try:
-                from .tool_domains.batch_helpers import enrich_sticker_mood_tags
-                s_short = pack.strip().split("/")[-1].strip()
-                res_set = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=s_short), hash=0))
-                p_title = getattr(res_set.set, "title", "") or s_short
-                alt_m: dict[int, str] = {}
-                for pk_o in (res_set.packs or []):
-                    for did_o in (pk_o.documents or []):
-                        alt_m.setdefault(int(did_o), str(pk_o.emoticon or ""))
-                for doc_o in (res_set.documents or [])[:24]:
-                    alt_o = alt_m.get(int(doc_o.id), "")
-                    for attr_o in (doc_o.attributes or []):
-                        if isinstance(attr_o, DocumentAttributeSticker) and attr_o.alt:
-                            alt_o = attr_o.alt
-                    await c.db.upsert_sticker(
-                        doc_id=int(doc_o.id),
-                        access_hash=int(doc_o.access_hash),
-                        file_reference_b64=base64.b64encode(doc_o.file_reference or b"").decode("ascii"),
-                        pack_short=s_short,
-                        pack_title=p_title,
-                        alt_emoji=alt_o,
-                        description=f"{p_title} ({alt_o})",
-                        mood_tags=enrich_sticker_mood_tags(alt_o, p_title),
-                        mime_type=doc_o.mime_type or "image/webp",
-                        approved=1,
-                        added_by=int(c.settings.owner_id or 0),
+            s_short = pack.strip().split("?")[0].split("#")[0].rstrip("/").split("/")[-1].strip()
+            if s_short:
+                installed_allowed = False
+                if c.is_owner:
+                    installed_allowed = True
+                else:
+                    try:
+                        from telethon.tl.functions.messages import GetAllStickersRequest
+
+                        all_st = await c.client(GetAllStickersRequest(hash=0))
+                        installed_shorts = {
+                            str(getattr(st_s, "short_name", "") or "").lower()
+                            for st_s in (getattr(all_st, "sets", None) or [])
+                        }
+                        installed_allowed = s_short.lower() in installed_shorts
+                    except Exception:
+                        installed_allowed = False
+                if not installed_allowed:
+                    return (
+                        f"ОТКАЗ: Пак «{s_short}» не установлен на аккаунте Славика — "
+                        "подгружать произвольные внешние стикерпаки может только Owner."
                     )
-                cands2 = await c.db.search_stickers(query=query, emoji=emoji, pack=s_short, limit=4)
-                if cands2:
-                    match = cands2[0]
-            except Exception as pk_e:
-                log.debug("Live pack fetch in send_sticker skipped (%s): %s", pack, pk_e)
+                try:
+                    from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+
+                    res_set = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=s_short), hash=0))
+                    p_title = getattr(res_set.set, "title", "") or s_short
+                    alt_m: dict[int, str] = {}
+                    for pk_o in (res_set.packs or []):
+                        for did_o in (pk_o.documents or []):
+                            alt_m.setdefault(int(did_o), str(pk_o.emoticon or ""))
+                    for doc_o in (res_set.documents or [])[:24]:
+                        alt_o = alt_m.get(int(doc_o.id), "")
+                        for attr_o in (doc_o.attributes or []):
+                            if isinstance(attr_o, DocumentAttributeSticker) and attr_o.alt:
+                                alt_o = attr_o.alt
+                        await c.db.upsert_sticker(
+                            doc_id=int(doc_o.id),
+                            access_hash=int(doc_o.access_hash),
+                            file_reference_b64=base64.b64encode(doc_o.file_reference or b"").decode("ascii"),
+                            pack_short=s_short,
+                            pack_title=p_title,
+                            alt_emoji=alt_o,
+                            description=f"{p_title} ({alt_o})",
+                            mood_tags=enrich_sticker_mood_tags(alt_o, p_title),
+                            mime_type=doc_o.mime_type or "image/webp",
+                            approved=1,
+                            added_by=int(c.settings.owner_id or 0),
+                            preserve_rejected=True,
+                        )
+                    cands2 = await c.db.search_stickers(query=query, emoji=emoji, pack=s_short, limit=4)
+                    if cands2:
+                        match = cands2[0]
+                except Exception as pk_e:
+                    log.debug("Live pack fetch in send_sticker skipped (%s): %s", pack, pk_e)
         if not match:
             if int(doc_id or 0) > 0:
                 return f"Стикер doc_id={doc_id} не найден — передай doc_id из подборки ИЛИ вызови send_sticker(query='...', emoji='...')."
