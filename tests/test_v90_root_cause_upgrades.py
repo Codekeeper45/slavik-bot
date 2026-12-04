@@ -441,7 +441,7 @@ def test_w4_w5_speaker_separation_compact_schemas_and_time_parser():
         sender_name="один раз", msg_id=101, trigger_text="Мне просто надо поставить винду",
     )
     tail_content = asm.messages[-1]["content"]
-    assert "Wayne Greenfield" in tail_content and "не приписывай их реплики" in tail_content
+    assert "Wayne Greenfield" in tail_content and "различай, кому принадлежат их реплики" in tail_content
 
     # Time parser cleanly extracted into slavik_bot.time_parser and re-exported in diagnostics
     assert parse_natural_when is tp_parse_natural_when

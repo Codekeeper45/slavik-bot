@@ -368,7 +368,7 @@ async def test_v971_reaction_remove_inline_ast_and_style_coach(tmp_path):
 
     # 4. StyleCoach tuning & Web UI allow_reactions toggle guard
     tail = format_style_coach_tail_block("Ответь дерзко", intensity="sharp")
-    assert "ChatGPT от OpenAI" in tail and "череду извинений" in tail
+    assert "ChatGPT от OpenAI" in tail and "извинений" in tail
 
     ui_html = (repo_root / "slavik_bot" / "web_ui.html").read_text(encoding="utf-8")
     assert 'id="creact_${cid}"' in ui_html

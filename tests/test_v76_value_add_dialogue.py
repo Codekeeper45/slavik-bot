@@ -65,8 +65,8 @@ def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
         trigger_kind="direct",
     )
     tail_direct = p_direct.messages[-1]["content"]
-    assert "Сейчас к тебе обращается Mirs" in tail_direct
-    assert "Если это прикладная задача" in tail_direct
+    assert "Последнее сообщение #10 написал Mirs" in tail_direct
+    assert "прикладную задачу" in tail_direct
     assert "[SILENT]" not in tail_direct
 
     p_ctx = assemble_chat_messages(
@@ -79,7 +79,7 @@ def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
         trigger_kind="context_ai",
     )
     tail_ctx = p_ctx.messages[-1]["content"]
-    assert "напрямую НЕ обращались" in tail_ctx
+    assert "напрямую к тебе не обращались" in tail_ctx
     assert "[SILENT]" in tail_ctx
 
     p_spont = assemble_chat_messages(

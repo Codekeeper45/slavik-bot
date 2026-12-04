@@ -439,6 +439,19 @@ def format_art_generation_meta(
     return " | ".join(bits)
 
 
+def format_art_generation_compact(gen: dict[str, Any]) -> str:
+    """One-line compact index entry for older generated art (full details remain in chat_inspect_image)."""
+    if not gen:
+        return ""
+    mid = int(gen.get("msg_id") or 0)
+    kind = str(gen.get("kind") or "photo")
+    raw_refs = gen.get("refs") or []
+    ref_parts = [s for s in (format_art_Entry_short(x) for x in raw_refs) if s]
+    refs_s = ", ".join(ref_parts[:4]) + (f" (+{len(ref_parts) - 4})" if len(ref_parts) > 4 else "") if ref_parts else "с нуля"
+    req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:85]
+    return f"• Арт #{mid} ({kind}) | рефы: [{refs_s}] | «{req_s}» (детали: chat_inspect_image(#{mid}))"
+
+
 def format_reactions_inline(reactions_data: Any, *, owner_id: int = 0) -> str:
     """Render reactions (`reactions_json` string, summary dict, or Telethon list) into compact readable form."""
     import json as _json

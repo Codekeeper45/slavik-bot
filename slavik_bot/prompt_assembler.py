@@ -95,6 +95,7 @@ def assemble_chat_messages(
     window_meta: Optional[dict[str, Any]] = None,
     pure_dialogue_window: bool = False,
     trigger_kind: str = "direct",
+    style_coach_block: str = "",
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -167,13 +168,19 @@ def assemble_chat_messages(
             txt = txt[:1190] + "…"
         return f"[#{m['msg_id']} {dt}] {who}{re_part}:{media_part} {txt}".strip()
 
+    latest_gen_art_mid = 0
+    for _m_art in tail:
+        if _m_art.get("is_bot") and str(_m_art.get("media_desc") or "").strip().startswith("Сгенерированный "):
+            latest_gen_art_mid = max(latest_gen_art_mid, int(_m_art.get("msg_id") or 0))
+
     def _fmt_one_bot_msg(m: dict[str, Any]) -> str:
         txt = (m.get("text") or "").strip()
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
         raw_md = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()
-        md_cap = 950 if raw_md.startswith("Сгенерированный ") else 360
+        _is_latest_art = bool(raw_md.startswith("Сгенерированный ") and int(m.get("msg_id") or 0) == latest_gen_art_mid)
+        md_cap = 950 if _is_latest_art else 320
         mdesc = raw_md[:md_cap]
         mid_tag = f"[#{m['msg_id']}] " if (m.get("msg_id") and raw_md.startswith("Сгенерированный ")) else ""
         if txt and mdesc:
@@ -251,24 +258,25 @@ def assemble_chat_messages(
         if _rm_nm and _rm_nm.lower() != safe_sender.lower() and _rm_nm not in other_speakers:
             other_speakers.append(_rm_nm)
     speaker_sep_note = (
-        f" (В ветке выше также писали другие участники: {', '.join(other_speakers[:4])} — не приписывай их реплики и факты текущему собеседнику {safe_sender}!)"
+        f" (В ветке выше также писали: {', '.join(other_speakers[:4])} — различай, кому принадлежат их реплики и факты.)"
         if other_speakers
         else ""
     )
     if trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
-            f"ВАЖНО: к тебе напрямую НЕ обращались — ты сам решил вклиниться в разговор после реплики {safe_sender} (сообщение #{msg_id}){trig_tail}.{speaker_sep_note} "
-            "НЕ поддакивай, НЕ пересказывай чужую фразу и НЕ пиши книжных афоризмов! "
-            "Если вклиниваешься в технический/игровой/фактический спор — сначала проверь первоисточник (`web_search` + `web_extract`), не спорь на старой памяти. "
-            "Вклинивайся коротко и просто ТОЛЬКО если приносишь что-то живое и новое; если реально добавить нечего — ответь ровно `[SILENT]`."
+            f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
+            "Не поддакивай, не пересказывай чужую фразу и не пиши книжных афоризмов. "
+            "Если спор о технических/игровых фактах — проверь первоисточник (`web_search` + `web_extract`). "
+            "Отвечай коротко и по делу, только если приносишь живую мысль; если добавить нечего — `[SILENT]`."
         )
     else:
         volatile_parts.append(
-            f"Сейчас к тебе обращается {safe_sender} (сообщение #{msg_id}){trig_tail}.{speaker_sep_note} "
-            "Если это прикладная задача — выполни чётко и без лишних лекций. "
-            "Если это живая беседа — пиши просто и разговорно (1–3 коротких пузыря без книжных афоризмов и анкетных допросов техподдержки), "
-            "не повторяй прошлые метафоры и принеси от себя что-то живое."
+            f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "
+            "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату). "
+            "На прикладную задачу отвечай чётко без лишних лекций; в живой беседе пиши просто и разговорно (1–3 коротких пузыря без афоризмов и анкетных допросов)."
         )
+    if style_coach_block and style_coach_block.strip():
+        volatile_parts.append(style_coach_block.strip())
     volatile_tail = "\n\n".join(volatile_parts)
 
     out_msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]

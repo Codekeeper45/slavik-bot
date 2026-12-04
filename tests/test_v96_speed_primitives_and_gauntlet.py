@@ -597,9 +597,10 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
     assert captured["max_tokens"] >= 1024
     sys_p = captured["messages"][0]["content"]
     usr_p = captured["messages"][1]["content"]
-    assert "КРИЗИСНЫЙ АВТО-ТОРМОЗ" in sys_p
+    assert "кризисный авто-тормоз" in sys_p.lower()
     assert "UTC+5" in sys_p and "UTC+5" in usr_p
-    assert "ОТВЕЧАЕШЬ ИМЕННО: Алексей" in usr_p
+    assert "Автор: Алексей" in usr_p
+    assert "ОТВЕЧАЕШЬ ИМЕННО" not in usr_p
 
 
 # 15. Pocket Bitik Art Reference Attribution Caption & Restored Web Links (v9.6.7)
@@ -805,6 +806,52 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     )
     bot_msg_content = next(m["content"] for m in assembled.messages if m["role"] == "assistant")
     assert "Owner нажимает кнопку START" in bot_msg_content
+
+    # 5b) Older art (>10 min) renders compactly to keep dyn_ctx light, while direct reply expands full prompt;
+    # and style_coach_block lands strictly LAST in volatile_tail (after reply/trigger framing).
+    import time as _t_mod
+    old_gen = dict(gen, msg_id=22400, ts=_t_mod.time() - 3600)
+    dyn_old = build_dynamic_context_block(
+        chat={"chat_id": cid, "title": "Сборище"},
+        owner_id=1000000001,
+        owner_username="owner",
+        sender_id=1000001066,
+        sender_name="Макс",
+        sender_username="member02",
+        summary_row={},
+        matched_lore=[],
+        recent_art_generations=[old_gen],
+    )
+    assert "chat_inspect_image(#22400)" in dyn_old
+    assert "сцена/промпт:" not in dyn_old
+
+    dyn_replied = build_dynamic_context_block(
+        chat={"chat_id": cid, "title": "Сборище"},
+        owner_id=1000000001,
+        owner_username="owner",
+        sender_id=1000001066,
+        sender_name="Макс",
+        sender_username="member02",
+        summary_row={},
+        matched_lore=[],
+        recent_art_generations=[old_gen],
+        reply_to_msg_id=22400,
+    )
+    assert "сцена/промпт:" in dyn_replied
+
+    asm_sc = assemble_chat_messages(
+        static_sys="SYS",
+        dyn_ctx="DYN",
+        recent_msgs=[],
+        sender_name="Owner",
+        msg_id=22599,
+        trigger_text="подколи Макса",
+        reply_block="REPLY_BLOCK",
+        style_coach_block="### СКРЫТАЯ РЕЖИССУРА СТИЛЯ\nПодколи Макса сухо.",
+    )
+    last_u = asm_sc.messages[-1]["content"]
+    assert last_u.endswith("Подколи Макса сухо.")
+    assert last_u.index("REPLY_BLOCK") < last_u.index("### СКРЫТАЯ РЕЖИССУРА СТИЛЯ")
 
     # 6) Inline reaction tag extraction & avatar banner stamping
     clean_txt, ir = extract_inline_reactions("[react: 💀] [react #22425: 😂] Ну ты и выдал, Kito", 22426)
