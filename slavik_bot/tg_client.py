@@ -3455,7 +3455,7 @@ class SlavikUserbot:
                 allow_reactions=bool(chat.get("allow_reactions", 1)),
                 is_owner=eff_is_owner,
                 reply_preview=reply_block[:240] if reply_block else "",
-                timeout=5.5,
+                timeout=12.0,
             )
 
         try:
@@ -3490,7 +3490,7 @@ class SlavikUserbot:
                             "model": style_coach_res.get("model") or "",
                             "intensity": style_coach_res.get("intensity") or "",
                             "error": style_coach_res.get("error") or "",
-                            "hint_preview": str(style_coach_res.get("hint") or "")[:360],
+                            "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                         },
                     )
         except Exception as m3_e:

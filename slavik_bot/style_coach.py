@@ -65,10 +65,10 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "2. Тон и градус: дерзость, сухой сарказм, ехидство или лёгкая токсичность строго под градус момента "
     "(если просят сделать файл, график, поиск или код — не мешай работе, просто задай живую дерзкую подачу результата без канцелярских извинений; "
     "если Славика подловили на баге или ошибке — коротко признать 1 факт с сухой самоиронией без серии извинений «сорян/мой косяк»).\n"
-    "3. 2 коротких живых примера формулировок/заходов (по 1 фразе) в голосе Славика — без ИИ-клише, "
+    "3. 2–3 живых примера формулировок/заходов в голосе Славика — без ИИ-клише, "
     "без морализаторства и без «отличный вопрос / полностью согласен». Если момент идеально просит эмодзи-реакцию "
-    "(🤡/🔥/🤣/🗿/🤨/👀) или меткий стикер/мем — коротко подскажи и это.\n"
-    "Пиши строго по-русски, сверхкомпактно (до 320 символов), без вступлений и мета-комментариев."
+    "(🤡/🔥/🤣/🗿/🤨/👀) или меткий стикер/мем — подскажи и это.\n"
+    "Пиши строго по-русски, ёмко и по делу, без воды, вступлений и мета-комментариев."
 )
 
 
@@ -109,7 +109,7 @@ async def generate_style_coach_hint(
     allow_reactions: bool = True,
     is_owner: bool = False,
     reply_preview: str = "",
-    timeout: float = 5.5,
+    timeout: float = 12.0,
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
 
@@ -144,7 +144,7 @@ async def generate_style_coach_hint(
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
         f"[ТЕКУЩЕЕ СООБЩЕНИЕ — ОТВЕЧАЕШЬ ИМЕННО: {cur_sender}{owner_tag}]: {(trigger_text or '').strip()[:450]}\n\n"
-        "Короткая режиссура (угол + тон + 2 коротких примера, до 320 симв., без выдумки фактов):"
+        "Живая режиссура (угол + тон + 2–3 острых примера, ёмко и без выдумки фактов):"
     )
     if llm is None or not hasattr(llm, "chat_complete"):
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
@@ -159,7 +159,7 @@ async def generate_style_coach_hint(
                 tools=None,
                 temperature=0.92,
                 reasoning_effort="none",
-                max_tokens=200,
+                max_tokens=2048,
                 session_key=f"style_coach_{chat_id}",
                 allow_fallback=False,
                 allow_empty=True,
@@ -167,9 +167,8 @@ async def generate_style_coach_hint(
             timeout=max(1.5, float(timeout)),
         )
         hint = str((res or {}).get("content") or "").strip()
-        # Trim runaway output to keep volatile_tail crisp and fast
-        if len(hint) > 480:
-            hint = hint[:477].rstrip() + "..."
+        if len(hint) > 4000:
+            hint = hint[:3997].rstrip() + "..."
         lat_ms = int((time.monotonic() - t0) * 1000)
         return {
             "ok": bool(hint),
