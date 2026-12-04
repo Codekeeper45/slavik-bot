@@ -180,3 +180,80 @@ async def resolve_lyrics_for_voice(executor: Any, song_query: str, *, max_chars:
     except Exception as e:
         log.debug("resolve_lyrics_for_voice failed for %r: %s", q, e)
     return ""
+
+
+async def deep_binary_search_oldest_user_msgs(
+    client: Any,
+    chat_id: int,
+    from_user_id: int,
+    oldest_found_id: int,
+    *,
+    per_topic_cap: int = 5,
+    target_tid: int = 0,
+    include_service: bool = False,
+    server_total: int = 0,
+    is_skipped_service: Any = None,
+) -> tuple[list[Any], bool, bool]:
+    """Probe `< oldest_found_id` via `SearchRequest(max_id=...)` to break past Telegram's ~10k
+    SearchRequest window on large supergroups, binary-searching down to the TRUE #1 message in <=22 RPCs.
+
+    Returns `(found_msgs, deep_bsearch_used, server_capped)`.
+    """
+    if oldest_found_id <= 1 or not hasattr(client, "get_messages"):
+        return [], False, (server_total >= 9000)
+
+    def _mk_probe(mid_v: int) -> dict[str, Any]:
+        kw: dict[str, Any] = {"from_user": int(from_user_id), "max_id": int(mid_v), "limit": 1}
+        if target_tid > 0:
+            kw["reply_to"] = int(target_tid)
+        return kw
+
+    probe_res = list(await client.get_messages(chat_id, **_mk_probe(oldest_found_id)) or [])
+    older_hit = next(
+        (x for x in probe_res if x and getattr(x, "id", 0) and int(x.id) < oldest_found_id),
+        None,
+    )
+    if older_hit is None:
+        return [], False, (server_total >= 9000)
+
+    best_msg = older_hit
+    best_id = int(older_hit.id)
+    lo, hi = 1, best_id
+    for _ in range(22):
+        if lo >= hi:
+            break
+        mid_probe = (lo + hi + 1) // 2
+        bs_res = list(await client.get_messages(chat_id, **_mk_probe(mid_probe)) or [])
+        bs_hit = next(
+            (x for x in bs_res if x and getattr(x, "id", 0) and int(x.id) < mid_probe),
+            None,
+        )
+        if bs_hit is not None:
+            best_msg = bs_hit
+            best_id = int(bs_hit.id)
+            hi = best_id
+        else:
+            lo = mid_probe
+
+    out_msgs: list[Any] = [best_msg]
+    if per_topic_cap > 1 and hasattr(client, "iter_messages"):
+        fol_kw: dict[str, Any] = {
+            "from_user": int(from_user_id),
+            "min_id": max(0, best_id - 1),
+            "reverse": True,
+            "limit": per_topic_cap + (10 if not include_service else 0),
+        }
+        if target_tid > 0:
+            fol_kw["reply_to"] = int(target_tid)
+        try:
+            async for fm in client.iter_messages(chat_id, **fol_kw):
+                if not fm or int(fm.id) <= best_id:
+                    continue
+                if callable(is_skipped_service) and is_skipped_service(fm):
+                    continue
+                out_msgs.append(fm)
+                if len(out_msgs) >= per_topic_cap:
+                    break
+        except Exception:
+            pass
+    return out_msgs, True, False
