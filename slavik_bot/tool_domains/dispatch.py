@@ -780,10 +780,11 @@ class ToolDispatchMixin:
 
             if name == "react_to_message":
                 _rmid = int(args.get("message_id") or c.msg_id)
-                _rem = str(args.get("emoji") or "👍")
-                _rres = await self._do_react(_rmid, _rem)
+                _rrem = bool(args.get("remove", False))
+                _rem = str(args.get("emoji") or ("" if _rrem else "👍"))
+                _rres = await self._do_react(_rmid, _rem, remove=_rrem)
                 if not str(_rres).startswith(("Ошибка", "ОТКАЗ")):
-                    record_call_effect("reactions", [(_rmid, _rem)])
+                    record_call_effect("reactions", [(_rmid, "remove" if _rrem else _rem)])
                 return _rres
 
             if name == "reply_to_message":

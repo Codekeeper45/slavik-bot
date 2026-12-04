@@ -246,3 +246,145 @@ async def test_v97_all_10_context_enrichments(tmp_path):
     assert "АКТИВНЫЕ ОПРОСЫ ЧАТА" in dyn
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v971_reaction_remove_inline_ast_and_style_coach(tmp_path):
+    """v9.7.1: removing Slavik's reaction sends reaction=[] + cleans DB; no undefined `steps` in tg_client."""
+    import ast
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from telethon.tl.functions.messages import SendReactionRequest
+    from slavik_bot.config import Settings
+    from slavik_bot.db import Database
+    from slavik_bot.style_coach import format_style_coach_tail_block
+    from slavik_bot.tool_domains.batch_helpers import extract_inline_reactions
+    from slavik_bot.tools import ToolContext, ToolExecutor
+
+    # 1. Inline removal tag parsing
+    clean, ir = extract_inline_reactions("[react #22531: remove] [react #22533: снять] Убрал", 22565)
+    assert clean == "Убрал"
+    assert ir == [(22531, ""), (22533, "")]
+
+    # 2. DB + ToolExecutor._do_react set & remove (preserving other users' reactions)
+    db = Database(str(tmp_path / "v971.db"))
+    await db.connect()
+    cid = -1001000001516
+    await db.upsert_chat(cid, title="Сборище", chat_type="supergroup")
+    await db.save_message(cid, 22531, 1000001066, "Макс", "member02", None, "Да, хреначь сильнее")
+    await db.save_message(cid, 22533, 1000001066, "Макс", "member02", None, "Славик, когда научился реакции ставить?")
+
+    # Another user put 🔥 on #22531
+    await db.upsert_message_reactions(
+        chat_id=cid,
+        msg_id=22531,
+        counts={"🔥": 1},
+        peers=[{"uid": 1000000001, "name": "Owner", "emoji": "🔥", "is_bot_self": False}],
+        replace_peers=True,
+    )
+
+    sent_reqs = []
+
+    class FakeClient:
+        async def get_me(self):
+            return SimpleNamespace(id=7997367262, first_name="Славик")
+
+        async def __call__(self, req):
+            sent_reqs.append(req)
+            return True
+
+    class FakeSender:
+        async def run_action_safe(self, chat_id, fn, remember_own=False):
+            return await fn()
+
+    tctx = ToolContext(
+        client=FakeClient(),
+        db=db,
+        llm=None,
+        memory=None,
+        quotas=None,
+        sender=FakeSender(),
+        art=None,
+        fish=None,
+        sandbox=None,
+        settings=Settings(),
+        chat={"chat_id": cid, "title": "Сборище", "allow_reactions": 1},
+        chat_id=cid,
+        msg_id=22565,
+        sender_id=1000000001,
+        sender_name="Owner",
+        sender_username="owner",
+        is_owner_verified=True,
+        turn_id="t_v971",
+    )
+    te = ToolExecutor(tctx)
+
+    # Set 🤨 on #22531 and #22533
+    r1 = await te._do_react(22531, "🤨")
+    r2 = await te._do_react(22533, "🤨")
+    assert "🤨" in r1 and "🤨" in r2
+    assert isinstance(sent_reqs[0], SendReactionRequest) and len(sent_reqs[0].reaction) == 1
+    assert sent_reqs[0].reaction[0].emoticon == "🤨"
+
+    m1 = await db.get_message_by_id(cid, 22531)
+    j1 = json.loads(m1["reactions_json"])
+    assert j1["counts"].get("🤨") == 1 and j1["counts"].get("🔥") == 1
+
+    # Remove via remove=True on #22531 and via emoji="remove" on #22533
+    rem1 = await te._do_react(22531, "", remove=True)
+    rem2 = await te._do_react(22533, "remove")
+    assert "снята" in rem1 and "снята" in rem2
+    assert isinstance(sent_reqs[2], SendReactionRequest) and sent_reqs[2].reaction == []
+    assert isinstance(sent_reqs[3], SendReactionRequest) and sent_reqs[3].reaction == []
+
+    # #22531 should keep Owner's 🔥 and drop Slavik's 🤨; #22533 should become empty
+    m1_after = await db.get_message_by_id(cid, 22531)
+    j1_after = json.loads(m1_after["reactions_json"])
+    assert "🤨" not in j1_after["counts"]
+    assert j1_after["counts"].get("🔥") == 1
+    assert all(not p.get("self") for p in j1_after["peers"])
+
+    m2_after = await db.get_message_by_id(cid, 22533)
+    assert m2_after["reactions_json"] == ""
+
+    # Empty Telegram update clears remaining reactions cleanly
+    await db.upsert_message_reactions(chat_id=cid, msg_id=22531, counts={}, peers=[], replace_peers=True)
+    m1_cleared = await db.get_message_by_id(cid, 22531)
+    assert m1_cleared["reactions_json"] == ""
+
+    # 3. Static AST guard: zero undefined `steps` loads in tg_client._generate_and_send_reply
+    repo_root = Path(__file__).resolve().parent.parent
+    tg_tree = ast.parse((repo_root / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8"))
+    gen_fn = next(
+        n for n in ast.walk(tg_tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_generate_and_send_reply"
+    )
+    bad_steps = [
+        n.lineno for n in ast.walk(gen_fn)
+        if isinstance(n, ast.Name) and n.id == "steps" and isinstance(n.ctx, ast.Load)
+    ]
+    assert bad_steps == [], f"Undefined `steps` reference in _generate_and_send_reply at lines {bad_steps}"
+
+    # 4. StyleCoach tuning & Web UI allow_reactions toggle guard
+    tail = format_style_coach_tail_block("Ответь дерзко", intensity="sharp")
+    assert "ChatGPT от OpenAI" in tail and "череду извинений" in tail
+
+    ui_html = (repo_root / "slavik_bot" / "web_ui.html").read_text(encoding="utf-8")
+    assert 'id="creact_${cid}"' in ui_html
+    assert "allow_reactions: document.getElementById('creact_' + id).checked ? 1 : 0" in ui_html
+
+    from slavik_bot.persona import build_dynamic_context_block
+    dyn_no_rx = build_dynamic_context_block(
+        chat={"chat_id": cid, "title": "Сборище", "allow_reactions": 0},
+        owner_id=1000000001,
+        owner_username="owner",
+        sender_id=1000001066,
+        sender_name="Макс",
+        sender_username="member02",
+        summary_row={},
+        matched_lore=[],
+    )
+    assert "Реакции ВЫКЛЮЧЕНЫ" in dyn_no_rx
+
+    await db.close()

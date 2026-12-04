@@ -2273,7 +2273,7 @@ class SlavikUserbot:
                     msg_id=msg_id,
                     counts=counts_map,
                     peers=peer_list,
-                    replace_peers=bool(recent_r),
+                    replace_peers=bool(recent_r) or (not counts_map),
                 )
             except Exception as rx_e:
                 log.debug("upsert_message_reactions skipped chat=%s msg=%s: %s", chat_id, msg_id, rx_e)
@@ -3452,6 +3452,7 @@ class SlavikUserbot:
                 custom_prompt=_sc_prm,
                 trigger_kind=trigger_kind,
                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                allow_reactions=bool(chat.get("allow_reactions", 1)),
                 is_owner=eff_is_owner,
                 reply_preview=reply_block[:240] if reply_block else "",
                 timeout=5.5,
@@ -4101,17 +4102,19 @@ class SlavikUserbot:
                 if _ir_mid <= 0:
                     continue
                 _this_ir_ok = False
+                _ir_is_remove = (_ir_em == "")
                 try:
+                    _rx_payload = [] if _ir_is_remove else [ReactionEmoji(emoticon=_ir_em)]
                     await self.sender.run_action_safe(
                         chat_id,
-                        lambda m_i=_ir_mid, e_i=_ir_em: self.client(
-                            SendReactionRequest(peer=chat_id, msg_id=m_i, reaction=[ReactionEmoji(emoticon=e_i)])
+                        lambda m_i=_ir_mid, p_i=_rx_payload: self.client(
+                            SendReactionRequest(peer=chat_id, msg_id=m_i, reaction=p_i)
                         ),
                         remember_own=False,
                     )
                     _this_ir_ok = True
                 except Exception as ir_err:
-                    if "REACTION_INVALID" in str(ir_err).upper() and _ir_em != "👍":
+                    if (not _ir_is_remove) and "REACTION_INVALID" in str(ir_err).upper() and _ir_em != "👍":
                         try:
                             _ir_em = "👍"
                             await self.sender.run_action_safe(
@@ -4126,18 +4129,33 @@ class SlavikUserbot:
                             pass
                 if _this_ir_ok:
                     sent_inline_reaction = True
-                    steps.append({"step": len(steps) + 1, "tool": "inline_react", "args": f"#{_ir_mid} {_ir_em}", "out": "OK", "ms": 0, "ok": True})
-                    emit_event("reaction_sent", chat_id=chat_id, user_id=sender_id, msg_id=_ir_mid, turn_id=turn_id, data={"emoji": _ir_em, "inline": True})
-                    if hasattr(self.db, "upsert_message_reactions"):
-                        try:
-                            me_uid_ir = int(getattr(self.me, "id", 0) or 0)
-                            await self.db.upsert_message_reactions(
-                                chat_id=chat_id,
-                                msg_id=_ir_mid,
-                                peers=[{"uid": me_uid_ir, "name": self.settings.bot_name, "emoji": _ir_em, "is_bot_self": True}],
-                            )
-                        except Exception:
-                            pass
+                    trace_steps.append({
+                        "step": len(trace_steps) + 1,
+                        "tool": "inline_react",
+                        "args": f"#{_ir_mid} {'remove' if _ir_is_remove else _ir_em}",
+                        "out": "OK",
+                        "ms": 0,
+                        "ok": True,
+                    })
+                    if _ir_is_remove:
+                        emit_event("reaction_removed", chat_id=chat_id, user_id=sender_id, msg_id=_ir_mid, turn_id=turn_id, data={"inline": True})
+                        if hasattr(self.db, "remove_bot_reaction"):
+                            try:
+                                await self.db.remove_bot_reaction(chat_id=chat_id, msg_id=_ir_mid)
+                            except Exception:
+                                pass
+                    else:
+                        emit_event("reaction_sent", chat_id=chat_id, user_id=sender_id, msg_id=_ir_mid, turn_id=turn_id, data={"emoji": _ir_em, "inline": True})
+                        if hasattr(self.db, "upsert_message_reactions"):
+                            try:
+                                me_uid_ir = int(getattr(self.me, "id", 0) or 0)
+                                await self.db.upsert_message_reactions(
+                                    chat_id=chat_id,
+                                    msg_id=_ir_mid,
+                                    peers=[{"uid": me_uid_ir, "name": self.settings.bot_name, "emoji": _ir_em, "is_bot_self": True}],
+                                )
+                            except Exception:
+                                pass
         # Anti-duplicate guard: if reply_to_message or python_repl send_message already sent a message in this turn,
         # suppress exact duplicates and robotic meta-reports ("*Ответил реплаем*", "Ответ отправлен реплаем"),
         # while ALLOWING cute human short sign-offs like "(готово)"!

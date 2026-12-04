@@ -3674,6 +3674,7 @@ function renderChats() {
             <label class="sw-row"><span>Генерация артов</span><input type="checkbox" role="switch" class="ax-switch" id="cart_${cid}" ${c.allow_art ? 'checked' : ''}></label>
             <label class="sw-row"><span>Голосовые</span><input type="checkbox" role="switch" class="ax-switch" id="cvoc_${cid}" ${c.allow_voice ? 'checked' : ''}></label>
             <label class="sw-row"><span>Стикеры</span><input type="checkbox" role="switch" class="ax-switch" id="cstk_${cid}" ${c.allow_stickers ? 'checked' : ''}></label>
+            <label class="sw-row"><span>Реакции (эмодзи)</span><input type="checkbox" role="switch" class="ax-switch" id="creact_${cid}" ${c.allow_reactions !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>Юзеры сохр. стикеры</span><input type="checkbox" role="switch" class="ax-switch" id="csav_${cid}" ${c.allow_user_save_stickers ? 'checked' : ''}></label>
             <label class="sw-row"><span>Песочница REPL</span><input type="checkbox" role="switch" class="ax-switch" id="csbx_${cid}" ${c.allow_sandbox !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>REPL только Owner</span><input type="checkbox" role="switch" class="ax-switch" id="csbxo_${cid}" ${c.sandbox_owner_only ? 'checked' : ''}></label>
@@ -3947,6 +3948,7 @@ async function saveChat(id) {
       allow_art: document.getElementById('cart_' + id).checked ? 1 : 0,
       allow_voice: document.getElementById('cvoc_' + id).checked ? 1 : 0,
       allow_stickers: document.getElementById('cstk_' + id).checked ? 1 : 0,
+      allow_reactions: document.getElementById('creact_' + id).checked ? 1 : 0,
       allow_user_save_stickers: document.getElementById('csav_' + id).checked ? 1 : 0,
       allow_sandbox: document.getElementById('csbx_' + id).checked ? 1 : 0,
       sandbox_owner_only: document.getElementById('csbxo_' + id).checked ? 1 : 0,

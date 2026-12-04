@@ -594,7 +594,7 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
         recent_msgs=[{"msg_id": 22100, "sender_name": "Алексей", "text": "Дроны летят"}],
     )
     assert out["ok"] is True
-    assert captured["max_tokens"] == 140
+    assert captured["max_tokens"] == 200
     sys_p = captured["messages"][0]["content"]
     usr_p = captured["messages"][1]["content"]
     assert "КРИЗИСНЫЙ АВТО-ТОРМОЗ" in sys_p

@@ -4405,6 +4405,17 @@ class Database:
             return {"counts": {}, "peers": []}
         now = time.time()
         async with self._write_lock:
+            if counts is not None and not counts and not list(peers or ()):
+                await self.conn.execute(
+                    "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ?",
+                    (cid, mid),
+                )
+                await self.conn.execute(
+                    "UPDATE messages SET reactions_json = '' WHERE chat_id = ? AND msg_id = ?",
+                    (cid, mid),
+                )
+                await self.conn.commit()
+                return {"counts": {}, "peers": []}
             if replace_peers and peers is not None:
                 # Replace non-bot peer entries when Telegram sends a fresh recent_reactions snapshot
                 await self.conn.execute(
@@ -4468,6 +4479,75 @@ class Database:
                                 merged_counts[str(k)] = int(v)
                     except Exception:
                         pass
+            peer_tally: dict[str, int] = {}
+            for sp in stored_peers:
+                peer_tally[sp["emoji"]] = peer_tally.get(sp["emoji"], 0) + 1
+            for em_k, p_cnt in peer_tally.items():
+                merged_counts[em_k] = max(merged_counts.get(em_k, 0), p_cnt)
+            summary_obj = {"counts": merged_counts, "peers": stored_peers[:18]}
+            summary_json = json.dumps(summary_obj, ensure_ascii=False) if (merged_counts or stored_peers) else ""
+            await self.conn.execute(
+                "UPDATE messages SET reactions_json = ? WHERE chat_id = ? AND msg_id = ?",
+                (summary_json, cid, mid),
+            )
+            await self.conn.commit()
+            return summary_obj
+
+    async def remove_bot_reaction(self, chat_id: int, msg_id: int) -> dict[str, Any]:
+        """Remove Slavik's own (`is_bot_self=1`) reaction rows for `(chat_id, msg_id)` and rebuild `reactions_json`."""
+        cid = int(chat_id)
+        mid = int(msg_id or 0)
+        if mid <= 0:
+            return {"counts": {}, "peers": []}
+        async with self._write_lock:
+            bcur = await self.conn.execute(
+                "SELECT emoji FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                (cid, mid),
+            )
+            removed_emojis = [str(r["emoji"] or "") for r in await bcur.fetchall() if str(r["emoji"] or "")]
+            await self.conn.execute(
+                "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 1",
+                (cid, mid),
+            )
+            pcur = await self.conn.execute(
+                """
+                SELECT user_id, user_name, emoji, is_bot_self, ts
+                FROM message_reactions
+                WHERE chat_id = ? AND msg_id = ?
+                ORDER BY ts ASC
+                """,
+                (cid, mid),
+            )
+            stored_peers = [
+                {
+                    "uid": int(r["user_id"]),
+                    "name": str(r["user_name"] or ""),
+                    "emoji": str(r["emoji"] or ""),
+                    "self": bool(r["is_bot_self"]),
+                }
+                for r in await pcur.fetchall()
+            ]
+            merged_counts: dict[str, int] = {}
+            mcur = await self.conn.execute(
+                "SELECT reactions_json FROM messages WHERE chat_id = ? AND msg_id = ?",
+                (cid, mid),
+            )
+            mrow = await mcur.fetchone()
+            if mrow and mrow["reactions_json"]:
+                try:
+                    prev_j = json.loads(mrow["reactions_json"])
+                    for k, v in (prev_j.get("counts") or {}).items():
+                        if int(v or 0) > 0:
+                            merged_counts[str(k)] = int(v)
+                except Exception:
+                    pass
+            for rem_em in removed_emojis:
+                if rem_em in merged_counts:
+                    new_v = merged_counts[rem_em] - 1
+                    if new_v > 0:
+                        merged_counts[rem_em] = new_v
+                    else:
+                        merged_counts.pop(rem_em, None)
             peer_tally: dict[str, int] = {}
             for sp in stored_peers:
                 peer_tally[sp["emoji"]] = peer_tally.get(sp["emoji"], 0) + 1
