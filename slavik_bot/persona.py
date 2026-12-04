@@ -478,13 +478,12 @@ def build_dynamic_context_block(
         ag_lines: list[str] = []
         for g in recent_art_generations[-3:]:
             g_mid = int(g.get("msg_id") or 0)
-            g_ts = float(g.get("ts") or 0.0)
+            g_ts = float(g.get("created_at") or g.get("ts") or 0.0)
             # Full prompt & ref details when directly replying to this art or within 10 min of generation;
             # compact 1-line index on unrelated later turns so volatile_tail stays crisp & conversational.
             _expand_full = bool(
                 (_rep_mid and g_mid == _rep_mid)
                 or (g_ts > 0 and (_now_art - g_ts) <= 600.0)
-                or (g_ts == 0.0)
             )
             line_g = (
                 format_art_generation_meta(g, max_req=420, max_prompt=460)
