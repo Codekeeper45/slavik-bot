@@ -85,6 +85,8 @@ from .style_coach import (
     DEFAULT_CONTEXT_AI_CONDITION,
     DEFAULT_STYLE_COACH_INTENSITY,
     DEFAULT_STYLE_COACH_MODEL,
+    build_style_coach_context,
+    format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
 )
@@ -3424,10 +3426,13 @@ class SlavikUserbot:
         s1_res = None
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
         style_coach_block = ""
+        style_coach_echo = ""
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
 
-        async def _run_s1_recall():
-            return await self.memory_engine.recall_system1(
+        # 1) Run fast Memory3 System 1 recall FIRST (~35ms) so GLM 5.3 Flash StyleCoach ALSO sees
+        #    user portraits, local jokes, open loops & active situations from Memory 3.0!
+        try:
+            s1_res = await self.memory_engine.recall_system1(
                 chat_id=chat_id,
                 query=recall_query,
                 sender_id=sender_id,
@@ -3435,48 +3440,60 @@ class SlavikUserbot:
                 focused_user_ids=focused_uids,
                 owner_id=int(self.settings.owner_id or 0),
             )
-
-        async def _run_style_coach():
-            if not _sc_enabled or not hasattr(self.llm, "chat_complete"):
-                return style_coach_res
-            _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-            _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
-            _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
-            return await generate_style_coach_hint(
-                self.llm,
-                chat_id=chat_id,
-                chat_title=str(chat.get("title") or chat_id),
-                sender_name=sender_name,
-                trigger_text=trigger_text,
-                recent_msgs=recent,
-                model=_sc_mdl,
-                intensity=_sc_int,
-                custom_prompt=_sc_prm,
-                trigger_kind=trigger_kind,
-                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                allow_reactions=bool(chat.get("allow_reactions", 1)),
-                is_owner=eff_is_owner,
-                reply_preview=reply_block[:240] if reply_block else "",
-                timeout=12.0,
-            )
-
-        try:
-            _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
-            if not isinstance(_s1_out, BaseException) and _s1_out is not None:
-                s1_res = _s1_out
+            if s1_res is not None:
                 stable_world_block = s1_res.stable_world_block or ""
                 if s1_res.rendered_dynamic_block:
                     dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
-            elif isinstance(_s1_out, BaseException):
-                log.debug("Memory3 System 1 recall skipped: %s", _s1_out)
-            if isinstance(_sc_out, dict):
-                style_coach_res = _sc_out
-                if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                    style_coach_block = format_style_coach_tail_block(
-                        str(style_coach_res["hint"]),
-                        intensity=str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY),
-                    )
-                if _sc_enabled:
+        except Exception as s1_e:
+            log.debug("Memory3 System 1 recall skipped: %s", s1_e)
+
+        # 2) Feed full rich chat/memory/enrichment/media context into GLM 5.3 Flash StyleCoach
+        if _sc_enabled and hasattr(self.llm, "chat_complete"):
+            try:
+                _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+                _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+                _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
+                _sc_extra_ctx = build_style_coach_context(
+                    chat_custom_note=str(chat.get("custom_note") or ""),
+                    self_profile=self_prof,
+                    summary_row=summary_row,
+                    memory_stable_block=stable_world_block,
+                    memory_dynamic_block=(s1_res.rendered_dynamic_block if s1_res is not None else ""),
+                    matched_lore=lore_hits,
+                    enrichment_bundle=enrichment_bundle,
+                    recent_art_generations=recent_art_gens,
+                    recent_reactions=recent_react_rows,
+                    meme_hits=meme_hits,
+                    matched_stickers=matched_stickers,
+                    owner_id=int(self.settings.owner_id or 0),
+                    sender_id=sender_id,
+                    reply_to_msg_id=reply_to_id,
+                )
+                _sc_out = await generate_style_coach_hint(
+                    self.llm,
+                    chat_id=chat_id,
+                    chat_title=str(chat.get("title") or chat_id),
+                    sender_name=sender_name,
+                    trigger_text=trigger_text,
+                    recent_msgs=recent,
+                    model=_sc_mdl,
+                    intensity=_sc_int,
+                    custom_prompt=_sc_prm,
+                    trigger_kind=trigger_kind,
+                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                    allow_reactions=bool(chat.get("allow_reactions", 1)),
+                    is_owner=eff_is_owner,
+                    reply_preview=reply_block[:900] if reply_block else "",
+                    extra_context=_sc_extra_ctx,
+                    timeout=12.0,
+                )
+                if isinstance(_sc_out, dict):
+                    style_coach_res = _sc_out
+                    if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                        _sc_hint_txt = str(style_coach_res["hint"])
+                        _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
+                        style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                        style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
                     emit_event(
                         "style_coach",
                         chat_id=chat_id,
@@ -3490,11 +3507,12 @@ class SlavikUserbot:
                             "model": style_coach_res.get("model") or "",
                             "intensity": style_coach_res.get("intensity") or "",
                             "error": style_coach_res.get("error") or "",
+                            "context_chars": len(_sc_extra_ctx),
                             "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                         },
                     )
-        except Exception as m3_e:
-            log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
+            except Exception as sc_e:
+                log.debug("StyleCoach pre-turn step skipped: %s", sc_e)
 
         assembled = assemble_chat_messages(
             static_sys=static_sys,
@@ -4086,6 +4104,9 @@ class SlavikUserbot:
                         )
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
+                        # Keep GLM StyleCoach voice fresh right after tool outputs (zero KV-cache mutation!)
+                        if style_coach_echo and (step == 0 or len(out_s) > 1200):
+                            out_s = out_s + style_coach_echo
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
