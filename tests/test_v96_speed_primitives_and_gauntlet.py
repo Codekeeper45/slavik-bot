@@ -810,7 +810,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     # 5b) Older art (>10 min) renders compactly to keep dyn_ctx light, while direct reply expands full prompt;
     # and style_coach_block lands strictly LAST in volatile_tail (after reply/trigger framing).
     import time as _t_mod
-    old_gen = dict(gen, msg_id=22400, ts=_t_mod.time() - 3600)
+    old_gen = dict(gen, msg_id=22400, created_at=_t_mod.time() - 3600)
     dyn_old = build_dynamic_context_block(
         chat={"chat_id": cid, "title": "Сборище"},
         owner_id=1000000001,
