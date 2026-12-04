@@ -375,13 +375,15 @@ class ToolDispatchMixin:
                 refs_note = f" | Реальные рефы в работе: [{', '.join(refs_planned)}]" if refs_planned else " | Реальные рефы в работе: [без аватаров/явных рефов]"
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
+                mode_note = " | edit_mode=True" if eff_edit_mode else ""
+                prm_echo = f" | запрос: «{prompt[:140]}»"
                 if c.progress_sent_in_turn and not unresolved_names:
                     return (
-                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{refs_note}. "
+                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}. "
                         "Промежуточный статус в чат УЖЕ отправлен — НЕ дублируй однотипное «ща рисую / минуту» (верни пустой ответ, арт придёт сам!)."
                     )
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{refs_note}{miss_note}. "
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
                     "(называй ТОЛЬКО тех, кто реально в списке рефов выше!)."
                 )
@@ -886,14 +888,18 @@ class ToolDispatchMixin:
                 sp_raw = args.get("speakers") if isinstance(args.get("speakers"), list) else None
                 txt_v = str(args.get("text") or "").strip()
                 lyr_q = str(args.get("lyrics_query") or "").strip()
+                lyr_src_url = ""
                 if lyr_q and len(txt_v) < 60:
-                    from .batch_helpers import resolve_lyrics_for_voice
-                    fetched_lyr = await resolve_lyrics_for_voice(self, lyr_q)
+                    from .batch_helpers import resolve_lyrics_for_voice_detailed
+                    fetched_lyr, lyr_src_url = await resolve_lyrics_for_voice_detailed(self, lyr_q)
                     if fetched_lyr:
                         prefix_v = f"{txt_v} [pause] " if txt_v else ""
                         txt_v = f"{prefix_v}[singing] {fetched_lyr}"
                     elif not txt_v:
-                        return f"Не удалось найти точный текст песни по запросу «{lyr_q}» — уточни строчку или передай текст в text."
+                        return (
+                            f"Автопоиск не нашёл чистый куплет по запросу «{lyr_q}» (голосовое НЕ отправлено, чтобы не спеть мусор с сайта). "
+                            "Найди точный текст через web_search/web_extract и передай его явно в send_voice(text='[singing] ...')."
+                        )
                 return await self._do_send_voice(
                     txt_v,
                     str(args.get("voice_id") or ""),
@@ -902,6 +908,7 @@ class ToolDispatchMixin:
                     pace=str(args.get("pace") or ""),
                     accent=str(args.get("accent") or ""),
                     speakers=sp_raw,
+                    lyrics_source_url=lyr_src_url,
                 )
 
             if name == "fish_voice_search":

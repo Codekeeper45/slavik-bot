@@ -316,6 +316,21 @@ def test_v96_inspect_attachment_formats_and_lyrics_extractor():
     ex = _extract_clean_lyrics_excerpt([lyrics_md])
     assert "Замученный дорогой" in ex and "Будь как дома" in ex
 
+    # Regression for #750501: NEVER extract markdown alphabet/navigation link lists like `[A](/alphabet/litA)`
+    nav_only = "\n".join(f"[{chr(65 + i)}](/alphabet/lit{chr(65 + i)})" for i in range(26))
+    assert _extract_clean_lyrics_excerpt([nav_only], song_query="Paint It Black") == ""
+    mixed_page = (
+        nav_only
+        + "\n\n[Verse 1]\n"
+        + "I see a red door and I want it painted black\n"
+        + "No colors anymore, I want them to turn black\n"
+        + "I see the girls walk by dressed in their summer clothes\n"
+        + "I have to turn my head until my darkness goes\n"
+    )
+    ex_pib = _extract_clean_lyrics_excerpt([mixed_page], song_query="The Rolling Stones Paint It Black")
+    assert "alphabet" not in ex_pib and "[A]" not in ex_pib
+    assert "I see a red door" in ex_pib and "darkness goes" in ex_pib
+
 
 # 8. live_quote Offline Timezone & Deterministic Structure
 @pytest.mark.asyncio
