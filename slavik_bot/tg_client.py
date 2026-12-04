@@ -36,6 +36,8 @@ from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     Channel,
+    UpdateMessagePoll,
+    UpdateMessagePollVote,
     UpdateMessageReactions,
     DocumentAttributeAnimated,
     DocumentAttributeAudio,
@@ -64,6 +66,14 @@ from .burst_sender import (
 )
 from .commands import CommandHandler
 from .config import Settings
+from .context_enrichment import (
+    ContextEnrichmentEngine,
+    extract_custom_emojis_hint,
+    extract_poll_snapshot,
+    extract_webpage_preview,
+    format_poll_media_desc,
+    is_meaningful_edit,
+)
 from .db import Database
 from .media_utils import download_best_visual
 from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
@@ -206,6 +216,7 @@ class SlavikUserbot:
             min_cross_chat_gap_sec=settings.min_cross_chat_gap_sec,
         )
         self.media_gate = MediaEgressGate(db, llm)
+        self.enrichment = ContextEnrichmentEngine(db, llm, settings)
         self.games = ChatGameManager(db, llm)
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
@@ -428,6 +439,7 @@ class SlavikUserbot:
             self._spawn_bg(self._channel_pts_keepalive())
         self._spawn_bg(self.sync_self_profile())
         self._spawn_bg(self.sync_account_stickers(describe_with_vision=False))
+        self._spawn_bg(self._warm_chat_enrichments())
 
     async def _warm_active_channels(self) -> None:
         """Immediately prime Telethon global state & channel pts for enabled supergroups
@@ -451,6 +463,21 @@ class SlavikUserbot:
                         pass
         except Exception as e:
             log.debug("Channel pts prime skipped: %s", e)
+
+    async def _warm_chat_enrichments(self) -> None:
+        """Background startup warmup of pinned messages & admin custom titles for enabled group chats."""
+        if not self.client or not self.authorized:
+            return
+        try:
+            chats = await self.db.list_chats()
+            for c in chats:
+                cid = int(c["chat_id"])
+                if c.get("enabled") and cid < 0:
+                    await self.enrichment.refresh_chat_pins(self.client, cid, 0)
+                    await self.enrichment.refresh_chat_admins(self.client, cid)
+                    await asyncio.sleep(0.25)
+        except Exception as e:
+            log.debug("Startup chat enrichment warmup skipped: %s", e)
 
     async def _idle_sleep_scheduler(self) -> None:
         """v9.6 Idle-Gated Daily Sleep Cycle: runs System-2 consolidation ONLY when no live turns have
@@ -855,6 +882,11 @@ class SlavikUserbot:
             try:
                 if not self.me or not event.chat_id:
                     return
+                # v9.7: Always capture GroupCall (voice chat/stream) & PinMessage service events!
+                try:
+                    await self.enrichment.handle_service_action(self.client, event)
+                except Exception as sa_e:
+                    log.debug("service action enrichment skipped: %s", sa_e)
                 uids = [int(u.id) for u in (await event.get_users() or [])]
                 if self.me.id not in uids:
                     return
@@ -912,6 +944,21 @@ class SlavikUserbot:
                 if event.chat_id and event.id:
                     cid_e, mid_e = int(event.chat_id), int(event.id)
                     new_txt = event.raw_text or ""
+                    row_before = await self.db.get_message_by_id(cid_e, mid_e)
+                    old_txt = str((row_before or {}).get("text") or "")
+                    if row_before and not row_before.get("is_bot") and is_meaningful_edit(old_txt, new_txt):
+                        if hasattr(self.db, "record_message_edit"):
+                            try:
+                                await self.db.record_message_edit(
+                                    chat_id=cid_e,
+                                    msg_id=mid_e,
+                                    sender_id=int(row_before.get("sender_id") or 0),
+                                    sender_name=str(row_before.get("sender_name") or ""),
+                                    old_text=old_txt,
+                                    new_text=new_txt,
+                                )
+                            except Exception:
+                                pass
                     await self.db.update_message_text(cid_e, mid_e, new_txt)
                     row_e = await self.db.get_message_by_id(cid_e, mid_e)
                     if row_e and (new_txt.strip() or (row_e.get("media_desc") or "").strip()):
@@ -934,6 +981,20 @@ class SlavikUserbot:
                 await self._handle_reaction_update(upd)
             except Exception:
                 log.exception("Unhandled error in on_reactions")
+
+        @self.client.on(events.Raw(types=UpdateMessagePoll))
+        async def on_poll_update(upd):
+            try:
+                await self.enrichment.handle_poll_update(upd)
+            except Exception as pe:
+                log.debug("on_poll_update skipped: %s", pe)
+
+        @self.client.on(events.Raw(types=UpdateMessagePollVote))
+        async def on_poll_vote_update(upd):
+            try:
+                await self.enrichment.handle_poll_vote_update(upd)
+            except Exception as pve:
+                log.debug("on_poll_vote_update skipped: %s", pve)
 
     @staticmethod
     def _media_label(msg) -> tuple[str, str]:
@@ -980,6 +1041,12 @@ class SlavikUserbot:
             if mime.startswith("image/"):
                 return "картинка-файл", (f"файл: {fname}" if fname else "")
             return f"файл:{mime or 'unknown'}", (f"файл: {fname}" if fname else "")
+        wp_lbl, wp_desc = extract_webpage_preview(msg)
+        if wp_lbl:
+            return wp_lbl, wp_desc
+        psnap = extract_poll_snapshot(msg, 0, 0)
+        if psnap:
+            return "опрос", format_poll_media_desc(psnap)
         return type(media).__name__, ""
 
     @staticmethod
@@ -1402,7 +1469,12 @@ class SlavikUserbot:
                 doc = msg.media.document
                 mime = doc.mime_type or ""
                 if label == "стикер":
-                    desc = cheap_desc
+                    pack_lbl = ""
+                    try:
+                        pack_lbl = await self.enrichment.resolve_sticker_pack_label(self.client, msg)
+                    except Exception:
+                        pack_lbl = ""
+                    desc = pack_lbl or cheap_desc
                     if mime == "image/webp" and size <= 1_000_000:
                         raw = await self.client.download_media(msg, file=bytes)
                         if raw:
@@ -1413,7 +1485,7 @@ class SlavikUserbot:
                                 allow_nsfw=allow_nsfw,
                             )
                             if vd:
-                                desc = vd
+                                desc = f"{pack_lbl} | {vd}" if pack_lbl else vd
                     elif mime in ("video/webm", "application/x-tgsticker"):
                         thumb, t_mime = await download_best_visual(self.client, msg, max_bytes=8_000_000)
                         if thumb:
@@ -1423,7 +1495,8 @@ class SlavikUserbot:
                                 model=vis_mdl,
                                 allow_nsfw=allow_nsfw,
                             )
-                            desc = vd or desc
+                            if vd:
+                                desc = f"{pack_lbl} | {vd}" if pack_lbl else vd
                     return "стикер", desc
                 if label in ("голосовое", "аудио") or "audio" in mime:
                     meta_prefix = (cheap_desc or "").strip()
@@ -2547,8 +2620,29 @@ class SlavikUserbot:
         )
 
         quote_text = (getattr(event.reply_to, "quote_text", None) or "").strip() if event.reply_to else ""
-        stored_text = self._format_forwarded_text(event.message, text)
+        stored_text = (
+            await self.enrichment.format_forwarded_text_rich(self.client, event.message, text)
+            if getattr(event.message, "fwd_from", None)
+            else text
+        )
         m_label, m_cheap = self._media_label(event.message) if event.media else ("", "")
+        if m_label == "стикер":
+            try:
+                _sp_lbl = await self.enrichment.resolve_sticker_pack_label(self.client, event.message)
+                if _sp_lbl:
+                    m_cheap = _sp_lbl
+            except Exception:
+                pass
+        elif m_label == "опрос" and hasattr(self.db, "upsert_chat_poll"):
+            try:
+                _psnap = extract_poll_snapshot(event.message, chat_id, thread_id)
+                if _psnap:
+                    await self.db.upsert_chat_poll(**_psnap)
+            except Exception:
+                pass
+        _ce_hint = extract_custom_emojis_hint(event.message)
+        if _ce_hint:
+            m_cheap = f"{m_cheap} {_ce_hint}".strip() if m_cheap else _ce_hint
         await self.db.save_message(
             chat_id=chat_id,
             msg_id=event.id,
@@ -2563,6 +2657,17 @@ class SlavikUserbot:
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
         )
+        if sender_id > 0 and not is_self_chat_admin and not is_peer_chan:
+            if not is_dm and hasattr(self.db, "touch_chat_member_activity"):
+                self._spawn_bg(self.db.touch_chat_member_activity(chat_id, sender_id, seen_ts=time.time()))
+            self.enrichment.schedule_user_enrichment(
+                self.client,
+                user_id=sender_id,
+                sender_entity=sender,
+                display_name=sender_name,
+                username=sender_username,
+                chat_allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+            )
         # Correlate human replies to Slavik and post-autonomous follow-ups back to turn_id
         try:
             await self._correlate_incoming_followup(
@@ -3063,7 +3168,10 @@ class SlavikUserbot:
         async def _empty_list() -> list[Any]:
             return []
 
-        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows = await asyncio.gather(
+        async def _empty_dict() -> dict[str, Any]:
+            return {}
+
+        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle = await asyncio.gather(
             self.db.search_lore(trigger_text + " " + " ".join(tail_hist_lines[-6:]), limit=4, chat_id=chat_id),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
@@ -3072,6 +3180,14 @@ class SlavikUserbot:
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
             self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(),
             self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(),
+            self.enrichment.fetch_turn_enrichment(
+                client=self.client,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                focused_uids=focused_uids,
+                is_dm=is_dm,
+                allow_bg_refresh=(not str(trigger_reason or "").startswith("shadow_bench:")),
+            ) if hasattr(self, "enrichment") else _empty_dict(),
         )
         matched_stickers: list[dict[str, Any]] = []
         sticker_packs_summary = ""
@@ -3231,6 +3347,7 @@ class SlavikUserbot:
             recent_reactions=recent_react_rows,
             matched_stickers=matched_stickers,
             sticker_packs_summary=sticker_packs_summary,
+            enrichment_bundle=enrichment_bundle,
         )
 
         reply_block = ""
@@ -3240,7 +3357,10 @@ class SlavikUserbot:
                 _tgt_mt = str(tgt.get("media_type") or "").strip().lower()
                 _tgt_md = str(tgt.get("media_desc") or "").strip()
                 if _tgt_mt in ("фото", "картинка-файл", "стикер", "photo", "sticker") and (
-                    not _tgt_md or _tgt_md.startswith("эмодзи ") or len(_tgt_md) < 18
+                    not _tgt_md
+                    or _tgt_md.startswith("эмодзи ")
+                    or (_tgt_mt in ("стикер", "sticker") and _tgt_md.startswith("пак ") and " | " not in _tgt_md)
+                    or len(_tgt_md) < 18
                 ):
                     try:
                         _v_desc = await self.db.get_vault_desc_by_msg_id(chat_id, int(reply_to_id))
