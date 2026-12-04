@@ -257,3 +257,128 @@ async def deep_binary_search_oldest_user_msgs(
         except Exception:
             pass
     return out_msgs, True, False
+
+
+def format_art_refs_caption(
+    ref_entries: Sequence[dict[str, Any]],
+    *,
+    chat_id: int,
+    chat_username: str = "",
+    allow_tg_links: bool = True,
+    as_html: bool = False,
+) -> str:
+    """Pocket Bitik-style transparent reference attribution caption for generated images/sets.
+
+    Lists:
+    - Chat message / vault references with clickable Telegram links (respecting `allow_tg_links`),
+    - Web references with clickable domain links,
+    - Participant Telegram avatars used,
+    - Lore / local files (if any).
+    """
+    import html as _html
+    from urllib.parse import urlparse
+    from ..burst_sender import build_tg_msg_url
+
+    def _clean(s: str, lim: int = 44) -> str:
+        out = re.sub(r"[\[\]\(\)\r\n]+", " ", str(s or "")).strip()
+        out = re.sub(r"\s+", " ", out)
+        return (out[: lim - 1].rstrip() + "…") if len(out) > lim else out
+
+    def _link(label: str, url: str) -> str:
+        lbl = _clean(label, 48)
+        u = str(url or "").strip()
+        if not u:
+            return _html.escape(lbl) if as_html else lbl
+        if as_html:
+            return f'<a href="{_html.escape(u, quote=True)}">{_html.escape(lbl)}</a>'
+        return f"[{lbl}]({u})"
+
+    chat_items: list[str] = []
+    web_items: list[str] = []
+    avatar_items: list[str] = []
+    other_items: list[str] = []
+    seen: set[str] = set()
+
+    for ent in list(ref_entries or []):
+        kind = str(ent.get("kind") or "")
+        if kind == "chat_msg":
+            mid = int(ent.get("msg_id") or 0)
+            if mid <= 0:
+                continue
+            key = f"msg:{mid}"
+            if key in seen:
+                continue
+            seen.add(key)
+            lbl_extra = _clean(ent.get("label") or "", 26)
+            lbl = f"#{mid} ({lbl_extra})" if lbl_extra else f"#{mid}"
+            if allow_tg_links:
+                url = build_tg_msg_url(chat_id, mid, chat_username)
+                chat_items.append(_link(lbl, url))
+            else:
+                chat_items.append(_html.escape(lbl) if as_html else lbl)
+        elif kind == "vault":
+            mv_id = int(ent.get("media_id") or 0)
+            src_mid = int(ent.get("source_msg_id") or 0)
+            title = _clean(ent.get("title") or "", 28)
+            key = f"vault:{src_mid or mv_id}"
+            if key in seen:
+                continue
+            seen.add(key)
+            if src_mid > 0:
+                lbl = f"#{src_mid} ({title})" if title else f"#{src_mid}"
+                if allow_tg_links:
+                    url = build_tg_msg_url(chat_id, src_mid, chat_username)
+                    chat_items.append(_link(lbl, url))
+                else:
+                    chat_items.append(_html.escape(lbl) if as_html else lbl)
+            else:
+                lbl = f"сейф #{mv_id} ({title})" if title else f"сейф #{mv_id}"
+                chat_items.append(_html.escape(lbl) if as_html else lbl)
+        elif kind == "web_url":
+            u = str(ent.get("url") or "").strip()
+            if not u or f"url:{u}" in seen:
+                continue
+            seen.add(f"url:{u}")
+            host = (urlparse(u).netloc or "").lower().removeprefix("www.") or "ссылка"
+            if "wikia.nocookie.net" in host:
+                host = "fandom.com"
+            elif "pinimg.com" in host:
+                host = "pinterest.com"
+            web_items.append(_link(host, u))
+        elif kind == "avatar":
+            nm = _clean(ent.get("name") or "", 32)
+            un = _clean(str(ent.get("username") or "").lstrip("@"), 28)
+            if not nm and not un:
+                continue
+            key = f"av:{(un or nm).lower()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            disp = f"{nm} (@{un})" if (nm and un) else (f"@{un}" if un else nm)
+            avatar_items.append(_html.escape(disp) if as_html else disp)
+        elif kind in ("lore", "file"):
+            lbl = _clean(ent.get("title") or ent.get("name") or "", 34)
+            if lbl and f"oth:{lbl}" not in seen:
+                seen.add(f"oth:{lbl}")
+                pref = "лор" if kind == "lore" else "файл"
+                t = f"{pref} «{lbl}»"
+                other_items.append(_html.escape(t) if as_html else t)
+
+    if not (chat_items or web_items or avatar_items or other_items):
+        return "🎨 Без референсов (с нуля)"
+
+    b_open, b_close = ("<b>", "</b>") if as_html else ("**", "**")
+    lines = [f"📎 {b_open}Референсы:{b_close}"]
+    if chat_items:
+        lines.append(f"• {b_open}Из чата:{b_close} " + ", ".join(chat_items[:6]))
+    if web_items:
+        lines.append(f"• {b_open}Из интернета:{b_close} " + ", ".join(web_items[:6]))
+    if avatar_items:
+        lines.append(f"• {b_open}Аватарки:{b_close} " + ", ".join(avatar_items[:6]))
+    if other_items:
+        lines.append(f"• {b_open}Прочее:{b_close} " + ", ".join(other_items[:4]))
+
+    text = "\n".join(lines)
+    if len(text) > 920:
+        text = text[:917].rstrip() + "…"
+    return text

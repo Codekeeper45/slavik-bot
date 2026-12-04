@@ -1484,6 +1484,7 @@ class ArtPipeline:
             ref_images: list[tuple[bytes, str]] = []
             ref_labels: list[str] = []
             ref_sources: list[str] = []
+            ref_entries: list[dict[str, Any]] = []
             seen_uids: set[int] = set()
             ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
 
@@ -1510,6 +1511,11 @@ class ArtPipeline:
                             mr_db = cached_msg_rows.get(int(mid))
                             if mr_db is None and int(mid) not in cached_msg_rows:
                                 mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
+                            ref_entries.append({
+                                "kind": "chat_msg",
+                                "msg_id": int(mid),
+                                "label": str((mr_db or {}).get("sender_name") or "")[:24],
+                            })
                             md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=200)
                             desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
                             ref_labels.append(f"Reference image #{len(ref_images)} (chat msg #{int(mid)}{desc_part}) — {_ref_directive}")
@@ -1530,6 +1536,12 @@ class ArtPipeline:
                         v_title = re.sub(r"\s+", " ", str(item.get("title") or p.name)).strip()[:60]
                         v_vis = _clean_ref_desc(item.get("vision_desc") or "", max_len=220)
                         ref_sources.append(f"сейф#{int(mv_id)} ({v_title[:35]})")
+                        ref_entries.append({
+                            "kind": "vault",
+                            "media_id": int(mv_id),
+                            "source_msg_id": int(item.get("source_msg_id") or 0),
+                            "title": v_title[:35],
+                        })
                         desc_part = f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]"
                         ref_labels.append(f"Reference image #{len(ref_images)} (vault #{int(mv_id)}{desc_part}) — {_ref_directive}")
 
@@ -1540,6 +1552,7 @@ class ArtPipeline:
                 if got_r:
                     ref_images.append(got_r)
                     ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
+                    ref_entries.append({"kind": "web_url", "url": str(rurl).strip()})
                     ref_labels.append(f"Reference image #{len(ref_images)} (verified web visual reference) — {_ref_directive}")
 
             for ep in (extra_ref_paths or [])[:4]:
@@ -1550,6 +1563,7 @@ class ArtPipeline:
                     mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
                     ref_images.append((await asyncio.to_thread(p.read_bytes), mime_e))
                     ref_sources.append(f"файл {p.name}")
+                    ref_entries.append({"kind": "file", "name": p.name})
                     ref_labels.append(f"Reference image #{len(ref_images)} (curated image {p.name}) — {_ref_directive}")
 
             has_explicit_visual_refs = bool(ref_images)
@@ -1561,6 +1575,13 @@ class ArtPipeline:
                     ref_images.append(av)
                     ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
                     ref_sources.append(f"аватар {job.user_name}")
+                    _sender_un = ""
+                    try:
+                        _u_ent = await client.get_entity(job.user_id) if client else None
+                        _sender_un = str(getattr(_u_ent, "username", "") or "")
+                    except Exception:
+                        _sender_un = ""
+                    ref_entries.append({"kind": "avatar", "name": job.user_name, "username": _sender_un})
                     seen_uids.add(job.user_id)
 
             # 3. Mentioned chat participants' avatars (trust explicit participant_names + Prompt Master;
@@ -1584,12 +1605,13 @@ class ArtPipeline:
                     break
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
-                    uid_r, name_r, _ = resolved
+                    uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
                         ref_images.append(av)
                         ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
                         ref_sources.append(f"аватар {name_r}")
+                        ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
                         seen_uids.add(uid_r)
 
             # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
@@ -1605,6 +1627,7 @@ class ArtPipeline:
                     ref_images.append((raw, mime))
                     l_title = re.sub(r"\s+", " ", str(lr.get("title") or "")).strip()[:45]
                     ref_sources.append(f"лор ({l_title[:35]})")
+                    ref_entries.append({"kind": "lore", "title": l_title[:35]})
                     ref_labels.append(f"Reference image #{len(ref_images)} (canon lore sheet for {l_title}) — strictly preserve this character design in the brand new scene.")
                 l_content = str(lr.get("content") or "").strip()
                 if l_content and (not use_prompt_master or lr.get("slug") not in pre_slugs):
@@ -1707,9 +1730,24 @@ class ArtPipeline:
                 ext = "png" if "png" in mime else "jpg"
                 bio = io.BytesIO(img_bytes)
                 bio.name = f"slavik_art_{job.job_id}.{ext}"
+                from .tool_domains.batch_helpers import format_art_refs_caption
+                art_allow_links = bool(chat.get("allow_tg_links", 1))
+                art_caption = format_art_refs_caption(
+                    ref_entries,
+                    chat_id=job.chat_id,
+                    chat_username=str(chat.get("username") or ""),
+                    allow_tg_links=art_allow_links,
+                    as_html=False,
+                )
                 job.delivered = True
                 sent_id = await self.sender.send_file_safe(
-                    client, job.chat_id, bio, reply_to=reply_to_msg_id, action="photo"
+                    client,
+                    job.chat_id,
+                    bio,
+                    caption=art_caption,
+                    reply_to=reply_to_msg_id,
+                    action="photo",
+                    allow_tg_links=art_allow_links,
                 )
                 refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "photo"
@@ -2114,6 +2152,7 @@ class ArtPipeline:
 
             ref_images: list[tuple[bytes, str]] = []
             ref_labels: list[str] = []
+            sheet_ref_entries: list[dict[str, Any]] = []
             seen_uids: set[int] = set()
 
             if include_sender_avatar:
@@ -2121,16 +2160,18 @@ class ArtPipeline:
                 if av:
                     ref_images.append(av)
                     ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {job.user_name}")
+                    sheet_ref_entries.append({"kind": "avatar", "name": job.user_name, "username": ""})
                     seen_uids.add(job.user_id)
 
             for pname in participant_names[:3]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
-                    uid_r, name_r, _ = resolved
+                    uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
                         ref_images.append(av)
                         ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {name_r} — preserve their recognizable look!")
+                        sheet_ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
                         seen_uids.add(uid_r)
 
             for mid in ref_msg_ids[:2]:
@@ -2144,6 +2185,7 @@ class ArtPipeline:
                         if raw_m and sn:
                             ref_images.append((raw_m, sn))
                             ref_labels.append(f"Reference image #{len(ref_images)} is a style/character reference from this chat — match its art style!")
+                            sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid)})
                 except Exception:
                     pass
 
@@ -2157,6 +2199,12 @@ class ArtPipeline:
                     if sn:
                         ref_images.append((rb, sn))
                         ref_labels.append(f"Reference image #{len(ref_images)} is from this chat's visual gallery ({it.get('title','')}).")
+                        sheet_ref_entries.append({
+                            "kind": "vault",
+                            "media_id": int(mv_id),
+                            "source_msg_id": int(it.get("source_msg_id") or 0),
+                            "title": str(it.get("title") or "")[:35],
+                        })
 
             for rurl in (ref_urls or [])[:2]:
                 if len(ref_images) >= 5:
@@ -2165,6 +2213,7 @@ class ArtPipeline:
                 if got_r:
                     ref_images.append(got_r)
                     ref_labels.append(f"Reference image #{len(ref_images)} is a Pinterest/web visual style reference — match its art style!")
+                    sheet_ref_entries.append({"kind": "web_url", "url": str(rurl).strip()})
 
             # v4.9: Pure agency — no silent background chat ref mixing; only explicit agent-selected refs are used.
 
@@ -2278,6 +2327,16 @@ class ArtPipeline:
                     f"🎨 Нарисовал и нарезал <b>{len(sliced_webps)} стикеров</b> (кинул файлами выше), "
                     f"но залить их в официальный пак Telegram сейчас не вышло{reason_tail}"
                 )
+            from .tool_domains.batch_helpers import format_art_refs_caption
+            _sheet_refs_html = format_art_refs_caption(
+                sheet_ref_entries,
+                chat_id=job.chat_id,
+                chat_username=str(chat.get("username") or ""),
+                allow_tg_links=allow_links,
+                as_html=True,
+            )
+            if _sheet_refs_html:
+                summary_msg = f"{summary_msg}\n\n{_sheet_refs_html}"
             sum_ids = await self.sender.send_burst(
                 client, job.chat_id, summary_msg, reply_to=reply_to_msg_id,
                 burst_enabled=False, parse_mode="html", allow_tg_links=allow_links,
