@@ -871,19 +871,195 @@ async def exec_live_quote(
 async def exec_telegram_poll(
     ctx: Any,
     *,
-    question: str,
-    options: Sequence[str],
+    action: str = "",
+    question: str = "",
+    options: Sequence[str] = (),
     is_quiz: bool = False,
     correct_option_id: int = 0,
     explanation: str = "",
     is_anonymous: bool = True,
     multiple_answers: bool = False,
+    message_id: int = 0,
+    vote_options: Any = None,
 ) -> str:
-    """Send a native Telegram Poll or Quiz (`InputMediaPoll`) directly into the current chat."""
+    """Create a native Telegram Poll/Quiz (`create`), vote in an existing poll (`vote`), retract vote (`retract`), or list active polls (`list`)."""
+    act = (action or "").strip().lower()
+    if not act:
+        if vote_options is not None or (int(message_id or 0) > 0 and not (question or "").strip()):
+            act = "vote"
+        else:
+            act = "create"
+
+    if act == "list":
+        if getattr(ctx, "db", None) is None or not hasattr(ctx.db, "list_active_polls"):
+            return "Список опросов недоступен."
+        polls = await ctx.db.list_active_polls(int(ctx.chat_id), limit=6)
+        if not polls:
+            return "Активных опросов в этом чате в базе нет."
+        out_l = []
+        for pl in polls:
+            st = " [закрыт]" if pl.get("closed") else ""
+            opts_s = ", ".join(
+                f"[{i}] «{o.get('text', '')}» ({int(o.get('voters') or 0)})"
+                for i, o in enumerate(pl.get("options") or [])
+            )
+            out_l.append(f"• #{pl.get('msg_id', 0)}{st} «{pl.get('question', '')}»: {opts_s}")
+        return "Опросы в этом чате:\n" + "\n".join(out_l)
+
+    if act in ("vote", "retract"):
+        if ctx.client is None:
+            return "Telegram-клиент недоступен."
+        import base64 as _b64
+        from telethon.tl.functions.messages import SendVoteRequest
+        from telethon.tl.types import MessageMediaPoll
+
+        def _ans_text(raw_t: Any) -> str:
+            return str(getattr(raw_t, "text", raw_t) or "").strip()
+
+        mid = int(message_id or 0)
+        live_msg = None
+        if mid <= 0 and getattr(ctx, "reply_to_id", None):
+            try:
+                cand_msg = await ctx.client.get_messages(ctx.chat_id, ids=int(ctx.reply_to_id))
+                if cand_msg is not None and isinstance(getattr(cand_msg, "media", None), MessageMediaPoll):
+                    mid = int(getattr(cand_msg, "id", 0) or int(ctx.reply_to_id))
+                    live_msg = cand_msg
+            except Exception:
+                pass
+        if mid <= 0 and getattr(ctx, "db", None) is not None and hasattr(ctx.db, "list_active_polls"):
+            try:
+                active_p = await ctx.db.list_active_polls(int(ctx.chat_id), limit=5)
+                for pl in active_p:
+                    if not pl.get("closed") and int(pl.get("msg_id") or 0) > 0:
+                        mid = int(pl["msg_id"])
+                        break
+            except Exception:
+                pass
+        if mid <= 0:
+            return "Не указан message_id опроса и в чате не найден активный опрос."
+
+        if live_msg is None:
+            try:
+                live_msg = await ctx.client.get_messages(ctx.chat_id, ids=mid)
+            except Exception:
+                live_msg = None
+
+        poll_q = ""
+        poll_closed = False
+        poll_quiz = False
+        poll_multi = False
+        answers: list[tuple[int, str, bytes]] = []
+
+        if live_msg is not None and isinstance(getattr(live_msg, "media", None), MessageMediaPoll):
+            p_obj = live_msg.media.poll
+            poll_q = _ans_text(getattr(p_obj, "question", ""))
+            poll_closed = bool(getattr(p_obj, "closed", False))
+            poll_quiz = bool(getattr(p_obj, "quiz", False))
+            poll_multi = bool(getattr(p_obj, "multiple_choice", False))
+            for idx_a, ans in enumerate(getattr(p_obj, "answers", None) or []):
+                opt_b = getattr(ans, "option", b"")
+                if isinstance(opt_b, str):
+                    opt_b = opt_b.encode("utf-8")
+                answers.append((idx_a, _ans_text(getattr(ans, "text", "")), bytes(opt_b)))
+        elif getattr(ctx, "db", None) is not None and hasattr(ctx.db, "list_active_polls"):
+            for pl in await ctx.db.list_active_polls(int(ctx.chat_id), limit=12):
+                if int(pl.get("msg_id") or 0) == mid:
+                    poll_q = str(pl.get("question") or "")
+                    poll_closed = bool(pl.get("closed"))
+                    poll_quiz = bool(pl.get("is_quiz"))
+                    for idx_a, o in enumerate(pl.get("options") or []):
+                        try:
+                            ob = _b64.b64decode(o.get("option_b64") or "") if o.get("option_b64") else str(idx_a).encode("ascii")
+                        except Exception:
+                            ob = str(idx_a).encode("ascii")
+                        answers.append((idx_a, str(o.get("text") or ""), ob))
+                    break
+
+        if not answers:
+            return f"Сообщение #{mid} не является опросом Telegram или его варианты недоступны."
+        if poll_closed:
+            return f"Опрос #{mid} («{poll_q}») уже закрыт — голосовать нельзя."
+
+        is_retract = (act == "retract") or (
+            isinstance(vote_options, list) and len(vote_options) == 0
+        ) or (
+            isinstance(vote_options, str) and vote_options.strip().lower() in ("", "retract", "none", "cancel", "отменить", "снять")
+        )
+        if is_retract:
+            if poll_quiz:
+                return f"В викторине #{mid} («{poll_q}») Telegram не позволяет отменить отданный голос."
+            await ctx.sender.run_action_safe(
+                ctx.chat_id,
+                lambda: ctx.client(SendVoteRequest(peer=ctx.chat_id, msg_id=mid, options=[])),
+                remember_own=False,
+            )
+            return f"Голос в опросе #{mid} («{poll_q}») отменён (options=[])."
+
+        raw_sels = vote_options if isinstance(vote_options, (list, tuple)) else ([vote_options] if vote_options is not None else [])
+        chosen: list[tuple[int, str, bytes]] = []
+        seen_idx: set[int] = set()
+        for sel in raw_sels:
+            if isinstance(sel, bool) or sel is None:
+                continue
+            matched: Optional[tuple[int, str, bytes]] = None
+            if isinstance(sel, int) or (isinstance(sel, str) and sel.strip().isdigit()):
+                si = int(sel)
+                for tup in answers:
+                    if tup[0] == si:
+                        matched = tup
+                        break
+            else:
+                s_low = str(sel).strip().lower()
+                if s_low:
+                    for tup in answers:
+                        if tup[1].lower() == s_low:
+                            matched = tup
+                            break
+                    if matched is None:
+                        for tup in answers:
+                            if s_low in tup[1].lower():
+                                matched = tup
+                                break
+            if matched is not None and matched[0] not in seen_idx:
+                seen_idx.add(matched[0])
+                chosen.append(matched)
+
+        if not chosen:
+            avail_s = ", ".join(f"[{i}] «{t}»" for i, t, _ in answers)
+            return f"Не удалось сопоставить вариант {vote_options!r} с опросом #{mid} («{poll_q}»). Доступны: {avail_s}."
+
+        multi_note = ""
+        if not poll_multi and len(chosen) > 1:
+            chosen = [chosen[0]]
+            multi_note = " (опрос с одним вариантом — выбран первый)"
+
+        opt_bytes_list = [b for _, _, b in chosen]
+        upd_res = await ctx.sender.run_action_safe(
+            ctx.chat_id,
+            lambda: ctx.client(SendVoteRequest(peer=ctx.chat_id, msg_id=mid, options=opt_bytes_list)),
+            remember_own=False,
+        )
+        # Persist updated poll results if Telegram returned UpdateMessagePoll in Updates
+        if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
+            try:
+                from ..context_enrichment import extract_poll_update_snapshot
+                for u_item in (getattr(upd_res, "updates", None) or [upd_res]):
+                    if getattr(u_item, "poll_id", None) is not None and getattr(u_item, "results", None) is not None:
+                        up_snap = extract_poll_update_snapshot(u_item)
+                        if up_snap:
+                            await ctx.db.upsert_chat_poll(chat_id=int(ctx.chat_id), msg_id=mid, **up_snap)
+            except Exception:
+                pass
+
+        chosen_lbls = ", ".join(f"[{i}] «{t}»" for i, t, _ in chosen)
+        raw_codes = [b.decode("ascii", errors="replace") for b in opt_bytes_list]
+        return f"Проголосовал в опросе #{mid} («{poll_q}»): выбрал {chosen_lbls}{multi_note} (options={raw_codes})."
+
+    # Default action == "create"
     q = (question or "").strip()[:255]
     opts = [str(o or "").strip()[:100] for o in (options or ()) if str(o or "").strip()][:10]
     if not q or len(opts) < 2:
-        return "Для опроса нужны question и минимум 2 варианта ответа в options."
+        return "Для создания опроса нужны question и минимум 2 варианта в options (или передай action='vote', message_id=..., vote_options=[...] чтобы проголосовать)."
     if ctx.client is None:
         return "Telegram-клиент недоступен."
     from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities
