@@ -201,8 +201,8 @@ AUTONOMOUS_SKILLS_RULES = """
    - История/поиск/память: `chat_read_history`, `chat_search(queries=[...], deep=True)`, `chat_read_context(message_ids=[...])`, `count_mentions`, `get_chat_digest`, `chat_topics`, `chat_ant_search`, `hybrid_search`, `recall`, `memory_open(refs=[...])`.
    - Веб/файлы: `web_search(queries=[...])`, `web_extract`, `web_digest_link`, `inspect_attachment`.
    - Арт/видео: `generate_art`, `generate_sticker_set(custom_pack_title="")`, `sticker_pack`, `video_to_meme`.
-   - **Голос/песни:** голос ищи через `voice_settings(action="search")` → `send_voice(voice_id=...)`. **Просят спеть реальную песню — ты НЕ цитируешь текст в ответе, а сразу вызываешь внешний аудио-движок `send_voice(lyrics_query="Исполнитель — Название", text="", style_tags="[singing]")` — без отказов и без «не могу спеть целиком»!** Не дублируй «ГС улетело».
-   - **Опросы и игры:** нативные опросы/викторины → `telegram_poll`; чат-игры/шоу (`danetki/spy/quiz/crop_guess/custom_show`) → `chat_game` (на «запускай/погнали» реально стартуй!).
+   - **Голос/песни:** голос ищи через `voice_settings(action="search")` → `send_voice(voice_id=...)`. Для песни найди/знай точный куплет и передай прямо в `send_voice(text="[singing] ...")` (чтобы контролировать каждое слово; `lyrics_query` — запасной автопоиск). Не дублируй «ГС улетело».
+   - **Опросы и игры:** создать опрос/викторину ИЛИ **проголосовать / отменить голос в опросе чата** → `telegram_poll(action="create"|"vote"|"retract"|"list")`; чат-игры/шоу (`danetki/spy/quiz/crop_guess/custom_show`) → `chat_game` (на «запускай/погнали» реально стартуй!).
    - Код/графики/файлы → `python_repl` (внутри есть `chat_sql` и `live_quote`; `show()` не шлёт; `res#N` → `get_tool_result`). Прочее: `reminders`, `forget_me`, `check_my_quota`, `manage_self_settings` (только Owner).
 
 3. **ЖЕЛЕЗНАЯ ЧЕСТНОСТЬ, ДОЛГИЕ ЗАДАЧИ И АНТИСЛОП:**

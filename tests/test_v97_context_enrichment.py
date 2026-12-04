@@ -388,3 +388,80 @@ async def test_v971_reaction_remove_inline_ast_and_style_coach(tmp_path):
     assert "Реакции ВЫКЛЮЧЕНЫ" in dyn_no_rx
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_poll_vote_retract_and_list(tmp_path):
+    """telegram_poll supports voting by text/index (with real Telegram option bytes), retracting, and listing."""
+    from types import SimpleNamespace
+    from telethon.tl.functions.messages import SendVoteRequest
+    from telethon.tl.types import MessageMediaPoll, Poll, PollAnswer, PollResults, TextWithEntities
+    from slavik_bot.db import Database
+    from slavik_bot.tool_domains.primitives import exec_telegram_poll
+
+    db = Database(str(tmp_path / "poll_vote.db"))
+    await db.connect()
+    cid = -1001000001504
+    await db.upsert_chat(cid, title="Тостер Скрипт", chat_type="supergroup")
+
+    poll_obj = Poll(
+        id=5228772088994602943,
+        question=TextWithEntities(text="Кого сделать флавери?", entities=[]),
+        answers=[
+            PollAnswer(text=TextWithEntities(text="Чат твича", entities=[]), option=b"0"),
+            PollAnswer(text=TextWithEntities(text="Перплексити (цветы это нейронки)", entities=[]), option=b"1"),
+            PollAnswer(text=TextWithEntities(text="Артур Морган", entities=[]), option=b"4"),
+        ],
+        hash=0,
+    )
+    poll_msg = SimpleNamespace(
+        id=750583,
+        media=MessageMediaPoll(poll=poll_obj, results=PollResults(total_voters=7)),
+    )
+    sent_reqs = []
+
+    class FakeClient:
+        async def get_messages(self, chat_id, ids=None):
+            return poll_msg if int(ids or 0) == 750583 else None
+
+        async def __call__(self, req):
+            sent_reqs.append(req)
+            return SimpleNamespace(updates=[])
+
+    class FakeSender:
+        async def run_action_safe(self, chat_id, fn, remember_own=False):
+            return await fn()
+
+    ctx = SimpleNamespace(
+        client=FakeClient(),
+        db=db,
+        sender=FakeSender(),
+        chat_id=cid,
+        msg_id=750585,
+        reply_to_id=750583,
+        thread_id=0,
+        sent_msg_ids_in_turn=[],
+        sent_media_in_turn=False,
+    )
+
+    # 1) Auto-resolves poll from reply_to_id & matches option by substring ("Перплексити")
+    r_vote = await exec_telegram_poll(ctx, action="vote", vote_options=["Перплексити"])
+    assert "#750583" in r_vote and "Перплексити" in r_vote
+    assert isinstance(sent_reqs[-1], SendVoteRequest)
+    assert sent_reqs[-1].msg_id == 750583 and sent_reqs[-1].options == [b"1"]
+
+    # 2) Non-sequential option bytes (index 2 has real Telegram bytes b"4"!)
+    r_vote2 = await exec_telegram_poll(ctx, action="vote", message_id=750583, vote_options=[2])
+    assert "Артур Морган" in r_vote2
+    assert sent_reqs[-1].options == [b"4"]
+
+    # 3) Retract vote sends options=[]
+    r_ret = await exec_telegram_poll(ctx, action="retract", message_id=750583)
+    assert "отменён" in r_ret
+    assert sent_reqs[-1].options == []
+
+    # 4) Unknown option returns exact available choices instead of guessing
+    r_bad = await exec_telegram_poll(ctx, action="vote", message_id=750583, vote_options=["Несуществующий"])
+    assert "Доступны:" in r_bad and "Перплексити" in r_bad
+
+    await db.close()

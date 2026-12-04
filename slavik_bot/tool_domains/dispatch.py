@@ -56,6 +56,7 @@ class ToolDispatchMixin:
                 from .primitives import exec_telegram_poll
                 return await exec_telegram_poll(
                     c,
+                    action=str(args.get("action") or ""),
                     question=str(args.get("question") or ""),
                     options=args.get("options") if isinstance(args.get("options"), list) else [],
                     is_quiz=bool(args.get("is_quiz", False)),
@@ -63,6 +64,8 @@ class ToolDispatchMixin:
                     explanation=str(args.get("explanation") or ""),
                     is_anonymous=bool(args.get("is_anonymous", True)),
                     multiple_answers=bool(args.get("multiple_answers", False)),
+                    message_id=int(args.get("message_id") or 0),
+                    vote_options=args.get("vote_options"),
                 )
 
             if name == "get_tool_result":
