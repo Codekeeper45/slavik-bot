@@ -3348,6 +3348,7 @@ class SlavikUserbot:
             matched_stickers=matched_stickers,
             sticker_packs_summary=sticker_packs_summary,
             enrichment_bundle=enrichment_bundle,
+            reply_to_msg_id=reply_to_id,
         )
 
         reply_block = ""
@@ -3422,6 +3423,7 @@ class SlavikUserbot:
         stable_world_block = ""
         s1_res = None
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
+        style_coach_block = ""
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
 
         async def _run_s1_recall():
@@ -3470,12 +3472,10 @@ class SlavikUserbot:
             if isinstance(_sc_out, dict):
                 style_coach_res = _sc_out
                 if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                    _sc_block = format_style_coach_tail_block(
+                    style_coach_block = format_style_coach_tail_block(
                         str(style_coach_res["hint"]),
                         intensity=str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY),
                     )
-                    if _sc_block:
-                        dyn_ctx = dyn_ctx + "\n\n" + _sc_block
                 if _sc_enabled:
                     emit_event(
                         "style_coach",
@@ -3513,6 +3513,7 @@ class SlavikUserbot:
             window_meta=win_meta,
             pure_dialogue_window=bool(win_meta),
             trigger_kind=trigger_kind,
+            style_coach_block=style_coach_block,
         )
         messages = assembled.messages
 
