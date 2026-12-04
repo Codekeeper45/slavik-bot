@@ -516,11 +516,21 @@ def run_chat_sql_sync(
     src_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         sig_row = src_ro.execute(
-            "SELECT COUNT(*) AS c, COALESCE(MAX(msg_id), 0) AS m FROM messages WHERE chat_id = ?",
+            "SELECT COUNT(*) AS c, COALESCE(MAX(msg_id), 0) AS mx, COALESCE(MIN(msg_id), 0) AS mn, "
+            "COALESCE(MIN(ts), 0.0) AS mts, COALESCE(MAX(ts), 0.0) AS xts FROM messages WHERE chat_id = ?",
             (int(chat_id),),
         ).fetchone()
         cur_cnt = int(sig_row[0] or 0) if sig_row else 0
         cur_max = int(sig_row[1] or 0) if sig_row else 0
+        cur_min = int(sig_row[2] or 0) if sig_row else 0
+        _min_ts_v = float(sig_row[3] or 0.0) if sig_row else 0.0
+        _max_ts_v = float(sig_row[4] or 0.0) if sig_row else 0.0
+        db_span_utc5 = (
+            f"{datetime.fromtimestamp(_min_ts_v, TZ_LOCAL).strftime('%Y-%m-%d %H:%M')} .. "
+            f"{datetime.fromtimestamp(_max_ts_v, TZ_LOCAL).strftime('%Y-%m-%d %H:%M')} UTC+5"
+            if (_min_ts_v > 0 and _max_ts_v > 0)
+            else "пусто"
+        )
     finally:
         src_ro.close()
 
@@ -566,6 +576,9 @@ def run_chat_sql_sync(
             "ok": True,
             "chat_id": int(chat_id),
             "total_local_messages": cur_cnt,
+            "min_msg_id": cur_min,
+            "max_msg_id": cur_max,
+            "db_span_utc5": db_span_utc5,
             "columns": cols,
             "row_count": len(rows_out),
             "truncated": truncated,

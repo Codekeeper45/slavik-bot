@@ -1267,13 +1267,23 @@ class ChatHistoryMixin:
             me_id = 0
 
         from_user_id: Optional[int] = None
+        unresolved_sender_err = ""
         if (sender or "").strip():
             try:
                 uid_res, _, _ = await self._resolve_user(sender.strip())
                 if uid_res:
                     from_user_id = int(uid_res)
+                else:
+                    unresolved_sender_err = sender.strip()
             except Exception:
                 from_user_id = None
+                unresolved_sender_err = sender.strip()
+        if unresolved_sender_err and reverse:
+            return [], (
+                f"участник «{unresolved_sender_err}» не найден среди текущих участников чата "
+                "(поиск истории в Telegram идёт по числовому user_id аккаунта, а не по старым display-никам; "
+                "если человек сменил ник на том же аккаунте — ищи по его текущему @username или имени)"
+            )
 
         collected_map: dict[int, Any] = {}
         first_service_note = ""
@@ -1324,8 +1334,12 @@ class ChatHistoryMixin:
                 added_t = 0
                 _primary_fw = False
                 fb_truncated = False
+                server_total = 0
+                deep_bsearch_used = False
+                server_capped = False
                 try:
-                    async for m in c.client.iter_messages(c.chat_id, **iter_kw):
+                    _it = c.client.iter_messages(c.chat_id, **iter_kw)
+                    async for m in _it:
                         if not m:
                             continue
                         if eff_min_id and m.id <= eff_min_id:
@@ -1347,9 +1361,51 @@ class ChatHistoryMixin:
                         added_t += 1
                         if added_t >= per_topic_cap:
                             break
+                    server_total = int(getattr(_it, "total", 0) or 0)
                 except FloodWaitError as fw:
                     _primary_fw = True
                     log.warning("Reverse history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
+
+                # v9.6.6 Deep Binary Search on `max_id` for `reverse=True + from_user` (breaks Telegram's ~10k window!)
+                if (
+                    added_t > 0
+                    and from_user_id
+                    and not eff_min_id
+                    and not cur_offset_id
+                    and start_utc is None
+                    and not _primary_fw
+                    and hasattr(c.client, "get_messages")
+                ):
+                    topic_ids_found = [
+                        mid_k for mid_k in collected_map.keys()
+                        if (target_tid <= 0 or msg_topic_hint.get(mid_k) == int(target_tid))
+                    ]
+                    oldest_found_id = min(topic_ids_found) if topic_ids_found else 0
+                    if oldest_found_id > 1:
+                        try:
+                            from .batch_helpers import deep_binary_search_oldest_user_msgs
+                            bs_msgs, deep_bsearch_used, server_capped = await deep_binary_search_oldest_user_msgs(
+                                c.client,
+                                c.chat_id,
+                                from_user_id,
+                                oldest_found_id,
+                                per_topic_cap=per_topic_cap,
+                                target_tid=target_tid,
+                                include_service=include_service,
+                                server_total=server_total,
+                                is_skipped_service=_is_skipped_service,
+                            )
+                            if deep_bsearch_used and bs_msgs:
+                                for old_k in topic_ids_found:
+                                    collected_map.pop(old_k, None)
+                                for bsm in bs_msgs:
+                                    collected_map[int(bsm.id)] = bsm
+                                    if target_tid > 0:
+                                        msg_topic_hint[int(bsm.id)] = int(target_tid)
+                        except FloodWaitError as fw:
+                            log.warning("Deep oldest binary-search FloodWait %ss", fw.seconds)
+                        except Exception as _bse:
+                            log.debug("Deep oldest probe skipped: %s", _bse)
                 # Fallback: on some large supergroups Telegram SearchRequest ignores negative add_offset for reverse=True+from_user.
                 # Pull ONLY that user's messages newest->oldest (fast server-side filter) and pick the earliest per_topic_cap!
                 if added_t == 0 and from_user_id and not _primary_fw:
@@ -1389,11 +1445,26 @@ class ChatHistoryMixin:
                         if target_tid > 0:
                             msg_topic_hint[int(m.id)] = int(target_tid)
                         added_t += 1
-            trunc_note = f"; обрезок на {max(per_topic_cap, 2000)} последних сообщений автора — истинно первое может быть старше" if fb_truncated else ""
+            notes_r: list[str] = []
             if first_service_note:
-                label = f"{label} (с самого начала; {first_service_note}{trunc_note})"
+                notes_r.append(first_service_note)
+            if deep_bsearch_used:
+                notes_r.append("глубокий бинарный поиск по max_id от #1")
+            if from_user_id:
+                notes_r.append(f"поиск по user_id={from_user_id}")
+            if server_capped:
+                notes_r.append(
+                    f"⚠️ достигнут серверный потолок Telegram SearchRequest (~{server_total} сообщ. автора) — истинно первое сообщение может быть старше!"
+                )
+            elif fb_truncated:
+                notes_r.append(
+                    f"⚠️ обрезок на {max(per_topic_cap, 2000)} последних сообщений автора — истинно первое может быть старше!"
+                )
+            _ns = ("; " + "; ".join(notes_r)) if notes_r else ""
+            if first_service_note or deep_bsearch_used:
+                label = f"{label} (с самого начала{_ns})"
             else:
-                label = f"{label} (хронологически с ранних{trunc_note})"
+                label = f"{label} (хронологически с ранних{_ns})"
         else:
             # Stable cursor-based sequential paginated pull (per selected forum topic when multi-topic!)
             for target_tid in fetch_tids:

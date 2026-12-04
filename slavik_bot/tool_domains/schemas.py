@@ -887,9 +887,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_sql",
             "description": (
-                "КОГДА: произвольный быстрый аналитический SQL SELECT (~10мс!) по локальной истории ТОЛЬКО текущего чата — таблица `chat_messages` "
-                "(колонки: msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
-                "доп. функции: word_count(text), char_len(text), lower(text)). Идеально для топов по словам/символам, пар реплаев, почасовой активности и сложных срезов БЕЗ выгрузки 6000 сообщений в Python!"
+                "КОГДА: произвольный быстрый аналитический SQL SELECT (~10мс!) по ЛОКАЛЬНОМУ кэшу БД текущего чата — таблица `chat_messages` "
+                "(msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
+                "word_count(text), char_len(text), lower(text)). Помни: в кэше только недавнее окно (`db_span_utc5`/`min_msg_id`), для поиска от #1 используй chat_read_history(mode='oldest')!"
             ),
             "parameters": {
                 "type": "object",

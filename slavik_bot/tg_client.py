@@ -1521,7 +1521,7 @@ class SlavikUserbot:
                     self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
                     return "direct"
 
-        if allow_random and len(low) >= 8:
+        if allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
             try:
                 chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
             except (TypeError, ValueError):
@@ -1736,9 +1736,10 @@ class SlavikUserbot:
                                 "фактом, контраргументом или неожиданным углом."
                             ),
                             "false": (
-                                "Участники общаются строго 1-на-1 между собой, кидают односложную реакцию / короткий коммент "
-                                "под мемом или видео без темы для развития, Славик только что говорил или единственное, что тут "
-                                "можно сделать — поддакнуть и пересказать чужую фразу другими словами."
+                                "Участники общаются строго 1-на-1 между собой (или реплика явно адресована другому конкретному "
+                                "участнику по имени/реплаю), это разорванный фрагмент мысли из серии коротких сообщений подряд, "
+                                "односложная реакция / хэштег-арт-дамп без темы для развития, Славик только что говорил или "
+                                "единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
                             ),
                         },
                     }
@@ -3017,7 +3018,7 @@ class SlavikUserbot:
                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                 is_owner=eff_is_owner,
                 reply_preview=reply_block[:240] if reply_block else "",
-                timeout=8.0,
+                timeout=5.5,
             )
 
         try:
@@ -3679,6 +3680,7 @@ class SlavikUserbot:
             final_text = ""
         _is_silent_opt_out = bool(
             trigger_kind in ("context_ai", "spontaneous")
+            and not ok_tool_names
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_texts_in_turn
@@ -3711,8 +3713,8 @@ class SlavikUserbot:
                     )
                 )
             final_text = ""
-        elif trigger_kind == "direct" and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
-            # Never allow silent opt-out when someone directly addressed Slavik
+        elif re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+            # Never leak literal "[SILENT]" into chat (e.g. direct trigger or autonomous turn that already ran tools)
             final_text = ""
         if (
             not final_text

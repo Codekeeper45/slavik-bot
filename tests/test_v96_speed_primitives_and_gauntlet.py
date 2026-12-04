@@ -443,3 +443,160 @@ def test_v96_web_ui_global_only_style_coach_and_chat_decision_condition():
     assert "style_coach_override" not in html
     assert html.count('id="setStyleCoachModel"') == 1
     assert html.count('id="setStyleCoachEnabled"') == 1
+
+
+# 13. Toster First-Message Binary Search on max_id & Unresolved Sender Diagnostic (v9.6.6)
+@pytest.mark.asyncio
+async def test_v966_oldest_sender_binary_search_and_unresolved_error(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from slavik_bot.tools import ToolContext, ToolExecutor
+
+    db = Database(tmp_path / "bsearch.db")
+    await db.connect()
+    await db.upsert_chat(-1001000001504, title="Тостер Скрипт", chat_type="supergroup")
+
+    # Simulate a 750,000-msg supergroup where Taya (uid=100002930) has msgs at #142, #155, ..., #626276..#749000,
+    # and Telegram's iter_messages(reverse=True, from_user=...) caps at the 10,000 newest (#626276..)!
+    taya_msgs = [142, 155, 8900, 120000, 626276, 626279, 626284]
+
+    def _mk_msg(mid: int):
+        return SimpleNamespace(
+            id=mid,
+            date=datetime(2025, 12, 18, 10, 0, tzinfo=timezone.utc) if mid < 1000 else datetime(2026, 10, 23, 15, 11, tzinfo=timezone.utc),
+            raw_text=f"Сообщение #{mid}",
+            sender_id=100002930,
+            sender=SimpleNamespace(id=100002930, first_name="Евгения", last_name="Буран", username="taya_buran", bot=False),
+            media=None,
+            photo=None,
+            voice=None,
+            sticker=None,
+            gif=None,
+            video=None,
+            action=None,
+            reactions=None,
+            reply_to_msg_id=None,
+            reply_to=None,
+        )
+
+    probe_calls = []
+
+    class FakeIter:
+        def __init__(self, items, total=10000):
+            self._items = list(items)
+            self.total = total
+
+        def __aiter__(self):
+            async def _gen():
+                for x in self._items:
+                    yield x
+            return _gen()
+
+    class FakeTGClient:
+        async def get_me(self):
+            return SimpleNamespace(id=7000000001)
+
+        def iter_messages(self, chat_id, **kw):
+            min_id = int(kw.get("min_id") or 0)
+            if min_id > 0:
+                return FakeIter([_mk_msg(m) for m in taya_msgs if m > min_id][: int(kw.get("limit") or 5)], total=len(taya_msgs))
+            # Simulate Telegram 10k truncation returning #626276 instead of #142!
+            return FakeIter([_mk_msg(626276), _mk_msg(626279), _mk_msg(626284)], total=10000)
+
+        async def get_messages(self, chat_id, **kw):
+            max_id = int(kw.get("max_id") or 0)
+            probe_calls.append(max_id)
+            older = [m for m in taya_msgs if m < max_id]
+            return [_mk_msg(max(older))] if older else []
+
+    class FakeSender:
+        def is_own_message(self, chat_id, mid):
+            return False
+
+    ctx = ToolContext(
+        client=FakeTGClient(),
+        db=db,
+        llm=None,
+        memory=None,
+        quotas=None,
+        sender=FakeSender(),
+        art=None,
+        fish=None,
+        sandbox=None,
+        settings=SimpleNamespace(owner_id=1000000001, db_path=tmp_path / "bsearch.db"),
+        chat={"chat_id": -1001000001504, "title": "Тостер", "allow_tg_links": 1},
+        chat_id=-1001000001504,
+        msg_id=749700,
+        sender_id=100002930,
+        sender_name="Тая",
+        sender_username="taya_buran",
+        is_dm=False,
+    )
+    ex = ToolExecutor(ctx)
+
+    async def _fake_resolve(s: str):
+        if "taya" in s.lower() or "евген" in s.lower():
+            return 100002930, "Евгения Буран", "taya_buran"
+        raise ValueError(f"Участник '{s}' не найден")
+
+    ex._resolve_user = _fake_resolve  # type: ignore[method-assign]
+
+    try:
+        # 1) Binary search breaks past #626276 and nails exact #142 in <=22 probes!
+        rows, lbl = await ex._fetch_tg_history(period="recent", limit=3, reverse=True, sender="taya_buran", include_service=True)
+        assert rows and rows[0]["msg_id"] == 142, f"Expected #142 via binary search, got {rows}"
+        assert len(probe_calls) <= 22
+        assert "бинарный поиск" in lbl
+
+        # 2) Unresolved sender ('La Legione') MUST NOT silently scan #1..#5 — returns explicit error!
+        rows_u, lbl_u = await ex._fetch_tg_history(period="recent", limit=5, reverse=True, sender="La Legione", include_service=True)
+        assert rows_u == []
+        assert "не найден среди текущих участников" in lbl_u and "user_id" in lbl_u
+    finally:
+        await db.close()
+
+
+# 14. Style Coach Speed/Date/Crisis Guard & chat_sql Span Metadata (v9.6.6)
+@pytest.mark.asyncio
+async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
+    from slavik_bot.style_coach import generate_style_coach_hint
+    from slavik_bot.tool_domains.primitives import exec_chat_sql
+
+    # 1) chat_sql returns min_msg_id, max_msg_id, db_span_utc5
+    db = Database(tmp_path / "span.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(-100777, title="SpanChat", chat_type="supergroup")
+        await db.save_message(-100777, 739401, 10, "Тая", "taya", None, "Тест 1")
+        await db.save_message(-100777, 749707, 10, "Тая", "taya", None, "Тест 2")
+        res = await exec_chat_sql(tmp_path / "span.db", -100777, "SELECT COUNT(*) AS c FROM chat_messages")
+        assert res["ok"] is True
+        assert res["min_msg_id"] == 739401
+        assert res["max_msg_id"] == 749707
+        assert "UTC+5" in res["db_span_utc5"]
+    finally:
+        await db.close()
+
+    # 2) StyleCoach passes current UTC+5 date, max_tokens=140, crisis brake & exact speaker marker
+    captured = {}
+
+    class CapLLM:
+        async def chat_complete(self, **kw):
+            captured.update(kw)
+            return {"content": "Угол: спокойно поддержи без сарказма.", "model": kw.get("model")}
+
+    out = await generate_style_coach_hint(
+        CapLLM(),
+        chat_id=-100777,
+        chat_title="Сборище",
+        sender_name="Алексей",
+        trigger_text="У нас ПВО работает, окно трясёт",
+        recent_msgs=[{"msg_id": 22100, "sender_name": "Алексей", "text": "Дроны летят"}],
+    )
+    assert out["ok"] is True
+    assert captured["max_tokens"] == 140
+    sys_p = captured["messages"][0]["content"]
+    usr_p = captured["messages"][1]["content"]
+    assert "КРИЗИСНЫЙ АВТО-ТОРМОЗ" in sys_p
+    assert "UTC+5" in sys_p and "UTC+5" in usr_p
+    assert "ОТВЕЧАЕШЬ ИМЕННО: Алексей" in usr_p

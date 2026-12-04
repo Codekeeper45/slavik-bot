@@ -1037,6 +1037,8 @@ class ToolDispatchMixin:
                     topic_ids=args.get("topic_ids"),
                 )
                 if not rows:
+                    if "не найден среди текущих участников" in lbl:
+                        return f"Не найдено: {lbl}."
                     return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
                 allow_links = bool(c.chat.get("allow_tg_links", 1))
                 sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
