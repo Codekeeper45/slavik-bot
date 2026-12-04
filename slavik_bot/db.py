@@ -526,6 +526,37 @@ CREATE TABLE IF NOT EXISTS ai_reviews (
     status TEXT NOT NULL DEFAULT 'completed'
 );
 CREATE INDEX IF NOT EXISTS idx_ai_reviews_chat_ts ON ai_reviews(chat_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS art_generations (
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    job_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'photo',
+    model TEXT NOT NULL DEFAULT '',
+    edit_mode INTEGER NOT NULL DEFAULT 0,
+    raw_request TEXT NOT NULL DEFAULT '',
+    scene_prompt TEXT NOT NULL DEFAULT '',
+    ref_notes TEXT NOT NULL DEFAULT '',
+    refs_json TEXT NOT NULL DEFAULT '[]',
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    qa_verdict TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_art_generations_chat_ts ON art_generations(chat_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    user_name TEXT NOT NULL DEFAULT '',
+    emoji TEXT NOT NULL,
+    is_bot_self INTEGER NOT NULL DEFAULT 0,
+    ts REAL NOT NULL,
+    PRIMARY KEY(chat_id, msg_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS idx_msg_reactions_chat_msg ON message_reactions(chat_id, msg_id);
+CREATE INDEX IF NOT EXISTS idx_msg_reactions_chat_ts ON message_reactions(chat_id, ts DESC);
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
@@ -598,6 +629,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("turn_traces", "efficiency_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("turn_traces", "phases_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "reactions_json", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -4155,3 +4187,291 @@ class Database:
             "prompt_for_antigravity": prompt_cmd,
             "last_review": last_rev,
         }
+
+    # ---- v9.6.8: Generated Art Metadata & Live Message Reactions ----
+    async def save_art_generation(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        job_id: str = "",
+        kind: str = "photo",
+        model: str = "",
+        edit_mode: bool = False,
+        raw_request: str = "",
+        scene_prompt: str = "",
+        ref_notes: str = "",
+        refs: Optional[Sequence[Any]] = None,
+        participants: Optional[Sequence[str]] = None,
+        qa_verdict: str = "",
+    ) -> None:
+        if int(msg_id or 0) <= 0:
+            return
+        refs_s = json.dumps(list(refs or []), ensure_ascii=False, default=str)[:8000]
+        parts_s = json.dumps([str(p) for p in (participants or []) if str(p).strip()], ensure_ascii=False)[:2000]
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO art_generations(
+                    chat_id, msg_id, job_id, kind, model, edit_mode,
+                    raw_request, scene_prompt, ref_notes, refs_json,
+                    participants_json, qa_verdict, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                    job_id=excluded.job_id,
+                    kind=excluded.kind,
+                    model=excluded.model,
+                    edit_mode=excluded.edit_mode,
+                    raw_request=excluded.raw_request,
+                    scene_prompt=excluded.scene_prompt,
+                    ref_notes=excluded.ref_notes,
+                    refs_json=excluded.refs_json,
+                    participants_json=excluded.participants_json,
+                    qa_verdict=excluded.qa_verdict
+                """,
+                (
+                    int(chat_id),
+                    int(msg_id),
+                    str(job_id or "")[:64],
+                    str(kind or "photo")[:32],
+                    str(model or "")[:80],
+                    1 if edit_mode else 0,
+                    str(raw_request or "")[:4000],
+                    str(scene_prompt or "")[:6000],
+                    str(ref_notes or "")[:1200],
+                    refs_s,
+                    parts_s,
+                    str(qa_verdict or "")[:160],
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+
+    def _hydrate_art_gen(self, row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["refs"] = json.loads(d.get("refs_json") or "[]")
+        except Exception:
+            d["refs"] = []
+        try:
+            d["participants"] = json.loads(d.get("participants_json") or "[]")
+        except Exception:
+            d["participants"] = []
+        d["edit_mode"] = bool(d.get("edit_mode"))
+        return d
+
+    async def get_art_generation(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM art_generations WHERE chat_id = ? AND msg_id = ?",
+            (int(chat_id), int(msg_id)),
+        )
+        row = await cur.fetchone()
+        return self._hydrate_art_gen(row) if row else None
+
+    async def list_recent_art_generations(self, chat_id: int, limit: int = 4) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM art_generations WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?",
+            (int(chat_id), max(1, min(20, int(limit or 4)))),
+        )
+        rows = [self._hydrate_art_gen(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    async def resolve_known_user_name(self, chat_id: int, user_id: int) -> str:
+        """Fast 0-RPC lookup of a participant's display name from local SQLite messages."""
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return ""
+        cur = await self.ro_conn.execute(
+            """
+            SELECT sender_name, sender_username FROM messages
+            WHERE chat_id = ? AND sender_id = ? AND sender_name != ''
+            ORDER BY ts DESC LIMIT 1
+            """,
+            (int(chat_id), uid),
+        )
+        row = await cur.fetchone()
+        if not row:
+            cur = await self.ro_conn.execute(
+                """
+                SELECT sender_name, sender_username FROM messages
+                WHERE sender_id = ? AND sender_name != ''
+                ORDER BY ts DESC LIMIT 1
+                """,
+                (uid,),
+            )
+            row = await cur.fetchone()
+        if not row:
+            return ""
+        sn = str(row["sender_name"] or "").strip()
+        if sn and sn != str(uid):
+            return sn[:42]
+        un = str(row["sender_username"] or "").strip()
+        return f"@{un}" if un else ""
+
+    async def upsert_message_reactions(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        counts: Optional[dict[str, int]] = None,
+        peers: Optional[Sequence[dict[str, Any]]] = None,
+        replace_peers: bool = False,
+    ) -> dict[str, Any]:
+        """Persist message reactions into `message_reactions` and `messages.reactions_json`."""
+        cid = int(chat_id)
+        mid = int(msg_id or 0)
+        if mid <= 0:
+            return {"counts": {}, "peers": []}
+        now = time.time()
+        async with self._write_lock:
+            if replace_peers and peers is not None:
+                # Replace non-bot peer entries when Telegram sends a fresh recent_reactions snapshot
+                await self.conn.execute(
+                    "DELETE FROM message_reactions WHERE chat_id = ? AND msg_id = ? AND is_bot_self = 0",
+                    (cid, mid),
+                )
+            for idx_p, p in enumerate(list(peers or ())[:20]):
+                uid = int(p.get("uid") or p.get("user_id") or 0)
+                em = str(p.get("emoji") or "").strip()[:16]
+                if not em:
+                    continue
+                uname = str(p.get("name") or p.get("user_name") or "").strip()[:48]
+                is_self = 1 if p.get("is_bot_self") else 0
+                await self.conn.execute(
+                    """
+                    INSERT INTO message_reactions(chat_id, msg_id, user_id, user_name, emoji, is_bot_self, ts)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_id, msg_id, user_id, emoji) DO UPDATE SET
+                        user_name=CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE message_reactions.user_name END,
+                        is_bot_self=MAX(message_reactions.is_bot_self, excluded.is_bot_self),
+                        ts=excluded.ts
+                    """,
+                    (cid, mid, uid, uname, em, is_self, now + idx_p * 1e-4),
+                )
+            # Rebuild canonical summary from stored peer rows + aggregate counts
+            pcur = await self.conn.execute(
+                """
+                SELECT user_id, user_name, emoji, is_bot_self, ts
+                FROM message_reactions
+                WHERE chat_id = ? AND msg_id = ?
+                ORDER BY ts ASC
+                """,
+                (cid, mid),
+            )
+            stored_peers = [
+                {
+                    "uid": int(r["user_id"]),
+                    "name": str(r["user_name"] or ""),
+                    "emoji": str(r["emoji"] or ""),
+                    "self": bool(r["is_bot_self"]),
+                }
+                for r in await pcur.fetchall()
+            ]
+            merged_counts: dict[str, int] = {}
+            if counts is not None:
+                for k, v in counts.items():
+                    if str(k).strip() and int(v or 0) > 0:
+                        merged_counts[str(k).strip()[:16]] = int(v)
+            else:
+                # Preserve previous counts if caller only added a single reaction (e.g. bot's own _do_react)
+                mcur = await self.conn.execute(
+                    "SELECT reactions_json FROM messages WHERE chat_id = ? AND msg_id = ?",
+                    (cid, mid),
+                )
+                mrow = await mcur.fetchone()
+                if mrow and mrow["reactions_json"]:
+                    try:
+                        prev_j = json.loads(mrow["reactions_json"])
+                        for k, v in (prev_j.get("counts") or {}).items():
+                            if int(v or 0) > 0:
+                                merged_counts[str(k)] = int(v)
+                    except Exception:
+                        pass
+            peer_tally: dict[str, int] = {}
+            for sp in stored_peers:
+                peer_tally[sp["emoji"]] = peer_tally.get(sp["emoji"], 0) + 1
+            for em_k, p_cnt in peer_tally.items():
+                merged_counts[em_k] = max(merged_counts.get(em_k, 0), p_cnt)
+            summary_obj = {"counts": merged_counts, "peers": stored_peers[:18]}
+            summary_json = json.dumps(summary_obj, ensure_ascii=False) if (merged_counts or stored_peers) else ""
+            await self.conn.execute(
+                "UPDATE messages SET reactions_json = ? WHERE chat_id = ? AND msg_id = ?",
+                (summary_json, cid, mid),
+            )
+            await self.conn.commit()
+            return summary_obj
+
+    async def list_recent_chat_reactions(self, chat_id: int, limit: int = 14) -> list[dict[str, Any]]:
+        """Return recent messages in this chat that have active reactions (both user & Slavik messages)."""
+        lim = max(1, min(40, int(limit or 14)))
+        cur = await self.ro_conn.execute(
+            """
+            SELECT msg_id, sender_id, sender_name, is_bot, text, media_type, media_desc, reactions_json, ts
+            FROM messages
+            WHERE chat_id = ? AND reactions_json != ''
+            ORDER BY msg_id DESC LIMIT ?
+            """,
+            (int(chat_id), lim),
+        )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            try:
+                rj = json.loads(d.get("reactions_json") or "{}")
+            except Exception:
+                rj = {}
+            if not (rj.get("counts") or rj.get("peers")):
+                continue
+            d["reactions"] = rj
+            out.append(d)
+        out.reverse()
+        return out
+
+    async def search_stickers(
+        self,
+        *,
+        query: str = "",
+        emoji: str = "",
+        pack: str = "",
+        limit: int = 16,
+    ) -> list[dict[str, Any]]:
+        """Fast ranked search across ALL approved stickers on Slavik's account."""
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM stickers WHERE approved = 1 ORDER BY use_count ASC, created_at DESC"
+        )
+        all_rows = [dict(r) for r in await cur.fetchall()]
+        if not all_rows:
+            return []
+        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower()) if len(t) >= 2]
+        em_clean = (emoji or "").strip()
+        pk_clean = (pack or "").strip().lower()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for r in all_rows:
+            hay = " ".join([
+                str(r.get("pack_short") or ""),
+                str(r.get("pack_title") or ""),
+                str(r.get("alt_emoji") or ""),
+                str(r.get("description") or ""),
+                str(r.get("mood_tags") or ""),
+            ]).lower()
+            sc = 0.0
+            if pk_clean:
+                if pk_clean in str(r.get("pack_short") or "").lower() or pk_clean in str(r.get("pack_title") or "").lower():
+                    sc += 8.0
+                else:
+                    continue
+            if em_clean and em_clean in (str(r.get("alt_emoji") or "") + " " + str(r.get("mood_tags") or "")):
+                sc += 6.0
+            for qt in q_toks:
+                if qt in hay:
+                    sc += 3.0
+                elif len(qt) >= 4 and qt[:4] in hay:
+                    sc += 1.5
+            if (q_toks or em_clean) and sc <= 0.0 and not pk_clean:
+                continue
+            # Slight preference for less overused stickers so variety stays fresh
+            sc -= min(1.2, int(r.get("use_count") or 0) * 0.08)
+            scored.append((sc, r))
+        scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
+        return [r for _, r in scored[: max(1, min(40, int(limit or 16)))]]

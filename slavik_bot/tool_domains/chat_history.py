@@ -1035,7 +1035,17 @@ class ChatHistoryMixin:
             vis_kw["fallback_models"] = await self._search_fallback_models()
         desc = await self.ctx.llm.vision_describe(raw, **vis_kw)
         meta_hdr = format_video_meta_header(anim_meta) if anim_meta else ""
-        full_desc = f"{meta_hdr}\n{desc}".strip() if (meta_hdr and desc) else (desc or meta_hdr)
+        art_gen_hdr = ""
+        if mid_inspected > 0 and self.ctx.db is not None and hasattr(self.ctx.db, "get_art_generation"):
+            try:
+                ag = await self.ctx.db.get_art_generation(self.ctx.chat_id, mid_inspected)
+                if ag:
+                    from .batch_helpers import format_art_generation_meta
+                    art_gen_hdr = "[Метаданные генерации этого арта Славика]\n" + format_art_generation_meta(ag, max_req=700, max_prompt=800)
+            except Exception:
+                pass
+        hdr_combined = "\n".join(x for x in (art_gen_hdr, meta_hdr) if x)
+        full_desc = f"{hdr_combined}\n\n{desc}".strip() if (hdr_combined and desc) else (desc or hdr_combined)
         if full_desc and mid_inspected > 0 and self.ctx.db is not None:
             try:
                 old_row = await self.ctx.db.get_message_by_id(self.ctx.chat_id, mid_inspected)
@@ -1141,7 +1151,7 @@ class ChatHistoryMixin:
                     "is_bot": _is_own,
                     "is_self": _is_own,
                     "is_tg_bot": bool(_suname.lower().endswith("bot")) and not _is_own,
-                    "reactions": [],
+                    "reactions": _r.get("reactions_json") or [],
                     "topic_id": _mtid,
                     "topic_title": topic_title_map.get(_mtid, ""),
                 })
@@ -1569,10 +1579,21 @@ class ChatHistoryMixin:
                 )
             elif getattr(m, "action", None) is not None:
                 mk = f"service:{type(m.action).__name__}"
-            reacts = []
-            if getattr(m, "reactions", None) and getattr(m.reactions, "results", None):
-                for rr in m.reactions.results[:10]:
-                    reacts.append({"emoji": getattr(rr.reaction, "emoticon", None) or "custom", "count": int(rr.count or 0)})
+            reacts: Any = []
+            if getattr(m, "reactions", None):
+                rc_map: dict[str, int] = {}
+                for rr in (getattr(m.reactions, "results", None) or [])[:10]:
+                    em_r = getattr(rr.reaction, "emoticon", None) or "custom"
+                    rc_map[em_r] = int(rr.count or 0)
+                r_peers: list[dict[str, Any]] = []
+                for pr in (getattr(m.reactions, "recent_reactions", None) or [])[:12]:
+                    p_uid = int(getattr(getattr(pr, "peer_id", None), "user_id", 0) or 0)
+                    p_em = getattr(getattr(pr, "reaction", None), "emoticon", None) or ""
+                    if p_uid and p_em:
+                        p_nm = await c.db.resolve_known_user_name(c.chat_id, p_uid) if (c.db and hasattr(c.db, "resolve_known_user_name")) else ""
+                        r_peers.append({"uid": p_uid, "name": p_nm, "emoji": p_em, "self": bool(me_id and p_uid == me_id)})
+                if rc_map or r_peers:
+                    reacts = {"counts": rc_map, "peers": r_peers}
             is_own = bool(me_id and sid == me_id) or bool(c.sender.is_own_message(c.chat_id, int(m.id)))
             mtid = msg_topic_hint.get(int(m.id)) or self._msg_topic_id(m)
             rows.append({

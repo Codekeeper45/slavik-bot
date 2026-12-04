@@ -454,11 +454,11 @@ class ToolDispatchMixin:
             if name == "find_chat_references":
                 q_ref = str(args.get("query") or "").strip()
                 raw_qs = args.get("queries") if isinstance(args.get("queries"), list) else []
-                extra_qs_dropped = max(0, len(raw_qs) - 4)
+                extra_qs_dropped = max(0, len(raw_qs) - 8)
                 # Each entry in queries may be a string or {"query": ..., "appearance": ...}
                 q_items: list[tuple[str, str]] = []
                 seen_q_low: set[str] = set()
-                for rq in raw_qs[:4]:
+                for rq in raw_qs[:8]:
                     if isinstance(rq, dict):
                         qs_i = str(rq.get("query") or "").strip()
                         ap_i = str(rq.get("appearance") or "").strip()
@@ -493,6 +493,13 @@ class ToolDispatchMixin:
 
                     async def _search_one_entity(sub_q: str, sub_app: str) -> tuple[str, list[str], list[dict[str, Any]]]:
                         e_lines: list[str] = []
+                        if sub_q.strip().lstrip("@").lower() in ("славик", "славика", "slavik", "slavik_userbot", "себя"):
+                            _sp_raw = await c.db.get_setting("bot_self_profile_json", "") if c.db else ""
+                            _av_d = (json.loads(_sp_raw).get("avatar_desc") if _sp_raw else "") or "твоя аватарка профиля Telegram"
+                            e_lines.append(
+                                f"★ ТВОЯ СОБСТВЕННАЯ АВАТАРКА (@slavik_userbot): {_av_d}. "
+                                "Чтобы нарисовать СЕБЯ по своей реальной аве — передай «Славик» в participant_names! НЕ бери случайные старые стикеры из сейфа за свою внешность!"
+                            )
                         if c.ref_engine is not None:
                             try:
                                 ent_s = await c.ref_engine.resolve_visual_entity(
@@ -559,7 +566,7 @@ class ToolDispatchMixin:
                             sec.append("  (Рефов в чате не найдено — попробуй chat_search или web_image_search/pinterest!)")
                         sections.append("\n".join(sec))
                     if extra_qs_dropped:
-                        sections.append(f"⚠️ За раз обрабатывается до 4 запросов (пропущено: {extra_qs_dropped}) — для остальных сделай отдельный вызов.")
+                        sections.append(f"⚠️ За раз обрабатывается до 8 запросов (пропущено: {extra_qs_dropped}) — для остальных сделай отдельный вызов.")
                     if app_ref:
                         sections.append("ℹ️ Общая строка appearance не применялась сразу ко всем персонажам из queries — для фильтра по внешности вызывай по одному персонажу.")
                     if not total_hits and not any("VISUAL ENTITY" in s for s in sections):
@@ -579,6 +586,13 @@ class ToolDispatchMixin:
 
                 # 1. Ref Engine: Visual Entity Registry + Deep One-Call Multi-Pack & Photo Pixel Search
                 ent_lines: list[str] = []
+                if q_ref.strip().lstrip("@").lower() in ("славик", "славика", "slavik", "slavik_userbot", "себя"):
+                    _sp_raw1 = await c.db.get_setting("bot_self_profile_json", "") if c.db else ""
+                    _av_d1 = (json.loads(_sp_raw1).get("avatar_desc") if _sp_raw1 else "") or "твоя аватарка профиля Telegram"
+                    ent_lines.append(
+                        f"★ ТВОЯ СОБСТВЕННАЯ АВАТАРКА (@slavik_userbot): {_av_d1}. "
+                        "Чтобы нарисовать СЕБЯ по своей реальной аве — передай «Славик» в participant_names!"
+                    )
                 if c.ref_engine is not None:
                     try:
                         prefer_canon = bool(args.get("prefer_canon", False))
@@ -757,7 +771,12 @@ class ToolDispatchMixin:
                 return f"В Фандом-БД нет картинки по запросу '{q}'."
 
             if name == "send_sticker":
-                return await self._send_sticker_by_id(int(args.get("doc_id") or 0))
+                return await self._send_sticker_by_id(
+                    int(args.get("doc_id") or 0),
+                    query=str(args.get("query") or ""),
+                    emoji=str(args.get("emoji") or ""),
+                    pack=str(args.get("pack") or ""),
+                )
 
             if name == "react_to_message":
                 _rmid = int(args.get("message_id") or c.msg_id)
@@ -1044,6 +1063,7 @@ class ToolDispatchMixin:
                 sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
                 link_hdr = f"(Ссылки на сообщения: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
                 snip = 150 if len(rows) > 50 else 280
+                from .batch_helpers import format_reactions_inline
                 lines = []
                 for r in rows:
                     who = "Славик (ты)" if r.get("is_bot") else r["sender_name"]
@@ -1052,8 +1072,10 @@ class ToolDispatchMixin:
                     mk = f" [{r['media_kind']}]" if r.get("media_kind") else ""
                     rep = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
                     txt = (r.get("text") or "").replace("\n", " ")[:snip]
-                    md = f" ({r['media_desc'][:80]})" if r.get("media_desc") else ""
-                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}".strip())
+                    md = f" ({r['media_desc'][:120]})" if r.get("media_desc") else ""
+                    rx = format_reactions_inline(r.get("reactions"), owner_id=int(c.settings.owner_id or 0))
+                    rx_s = f" [реакции: {rx}]" if rx else ""
+                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}{rx_s}".strip())
                 footer = (
                     f"\n— Показано {len(rows)} сообщ. ({lbl}), диапазон: "
                     f"{rows[0]['date_local']} (#{rows[0]['msg_id']}) … {rows[-1]['date_local']} (#{rows[-1]['msg_id']})."

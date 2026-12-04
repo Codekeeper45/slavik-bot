@@ -1427,9 +1427,16 @@ class ArtPipeline:
                 try:
                     mr = await self.db.get_message_by_id(job.chat_id, int(mid))
                     cached_msg_rows[int(mid)] = mr
-                    if mr:
-                        md_c = _clean_ref_desc(mr.get("media_desc") or "", max_len=240)
-                        txt_c = re.sub(r"\s+", " ", str(mr.get("text") or "")).strip()[:100]
+                    art_gen_meta = await self.db.get_art_generation(job.chat_id, int(mid))
+                    if art_gen_meta:
+                        from .tool_domains.batch_helpers import format_art_generation_meta
+                        pre_ref_context.append(
+                            f"сообщ.#{int(mid)} (прошлый сгенерированный арт Славика — ПОЛНЫЕ МЕТАДАННЫЕ): "
+                            + format_art_generation_meta(art_gen_meta, max_req=800, max_prompt=900)
+                        )
+                    elif mr:
+                        md_c = _clean_ref_desc(mr.get("media_desc") or "", max_len=500)
+                        txt_c = re.sub(r"\s+", " ", str(mr.get("text") or "")).strip()[:140]
                         src_s = "прошлый арт Славика" if is_bot_generated_message(mr) else f"от {mr.get('sender_name') or '?'}"
                         pre_ref_context.append(
                             f"сообщ.#{int(mid)} ({src_s}): {txt_c}" + (f" | на картинке: {md_c}" if md_c else "")
@@ -1516,8 +1523,14 @@ class ArtPipeline:
                                 "msg_id": int(mid),
                                 "label": str((mr_db or {}).get("sender_name") or "")[:24],
                             })
-                            md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=200)
-                            desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
+                            art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
+                            if art_gen_m:
+                                orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
+                                orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
+                                desc_part = f" [ORIGINAL GENERATION METADATA — request: {orig_req_m} | scene: {orig_prm_m}]"
+                            else:
+                                md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=360)
+                                desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
                             ref_labels.append(f"Reference image #{len(ref_images)} (chat msg #{int(mid)}{desc_part}) — {_ref_directive}")
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
@@ -1569,18 +1582,25 @@ class ArtPipeline:
             has_explicit_visual_refs = bool(ref_images)
 
             # 2. Sender avatar (trust agent + Prompt Master structured decision — no regex override!)
-            if (include_sender_avatar or bool(plan.get("include_sender_avatar"))) and len(ref_images) < 6:
+            from .tool_domains.batch_helpers import stamp_avatar_reference_banner
+            _want_sender_av = bool(include_sender_avatar or plan.get("include_sender_avatar"))
+            _stamp_avatars = bool(edit_mode or (len(participant_names or []) + (1 if _want_sender_av else 0)) >= 2)
+            if _want_sender_av and len(ref_images) < 6:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
-                    ref_images.append(av)
-                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}")
-                    ref_sources.append(f"аватар {job.user_name}")
                     _sender_un = ""
                     try:
                         _u_ent = await client.get_entity(job.user_id) if client else None
                         _sender_un = str(getattr(_u_ent, "username", "") or "")
                     except Exception:
                         _sender_un = ""
+                    if _stamp_avatars:
+                        _lbl_s = f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name
+                        av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_s)
+                    ref_images.append(av)
+                    _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
+                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}{_hdr_note}")
+                    ref_sources.append(f"аватар {job.user_name}")
                     ref_entries.append({"kind": "avatar", "name": job.user_name, "username": _sender_un})
                     seen_uids.add(job.user_id)
 
@@ -1600,7 +1620,10 @@ class ArtPipeline:
                     if nm_a not in all_pnames:
                         all_pnames.append(nm_a)
 
-            for pname in all_pnames[:5]:
+            if len(all_pnames) >= 2:
+                _stamp_avatars = True
+
+            for pname in all_pnames[:6]:
                 if len(ref_images) >= 6:
                     break
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
@@ -1608,8 +1631,12 @@ class ArtPipeline:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
+                        if _stamp_avatars:
+                            _lbl_p = f"{name_r} (@{uname_r})" if uname_r else name_r
+                            av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_p)
                         ref_images.append(av)
-                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r} — preserve their recognizable appearance/face/character style from this avatar!")
+                        _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
+                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r}{_hdr_note} — preserve their recognizable appearance/face/character style from this avatar!")
                         ref_sources.append(f"аватар {name_r}")
                         ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
                         seen_uids.add(uid_r)
@@ -1722,9 +1749,10 @@ class ArtPipeline:
                     )
                 refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "sticker"
+                _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
                 mdesc_saved = (
-                    f"Сгенерированный стикер [рефы: {refs_str}]: "
-                    f"запрос=«{job.raw_request[:170]}» | итоговый промпт=«{scene_prompt[:320]}»"
+                    f"Сгенерированный стикер [рефы: {refs_str}]{_notes_part}: "
+                    f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
                 )
             else:
                 ext = "png" if "png" in mime else "jpg"
@@ -1751,11 +1779,29 @@ class ArtPipeline:
                 )
                 refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "photo"
+                _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
                 mdesc_saved = (
-                    f"Сгенерированный арт [рефы: {refs_str}]: "
-                    f"запрос=«{job.raw_request[:170]}» | итоговый промпт=«{scene_prompt[:320]}»"
+                    f"Сгенерированный арт [рефы: {refs_str}]{_notes_part}: "
+                    f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
                 )
             if sent_id:
+                try:
+                    await self.db.save_art_generation(
+                        chat_id=job.chat_id,
+                        msg_id=int(sent_id),
+                        job_id=job.job_id,
+                        kind=mtype_saved,
+                        model=img_model,
+                        edit_mode=bool(edit_mode),
+                        raw_request=job.raw_request,
+                        scene_prompt=scene_prompt,
+                        ref_notes=ref_notes_clean,
+                        refs=ref_entries,
+                        participants=all_pnames,
+                        qa_verdict=job.qa_verdict or "off",
+                    )
+                except Exception as ag_err:
+                    log.debug("save_art_generation skipped: %s", ag_err)
                 if self.quotas is not None:
                     try:
                         await self.quotas.record_extra_outgoing(job.chat_id, delta_msg=1)
@@ -1797,8 +1843,8 @@ class ArtPipeline:
                         steps=[{
                             "step": 1,
                             "tool": "art_delivered",
-                            "args": f"msg=#{sent_id} refs=[{refs_str[:160]}]",
-                            "out": f"запрос: {job.raw_request[:120]} | сцена: {scene_prompt[:220]}",
+                            "args": f"msg=#{sent_id} refs=[{refs_str[:220]}]",
+                            "out": f"запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:550]}",
                             "ms": int((time.monotonic() - t0) * 1000),
                             "ok": True,
                             "out_len": len(scene_prompt),
@@ -2351,10 +2397,27 @@ class ArtPipeline:
                         sender_name=self.settings.bot_name, sender_username=me_un,
                         reply_to_msg_id=(reply_to_msg_id if idx_s == 0 else None),
                         text="", media_type="sticker",
-                        media_desc=f"Стикер #{idx_s+1}/{len(sliced_webps)} из сета: {raw_request[:140]}",
+                        media_desc=f"Стикер #{idx_s+1}/{len(sliced_webps)} из сета: {raw_request[:420]}",
                         is_bot=True, max_keep=self.settings.max_stored_msgs_per_chat,
                         thread_id=int(thread_id or 0),
                     )
+                if sent_ids:
+                    try:
+                        await self.db.save_art_generation(
+                            chat_id=job.chat_id,
+                            msg_id=int(sent_ids[0]),
+                            job_id=job.job_id,
+                            kind="sticker_set",
+                            model=img_model,
+                            edit_mode=False,
+                            raw_request=raw_request,
+                            scene_prompt=f"Пак «{pack_title}» ({len(sliced_webps)} шт.): {raw_request}",
+                            refs=sheet_ref_entries,
+                            participants=participant_names,
+                            qa_verdict="OK",
+                        )
+                    except Exception:
+                        pass
                 if sum_ids:
                     plain_sum = re.sub(r"<[^>]+>", "", summary_msg)
                     await self.db.save_message(

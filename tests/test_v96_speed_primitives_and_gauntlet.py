@@ -643,3 +643,179 @@ def test_v967_pocket_bitik_art_refs_caption_and_web_links_restored():
 
     # 4) Empty refs fallback
     assert "Без референсов" in format_art_refs_caption([], chat_id=-1001000001504)
+
+
+# 16. v9.6.8 Art Generation Metadata, Chat Reactions Visibility, Multi-Pack Stickers & Self-Identity
+@pytest.mark.asyncio
+async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
+    import io
+    from PIL import Image
+    from slavik_bot.persona import DEFAULT_PERSONAS, build_dynamic_context_block, build_static_system_prompt
+    from slavik_bot.prompt_assembler import assemble_chat_messages
+    from slavik_bot.tool_domains.batch_helpers import (
+        enrich_sticker_mood_tags,
+        extract_inline_reactions,
+        format_art_generation_meta,
+        format_reactions_inline,
+        stamp_avatar_reference_banner,
+    )
+
+    db = Database(tmp_path / "v968.db")
+    await db.connect()
+    cid = -1001000001516
+    await db.upsert_chat(cid, title="Сборище", username="sharysteam18", chat_type="supergroup")
+
+    # 1) Save full art generation metadata & verify untruncated retrieval
+    long_req = (
+        "Одна цельная групповая иллюстрация 16:9. " + ("детали фона " * 25)
+        + "В центре Owner нажимает кнопку START, справа Славик, рядом Макс НеСкажу и Kito-."
+    )
+    long_scene = "Widescreen neon arcade scene. " + ("glowing cabinets " * 22) + "At center Owner presses START."
+    await db.save_art_generation(
+        chat_id=cid,
+        msg_id=22415,
+        job_id="ce2bdb45",
+        kind="photo",
+        model="gpt-image-2.6",
+        edit_mode=False,
+        raw_request=long_req,
+        scene_prompt=long_scene,
+        ref_notes="Аватары участников использовать строго индивидуально",
+        refs=[
+            {"kind": "avatar", "name": "Owner", "username": "owner"},
+            {"kind": "avatar", "name": "Славик", "username": "slavik_userbot"},
+            {"kind": "chat_msg", "msg_id": 20173, "label": "Славик"},
+        ],
+        participants=["Owner", "Славик", "Макс НеСкажу"],
+        qa_verdict="OK",
+    )
+    gen = await db.get_art_generation(cid, 22415)
+    assert gen is not None
+    meta_line = format_art_generation_meta(gen, max_req=700, max_prompt=700)
+    assert "Owner нажимает кнопку START" in meta_line
+    assert "аватар Owner (@owner)" in meta_line
+    assert "аватар Славик (@slavik_userbot)" in meta_line
+
+    # 2) Reactions on BOTH user messages and Slavik's messages are persisted and rendered with names
+    await db.save_message(
+        chat_id=cid, msg_id=22425, sender_id=1000002534, sender_name="Kito-",
+        sender_username="member06", reply_to_msg_id=None, text="Газопоршневая электростанция",
+        is_bot=False,
+    )
+    await db.save_message(
+        chat_id=cid, msg_id=22426, sender_id=7000000001, sender_name="Славик",
+        sender_username="slavik_userbot", reply_to_msg_id=22425, text="Это ты на аркаду электростанцию прислал?",
+        is_bot=True,
+    )
+    await db.upsert_message_reactions(
+        chat_id=cid,
+        msg_id=22425,
+        counts={"🤣": 2, "🔥": 1},
+        peers=[
+            {"uid": 1000000001, "name": "Owner", "emoji": "🤣"},
+            {"uid": 1000001066, "name": "Макс НеСкажу", "emoji": "🤣"},
+            {"uid": 7000000001, "name": "Славик", "emoji": "🔥", "is_bot_self": True},
+        ],
+        replace_peers=True,
+    )
+    await db.upsert_message_reactions(
+        chat_id=cid,
+        msg_id=22426,
+        counts={"👀": 1},
+        peers=[{"uid": 1000002551, "name": "Греческий Ноль", "emoji": "👀"}],
+        replace_peers=True,
+    )
+    recent_rx = await db.list_recent_chat_reactions(cid, limit=10)
+    assert len(recent_rx) == 2
+    rx_inline_user = format_reactions_inline(recent_rx[0]["reactions"], owner_id=1000000001)
+    assert "🤣×2 (Owner, Макс НеСкажу)" in rx_inline_user
+    assert "🔥 (ты)" in rx_inline_user
+
+    # 3) Multi-pack account stickers search & round-robin starter palette
+    for idx, (pk_s, pk_t, em_s) in enumerate([
+        ("kittenkkittek", "хайповые котеки", "💀"),
+        ("Candibober42", "Candibober42", "🤡"),
+        ("slavik_userbot_pack", "Стикеры Славика", "😎"),
+        ("Chirpani_videomemes", "videomemes", "😂"),
+    ]):
+        for j in range(4):
+            await db.upsert_sticker(
+                doc_id=5000 + idx * 10 + j,
+                access_hash=999,
+                file_reference_b64="",
+                pack_short=pk_s,
+                pack_title=pk_t,
+                alt_emoji=em_s,
+                description=f"{pk_t} #{j}",
+                mood_tags=enrich_sticker_mood_tags(em_s, pk_t),
+            )
+    all_st = await db.list_stickers()
+    static_sys = build_static_system_prompt(DEFAULT_PERSONAS[0], {"allow_stickers": 1}, all_st)
+    assert static_sys.count("  - id=") == 12
+    assert "kittenkkittek" in static_sys and "Candibober42" in static_sys and "slavik_userbot_pack" in static_sys
+    assert len(static_sys) <= 18500
+    found_cringe = await db.search_stickers(query="кринж котеки", emoji="💀", limit=5)
+    assert found_cringe and found_cringe[0]["pack_short"] == "kittenkkittek"
+
+    # 4) Dynamic context block carries self_profile, art metadata, live reactions, and multi-pack stickers
+    dyn = build_dynamic_context_block(
+        chat={"chat_id": cid, "title": "Сборище", "username": "sharysteam18", "allow_stickers": 1, "allow_reactions": 1},
+        owner_id=1000000001,
+        owner_username="owner",
+        sender_id=1000001066,
+        sender_name="Макс НеСкажу",
+        sender_username="member02",
+        summary_row={},
+        matched_lore=[],
+        self_profile={
+            "user_id": 7000000001,
+            "name": "Славик",
+            "username": "slavik_userbot",
+            "bio": "Наблюдаю 24/7",
+            "avatar_desc": "Аниме-блондинка с синими глазами, розовым бантом и надписью «Охаешечки / Датебаешечки»",
+        },
+        recent_art_generations=[gen],
+        recent_reactions=recent_rx,
+        matched_stickers=found_cringe,
+        sticker_packs_summary="всего 4 паков (16 стикеров)",
+    )
+    assert "Охаешечки / Датебаешечки" in dyn
+    assert "МЕТАДАННЫЕ ТВОИХ СГЕНЕРИРОВАННЫХ АРТОВ" in dyn
+    assert "ЖИВЫЕ РЕАКЦИИ В ЧАТЕ" in dyn and "Греческий Ноль" in dyn
+    assert "ПОДБОРКА СТИКЕРОВ СО ВСЕХ ПАКОВ ТВОЕГО АККАУНТА" in dyn
+
+    # 5) Prompt assembler keeps long generated art metadata intact in bot turn
+    assembled = assemble_chat_messages(
+        static_sys="SYS",
+        dyn_ctx=dyn,
+        recent_msgs=[{
+            "msg_id": 22415,
+            "sender_id": 7000000001,
+            "sender_name": "Славик",
+            "text": "",
+            "media_type": "photo",
+            "media_desc": f"Сгенерированный арт [рефы: аватар Owner]: запрос=«{long_req[:600]}»",
+            "is_bot": 1,
+            "ts": 1796357249.0,
+        }],
+        sender_name="Макс НеСкажу",
+        msg_id=22417,
+        trigger_text="Кто здесь кто?",
+        pure_dialogue_window=True,
+    )
+    bot_msg_content = next(m["content"] for m in assembled.messages if m["role"] == "assistant")
+    assert "Owner нажимает кнопку START" in bot_msg_content
+
+    # 6) Inline reaction tag extraction & avatar banner stamping
+    clean_txt, ir = extract_inline_reactions("[react: 💀] [react #22425: 😂] Ну ты и выдал, Kito", 22426)
+    assert clean_txt == "Ну ты и выдал, Kito"
+    assert ir == [(22426, "🗿"), (22425, "🤣")]
+
+    buf = io.BytesIO()
+    Image.new("RGB", (256, 256), (220, 90, 40)).save(buf, format="JPEG")
+    stamped_bytes, stamped_mime = stamp_avatar_reference_banner(buf.getvalue(), "Owner (@owner)")
+    assert stamped_mime == "image/jpeg" and len(stamped_bytes) > 500
+    with Image.open(io.BytesIO(stamped_bytes)) as out_im:
+        assert out_im.height > out_im.width
+
+    await db.close()

@@ -382,3 +382,259 @@ def format_art_refs_caption(
     if len(text) > 920:
         text = text[:917].rstrip() + "…"
     return text
+
+
+def format_art_Entry_short(ent: Any) -> str:
+    if isinstance(ent, str):
+        return ent.strip()[:80]
+    if not isinstance(ent, dict):
+        return ""
+    kind = str(ent.get("kind") or "")
+    if kind == "chat_msg":
+        mid = int(ent.get("msg_id") or 0)
+        lbl = str(ent.get("label") or "").strip()[:24]
+        return f"сообщ.#{mid}" + (f" ({lbl})" if lbl else "")
+    if kind == "vault":
+        mv_id = int(ent.get("media_id") or 0)
+        smid = int(ent.get("source_msg_id") or 0)
+        t = str(ent.get("title") or "").strip()[:28]
+        src = f"сейф#{mv_id}" + (f"/сообщ.#{smid}" if smid > 0 else "")
+        return f"{src} ({t})" if t else src
+    if kind == "web_url":
+        return f"веб ({str(ent.get('url') or '')[:70]})"
+    if kind == "avatar":
+        nm = str(ent.get("name") or "").strip()[:30]
+        un = str(ent.get("username") or "").strip().lstrip("@")[:24]
+        return f"аватар {nm} (@{un})" if (nm and un) else f"аватар {nm or ('@' + un)}"
+    if kind in ("lore", "file"):
+        return f"{'лор' if kind == 'lore' else 'файл'} «{str(ent.get('title') or ent.get('name') or '')[:32]}»"
+    return ""
+
+
+def format_art_generation_meta(
+    gen: dict[str, Any],
+    *,
+    max_req: int = 620,
+    max_prompt: int = 680,
+) -> str:
+    """Format full untruncated metadata of a Slavik-generated image/sticker-set for context & follow-up edits."""
+    if not gen:
+        return ""
+    mid = int(gen.get("msg_id") or 0)
+    kind = str(gen.get("kind") or "photo")
+    edit_lbl = " [правка существующего арта]" if gen.get("edit_mode") else ""
+    raw_refs = gen.get("refs") or []
+    ref_parts = [s for s in (format_art_Entry_short(x) for x in raw_refs) if s]
+    refs_s = ", ".join(ref_parts[:8]) if ref_parts else "без рефов (с нуля)"
+    req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:max_req]
+    prm_s = re.sub(r"\s+", " ", str(gen.get("scene_prompt") or "")).strip()[:max_prompt]
+    notes_s = re.sub(r"\s+", " ", str(gen.get("ref_notes") or "")).strip()[:240]
+    bits = [f"• Арт #{mid} ({kind}{edit_lbl}) | Рефы: [{refs_s}]"]
+    if notes_s:
+        bits.append(f"директивы рефов: «{notes_s}»")
+    if req_s:
+        bits.append(f"запрос: «{req_s}»")
+    if prm_s and prm_s.lower() != req_s.lower():
+        bits.append(f"сцена/промпт: «{prm_s}»")
+    return " | ".join(bits)
+
+
+def format_reactions_inline(reactions_data: Any, *, owner_id: int = 0) -> str:
+    """Render reactions (`reactions_json` string, summary dict, or Telethon list) into compact readable form."""
+    import json as _json
+
+    if not reactions_data:
+        return ""
+    obj: Any = reactions_data
+    if isinstance(obj, str):
+        try:
+            obj = _json.loads(obj)
+        except Exception:
+            return ""
+    if isinstance(obj, list):
+        parts_l = []
+        for item in obj[:8]:
+            if isinstance(item, dict):
+                em = str(item.get("emoji") or "").strip()
+                cnt = int(item.get("count") or 0)
+                if em and cnt > 0:
+                    parts_l.append(f"{em}×{cnt}" if cnt > 1 else em)
+        return ", ".join(parts_l)
+    if not isinstance(obj, dict):
+        return ""
+    counts = obj.get("counts") if isinstance(obj.get("counts"), dict) else {}
+    peers = obj.get("peers") if isinstance(obj.get("peers"), list) else []
+    by_emoji: dict[str, list[str]] = {}
+    for p in peers:
+        if not isinstance(p, dict):
+            continue
+        em = str(p.get("emoji") or "").strip()
+        if not em:
+            continue
+        uid = int(p.get("uid") or p.get("user_id") or 0)
+        if p.get("self") or p.get("is_bot_self"):
+            who = "ты"
+        elif owner_id and uid == int(owner_id):
+            who = "Owner"
+        else:
+            who = str(p.get("name") or p.get("user_name") or (f"id={uid}" if uid else "участник")).strip()[:28]
+        lst = by_emoji.setdefault(em, [])
+        if who and who not in lst:
+            lst.append(who)
+    all_emojis = list(dict.fromkeys([*counts.keys(), *by_emoji.keys()]))
+    rendered: list[str] = []
+    for em in all_emojis[:8]:
+        cnt = max(int(counts.get(em) or 0), len(by_emoji.get(em) or []))
+        names = by_emoji.get(em) or []
+        head = f"{em}×{cnt}" if cnt > 1 else em
+        if names:
+            extra_anon = cnt - len(names)
+            names_s = ", ".join(names[:5]) + (f" +{extra_anon}" if extra_anon > 0 else "")
+            rendered.append(f"{head} ({names_s})")
+        elif cnt > 0:
+            rendered.append(head)
+    return ", ".join(rendered)
+
+
+def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str) -> tuple[bytes, str]:
+    """Add a crisp top identification nameplate to an avatar reference image so image/edit models never swap faces."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            rgb = im.convert("RGB")
+        w, h = rgb.size
+        target_w = max(320, min(640, w))
+        target_h = max(320, int(round(h * (target_w / max(1, w)))))
+        if (w, h) != (target_w, target_h):
+            rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        banner_h = 38
+        canvas = Image.new("RGB", (target_w, target_h + banner_h), (16, 18, 24))
+        draw = ImageDraw.Draw(canvas)
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 17)
+        except Exception:
+            font = ImageFont.load_default()
+        clean_lbl = re.sub(r"\s+", " ", str(label_text or "")).strip()[:42]
+        draw.text((10, 9), f"AVATAR: {clean_lbl}", fill=(255, 238, 130), font=font)
+        canvas.paste(rgb, (0, banner_h))
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=90)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return img_bytes, "image/jpeg"
+
+
+EMOJI_MOOD_KEYWORDS: dict[str, str] = {
+    "😂": "смех угар ор ржач ахах смешно",
+    "🤣": "смех истерика ор вголос ржач",
+    "💀": "череп кринж угар сдох мертв пиздец",
+    "😭": "слезы плач грусть рыдаю боль драма",
+    "🤡": "клоун цирк кринж тупость подкол",
+    "🔥": "огонь база кайф мощно годно топ",
+    "❤️": "сердце любовь милота тепло спасибо",
+    "🥰": "милота нежность уют обожаю",
+    "👍": "лайк ок база согласен добро",
+    "👎": "дизлайк отстой мимо фу",
+    "🤨": "скепсис подозрение бровь сомнение че",
+    "🗿": "моаи база покерфейс камень невозмутимо",
+    "😎": "крутой база очки уверенно кайф",
+    "😡": "злость бесит ярость горит бомбит",
+    "🤬": "мат ярость горит бомбит злость",
+    "🤔": "думаю хм задумчивость вопрос логика",
+    "👀": "глаза смотрю палю интрига интересно",
+    "🎉": "праздник ура победа поздравляю",
+    "😴": "сон скука спать зеваю устал",
+    "🤦": "фейспалм рукалицо кринж тупняк",
+    "🤷": "хз пожимаю плечами нутакое",
+    "😱": "шок испуг жесть офигеть",
+    "😏": "ухмылка намек хитро ехидно",
+    "🫡": "честь принято база уважение",
+    "🤓": "душный ботаник факт очки зануда",
+    "💩": "какашка кринж вброс треш",
+}
+
+STANDARD_TG_REACTIONS: frozenset[str] = frozenset({
+    "👍", "👎", "❤️", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢",
+    "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳",
+    "❤️‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌", "🏆", "💔", "🤨", "😐", "🍓",
+    "🍾", "💋", "🖕", "😈", "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈",
+    "😇", "😨", "🤝", "✍️", "🤗", "🫡", "🎅", "🎄", "☃️", "💅", "🤪", "🗿",
+})
+
+_REACTION_FALLBACK_MAP: dict[str, str] = {
+    "😂": "🤣",
+    "💀": "🗿",
+    "😎": "🔥",
+    "🤦": "🙈",
+    "🤦‍♂️": "🙈",
+    "🤦‍♀️": "🙈",
+    "🤷": "😐",
+    "🤷‍♂️": "😐",
+    "😏": "🌚",
+    "😡": "🤬",
+}
+
+
+def normalize_tg_reaction_emoji(raw_emoji: str) -> str:
+    """Normalize any emoji into a guaranteed Telegram-supported standard reaction emoticon."""
+    em = (raw_emoji or "").strip()
+    if not em:
+        return "👍"
+    if em in STANDARD_TG_REACTIONS:
+        return em
+    if em in _REACTION_FALLBACK_MAP:
+        return _REACTION_FALLBACK_MAP[em]
+    # Strip VS16 variation selector check
+    no_vs = em.replace("\ufe0f", "")
+    for cand in STANDARD_TG_REACTIONS:
+        if cand.replace("\ufe0f", "") == no_vs:
+            return cand
+    for k, v in _REACTION_FALLBACK_MAP.items():
+        if k.replace("\ufe0f", "") == no_vs:
+            return v
+    return "🔥"
+
+
+_INLINE_REACT_RE = re.compile(
+    r"\[\s*react(?:\s+#?(\d+))?\s*:\s*([^\[\]\r\n]{1,14}?)\s*\]",
+    flags=re.I,
+)
+
+
+def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[tuple[int, str]]]:
+    """Strip inline `[react: 🔥]` / `[react #123: 🤡]` tags from LLM reply and return `(clean_text, [(msg_id, emoji)])`."""
+    if not text or "react" not in text.lower():
+        return text or "", []
+    found: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+
+    def _sub(m: re.Match[str]) -> str:
+        raw_id = m.group(1)
+        raw_em = (m.group(2) or "").strip()
+        mid = int(raw_id) if (raw_id and raw_id.isdigit() and int(raw_id) > 0) else int(default_msg_id or 0)
+        # Take first token / grapheme cluster
+        em_tok = raw_em.split()[0][:8] if raw_em.split() else ""
+        if mid > 0 and em_tok:
+            norm_em = normalize_tg_reaction_emoji(em_tok)
+            if (mid, norm_em) not in seen and len(found) < 2:
+                seen.add((mid, norm_em))
+                found.append((mid, norm_em))
+        return " "
+
+    cleaned = _INLINE_REACT_RE.sub(_sub, text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned, found
+
+
+def enrich_sticker_mood_tags(alt_emoji: str, pack_title: str = "") -> str:
+    """Build rich searchable mood tags for any installed Telegram sticker from its emoji + pack title."""
+    em = (alt_emoji or "").strip()
+    words: list[str] = []
+    if em:
+        words.append(em)
+        for k, kw in EMOJI_MOOD_KEYWORDS.items():
+            if k in em or k.replace("\ufe0f", "") in em.replace("\ufe0f", ""):
+                words.append(kw)
+    pt = re.sub(r"\s+", " ", (pack_title or "").strip())[:60]
+    if pt:
+        words.append(pt.lower())
+    return " ".join(dict.fromkeys(" ".join(words).split()))[:180]

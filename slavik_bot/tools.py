@@ -636,17 +636,41 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             raise PermissionError(f"Запись '{slug}' принадлежит другой области памяти — выбери другой slug")
 
     async def _do_react(self, msg_id: int, emoji: str) -> str:
+        from .tool_domains.batch_helpers import normalize_tg_reaction_emoji
+
         c = self.ctx
         if not c.chat.get("allow_reactions", 1):
             return "Реакции выключены в этом чате."
-        self._consume_rpc_budget("react", non_owner_max=3, owner_max=5)
-        em = (emoji or "👍").strip()[:8] or "👍"
+        self._consume_rpc_budget("react", non_owner_max=4, owner_max=8)
+        em = normalize_tg_reaction_emoji((emoji or "👍").strip()[:8] or "👍")
         mid = int(msg_id or c.msg_id)
-        await c.sender.run_action_safe(
-            c.chat_id,
-            lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)])),
-            remember_own=False,
-        )
+        try:
+            await c.sender.run_action_safe(
+                c.chat_id,
+                lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)])),
+                remember_own=False,
+            )
+        except Exception as re_err:
+            if "REACTION_INVALID" in str(re_err).upper() and em != "👍":
+                em = "👍"
+                await c.sender.run_action_safe(
+                    c.chat_id,
+                    lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[ReactionEmoji(emoticon=em)])),
+                    remember_own=False,
+                )
+            else:
+                raise
+        if c.db is not None and hasattr(c.db, "upsert_message_reactions"):
+            try:
+                me = await c.client.get_me() if c.client else None
+                me_uid = int(getattr(me, "id", 0) or 0)
+                await c.db.upsert_message_reactions(
+                    chat_id=c.chat_id,
+                    msg_id=mid,
+                    peers=[{"uid": me_uid, "name": c.settings.bot_name, "emoji": em, "is_bot_self": True}],
+                )
+            except Exception:
+                pass
         emit_event("reaction_sent", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={"emoji": em})
         return f"Реакция {em} поставлена."
 
@@ -1152,34 +1176,93 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 fresh = InputDocument(id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference or b"")
         return fresh
 
-    async def _send_sticker_by_id(self, doc_id: int) -> str:
+    async def _send_sticker_by_id(
+        self,
+        doc_id: int = 0,
+        *,
+        query: str = "",
+        emoji: str = "",
+        pack: str = "",
+    ) -> str:
         c = self.ctx
         if not c.chat.get("allow_stickers", 1):
             return "Стикеры выключены в этом чате."
-        match = await c.db.get_sticker(int(doc_id))
-        if not match or not match.get("approved"):
-            return f"Стикер doc_id={doc_id} не найден."
+        match: Optional[dict[str, Any]] = None
+        if int(doc_id or 0) > 0:
+            match = await c.db.get_sticker(int(doc_id))
+            if match and not match.get("approved"):
+                match = None
+        if not match and (query.strip() or emoji.strip() or pack.strip()) and hasattr(c.db, "search_stickers"):
+            cands = await c.db.search_stickers(query=query, emoji=emoji, pack=pack, limit=6)
+            if cands:
+                match = cands[0]
+        # On-demand live Telegram pack lookup if `pack` short_name was specified and isn't in SQLite yet
+        if not match and pack.strip() and c.client is not None:
+            try:
+                from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+                s_short = pack.strip().split("/")[-1].strip()
+                res_set = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=s_short), hash=0))
+                p_title = getattr(res_set.set, "title", "") or s_short
+                alt_m: dict[int, str] = {}
+                for pk_o in (res_set.packs or []):
+                    for did_o in (pk_o.documents or []):
+                        alt_m.setdefault(int(did_o), str(pk_o.emoticon or ""))
+                for doc_o in (res_set.documents or [])[:24]:
+                    alt_o = alt_m.get(int(doc_o.id), "")
+                    for attr_o in (doc_o.attributes or []):
+                        if isinstance(attr_o, DocumentAttributeSticker) and attr_o.alt:
+                            alt_o = attr_o.alt
+                    await c.db.upsert_sticker(
+                        doc_id=int(doc_o.id),
+                        access_hash=int(doc_o.access_hash),
+                        file_reference_b64=base64.b64encode(doc_o.file_reference or b"").decode("ascii"),
+                        pack_short=s_short,
+                        pack_title=p_title,
+                        alt_emoji=alt_o,
+                        description=f"{p_title} ({alt_o})",
+                        mood_tags=enrich_sticker_mood_tags(alt_o, p_title),
+                        mime_type=doc_o.mime_type or "image/webp",
+                        approved=1,
+                        added_by=int(c.settings.owner_id or 0),
+                    )
+                cands2 = await c.db.search_stickers(query=query, emoji=emoji, pack=s_short, limit=4)
+                if cands2:
+                    match = cands2[0]
+            except Exception as pk_e:
+                log.debug("Live pack fetch in send_sticker skipped (%s): %s", pack, pk_e)
+        if not match:
+            if int(doc_id or 0) > 0:
+                return f"Стикер doc_id={doc_id} не найден — передай doc_id из подборки ИЛИ вызови send_sticker(query='...', emoji='...')."
+            return f"Подходящий стикер по запросу query='{query}' emoji='{emoji}' pack='{pack}' не найден в медиатеке аккаунта."
+        eff_doc_id = int(match["doc_id"])
         self._consume_media_send()
         try:
             fref = base64.b64decode(match["file_reference_b64"]) if match["file_reference_b64"] else b""
         except Exception:
             fref = b""
-        inp = InputDocument(id=int(match["doc_id"]), access_hash=int(match["access_hash"]), file_reference=fref)
+        inp = InputDocument(id=eff_doc_id, access_hash=int(match["access_hash"]), file_reference=fref)
+        sent_sid: Optional[int] = None
         try:
-            await c.sender.send_file_safe(c.client, c.chat_id, inp, reply_to=c.msg_id, action="typing")
+            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, inp, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
         except FileReferenceExpiredError:
-            log.info("Sticker %s file_reference expired -> refreshing from pack '%s'", doc_id, match.get("pack_short"))
+            log.info("Sticker %s file_reference expired -> refreshing from pack '%s'", eff_doc_id, match.get("pack_short"))
             try:
                 fresh = await self._refresh_sticker_ref(match)
             except Exception as e:
-                log.warning("Sticker ref refresh failed for %s: %s", doc_id, e)
+                log.warning("Sticker ref refresh failed for %s: %s", eff_doc_id, e)
                 fresh = None
             if fresh is None:
                 return "Стикер протух и обновить его из пака не вышло — выбери другой."
-            await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.msg_id, action="typing")
-        await c.db.bump_sticker_use(int(doc_id))
+            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
+        await c.db.bump_sticker_use(eff_doc_id)
+        if sent_sid:
+            await self._record_bot_media(
+                sent_sid,
+                "sticker",
+                f"Стикер {match.get('alt_emoji','')} из пака «{match.get('pack_title') or match.get('pack_short') or ''}»: {str(match.get('description') or '')[:120]}",
+            )
         c.sent_media_in_turn = True
-        return f"Стикер {match['alt_emoji']} отправлен."
+        return f"Стикер {match['alt_emoji']} (из пака «{match.get('pack_title') or match.get('pack_short')}») отправлен."
 
     # ---------- Main Direct Tool Dispatcher ----------
     _ART_STYLE_CAPS = frozenset({

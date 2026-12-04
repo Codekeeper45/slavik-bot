@@ -204,11 +204,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "КОГДА: ответить стикером из своей медиатеки (только doc_id из промпта; редко и в точку).",
+            "description": "КОГДА: кинуть уместный стикер со всех стикерпаков твоего аккаунта — по doc_id ИЛИ сразу по смыслу/эмодзи/паку (query, emoji, pack).",
             "parameters": {
                 "type": "object",
-                "properties": {"doc_id": {"type": "integer"}},
-                "required": ["doc_id"],
+                "properties": {
+                    "doc_id": {"type": "integer"},
+                    "query": {"type": "string"},
+                    "emoji": {"type": "string"},
+                    "pack": {"type": "string"},
+                },
+                "required": [],
             },
         },
     },
@@ -256,7 +261,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "КОГДА: поставить 1 эмодзи-реакцию на #message_id (редко и метко).",
+            "description": "КОГДА: поставить эмодзи-реакцию на #message_id (или используй быстрый тег [react: 🔥] / [react #id: 🤡] прямо в ответе).",
             "parameters": {
                 "type": "object",
                 "properties": {

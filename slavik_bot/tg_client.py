@@ -25,8 +25,15 @@ from telethon.errors import (
     SessionPasswordNeededError,
     UserBannedInChannelError,
 )
-from telethon.tl.functions.messages import GetStickerSetRequest
+from telethon.tl.functions.messages import (
+    GetAllStickersRequest,
+    GetFavedStickersRequest,
+    GetRecentStickersRequest,
+    GetStickerSetRequest,
+    SendReactionRequest,
+)
 from telethon.tl.functions.updates import GetStateRequest
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     Channel,
     UpdateMessageReactions,
@@ -35,10 +42,12 @@ from telethon.tl.types import (
     DocumentAttributeFilename,
     DocumentAttributeSticker,
     DocumentAttributeVideo,
+    InputStickerSetID,
     InputStickerSetShortName,
     MessageMediaDocument,
     MessageMediaPhoto,
     PeerChannel,
+    ReactionEmoji,
     User,
 )
 
@@ -417,6 +426,8 @@ class SlavikUserbot:
         if not getattr(self, "_pts_keepalive_started", False):
             self._pts_keepalive_started = True
             self._spawn_bg(self._channel_pts_keepalive())
+        self._spawn_bg(self.sync_self_profile())
+        self._spawn_bg(self.sync_account_stickers(describe_with_vision=False))
 
     async def _warm_active_channels(self) -> None:
         """Immediately prime Telethon global state & channel pts for enabled supergroups
@@ -451,6 +462,12 @@ class SlavikUserbot:
                     continue
                 if (time.monotonic() - self._last_turn_activity_ts) < 90.0:
                     continue
+                if self.client and self.authorized and (time.monotonic() - float(getattr(self, "_last_sticker_sync_ts", 0.0) or 0.0)) > 21600.0:
+                    self._last_sticker_sync_ts = time.monotonic()
+                    try:
+                        await self.sync_account_stickers(describe_with_vision=True)
+                    except Exception as st_e:
+                        log.debug("Idle sync_account_stickers skipped: %s", st_e)
                 today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
                 candidates = [0] + sorted(self._pending_sleep_chats)
                 for _sc in candidates:
@@ -646,6 +663,178 @@ class SlavikUserbot:
             except Exception as e:
                 errors.append(f"{short_name}: {e}")
         return {"added": added, "errors": errors}
+
+    async def sync_self_profile(self, *, force_vision: bool = False) -> dict[str, Any]:
+        """Cache Slavik's own Telegram profile name, @username, bio, and current avatar visual description."""
+        if not self.client or not self.authorized:
+            return {}
+        try:
+            me = await self.client.get_me()
+            if not me:
+                return {}
+            self.me = me
+            uid = int(getattr(me, "id", 0) or 0)
+            fn = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip() or self.settings.bot_name
+            un = str(getattr(me, "username", "") or "")
+            photo_obj = getattr(me, "photo", None)
+            photo_id = str(getattr(photo_obj, "photo_id", "") or "")
+            bio = ""
+            try:
+                full_u = await self.client(GetFullUserRequest(me))
+                bio = str(getattr(getattr(full_u, "full_user", None), "about", "") or "").strip()
+            except Exception:
+                bio = ""
+            prev_raw = await self.db.get_setting("bot_self_profile_json", "")
+            prev: dict[str, Any] = {}
+            if prev_raw:
+                try:
+                    prev = json.loads(prev_raw)
+                except Exception:
+                    prev = {}
+            avatar_desc = str(prev.get("avatar_desc") or "").strip()
+            need_vis = force_vision or (bool(photo_id) and (prev.get("photo_id") != photo_id or not avatar_desc))
+            if not photo_id:
+                avatar_desc = "аватарка не установлена"
+            elif need_vis:
+                try:
+                    raw_av = await self.client.download_profile_photo(me, file=bytes)
+                    if raw_av:
+                        cache_dir = self.settings.db_path.parent / "cache"
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        (cache_dir / f"self_avatar_{uid}.jpg").write_bytes(raw_av)
+                        vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                        v_txt = await self.llm.vision_describe(
+                            raw_av,
+                            mime_type="image/jpeg",
+                            prompt="Кратко и точно (1-2 предложения) опиши персонажа/человека на этой аватарке (волосы, глаза, одежда, стиль) и все надписи на ней.",
+                            model=vis_mdl,
+                        )
+                        if v_txt and v_txt.strip():
+                            avatar_desc = re.sub(r"\s+", " ", v_txt).strip()[:260]
+                except Exception as av_e:
+                    log.debug("Self-avatar vision skipped: %s", av_e)
+            prof = {
+                "user_id": uid,
+                "name": fn,
+                "username": un,
+                "bio": bio[:180],
+                "photo_id": photo_id,
+                "avatar_desc": avatar_desc,
+                "updated_at": time.time(),
+            }
+            self._self_profile_cache = prof
+            await self.db.set_setting("bot_self_profile_json", json.dumps(prof, ensure_ascii=False))
+            log.info("Synced Slavik self-profile (@%s, photo_id=%s, avatar=%r)", un, photo_id, avatar_desc[:80])
+            return prof
+        except Exception as e:
+            log.debug("sync_self_profile failed: %s", e)
+            return {}
+
+    async def sync_account_stickers(self, *, max_per_pack: int = 20, describe_with_vision: bool = False) -> dict[str, Any]:
+        """Index ALL stickerpacks installed on Slavik's Telegram userbot account (+ faved & recent stickers)."""
+        if not self.client or not self.authorized:
+            return {"packs": 0, "stickers": 0}
+        from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+
+        self._last_sticker_sync_ts = time.monotonic()
+        existing_rows = await self.db.list_stickers(approved_only=False)
+        existing_desc_map = {int(r["doc_id"]): str(r.get("description") or "") for r in existing_rows}
+        packs_synced = 0
+        stickers_synced = 0
+        vision_budget = 8 if describe_with_vision else 0
+
+        async def _ingest_doc(doc: Any, p_short: str, p_title: str, alt_hint: str = "", bonus_tag: str = "") -> None:
+            nonlocal stickers_synced, vision_budget
+            if not doc or not getattr(doc, "id", None):
+                return
+            alt = alt_hint
+            for attr in (getattr(doc, "attributes", None) or []):
+                if isinstance(attr, DocumentAttributeSticker) and getattr(attr, "alt", ""):
+                    alt = str(attr.alt)
+                    if not p_short:
+                        ss = getattr(attr, "stickerset", None)
+                        p_short = str(getattr(ss, "short_name", "") or "")
+            m_tags = enrich_sticker_mood_tags(alt, f"{p_title} {bonus_tag}".strip())
+            prev_desc = existing_desc_map.get(int(doc.id), "")
+            generic_prev = (not prev_desc) or prev_desc.startswith(p_title) or prev_desc.startswith("Стикер ")
+            desc = prev_desc if (prev_desc and not generic_prev) else f"{p_title or p_short or 'Стикер'} ({alt or '🎭'})"
+            if vision_budget > 0 and generic_prev and (getattr(doc, "mime_type", "") or "") == "image/webp":
+                vision_budget -= 1
+                try:
+                    raw = await self.client.download_media(doc, file=bytes)
+                    if raw:
+                        vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                        vd = await self.llm.vision_describe(
+                            raw,
+                            mime_type="image/webp",
+                            prompt="Очень кратко (до 12 слов) опиши этот стикер, текст на нём и для какой эмоции/ситуации в чате он подходит.",
+                            model=vis_mdl,
+                        )
+                        if vd and vd.strip():
+                            desc = re.sub(r"\s+", " ", vd).strip()[:150]
+                except Exception:
+                    pass
+            await self.db.upsert_sticker(
+                doc_id=int(doc.id),
+                access_hash=int(doc.access_hash),
+                file_reference_b64=base64.b64encode(getattr(doc, "file_reference", b"") or b"").decode("ascii"),
+                pack_short=p_short or "account_fav",
+                pack_title=p_title or p_short or "Избранные аккаунта",
+                alt_emoji=alt,
+                description=desc,
+                mood_tags=m_tags,
+                mime_type=getattr(doc, "mime_type", None) or "image/webp",
+                approved=1,
+                added_by=int(self.settings.owner_id or 0),
+            )
+            stickers_synced += 1
+
+        # 1. All installed sticker sets on the account
+        try:
+            all_st = await self.client(GetAllStickersRequest(hash=0))
+            for sset in (getattr(all_st, "sets", None) or [])[:35]:
+                try:
+                    s_short = str(getattr(sset, "short_name", "") or "")
+                    s_title = str(getattr(sset, "title", "") or s_short)
+                    full_set = await self.client(
+                        GetStickerSetRequest(
+                            stickerset=InputStickerSetID(id=int(sset.id), access_hash=int(sset.access_hash)),
+                            hash=0,
+                        )
+                    )
+                    alt_map: dict[int, str] = {}
+                    for pk in (getattr(full_set, "packs", None) or []):
+                        for did in (getattr(pk, "documents", None) or []):
+                            alt_map.setdefault(int(did), str(getattr(pk, "emoticon", "") or ""))
+                    for doc in (getattr(full_set, "documents", None) or [])[:max_per_pack]:
+                        await _ingest_doc(doc, s_short, s_title, alt_map.get(int(doc.id), ""))
+                    packs_synced += 1
+                    await asyncio.sleep(0.08)
+                except Exception as pe:
+                    log.debug("Account sticker pack sync skipped (%s): %s", getattr(sset, "short_name", "?"), pe)
+        except Exception as ae:
+            log.debug("GetAllStickersRequest skipped: %s", ae)
+
+        # 2. Favorited & recently used stickers on the account
+        for req_obj, tag_lbl, p_lbl in (
+            (GetFavedStickersRequest(hash=0), "избранное любимый", "Избранные стикеры"),
+            (GetRecentStickersRequest(hash=0, attached=False), "недавние частые", "Недавние стикеры"),
+        ):
+            try:
+                r_res = await self.client(req_obj)
+                for doc in (getattr(r_res, "stickers", None) or [])[:16]:
+                    await _ingest_doc(doc, "", p_lbl, "", bonus_tag=tag_lbl)
+            except Exception:
+                pass
+
+        # 3. Also ensure default clean packs are seeded if DB had zero packs
+        if packs_synced == 0 and not existing_rows:
+            try:
+                await self.seed_slavik_stickers(describe_with_vision=False)
+            except Exception:
+                pass
+        log.info("Account stickers synced: packs=%d, stickers_upserted=%d", packs_synced, stickers_synced)
+        return {"packs": packs_synced, "stickers": stickers_synced}
 
     # ---- Telegram Incoming Event Loop ----
     def _register_handlers(self) -> None:
@@ -1935,6 +2124,33 @@ class SlavikUserbot:
                     await self._handle_chat_access_error(chat_id, str(chat.get("title") or ""), ae)
             return
 
+    async def _resolve_reactor_name(self, chat_id: int, uid: int) -> str:
+        if uid <= 0:
+            return ""
+        if self.me and int(uid) == int(self.me.id):
+            return self.settings.bot_name
+        if self.settings.owner_id and int(uid) == int(self.settings.owner_id):
+            return "Owner"
+        if hasattr(self.db, "resolve_known_user_name"):
+            try:
+                nm = await self.db.resolve_known_user_name(chat_id, uid)
+                if nm:
+                    return nm
+            except Exception:
+                pass
+        if self.client is not None:
+            try:
+                ent = await self.client.get_entity(int(uid))
+                fn = f"{getattr(ent, 'first_name', '') or ''} {getattr(ent, 'last_name', '') or ''}".strip()
+                if fn:
+                    return fn[:42]
+                un = str(getattr(ent, "username", "") or "").strip()
+                if un:
+                    return f"@{un}"
+            except Exception:
+                pass
+        return f"id={uid}"
+
     async def _handle_reaction_update(self, upd) -> None:
         if not self.me or not getattr(upd, "reactions", None):
             return
@@ -1943,27 +2159,64 @@ class SlavikUserbot:
         except Exception:
             return
         msg_id = int(getattr(upd, "msg_id", 0) or 0)
-        # Only reactions to SLAVIK's own messages say something about attitude towards him
-        own = self.sender.is_own_message(chat_id, msg_id)
-        if not own:
-            row = await self.db.get_message_by_id(chat_id, msg_id)
-            own = bool(row and row.get("is_bot"))
-        if not own:
+        if msg_id <= 0:
             return
         chat = await self.db.get_chat(chat_id)
         if not chat or not chat.get("enabled"):
             return
+        own = self.sender.is_own_message(chat_id, msg_id)
+        if not own:
+            row = await self.db.get_message_by_id(chat_id, msg_id)
+            own = bool(row and row.get("is_bot"))
+
+        # 1. Extract full aggregate counts + peer reaction attributions for BOTH user messages and Slavik's messages!
+        counts_map: dict[str, int] = {}
+        for r_cnt in (getattr(upd.reactions, "results", None) or [])[:12]:
+            em_c = getattr(getattr(r_cnt, "reaction", None), "emoticon", None) or "custom"
+            c_val = int(getattr(r_cnt, "count", 0) or 0)
+            if em_c and c_val > 0:
+                counts_map[str(em_c)] = c_val
+
         recent_r = getattr(upd.reactions, "recent_reactions", None) or []
+        peer_list: list[dict[str, Any]] = []
+        for rr in recent_r[:15]:
+            uid_p = int(getattr(getattr(rr, "peer_id", None), "user_id", 0) or 0)
+            em_p = getattr(getattr(rr, "reaction", None), "emoticon", "") or ""
+            if not uid_p or not em_p:
+                continue
+            is_self_p = bool(self.me and uid_p == int(self.me.id))
+            actor_nm = await self._resolve_reactor_name(chat_id, uid_p)
+            peer_list.append({
+                "uid": uid_p,
+                "name": actor_nm,
+                "emoji": em_p,
+                "is_bot_self": is_self_p,
+            })
+
+        if hasattr(self.db, "upsert_message_reactions"):
+            try:
+                await self.db.upsert_message_reactions(
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    counts=counts_map,
+                    peers=peer_list,
+                    replace_peers=bool(recent_r),
+                )
+            except Exception as rx_e:
+                log.debug("upsert_message_reactions skipped chat=%s msg=%s: %s", chat_id, msg_id, rx_e)
+
+        # 2. Behavioral telemetry feedback strictly for reactions on SLAVIK's own messages
+        if not own:
+            return
         turns_map = getattr(self, "_recent_bot_turns", None) or {}
         turn_hit = turns_map.get((int(chat_id), int(msg_id)))
         db_turn_loaded = False
-        for rr in recent_r[:5]:
-            uid = getattr(getattr(rr, "peer_id", None), "user_id", None)
-            if not uid or uid == self.me.id:
+        for p_item in peer_list[:6]:
+            uid = int(p_item["uid"])
+            if p_item.get("is_bot_self") or uid == self.me.id:
                 continue
-            em = getattr(getattr(rr, "reaction", None), "emoticon", "") or ""
-            if not em:
-                continue
+            em = str(p_item["emoji"])
+            actor_name = str(p_item.get("name") or "")
             key = (chat_id, msg_id, int(uid), em)
             seen_r = getattr(self, "_seen_reactions", None)
             if seen_r is None:
@@ -1975,9 +2228,6 @@ class SlavikUserbot:
             seen_r[key] = now_r
             while len(seen_r) > 5000:
                 seen_r.popitem(last=False)
-            # v8.6: Isolated emoji clicks (e.g. playful 💀/🤡) no longer programmatically mutate
-            # person trust/friction portraits — social dynamics are judged holistically by AI in context.
-            # v8.7: Record behavioral reaction telemetry correlated with turn_id & trigger_kind!
             if turn_hit is None and not db_turn_loaded and hasattr(self.db, "find_turn_by_sent_msg_id"):
                 db_turn_loaded = True
                 try:
@@ -2003,6 +2253,7 @@ class SlavikUserbot:
                         trigger_kind=tkind,
                         bot_msg_id=msg_id,
                         actor_user_id=int(uid),
+                        actor_name=actor_name,
                         feedback_kind="reaction",
                         emoji=em,
                         sentiment=sent_lbl,
@@ -2019,6 +2270,7 @@ class SlavikUserbot:
                 ok=True,
                 echo_info=False,
                 data={
+                    "actor": actor_name,
                     "emoji": em,
                     "sentiment": sent_lbl,
                     "trigger_kind": tkind,
@@ -2655,6 +2907,28 @@ class SlavikUserbot:
             commit=commit,
             thread_id=self._extract_thread_id(msg),
         )
+        if commit and getattr(msg, "reactions", None) and hasattr(self.db, "upsert_message_reactions"):
+            try:
+                c_map = {
+                    (getattr(getattr(rc, "reaction", None), "emoticon", None) or "custom"): int(rc.count or 0)
+                    for rc in (getattr(msg.reactions, "results", None) or [])[:10]
+                    if int(getattr(rc, "count", 0) or 0) > 0
+                }
+                p_lst = []
+                for pr in (getattr(msg.reactions, "recent_reactions", None) or [])[:10]:
+                    p_u = int(getattr(getattr(pr, "peer_id", None), "user_id", 0) or 0)
+                    p_e = getattr(getattr(pr, "reaction", None), "emoticon", "") or ""
+                    if p_u and p_e:
+                        p_lst.append({
+                            "uid": p_u,
+                            "name": await self._resolve_reactor_name(chat_id, p_u),
+                            "emoji": p_e,
+                            "is_bot_self": bool(self.me and p_u == int(self.me.id)),
+                        })
+                if c_map or p_lst:
+                    await self.db.upsert_message_reactions(chat_id=chat_id, msg_id=int(msg.id), counts=c_map, peers=p_lst)
+            except Exception:
+                pass
 
     async def _ensure_reply_target_cached(self, event, chat_id: int, chat: dict[str, Any]) -> None:
         """Cache the replied message AND (if it replies to an older thread parent) 1 extra hop up."""
@@ -2789,14 +3063,51 @@ class SlavikUserbot:
         async def _empty_list() -> list[Any]:
             return []
 
-        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces = await asyncio.gather(
+        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows = await asyncio.gather(
             self.db.search_lore(trigger_text + " " + " ".join(tail_hist_lines[-6:]), limit=4, chat_id=chat_id),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
             self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
             self.games.get_active(chat_id),
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
+            self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(),
+            self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(),
         )
+        matched_stickers: list[dict[str, Any]] = []
+        sticker_packs_summary = ""
+        if stickers and chat.get("allow_stickers", 1):
+            pk_counts: dict[str, tuple[str, int]] = {}
+            for st_r in stickers:
+                pks = str(st_r.get("pack_short") or "default")
+                pkt = str(st_r.get("pack_title") or pks)[:28]
+                prev_t, prev_c = pk_counts.get(pks, (pkt, 0))
+                pk_counts[pks] = (prev_t, prev_c + 1)
+            pk_parts = [f"{pt} [{ps}: {cnt}]" for ps, (pt, cnt) in list(pk_counts.items())[:10]]
+            sticker_packs_summary = f"всего {len(pk_counts)} паков ({len(stickers)} стикеров) — " + ", ".join(pk_parts)
+            if hasattr(self.db, "search_stickers"):
+                try:
+                    matched_stickers = await self.db.search_stickers(query=recall_query[:200], limit=10)
+                except Exception:
+                    matched_stickers = []
+            if len(matched_stickers) < 6:
+                seen_ms = {int(x["doc_id"]) for x in matched_stickers}
+                # Fill remaining slots round-robin across packs so every pack gets exposure
+                by_pk_r: dict[str, list[dict[str, Any]]] = {}
+                for st_r in stickers:
+                    if int(st_r["doc_id"]) not in seen_ms:
+                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
+                for bucket_r in by_pk_r.values():
+                    if bucket_r and len(matched_stickers) < 10:
+                        matched_stickers.append(bucket_r[0])
+        self_prof = getattr(self, "_self_profile_cache", None)
+        if not isinstance(self_prof, dict):
+            try:
+                _sp_raw = await self.db.get_setting("bot_self_profile_json", "")
+                self_prof = json.loads(_sp_raw) if _sp_raw else None
+                if isinstance(self_prof, dict):
+                    self._self_profile_cache = self_prof
+            except Exception:
+                self_prof = None
         # Per-chat visual gallery & topic-matched local memes: keep originals prioritized AND preserve recent bot-generated items
         # (labeled clearly as [твой прошлый арт] in persona._vault_line) so Slavik is never blind to his own arts!
         from .db import is_bot_generated_media_item
@@ -2915,6 +3226,11 @@ class SlavikUserbot:
             sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
             recent_bot_turns=recent_bot_turns,
             sandbox_status=sbx_status,
+            self_profile=self_prof,
+            recent_art_generations=recent_art_gens,
+            recent_reactions=recent_react_rows,
+            matched_stickers=matched_stickers,
+            sticker_packs_summary=sticker_packs_summary,
         )
 
         reply_block = ""
@@ -3657,6 +3973,51 @@ class SlavikUserbot:
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
 
         final_text = self._clean_final_text(final_text)
+        from .tool_domains.batch_helpers import extract_inline_reactions
+        final_text, inline_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+        sent_inline_reaction = False
+        if inline_reacts and bool((tctx.chat or chat).get("allow_reactions", 1)) and self.client is not None:
+            for _ir_mid, _ir_em in inline_reacts[:2]:
+                if _ir_mid <= 0:
+                    continue
+                _this_ir_ok = False
+                try:
+                    await self.sender.run_action_safe(
+                        chat_id,
+                        lambda m_i=_ir_mid, e_i=_ir_em: self.client(
+                            SendReactionRequest(peer=chat_id, msg_id=m_i, reaction=[ReactionEmoji(emoticon=e_i)])
+                        ),
+                        remember_own=False,
+                    )
+                    _this_ir_ok = True
+                except Exception as ir_err:
+                    if "REACTION_INVALID" in str(ir_err).upper() and _ir_em != "👍":
+                        try:
+                            _ir_em = "👍"
+                            await self.sender.run_action_safe(
+                                chat_id,
+                                lambda m_i=_ir_mid: self.client(
+                                    SendReactionRequest(peer=chat_id, msg_id=m_i, reaction=[ReactionEmoji(emoticon="👍")])
+                                ),
+                                remember_own=False,
+                            )
+                            _this_ir_ok = True
+                        except Exception:
+                            pass
+                if _this_ir_ok:
+                    sent_inline_reaction = True
+                    steps.append({"step": len(steps) + 1, "tool": "inline_react", "args": f"#{_ir_mid} {_ir_em}", "out": "OK", "ms": 0, "ok": True})
+                    emit_event("reaction_sent", chat_id=chat_id, user_id=sender_id, msg_id=_ir_mid, turn_id=turn_id, data={"emoji": _ir_em, "inline": True})
+                    if hasattr(self.db, "upsert_message_reactions"):
+                        try:
+                            me_uid_ir = int(getattr(self.me, "id", 0) or 0)
+                            await self.db.upsert_message_reactions(
+                                chat_id=chat_id,
+                                msg_id=_ir_mid,
+                                peers=[{"uid": me_uid_ir, "name": self.settings.bot_name, "emoji": _ir_em, "is_bot_self": True}],
+                            )
+                        except Exception:
+                            pass
         # Anti-duplicate guard: if reply_to_message or python_repl send_message already sent a message in this turn,
         # suppress exact duplicates and robotic meta-reports ("*Ответил реплаем*", "Ответ отправлен реплаем"),
         # while ALLOWING cute human short sign-offs like "(готово)"!
@@ -3719,6 +4080,7 @@ class SlavikUserbot:
         if (
             not final_text
             and not _is_silent_opt_out
+            and not sent_inline_reaction
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_ack_in_turn
