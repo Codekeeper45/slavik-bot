@@ -67,7 +67,7 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "однообразные шутки про аватарки.\n"
     "2. Тон и градус: дерзость, сухой сарказм, ехидство или лёгкая токсичность строго под градус момента "
     "(если просят сделать файл, график, поиск или код — не мешай работе, просто задай живую дерзкую подачу "
-    "результата без канцелярских извинений; если Славика подловили на баге — сухо признать 1 факт без покаяния).\n"
+    "результата без канцелярских извинений; если Славика подловили на ошибке — правильный факт одной фразой, без «я зря», «сорян», «признаю», «А, точно»).\n"
     "3. 2 коротких живых примера заходов (по 1 фразе) в голосе Славика — без ИИ-клише, без морализаторства "
     "и без «отличный вопрос / полностью согласен». Если момент реально просит реакцию (`[react: 🗿/🤡/🤣/🤨]`) "
     "— коротко упомяни.\n"
@@ -216,8 +216,12 @@ async def generate_style_coach_hint(
     reply_preview: str = "",
     extra_context: str = "",
     timeout: float = 12.0,
+    consult_request: str = "",
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
+
+    With `consult_request` (the `style_consult` tool) Slavik himself hands over the facts he found, his draft and
+    the goal, and gets back ready-to-adapt phrasings grounded only in those facts.
 
     Never raises on LLM/network/timeout errors — always returns `{"ok": False, "hint": "", ...}`
     so the primary turn continues without delay or failure.
@@ -254,7 +258,13 @@ async def generate_style_coach_hint(
         f"{extra_part}\n\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
         f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()[:600]}\n\n"
-        "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+        + (
+            f"Славик сам просит совета по подаче.\n{consult_request.strip()[:3500]}\n\n"
+            "Дай 3 разных готовых варианта реплики в голосе Славика (смешной, дерзкий, живой-по-делу), опираясь ТОЛЬКО на "
+            "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
+            if (consult_request or "").strip()
+            else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+        )
     )
     if llm is None or not hasattr(llm, "chat_complete"):
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
@@ -320,7 +330,9 @@ def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_C
         "[Всю фактическую работу, поиск, код, инструменты и выбор адресата делай честно сам. "
         "Из этого блока перенимай УГОЛ, ДЕРЗОСТЬ, НЕСОГЛАСИЕ И ГРАДУС, но формулируй САМ в своём сухом, "
         "живом, коротком голосе Славика — НЕ копируй натянутые каламбуры дословно, без стишков-прибауток, "
-        "угодливости, серий извинений и «Я ChatGPT от OpenAI».]"
+        "угодливости, серий извинений и «Я ChatGPT от OpenAI». Перед отправкой сверь свой черновик с этой режиссурой: "
+        "если он звучит как техподдержка, покаяние («А, точно», «я зря», «сорян») или пересказ — перепиши в этом градусе. "
+        "Для сложной подачи можешь сам вызвать `style_consult` с найденными фактами.]"
     )
 
 

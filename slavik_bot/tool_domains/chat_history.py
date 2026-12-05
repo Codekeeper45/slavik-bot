@@ -45,6 +45,53 @@ class ChatHistoryMixin:
                 return (dt + timedelta(minutes=1)) if is_end else dt
         return None
 
+    async def _ensure_period_coverage(
+        self, start_ts: Optional[float], end_ts: Optional[float] = None, *, time_budget_sec: float = 60.0
+    ) -> dict[str, Any]:
+        """Local-cache tools call this first: pull the uncovered part of [start_ts, end_ts) from Telegram."""
+        from ..history_sync import ensure_history_coverage
+
+        c = self.ctx
+        me_id = 0
+        try:
+            me = await c.client.get_me() if c.client is not None else None
+            me_id = int(getattr(me, "id", 0) or 0)
+        except Exception:
+            me_id = 0
+        try:
+            return await ensure_history_coverage(
+                c.client, c.db, c.chat_id,
+                start_ts=start_ts, end_ts=end_ts, me_id=me_id,
+                time_budget_sec=time_budget_sec,
+                max_keep=int(getattr(c.settings, "max_stored_msgs_per_chat", 25000) or 25000),
+            )
+        except Exception as e:
+            log.warning("ensure_period_coverage failed chat=%s: %s", c.chat_id, e)
+            return {"source": "local_cache", "complete": False, "note": f"дозагрузка не удалась: {type(e).__name__}"}
+
+    async def _estimate_period_size(self, period: str = "", date_from: str = "", date_to: str = "") -> int:
+        """Approximate number of messages in a period straight from Telegram (2 cheap RPCs).
+        Supergroup message ids are sequential per chat, so id(end) - id(start) ≈ count (minus deletions)."""
+        c = self.ctx
+        if c.client is None or not str(int(c.chat_id)).startswith("-100"):
+            return 0
+        s_dt, e_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        if s_dt is None:
+            return 0
+        try:
+            end_kw: dict[str, Any] = {"limit": 1}
+            if e_dt is not None:
+                end_kw["offset_date"] = e_dt.astimezone(timezone.utc)
+            m_end = list(await c.client.get_messages(c.chat_id, **end_kw) or [])
+            m_start = list(await c.client.get_messages(c.chat_id, limit=1, offset_date=s_dt.astimezone(timezone.utc)) or [])
+            if not m_end:
+                return 0
+            start_id = int(m_start[0].id) if m_start else 0
+            return max(0, int(m_end[0].id) - start_id)
+        except Exception as e:
+            log.debug("estimate_period_size failed: %s", e)
+            return 0
+
     @classmethod
     def _resolve_time_bounds(
         cls,
@@ -1284,6 +1331,12 @@ class ChatHistoryMixin:
             me_id = int(me.id) if me else 0
         except Exception:
             me_id = 0
+        owner_manual_ids: set[int] = set()
+        if c.db is not None and hasattr(c.db, "get_owner_manual_ids"):
+            try:
+                owner_manual_ids = await c.db.get_owner_manual_ids(c.chat_id)
+            except Exception:
+                owner_manual_ids = set()
 
         from_user_id: Optional[int] = None
         unresolved_sender_err = ""
@@ -1621,6 +1674,11 @@ class ChatHistoryMixin:
                 if rc_map or r_peers:
                     reacts = {"counts": rc_map, "peers": r_peers}
             is_own = bool(me_id and sid == me_id) or bool(c.sender.is_own_message(c.chat_id, int(m.id)))
+            if is_own and int(m.id) in owner_manual_ids:
+                # Typed by Owner by hand from Slavik's account: not Slavik's own words.
+                is_own = False
+                sid = int(c.settings.owner_id or sid)
+                sname = "Owner (с аккаунта Славика)"
             mtid = msg_topic_hint.get(int(m.id)) or self._msg_topic_id(m)
             rows.append({
                 "msg_id": int(m.id),

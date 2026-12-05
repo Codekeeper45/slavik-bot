@@ -231,6 +231,13 @@ CREATE TABLE IF NOT EXISTS media_vault (
 );
 CREATE INDEX IF NOT EXISTS idx_media_vault_chat ON media_vault(chat_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS owner_manual_msgs (
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    ts REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, msg_id)
+);
+
 CREATE TABLE IF NOT EXISTS ignored_users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL DEFAULT 0,
@@ -1215,6 +1222,25 @@ class Database:
         for r in await cur.fetchall():
             out[int(r["sender_id"])] = (str(r["sender_name"] or ""), str(r["sender_username"] or ""))
         return out
+
+    async def mark_owner_manual(self, chat_id: int, msg_id: int, ts: Optional[float] = None) -> None:
+        """Remember that a message from Slavik's account was typed by Owner by hand, not by the bot."""
+        if self.conn is None:
+            return
+        async with self._write_lock:
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO owner_manual_msgs(chat_id, msg_id, ts) VALUES (?, ?, ?)",
+                (int(chat_id), int(msg_id), float(ts or time.time())),
+            )
+            await self.conn.commit()
+
+    async def get_owner_manual_ids(self, chat_id: int, limit: int = 5000) -> set[int]:
+        if self.conn is None:
+            return set()
+        cur = await self.conn.execute(
+            "SELECT msg_id FROM owner_manual_msgs WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?", (int(chat_id), int(limit))
+        )
+        return {int(r[0]) for r in await cur.fetchall()}
 
     async def get_message_by_id(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute(

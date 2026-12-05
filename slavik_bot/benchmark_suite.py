@@ -526,9 +526,10 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         sk_out = exec_read_skill(name="chat_leader_race_gif", include_api_help=["chat_sql"])
         sk_ms = (time.monotonic() - t_sk) * 1000.0
         ok17 = (
-            len(names50) == 50
-            and len(set(names50)) == 50
-            and all(ToolExecutor.is_read_only_call(n) for n in ("read_skill", "inspect_attachment", "chat_sql", "live_quote"))
+            len(names50) == 51
+            and len(set(names50)) == 51
+            and "style_consult" in names50
+            and all(ToolExecutor.is_read_only_call(n) for n in ("read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult"))
             and not ToolExecutor.is_read_only_call("telegram_poll")
             and "chat_leader_race_gif" in sk_out
             and "chat_sql(" in sk_out

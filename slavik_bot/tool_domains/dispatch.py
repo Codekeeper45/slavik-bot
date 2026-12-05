@@ -26,11 +26,69 @@ class ToolDispatchMixin:
                 )
                 return wrap_untrusted("содержимое прикреплённого файла", out_att)
 
+            if name == "style_consult":
+                from ..style_coach import (
+                    DEFAULT_STYLE_COACH_INTENSITY,
+                    DEFAULT_STYLE_COACH_MODEL,
+                    generate_style_coach_hint,
+                )
+                facts_sc = str(args.get("facts") or "").strip()
+                draft_sc = str(args.get("draft") or "").strip()
+                goal_sc = str(args.get("goal") or "").strip()
+                if not (facts_sc or draft_sc):
+                    return "Ошибка: передай facts (что нашёл и проверил) и/или draft (свой черновик ответа)."
+                mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+                int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+                intensity_arg = str(args.get("intensity") or "").strip().lower()
+                if intensity_arg in ("soft", "balanced", "sharp", "spicy"):
+                    int_sc = intensity_arg
+                prm_sc = str(await c.db.get_setting("style_coach_prompt", "") or "").strip()
+                recent_sc = await c.db.get_recent_messages(c.chat_id, limit=16, thread_id=(int(c.thread_id) if c.thread_id else None))
+                req_sc = (
+                    (f"Найденные и проверенные факты:\n{facts_sc[:2500]}\n" if facts_sc else "")
+                    + (f"Черновик Славика:\n{draft_sc[:800]}\n" if draft_sc else "")
+                    + (f"Чего хочет добиться: {goal_sc[:300]}\n" if goal_sc else "")
+                )
+                res_sc = await generate_style_coach_hint(
+                    c.llm,
+                    chat_id=c.chat_id,
+                    chat_title=str(c.chat.get("title") or c.chat_id),
+                    sender_name=c.sender_name,
+                    trigger_text=c.trigger_text,
+                    recent_msgs=recent_sc,
+                    model=mdl_sc,
+                    intensity=int_sc,
+                    custom_prompt=prm_sc,
+                    trigger_kind=c.trigger_kind,
+                    allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                    allow_reactions=bool(c.chat.get("allow_reactions", 1)),
+                    is_owner=bool(c.is_owner_verified),
+                    owner_id=int(c.settings.owner_id or 0),
+                    timeout=15.0,
+                    consult_request=req_sc,
+                )
+                if not res_sc.get("ok"):
+                    return f"Совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
+                return (
+                    f"Варианты подачи (градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). Это совет, не текст для "
+                    "копирования: факты бери только свои, в чат не упоминай, что советовался.\n" + str(res_sc.get("hint") or "")
+                )
+
             if name == "chat_sql":
                 from .primitives import exec_chat_sql
                 db_p = getattr(c.db, "path", None) if c.db is not None else None
                 if not db_p or str(db_p) == ":memory:":
                     return "Ошибка: chat_sql требует файловую БД чата."
+                cov_sql: Optional[dict[str, Any]] = None
+                df_sql = str(args.get("date_from") or "").strip()
+                per_sql = str(args.get("period") or "").strip().lower()
+                if df_sql or (per_sql and per_sql != "all"):
+                    s_dt_sql, e_dt_sql, _ = self._resolve_time_bounds(
+                        period=per_sql or "custom", date_from=df_sql, date_to=str(args.get("date_to") or "").strip()
+                    )
+                    cov_sql = await self._ensure_period_coverage(
+                        s_dt_sql.timestamp() if s_dt_sql else None, e_dt_sql.timestamp() if e_dt_sql else None
+                    )
                 res_sql = await exec_chat_sql(
                     Path(db_p),
                     c.chat_id,
@@ -38,6 +96,13 @@ class ToolDispatchMixin:
                     params=args.get("params") if isinstance(args.get("params"), list) else None,
                     limit=int(args.get("limit") or 100),
                 )
+                if cov_sql is not None and isinstance(res_sql, dict):
+                    res_sql["coverage"] = cov_sql
+                elif isinstance(res_sql, dict):
+                    res_sql["coverage_hint"] = (
+                        "Это только локальный кэш. Нужен более ранний период — передай date_from (или period), "
+                        "недостающая история дозагрузится из Telegram автоматически. Пользователю работу не перекладывай."
+                    )
                 return wrap_untrusted("результат chat_sql", json.dumps(res_sql, ensure_ascii=False, default=str))
 
             if name == "live_quote":
@@ -373,9 +438,14 @@ class ToolDispatchMixin:
                     thread_id=int(c.thread_id or 0),
                     ref_notes=ref_notes,
                     edit_mode=eff_edit_mode,
+                    no_refs=bool(args.get("no_refs", False)),
                 )
                 c.art_jobs_spawned_in_turn += 1
-                refs_note = f" | Запланированные рефы (загрузятся в фоне): [{', '.join(refs_planned)}]" if refs_planned else " | Запланированные рефы: [без аватаров/явных рефов]"
+                refs_note = (
+                    f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
+                    if refs_planned
+                    else (" | Без единого референса (no_refs)" if bool(args.get("no_refs", False)) else " | Рефов нет: ни аватаров, ни фото (лор-лист фандома может подтянуться, если нужен строгий ноль — no_refs=true)")
+                )
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 mode_note = " | edit_mode=True" if eff_edit_mode else ""
@@ -1110,6 +1180,14 @@ class ToolDispatchMixin:
                     footer += f" Это самые ранние доступные сообщения чата! Чтобы читать дальше вперёд — передай after_id={rows[-1]['msg_id']}."
                 elif not rev and len(rows) >= lim:
                     footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
+                if len(rows) >= lim and (df or dt_ or per):
+                    est_total = await self._estimate_period_size(per, df, dt_)
+                    if est_total > len(rows):
+                        footer += (
+                            f" ВНИМАНИЕ: в Telegram за этот период примерно {est_total} сообщ., показаны только {len(rows)}. "
+                            "Это не граница истории. Для статистики по всему периоду вызови chat_analytics или chat_sql с date_from "
+                            "(дозагрузят период сами), для поиска по смыслу — chat_ant_search, для пересказа — get_chat_digest."
+                        )
                 return wrap_untrusted("реальная история чата из Telegram", link_hdr + "\n".join(lines) + footer)
 
             if name == "count_mentions":
@@ -1328,6 +1406,7 @@ class ToolDispatchMixin:
                     except Exception:
                         resolved_u_a = None
                 raw_terms_a = args.get("terms") if isinstance(args.get("terms"), list) else []
+                cov_a = await self._ensure_period_coverage(s_ts_a, e_ts_a)
                 res_an = await run_chat_analytics(
                     c.db,
                     c.chat_id,
@@ -1342,6 +1421,7 @@ class ToolDispatchMixin:
                     include_bots=bool(args.get("include_bots", False)),
                     thread_id=int(c.thread_id or 0),
                 )
+                res_an["coverage"] = cov_a
                 for sq_item in (res_an.get("sample_quotes") or []):
                     if int(sq_item.get("msg_id") or 0) > 0:
                         c.verified_msg_ids.add(int(sq_item["msg_id"]))
