@@ -316,6 +316,15 @@ class MediaSocialMixin:
                 "error": "СТОП: лимит точечных реплаев за один ход (3) исчерпан — не засыпай чат серией реплаев, объедини оставшееся в один итоговый ответ!",
             }
 
+        if target_id and not c.is_owner:
+            row_ig = await c.db.get_message_by_id(c.chat_id, int(target_id))
+            ig_uid = int((row_ig or {}).get("sender_id") or 0)
+            if ig_uid and hasattr(c.db, "is_user_ignored") and await c.db.is_user_ignored(ig_uid, str((row_ig or {}).get("sender_username") or "")):
+                return {
+                    "ok": False,
+                    "error": f"ОТКАЗ: #{target_id} написал участник из игнор-списка Owner — ему ты не отвечаешь. Его сообщения можно только читать как контекст.",
+                }
+
         if not target_id:
             return {
                 "ok": False,

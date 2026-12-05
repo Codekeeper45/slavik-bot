@@ -145,3 +145,25 @@ async def test_owner_typed_messages_are_not_slaviks_words(tmp_path: Path, monkey
         assert await db.get_owner_manual_ids(CID) == {1}
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ignored_sender_never_triggers_but_owner_does(tmp_path: Path):
+    db = Database(tmp_path / "ig.db")
+    await db.connect()
+    try:
+        bot = object.__new__(SlavikUserbot)
+        bot.db = db
+        bot.settings = Settings(db_path=tmp_path / "ig.db", owner_id=1000000001)
+        bot._write_blocked_until = {}
+        bot._kick_alerted = set()
+        await db.add_ignored_user(user_id=1000002723, username="nyavka_bot", reason="test", added_by=1)
+        chat = {"chat_id": CID, "enabled": 1}
+
+        def _ev(sid: int, uname: str):
+            return types.SimpleNamespace(sender_id=sid, id=77, chat_id=CID, sender=types.SimpleNamespace(username=uname))
+
+        assert await bot._classify_trigger(_ev(1000002723, "nyavka_bot"), "славик, ответь", chat, False) is None
+        assert bot._trigger_meta[(CID, 77)]["reason"] == "ignored_sender"
+    finally:
+        await db.close()

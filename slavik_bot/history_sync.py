@@ -140,12 +140,6 @@ async def sync_history_range(
             params.append(float(until_ts) + 60.0)
         cur = await db.conn.execute(f"SELECT msg_id FROM messages WHERE {' AND '.join(clauses)}", params)
         have = {int(r[0]) for r in await cur.fetchall()}
-        ignored_ids: set[int] = set()
-        if hasattr(db, "list_ignored_users"):
-            try:
-                ignored_ids = {int(r.get("user_id") or 0) for r in await db.list_ignored_users()} - {0}
-            except Exception:
-                ignored_ids = set()
         manual_ids: set[int] = set()
         if hasattr(db, "get_owner_manual_ids"):
             try:
@@ -174,9 +168,6 @@ async def sync_history_range(
                 mt, md = SlavikUserbot._media_label(m) if getattr(m, "media", None) else ("", "")
                 s_name, s_user = _sender_fields(m)
                 s_id = int(getattr(m, "sender_id", 0) or 0)
-                if s_id in ignored_ids:
-                    # Owner's ignore list means "never store", same as the live handler.
-                    continue
                 from_me = bool(me_id and s_id == int(me_id))
                 if from_me and int(m.id) in manual_ids:
                     # Owner typed it by hand from Slavik's account

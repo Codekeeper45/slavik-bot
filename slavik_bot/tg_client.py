@@ -1937,6 +1937,13 @@ class SlavikUserbot:
             self._record_trigger_meta(cid, mid, reason="dm_disabled")
             return None
 
+        snd_id = int(getattr(event, "sender_id", 0) or 0)
+        if snd_id and snd_id != int(self.settings.owner_id or 0):
+            snd_un = str(getattr(getattr(event, "sender", None), "username", "") or "")
+            if await self.db.is_user_ignored(snd_id, snd_un):
+                self._record_trigger_meta(cid, mid, reason="ignored_sender")
+                return None
+
         if self._is_write_blocked(cid):
             # Muted/restricted: Telegram rejects any send, so a turn would only burn tokens and time.
             self._record_trigger_meta(cid, mid, reason="write_blocked")
@@ -2807,8 +2814,8 @@ class SlavikUserbot:
             sender_id = int(sender.id)
             is_owner = isinstance(sender, User) and int(sender_id) == int(self.settings.owner_id)
             sender_username = getattr(sender, "username", "") or ""
-            if not is_owner and await self.db.is_user_ignored(sender_id, sender_username):
-                return
+            # Ignore list = "never reply", not "never remember": the message is stored as chat context,
+            # _classify_trigger refuses to start a turn for it.
             sender_name = (
                 "Owner"
                 if is_owner

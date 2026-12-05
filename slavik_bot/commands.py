@@ -999,7 +999,7 @@ class CommandHandler:
             if not rows:
                 await reply_html("Чёрный список пуст")
                 return True
-            lines = ["<b>Чёрный список Славика (полный игнор):</b>"]
+            lines = ["<b>Чёрный список Славика (не отвечает, но видит в контексте):</b>"]
             for r in rows:
                 who = (f"@{r['username']}" if r.get("username") else "") + (f" (<code>{r['user_id']}</code>)" if r.get("user_id") else "")
                 rsn = f" — {esc_html(r['reason'])}" if r.get("reason") else ""
@@ -1047,7 +1047,7 @@ class CommandHandler:
                 return True
             await self.db.add_ignored_user(user_id=uid, username=un, reason=rsn, added_by=sender_id)
             label = f"@{un}" if un else str(uid)
-            await reply_html(f"Добавил <b>{esc_html(label)}</b> (<code>{uid}</code>) в чёрный список — буду полностью игнорить")
+            await reply_html(f"Добавил <b>{esc_html(label)}</b> (<code>{uid}</code>) в чёрный список — отвечать не буду, но сообщения вижу как контекст")
             return True
 
         if cmd in ("слразигнор", "slunignore"):
