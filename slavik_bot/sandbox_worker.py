@@ -235,12 +235,7 @@ class SlavikSandboxAPI:
             include_raw_content=bool(include_raw_content),
         )
 
-    def tavily_api(
-        self,
-        endpoint: str,
-        payload: Optional[dict[str, Any]] = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+    def tavily_api(self, endpoint: str, payload: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
         """Direct raw access to Tavily Web Search API ('search'|'extract'|'crawl'|'map') via secure host RPC.
         Returns raw Tavily JSON dict (answer, results, raw_content, images, failed_results, response_time)."""
         body: dict[str, Any] = dict(payload) if isinstance(payload, dict) else {}
@@ -328,9 +323,7 @@ class SlavikSandboxAPI:
             code_recipe=str(code_recipe),
         )
 
-    def web_crawl(
-        self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 8
-    ) -> dict[str, Any]:
+    def web_crawl(self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 8 ) -> dict[str, Any]:
         """Crawl a website section via Tavily (up to 8 pages, natural-language instructions)."""
         return _rpc_call(
             "web_crawl",
@@ -340,9 +333,7 @@ class SlavikSandboxAPI:
             limit=int(limit),
         )
 
-    def web_map(
-        self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 40
-    ) -> dict[str, Any]:
+    def web_map(self, url: str, instructions: str = "", max_depth: int = 2, limit: int = 40 ) -> dict[str, Any]:
         """Return URL sitemap (up to 40 URLs) of a website via Tavily Map."""
         return _rpc_call(
             "web_map",
@@ -774,21 +765,19 @@ class SlavikSandboxAPI:
         return _rpc_call("transcribe_audio", target=path_or_msg_id)
 
     def media_index(self, source: str | int) -> dict[str, Any]:
-        """Start background indexing of a long video/stream (YouTube/Twitch/VK URL or chat video #msg_id):
-        audio → 10-minute slices → text. Returns {source_key, status}. Takes minutes: check media_status()."""
+        """Background-index a long video/stream (URL or chat #msg_id): audio → 10-min slices → text. Poll media_status()."""
         return _rpc_call("media_index", source=str(source))
 
     def media_status(self, source_key: str) -> dict[str, Any]:
-        """Indexing progress: status queued|downloading|slicing|transcribing|done|error, chunks_done/chunks_total."""
+        """Indexing progress: queued|downloading|slicing|transcribing|done|error + chunks_done/chunks_total."""
         return _rpc_call("media_status", source_key=source_key)
 
     def media_find(self, source_key: str, query: str, top: int = 3) -> dict[str, Any]:
-        """Find moments in an indexed video by meaning. The best hit is refined to ±1 minute.
-        Returns {moments: [{start, end, start_ts, quote, why, link, precision}]}."""
+        """Find moments by meaning; best hit refined to ±1 min → {moments: [{start, end, start_ts, quote, link}]}."""
         return _rpc_call("media_find", source_key=source_key, query=query, top=int(top))
 
     def media_clip(self, source_key: str, start: float, end: float, filename: str = "") -> dict[str, Any]:
-        """Cut [start, end] seconds (≤90s) into an MP4 in /workspace; send it yourself with send_file/send_album."""
+        """Cut [start, end] s (≤90s) into an MP4 in /workspace; send it yourself (send_file/send_album)."""
         return _rpc_call("media_clip", source_key=source_key, start=float(start), end=float(end), filename=filename)
 
     def list_stickers(self, query: str = "", limit: int = 25) -> list[dict[str, Any]]:
@@ -1673,15 +1662,7 @@ class TavilySandboxClient:
         payload.update(extra)
         return self._api.tavily_api("extract", payload)
 
-    def crawl(
-        self,
-        url: str,
-        *,
-        instructions: str = "",
-        max_depth: int = 2,
-        limit: int = 8,
-        **extra: Any,
-    ) -> dict[str, Any]:
+    def crawl(self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = 8, **extra: Any) -> dict[str, Any]:
         """Raw Tavily /crawl across a site section (up to 8 pages)."""
         payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
         if instructions:
@@ -1689,15 +1670,7 @@ class TavilySandboxClient:
         payload.update(extra)
         return self._api.tavily_api("crawl", payload)
 
-    def map(
-        self,
-        url: str,
-        *,
-        instructions: str = "",
-        max_depth: int = 2,
-        limit: int = 40,
-        **extra: Any,
-    ) -> dict[str, Any]:
+    def map(self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = 40, **extra: Any) -> dict[str, Any]:
         """Raw Tavily /map returning site URLs (up to 40)."""
         payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
         if instructions:
