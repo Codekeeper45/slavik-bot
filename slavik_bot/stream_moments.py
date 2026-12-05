@@ -71,7 +71,7 @@ def _ytdlp_base_opts() -> dict[str, Any]:
     """Common yt-dlp options; points it at the deno shipped in the venv (YouTube needs a JS runtime)."""
     import sys
 
-    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True}
     deno = Path(sys.executable).parent / "deno"
     if deno.is_file():
         opts["js_runtimes"] = {"deno": {"path": str(deno)}}
