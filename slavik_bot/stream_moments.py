@@ -4,6 +4,9 @@ Pipeline (idea from Orbitum's setup in Тостер 05.12.2026): ffmpeg pulls th
 it into text in 600-second slices, a fast LLM reads the slices to find the moment, then the moment is refined
 minute by minute and cut into a short clip.
 
+Host needs ffmpeg plus `yt-dlp[default]` and `deno` in the bot venv (installed on Kubik 05.12.2026 with
+`uv pip install --python .venv/bin/python "yt-dlp[default]" deno`).
+
 Everything heavy runs on the host as a background job; the sandbox only calls small RPCs
 (media_index / media_status / media_find / media_clip), so tool schemas do not grow.
 """
@@ -62,6 +65,17 @@ def source_key_for(src: str) -> str:
 def fmt_ts(sec: float) -> str:
     s = int(max(0, sec))
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _ytdlp_base_opts() -> dict[str, Any]:
+    """Common yt-dlp options; points it at the deno shipped in the venv (YouTube needs a JS runtime)."""
+    import sys
+
+    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    deno = Path(sys.executable).parent / "deno"
+    if deno.is_file():
+        opts["js_runtimes"] = {"deno": {"path": str(deno)}}
+    return opts
 
 
 def _with_timecode(url: str, sec: float) -> str:
@@ -166,11 +180,9 @@ class StreamMoments:
 
         def _dl() -> tuple[Path, str, float]:
             opts = {
+                **_ytdlp_base_opts(),
                 "format": "bestaudio[filesize<600M]/bestaudio/best[height<=360]",
                 "outtmpl": str(work / "source.%(ext)s"),
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
                 "max_filesize": MAX_AUDIO_BYTES,
             }
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -394,11 +406,9 @@ class StreamMoments:
 
             def _dl_section() -> Path:
                 opts = {
+                    **_ytdlp_base_opts(),
                     "format": "bv*[height<=720]+ba/b[height<=720]/b",
                     "outtmpl": str(part) + ".%(ext)s",
-                    "quiet": True,
-                    "no_warnings": True,
-                    "noplaylist": True,
                     "download_ranges": download_range_func(None, [(start, end)]),
                     "force_keyframes_at_cuts": True,
                     "merge_output_format": "mp4",
