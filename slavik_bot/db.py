@@ -1409,6 +1409,44 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
+    async def count_chat_context(self, chat_id: int) -> dict[str, Any]:
+        """What /славик reset would erase: archived messages (count + time span) and the rolling summary."""
+        cur = await self.conn.execute(
+            "SELECT COUNT(*), MIN(ts), MAX(ts) FROM messages WHERE chat_id = ?", (chat_id,)
+        )
+        n, ts_min, ts_max = await cur.fetchone()
+        cur = await self.conn.execute(
+            "SELECT LENGTH(rolling_summary) FROM chat_summaries WHERE chat_id = ?", (chat_id,)
+        )
+        row = await cur.fetchone()
+        return {
+            "messages": int(n or 0),
+            "ts_min": float(ts_min or 0.0),
+            "ts_max": float(ts_max or 0.0),
+            "summary_chars": int((row[0] if row else 0) or 0),
+        }
+
+    async def export_chat_context(self, chat_id: int) -> Optional[Path]:
+        """Dump the rows clear_chat_context() deletes (messages + chat_summaries) to a gzipped JSON
+        next to the DB, so an accidental reset can be restored. Vectors are derived and rebuilt by reindex."""
+        import gzip
+
+        cur = await self.conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id", (chat_id,))
+        cols = [d[0] for d in cur.description]
+        msgs = [dict(zip(cols, r)) for r in await cur.fetchall()]
+        cur = await self.conn.execute("SELECT * FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+        scols = [d[0] for d in cur.description]
+        sums = [dict(zip(scols, r)) for r in await cur.fetchall()]
+        if not msgs and not sums:
+            return None
+        out_dir = self.path.parent / "backups" / "chat_resets"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"chat_{chat_id}_{int(time.time())}.json.gz"
+        payload = {"chat_id": chat_id, "exported_at": time.time(), "messages": msgs, "chat_summaries": sums}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        await asyncio.to_thread(out.write_bytes, gzip.compress(data))
+        return out
+
     async def clear_chat_context(self, chat_id: int) -> None:
         async with self._vec_lock:
             async with self._write_lock:

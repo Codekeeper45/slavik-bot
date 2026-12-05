@@ -96,7 +96,7 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика</b>
 • <code>/слпамять</code> · <code>/слзабудь</code> · <code>/слтариф</code> · <code>/слподписки</code> · <code>/сллимит</code> · <code>/слудали</code> · <code>/слгайд</code></blockquote>"""
 
 ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник владельца (Owner):</b>
-• <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse|model|динамика</code>
+• <code>/слвкл</code> · <code>/слвыкл</code> · <code>/славик on|off|status|reset|list|pulse|model|динамика</code> (reset удаляет архив чата, просит код подтверждения)
 • <code>/слтариф plus|pro|pro10|max|free [дней]</code> · <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем)
 • <code>/слчатлимит +50</code> · <code>/слартлимит +10</code> · <code>/сллимиты сброс</code> · <code>/слудали [1..10]</code>
 • <code>/слголос [список | имя | имя | стиль | сброс]</code> — голоса TTS (Fish Audio / Gemini)
@@ -133,6 +133,8 @@ class CommandHandler:
         self.media_gate = media_gate
         self.sticker_pack = sticker_pack
         self._auto_del_tasks: set[asyncio.Task] = set()
+        # chat_id -> (confirmation code, expires_at) for the destructive /славик reset
+        self._pending_resets: dict[int, tuple[str, float]] = {}
 
     def _schedule_auto_delete(self, client: TelegramClient, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
         ids = [int(i) for i in (msg_ids or []) if int(i) > 0]
@@ -2129,8 +2131,43 @@ class CommandHandler:
                 await reply_html("Выключил себя в этом чате")
                 return True
             if sub in ("reset", "сброс", "очистить"):
-                await self.db.clear_chat_context(chat_id)
-                await reply_html("Контекст и выжимка этого чата очищены")
+                # Safety catch: the reset wipes the whole local archive of the chat (not just the
+                # recent window), so it runs only after a fresh, chat-bound confirmation code.
+                now_ts = time.time()
+                pending = self._pending_resets.get(chat_id)
+                code_arg = args[1].strip() if len(args) > 1 else ""
+                if pending and code_arg and code_arg == pending[0] and now_ts <= pending[1]:
+                    self._pending_resets.pop(chat_id, None)
+                    backup = await self.db.export_chat_context(chat_id)
+                    await self.db.clear_chat_context(chat_id)
+                    log.warning("Owner reset chat context chat=%s backup=%s", chat_id, backup)
+                    await reply_html(
+                        "Архив сообщений, выжимка и векторный индекс этого чата удалены.\n"
+                        + (f"Копия удалённого: <code>{esc_html(str(backup))}</code>" if backup else "Удалять было нечего")
+                    )
+                    return True
+                if code_arg and pending:
+                    self._pending_resets.pop(chat_id, None)
+                    await reply_html("Код не подошёл или истёк. Сброс отменён, ничего не удалено")
+                    return True
+                st = await self.db.count_chat_context(chat_id)
+                code = f"{uuid.uuid4().int % 10000:04d}"
+                self._pending_resets[chat_id] = (code, now_ts + 120.0)
+                span = ""
+                if st["messages"]:
+                    d_from = datetime.fromtimestamp(st["ts_min"]).strftime("%d.%m.%Y")
+                    d_to = datetime.fromtimestamp(st["ts_max"]).strftime("%d.%m.%Y")
+                    span = f" (с {d_from} по {d_to})"
+                await reply_html(
+                    "⚠️ <b>Сброс необратим.</b> Будет удалено в этом чате:\n"
+                    f"• архив сообщений: <b>{st['messages']}</b>{span}. Без него Славик не видит прошлые разговоры, "
+                    "не ищет по истории и не может сослаться на старые сообщения\n"
+                    f"• выжимка чата ({st['summary_chars']} симв.) и векторный индекс сообщений\n"
+                    "Долгая память (факты, портреты) не трогается.\n\n"
+                    f"Чтобы подтвердить, в течение 2 минут отправь <code>/славик сброс {code}</code>.\n"
+                    "Любое другое значение отменит сброс.",
+                    auto_delete_sec=120.0,
+                )
                 return True
             if sub in ("динамика", "dynamic"):
                 val = 1 if (len(args) > 1 and args[1].lower() in ("on", "1", "вкл", "да")) else 0
