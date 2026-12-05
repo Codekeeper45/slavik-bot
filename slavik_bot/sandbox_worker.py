@@ -646,7 +646,7 @@ class SlavikSandboxAPI:
         )
 
     def send_album(self, paths: list[str], caption: str = "") -> dict[str, Any]:
-        """Send 2..4 images from /workspace as a single Telegram photo album."""
+        """Send 2..10 images and/or short videos from /workspace as ONE Telegram album (one message)."""
         return _rpc_call("send_album", paths=[str(x) for x in (paths or [])], caption=str(caption or ""))
 
     def send_dice(self, emoji: str = "🎲") -> dict[str, Any]:
@@ -772,6 +772,24 @@ class SlavikSandboxAPI:
     def transcribe_audio(self, path_or_msg_id: str | int) -> str:
         """Transcribe a voice/audio message #msg_id in THIS chat or an audio file in /workspace."""
         return _rpc_call("transcribe_audio", target=path_or_msg_id)
+
+    def media_index(self, source: str | int) -> dict[str, Any]:
+        """Start background indexing of a long video/stream (YouTube/Twitch/VK URL or chat video #msg_id):
+        audio → 10-minute slices → text. Returns {source_key, status}. Takes minutes: check media_status()."""
+        return _rpc_call("media_index", source=str(source))
+
+    def media_status(self, source_key: str) -> dict[str, Any]:
+        """Indexing progress: status queued|downloading|slicing|transcribing|done|error, chunks_done/chunks_total."""
+        return _rpc_call("media_status", source_key=source_key)
+
+    def media_find(self, source_key: str, query: str, top: int = 3) -> dict[str, Any]:
+        """Find moments in an indexed video by meaning. The best hit is refined to ±1 minute.
+        Returns {moments: [{start, end, start_ts, quote, why, link, precision}]}."""
+        return _rpc_call("media_find", source_key=source_key, query=query, top=int(top))
+
+    def media_clip(self, source_key: str, start: float, end: float, filename: str = "") -> dict[str, Any]:
+        """Cut [start, end] seconds (≤90s) into an MP4 in /workspace; send it yourself with send_file/send_album."""
+        return _rpc_call("media_clip", source_key=source_key, start=float(start), end=float(end), filename=filename)
 
     def list_stickers(self, query: str = "", limit: int = 25) -> list[dict[str, Any]]:
         """Search Slavik's approved sticker library to get doc_id for send_sticker(doc_id)."""
@@ -1560,7 +1578,7 @@ class SlavikSandboxAPI:
         methods = [
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
-            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
+            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
             "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",
@@ -1571,6 +1589,7 @@ class SlavikSandboxAPI:
             "=== AI & Web (SSRF-safe) ===",
             "generate_image(prompt, refs=None, use_prompt_master=True) -> возвращает локальный путь /workspace/... (НЕ шлёт сам!)",
             "llm(prompt, model='') / transcribe_audio(path_or_msg_id) / clean_plot_label(name, max_len=32)",
+            "media_index(url_or_msg_id) → media_status(key) → media_find(key, query) → media_clip(key, start, end): моменты из стримов/длинных видео (скилл stream_moments)",
             "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
             "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='')",
             "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",

@@ -3,6 +3,19 @@ from __future__ import annotations
 from ._shared import *  # noqa: F401,F403
 
 
+async def _video_frame_png(fp) -> bytes:
+    """One frame of a short clip for the image safety check."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-nostdin", "-ss", "1", "-i", str(fp), "-frames:v", "1", "-f", "image2", "-c:v", "png", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        return out or b""
+    except Exception:
+        return b""
+
+
 class SandboxBridgeMixin:
     async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
         """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
@@ -740,16 +753,23 @@ class SandboxBridgeMixin:
             return {"ok": True, "sent_msg_id": sent_id}
 
         if method == "send_album":
-            raw_paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()][:4]
+            raw_paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()][:10]
             if len(raw_paths) < 2:
-                raise ValueError("Для альбома нужно 2..4 файла в /workspace")
+                raise ValueError("Для альбома нужно 2..10 файлов в /workspace (картинки и/или видео)")
             cap = str(args.get("caption") or "").strip()[:1000] or None
             bios: list[io.BytesIO] = []
             names: list[str] = []
             for rp in raw_paths:
-                fp, data = self._read_ws_file(rp)
+                fp, data = self._read_ws_file(rp, max_bytes=48 * 1024 * 1024)
+                is_video = fp.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv")
                 if not c.chat.get("allow_nsfw", 0):
-                    await self._assert_media_safe(data, label=f"album:{fp.name}")
+                    if is_video:
+                        frame = await _video_frame_png(fp)
+                        if not frame:
+                            raise ValueError(f"не удалось проверить видео {fp.name}")
+                        await self._assert_media_safe(frame, label=f"album_video:{fp.name}")
+                    else:
+                        await self._assert_media_safe(data, label=f"album:{fp.name}")
                 b = io.BytesIO(data)
                 b.name = _safe_fname(fp.name, "img.png")
                 bios.append(b)
@@ -1012,6 +1032,30 @@ class SandboxBridgeMixin:
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ir.content, root=self._ws_root())
             return f"/workspace/{dest.name}"
+
+        if method in ("media_index", "media_status", "media_find", "media_clip"):
+            sm = getattr(c, "stream_moments", None)
+            if sm is None:
+                raise RuntimeError("нарезатор моментов недоступен")
+            if method == "media_index":
+                running = sum(1 for t in sm._tasks.values() if not t.done())
+                if running >= 2:
+                    raise RuntimeError("уже идут 2 индексации, дождись их (media_status)")
+                return await sm.start_index(str(args.get("source") or ""), chat_id=c.chat_id, client=c.client)
+            key = str(args.get("source_key") or "").strip()
+            if method == "media_status":
+                st = await sm.status(key)
+                return {k: st.get(k) for k in ("ok", "error", "status", "title", "duration", "chunks_done", "chunks_total", "running")}
+            if method == "media_find":
+                return await sm.find(key, str(args.get("query") or ""), top=int(args.get("top") or 3))
+            fname = _safe_fname(args.get("filename"), f"clip_{uuid.uuid4().hex[:6]}.mp4")
+            if not fname.endswith(".mp4"):
+                fname += ".mp4"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            res = await sm.clip(key, float(args.get("start") or 0), float(args.get("end") or 0), dest, chat_id=c.chat_id, client=c.client)
+            if res.get("ok"):
+                res["path"] = f"/workspace/{dest.name}"
+            return res
 
         if method == "transcribe_audio":
             tgt = args.get("target")

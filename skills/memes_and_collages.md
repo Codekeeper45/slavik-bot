@@ -38,3 +38,16 @@ show(img, caption="Держи мем")
 
 ## Рецепт: круглые аватарки в коллаж
 - Создай тёмный холст `Image.new("RGB", (W, H), (18, 20, 26))`, вырезай каждую аватарку через круглую `L`-маску, подписывай имена через `FONT_BOLD`, отправляй через `show(canvas)` или `send_album([p1, p2], caption=...)`.
+
+## Несколько картинок одним сообщением (альбом) и коллажи из любых источников
+Полная свобода: смешивай свои генерации, отрендеренное кодом и найденное в сети, с файлами или без.
+- **Альбом (как у Мурки — 2–10 фото/видео одним сообщением):** собери файлы в /workspace и отправь `send_album([p1, p2, p3], caption="...")`. Для веб-картинок без обработки хватит `send_web_image(urls=[...])`.
+- **Источники:**
+  - генерация: `p = generate_image("...")` (не шлёт сама);
+  - из сети: `web_image_search("...")` → проверь `web_inspect_image(url)` → `p = fetch_file(url)`;
+  - из чата: `download_chat_media(msg_id)`, аватарки `download_avatar(...)`;
+  - кодом: график matplotlib/seaborn → `save_image(fig)`; HTML/CSS-карточка → `weasyprint.HTML(string=html).write_pdf("/workspace/c.pdf")`, затем `fitz` (PyMuPDF) рендерит страницу в PNG (`page.get_pixmap(dpi=144).save(...)`); SVG → `cairosvg.svg2png`;
+  - клипы со стримов: `media_clip(...)` (скилл stream_moments).
+- **Коллаж в одну картинку:** приведи всё к одной высоте `ImageOps.contain`, склей на холсте `Image.new`, подпиши через `FONT_BOLD`; для «было/стало», «рейтинг», «кто есть кто» — сетка с номерами (`make_contact_sheet(paths, cols=3)`).
+- Перед отправкой посмотри результат `inspect_image(path, "Всё читается? нет обрезанных лиц и текста?")`.
+
