@@ -67,6 +67,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id из сейфа (НЕ #msg_id)."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
                     "ref_notes": {"type": "string", "description": "Что брать с каждого рефа, а что игнорировать."},
+                    "no_refs": {"type": "boolean", "description": "Совсем без рефов."},
                     "edit_mode": {"type": "boolean", "default": False},
                 },
                 "required": ["prompt"],
@@ -474,7 +475,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "chat_analytics",
             "description": (
                 "КОГДА: быстрая локальная статистика чата (топ авторов, готовый рейтинг полуночников 00–05 и жаворонков 06–11, пики часов, пары ответов — всё за 1 вызов!) "
-                "ИЛИ глубокий профиль участника ИЛИ точный подсчёт terms с границами слова. <0.2с во всех чатах!"
+                "ИЛИ глубокий профиль участника ИЛИ точный подсчёт terms с границами слова. Недостающий период дозагружает сам (`coverage`)."
             ),
             "parameters": {
                 "type": "object",
@@ -494,7 +495,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "КОГДА: найти эпизод/тему в чате ПО СМЫСЛУ без точных слов (разведчик пробегает до 1500 сообщ. и отдаёт #msg_id).",
+            "description": "КОГДА: найти эпизод/тему ПО СМЫСЛУ без точных слов. Decision-1 читает до 6000 сообщ. из Telegram + давних кандидатов с соседями, отдаёт #msg_id. Неделя живого чата: limit 3000–6000.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -532,7 +533,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "КОГДА: семантический + FTS5 поиск по локальному архиву чата, памяти и сейфу (когда chat_search промахивается).",
+            "description": "КОГДА: быстрый семантический + FTS5 поиск по локальному архиву чата, памяти и сейфу (когда chat_search промахивается). Пусто ≠ не было: дальше chat_ant_search.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -891,16 +892,37 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "style_consult",
+            "description": (
+                "КОГДА: подать найденное смешно/дерзко/живо, а не отчётом. Дай проверенные факты и черновик — режиссёр стиля вернёт 3 варианта; финал пишешь сам."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "facts": {"type": "string"},
+                    "draft": {"type": "string"},
+                    "goal": {"type": "string", "description": "рассмешить/поддеть"},
+                    "intensity": {"type": "string", "enum": ["soft", "balanced", "sharp", "spicy"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "chat_sql",
             "description": (
                 "КОГДА: произвольный быстрый аналитический SQL SELECT (~10мс!) по ЛОКАЛЬНОМУ кэшу БД текущего чата — таблица `chat_messages` "
                 "(msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
-                "word_count(text), char_len(text), lower(text)). Помни: в кэше только недавнее окно (`db_span_utc5`/`min_msg_id`), для поиска от #1 используй chat_read_history(mode='oldest')!"
+                "word_count(text), char_len(text), lower(text)). Это кэш, не вся история: с date_from/period недостающее дозагрузится из Telegram (`coverage`)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "sql": {"type": "string", "description": "Только read-only SELECT / WITH SELECT по таблице `chat_messages`."},
+                    "period": {"type": "string", "description": "today|yesterday|last_24h|last_3d|last_7d|last_30d"},
+                    "date_from": {"type": "string", "description": "YYYY-MM-DD[ HH:MM]"},
+                    "date_to": {"type": "string"},
                     "params": {"type": "array", "items": {"type": "string"}, "description": "Опциональные позиционные параметры `?`."},
                     "limit": {"type": "integer", "default": 100},
                 },

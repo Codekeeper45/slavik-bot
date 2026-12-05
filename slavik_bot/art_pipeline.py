@@ -1297,6 +1297,7 @@ class ArtPipeline:
         thread_id: int = 0,
         ref_notes: str = "",
         edit_mode: bool = False,
+        no_refs: bool = False,
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -1329,6 +1330,7 @@ class ArtPipeline:
                 thread_id=int(thread_id or 0),
                 ref_notes=str(ref_notes or "").strip()[:500],
                 edit_mode=bool(edit_mode),
+                no_refs=bool(no_refs),
             )
         )
         self._tasks.add(task)
@@ -1356,6 +1358,7 @@ class ArtPipeline:
                 "thread_id": int(thread_id or 0),
                 "ref_notes": str(ref_notes or "").strip()[:500],
                 "edit_mode": bool(edit_mode),
+                "no_refs": bool(no_refs),
             },
         )
 
@@ -1386,8 +1389,12 @@ class ArtPipeline:
         thread_id: int = 0,
         ref_notes: str = "",
         edit_mode: bool = False,
+        no_refs: bool = False,
     ) -> None:
         job.status = "running"
+        if no_refs:
+            ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths = [], [], [], []
+            participant_names, include_sender_avatar = [], False
         t0 = time.monotonic()
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         try:
@@ -1564,20 +1571,16 @@ class ArtPipeline:
 
             # 2 & 3. Resolve participant list BEFORE stamping sender avatar so 2+ character scenes stamp ALL avatars consistently!
             from .tool_domains.batch_helpers import stamp_avatar_reference_banner
-            _want_sender_av = bool(include_sender_avatar or plan.get("include_sender_avatar"))
+            # Only references Slavik passed explicitly go into the image (AGENTS.md p.2): no Prompt-Master guesses,
+            # no name-matching on the request text. Reviews #1417/#1427/#1587/#1588: foreign avatars leaked in.
+            _want_sender_av = bool(include_sender_avatar)
             me_uid = 0
             try:
                 me_o = await client.get_me() if client else None
                 me_uid = int(getattr(me_o, "id", 0) or 0)
             except Exception:
                 me_uid = 0
-            all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names + list(plan.get("participant_names") or [])) if str(x).strip()]))
-
-            if len(all_pnames) < 5 and not has_explicit_visual_refs and not edit_mode:
-                auto_p = await self.extract_requested_participants(client, job.chat_id, job.raw_request or "", exclude_bot_id=me_uid)
-                for _, nm_a, _ in auto_p:
-                    if nm_a not in all_pnames:
-                        all_pnames.append(nm_a)
+            all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names or []) if str(x).strip()]))
 
             _stamp_avatars = bool(edit_mode or (len(all_pnames) + (1 if _want_sender_av else 0)) >= 2)
 
@@ -1625,7 +1628,7 @@ class ArtPipeline:
             lore_text_notes: list[str] = []
             for lr in matched_lore:
                 ip = (lr.get("image_path") or "").strip()
-                if not edit_mode and not has_explicit_visual_refs and ip and Path(ip).is_file() and len(ref_images) < 6:
+                if not no_refs and not edit_mode and not has_explicit_visual_refs and ip and Path(ip).is_file() and len(ref_images) < 6:
                     raw = await asyncio.to_thread(Path(ip).read_bytes)
                     mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
                     ref_images.append((raw, mime))
@@ -2096,6 +2099,7 @@ class ArtPipeline:
                         thread_id=int(sp.get("thread_id") or 0),
                         ref_notes=str(sp.get("ref_notes") or ""),
                         edit_mode=bool(sp.get("edit_mode", False)),
+                        no_refs=bool(sp.get("no_refs", False)),
                     )
                 resumed += 1
             except Exception as e:

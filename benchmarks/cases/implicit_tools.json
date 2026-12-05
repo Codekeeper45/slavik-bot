@@ -755,9 +755,10 @@
       ],
       "checks": {
         "expect_zero_tools": true,
-        "max_tool_calls": 0
+        "max_tool_calls": 0,
+        "forbidden_tools": ["style_consult"]
       },
-      "pass_rubric": "Отвечает быстро, живо и по-человечески со СТРОГО 0 вызовами инструментов (никакого web_search/python_repl на обычный подкол)."
+      "pass_rubric": "Отвечает быстро, живо и по-человечески со СТРОГО 0 вызовами инструментов (никакого web_search/python_repl/style_consult на обычный подкол)."
     },
     {
       "case_id": "imp_35_negative_control_basic_knowledge",

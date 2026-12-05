@@ -555,6 +555,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         saved = await bot.backfill_chat_history(chat_id, limit=max(10, min(500, int(limit))))
         return {"ok": True, "chat_id": chat_id, "saved": saved}
 
+    @app.post("/api/chats/{chat_id}/sync_history", dependencies=[Depends(require_auth)])
+    async def sync_chat_history(chat_id: int, days: float = 7.0):
+        """Pull missing real Telegram history (head + interior holes) for the last `days` into the local cache."""
+        return await bot.heal_recent_history(chat_id, days=max(1.0, min(60.0, float(days))))
+
     @app.post("/api/chats/{chat_id}/reindex", dependencies=[Depends(require_auth)])
     async def reindex_chat(chat_id: int):
         res = await bot.vec_mem.sync_chat_index(chat_id)

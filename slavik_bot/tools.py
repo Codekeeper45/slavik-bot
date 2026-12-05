@@ -655,7 +655,11 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 except Exception:
                     pass
             emit_event("reaction_removed", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={})
-            return f"Своя реакция с сообщения #{mid} снята."
+            left = await self._own_reactions_now(mid)
+            if left:
+                return f"Снять не вышло: на #{mid} по-прежнему стоит твоя реакция {' '.join(left)}."
+            checked = " (проверено в Telegram)" if left is not None else ""
+            return f"Своя реакция с сообщения #{mid} снята{checked}. Реакции на других сообщениях этим вызовом не трогались."
         em = normalize_tg_reaction_emoji((emoji or "👍").strip()[:8] or "👍")
         try:
             await c.sender.run_action_safe(
@@ -685,7 +689,29 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             except Exception:
                 pass
         emit_event("reaction_sent", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={"emoji": em})
-        return f"Реакция {em} поставлена."
+        now_own = await self._own_reactions_now(mid)
+        if now_own is not None and em not in now_own:
+            return f"Telegram не показал реакцию {em} на #{mid} после отправки (сейчас твои: {' '.join(now_own) or 'нет'})."
+        return f"Реакция {em} на #{mid} поставлена."
+
+    async def _own_reactions_now(self, msg_id: int) -> Optional[list[str]]:
+        """Re-read the message from Telegram and return Slavik's own reactions on it (None if unknown)."""
+        c = self.ctx
+        if c.client is None:
+            return None
+        try:
+            m = await c.client.get_messages(c.chat_id, ids=int(msg_id))
+        except Exception:
+            return None
+        if not m:
+            return None
+        res = getattr(getattr(m, "reactions", None), "results", None) or []
+        out: list[str] = []
+        for rc in res:
+            if getattr(rc, "chosen_order", None) is not None:
+                r = getattr(rc, "reaction", None)
+                out.append(str(getattr(r, "emoticon", "") or getattr(r, "document_id", "") or "?"))
+        return out
 
     async def _do_delete_my_messages(
         self,
@@ -1400,7 +1426,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
             "list_saved_media", "list_reminders", "game_status", "game_leaderboard", "get_sticker_pack",
             "search_lore", "fish_voice_search",
-            "read_skill", "inspect_attachment", "chat_sql", "live_quote",
+            "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult",
         ):
             return True
         if name == "voice_settings":

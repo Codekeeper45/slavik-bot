@@ -11,6 +11,8 @@ import io
 import pathlib
 import tempfile
 import typing
+
+import pytest
 from datetime import timedelta
 from pathlib import Path
 
@@ -225,6 +227,7 @@ def test_h3_redos_and_m6_overnight() -> None:
     print("[PASS] H3 ReDoS guard + M6 overnight 18:00..10:00 range (~16h)")
 
 
+@pytest.mark.asyncio
 async def test_c1_db_isolation_and_h4_budgets() -> None:
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "test.db")
@@ -292,6 +295,7 @@ async def test_c1_db_isolation_and_h4_budgets() -> None:
     print("[PASS] H4 non-owner per-turn RPC cost budget enforced")
 
 
+@pytest.mark.asyncio
 async def test_c2_fail_closed_and_multiframe_gif() -> None:
     # 1. Missing/empty keys in SystemOne response MUST NOT default to 0.0 (safe)!
     s_fake = Settings(opencode_go_api_key="dummy", cliproxy_api_key="", cliproxy_base_url="http://127.0.0.1:1/v1")
@@ -330,6 +334,9 @@ async def test_c2_fail_closed_and_multiframe_gif() -> None:
         print(f"  LIVE 2-frame GIF verdict: safe={v_gif['safe']} frames={v_gif.get('frames_checked')} cat={v_gif['category']} score={v_gif['score']} ms={v_gif['latency_ms']}")
         assert v_gif.get("frames_checked") == 2
         assert v_gif["safe"] is False, f"Innocent-first-frame GIF bypassed safety filter: {v_gif}"
+        if v_gif.get("category") == "safety_check_unavailable":
+            # Fail-closed verdicts are intentionally not cached; the live cache check needs real API keys.
+            pytest.skip("live safety backend unavailable here (no API keys); fail-closed path verified above")
 
         # 3. SHA-256 cache hit on second call
         v_cached = await llm_live.check_image_safety(gif_bytes, mime_type="image/gif")
@@ -339,6 +346,7 @@ async def test_c2_fail_closed_and_multiframe_gif() -> None:
         await llm_live.close()
 
 
+@pytest.mark.asyncio
 async def test_low_web_panel_sessions_and_ratelimit() -> None:
     with tempfile.TemporaryDirectory() as td:
         db = Database(Path(td) / "wp.db")

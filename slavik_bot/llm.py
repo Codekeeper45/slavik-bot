@@ -826,7 +826,13 @@ class LLMClient:
                 total_in_tok += fb_tok
                 return out_fb
 
-        batch_results = await asyncio.gather(*(_eval_batch(bi, b) for bi, b in enumerate(batches)))
+        sem_scout = asyncio.Semaphore(8)
+
+        async def _eval_batch_bounded(b_idx: int, items: list[tuple[int, str]]) -> list[tuple[int, float]]:
+            async with sem_scout:
+                return await _eval_batch(b_idx, items)
+
+        batch_results = await asyncio.gather(*(_eval_batch_bounded(bi, b) for bi, b in enumerate(batches)))
         scored: list[tuple[int, float]] = []
         for br in batch_results:
             scored.extend(br)

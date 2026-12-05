@@ -150,8 +150,14 @@ async def run_chat_ant_search(
     topic_ids: Any = None,
 ) -> str:
     """Gemini Decision 1 Scout + deep extractor over up to 1500 real Telegram messages + all-time server & vector candidates!"""
-    lim = max(50, min(1500, int(limit or 600)))
+    lim = max(50, min(6000, int(limit or 600)))
     start_dt, end_dt, _ = executor._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+    if start_dt is not None and hasattr(executor, "_ensure_period_coverage"):
+        # Long periods: make sure the local archive holds them so vector/FTS candidates + neighbours exist.
+        try:
+            await executor._ensure_period_coverage(start_dt.timestamp(), end_dt.timestamp() if end_dt else None, time_budget_sec=45.0)
+        except Exception as e:
+            log.debug("ant_search coverage skipped: %s", e)
     rows, label = await executor._fetch_tg_history(
         period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True, topic_ids=topic_ids
     )
@@ -164,7 +170,15 @@ async def run_chat_ant_search(
         else:
             rows = db_rows
 
-    if period in ("", "recent") and not date_from and not date_to and (query or "").strip():
+    s_lim = start_dt.timestamp() if start_dt is not None else None
+    e_lim = end_dt.timestamp() if end_dt is not None else None
+
+    def _in_period(ts_v: float) -> bool:
+        if not ts_v:
+            return s_lim is None and e_lim is None
+        return (s_lim is None or ts_v >= s_lim) and (e_lim is None or ts_v < e_lim)
+
+    if (query or "").strip():
         existing_ids = {int(r["msg_id"]) for r in rows}
         extra_rows: list[dict[str, Any]] = []
         kw_toks = [
@@ -178,6 +192,8 @@ async def run_chat_ant_search(
                 )
                 for sh in srv_hits:
                     mid = int(sh["msg_id"])
+                    if not _in_period(float(sh.get("ts") or 0)):
+                        continue
                     if mid not in existing_ids:
                         existing_ids.add(mid)
                         extra_rows.append({
@@ -196,9 +212,11 @@ async def run_chat_ant_search(
                 log.debug("ant_search all-time server blend skipped: %s", e)
         if executor.ctx.vec_mem is not None:
             try:
-                vres = await executor.ctx.vec_mem.hybrid_search(executor.ctx.chat_id, query, kinds=["msg"], limit=15)
+                vres = await executor.ctx.vec_mem.hybrid_search(executor.ctx.chat_id, query, kinds=["msg"], limit=25)
                 for vh in (vres.get("hits") or []):
                     mid = int(vh.get("ref_id") or 0)
+                    if not _in_period(float(vh.get("ts") or 0)):
+                        continue
                     if mid and mid not in existing_ids:
                         existing_ids.add(mid)
                         extra_rows.append({
@@ -215,6 +233,32 @@ async def run_chat_ant_search(
                         })
             except Exception as e:
                 log.debug("ant_search vector blend skipped: %s", e)
+        # Each far candidate is useless alone ("Ты про что?"): bring its local neighbours so Decision-1 and the
+        # extractor see the exchange around it.
+        if extra_rows and executor.ctx.db is not None and getattr(executor.ctx.db, "conn", None) is not None:
+            try:
+                nb_rows: list[dict[str, Any]] = []
+                for cand in sorted(extra_rows, key=lambda x: int(x["msg_id"]))[:30]:
+                    cmid = int(cand["msg_id"])
+                    cur_nb = await executor.ctx.db.conn.execute(
+                        """SELECT msg_id, ts, sender_id, sender_name, sender_username, text, media_type, media_desc, is_bot
+                           FROM messages WHERE chat_id = ? AND msg_id BETWEEN ? AND ? ORDER BY msg_id""",
+                        (int(executor.ctx.chat_id), cmid - 5, cmid + 5),
+                    )
+                    for nb in await cur_nb.fetchall():
+                        nmid = int(nb[0])
+                        if nmid in existing_ids:
+                            continue
+                        existing_ids.add(nmid)
+                        nb_rows.append({
+                            "msg_id": nmid, "ts": float(nb[1] or 0),
+                            "date_local": datetime.fromtimestamp(float(nb[1] or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M"),
+                            "sender_id": int(nb[2] or 0), "sender_name": nb[3] or "", "sender_username": nb[4] or "",
+                            "text": nb[5] or "", "media_type": nb[6] or "", "media_desc": nb[7] or "", "is_bot": bool(nb[8]),
+                        })
+                extra_rows.extend(nb_rows)
+            except Exception as e:
+                log.debug("ant_search neighbour expansion skipped: %s", e)
         if extra_rows:
             rows = sorted(extra_rows + rows, key=lambda x: int(x["msg_id"]))
             label = f"{label} + {len(extra_rows)} давних кандидатов из всей истории"
