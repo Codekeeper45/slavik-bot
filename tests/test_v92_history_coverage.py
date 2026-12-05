@@ -91,7 +91,7 @@ async def test_sync_reports_truncation_honestly(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_sync_skips_ignored_users(tmp_path: Path):
+async def test_sync_keeps_ignored_users_as_context(tmp_path: Path):
     db = Database(tmp_path / "ig.db")
     await db.connect()
     try:
@@ -101,7 +101,7 @@ async def test_sync_skips_ignored_users(tmp_path: Path):
         client = _FakeClient(msgs)
         await sync_history_range(client, db, CID, since_ts=now - 86400)
         cur = await db.conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id=? AND sender_id=?", (CID, msgs[0].sender_id))
-        assert (await cur.fetchone())[0] == 0
+        assert (await cur.fetchone())[0] > 0  # ignore = no replies, history is still context
         cur = await db.conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (CID,))
         assert (await cur.fetchone())[0] > 0
     finally:
