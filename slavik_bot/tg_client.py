@@ -222,6 +222,9 @@ class SlavikUserbot:
         self.games = ChatGameManager(db, llm)
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
+        from .stream_moments import StreamMoments
+
+        self.stream_moments = StreamMoments(settings, db, llm)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
@@ -3933,6 +3936,7 @@ class SlavikUserbot:
             games=self.games,
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
+            stream_moments=getattr(self, "stream_moments", None),
             thread_id=thread_id,
             reply_to_id=reply_to_id,
             trigger_text=trigger_text,

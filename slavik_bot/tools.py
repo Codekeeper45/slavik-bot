@@ -80,6 +80,7 @@ class ToolContext:
     games: Any = None
     skills_forge: Any = None
     sticker_pack: Any = None
+    stream_moments: Any = None
     thread_id: int = 0
     reply_to_id: Optional[int] = None
     trigger_text: str = ""
