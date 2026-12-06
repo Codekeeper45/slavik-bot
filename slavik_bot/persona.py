@@ -415,6 +415,7 @@ def build_dynamic_context_block(
     self_lore: Optional[list[dict[str, Any]]] = None,
     include_self_core: bool = True,
     associations_block: str = "",
+    active_game_dm_brief: str = "",
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached.
 
@@ -691,27 +692,14 @@ def build_dynamic_context_block(
                 "\n### ТВОЯ ЦЕПОЧКА НЕДАВНИХ ДЕЙСТВИЙ В ЭТОМ ЧАТЕ (помни, почему и с какими рефами ты это сделал — пересказывай людям живыми словами без тех-терминов!)\n"
                 + "\n".join(ra_lines)
             )
-    if active_game:
+    if active_game_dm_brief:
+        parts.append("\n" + active_game_dm_brief.strip())
+    elif active_game:
         try:
-            st = active_game.get("state") if isinstance(active_game.get("state"), dict) else {}
-            gt = str(active_game.get("game_type") or "")
-            gid_s = active_game.get("id", "?")
-            if gt == "danetki":
-                ginfo = f"Данетка #{gid_s}: загадка=«{st.get('riddle','')}» | СЕКРЕТНЫЙ ОТВЕТ (не спойлери!): «{st.get('answer','')}»"
-            elif gt == "quiz":
-                qs = st.get("questions") if isinstance(st.get("questions"), list) else []
-                qi = int(st.get("q_idx") or 0)
-                raw_curq = qs[qi] if 0 <= qi < len(qs) else {}
-                curq = raw_curq if isinstance(raw_curq, dict) else {}
-                ginfo = f"Викторина #{gid_s} (вопрос {qi+1}/{len(qs)}): «{curq.get('q','')}» | СЕКРЕТНЫЙ ОТВЕТ: «{curq.get('a','')}» ({curq.get('points',100)} очк.)"
-            elif gt == "spy":
-                ginfo = f"Шпион #{gid_s}: игроки={st.get('players')} | СЕКРЕТ: локация=«{st.get('location','')}», шпион=«{st.get('spy','')}» (не спойлери!)"
-            elif gt == "crop_guess":
-                ginfo = f"Угадай по кропу #{gid_s} (этап {st.get('stage',1)}/4, {st.get('points',300)} очк.) | СЕКРЕТНЫЙ ОТВЕТ: «{st.get('answer','')}»"
-            else:
-                ginfo = f"Игра {gt} #{gid_s}"
+            from .games import ChatGameManager
+            ginfo = ChatGameManager.format_group_context_summary(active_game)
             parts.append(
-                "\n### АКТИВНАЯ ИГРА В ЧАТЕ (веди её, проверяй ответы участников и начисляй очки через chat_game(action='action')!)\n" + ginfo
+                "\n### АКТИВНАЯ ИГРА В ЧАТЕ (ты — Ведущий/Рассказчик, управляй игрой через chat_game!)\n" + ginfo
             )
         except Exception:
             pass

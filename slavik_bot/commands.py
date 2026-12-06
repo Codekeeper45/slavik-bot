@@ -1653,16 +1653,18 @@ class CommandHandler:
             await reply_html(f"Переключил режим на <b>{esc_html(p['name'])}</b> (<code>{esc_html(p['id'])}</code>){v_note}", auto_delete_sec=0.0)
             return True
 
-        # ---- v3: Interactive Chat Games (/слигра) ----
+        # ---- v3/v10.8: Interactive Chat Games (/слигра) ----
         if cmd in ("слигра", "slgame"):
             if self.games is None:
                 await reply_html("Игровой движок ещё не подключён")
                 return True
             sub = args[0].lower() if args else "status"
+            rest = " ".join(args[1:]).strip()
+            sender_un = str(getattr(getattr(event, "sender", None), "username", "") or "")
             if sub in ("топ", "top", "лидеры", "leaderboard"):
                 lb = await self.games.leaderboard(chat_id, limit=10)
                 if not lb:
-                    await reply_html("Таблица лидеров пока пуста — запусти <code>/слигра викторина</code> или <code>/слигра данетки</code>!", auto_delete_sec=0.0)
+                    await reply_html("Таблица лидеров пока пуста — запусти <code>/слигра башня</code>, <code>/слигра шпион</code> или <code>/слигра викторина</code>!", auto_delete_sec=0.0)
                     return True
                 lines = ["<b>Таблица лидеров чата:</b>"]
                 for idx, r in enumerate(lb, 1):
@@ -1672,6 +1674,56 @@ class CommandHandler:
             if sub in ("стоп", "stop", "отмена"):
                 res = await self.games.stop_game(chat_id)
                 await reply_html(esc_html(res.get("message") or "Игра остановлена."), auto_delete_sec=0.0)
+                return True
+            if sub in ("+", "войти", "join", "играю"):
+                res = await self.games.advance_action(chat_id, "join", user_id=sender_id, user_name=sender_name, username=sender_un, role=rest)
+                await reply_html(esc_html(res.get("message") or "Готово."), auto_delete_sec=0.0)
+                return True
+            if sub in ("-", "выйти", "leave"):
+                res = await self.games.advance_action(chat_id, "leave", user_id=sender_id, user_name=sender_name, username=sender_un)
+                await reply_html(esc_html(res.get("message") or "Вышел из лобби."), auto_delete_sec=0.0)
+                return True
+            if sub in ("старт", "раздать", "deal", "поехали"):
+                res = await self.games.advance_action(chat_id, "deal", user_id=sender_id, user_name=sender_name, role=rest)
+                await reply_html(esc_html(res.get("public_prompt") or res.get("message") or "Раздача завершена!"), auto_delete_sec=0.0)
+                return True
+            if sub in ("площадь", "карта", "square"):
+                res = await self.games.advance_action(chat_id, "town_square", user_id=sender_id, user_name=sender_name)
+                if not res.get("ok"):
+                    await reply_html(esc_html(res.get("message") or "Не удалось показать площадь."))
+                return True
+            if sub in ("лист", "роли", "script"):
+                from .clocktower import format_script_reference_ru
+                await reply_html(esc_html(format_script_reference_ru()), auto_delete_sec=0.0)
+                return True
+            if sub in ("номинация", "выдвигаю", "nom"):
+                res = await self.games.advance_action(chat_id, "nominate", user_id=sender_id, user_name=sender_name, target=rest)
+                await reply_html(esc_html(res.get("msg") or res.get("message") or "Номинация открыта."), auto_delete_sec=0.0)
+                return True
+            if sub in ("изгнать", "exile"):
+                res = await self.games.advance_action(chat_id, "exile", user_id=sender_id, user_name=sender_name, target=rest)
+                await reply_html(esc_html(res.get("msg") or res.get("message") or "Голосование за изгнание открыто."), auto_delete_sec=0.0)
+                return True
+            if sub in ("голосование", "vote_start"):
+                res = await self.games.advance_action(chat_id, "start_vote", user_id=sender_id, user_name=sender_name)
+                await reply_html(esc_html(res.get("message") or "Голосование запущено."), auto_delete_sec=0.0)
+                return True
+            if sub in ("закрыть", "итог", "close_vote"):
+                active = await self.games.get_active(chat_id)
+                act_v = "resolve_vote" if (active and active.get("game_type") == "spy") else "close_vote"
+                res = await self.games.advance_action(chat_id, act_v, user_id=sender_id, user_name=sender_name)
+                await reply_html(esc_html(res.get("msg") or res.get("message") or "Голосование закрыто."), auto_delete_sec=0.0)
+                return True
+            if sub in ("закат", "ночь", "dusk"):
+                res = await self.games.advance_action(chat_id, "dusk", user_id=sender_id, user_name=sender_name)
+                await reply_html(esc_html(res.get("message") or res.get("msg") or "Наступила ночь."), auto_delete_sec=0.0)
+                return True
+            if sub in ("таймер", "timeout"):
+                sec_v = int(re.sub(r"\D+", "", rest) or "180")
+                if sec_v <= 10:
+                    sec_v *= 60  # allow "/слигра таймер 3" -> 180s
+                res = await self.games.advance_action(chat_id, "set_timeout", data={"seconds": sec_v})
+                await reply_html(esc_html(res.get("message") or "Таймер обновлён."), auto_delete_sec=0.0)
                 return True
             if sub in ("подсказка", "hint"):
                 res = await self.games.advance_action(chat_id, "hint")
@@ -1695,29 +1747,38 @@ class CommandHandler:
                         allow_tg_links=bool(ch_g.get("allow_tg_links", 1)),
                     )
                     return True
-                txt_out = res.get("next_question") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
+                txt_out = res.get("next_question") or res.get("podium") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
                 await reply_html(esc_html(txt_out), auto_delete_sec=0.0)
                 return True
             if sub == "status":
                 active = await self.games.get_active(chat_id)
                 if not active:
                     await reply_html(
-                        "<b>Чат-игры Славика:</b>\n"
-                        "• <code>/слигра данетки [тема]</code> — детективная загадка\n"
-                        "• <code>/слигра шпион [локация]</code> — поиск шпиона\n"
-                        "• <code>/слигра викторина [тема]</code> — 5 вопросов с очками\n"
-                        "• <code>/слигра кроп</code> — угадай картинку из сейфа по кропу\n"
-                        "• <code>/слигра подсказка</code> · <code>/слигра дальше</code> · <code>/слигра стоп</code> · <code>/слигра топ</code>",
-                        auto_delete_sec=45.0,
+                        "<b>Чат-игры Славика (ведущий):</b>\n"
+                        "• <code>/слигра башня</code> — «Башня: Секты и Фиалки» (5–15+ игроков + Странники)\n"
+                        "• <code>/слигра шпион [локация]</code> — поиск шпиона с рассылкой ролей в ЛС\n"
+                        "• <code>/слигра данетки [тема]</code> — детективная загадка с доской улик\n"
+                        "• <code>/слигра викторина [тема]</code> — 5 вопросов с живым счётом и подиумом\n"
+                        "• <code>/слигра кроп</code> — угадай картинку по умному кропу\n"
+                        "• <code>/слигра шоу [тема]</code> — конструктор шоу (Бункер / ЧГК / карточки в ЛС)\n"
+                        "• Управление: <code>+</code> · <code>/слигра старт</code> · <code>/слигра площадь</code> · <code>/слигра лист</code> · <code>/слигра закрыть</code> · <code>/слигра закат</code> · <code>/слигра стоп</code> · <code>/слигра топ</code>",
+                        auto_delete_sec=60.0,
                     )
                     return True
-                await reply_html(f"Сейчас идёт игра <b>{esc_html(active['game_type'])}</b> (#{active['id']}). Отвечайте в чат или жмите <code>/слигра подсказка</code> / <code>/слигра стоп</code>.", auto_delete_sec=0.0)
+                summary_s = self.games.format_group_context_summary(active)
+                await reply_html(f"<b>Идёт игра #{active['id']}</b>\n{esc_html(summary_s)}", auto_delete_sec=0.0)
                 return True
-            topic = " ".join(args[1:]).strip()
             chat_row = await self.db.get_chat(chat_id) or {}
             aux_mdl = chat_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
             res = await self.games.start_game(
-                chat_id, sub, starter_id=sender_id, starter_name=sender_name, topic=topic, aux_model=aux_mdl,
+                chat_id,
+                sub,
+                starter_id=sender_id,
+                starter_name=sender_name,
+                starter_username=sender_un,
+                topic=rest,
+                aux_model=aux_mdl,
+                chat_title=str(chat_row.get("title") or ""),
             )
             if not res.get("ok"):
                 await reply_html(esc_html(res.get("message") or "Не удалось запустить игру."))

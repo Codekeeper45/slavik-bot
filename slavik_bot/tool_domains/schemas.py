@@ -663,17 +663,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_game",
-            "description": "КОГДА: чат-игры и авторские шоу со счётом (danetki/spy/quiz/crop_guess/custom_show): start, action (hint/next_crop/award/next_question/finish), status, leaderboard.",
+            "description": "КОГДА: ведущий чат-игр (clocktower «Башня», spy, danetki, quiz, crop_guess, custom_show): start, action, status, leaderboard. Для «Башни» читай read_skill('clocktower_snv').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "action", "status", "leaderboard"]},
-                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess", "custom_show"]},
+                    "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess", "custom_show", "clocktower"]},
                     "topic": {"type": "string"},
                     "players": {"type": "array", "items": {"type": "string"}},
-                    "move": {"type": "string", "enum": ["hint", "next_crop", "award", "next_question", "finish"]},
+                    "move": {"type": "string"},
                     "user": {"type": "string"},
+                    "target": {"type": "string"},
+                    "role": {"type": "string"},
                     "points": {"type": "integer"},
+                    "data": {"type": "object"},
                 },
                 "required": ["action"],
             },

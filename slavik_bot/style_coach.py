@@ -376,6 +376,17 @@ async def generate_style_coach_hint(
         }
 
 
+def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = False) -> bool:
+    """v10.8: Skip StyleCoach (4-6s) on trivial 1-2 word liveness pings or literal quote-echo commands."""
+    if has_media:
+        return False
+    norm = re.sub(r"\s+", " ", (trigger_text or "").strip().lower())
+    return bool(
+        re.fullmatch(r"(?:славик[,!]?\s+)?(?:ты\s+)?(?:тут|здесь|на месте|жив|живой|не спишь)\??!?", norm)
+        or re.search(r'(?:напиши|отправь|скажи)\s+(?:сообщение\s*)?[:\-]?\s*["«][^"»]{1,40}["»]', norm)
+    )
+
+
 def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
     """Format the hidden director's note for injection strictly at the very end of `volatile_tail`."""
     h = (hint or "").strip()
