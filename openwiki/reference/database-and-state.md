@@ -1,30 +1,35 @@
 ---
 type: "Справочник"
-title: "База данных SQLite, миграции и управление состоянием"
-description: "Уровень 4: полная модель данных slavik.db (50 таблиц и FTS5-индексов из db.py и memory_engine/schema.py), ER-диаграмма, механизм автомиграций MIGRATIONS, иерархия блокировок _vec_lock/_write_lock, политика очистки prune_old_records и хранение на диске."
+title: "База данных SQLite, миграции, бэкапы и синхронизация истории"
+description: "Уровень 4: модель данных slavik.db v10.3 (db.py, memory_engine/schema.py и таблицы StreamMoments), 70 миграций MIGRATIONS, иерархия _vec_lock/_write_lock, атомарные бэкапы export_chat_context (0600, to_thread) и history_sync.py."
 tags:
   - reference
   - database
   - sqlite
   - migrations
   - state-management
+  - history-sync
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
+    resource: repo://slavik_bot/history_sync.py
   - id: openwiki-source-6737f2fd205ac68413a78e92
     resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
+  - id: openwiki-source-dfd9270c3c67733eef9cdb15
+    resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
-# База данных SQLite, миграции и управление состоянием
+# База данных SQLite, миграции, бэкапы и синхронизация истории
 
 > **Аналогия:** вся долговременная память, настройки, квоты, медиа-индекс и телеметрия Slavik Bot живут в одном файле `data/slavik.db` в режиме `WAL` (Write-Ahead Logging) — как единый защищённый журнал-реестр с отдельным окошком для быстрых чтений и очередью с одним окном для записей (`_write_lock`). Рядом на диске лежат только тяжёлые файлы: бинарники Медиа-сейфа, сжатые JSONL-архивы событий, дневная повестка и рабочие каталоги Docker-песочницы.
 
@@ -71,9 +76,9 @@ erDiagram
 
 ---
 
-## Логические группы таблиц (`47` таблиц + `3` виртуальных индекса FTS5)
+## Логические группы таблиц (`db.py`, `memory_engine/schema.py`, `stream_moments.py`)
 
-Схема разделена на два файла: базовую схему `SCHEMA_SQL` (`slavik_bot/db.py:80-529`) и схему Памяти 3.0 / RefEngine `MEMORY3_DDL` (`slavik_bot/memory_engine/schema.py:12-331`):
+Схема разделена на базовую схему `SCHEMA_SQL` (`slavik_bot/db.py#L80-L647`), схему Памяти 3.0 / RefEngine `MEMORY3_DDL` (`slavik_bot/memory_engine/schema.py#L12-L331`) и таблицы нарезатора стримов `media_sources` / `media_transcripts` (`slavik_bot/stream_moments.py#L55-L85`, создаются и обновляются строго под `db._write_lock`):
 
 ### 1. Конфигурация, чаты и сообщения (`db.py`)
 | Таблица | Назначение |
@@ -102,6 +107,7 @@ erDiagram
 | `vec_index` + `vec_fts` (FTS5) | Гибридный индекс `HybridVectorMemory`: 768d `float16` BLOB-векторы (`gemini-embedding-2`) по `kind` (`msg`, `memory_item`, `vault`) с синхронным `vec_fts.rowid == vec_index.id` (`_sync_vec_fts_rowids`). |
 | `visual_entities`, `media_ocr_index`, `media_ocr_fts` (FTS5) | Реестр визуальных сущностей RefEngine 2.0 (`community_oc`/`public_canon`/`real_person`) и раздельный поиск по `caption_text` / `ocr_text` / `visual_desc`. |
 | `artifact_versions` | Версионирование графиков/файлов из `python_repl` с рецептом кода для точечных правок. |
+| `media_sources`, `media_transcripts` (`stream_moments.py`) | Каталог проиндексированных видео/стримов (`source_key`, `chat_id`, `status`) и 600-секундных STT-срезов с изоляцией по `chat_id` и записью под `db._write_lock`. |
 
 ### 4. Память 3.0, граф, федерация и приватность (`memory_engine/schema.py`)
 | Таблица | Назначение |
@@ -125,12 +131,20 @@ erDiagram
 
 ---
 
-## Автоматические миграции (`MIGRATIONS` в `db.py:531-600, 654-688`)
+## Автоматические миграции (`MIGRATIONS` в `db.py#L649-L722`, `#L775-L875`)
 
 Вместо внешнего Alembic используется лёгкий идемпотентный механизм при каждом запуске `Database.connect()`:
 1. `executescript(SCHEMA_SQL)` создаёт отсутствующие таблицы и индексы (`CREATE TABLE IF NOT EXISTS`).
-2. `_apply_migrations()` проходит по списку из **67 кортежей** `(table, column, ddl)`, проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`.
+2. `_apply_migrations()` проходит по списку из **70 кортежей** `(table, column, ddl)`, проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`.
 3. `_sync_vec_fts_rowids()` внутри `SAVEPOINT fts_sync` гарантирует 1-в-1 соответствие `vec_fts.rowid == vec_index.id` (и перестраивает FTS5 при расхождении счётчиков).
+
+## Синхронизация истории (`history_sync.py`) и приватные бэкапы (`export_chat_context`)
+
+1. **Пакетная дозагрузка без обрезки (`db.py#L971-L1105`, `history_sync.py#L128-L404`):**
+   - `save_message(..., prune: bool = True)` и пакетный `save_messages_batch(rows)` позволяют `sync_history_range()` и `ensure_history_coverage()` записывать исторические окна атомарно под `db._write_lock` **без обрезки старых строк** и без сетевых `await` внутри блокировки.
+   - `ensure_history_coverage()` держит общий монотонный дедлайн, корректно стартует старые окна с `until_ts = min(min_ts, need_until)`, дозагружает хвостовой провал после простоя бота (`tail_until = None` при синхронизации до `now`), останавливается по circuit-breaker на `FloodWaitError`, пробрасывает `owner_id` для ручных сообщений владельца и кэширует подтверждённо пустые «дыры» удалённых сообщений в `_EMPTY_HOLES_CACHE` (TTL 6ч).
+2. **Атомарный off-loop бэкап контекста (`db.py#L1482-L1545`):**
+   - `export_chat_context(chat_id)` выгружает сообщения/память чата в `data/backups/`, выполняя `json.dumps` + `gzip.compress`, создание директории `0o700` и атомарный `os.replace` временного файла с правами `0o600` (только владелец) целиком внутри одного `asyncio.to_thread()`, не блокируя event loop. Вызывается автоматически перед очисткой как из `/славик сброс`, так и из веб-панели (`POST /api/chats/{id}/reset`).
 
 ---
 
@@ -185,13 +199,13 @@ erDiagram
 ## Подтверждённые факты, наблюдения и рекомендации
 
 ### Подтверждённые факты
-- В `slavik.db` определено 47 обычных таблиц и 3 виртуальные таблицы FTS5 (`vec_fts`, `memory_fts_v3`, `media_ocr_fts`).
-- `Database._apply_migrations()` автоматически применяет 67 инкрементальных добавлений колонок и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
-- `Database.prune_old_records()` ограничивает рост 10 журнальных таблиц ежечасно.
-- 100% runtime-методов записи `Database` сериализуются через `self._write_lock` (без рекурсивного повторного входа), `adjust_user_bonus()` обновляет бонусы атомарным `INSERT ... ON CONFLICT DO UPDATE`, а `rotate_chat_auto_gallery()` и `delete_media_item()` удаляют записи `media_vault` и `vec_index`/`vec_fts` атомарно под `_vec_lock → _write_lock`.
+- В `slavik.db` определены базовые таблицы `SCHEMA_SQL`, таблицы Памяти 3.0 / RefEngine `MEMORY3_DDL` (вкл. 3 FTS5-индекса `vec_fts`, `memory_fts_v3`, `media_ocr_fts`) и таблицы `media_sources`/`media_transcripts` из `StreamMoments`.
+- `Database._apply_migrations()` автоматически применяет **70** инкрементальных добавлений колонок и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
+- `Database.prune_old_records()` ограничивает рост журнальных таблиц ежечасно, а `save_messages_batch()` в `history_sync.py` сохраняет исторические окна без обрезки старых строк.
+- 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 
 ### Наблюдения и техдолг
-- `slavik_bot/db.py` насчитывает **4 006 строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры и всю аналитику телеметрии v8.8–v9.0 (включая расширенный `get_local_messages_range` с `sender_id` и `allow_partial=True` для `chat_analytics` и Delta Backfill).
+- `slavik_bot/db.py` насчитывает **`5 310` строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии (включая `get_local_messages_range` на `#L1135`).
 
 ### Рекомендации
 - При добавлении нового поля в таблицу `chats` всегда проверять 4 точки синхронизации: `SCHEMA_SQL`, `MIGRATIONS`, `Database.update_chat().allowed` и `ChatUpdateReq` в `web_panel.py`.

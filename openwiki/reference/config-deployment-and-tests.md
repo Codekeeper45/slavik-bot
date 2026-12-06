@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Конфигурация, деплой, CLI-утилиты и тестовая база"
-description: "Уровень 4: переменные окружения Settings (без секретов), карта директорий (вкл. slavik_bot/shadow_bench/ и benchmarks/cases/), слои Docker-образов песочницы, CLI-скрипты (вкл. run_shadow_bench.py и run_omni_polygon.py), тестовая база с жёсткими контрактами и словарь терминов Slavik Bot."
+description: "Уровень 4: переменные окружения Settings (без секретов), карта директорий v10.3 (52 тула, 229 кейсов Shadow Bench, 51 тестовый файл), Конституция 10 статей в AGENTS.md, Docker-слои, CLI-скрипты и словарь терминов."
 tags:
   - reference
   - config
@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T15:16:21.767Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -41,6 +41,8 @@ sources:
     resource: repo://slavik_bot/shadow_bench/suite.py
   - id: openwiki-source-df076c588ed1528ddb543772
     resource: repo://tests/test_audit_fixes.py
+  - id: openwiki-source-ae35fbdae414f2af7a5fbb0b
+    resource: repo://tests/test_v103_review_hardening.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
   - id: openwiki-source-91ef6cbe0f5e5febb9d6c118
@@ -51,7 +53,7 @@ sources:
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -100,14 +102,14 @@ generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
 
 | Директория / файл | Назначение |
 | :--- | :--- |
-| `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`), LLM/голос (`llm.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), инструменты и песочница (`tools.py`, `tool_domains/{schemas,analytics,memory_agency}.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py`), визуал (`ref_engine.py`, `art_pipeline.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py`), квоты (`quotas.py`), отправка (`burst_sender.py`, `typos.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость, честный скоринг и полигоны (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/{branch,mocks,suite,runner,job_manager}.py`, `diagnostics.py`, `time_parser.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
-| `benchmarks/cases/` | Расширяемый JSON-каталог **154 кейсов** Shadow Branch бенчмарка (`tier_a_regressions.json`: 16, `field_trials_golden.json`: 58 реальных полевых испытаний Tier F, `tier_b_transfer.json`: 10, `tier_c_frontier.json`: 28 новых, `implicit_tools.json`: 42 по 11 группам инструментов · 100% покрытие всех 45/45 тулов). |
-| `skills/` | **19 Markdown-рецептов** (9 встроенных + 10 специализированных/одобренных); монтируется в Docker-песочницу как `/skills:ro`. |
+| `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`, `context_enrichment.py`, `history_sync.py`), LLM/голос/стиль (`llm.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), 52 инструмента и песочница (`tools.py`, `tool_domains/*` включая `chat_info.py`, `stream_moments.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `link_digest.py`, `pinterest.py`, `video_meme.py`), визуал (`ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py`), квоты (`quotas.py`), отправка (`burst_sender.py`, `typos.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость и полигоны (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
+| `benchmarks/cases/` | Расширяемый JSON-каталог **229 кейсов** Shadow Bench (`tier_a_regressions.json` + `review_regressions_2026_12.json`: 74, `field_trials_golden.json`: 58, `tier_b_transfer.json`: 10, `tier_c_frontier.json`: 28, `implicit_tools.json`: 43 включая `imp_43_chat_info_members_and_groups`, `omni_gauntlet_v2.json`: 16 · 100% покрытие всех **52/52** тулов). |
+| `skills/` | **20 Markdown-рецептов** (включая `stream_moments.md`, `art_and_references.md`, `memes_and_collages.md`); монтируется в Docker-песочницу как `/skills:ro` и читается напрямую через `read_skill`. |
 | `sandbox_image/` | 3 Dockerfile для многослойного образа `slavik-sandbox:v5` + единый скрипт сборки `scripts/build_sandbox.sh`. |
-| `scripts/` | 7 активных утилит оператора (авторизация Telegram, экзамен, Shadow-бенчмарк `run_shadow_bench.py`, Полигон AI Lab `run_omni_polygon.py`, ИИ-оценщик, офлайн-анализ поведения, единая сборка песочницы `build_sandbox.sh`) + `scripts/archive/` для исторических скриптов. |
-| `tests/` | **37 тестовых файлов `test_*.py`** (+ 4 скрипта живых прогонов), включая `test_v93_shadow_bench.py`. |
+| `scripts/` | 7 активных утилит оператора (`auth_telegram.py`, `run_slavik_exam.py`, `run_shadow_bench.py`, `run_omni_polygon.py`, `ai_review_cli.py`, `analyze_behavior.py`, `build_sandbox.sh`) + `scripts/archive/`. |
+| `tests/` | **51 тестовый файл `test_*.py`** (249 офлайн-тестов + 4 live-пропуска), включая `test_v100_review_regression_bench.py`, `test_v101_technical_fixes.py`, `test_v102_albums_memory_topics.py`, `test_v103_review_hardening.py`. |
 | `PRODUCT.md`, `DESIGN.md` | Спецификация продукта и дизайн-система **Slavik Minimalist Control Surface** (Light Paper / Dark Graphite). |
-| `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и **Конституция разработки Slavik Bot** (`AGENTS.md:18-38`: 6 законов против туннельных костылей и правила поддержки OpenWiki). |
+| `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и **Конституция разработки Slavik Bot** (`AGENTS.md#L18-L41`: 10 статей Конституции + 6 правил операционного регламента + правила поддержки OpenWiki). |
 | `data/` *(не в git)* | Runtime-данные: `slavik.db`, сессия Telethon, `data/logs/slavik_events.jsonl*`, `data/media_vault/`, `data/daily_life/`, `data/sandbox/`. |
 
 ---
@@ -133,7 +135,7 @@ flowchart LR
 | `scripts/auth_telegram.py` | Первичная интерактивная авторизация юзербота Telethon и создание файла сессии `data/slavik.session` (`python3 scripts/auth_telegram.py`). |
 | `scripts/run_slavik_exam.py` | Запуск «Экзамена Славика» (`deterministic` или `--live`, опционально `--save` в `eval_runs` и `--json`). |
 | `scripts/run_omni_polygon.py` | CLI 24-кейсового Полигона AI Lab (`chat_id = -1001000001526`): `list [--tier A\|B\|C] [--json]`, `export-prompts`, `record-verdict --file verdict.json [--no-snapshot]` для записи оценок ИИ-Экзаменатора в `eval_runs` (`mode="polygon"`). |
-| `scripts/run_shadow_bench.py` | CLI 154-кейсового **Shadow Branch Benchmark Engine** (тихий прогон в 9 реальных чатах без следов в проде): `list`, `run --suite smoke\|regressions\|field\|implicit\|frontier\|full --media-mode mock\|real --replay-mode case\|both\|at_msg_id\|at_tip --save`, `diff --run <id>`, `branches`, `cleanup`, `promote-trace --trace-id <id>`, `overlay-examiner --run-id <id> --file ...`. |
+| `scripts/run_shadow_bench.py` | CLI 229-кейсового **Shadow Branch Benchmark Engine** (тихий прогон без следов в проде): `list`, `run --suite smoke\|regressions\|field\|implicit\|frontier\|gauntlet\|full --media-mode mock\|real --replay-mode case\|both\|at_msg_id\|at_tip --save`, `diff --run <id>`, `branches`, `cleanup`, `promote-trace --trace-id <id>`, `overlay-examiner --run-id <id> --file ...`. |
 | `scripts/ai_review_cli.py` | Замкнутый цикл ИИ-Оценщика Antigravity: `status`, `pack [--format md|json]`, `submit --file review.json`, `snapshot --note ...`. |
 | `scripts/analyze_behavior.py` | Офлайн-отчёт по поведению Славика из `slavik.db` + `slavik_events.jsonl` (вкл. `.gz`): `--hours 24`, `--chat-id ...` или разбор одного `--turn-id ...`. |
 | `scripts/build_sandbox.sh` | Воспроизводимая однокомандная сборка всех слоёв Docker-образа `slavik-sandbox:v5` (есть режим `--dry-run`). |
@@ -143,12 +145,12 @@ flowchart LR
 
 ## Тестовая база и жёсткие архитектурные контракты (`tests/`)
 
-В `tests/` собраны **36 файлов `test_*.py`** (+ 4 скрипта живых прогонов), покрывающих эволюцию бота от v2 до v9.2: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_federation_and_window.py`, `test_v60_graph_dense.py`), Панель v2 (`test_v55_panel_v2.py`, `test_v70_ui_decision_tiers.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_video_vision_and_container_env.py`), Fish Audio (`test_v81_fish_s21_pro_free.py`), наблюдаемость v8.8 (`test_v87_observability_and_feedback.py`, `test_v88_metrics_exams_and_reviewer.py`), регрессионный пакет P1-фиксов (`test_v89_openwiki_p1_fixes.py`: 18+ `MediaEgressGate`, изоляция кэша `:nsfw=1`, `_validate_safe_regex`, конкурентные записи под `_write_lock` и CSRF `/api/*`) и комплексный пакет v9.0–v9.2 (`test_v90_root_cause_upgrades.py`: честная наблюдаемость, кэш-калибровка `token_burn` и освобождение async-артов от `heavy_tools_short_reply`, прямой STT + circuit breaker, SLA памяти `<50ms`, дедуп/`merge`/`resolve_loop`, `chat_analytics`, SQLite-first + Delta Backfill, `media_id` в `chat_inspect_image`, компактные 45 схем, Examiner-First 5-столповый скоринг, `inspect_codebase_architecture`, 24 кейса Полигона AI Lab и `record_polygon_verdict`).
+В `tests/` собраны **51 файл `test_*.py`**, покрывающих эволюцию бота от v2 до v10.3: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_*`), Панель v2 (`test_v55_panel_v2.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_*`), Fish Audio (`test_v81_*`), наблюдаемость (`test_v87_*`, `test_v88_*`), P1-харднинг (`test_v89_openwiki_p1_fixes.py`), v9.0–v9.6 (`test_v90_*`, `test_v91_reset_confirmation.py`, `test_v92_history_coverage.py`, `test_v93_shadow_bench.py`, `test_v94_stream_moments.py`, `test_v96_speed_primitives_and_gauntlet.py`) и декабрьские пакеты (`test_v97_*`..`test_v102_*` и **`test_v103_review_hardening.py`** на реальной SQLite `Database`).
 
 ### Особые тесты-стражи, о которых важно знать перед правками
-1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`lines 30-140`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет, что **каждый** вызов `self.<method>()` и каждый межмодульный вызов по 18 главным атрибутам (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`) существует и совпадает по сигнатуре.
-2. **`tests/test_v78_perf_and_timeouts.py::test_v78_raised_timeouts_and_config_defaults`:** проверяет числовые таймауты песочницы и хода, а также делает буквальную проверку исходного кода `SlavikUserbot._generate_and_send_reply` через `inspect.getsource()`.
-3. **Запуск офлайн-набора:** `.venv/bin/python -m pytest -o asyncio_mode=auto tests/ ...` — **160+ офлайн-тестов** (включая `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py` и `test_v93_shadow_bench.py` с проверкой 154 кейсов, 45/45 тулов, герметичности веток, Time-Travel, DB State Diff, 24ч GC, моков, Матрицы регрессий, `check_image_safety` 429→`gpt-6.1-terra` и изоляции квот) + **16/16** детерминированных кейсов «Экзамена Славика» проходят на 100%.
+1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`#L69-L145`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов) и межмодульные вызовы по **20 атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
+2. **`tests/test_v78_perf_and_timeouts.py::test_v78_raised_timeouts_and_config_defaults`:** проверяет числовые таймауты песочницы и хода, а также исходный код `SlavikUserbot._generate_and_send_reply` через `inspect.getsource()`.
+3. **Запуск офлайн-набора:** `PYTHONPATH=. .venv/bin/python -m pytest -q tests/` — **249 passed, 4 skipped** (только 4 live-теста, требующие ключи/прод-БД) + **20/20** детерминированных кейсов «Экзамена Славика» (`slavik_bot/benchmark_suite.py`).
 
 ---
 
@@ -174,7 +176,9 @@ flowchart LR
 | **Skills Forge** | Система черновиков `skill_drafts`, превращающая сложные успешные Python-решения в одобряемые владельцем рецепты `skills/*.md`. |
 | **Slavik Index, Runtime Index и Watermark** | Композитный индекс (`overall_index`, с v9.2 — `50/50` сплав рантайма и ИИ-Экзаменатора), чистый рантайм-балл 6 подсистем (`runtime_index`) и отметка `to_trace_id` последнего ревью ИИ-Экзаменатора (Antigravity). |
 | **Полигон AI Lab (`omni_polygon.py`)** | 24-кейсовый живой испытательный стенд (10 Tier A прямых исторических регрессий, 7 Tier B ловушек-аналогов, 7 Tier C новых сложных задач), который прогоняется в тестовом чате AI Lab и оценивается главным ИИ-Экзаменатором без штрафов за сарказм и характер. |
-| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять 154 задачи (16 регрессий, 58 полевых Golden-испытаний, 10 аналогов, 28 новых и 42 косвенных тула по 11 группам) в тихом режиме в 9 реальных чатах (`at_msg_id` / `at_tip`), ловить `PASS→FAIL` регрессии и оставлять 0 следов в реальной памяти и Telegram. |
+| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять **229 задач** (74 регрессии, 58 полевых Golden-испытаний, 10 аналогов, 28 новых, 43 косвенных тула по 11 группам, 16 Omni-Gauntlet v2 · 100% покрытие **52/52** тулов) в тихом режиме без следов в реальной памяти и Telegram. |
+| **StreamMoments (`stream_moments.py`)** | Хостовый индексатор и нарезатор моментов из длинных видео/стримов (`yt-dlp` + `ffmpeg` + 600с STT-срезы) с SSRF-защитой, изоляцией `chat_id` и 1.5 ГБ LRU-кэшем. |
+| **TurnAlbum (`album_batch.py`)** | Координатор, объединяющий до 6 фоновых артов и веб-картинок одного хода в единый нативный Telegram-альбом с защитой от гонки double-send. |
 | **«Скорострел» и `strict_hard_limits`** | Анти-флуд ограничение параллельных запросов от одного участника (`2` / `4` для Owner) и жёсткий режим чата без VIP-множителей с учётом сообщений владельца в бюджете чата. |
 
 ---
@@ -194,8 +198,8 @@ flowchart LR
 ### Подтверждённые факты
 - Все секретные значения конфигурируются исключительно через `.env` и не вшиты в `config.py`.
 - `sandbox_image/Dockerfile.v5` запускает контейнер под непривилегированным пользователем `sandbox` (`uid 10001`), а `scripts/build_sandbox.sh` обеспечивает единую воспроизводимую сборку всех 3 слоёв.
-- `scripts/bootstrap_v50_portraits.py` архивирован в `scripts/archive/bootstrap_v50_portraits.py`, а в `AGENTS.md` зафиксирована Конституция разработки (6 законов против туннельных костылей).
-- В `tests/` собраны 36 файлов `test_*.py` (+ 4 скрипта прогонов), включая статический AST-валидатор `test_h1_static_ast_signatures`, `test_v89_openwiki_p1_fixes.py` и `test_v90_root_cause_upgrades.py`.
+- `scripts/bootstrap_v50_portraits.py` архивирован в `scripts/archive/bootstrap_v50_portraits.py`, а в `AGENTS.md#L18-L41` зафиксированы 10 статей Конституции Славика и 6 правил операционного регламента.
+- В `tests/` собраны **51 файл `test_*.py`**, включая статический AST-валидатор `test_h1_static_ast_signatures` (20 атрибутов), `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py`, `test_v93_shadow_bench.py` и `test_v103_review_hardening.py`.
 
 ### Наблюдения и техдолг
 - `sandbox_image/` сохраняет историческое деление на 3 Dockerfile (`Dockerfile`, `Dockerfile.extend`, `Dockerfile.v5`), но порядок сборки теперь жёстко закреплён в `scripts/build_sandbox.sh`.

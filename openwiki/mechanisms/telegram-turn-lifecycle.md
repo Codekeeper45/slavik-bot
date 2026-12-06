@@ -1,11 +1,18 @@
 ---
 type: "Механизм"
-title: "Жизненный цикл хода Telegram и Speed Engine v9.6"
-description: "Сквозной путь сообщения в Slavik Bot v9.6: триггеры, lock-free RO WAL System 1, PromptAssembler, адаптивный reasoning_effort + KV-cache affinity, тул-луп без урезания бюджетов, zero-wait overlap typing, idle-gated Sleep Cycle и 6-фазная телеметрия хода."
-tags: [telegram, turn-lifecycle, speed-engine, prompt-cache, tool-loop, anti-ban, harness, v9-6]
+title: "Жизненный цикл хода в Telegram, контекст и антибан-доставка"
+description: "Уровень 3: сквозной путь сообщения в Slavik Bot v10.3 — триггеры, закрытие 4 обходов игнор-листа, ContextEnrichmentEngine, метка Owner (с аккаунта Славика), адаптивный reasoning_effort, тул-луп без урезания бюджетов, честный [SILENT], нативные tg://user?id= упоминания и антибан-доставка."
+tags:
+  - telegram
+  - turn-lifecycle
+  - speed-engine
+  - prompt-cache
+  - tool-loop
+  - anti-ban
+  - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T18:57:47.960Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -23,16 +30,16 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-03T18:57:47.960Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
-# Жизненный цикл хода Telegram и Speed Engine v9.6
+# Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
-> **Аналогия:** живой разговор за большим столом, который в **v9.6** перевели на гоночный пит-стоп без потери качества: чтение памяти идёт по отдельному lock-free каналу (не ждёт записей), лёгкие реплики не тратят лишнее время на глубокое «размышление», контейнер песочницы уже прогрет в фоне, сон памяти ждёт паузы в чатах, а печать ответа не делает повторную задержку «печатает...», если бот уже думал дольше 0.8с.
+> **Аналогия:** живой разговор за большим столом на гоночном пит-стопе: чтение памяти идёт по lock-free RO каналу, лёгкие реплики не тратят лишнее время на глубокое «размышление», песочница уже прогрета в фоне, сон памяти ждёт паузы в чатах, а печать ответа не делает лишний сон «печатает...», если бот уже думал дольше 0.8с. При этом в `v10.3` закрыты все обходы игнор-листа, налажено различение ручных сообщений Owner с аккаунта бота и добавлены нативные Telegram-упоминания людей без `@username`.
 
 ---
 
-## Сквозная диаграмма одного хода (`v9.6 Speed Engine`)
+## Сквозная диаграмма одного хода (`v10.3`)
 
 ```mermaid
 sequenceDiagram
@@ -44,59 +51,65 @@ sequenceDiagram
     participant ASM as PromptAssembler
     participant LLM as LLMClient (Adaptive Effort + KV-Cache)
     participant TOOL as ToolExecutor + WarmPool
-    participant SEND as AntiBanSender (Per-Chat Lock + Overlap Typing)
+    participant SEND as AntiBanSender (HTML + tg://user?id=)
     participant OBS as 6-Phase Waterfall + Diagnostics
 
-    TG->>BOT: Входящее сообщение / альбом
-    BOT->>BOT: Игнор-лист → SQLite + vec_index → _classify_trigger()
+    TG->>BOT: Входящее сообщение / альбом / удаление
+    BOT->>BOT: Игнор-лист (ЛС, группы, команды, реплаи) → SQLite + ContextEnrichment → _classify_trigger()
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
     BOT->>MEM: resolve_sliding_window() + lock-free RO recall_system1() [recall_ms]
-    BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, volatile_tail)
+    BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=600s (лимиты не сжимаются!)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
         opt Есть tool_calls
             BOT->>TOOL: ro_sem=Semaphore(6) parallel / mutating seq + WarmPool O(1) swap [tools_ms, sandbox_boot_ms]
         end
     end
-    BOT->>BOT: Grounding retry + [SILENT] + 4-слойная валидация #msg_id
-    BOT->>SEND: send_burst(..., already_typed_ms=gen_ms) [sender_pacing_ms]
+    BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity
+    BOT->>SEND: send_burst(..., already_typed_ms=gen_ms, HTML + tg://user?id=) [sender_pacing_ms]
     BOT->>OBS: evaluate_turn_anomalies() + save_turn_trace(phases_json)
     Note over BOT: _idle_sleep_scheduler() запускает Daily Sleep Cycle только при 0 активных ходов ≥90с
 ```
 
 ---
 
-## Speed Engine v9.6: 6 механизмов ускорения без сжатия лимитов ИИ
+## Speed Engine и ключевые механизмы жизненного цикла (`v10.3`)
 
-1. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` (`?mode=ro`, `PRAGMA query_only=ON`) и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (под конкурентной записью `recall_system1` укладывается в `p95 < 10мс` в тестах). Дополнительно включён stale-while-revalidate refresh для null-maxima и ранжирование фактов спикера по релевантности к запросу.
-2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py:68-120, 880-915`):**
-   - При настройке `reasoning_effort="auto"` функция `choose_adaptive_reasoning_effort()` направляет короткие разговорные реплики без инструментов на `none`/`low` (живые прод-ходы `2.3–4.9с`), а сложные, кодовые и многошаговые раунды — на `medium` (явные ручные overrides уважаются).
-   - Для OpenAI-совместимых CliProxy-моделей (`gpt-6.1-terra` и др.) добавлены `prompt_cache_key`, `user` и `x-session-id` с безопасным 400-retry, который автоматически снимает неподдерживаемые поля.
-   - Decision-1 при HTTP 429 на OpenCode Go автоматически падает на быстрый CliProxy (`gpt-6-luna` / `gpt-6.1-terra`, `reasoning_effort="none"`).
-3. **Предпрогрев `SandboxWarmPool` при старте (`tg_client.py:389`):** сразу в `_on_authorized()` стартует `self.sandbox.start_warm_pool(1)`, держащий 1 готовый standby-контейнер Docker с фоновым пре-импортом `numpy/pandas/matplotlib/PIL`.
-4. **Idle-Gated Daily Sleep Cycle (`tg_client.py:437-475`):** тяжёлый ночной цикл консолидации памяти вынесен из горячего пути `_generate_and_send_reply` в фоновый `_idle_sleep_scheduler()`, который запускается строго когда `0` активных ходов длится `>= 90с` (и полностью отключён в Shadow Bench).
-5. **Zero-Wait Overlap Typing и Per-Chat Lock (`burst_sender.py:667-686, 812-905`):** `AntiBanSender` переведён на per-chat сериализацию `_chat_lock(chat_id)` (при лёгком глобальном лимитере `14 сообщ./мин` и `1.5с` межчатового зазора) и принимает `already_typed_ms`: если генерация уже шла `>= 800мс`, искусственный сон «печатает...» на первом пузыре пропускается.
-6. **6-фазная инструментация хода (`phases_json`):** на каждом ходе замеряются и сохраняются в `turn_traces.phases_json` 6 фаз: `pre_turn_db_ms`, `recall_ms`, `llm_ms`, `tools_ms`, `sandbox_boot_ms`, `sender_pacing_ms` и итоговый `effort`.
+1. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
+2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py#L108-L165`, `#L935-L968`):** `choose_adaptive_reasoning_effort()` при `reasoning_effort="auto"` направляет короткие разговорные реплики на `none`/`low`, а сложные и кодовые шаги — на `medium`; для CliProxy передаётся `prompt_cache_key` с безопасным 400-retry.
+3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L422-L426`) и Idle-Gated Sleep Cycle (`tg_client.py#L493-L530`):** при авторизации запускается standby-контейнер песочницы, а ночная консолидация памяти выполняется фоновым планировщиком только когда 0 активных ходов длится ≥90с.
+4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
+5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Owner с аккаунта Славика, помечаются как `Owner (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Owner`.
+6. **Zero-Wait Overlap Typing и 6-фазная телеметрия (`phases_json`):** `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует `pre_turn_db_ms`, `recall_ms`, `llm_ms`, `tools_ms`, `sandbox_boot_ms` и `sender_pacing_ms`.
 
 ---
 
-## Этапы жизненного цикла (инварианты и контракты)
+## Этапы жизненного цикла и инварианты `v10.3`
 
-1. **Приём и триггеры (`tg_client.py`, `commands.py`):** фильтр `ignored_users` (кроме Owner), индексация текста/медиа в SQLite + `HybridVectorMemory`, перехват `/сл...` в `CommandHandler`, классификация `direct` / `spontaneous` / `context_ai` (Decision-1).
-2. **Квоты и сборка кэш-стабильного промпта (`quotas.py`, `prompt_assembler.py`):** `_user_inflight` → `QuotaManager` → `_chat_lock(chat_id)` → `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно `50..66` (`stride=16`) в начале и выносит всё изменчивое в `volatile_tail`.
-3. **Агентный цикл и Runtime Harness (`tg_client.py:3100-3460`, `harness.py`):**
-   - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 600.0`**, `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), внешний таймаут `base_to = 420.0 if item["fn"] == "python_repl" else 150.0`.
-   - `_CALL_SCRATCH` (`ContextVar`), `TurnLedger` (`prompt_shown_refs`), `BeforeToolRegistry` (`read_before_write_memory_hook`), неразрушающее сжатие `res#N` (`keep_tail = max(6, last_round_tools)`, порог `36k`).
-   - **Grounding retry (`_detect_ungrounded_claim`):** в **v9.6** расширен детекцией пустых словесных обещаний отправить скрипт/файл или запустить игру/опрос без реального вызова инструмента.
-4. **Пост-обработка, `#msg_id` и доставка (`burst_sender.py`, `typos.py`):** `[SILENT]` только для автономных ходов, защита от дублей подписей и пустых бэктиков, 4-слойная проверка `#msg_id` (удалённые ID вычищаются из БД и становятся обычным текстом), HTML-рендер с `<blockquote expandable>`, нативные цитаты UTF-16, опциональные ~7% опечатки (`clean_text` в БД) и `PartialSendError`.
+1. **Приём, игнор-лист и триггеры (`tg_client.py#L1945-L2120`, `commands.py#L890-L950`):**
+   - Проверка `is_user_ignored` выполняется **выше** `if is_dm:` в `_classify_trigger`, а также блокирует команды в `commands.try_handle`, корреляцию follow-up, триггеры удаления, некэшированный `reply_to_message` и вырезает инлайн `[reply #id]`/`[quote #id: ...]` на сообщения из ЧС (владелец никогда не блокируется).
+   - Классификация: `direct` (ЛС / реплай / `@mention` / обращение по имени), `spontaneous` (случайный шанс) или `context_ai` (Decision-1).
+2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L394`):**
+   - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров.
+   - Инструмент `style_consult` автоматически скрывается из `turn_tools`, когда глобальная настройка `style_coach_enabled` выключена.
+3. **Агентный цикл и Runtime Harness (`tg_client.py#L4045-L4400`, `harness.py`):**
+   - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 600.0`**, `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), таймаут `420.0` для `python_repl` и `150.0` для остальных.
+   - `TurnLedger`, `BeforeToolRegistry`, неразрушающее сжатие `res#N` и grounding retry (`_detect_ungrounded_claim`).
+4. **Пост-обработка, `[SILENT]`, целостность текста, `#msg_id` и нативный HTML (`tg_client.py#L4612-L4860`, `burst_sender.py#L415-L545`):**
+   - `[SILENT]` opt-out (`_is_silent_opt_out`, `_silent_twice`) проверяет `ToolExecutor.is_read_only_call` по записям `TurnLedger`: не подавляет отчёт после мутирующих тулов, корректно исполняет инлайн-реакции `[react:]` из `res_fix` и пропускает фоновую рефлексию `maybe_reflect_episode` при двойном `[SILENT]`.
+   - `_text_integrity_issue()` (`tg_client.py#L1322-L1375`) отлавливает CJK/не-русскую кириллическую порчу токенов, но допускает осознанный перевод/ответ на казахском, японском, китайском или корейском, когда об этом просил собеседник.
+   - 4-слойная проверка `#msg_id` (`extract_candidate_msg_ids`): несуществующие/удалённые ID вычищаются из БД и рендерятся обычным текстом.
+   - **Нативные упоминания `tg://user?id=` (`burst_sender.py#L415-L530`):** `[Имя](tg://user?id=123456)` преобразуется в `<a href="tg://user?id=123456">Имя</a>` и **сохраняется даже в строгих чатах с `allow_tg_links=False`** (Telethon компилирует их в `InputMessageEntityMentionName`, а не URL), тогда как `t.me`/`tg://join` ссылки по-прежнему вырезаются. В `send_album_safe()` (`burst_sender.py#L1087`) подписи усекаются до 1024 символов уже после HTML-экранирования.
 
 > [!WARNING]
-> В `tests/test_v78_perf_and_timeouts.py` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `base_to = 420.0 if item["fn"] == "python_repl" else 150.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и кросс-модульные сигнатуры.
+> В `tests/test_v78_perf_and_timeouts.py` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `base_to = 420.0 if item["fn"] == "python_repl" else 150.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и 20 кросс-модульных атрибутов.
 
 ---
 
 ## Связанные страницы
-- [Агентные инструменты (50), батчинг, SandboxWarmPool и навыки](./tools-sandbox-and-skills.md)
-- [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (170) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
+- [Агентные инструменты (52), батчинг, StreamMoments и песочница](./tools-sandbox-and-skills.md)
+- [LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур](./llm-models-and-voice.md)
+- [Квоты, тарифные планы, управление активностью и защита от флуда](./quotas-and-antiabuse.md)
+- [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
 - [Технический долг, архитектурные риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md)

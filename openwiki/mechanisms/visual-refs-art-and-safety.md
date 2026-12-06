@@ -1,9 +1,11 @@
 ---
 type: "Механизм"
-title: "Визуальный контур: RefEngine, арты, стикеры и безопасность медиа"
-description: "Как RefEngine 2.0 ищет и пиксельно проверяет референсы без ловушек подписей, как ArtPipeline и StickerPackManager генерируют арты и стикерпаки с Visual QA, и как MediaEgressGate обеспечивает fail-closed фильтрацию медиа."
+title: "Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа"
+description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline с мульти-арт альбомами TurnAlbum, честным no_refs и Visual QA без локальной NSFW-цензуры (Ст. 6 Конституции), StickerPackManager и MediaEgressGate (включая send_album песочницы)."
 tags:
   - art-pipeline
+  - turn-album
+  - visual-qa
   - ref-engine
   - stickers
   - media-safety
@@ -11,8 +13,10 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
+  - id: openwiki-source-fae10794006dd716e2af122e
+    resource: repo://slavik_bot/album_batch.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
   - id: openwiki-source-483f588e5f424fc9865733e2
@@ -27,12 +31,14 @@ sources:
     resource: repo://slavik_bot/ref_engine.py
   - id: openwiki-source-b9ae03d0840402737f21af94
     resource: repo://slavik_bot/sticker_pack.py
-  - id: openwiki-source-d2fee580b7705edc07a28094
-    resource: repo://slavik_bot/tools.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+  - id: openwiki-source-df37e768100836f89312588f
+    resource: repo://slavik_bot/tool_domains/batch_helpers.py
+  - id: openwiki-source-2634c28d2e6587b408b02aaa
+    resource: repo://slavik_bot/tool_domains/dispatch.py
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
-# Визуальный контур: RefEngine, арты, стикеры и безопасность медиа
+# Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
 
 > **Аналогия:** представь художественную студию с тремя строгими сотрудниками. **Реквизитор (`RefEngine`)** не верит подписям на коробках — он раскладывает до 20 кандидатов на одном контактном листе, смотрит на реальные пиксели и отбрасывает «ловушки подписей», когда текст есть только в комментарии, а не на самой картинке. **Художник и редактор (`ArtPipeline`)** собирает аватарки, референсы и режиссёрский промпт (Prompt Master), рисует в фоне, прогоняет работу через художественный контроль (Visual QA + 1 авторемонт), вырезает стикеры 512×512 с белой обводкой и заливает их в официальный пак через `@Stickers`. А на выходе стоит **неподкупный вахтёр (`MediaEgressGate`)**: если фильтр недоступен или кадр видео не декодировался — дверь остаётся наглухо закрытой (`fail-closed`).
 
@@ -62,17 +68,15 @@ sequenceDiagram
         LLM-->>REF: EXACT_MATCH | CAPTION_ONLY_TRAP | WRONG_CHARACTER | FANART
         REF-->>TOOL: Верифицированные media_id / файлы (+ discovered_vault_ids)
     end
-    TOOL->>Q: check_and_consume('art') (кулдаун + суточный лимит)
+    TOOL->>Q: check_and_consume('art', skip_cooldown для батча в 1 ходе)
     Q-->>TOOL: allowed=True
-    TOOL->>ART: Постановка фоновой задачи ArtJob (status='queued')
-    ART->>LLM: run_prompt_master() + сбор аватарок/рефов (с EXPLICIT REFERENCE USAGE DIRECTIVES)
-    ART->>LLM: generate_image(prompt, ref_images, allow_nsfw)
+    TOOL->>ART: Постановка фоновой задачи ArtJob + резерв слота в TurnAlbum (до 6 за ход)
+    ART->>LLM: run_prompt_master() + сбор аватарок/рефов (при no_refs=False)
+    ART->>LLM: generate_image(prompt, ref_images) — фильтр самой модели (Ст. 6)
     LLM-->>ART: img_bytes, mime
     opt visual_qa_enabled == '1'
-        ART->>LLM: visual_qa_check() → при браке status='qa_repair' + 1 повтор
+        ART->>LLM: visual_qa_check() (качество/рефы без локального NSFW) → при браке 1 qa_repair
     end
-    ART->>GATE: check_bytes(allow_nsfw=..., SFW или 18+ красные линии + изоляция :nsfw=1)
-    GATE-->>ART: safe=True (иначе ValueError → безопасное объяснение)
     opt as_sticker=True
         ART->>ART: convert_image_to_sticker_webp() (512x512 RGBA + die-cut обводка)
         opt allow_nsfw=False
@@ -80,7 +84,7 @@ sequenceDiagram
             PACK-->>ART: InputDocument из официального пака
         end
     end
-    ART->>SEND: send_file_safe() + архив в чат-галерею + трейс trigger_kind='art_bg' + bot_version
+    ART->>SEND: TurnAlbum.fulfil() → единый альбом / send_file_safe() + trigger_kind='art_bg' + bot_version
 ```
 
 ---
@@ -97,9 +101,9 @@ sequenceDiagram
    - `WRONG_CHARACTER`, `WRONG_TEXT`, `FANART_OR_GENDERBEND`, `NOT_FOUND`.
 4. **Честный контракт `strict` vs `creative` (`verify_and_select_refs`):** в режиме `strict` при отсутствии точного пиксельного совпадения движок **не подменяет** референс случайным «похожим» фото, а честно возвращает отказ и список пойманных ловушек.
 5. **Автопоиск и кэш стикерпаков чата (`discover_chat_sticker_packs`, `download_sticker_pack_cached`):** находит стикерпаки из сообщений и ссылок чата, скачивает с атомарной записью `_atomic_write_in_dir` (через `O_NOFOLLOW`) и держит ограниченный LRU-кэш до `40` паков (`_prune_sticker_cache`).
-6. **Умная интеграция с `ToolExecutor` в v9.0 (`tools.py:6747-6910`, `2534-2610`):**
-   - `find_chat_references` делает read-only pre-flight проверку `peek_art_remaining()` (если арт-квота на нуле — сразу вставляет предупреждение) и регистрирует найденные сейф-ID в `ToolContext.discovered_vault_ids`.
-   - `chat_inspect_image` поддерживает явный параметр **`media_id`** (и автоматически распознаёт ID из `media_vault`, если модель по привычке передала его в `message_id`), а инструкцию детального аудита осей/легенд подмешивает **только** для графиков и диаграмм (не загромождая разбор обычных фото и скриншотов).
+6. **Умная интеграция с `ToolExecutor` (`tool_domains/dispatch.py#L567-L855`, `#L1402`):**
+   - `find_chat_references` делает read-only pre-flight проверку `peek_art_remaining()` и регистрирует найденные сейф-ID в `ToolContext.discovered_vault_ids`.
+   - `chat_inspect_image` поддерживает явные `media_id` / `media_ids` и `message_ids` (до 6 изображений контакт-листом за 1 Vision-вызов), а инструкцию детального аудита осей/легенд подмешивает только для графиков.
 
 ---
 
@@ -110,18 +114,20 @@ sequenceDiagram
 
 ---
 
-## Генерация артов, стикерсетов и Visual QA (`slavik_bot/art_pipeline.py`)
+## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, `album_batch.py`)
 
-### Основные этапы `ArtPipeline._run_job()`
-1. **Сбор контекста и референсов:** извлекает упомянутых участников чата (`extract_requested_participants`, `resolve_participant_in_chat`), их реальные аватарки (`_fetch_avatar`), локальные рефы (`find_chat_visual_refs`), внешние URL через SSRF-безопасный `_download_safe_ref_url()` и переводит задачу через **`run_prompt_master()`** (формирует чистый промпт с картой прикреплённых референсов).
-2. **Генерация и Visual QA + 1 авторемонт:** вызывает `llm.generate_image()`, затем при `visual_qa_enabled == "1"` прогоняет `visual_qa_check()`. При браке (искажения, несоблюдение рефа или SFW-нарушение) переводит `ArtJob.status = "qa_repair"` и делает 1 исправляющую генерацию с подсказкой `hint`.
-3. **Обработка стикеров и сетов 2×2 / 3×2:**
-   - `convert_image_to_sticker_webp()` анализирует все 4 края периметра на однородность студийного фона (светлый фон `>=82%` / тёмный `>=94%` и `>=90%` на каждой стороне), чтобы аккуратно вырезать фон floodfill-ом с 1px anti-halo choke для иллюстраций, но **не прогрызать дыры** в реальных фото (для фото делается скруглённый прямоугольник); масштабирует и вверх, и вниз на холст `512×512`, добавляет белую die-cut обводку и сжимает в WebP `<= 500 КБ`.
-   - `slice_sticker_sheet()` обрезает внешние поля листа 2×2 (4 стикера) или 3×2 (6 стикеров) и ищет центр самого широкого белого «желоба» в полосе `±18%` вокруг каждого шва.
-4. **Устойчивость и чистая телеметрия фоновых задач (`art_pipeline.py:1761-1778`, `2324-2342`):** `drain_active_jobs()` корректно завершает активные арты при остановке процесса, `resume_interrupted_jobs()` подхватывает прерванные задачи младше `600с` после рестарта, а финальные трейсы `art_delivered` и `sticker_set_delivered` явно помечаются `trigger_kind="art_bg"` и `bot_version=get_bot_version()`, чтобы фоновая доставка артов не смешивалась с метриками текстового ядра `core_llm`.
+### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py#L1492-L2020`)
+1. **Сбор контекста, `no_refs=True` и Prompt Master:** при `no_refs=True` (`tool_domains/dispatch.py#L339-L485`) все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`. В обычном режиме собираются аватарки, рефы из чата и SSRF-безопасные веб-рефы, кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
+2. **Генерация (Ст. 6 Конституции) и честный Visual QA (`art_pipeline.py#L1302-L1380`, `#L1800-L1835`):**
+   - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
+   - `visual_qa_check()` парсит JSON через `JSONDecoder().raw_decode` (`_extract_json_obj`, `#L94`), проверяет качество, композицию и соответствие рефам/промпту, делает максимум 1 `qa_repair`, а при транспортной ошибке честно ставит `job.qa_verdict = "пропущена (ошибка проверки)"` (никогда не `"OK"`). Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
+3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**
+   - До 6 вызовов `generate_art` и последующие `send_web_image` в одном ходе резервируют слоты в `TurnAlbum` и уходят одним нативным Telegram-альбомом в порядке вызовов.
+   - Переходы состояния слотов `"ready" → "sending"` и проверка `flushed` полностью защищены `self._lock` (исключена гонка double-send между `fulfil()` и `_straggler_timer()`), а сетевая отправка идёт вне блокировки.
+4. **Обработка стикеров, устойчивость и телеметрия (`art_pipeline.py#L1973`, `#L2568`):** `convert_image_to_sticker_webp()` с проверкой периметра, `slice_sticker_sheet()` 2×2/3×2, `drain_active_jobs()` / `resume_interrupted_jobs()`, `generate_sync()` выровнен с `_run_job()`, а трейсы `art_delivered` / `sticker_set_delivered` помечаются `trigger_kind="art_bg"` и `bot_version=get_bot_version()`.
 
 ### Известная регрессия: Toster `#744472` (`EXPLICIT REFERENCE USAGE DIRECTIVES`)
-В `art_pipeline.py:1492, 1615-1617` к промпту генерации добавляется служебный заголовок **`EXPLICIT REFERENCE USAGE DIRECTIVES`**. Ранее слово `explicit` в `NSFW_BLOCKLIST_PATTERNS` ложно срабатывало на этот заголовок и блокировало совершенно безобидные SFW-арты! Проблема устранена уточнением паттерна в `llm.py:43` (`sexually\s+explicit` вместо голого `explicit`), а защита от возврата регрессии закреплена кейсом #8 «Экзамена Славика» (`art_regression_744472` в `benchmark_suite.py:301-316`).
+В `art_pipeline.py#L1588`, `#L1777` к промпту добавляется заголовок **`EXPLICIT REFERENCE USAGE DIRECTIVES`**. В `NSFW_BLOCKLIST_PATTERNS` (`llm.py#L44-L55`, используется для веб-поиска/URL-фильтров) закреплён паттерн `sexually\s+explicit`, чтобы не было ложных срабатываний на слово `explicit`, что охраняется кейсом `art_regression_744472` в `benchmark_suite.py#L364`.
 
 ---
 
@@ -166,11 +172,11 @@ sequenceDiagram
 
 ### Подтверждённые факты
 - `RefEngine.judge_candidates_pixels` использует 1-вызовный контактный лист с пронумерованными тайлами `[1..N]` и явно выделяет класс `CAPTION_ONLY_TRAP`.
-- `MediaEgressGate` применяет 64-битный `dHash` (Хэмминг `<= 4`) строго к статическим SFW-изображениям, для 18+ режима изолирует кэш ключом `sha256:nsfw=1` (без `dHash`), а для видео требует извлечения `>= 2` кадров (`fail-closed` при ошибке декодирования).
-- `ArtPipeline` прогоняет готовые изображения, листы стикеров, `generate_sync` и скачиваемые веб-референсы через `MediaEgressGate.check_bytes(..., allow_nsfw=allow_nsfw)` / `LLMClient.check_image_safety(...)` **в обоих режимах** (в 18+ чатах блокируются пиксельные красные линии CSAM/gore/extremism), при этом в `allow_nsfw=True` чатах стикеры по-прежнему не публикуются в публичный стикерпак Славика (`art_pipeline.py:1675, 2210`).
+- `MediaEgressGate` применяет 64-битный `dHash` (Хэмминг `<= 4`) строго к статическим SFW-изображениям, для 18+ режима изолирует кэш ключом `sha256:nsfw=1` (без `dHash`), требует `>= 2` кадров для видео (`fail-closed`) и в `v10.3` проверяет также все элементы `send_album` из песочницы (`sandbox_bridge.py#L745-L785`).
+- Для генерации артов (`ArtPipeline` и `visual_qa_check`) в соответствии со Ст. 6 Конституции локальные NSFW-фильтры сняты в пользу встроенных фильтров самой модели-генератора, при этом в `allow_nsfw=True` чатах стикеры по-прежнему не добавляются в публичный стикерпак Славика.
 
 ### Наблюдения и техдолг
-- `slavik_bot/art_pipeline.py` (2 433 строки) совмещает Prompt Master, сбор референсов, генерацию, Visual QA, стикерпаки и синхронный мост для песочницы.
+- `slavik_bot/art_pipeline.py` (`2 662` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA, интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
 
 ### Рекомендации
 - Регулярно следить в телеметрии за счётчиком `caption_traps_caught` в `ref_deep_search` и событиями `art_safety_block`: они показывают, сколько ложных референсов отбил RefEngine 2.0 и как отрабатывает пиксельный фильтр в обоих режимах.

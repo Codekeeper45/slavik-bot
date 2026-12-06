@@ -1,11 +1,16 @@
 ---
 type: "Справочник"
 title: "Технический долг, архитектурные риски и дорожная карта"
-description: "Актуальный аудит монолитов Slavik Bot v9.6 после декомпозиции tools.py (8 434 → 1 380 строк), матрица blast radius, жёсткие контракты тестов и приоритеты развития."
-tags: [governance, tech-debt, monoliths, blast-radius, architecture-audit, v9-6]
+description: "Уровень 5: актуальный аудит монолитов Slavik Bot v10.3 (arch score 11.3/15), закрытые критические риски аудита 06.12.2026, матрица blast radius, Конституция 10 статей и приоритеты развития."
+tags:
+  - governance
+  - tech-debt
+  - monoliths
+  - blast-radius
+  - architecture-audit
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T18:57:47.960Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -23,43 +28,47 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-df076c588ed1528ddb543772
     resource: repo://tests/test_audit_fixes.py
+  - id: openwiki-source-ae35fbdae414f2af7a5fbb0b
+    resource: repo://tests/test_v103_review_hardening.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
   - id: openwiki-source-54dfed9a2a1a6265c6d787b2
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
   - id: openwiki-source-498f2316aad080cb291fdedd
     resource: repo://tests/test_v90_root_cause_upgrades.py
-generated: { by: "antigravity", at: "2026-12-03T18:57:47.960Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
 # Технический долг, архитектурные риски и дорожная карта
 
-> **Зачем нужна эта страница:** когда проект быстро растёт руками ИИ-агентов, главный риск — «тихое усложнение»: файлы превращаются в монолиты, а неосторожная правка ломает скрытые контракты в тестах. Эта страница даёт Owner актуальную карту рисков и архитектурного долга на версии **v9.6**.
+> **Зачем нужна эта страница:** когда проект быстро растёт руками ИИ-агентов, главный риск — «тихое усложнение»: файлы превращаются в монолиты, а неосторожная правка открывает уязвимости или ломает скрытые контракты. Эта страница даёт **Owner** актуальную карту технического долга, закрытых рисков и приоритетов на версии **v10.3**.
 
 ---
 
-## 1. Подтверждённые факты: аудит монолитов (`v9.6`, балл архитектуры `11.3 / 15`)
+## 1. Подтверждённые факты: аудит монолитов (`v10.3`, балл архитектуры `11.3 / 15`)
 
-В **v9.6** главный исторический монолит **`slavik_bot/tools.py` сокращён с `8 434` до `1 380` строк** и полностью выведен из списка монолитов `>2 000` строк (`inspect_codebase_architecture()` в `slavik_bot/evolution_scoring.py`): его логика разложена на 11 модулей внутри `slavik_bot/tool_domains/` (каждый `<2 000` строк, подключённых к `ToolExecutor` как миксины и доменные хелперы без ломки публичного API и AST-стража).
+`slavik_bot/tools.py` (**`1 741` строк**) остаётся компактным фасадом вне списка монолитов `>2 000` строк (`inspect_codebase_architecture()` в `slavik_bot/evolution_scoring.py`): его доменная логика разнесена по 14 модулям в `slavik_bot/tool_domains/` (включая `chat_info.py`, `chat_history_digest.py`, `dispatch.py`, `sandbox_bridge.py`, `schemas.py`, `primitives.py`, `web_dispatch.py`, `web_suite.py`, `media_social.py`, `memory_agency.py`, `analytics.py`, `batch_helpers.py`, `_shared.py`).
 
-На текущий момент в кодовой базе **38 тестовых файлов**, **31 модульный файл** и **7 оставшихся монолитов >2 000 строк** (штраф монолитов снизился до **`−3.7`**):
+Оставшиеся **7 монолитов >2 000 строк** (актуальный замер `v10.3`):
 
 | Файл | Строк | Что смешано внутри | Риск изменений |
 |---|---:|---|---|
-| `slavik_bot/tg_client.py` | 4 354 | Приём событий Telethon, дедупликация, альбомы, Decision-1, оркестрация хода `_generate_and_send_reply`, 6-фазная телеметрия, валидация `#msg_id`, idle-gated Sleep Cycle. | **Критический** — главный оркестратор системы. |
-| `slavik_bot/web_ui.html` | 4 245 | Разметка всей админки, встроенные стили и inline-JavaScript классических вкладок рядом с подключением ES-модулей `static/panel/`. | **Высокий** — трудно ревьюить без дальнейшего выноса в `static/panel/views/`. |
-| `slavik_bot/db.py` | 4 155 | Вся схема `SCHEMA_SQL`, `MIGRATIONS`, `_write_lock`, отдельный RO WAL-пул `_ro_conn`, CRUD для чатов, сообщений, квот, медиа, игр, телеметрии и экзаменов. | **Критический** — единая точка хранения состояния. |
-| `slavik_bot/memory_engine/engine.py` | 3 872 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms и stale-while-revalidate, Eq.1/Eq.2 граф, федерация, System 2 и GDPR `forget_user`. | **Высокий** — влияет на точность контекста и latency каждого хода. |
-| `slavik_bot/art_pipeline.py` | 2 433 | Подготовка промптов, работа с референсами, генерация артов и стикерпаков, фильтры безопасности и фоновая доставка (`trigger_kind="art_bg"`). | **Средний/Высокий** — чувствителен к формулировкам фильтров (регрессия `#744472`). |
-| `slavik_bot/commands.py` | 2 382 | Все текстовые команды владельца и участников в Telegram. | **Средний** — пересекается с частью операций веб-панели. |
-| `slavik_bot/llm.py` | 2 105 | Клиент OpenCode Go / CliProxy / Google GenAI / Fish Audio, адаптивный `reasoning_effort`, KV-cache affinity, Decision-1 (с CliProxy fallback), Vision, STT и safety-фильтры. | **Критический** — общая шина всех ИИ-вызовов. |
+| `slavik_bot/tg_client.py` | 5 443 | Приём событий Telethon, игнор-лист, альбомы, Decision-1, `StyleCoach`, `_generate_and_send_reply`, on-demand STT, 6-фазная телеметрия, Sleep Cycle. | **Критический** — главный оркестратор системы. |
+| `slavik_bot/db.py` | 5 310 | Схема `SCHEMA_SQL`, `MIGRATIONS`, `_write_lock`, RO WAL-пул, CRUD чатов/сообщений/квот/медиа/телеметрии, атомарный бэкап `export_chat_context`. | **Критический** — единая точка хранения состояния. |
+| `slavik_bot/web_ui.html` | 4 314 | Разметка админки, встроенные стили и inline-JS классических вкладок рядом с ES-модулями `static/panel/`. | **Высокий** — трудно ревьюить без дальнейшего выноса в `static/panel/views/`. |
+| `slavik_bot/memory_engine/engine.py` | 3 872 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms, Eq.1/Eq.2 граф, федерация, System 2 и GDPR `forget_user`. | **Высокий** — влияет на точность контекста и latency каждого хода. |
+| `slavik_bot/art_pipeline.py` | 2 662 | Подготовка промптов (Prompt Master + Vision), референсы, мульти-арт батчинг с `TurnAlbum`, Visual QA без локальной NSFW-цензуры и доставка. | **Средний/Высокий** — чувствителен к контрактам референсов и Ст. 6 Конституции. |
+| `slavik_bot/commands.py` | 2 434 | Все текстовые команды владельца и участников в Telegram (вкл. `/славик сброс` с двухшаговым кодом и бэкапом). | **Средний** — пересекается с частью операций веб-панели. |
+| `slavik_bot/llm.py` | 2 242 | Роутинг OpenCode Go / CliProxy / Google GenAI / Fish Audio, адаптивный `reasoning_effort`, KV-cache affinity, Decision-1, Vision и STT. | **Критический** — общая шина всех ИИ-вызовов. |
 
-### Закрытые пакеты техдолга (v8.9 → v9.6)
+### Закрытый пакет критических и архитектурных рисков (`v10.3`, аудит 06.12.2026)
 
-1. **Декомпозиция `tools.py` (`v9.6`):** `tools.py` (`1 380` строк) теперь выступает компактным фасадом `ToolExecutor`, наследующим 7 миксинов (`ChatHistoryToolsMixin`, `WebSuiteToolsMixin`, `MediaSocialToolsMixin`, `SandboxBridgeToolsMixin`, `ToolDispatchMixin`, `MemoryAgencyToolsMixin`, `AnalyticsToolsMixin`) и опирающимся на `_shared.py`, `primitives.py`, `batch_helpers.py` и `schemas.py` (**50 инструментов**).
-2. **Пакет корневых улучшений `v9.0`–`v9.5`:** закреплена Конституция разработки в `AGENTS.md`, удалён мёртвый `static/astryx/`, вынесены `time_parser.py`, `telemetry_charts.js`, `telemetry_exams.js`, `telemetry_reviewer.js`, введён Shadow Branch Benchmark Engine (**170 кейсов** с Omni-Gauntlet v2 и `artifact_qa.py`) и детерминированный экзамен расширен до **20/20** проверок.
-3. **Усиление безопасности ReDoS и медиа (`v8.9`+):** защита `_validate_safe_regex` и `_REDOS_ADJACENT_WILDCARD_RE` переехала в `slavik_bot/tool_domains/_shared.py` и `slavik_bot/tool_domains/chat_history.py` (лимит длины 80 символов, запрет вложенных квантификаторов/backreferences, смежных wildcards и >3 неограниченных квантификаторов), а `MediaEgressGate` проверяет красные линии (CSAM/gore/extremism) даже в 18+ чатах с изоляцией кэша `:nsfw=1`.
-4. **Два поколения веб-панели (оставшееся дублирование):** классические эндпоинты `/api/*` и inline-скрипт живут в `web_panel.py` + `web_ui.html`, тогда как Память 3.0 и Телеметрия работают на `/api/v2/*` (`panel/routers/*`) и ES-модулях (`static/panel/views/*`).
+По результатам полного ревью 15 коммитов (`56b4662..019c76c`) и инцидента `sharysteam18/1/26955` в **v10.3** устранены и покрыты реальными контрактными тестами (`tests/test_v103_review_hardening.py`):
+1. **Безопасность `StreamMoments` и `sandbox_bridge`:** закрыты SSRF (проверка `assert_public_url` / `check_url_static`, запрет `generic`/`file:` в `yt-dlp`), утечка кросс-чатовых `source_key`, symlink TOCTOU при нарезке (`write_fn`), отсутствие таймаутов/LRU-лимита диска (`1.5 ГБ`), незащищённые записи в SQLite без `db._write_lock`, а также дыра в `send_album` песочницы (удалён сломанный `_video_frame_png`, весь альбом идёт через `sniff_media_kind` + `MediaEgressGate`).
+2. **Сохранность истории и бэкапов (`history_sync.py`, `db.py`, `commands.py`, `web_panel.py`):** историческая дозагрузка больше не обрезает старые строки (`save_messages_batch` / `prune=False`), учитывает `end_ts`, закрывает хвостовые провалы при простое бота (`tail_until=None`), кэширует пустые «дыры» удалённых сообщений (6 ч TTL) и ставит circuit-breaker на `FloodWaitError`. `export_chat_context()` вынесен в `asyncio.to_thread()` с правами `0600` и вызывается также перед сбросом из веб-панели (`POST /api/chats/{id}/reset`).
+3. **Игнор-лист и личность владельца:** закрыты все 4 обхода ЧС (включая ЛС, команды, корреляцию follow-up и некэшированный `reply_to_message`); метка `Owner (с аккаунта Славика)` сохраняется во всех форматтерах (`prompt_assembler`, `memory`, `style_coach`).
+4. **Честность `TurnAlbum`, квот, Visual QA и реакций:** устранена гонка double-send в `TurnAlbum`, добавлен `skip_cooldown` для мульти-арт батча в одном ходе при строгом соблюдении дневных лимитов, убран локальный визуальный NSFW-пункт в Visual QA по Ст. 6 Конституции, `qa_skipped` честно маркируется ошибкой, а `_do_react` проверяет реальный ответ Telegram перед записью в БД.
+5. **Нулевой Docker-доступ к участникам и группам (`chat_info` + `tg://user?id=`):** добавлен 52-й инструмент `chat_info` (`slavik_bot/tool_domains/chat_info.py`) с приватным барьером по ЛС для не-владельцев и нативный рендер `[Имя](tg://user?id=ID)` в `burst_sender.py` даже при `allow_tg_links=False`.
 
 ---
 
@@ -68,46 +77,44 @@ generated: { by: "antigravity", at: "2026-12-03T18:57:47.960Z" }
 ```mermaid
 flowchart LR
     subgraph HighRisk["Зона максимального blast radius"]
-        DB["db.py (схема + WAL/RO)"]
+        DB["db.py (схема + WAL/RO + бэкапы)"]
         TG["tg_client.py (_generate_and_send_reply)"]
         LLM["llm.py (роутинг + effort + кэш)"]
-        TOOLS["tools.py + tool_domains/* (50 тулов)"]
+        TOOLS["tools.py + tool_domains/* (52 тула)"]
+        SM["stream_moments.py (yt-dlp + ffmpeg + STT)"]
     end
 
     subgraph Guardrails["Жёсткие автоматические стражи в tests/"]
         AST["test_audit_fixes.py::test_h1_static_ast_signatures"]
         SRC["test_v78_perf_and_timeouts.py (inspect.getsource)"]
         EXM["benchmark_suite.py (20 инвариантов)"]
-        V96["test_v96_speed_primitives_and_gauntlet.py"]
+        V103["test_v103_review_hardening.py (реальная DB)"]
     end
 
     DB --> TG
     DB --> TOOLS
     LLM --> TG
     LLM --> TOOLS
-    AST -.->|"Проверяет self.* (с учётом MRO миксинов) и кросс-сигнатуры"| HighRisk
+    SM --> TOOLS
+    AST -.->|"Проверяет self.* (MRO миксинов) и 20 кросс-атрибутов"| HighRisk
     SRC -.->|"Проверяет таймауты, ro_sem и запрет _match_skill_hint"| TG
-    EXM -.->|"Проверяет память, RO WAL, chat_sql, #msg_id, арт-фильтр, биллинг"| HighRisk
-    V96 -.->|"Проверяет 50 тулов, WarmPool, батчинг, адаптивный effort и QA артефактов"| HighRisk
+    EXM -.->|"Проверяет 52 тула, RO WAL, chat_sql, #msg_id, биллинг"| HighRisk
+    V103 -.->|"Проверяет SSRF, history_sync, ЧС, TurnAlbum, QA, chat_info"| HighRisk
 ```
 
-### Жёсткие тестовые контракты, о которых обязан знать каждый агент
+### Жёсткие контракты, о которых обязан знать каждый агент
 
-1. **Статический AST-анализ сигнатур (`tests/test_audit_fixes.py::test_h1_static_ast_signatures`):**
-   - Парсит AST всех `slavik_bot/*.py` и через `inspect.signature` проверяет каждый вызов `self.<method>()` (с учётом унаследованных методов миксинов через MRO) и кросс-модульный вызов на 18 ключевых атрибутах (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`).
-   - **Ловушка:** вызов `@staticmethod` через экземпляр (а не через класс) ломает подсчёт `self` в AST-тесте.
-2. **Инспекция исходного кода (`tests/test_v78_perf_and_timeouts.py`):**
-   - Проверяет сохранение бюджетов (`DEFAULT_EXEC_TIMEOUT_SEC == 150.0`, `RPC_EXTRA_BUDGET_SEC == 360.0`, `MAX_RPC_PER_EXEC == 80`, `MAX_TURN_WALL_SEC == 600.0`) и наличие `ro_sem = asyncio.Semaphore(6)` и `base_to = 420.0 if item["fn"] == "python_repl" else 150.0` внутри `_generate_and_send_reply`.
-   - **Конституционный запрет:** эффективность достигается батчингом, разогретой средой и новыми примитивами, но **никогда** за счёт урезания лимитов шагов/времени для ИИ.
-3. **Контракты промпт-бюджета и схем (`tests/test_v80`, `tests/test_v76`, `tests/test_wave1_fixes.py`):**
-   - `build_static_system_prompt(...)` с 12 стикерами и 18+ правилами обязан укладываться в `<= 18 500` символов (текущий максимум ~16.6k); все 50 схем в `TOOL_SCHEMAS` должны начинаться с `КОГДА:` и суммарно быть `< 33 000` байт; строка `"gemini-2.5-flash"` запрещена в `llm.py`.
+1. **Конституция разработки (`AGENTS.md#L18-L41`):** 10 статей (Anti-Band-Aid, смысл определяет модель, Capability-First, контроль параметров/результатов, характер, уважение настроек Owner и отказ от локальной цензуры фото в пользу фильтров модели, фактчекинг, происхождение медиа, субъектная память, приёмка по реальному результату) + 6 правил операционного регламента (вкл. обязательную проверку активных ходов/артов/контейнеров/стримов перед рестартом на Kubik).
+2. **Статический AST-анализ сигнатур (`tests/test_audit_fixes.py#L69-L145`):** парсит AST всех `slavik_bot/*.py` и через `inspect.signature` проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов `ToolExecutor`) и кросс-модульные вызовы по **20 ключевым атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
+3. **Инспекция исходного кода (`tests/test_v78_perf_and_timeouts.py`):** фиксирует сохранение бюджетов (`DEFAULT_EXEC_TIMEOUT_SEC == 150.0`, `RPC_EXTRA_BUDGET_SEC == 360.0`, `MAX_RPC_PER_EXEC == 80`, `MAX_TURN_WALL_SEC == 600.0`) и наличие `ro_sem = asyncio.Semaphore(6)` в `_generate_and_send_reply`.
+4. **Контракты бюджетов и каталога (`test_v80`, `test_v93_shadow_bench`, `test_v96`, `test_v103`):** `build_static_system_prompt(...)` с 12 стикерами `≤ 18 500` символов (факт `18 043`), все **52** схемы в `TOOL_SCHEMAS` начинаются с `КОГДА:` и суммарно `< 31 100` символов (факт `30 696`), каталог Shadow Bench содержит **229 кейсов** со 100% покрытием всех 52 инструментов.
 
 ---
 
 ## 3. Гипотезы и наблюдения
 
-- **Снижение когнитивной нагрузки после разбиения `tools.py`:** вынос доменов в файлы по 200–1 950 строк позволил агентам читать любой инструмент целиком за один вызов без риска частичных правок. Следующие кандидаты по объёму — `tg_client.py` (4 354) и `db.py` (4 155).
-- **Изоляция конкурентного чтения SQLite:** выделение RO WAL-пула (`Database._ro_conn` + `MemoryEngine._own_ro_conn`) сняло блокировку System 1 recall от фоновых записей (`p95 < 10ms` под нагрузкой в тестах), однако при росте числа чатов `db._write_lock` остаётся единой точкой сериализации записей.
+- **Рост `tg_client.py` (5 443 строк) и `db.py` (5 310 строк):** после успешного разбиения `tools.py` именно эти два файла накопили наибольшую связность (за счёт новых фич `StyleCoach`, `TurnAlbum`, `context_enrichment`, `history_sync` и телеметрии).
+- **Узкое место `db._write_lock`:** при активном бэкфилле `history_sync` и параллельном `StreamMoments` все записи корректно сериализуются через `_write_lock` (батчами `save_messages_batch`), но при дальнейшем росте числа чатов выделение репозиториев и профилирование длительности транзакций станет следующим логичным шагом.
 
 ---
 
@@ -115,16 +122,16 @@ flowchart LR
 
 | Приоритет | Направление | Конкретное действие | Ожидаемый эффект |
 |---|---|---|---|
-| **P1** | Декомпозиция `tg_client.py` и `db.py` | Разбить `db.py` на репозитории (`chats`, `messages`, `telemetry`, `evals`) и вынести вспомогательные контуры из `tg_client.py`, сохраняя инварианты `test_v78` и `test_h1`. | Поднятие архитектурного балла с `11.3` к `13.5+ / 15`. |
-| **P2** | Миграция `web_ui.html` и классического `/api/*` | Постепенно перенести оставшиеся вкладки `web_ui.html` в `static/panel/views/*.js` и `panel/routers/`. | Устранение монолита 4 245 строк на фронтенде. |
-| **P3** | Декомпозиция `llm.py` (`2 105` строк) | Вынести safety-гейты и TTS/STT-клиенты в отдельные адаптеры, оставив в `llm.py` чистый роутинг и fallback-цепочку. | Вывод `llm.py` ниже порога 2 000 строк. |
-| **P3** | Регулярный прогон Omni-Gauntlet v2 + Экзамена 20/20 | После каждого релиза запускать `scripts/run_slavik_exam.py --save` и `scripts/run_shadow_bench.py run --suite gauntlet --save` с проверкой diff против предыдущего прогона. | Непрерывный контроль скорости, батчинга и регрессий. |
+| **P1** | Декомпозиция `tg_client.py` и `db.py` | Вынести из `tg_client.py` модули обработки реакций/игнор-листа/STT и разбить `db.py` на репозитории (`chats`, `messages`, `telemetry`, `evals`), сохраняя инварианты `test_v78` и `test_h1`. | Поднятие архитектурного балла с `11.3` к `13.5+ / 15`. |
+| **P2** | Миграция `web_ui.html` и классического `/api/*` | Постепенно перенести оставшиеся вкладки `web_ui.html` (`4 314` строк) в ES-модули `static/panel/views/*.js` и `panel/routers/`. | Устранение фронтенд-монолита и дублирования слоёв API. |
+| **P3** | Декомпозиция `llm.py` (`2 242` строк) | Вынести адаптеры TTS/STT и отдельные провайдеры из `llm.py`, оставив чистый роутинг и fallback-цепочку. | Вывод `llm.py` ниже порога 2 000 строк. |
+| **P3** | Регулярный прогон Shadow Bench и Экзамена | Запускать детерминированный `benchmark_suite` (20/20), полный `pytest` и выборочные live-прогоны `run_shadow_bench.py` перед крупными сменами моделей или промпта. | Непрерывный контроль качества и отсутствие скрытых регрессий. |
 
 ---
 
 ## Связанные страницы
 - [Быстрый старт и карта документации Slavik Bot](../quickstart.md)
-- [Глобальная архитектура и карта подсистем](../architecture/system-map.md)
-- [Жизненный цикл хода Telegram и Speed Engine v9.6](../mechanisms/telegram-turn-lifecycle.md)
-- [Агентные инструменты (50), батчинг, SandboxWarmPool и навыки](../mechanisms/tools-sandbox-and-skills.md)
-- [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (170) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md)
+- [Глобальная архитектура и карта подсистем Slavik Bot](../architecture/system-map.md)
+- [Конфигурация, деплой, CLI-утилиты и тестовая база](../reference/config-deployment-and-tests.md)
+- [Агентные инструменты (52), батчинг, StreamMoments и песочница](../mechanisms/tools-sandbox-and-skills.md)
+- [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md)

@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Память 3.0, ассоциативный граф и гибридный поиск"
-description: "Устройство Cognitive Memory 3.0 (System 1 и System 2, формулы Eq.1–Eq.5, граф связей, портреты, федерация, GDPR forget_user), гибридного векторного индекса и LivingEngine, а также точная граница с MemoryManager."
+description: "Уровень 3: устройство Cognitive Memory 3.0 (System 1 и System 2, формулы Eq.1–Eq.5, граф связей, портреты, федерация, GDPR forget_user), гибридного векторного индекса и LivingEngine, а также точная граница с MemoryManager."
 tags:
   - memory
   - knowledge-graph
@@ -11,7 +11,7 @@ tags:
   - privacy
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T11:11:35.314Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
@@ -27,7 +27,7 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-03T11:11:35.314Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -81,7 +81,7 @@ flowchart TB
 | Компонент | Файл | Реальная роль в текущей архитектуре |
 | :--- | :--- | :--- |
 | **`MemoryEngine`** | `slavik_bot/memory_engine/engine.py` | **Единственный авторитетный слой хранения и чтения (Single Authority).** Владеет схемой `MEMORY3_DDL`, версионированием `memory_items`, индексами `memory_fts_v3`, графом `memory_edges`, федерацией, снапшотами, `recall_system1`, `consolidate_chat_system2` и `forget_user`. |
-| **`MemoryManager`** | `slavik_bot/memory.py` | **Фоновый LLM-экстрактор и планировщик (не отдельное хранилище!).** Управляет защитой от параллельных гонок (`_compress_inflight`, `_dossier_inflight`, `_portrait_inflight`, `_reflect_inflight`) и счётчиками частоты сообщений (`bump_user_cadence`, шаг извлечения фактов — 20 сообщений). Все 6 фоновых LLM-вызовов обёрнуты в `telemetry_scope(chat_id=...)` (0 ₽ потерь в `chat_id=0`) и разделены на кэшируемый `system`-префикс (`_SYS_*`) + динамический `user`-блок. Все структурированные записи отправляются исключительно в `MemoryEngine` с проверкой `memory_epochs` и `erasure_cutoff`. |
+| **`MemoryManager`** | `slavik_bot/memory.py` | **Фоновый LLM-экстрактор и планировщик (не отдельное хранилище!).** Управляет защитой от параллельных гонок (`_compress_inflight`, `_dossier_inflight`, `_portrait_inflight`, `_reflect_inflight`) и счётчиками частоты сообщений (`bump_user_cadence`, шаг извлечения фактов — 20 сообщений). Все 6 фоновых LLM-вызовов обёрнуты в `telemetry_scope(chat_id=...)` и разделены на кэшируемый `system`-префикс (`_SYS_*`) + динамический `user`-блок. В `format_history_lines()` (`memory.py#L388-L415`) сохраняется авторская метка `Owner (с аккаунта Славика)` без подмены на `Owner`. Все структурированные записи отправляются исключительно в `MemoryEngine` с проверкой `memory_epochs` и `erasure_cutoff`. |
 | **Legacy-таблицы (`LEGACY_MEMORY_TABLES`)** | `user_dossiers`, `dossier_facts`, `person_portraits`, `memory_palace`, `experience_journal` | Исторический слой старых версий (`schema.py:4-10`). `MemoryManager` в них **больше не пишет**; для окончательной зачистки предусмотрен метод `MemoryEngine.purge_legacy_and_reset_chatter_memory()`. |
 
 ---
@@ -155,7 +155,7 @@ flowchart TB
 | [Жизненный цикл хода в Telegram](./telegram-turn-lifecycle.md) | На каждом ходе вызывает `resolve_sliding_window()`, `recall_system1()`, `get_cached_daily_life()` и запускает фоновые задачи `MemoryManager`. | Замедление `recall_system1()` напрямую увеличивает задержку каждого ответа Славика; изменение порядка строк в `world_text` ломает KV-кэш. |
 | [База данных, схемы и состояние](../reference/database-and-state.md) | Описывает полную DDL-схему `slavik.db`, `vec_index` и блокировки `_write_lock` / `_vec_lock`. | `MemoryEngine` открывает собственное WAL-соединение `_own_conn`, но все записи сериализует через общий `db._write_lock` — нельзя вызывать вложенные методы с `_write_lock` (риск дедлока, см. комментарий в `set_federation_link`). |
 | [Веб-панель и API](../reference/web-panel-and-api.md) | Панель v2 (`panel/routers/engine.py`, `graph.py`, `participants.py`, `recall.py`, `world.py`) управляет политиками, графом, федерацией и дебагом System 1. | Оптимистичная блокировка `VersionConflictError` (`expected_version`) маппится панелью в HTTP 409 Conflict. |
-| [Техдолг, риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md) | Фиксирует монолитность `memory_engine/engine.py` (3 547 строк) и наличие неиспользуемых legacy-таблиц. | При дроблении `engine.py` нельзя нарушать инвариант «Single Authority» и сигнатуры, проверяемые AST-тестами. |
+| [Техдолг, риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md) | Фиксирует монолитность `memory_engine/engine.py` (3 872 строки) и наличие неиспользуемых legacy-таблиц. | При дроблении `engine.py` нельзя нарушать инвариант «Single Authority» и сигнатуры, проверяемые AST-тестами. |
 | [Глобальная архитектура и карта подсистем](../architecture/system-map.md) | Общее место Памяти 3.0 в процессе бота. | — |
 
 ---
@@ -168,7 +168,7 @@ flowchart TB
 - Все фоновые записи `MemoryManager` защищены проверкой `memory_epochs`, чтобы `forget_user` не мог быть перезаписан параллельно выполнявшимся LLM-анализом.
 
 ### Наблюдения и техдолг
-- `memory_engine/engine.py` (3 809 строк) объединяет сразу схему/политики, CRUD, федерацию, скользящее окно, System 1, System 2, `forget_user`, артефакты и бэкапы.
+- `memory_engine/engine.py` (3 872 строки) объединяет сразу схему/политики, CRUD, федерацию, скользящее окно, System 1, System 2, `forget_user`, артефакты и бэкапы.
 - При росте чата выше `MAX_VEC_CANDIDATES_SCAN = 15000` записей в `vec_index` плотный косинусный поиск в `HybridVectorMemory` сканирует только последние 15 000 записей (более старые остаются доступны через FTS5 и Telegram-поиск).
 
 ### Рекомендации

@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Веб-панель управления и REST API"
-description: "Уровень 4: архитектура Slavik Control Panel (FastAPI, безопасность, авторизация и CSRF, zero-bundler фронтенд web_ui.html + static/panel/*, дизайн-система DESIGN.md) и полный справочник эндпоинтов /api/* и /api/v2/* (включая честный Examiner-First скоринг, Полигон AI Lab и Shadow Branch Benchmark v9.3)."
+description: "Уровень 4: архитектура Slavik Control Panel v10.3 (FastAPI, авторизация и CSRF, zero-bundler фронтенд web_ui.html + static/panel/*, DESIGN.md) и справочник эндпоинтов /api/* (вкл. автобэкап reset и /sync_history) и /api/v2/* (Shadow Bench 229 кейсов)."
 tags:
   - reference
   - web-panel
@@ -11,7 +11,7 @@ tags:
   - frontend
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-03T15:16:21.767Z
+    at: 2026-12-04T08:26:56.603Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -41,7 +41,7 @@ sources:
     resource: repo://slavik_bot/static/panel/views/telemetry.js
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-03T15:16:21.767Z" }
+generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ---
 
 # Веб-панель управления и REST API
@@ -92,7 +92,7 @@ flowchart LR
 | **UI и сессия** | `GET /`, `GET /panel` (`302 -> /#mem_workbench`), `POST /api/login`, `POST /api/logout` | Загрузка единой SPA-панели и управление сессией оператора |
 | **Статус и диагностика** | `GET /api/status`, `GET /api/health`, `GET /api/traces`, `GET /api/events`, `GET /api/audit`, `DELETE /api/agenda/{item_id}` | Живые метрики бота, здоровье подсистем, недавние трейсы, события JSONL, аудит и отмена напоминаний |
 | **Модели, голос и настройки** | `GET /api/models`, `GET /api/fish/search`, `POST /api/settings`, `GET /api/personas`, `POST /api/personas` | Список доступных моделей OpenCode Go/CliProxy, поиск голосов Fish Audio, глобальные настройки, CRUD персон |
-| **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами каждого чата (режимы ответов, лимиты, модели, флаги), синхронизация диалогов, бэкфилл, переиндексация векторов и ручной тюнинг суточных счётчиков |
+| **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/sync_history`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами чата (при включении чата запускается фоновая `heal_recent_history`), синхронизация истории (`background=True` либо ограничение HTTP-ожидания `time_budget_sec=45.0`), бэкфилл, переиндексация векторов, тюнинг счётчиков и защищённый сброс `/reset` с автоматическим приватным бэкапом `db.export_chat_context(chat_id)` перед очисткой |
 | **Тарифы, подписки и ЧС** | `GET /api/tiers`, `PUT /api/tiers`, `POST /api/tiers/reset`, `GET/POST /api/subscriptions`, `GET/POST /api/ignore`, `DELETE /api/ignore/{item_id}` | Редактирование 5 тарифных множителей (`FREE..MAX`), выдача подписок/бонусов, управление игнор-листом |
 | **Навыки, лор, стикеры, сейф** | `GET /api/skills/drafts`, `POST /api/skills/drafts/{id}/approve|reject`, `GET/POST/DELETE /api/lore...`, `GET /api/stickers`, `POST /api/stickers/seed`, `PATCH /api/stickers/{doc_id}`, `GET/PATCH/DELETE /api/media_vault...` | Модерация черновиков Skills Forge, база лора с картинками, медиатека стикеров и файлы Медиа-сейфа |
 | **Песочница и TG Auth** | `GET /api/sandbox/sessions`, `POST /api/sandbox/reset/{chat_id}`, `POST /api/sandbox`, `POST /api/auth/send_code|verify_code|verify_password` | Мониторинг/сброс Docker-контейнеров, тестовый чат-симулятор и интерактивная переавторизация Telethon |
@@ -110,14 +110,14 @@ flowchart LR
 | **`world.py`** | `GET /chats/{chat_id}/world`, `POST .../situations`, `POST .../culture`, `POST .../culture/publish`, `POST .../visual-entities`, `DELETE .../visual-entities/{slug}` | Культура L3, ситуации с Eq. 3 heat, принудительная публикация `memory_snapshots` и реестр `visual_entities` RefEngine 2.0 |
 | **`graph.py`** | `GET /chats/{chat_id}/neighborhood`, `POST /edges`, `POST /edges/{edge_id}/suppress`, `POST /edges/{edge_id}/restore` | Интерактивная окрестность ассоциативного графа Eq. 2, ручное добавление рёбер, постоянное подавление шума (`suppressed_by_admin=1`) и восстановление |
 | **`engine.py`** | `GET/PATCH /policy/{scope_chat_id}`, `GET/POST /jobs`, `DELETE /jobs/{job_id}`, `POST /exports`, `POST /backups`, `GET /chats/{chat_id}/federation`, `POST /federation/links`, `POST /federation/recompute`, `GET /chats/{chat_id}/artifacts` | Наследуемые политики Памяти 3.0, фоновые джобы System 2, экспорт памяти, онлайн WAL-бэкапы, управление кросс-чат федерацией Eq. 5 и версиями артефактов |
-| **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `/evolution`, `GET /polygon`, `POST /polygon/verdict`, `GET /shadow/catalog`, `POST /shadow/run`, `GET /shadow/jobs`, `POST /shadow/jobs/{id}/cancel`, `GET/DELETE /shadow/branches...`, `POST /shadow/branches/gc`, `GET /shadow/matrix/{run_id}`, `POST /shadow/runs/{run_id}/examiner`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals`, `/evals/{run_id}`, `POST /evals/run`, `GET /reviews/status`, `POST /reviews/config`, `GET /review-pack`, `GET/POST /reviews`, `PATCH /reviews/{review_id}/action/{item_id}` | Полный стек v8.7–v9.5: честная Examiner-First эволюция по 5 столпам (`/evolution` + `/snapshots`), 154-кейсовый **Shadow Branch Benchmark** (профили `smoke/regressions/field/implicit/frontier/full`, асинхронный запуск в подпроцессе, 24ч ветки с артефактами, Матрица регрессий, оверлей ИИ-Экзаменатора), 24-кейсовый Полигон AI Lab, досье хода, Сводный + Runtime Slavik Index, расходы ₽/$, экзамен и ИИ-Экзаменатор |
+| **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `/evolution`, `/runtime-health`, `POST /traces/{turn_id}/promote-case`, `GET /polygon`, `POST /polygon/verdict`, `GET /shadow/catalog`, `POST /shadow/run`, `GET /shadow/jobs`, `POST /shadow/jobs/{id}/cancel`, `GET/DELETE /shadow/branches...`, `POST /shadow/branches/gc`, `GET /shadow/matrix/{run_id}`, `POST /shadow/runs/{run_id}/examiner`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals`, `/evals/{run_id}`, `POST /evals/run`, `GET /reviews/status`, `POST /reviews/config`, `GET /review-pack`, `GET/POST /reviews`, `PATCH /reviews/{review_id}/action/{item_id}` | Полный стек наблюдаемости `v10.3`: Examiner-First эволюция по 5 столпам, **229-кейсовый Shadow Branch Benchmark** (профили `smoke/regressions/field/implicit/frontier/gauntlet/full`, Матрица регрессий, 24ч ветки, оверлей ИИ-Экзаменатора), 1-клик промоушен трейса в кейс, `runtime-health` (`SandboxWarmPool` + диск), Полигон AI Lab, 6-фазный Waterfall и биллинг ₽/$ |
 
 ---
 
 ## Zero-Bundler фронтенд и дизайн-система (`DESIGN.md`, `web_ui.html`, `static/panel/`)
 
 - **Отсутствие сборки:** браузер напрямую загружает `slavik_bot/web_ui.html`, единый CSS-мост `static/panel/panel.css?v=93` (с адаптивными токенами серий графиков `--series-1..8` для `Light Paper` и `Dark Graphite`) и нативные ES-модули `static/panel/app.js?v=93` + `api.js` (с `AbortController`, режимом `rawText` для Markdown-паков и корректными булевыми атрибутами в `el()`) + экраны в `static/panel/views/`:
-  1. `telemetry.js` (`?v=93`, 1 231L — отображает Сводный + Runtime скор, + **`telemetry_charts.js`** 742L — плавная кривая эволюции `v2.1 → v9.5`, 5 честных Examiner-First столпов `/30, /25, /15, /15, /15` с hover-подсказками, авто-масштабируемый живой тренд — + **`telemetry_exams.js`** 512L — запуск 154-кейсового Shadow Branch бенчмарка из админ-панели с профилями `smoke/regressions/field/implicit/frontier/full`, группами, mock-real/hist-tip, live-прогрессом, Матрицей регрессий, инспектором Outbox/DB State Diff и управлением 24ч ветками — + **`telemetry_reviewer.js`** 257L — скоринг и разбор ходов ИИ-Экзаменатора без чеклиста «План улучшений»);
+  1. `telemetry.js` (Сводный + Runtime скор + 6-фазный Waterfall), `telemetry_charts.js` (кривая эволюции, 5 Examiner-First столпов `/30, /25, /15, /15, /15`), `telemetry_exams.js` (`534` строки: запуск **229-кейсового** Shadow Branch бенчмарка, профили `smoke/regressions/field/implicit/frontier/gauntlet/full`, inline-превью артефактов, сравнение `Run A vs Run B`, Матрица регрессий и 24ч ветки) и `telemetry_reviewer.js` (скоринг и разбор ходов ИИ-Экзаменатора);
   2. `workbench.js` (Recall Lab — dry-run System 1 и KV-кэш);
   3. `participants.js` (Участники 360°);
   4. `world.js` (Мир чата, ситуации, Visual Entities);
@@ -144,11 +144,11 @@ flowchart LR
 ### Подтверждённые факты
 - Все маршруты `/api/*` и все 6 роутеров `/api/v2/*` используют единую зависимость `require_auth`, которая для мутирующих cookie-запросов вызывает `verify_same_origin` (`web_panel.py:232-277`, `panel/deps.py:21`); дополнительно `verify_same_origin` вызывается в `/api/login` и `/api/logout`.
 - Авторизация по cookie использует случайные отзываемые `sid` в памяти процесса; при рестарте сервиса `_active_sessions` очищается, и браузер запрашивает повторный ввод токена.
-- Устаревший неиспользуемый каталог тем `slavik_bot/static/astryx/` (~292 КБ) удалён из репозитория.
-- В v9.0–v9.5 `static/panel/views/telemetry.js` модульно разделён на `telemetry.js` (1 231L), `telemetry_charts.js` (742L: плавная кривая эволюции `v2.1 → v9.5`, 5 честных Examiner-First столпов, авто-масштаб живого тренда), `telemetry_exams.js` (512L: Shadow Benchmark Launcher с профилем `field` Tier F, Матрица регрессий, инспектор Outbox/DB State Diff и 24ч ветки) и `telemetry_reviewer.js` (257L: только скоринг и разбор ходов, без «Плана улучшений»), а `api.js` поддерживает `rawText` и корректные булевы атрибуты DOM.
+- `POST /api/chats/{chat_id}/reset` (`web_panel.py#L605`) гарантированно создаёт приватный gzip-бэкап через `db.export_chat_context(chat_id)` до очистки контекста, `POST /api/chats/{chat_id}/sync_history` (`#L561`) поддерживает `background=True` либо ограничение `time_budget_sec=45.0`, а включение чата в `PATCH /api/chats/{chat_id}` (`#L550`) запускает фоновую дозагрузку `heal_recent_history`.
+- `static/panel/views/telemetry.js` модульно разделён на `telemetry.js`, `telemetry_charts.js`, `telemetry_exams.js` (`534` строки: 229-кейсовый Shadow Benchmark Launcher, inline-превью артефактов, сравнение `Run A vs Run B`, Матрица регрессий) и `telemetry_reviewer.js`.
 
 ### Наблюдения и техдолг
-- `web_ui.html` (4 245 строк) остаётся крупным единым файлом классических вкладок (чаты, тарифы, лор, стикеры, песочница).
+- `web_ui.html` (`4 314` строк) остаётся крупным единым файлом классических вкладок (чаты, тарифы, лор, стикеры, песочница).
 
 ### Рекомендации
 - Постепенно выносить оставшиеся классические вкладки из `web_ui.html` в компактные ES-модули `static/panel/views/`, следуя образцу декомпозиции `telemetry.js`.

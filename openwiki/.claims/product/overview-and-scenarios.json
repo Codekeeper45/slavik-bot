@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:6a282554be5b87309087d75bcf50ad4990eac3560382edca030b9c0ddec1d8cb",
+  "pageVersion": "sha256:d63a155958a696c085ba6961fef50a3fe500b24070f87619b3880411b189317c",
   "claims": [
     {
       "id": "claim_2b3a222f35484f9ea2f4f20e3bb7c697",
@@ -18,15 +18,15 @@
     },
     {
       "id": "claim_55e81613da1b4480b740f3304ddd3db7",
-      "statement": "Slavik Bot exposes six roleplay personas bound to Fish Audio voices and a comprehensive slash/dot command suite (/слгайд, /слрежим, /слигра, /слстикер, /слсет, /слпак, /слпин, /сларт, /слсбор, /слнапомни, /слскажи, /слпамять, /слзабудь, /слтариф, admin commands).",
+      "statement": "Slavik Bot exposes six roleplay personas bound to Fish Audio voices and a comprehensive slash/dot command suite (/слгайд, /слрежим, /слигра, /слстикер, /слсет, /слпак, /слпин, /сларт, /слсбор, /слнапомни, /слскажи, /слпамять, /слзабудь, /слтариф, and owner admin commands including two-step /славик сброс).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/commands.py#L52-L104",
-          "version": "repo-lines-v1:sha256:9552842c00e5483abb81a4b81e3ade5e15173bec0f605fbb49cfc457da8c2a6b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNhNDZmNzZkZWZiYTk4NjgwNjJjNmRjMTQyOTNlYTQyNjEwM2E5NjQyMzVlOTI0YjU2ODNjZmNiOTA0NTJjMWIifQ"
+          "resource": "repo://slavik_bot/commands.py#L52-L110",
+          "version": "repo-lines-v1:sha256:2ad7946560b1ea5f883bed17bdef91ad90503c32b74f3f00140e325a444318a4:eyJzZWxlY3RlZExpbmVDb3VudCI6NTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5YTVmMzQyMjljOTJmYjAyN2Y2OWYzMjk0MzQwODQ5OGE3Mzk3N2JkYjc2NjQ1MDQ2ZGQ4NGRmYzA0MDcxMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUxYmUzMGJhM2M0NmNjMzk5MWE4YjliYzg3ZWFjYzVmMTFmNWQ2NjlmZmRkYTM1NGY0MDU4ZWJiYTIzYzQ2NmQifQ"
         },
         {
-          "resource": "repo://slavik_bot/persona.py#L74-L147",
-          "version": "repo-lines-v1:sha256:dea1a1fd9d63b6a48fb415d87c7b3f9ca1ede6937c9a4bdaf15907cb76b601f0:eyJzZWxlY3RlZExpbmVDb3VudCI6NzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyODA1ZjEyZTc3M2YwYjExNzA5NjQ5NDA4YzQxNTc0OWVkYjI3ODE3MmNkYzJjMWRjNDhlZDhlNzJiZGI0YzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5NDE2ZTA5Zjc4YmEzMTZjMDMyNTY4MjEzYjg1NWVlNzU2ZTQxNTY1ZDkxOGYwOTUxOWM4MWZkNjIwZjQwNjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxN2IwMTI3MGYxNjlhN2M2ZTZmN2YxNjk4MDU1ZjkyMDhkNGIwY2IzZDAwNDkwZWI3MWYyMWNkNGRmZTg1ODMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI2OWQ4OGI1OTdjMDVjZWIyNDI1ZjM0ZjdiNzdlNWE1MTRlZjU1YTcwOWNmNjIzOWQzZjlmOGVjNzJmZTVmZTgifQ"
+          "resource": "repo://slavik_bot/persona.py#L83-L160",
+          "version": "repo-lines-v1:sha256:099780c8a9b61a3b2bb36a2e31b7942342fe54b137eb856ddd13f8140b0613c5:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyODA1ZjEyZTc3M2YwYjExNzA5NjQ5NDA4YzQxNTc0OWVkYjI3ODE3MmNkYzJjMWRjNDhlZDhlNzJiZGI0YzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3ZTM2NDdjMGFhYmIwM2Q4YWM3NGVlOTc2YmI0NDU0ZGMzMzEwMmNkYjcxMWNlYjgwYWEyZDBkZGM1NjJmODAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxN2IwMTI3MGYxNjlhN2M2ZTZmN2YxNjk4MDU1ZjkyMDhkNGIwY2IzZDAwNDkwZWI3MWYyMWNkNGRmZTg1ODMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU1YTY0OTA4MzA4MThkOGQxZjc2ZTZlOWUwZmY0MzQxMTI5OTRmODNiNzk2YWIxMTlmNzYwZDk3ZWZmMzEyMmUifQ"
         }
       ]
     },
@@ -39,8 +39,8 @@
           "version": "repo-lines-v1:sha256:8fbf8f290f172a34ddabcfaa16b05b796e986fcae2d7ee86faa38457a91f2c1b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNlMjYyMmYwM2NhOTY3ZTMwODA3YTczODYyYjhiMTM2Yzc0OTBiNjEzMGUyNjA5MzU3YzAyYzhiZTAwZjBmNzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkzNGNlOWU0M2I0ZThjYmVmODRiMDg1ZmM4OTU1MjcyOTk0ZDM0YjAyNjFiYjBiNjAxZDNjMDc2YTMyYjgxNzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlMjBhOWU0ZDNiZTA1MDU1ZTBiYjc1ZDU2OWIxNjc5YTc1NWI4N2Y4YmRmOGVmNjYwZmNhNzkzMTkwZmJhMmIifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L30-L77",
-          "version": "repo-lines-v1:sha256:86d132057bba98f6dda2d5925b55215320f4230c1074813a33ecd21ffe984b07:eyJzZWxlY3RlZExpbmVDb3VudCI6NDgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5MWEyMGU0MWFjMGVmODNkNDkxMjgyOTg1MTFiZGM5ZDk0YTVkM2I3ZWY0MTIwM2NiNGFkYmJkNTQ2NzZhMzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIzZmM4OTQwZmEwZDgwNWMxYzY1OTA2NWQ0ZGIxYzk3M2VkNzY3NzY1YzExODNlY2IzZDYxYTU3NmU3ZjNlNGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI0YTlhYmUzNGY3MDU3MjdiNmVkNTlkNTkzZGU1ZTZkZTk4MDMxMjYyNjUzYWQyNDE4OTdlZDgxMTA1MjZkZmQifQ"
+          "resource": "repo://slavik_bot/web_panel.py#L37-L95",
+          "version": "repo-lines-v1:sha256:e092fc9b61fa4adabc25152a0f53b77d8f28155725656a19184e6bc221e7932a:eyJzZWxlY3RlZExpbmVDb3VudCI6NTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5MWEyMGU0MWFjMGVmODNkNDkxMjgyOTg1MTFiZGM5ZDk0YTVkM2I3ZWY0MTIwM2NiNGFkYmJkNTQ2NzZhMzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIzZmM4OTQwZmEwZDgwNWMxYzY1OTA2NWQ0ZGIxYzk3M2VkNzY3NzY1YzExODNlY2IzZDYxYTU3NmU3ZjNlNGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFjYWFhMGZiZGFiOGY5Y2RhZTgzN2RlMzI4YWQyZTk1MzE3YmIwZGE0YTc3YmZmYWRhYTUxMmJlNjgwNTFjNTcifQ"
         }
       ]
     },
@@ -49,18 +49,32 @@
       "statement": "USER_HELP_TEXT and ADMIN_HELP_TEXT in commands.py reflect current defaults (Fish Audio + Gemini TTS and Slavik Control Panel) without legacy v3.0 / Gemini 3.8 / Meta Astryx branding.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/commands.py#L52-L104",
-          "version": "repo-lines-v1:sha256:9552842c00e5483abb81a4b81e3ade5e15173bec0f605fbb49cfc457da8c2a6b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNhNDZmNzZkZWZiYTk4NjgwNjJjNmRjMTQyOTNlYTQyNjEwM2E5NjQyMzVlOTI0YjU2ODNjZmNiOTA0NTJjMWIifQ"
+          "resource": "repo://slavik_bot/commands.py#L52-L110",
+          "version": "repo-lines-v1:sha256:2ad7946560b1ea5f883bed17bdef91ad90503c32b74f3f00140e325a444318a4:eyJzZWxlY3RlZExpbmVDb3VudCI6NTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMjVlZTc0NGZkY2IwODc2NGZkMzk4YjQ4Mjg0ODdiZjUyMjA5YzZmOGI5ZDA0Njk2YjhiMGY0YzVlOWE1ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5YTVmMzQyMjljOTJmYjAyN2Y2OWYzMjk0MzQwODQ5OGE3Mzk3N2JkYjc2NjQ1MDQ2ZGQ4NGRmYzA0MDcxMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwZjE5ZmRjMWVhZWMzNjNkYmEwYWU3YmYzZjIyM2MzNmI4NWRjMDhlYWJiMmVjMTM4YjdiN2VjYmYxMDM2MWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUxYmUzMGJhM2M0NmNjMzk5MWE4YjliYzg3ZWFjYzVmMTFmNWQ2NjlmZmRkYTM1NGY0MDU4ZWJiYTIzYzQ2NmQifQ"
         },
         {
           "resource": "repo://slavik_bot/config.py#L54-L60",
           "version": "repo-lines-v1:sha256:88a382907ef9d556a2c2745945f608445aa2de6e35e87fb85457627113494837:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzAzYTI1OGQ0YWVlODE1NTZjZTFiNWVlYTkxNWExNTg3N2RmMmY0YWU4NmI3NWNlNGVkNTliMTllMTU3Y2RmNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDdjNGFhMzViYzNiNjlhOTRlMGJiMDA0YmM4MjMzMTI4OWZlMmRkZmRhMzQxYzI4OGUyNTg4MGQ0YWVkMTBiNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzAxY2Y2NDdiNzlkOGUzZTdjODJkZTU0M2Q4NDM3NDhiMDY1ZWYxMGJlZmNkNzE2NTE3YjVkNGIwYmNhYmJkOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZmNlMDE0ZTRiYzdiM2MyYjIyNGE5NDY5YWU0ZWNlMjc4Mzk1YzBiMDgyNTM4NzdiYmVhYzZlM2Q4OWRlNGJhNyJ9"
         }
       ]
+    },
+    {
+      "id": "claim_2d90ff0eebfc4b5988756a92d6b8fc44",
+      "statement": "Owner chat reset (/славик сброс) requires a 2-minute confirmation code, rejects stray codes when no reset is pending, writes a private 0600 gzip backup via export_chat_context before clearing DB, and exposes only backup.name; meanwhile chat_info gives Slavik direct zero-Docker visibility into chat participants, admins, and group directories with DM privacy gating.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/commands.py#L2133-L2195",
+          "version": "repo-lines-v1:sha256:14ca900a4c4cc12065d000e7cf51ce5b9c74aa178da23b24a5479f5e1642f1dd:eyJzZWxlY3RlZExpbmVDb3VudCI6NjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0ZmY0YTFjYTM1ZjZkZDAxZTU2YmEwZGYzOGNmZWU2NGNhY2VjNWI5MzNiNGI2Mjk2ODdhZWRkMTQ4ZWI3YzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcwYzJkNzQwN2MzODQ1YzQxNzVmZTcwNjQ2NTkyZjI2NTg5ZTdhYTMyMDZmMWQzZWI4MWNiYmVmNDQ4YThkMzYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY2ODNjMDM2N2RlYWZhMGZmNWQ1NzJkZjI5YmQ0ZGM1ZTdkN2IzNmRlNjRmODg2Yzk2MzE2ZTE2YzE0YmZhYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUxMjAxOGU0ZmE0ZTI0NjIwYzk1NjQzNjY1NjE4OGE1NWFjNTM2OWJhMjNiZWVjZjIyZGFmYjllNjJkZGVlYTEifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/chat_info.py#L463-L498",
+          "version": "repo-lines-v1:sha256:4c6bc3041fab7fabe0bf77e131a8083ca7a2701ede18e1f2100c98ca97123725:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQzNTQxODVkN2ZiMDM3YjNlYmNhOGY4MDcxZGJiNTdiMWMxNGE1OTQ5MDc4ZjljMDQ2MjA2N2FiMGJkM2JjMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFiZGYzMTFiNmY0MGE1Nzk2ODgxOWM5NGQ2MGI2ZjZlOWUwNmYxMTA2Nzg2MDE4OGQ2YTA0NWIzZmRmNjZmNDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMxMWQ3YjQ3ODQ0NjA2YTI0OGYzOWE1Y2EwNzg4YTIzOTcyNmJhMzQ1ZTJlMWE1ZTUxYTBhYjllNWZmYjMyNDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-02T17:49:30.625Z"
+    "at": "2026-12-04T08:26:56.603Z"
   }
 }
