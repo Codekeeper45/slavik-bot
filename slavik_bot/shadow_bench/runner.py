@@ -56,6 +56,7 @@ def _shadow_gate_event(
     text: str,
     reply_to_msg_id: Optional[int],
     thread_id: int,
+    trigger_media: Optional[dict[str, Any]] = None,
 ) -> Any:
     """Minimal Telethon-like NewMessage event for replaying Decision-1 (`_decide_context_reply`) in a shadow case."""
     from types import SimpleNamespace
@@ -68,7 +69,14 @@ def _shadow_gate_event(
             forum_topic=bool(thread_id),
             reply_to_top_id=(int(thread_id) if thread_id and rep and rep != int(thread_id) else None),
         )
-    msg = SimpleNamespace(id=int(msg_id), media=None, reply_to=rt, raw_text=text, message=text)
+    has_media = bool(trigger_media and str(trigger_media.get("media_type") or "").strip())
+    msg = SimpleNamespace(
+        id=int(msg_id),
+        media=(SimpleNamespace(kind=str(trigger_media.get("media_type"))) if has_media else None),
+        reply_to=rt,
+        raw_text=text,
+        message=text,
+    )
     sender = SimpleNamespace(id=int(sender_id), bot=False, first_name=sender_name, last_name="", username=sender_username)
 
     async def _get_sender() -> Any:
@@ -580,6 +588,7 @@ async def run_single_shadow_case(
             container_prefix=branch.container_prefix,
         )
         bot._gallery_dir = branch.media_vault_dir
+        bot.stream_moments = None  # never invoke live host yt-dlp/ffmpeg during isolated shadow replays
         bot.commands.sender = bot.sender
         bot.commands.art = bot.art
         bot.commands.sticker_pack = bot.sticker_pack
@@ -608,7 +617,7 @@ async def run_single_shadow_case(
                     sender_id=sender_id,
                     sender_name=sender_name,
                     sender_username=sender_username,
-                    reply_to_msg_id=case.get("reply_to_msg_id"),
+                    reply_to_msg_id=(case.get("reply_to_msg_id") if turn_idx == 0 else None),
                     text=str(prompt_text),
                     media_type=str(trig_media.get("media_type") or ""),
                     media_desc=str(trig_media.get("media_desc") or ""),
@@ -629,6 +638,7 @@ async def run_single_shadow_case(
                                 chat_id=chat_id, msg_id=cur_mid, sender_id=sender_id, sender_name=sender_name,
                                 sender_username=sender_username, text=str(prompt_text),
                                 reply_to_msg_id=case.get("reply_to_msg_id"), thread_id=case_thread_id,
+                                trigger_media=trig_media,
                             ),
                             str(prompt_text),
                             chat_row,

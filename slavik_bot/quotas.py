@@ -183,15 +183,15 @@ class QuotaManager:
             await self.db.add_chat_budget_used(today_str(), chat_id, delta_msg=dm)
 
     async def check_and_consume(
-        self, chat_id: int, user_id: int, kind: str = "msg", is_dm: bool = False
+        self, chat_id: int, user_id: int, kind: str = "msg", is_dm: bool = False, *, skip_cooldown: bool = False
     ) -> QuotaDecision:
         if user_id == self.owner_id and is_dm:
             return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
         async with self._lock:
-            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm)
+            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
 
     async def _check_and_consume_locked(
-        self, chat_id: int, user_id: int, kind: str, is_dm: bool
+        self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False
     ) -> QuotaDecision:
         day = today_str()
         now = time.time()
@@ -303,9 +303,9 @@ class QuotaManager:
             )
 
         # kind == "art"
-        # 1. Per-chat art cooldown check
+        # 1. Per-chat art cooldown check (bypassed for follow-up items inside the SAME turn's multi-art album batch)
         cd_sec = int((chat or {}).get("art_cooldown_sec") or 0)
-        if not is_dm and cd_sec > 0 and cb.get("last_art_ts"):
+        if not skip_cooldown and not is_dm and cd_sec > 0 and cb.get("last_art_ts"):
             since_art = now - float(cb["last_art_ts"])
             if since_art < cd_sec:
                 rem = max(1, int(cd_sec - since_art))

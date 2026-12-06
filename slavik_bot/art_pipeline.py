@@ -67,23 +67,46 @@ def _user_facing_error(e: BaseException) -> str:
     return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
 
 
-def _vision_part(raw: bytes, mime: str, max_side: int = 1600) -> dict[str, Any]:
-    """Image content part for a vision LLM call: refs are downscaled to keep small print legible but tokens bounded."""
+def _vision_part(raw: bytes, mime: str, max_side: int = 1280) -> dict[str, Any]:
+    """Image content part for a vision LLM call: downscales and JPEG-compresses oversized PNGs to keep payload bounded."""
     data, out_mime = raw, (mime or "image/jpeg")
     try:
         from PIL import Image as _Img
 
         with _Img.open(io.BytesIO(raw)) as im:
             im.seek(0)
-            if max(im.size) > max_side or out_mime not in ("image/jpeg", "image/png"):
+            needs_reencode = (
+                max(im.size) > max_side
+                or out_mime not in ("image/jpeg", "image/png")
+                or (out_mime == "image/png" and len(raw) > 250_000)
+            )
+            if needs_reencode:
                 im2 = im.convert("RGB")
                 im2.thumbnail((max_side, max_side))
                 buf = io.BytesIO()
-                im2.save(buf, format="JPEG", quality=88)
+                im2.save(buf, format="JPEG", quality=84, optimize=True)
                 data, out_mime = buf.getvalue(), "image/jpeg"
     except Exception:
         pass
     return {"type": "image_url", "image_url": {"url": f"data:{out_mime};base64,{base64.b64encode(data).decode('ascii')}"}}
+
+
+def _extract_json_obj(txt: str) -> Optional[dict[str, Any]]:
+    """Robustly extract the first valid JSON object from model output without greedy regex pitfalls."""
+    s = str(txt or "")
+    dec = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = s.find("{", pos)
+        if idx < 0:
+            return None
+        try:
+            obj, _ = dec.raw_decode(s, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
 
 
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
@@ -1150,11 +1173,16 @@ class ArtPipeline:
         When the references are already loaded it sees their pixels (not only short descriptions) and returns a
         `checklist` of concrete, verifiable requirements that the visual self-check later compares against."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
-        # "Промпт-мастер" model role from the panel (was configurable but never used)
+        # "Промпт-мастер" model role from the panel; when ref pixels are attached prefer vision_model first.
         aux_model = (
             chat.get("supervisor_model_override")
             or chat.get("aux_model_override")
             or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+        )
+        pm_vision_model = (
+            chat.get("vision_model_override")
+            or await self.db.get_setting("vision_model", "")
+            or aux_model
         )
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
 
@@ -1231,35 +1259,33 @@ class ArtPipeline:
             f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
             f"Запрос: {raw_request}"
         )
-        user_contents: list[Any] = []
+        user_contents: list[tuple[Any, str]] = []
         if ref_images:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке, в каком их получит генератор:"}]
             labels = list(ref_image_labels or [])
             for i, (raw_r, mime_r) in enumerate(ref_images[:6]):
                 lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
                 parts.append({"type": "text", "text": lbl[:400]})
-                parts.append(_vision_part(raw_r, mime_r))
-            user_contents.append(parts)
-        user_contents.append(user_msg)  # text-only retry if the model or provider rejects images
-        for content in user_contents:
+                parts.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
+            user_contents.append((parts, pm_vision_model))
+        user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
+        for content, call_model in user_contents:
             try:
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
-                    model=aux_model,
+                    model=call_model,
                     temperature=0.35,
                     reasoning_effort="none",
                     max_tokens=1800,
                     session_key="prompt_master",
                     allow_fallback=not isinstance(content, list),
                 )
-                m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
-                if m:
-                    data = json.loads(m.group(0))
-                    if isinstance(data, dict) and data.get("prompt"):
-                        if not isinstance(data.get("checklist"), list):
-                            data["checklist"] = []
-                        data["checklist"] = [str(x).strip()[:300] for x in data["checklist"] if str(x).strip()][:20]
-                        return data
+                data = _extract_json_obj(res.get("content") or "")
+                if data and data.get("prompt"):
+                    if not isinstance(data.get("checklist"), list):
+                        data["checklist"] = []
+                    data["checklist"] = [str(x).strip()[:300] for x in data["checklist"] if str(x).strip()][:20]
+                    return data
             except Exception as e:
                 log.warning("Prompt master %s failed: %s", "vision" if isinstance(content, list) else "text", e)
         return {
@@ -1306,15 +1332,18 @@ class ArtPipeline:
             "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
-            + ("" if allow_nsfw else "5) NSFW или сексуализированный контент.\n")
             + "Мелкие стилистические расхождения проблемой не считай. Ответь СТРОГО JSON: "
             '{"ok": true/false, "problems": ["что именно и где не так"], "repair_hint": "точные указания генератору на английском, что исправить, сохранив всё остальное"}'
         )
-        content: list[dict[str, Any]] = [{"type": "text", "text": task}, {"type": "text", "text": "РЕЗУЛЬТАТ:"}, _vision_part(img_bytes, mime)]
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": task},
+            {"type": "text", "text": "РЕЗУЛЬТАТ:"},
+            await asyncio.to_thread(_vision_part, img_bytes, mime),
+        ]
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:400]}"})
-            content.append(_vision_part(raw_r, mime_r))
+            content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
         try:
             res = await self.llm.chat_complete(
                 [{"role": "user", "content": content}],
@@ -1326,9 +1355,8 @@ class ArtPipeline:
                 allow_fallback=False,
             )
             txt = str(res.get("content") or "")
-            m = re.search(r"\{.*\}", txt, flags=re.S)
-            if m:
-                j = json.loads(m.group(0))
+            j = _extract_json_obj(txt)
+            if j is not None:
                 raw_ok = j.get("ok", True)
                 if isinstance(raw_ok, bool):
                     ok = raw_ok
@@ -1775,7 +1803,14 @@ class ArtPipeline:
                     "ref_images": ref_images, "ref_labels": ref_labels, "edit_mode": bool(edit_mode),
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
-                job.qa_verdict = "OK" if ok else f"НАЙДЕНО: {hint[:300]}"
+                if ok and hint == "qa_skipped":
+                    job.qa_verdict = "пропущена (ошибка проверки)"
+                elif ok and hint:
+                    job.qa_verdict = f"OK (замечания: {hint[:220]})"
+                elif ok:
+                    job.qa_verdict = "OK"
+                else:
+                    job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint:
                     job.status = "qa_repair"
                     repaired_prompt = (
@@ -1786,11 +1821,12 @@ class ArtPipeline:
                         img_bytes2, mime2 = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
                         ok2, hint2 = await self.visual_qa_check(img_bytes2, mime2, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
                         img_bytes, mime = img_bytes2, mime2
-                        job.qa_verdict = (
-                            f"ПЕРЕГЕНЕРИРОВАНО, проверка OK (было: {hint[:200]})"
-                            if ok2
-                            else f"ПЕРЕГЕНЕРИРОВАНО, но осталось: {hint2[:300]}"
-                        )
+                        if ok2 and hint2 == "qa_skipped":
+                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, повторная проверка пропущена (было: {hint[:180]})"
+                        elif ok2:
+                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, проверка OK (было: {hint[:200]})"
+                        else:
+                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, но осталось: {hint2[:300]}"
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
                         job.qa_verdict = f"НАЙДЕНО, перегенерация не удалась: {hint[:300]}"
@@ -1824,10 +1860,10 @@ class ArtPipeline:
                 refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "sticker"
                 _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
+                _qa_part = f" [самопроверка: {job.qa_verdict[:180]}]" if job.qa_verdict else ""
                 mdesc_saved = (
-                    f"Сгенерированный стикер [рефы: {refs_str}]{_notes_part}: "
+                    f"Сгенерированный стикер [рефы: {refs_str}]{_qa_part}{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
-                    + (f" | самопроверка: {job.qa_verdict[:300]}" if job.qa_verdict else "")
                 )
             else:
                 ext = "png" if "png" in mime else "jpg"
@@ -1860,10 +1896,10 @@ class ArtPipeline:
                 mtype_saved = "photo"
                 _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
                 _album_part = f" [{album_note}]" if album_note else ""
+                _qa_part = f" [самопроверка: {job.qa_verdict[:180]}]" if job.qa_verdict else ""
                 mdesc_saved = (
-                    f"Сгенерированный арт{_album_part} [рефы: {refs_str}]{_notes_part}: "
+                    f"Сгенерированный арт{_album_part} [рефы: {refs_str}]{_qa_part}{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
-                    + (f" | самопроверка: {job.qa_verdict[:300]}" if job.qa_verdict else "")
                 )
             if sent_id:
                 try:
@@ -2584,22 +2620,23 @@ class ArtPipeline:
         """Synchronous art pipeline for Python Sandbox generate_image() RPC."""
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         lore_rows = await self.db.list_lore_for_chat(int(chat.get('chat_id') or 0))
-        if use_prompt_master:
-            plan = await self.run_prompt_master(raw_request, chat, user_name, [r["title"] for r in lore_rows])
-        else:
-            style_prefix = await self.db.get_setting("art_style_prefix", "")
-            plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": ""}
-        prompt = str(plan.get("prompt") or raw_request).strip()
         ref_images: list[tuple[bytes, str]] = []
-        for ep in (extra_ref_paths or [])[:4]:
+        ref_labels: list[str] = []
+        for idx_e, ep in enumerate((extra_ref_paths or [])[:4], 1):
             p = Path(ep)
             if p.is_file():
                 mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
                 ref_images.append((await asyncio.to_thread(p.read_bytes), mime_e))
-        if plan.get("include_sender_avatar") and len(ref_images) < 4:
-            av = await self._fetch_avatar(client, user_id)
-            if av:
-                ref_images.append(av)
+                ref_labels.append(f"Референс #{idx_e}: файл {p.name}")
+        if use_prompt_master:
+            plan = await self.run_prompt_master(
+                raw_request, chat, user_name, [r["title"] for r in lore_rows],
+                ref_images=ref_images, ref_image_labels=ref_labels,
+            )
+        else:
+            style_prefix = await self.db.get_setting("art_style_prefix", "")
+            plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
+        prompt = str(plan.get("prompt") or raw_request).strip()
         img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
         _nsfw_kw_s = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
         img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw_s)
@@ -2611,7 +2648,8 @@ class ArtPipeline:
             )
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, prompt, vis_model, allow_nsfw,
-                raw_request=raw_request, checklist=list(plan.get("checklist") or []), ref_images=ref_images,
+                raw_request=raw_request, checklist=list(plan.get("checklist") or []),
+                ref_images=ref_images, ref_labels=ref_labels,
             )
             if not ok and hint:
                 try:

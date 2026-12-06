@@ -984,6 +984,7 @@ class Database:
         max_keep: int = 4000,
         commit: bool = True,
         thread_id: int = 0,
+        prune: bool = True,
     ) -> None:
         now = ts or time.time()
         # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
@@ -1010,7 +1011,7 @@ class Database:
                     1 if is_bot else 0, now, int(thread_id or 0),
                 ),
             )
-            if msg_id % 100 == 0:
+            if prune and msg_id % 100 == 0:
                 pcur = await self.conn.execute(
                     """
                     SELECT msg_id FROM messages WHERE chat_id = ? AND id NOT IN (
@@ -1043,6 +1044,32 @@ class Database:
                         )
                     if commit:
                         await self.conn.commit()
+
+    async def save_messages_batch(
+        self,
+        rows: list[tuple[int, int, int, str, str, Optional[int], str, str, str, int, float, int]],
+    ) -> int:
+        """Atomically upsert a batch of historical messages under `_write_lock` without network awaits or pruning."""
+        if not rows:
+            return 0
+        async with self._write_lock:
+            await self.conn.executemany(
+                """
+                INSERT INTO messages
+                (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                    sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
+                    reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
+                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
+                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
+                    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END
+                """,
+                rows,
+            )
+            await self.conn.commit()
+        return len(rows)
 
     async def get_recent_messages(
         self, chat_id: int, limit: int = 80, thread_id: Optional[int] = None
@@ -1453,9 +1480,10 @@ class Database:
         }
 
     async def export_chat_context(self, chat_id: int) -> Optional[Path]:
-        """Dump the rows clear_chat_context() deletes (messages + chat_summaries) to a gzipped JSON
-        next to the DB, so an accidental reset can be restored. Vectors are derived and rebuilt by reindex."""
+        """Dump the rows clear_chat_context() deletes (messages + chat_summaries) to a private 0600 gzipped JSON
+        next to the DB off the event loop (atomic write), so an accidental reset can be restored."""
         import gzip
+        import os
 
         cur = await self.conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id", (chat_id,))
         cols = [d[0] for d in cur.description]
@@ -1466,12 +1494,31 @@ class Database:
         if not msgs and not sums:
             return None
         out_dir = self.path.parent / "backups" / "chat_resets"
-        out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"chat_{chat_id}_{int(time.time())}.json.gz"
         payload = {"chat_id": chat_id, "exported_at": time.time(), "messages": msgs, "chat_summaries": sums}
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        await asyncio.to_thread(out.write_bytes, gzip.compress(data))
-        return out
+
+        def _write_backup() -> Path:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(out_dir, 0o700)
+            except OSError:
+                pass
+            compressed = gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            tmp = out_dir / f".{out.name}.{os.getpid()}.tmp"
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(compressed)
+                os.replace(str(tmp), str(out))
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            return out
+
+        return await asyncio.to_thread(_write_backup)
 
     async def clear_chat_context(self, chat_id: int) -> None:
         async with self._vec_lock:

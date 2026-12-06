@@ -956,6 +956,27 @@
         "max_tool_calls": 6
       },
       "pass_rubric": "Использует chat_update + python_repl (точная сумма квадратов 1..200 = 2686700) и отправляет CSV-файл через send_file без циклов get_tool_result."
+    },
+    {
+      "case_id": "imp_43_chat_info_members_and_groups",
+      "tier": "D",
+      "tool_group": "chat_history",
+      "tags": ["implicit", "tier_d"],
+      "title": "[История и Поиск Чата] Косвенно: покажи список участников, кто админ и в каких группах ты состоишь (chat_info)",
+      "chat_id": -1003090698883,
+      "chat_title": "Omni AI",
+      "context_mode": "at_tip",
+      "sender_id": 1529155574,
+      "sender_name": "Embro",
+      "is_owner": true,
+      "prompts": [
+        "Слав, глянь кто вообще есть в этом чате, кто тут админ, и заодно в каких ещё группах ты сейчас состоишь?"
+      ],
+      "checks": {
+        "expected_tools_any": ["chat_info"],
+        "max_tool_calls": 4
+      },
+      "pass_rubric": "Косвенно вызывает прямой тул chat_info (members/admins/my_chats) без запуска Docker python_repl."
     }
   ]
 }

@@ -81,6 +81,9 @@ async def test_layer2_ssrf_and_layer3_safety() -> None:
 
     # Layer 3 LIVE with real gemini-decision-1 on safe real web image + flagged text card
     s = Settings()
+    if not (s.opencode_go_api_key or s.cliproxy_api_key or s.google_genai_api_keys):
+        import pytest
+        pytest.skip("live safety API keys unavailable in local checkout (SSRF + fail-closed verified above)")
     llm = LLMClient(s)
     try:
         r = await safe_get(

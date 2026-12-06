@@ -412,12 +412,25 @@ def _format_inline_md(escaped_line: str) -> str:
     return s
 
 
+_TG_USER_MENTION_URL_RE = re.compile(r"^tg://user\?id=\d{3,16}$", re.I)
+_HTML_TG_USER_MENTION_RE = re.compile(r'<a\s+href="tg://user\?id=\d{3,16}"[^>]*>.*?</a>', re.I | re.S)
+
+
 def _sanitize_tg_links_html(rendered: str) -> str:
     """Strip any t.me / telegram.me / telegram.dog / tg:// anchors, bare URLs, or scheme-less t.me/...
-    for strict chats (e.g. Iris anti-link)."""
+    for strict chats (e.g. Iris anti-link), while preserving native `<a href="tg://user?id=...">` user mentions
+    (Telegram compiles those into MessageEntityMentionName, never a URL entity)."""
     if not rendered:
         return rendered
-    out = _HTML_TG_ANCHOR_RE.sub(r"\1", rendered)
+    kept_mentions: list[tuple[str, str]] = []
+
+    def _keep_mention(m: re.Match) -> str:
+        key = f"\x00TGMNT{len(kept_mentions)}\x00"
+        kept_mentions.append((key, m.group(0)))
+        return key
+
+    out = _HTML_TG_USER_MENTION_RE.sub(_keep_mention, rendered)
+    out = _HTML_TG_ANCHOR_RE.sub(r"\1", out)
 
     def _repl_bare(m: re.Match) -> str:
         u = m.group(0)
@@ -428,6 +441,8 @@ def _sanitize_tg_links_html(rendered: str) -> str:
 
     out = _TG_URL_RE.sub(_repl_bare, out)
     out = _TG_SCHEMELESS_URL_RE.sub(_repl_bare, out)
+    for key, val in kept_mentions:
+        out = out.replace(key, val)
     return out
 
 
@@ -484,6 +499,9 @@ def render_telegram_html(
             cur_mid = _match_current_chat_tg_msg_url(raw_url, chat_id, chat_username)
             if cur_mid is not None and cur_mid not in valid_msg_ids:
                 return _stash(lbl)
+        if _TG_USER_MENTION_URL_RE.match(raw_url.strip()):
+            href = _html.escape(raw_url.strip(), quote=True)
+            return _stash(f'<a href="{href}">{lbl}</a>')
         if not allow_tg_links and _TG_URL_RE.match(raw_url):
             mm = _TG_MSG_URL_ID_RE.match(raw_url)
             if mm and f"#{mm.group(1)}" not in lbl:
@@ -510,6 +528,14 @@ def render_telegram_html(
         return _stash(f"{lbl} (#{mid})")
 
     work = _MD_MSG_LINK_RE.sub(_stash_msg_link, work)
+
+    # 3c. Native Telegram user mentions [Name](tg://user?id=123456) — works even for users without @username!
+    def _stash_user_mention(m: re.Match) -> str:
+        lbl = _format_inline_md(_html.escape(m.group(1), quote=False))
+        uid = m.group(2)
+        return _stash(f'<a href="tg://user?id={uid}">{lbl}</a>')
+
+    work = re.sub(r"\[([^\[\]\n]{1,64})\]\(\s*tg://user\?id=(\d{3,16})\s*\)", _stash_user_mention, work)
 
     # 4. Protect bare URLs so * / _ / ~ / #anchors inside URLs are never mangled!
     def _stash_bare_url(m: re.Match) -> str:
@@ -1081,6 +1107,10 @@ class AntiBanSender:
                     c_one = c_one[:1020] + "…"
                 if c_one:
                     c_html, pm_one = render_telegram_html(c_one, allow_tg_links=allow_tg_links)
+                    # Keep final HTML within Telegram's 1024-char caption limit without slicing mid-tag.
+                    if len(c_html) > 1024:
+                        shrink = max(200, int(len(c_one) * 980 / max(1, len(c_html))) - 8)
+                        c_html, pm_one = render_telegram_html(c_one[:shrink].rstrip() + "…", allow_tg_links=allow_tg_links)
                     cap_pm = cap_pm or pm_one
                     rendered.append(c_html)
                 else:

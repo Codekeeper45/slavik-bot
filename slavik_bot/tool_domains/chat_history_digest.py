@@ -212,7 +212,14 @@ async def run_chat_ant_search(
         if kw_toks:
             try:
                 srv_hits = await executor._do_chat_search(
-                    queries=kw_toks, sender=sender, limit=40, max_return=40,
+                    queries=kw_toks,
+                    sender=sender,
+                    limit=40,
+                    max_return=40,
+                    period=period,
+                    date_from=date_from,
+                    date_to=date_to,
+                    topic_ids=topic_ids,
                 )
                 for sh in srv_hits:
                     mid = int(sh["msg_id"])
@@ -234,6 +241,29 @@ async def run_chat_ant_search(
                         })
             except Exception as e:
                 log.debug("ant_search all-time server blend skipped: %s", e)
+            # Also search local SQLite messages directly so freshly synced rows (not yet in vec_index) are found.
+            try:
+                for tok in kw_toks[:2]:
+                    db_hits = await executor.ctx.db.search_messages(executor.ctx.chat_id, tok, limit=15)
+                    for dh in db_hits:
+                        mid = int(dh.get("msg_id") or 0)
+                        if not mid or mid in existing_ids or not _in_period(float(dh.get("ts") or 0)):
+                            continue
+                        existing_ids.add(mid)
+                        extra_rows.append({
+                            "msg_id": mid,
+                            "ts": float(dh.get("ts") or 0),
+                            "date_local": "",
+                            "sender_id": int(dh.get("sender_id") or 0),
+                            "sender_name": dh.get("sender_name") or "",
+                            "sender_username": dh.get("sender_username") or "",
+                            "text": dh.get("text") or "",
+                            "media_type": dh.get("media_type") or "",
+                            "media_desc": dh.get("media_desc") or "",
+                            "is_bot": bool(dh.get("is_bot")),
+                        })
+            except Exception as e:
+                log.debug("ant_search local sql blend skipped: %s", e)
         if executor.ctx.vec_mem is not None:
             try:
                 vres = await executor.ctx.vec_mem.hybrid_search(executor.ctx.chat_id, query, kinds=["msg"], limit=25)

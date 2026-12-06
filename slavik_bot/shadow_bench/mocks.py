@@ -336,13 +336,13 @@ class ShadowTelegramClient:
             if filter is not None:
                 fname = type(filter).__name__.lower() if not isinstance(filter, type) else filter.__name__.lower()
                 if "photo" in fname:
-                    wheres.append("media_type='photo'")
+                    wheres.append("LOWER(media_type) IN ('photo','фото','картинка-файл')")
                 elif "video" in fname:
-                    wheres.append("media_type IN ('video','video_note','animation')")
+                    wheres.append("LOWER(media_type) IN ('video','video_note','animation','видео','кружок','гифка')")
                 elif "voice" in fname or "audio" in fname:
-                    wheres.append("media_type IN ('voice','audio')")
+                    wheres.append("LOWER(media_type) IN ('voice','audio','голосовое','аудио')")
                 elif "document" in fname:
-                    wheres.append("media_type IN ('document','sticker','animation','file')")
+                    wheres.append("(LOWER(media_type) IN ('document','sticker','animation','file','стикер','гифка','документ') OR LOWER(media_type) LIKE 'файл:%')")
             if offset_date is not None:
                 ts_d = offset_date.timestamp() if hasattr(offset_date, "timestamp") else float(offset_date)
                 wheres.append("ts <= ?")
@@ -412,9 +412,13 @@ class ShadowTelegramClient:
             if vr and vr["file_path"]:
                 fp = Path(vr["file_path"])
                 if not fp.exists() and self.prod_data_dir:
-                    alt = self.prod_data_dir / "media_vault" / fp.name
-                    if alt.exists():
-                        fp = alt
+                    for alt in (
+                        self.prod_data_dir / "media_vault" / f"chat_{msg.chat_id}" / fp.name,
+                        self.prod_data_dir / "media_vault" / fp.name,
+                    ):
+                        if alt.exists():
+                            fp = alt
+                            break
                 if fp.exists():
                     raw = fp.read_bytes()
         if raw is None:

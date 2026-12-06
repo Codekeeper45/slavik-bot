@@ -114,60 +114,71 @@ async def test_db_quotas_dynamic_cooldown_llm_tts_and_panel():
         assert len(hits) == 1 and "GTX 1050" in hits[0]["text"]
         print("[PASS] DB & QuotaManager (5h, silent cutoff, PRO, dynamic limits, art cooldown, history search)")
 
-        # Live LLM & Sandbox Slavik persona check
+        # Live LLM & Sandbox Slavik persona check + FastAPI Web Panel offline test
         llm = LLMClient(settings)
-        bot = SlavikUserbot(settings, db, llm)
-        await bot.bootstrap_defaults()
+        try:
+            bot = SlavikUserbot(settings, db, llm)
+            await bot.bootstrap_defaults()
 
-        models = await llm.list_models()
-        assert len(models) > 5, f"Expected models, got {models}"
-        print(f"[PASS] Providers reachable ({len(models)} models)")
+            # FastAPI Web Panel auth, activity management, cache stats & zero-secret check (100% offline!)
+            import httpx
+            if not settings.web_panel_token:
+                settings.web_panel_token = "tok_test_core"
+            app = create_app(settings, db, llm, bot)
+            hdrs = {"Authorization": f"Bearer {settings.web_panel_token}"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as tc:
+                assert (await tc.get("/api/status")).status_code == 401
+                r_ok = await tc.get("/api/status", headers=hdrs)
+                assert r_ok.status_code == 200
+                j_st = r_ok.json()
+                assert "art_jobs" in j_st and "cache_hit_pct" in j_st["stats"]
+                body_txt = r_ok.text
+                if settings.telegram_api_hash:
+                    assert settings.telegram_api_hash not in body_txt
+                if settings.cliproxy_api_key:
+                    assert settings.cliproxy_api_key not in body_txt
+                if settings.opencode_go_api_key:
+                    assert settings.opencode_go_api_key not in body_txt
+                if settings.web_panel_token:
+                    assert settings.web_panel_token not in body_txt
 
-        sim = await bot.simulate_reply(
-            "Славик ку, ты тут? Че думаешь про новые нейронки, опять хайп или рил годнота?",
-            as_owner=True,
-            persona_id="slavik",
-        )
-        assert sim["chunks"], "Empty reply from Slavik"
-        print(f"[PASS] Live Slavik reply ({sim['model']}, {sim['latency_ms']}ms):")
-        for ch in sim["chunks"]:
-            print(f"    Slavik: {ch}")
+                # Activity table GET + POST add/set/reset
+                r_act = await tc.get("/api/chats/-1001/activity", headers=hdrs)
+                assert r_act.status_code == 200 and r_act.json()["dynamic_active"] is True
+                r_set = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 4242, "action": "set", "value": 30})
+                assert r_set.status_code == 200
+                sub_after = await db.get_subscription(-1001, 4242)
+                cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], True)
+                assert cap_after == 30, f"Expected cap 30 after set, got {cap_after}"
+                r_rst = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 5001, "action": "reset", "value": 0})
+                assert r_rst.status_code == 200
+            print("[PASS] Web Panel v1.1 API (auth, zero-secret, cache stats, art_jobs, activity set/reset)")
 
-        # Live TTS OGG Opus synthesis test
-        ogg = await llm.synthesize_voice_ogg("Та ладно, проверка связи, всё работает", provider="edge")
-        assert ogg[:4] == b"OggS" and len(ogg) > 1000, f"Invalid OGG voice bytes: len={len(ogg)}"
-        print(f"[PASS] Voice OGG Opus synthesis ({len(ogg)} bytes)")
+            if not (settings.opencode_go_api_key or settings.cliproxy_api_key):
+                import pytest
+                pytest.skip("live LLM API keys unavailable in local checkout (DB, Quota & Web Panel checks passed)")
 
-        # FastAPI Web Panel auth, activity management, cache stats & zero-secret check
-        import httpx
-        app = create_app(settings, db, llm, bot)
-        hdrs = {"Authorization": f"Bearer {settings.web_panel_token}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as tc:
-            assert (await tc.get("/api/status")).status_code == 401
-            r_ok = await tc.get("/api/status", headers=hdrs)
-            assert r_ok.status_code == 200
-            j_st = r_ok.json()
-            assert "art_jobs" in j_st and "cache_hit_pct" in j_st["stats"]
-            body_txt = r_ok.text
-            assert settings.telegram_api_hash not in body_txt
-            assert settings.cliproxy_api_key not in body_txt
-            assert settings.opencode_go_api_key not in body_txt
-            assert settings.web_panel_token not in body_txt
+            models = await llm.list_models()
+            assert len(models) > 5, f"Expected models, got {models}"
+            print(f"[PASS] Providers reachable ({len(models)} models)")
 
-            # Activity table GET + POST add/set/reset
-            r_act = await tc.get("/api/chats/-1001/activity", headers=hdrs)
-            assert r_act.status_code == 200 and r_act.json()["dynamic_active"] is True
-            r_set = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 4242, "action": "set", "value": 30})
-            assert r_set.status_code == 200
-            sub_after = await db.get_subscription(-1001, 4242)
-            cap_after, _, _ = qm.compute_user_caps(await db.get_chat(-1001), "pro", sub_after["bonus_msg"], sub_after["bonus_art"], True)
-            assert cap_after == 30, f"Expected cap 30 after set, got {cap_after}"
-            r_rst = await tc.post("/api/chats/-1001/activity", headers=hdrs, json={"user_id": 5001, "action": "reset", "value": 0})
-            assert r_rst.status_code == 200
-        print("[PASS] Web Panel v1.1 API (auth, zero-secret, cache stats, art_jobs, activity set/reset)")
+            sim = await bot.simulate_reply(
+                "Славик ку, ты тут? Че думаешь про новые нейронки, опять хайп или рил годнота?",
+                as_owner=True,
+                persona_id="slavik",
+            )
+            assert sim["chunks"], "Empty reply from Slavik"
+            print(f"[PASS] Live Slavik reply ({sim['model']}, {sim['latency_ms']}ms):")
+            for ch in sim["chunks"]:
+                print(f"    Slavik: {ch}")
 
-        await llm.close()
-        await db.close()
+            # Live TTS OGG Opus synthesis test
+            ogg = await llm.synthesize_voice_ogg("Та ладно, проверка связи, всё работает", provider="edge")
+            assert ogg[:4] == b"OggS" and len(ogg) > 1000, f"Invalid OGG voice bytes: len={len(ogg)}"
+            print(f"[PASS] Voice OGG Opus synthesis ({len(ogg)} bytes)")
+        finally:
+            await llm.close()
+            await db.close()
 
 
 if __name__ == "__main__":

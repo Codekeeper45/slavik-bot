@@ -564,6 +564,7 @@ class SlavikUserbot:
             + list(getattr(self.commands, "_auto_del_tasks", set()))
             + list(getattr(self.art, "_tasks", set()))
             + list(getattr(getattr(self, "enrichment", None), "_bg_tasks", set()))
+            + list(getattr(getattr(self, "stream_moments", None), "_tasks", {}).values())
         )
         for t in all_tasks:
             t.cancel()
@@ -653,9 +654,11 @@ class SlavikUserbot:
         except (TypeError, ValueError):
             return 7.0
 
-    async def heal_recent_history(self, chat_id: int, days: Optional[float] = None) -> dict[str, Any]:
+    async def heal_recent_history(
+        self, chat_id: int, days: Optional[float] = None, *, time_budget_sec: float = 180.0
+    ) -> dict[str, Any]:
         """Keep at least `history_keep_days` of real Telegram history in the local cache of a chat:
-        pulls a missing head and interior holes (e.g. after a reset or downtime). No media/vision cost."""
+        pulls missing head, tail (downtime) and interior holes under one shared budget. No media/vision cost."""
         from .history_sync import ensure_history_coverage
 
         if not self.client or not self.authorized:
@@ -666,7 +669,8 @@ class SlavikUserbot:
                 self.client, self.db, int(chat_id),
                 start_ts=time.time() - d * 86400.0,
                 me_id=int(self.me.id) if self.me else 0,
-                max_msgs=40000, time_budget_sec=240.0,
+                owner_id=int(self.settings.owner_id or 0),
+                max_msgs=40000, time_budget_sec=float(time_budget_sec),
                 max_keep=int(self.settings.max_stored_msgs_per_chat),
             )
         except Exception as e:
@@ -687,7 +691,10 @@ class SlavikUserbot:
         except Exception:
             return
         for ch in chats:
-            await self.heal_recent_history(int(ch["chat_id"]))
+            res = await self.heal_recent_history(int(ch["chat_id"]))
+            if int(res.get("flood_wait_sec") or 0) > 0:
+                log.warning("heal_recent_history_all stopping early due to FloodWait(%ss)", res["flood_wait_sec"])
+                break
 
     async def sync_dialogs(self, limit: int = 80) -> list[dict[str, Any]]:
         if not self.client or not self.authorized:
@@ -1232,8 +1239,14 @@ class SlavikUserbot:
             # Re-check at least hourly: an admin may lift the mute early; a still-active mute just re-blocks on next send.
             self._write_blocked_until[cid] = min(until_ts, time.time() + 3600.0)
             emit_event("write_blocked", chat_id=cid, ok=False, data={"until": until_ts, "error_type": ename})
-            if cid not in self._kick_alerted:
+            mute_last = getattr(self, "_mute_alert_last_ts", None)
+            if mute_last is None:
+                mute_last = {}
+                self._mute_alert_last_ts = mute_last
+            now_m = time.time()
+            if cid not in self._kick_alerted and (now_m - float(mute_last.get(cid, 0.0))) >= 43200.0:
                 self._kick_alerted.add(cid)
+                mute_last[cid] = now_m
                 await self._send_owner_alert(
                     f"⚠️ В чате «{title}» (`{cid}`) запрещена отправка сообщений (`{ename}` — мут или нет прав)."
                 )
@@ -1300,18 +1313,23 @@ class SlavikUserbot:
     _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
     _GLUED_LATIN_RE = re.compile(r"[а-яё]{2,}[a-z]{4,}")
     _NON_RU_CYR_RE = re.compile(r"[үөһӊҥ]")
+    _INTENTIONAL_SCRIPT_HINT_RE = re.compile(
+        r"\b(казах\w*|қазақ\w*|япон\w*|китай\w*|корей\w*|иероглиф\w*|кандзи|хираган\w*|катакан\w*|хангыль|перевод\w*|переведи|как будет|по-японски|по-китайски|по-корейски|по-казахски)\b",
+        flags=re.I,
+    )
 
     @classmethod
     def _text_integrity_issue(cls, draft: str, trigger_text: str = "") -> str:
         """Decoding-glitch check (protocol, not meaning): script the model never meant to emit.
-        Skips code blocks/links and anything the trigger itself contains."""
+        Skips code blocks/links, anything the trigger itself contains, and intentional translation/script requests."""
         d = re.sub(r"```.*?```|`[^`]*`|https?://\S+", " ", draft or "", flags=re.S)
         trig = trigger_text or ""
         if not re.search(r"[А-Яа-яЁё]", d):
             return ""
-        if cls._CJK_RE.search(d) and not cls._CJK_RE.search(trig):
+        script_requested = bool(cls._INTENTIONAL_SCRIPT_HINT_RE.search(trig))
+        if not script_requested and cls._CJK_RE.search(d) and not cls._CJK_RE.search(trig):
             return "иероглифы в русском тексте"
-        if cls._NON_RU_CYR_RE.search(d.lower()) and not cls._NON_RU_CYR_RE.search(trig.lower()):
+        if not script_requested and cls._NON_RU_CYR_RE.search(d.lower()) and not cls._NON_RU_CYR_RE.search(trig.lower()):
             return "буквы чужой кириллицы"
         m = cls._GLUED_LATIN_RE.search(d.lower())
         if m and m.group(0) not in trig.lower():
@@ -1322,7 +1340,7 @@ class SlavikUserbot:
     CONTEXT_RECON_TOOLS = frozenset({
         "chat_read_context", "chat_read_history", "chat_search", "chat_ant_search", "get_chat_digest",
         "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image",
-        "web_search", "web_extract", "chat_analytics", "chat_sql",
+        "web_search", "web_extract", "chat_analytics", "chat_sql", "chat_info",
     })
 
     @classmethod
@@ -1330,12 +1348,13 @@ class SlavikUserbot:
         cls, trigger_kind: str, draft_text: str, ok_tool_names: set[str], *, already_retried: bool, last_step: bool
     ) -> str:
         """Protocol check for Decision-1 (`context_ai`) interjections only: before speaking unasked, Slavik must have
-        read the exchange around the trigger (or a source). Returns the nudge text, or "" when the turn may proceed.
-        The model still decides whether to speak; `[SILENT]` always passes. Random `spontaneous` turns are untouched."""
+        read the exchange around the trigger (or a source). Pure inline reactions and `[SILENT]` pass immediately."""
         if trigger_kind != "context_ai" or already_retried or last_step:
             return ""
         d = (draft_text or "").strip()
         if not d or "[SILENT]" in d:
+            return ""
+        if re.fullmatch(r"(?:\[\s*react\b[^\]]*\]\s*)+", d, flags=re.I):
             return ""
         if ok_tool_names & cls.CONTEXT_RECON_TOOLS:
             return ""
@@ -1927,6 +1946,13 @@ class SlavikUserbot:
         """Classify why Slavik should reply: 'direct' | 'spontaneous' | 'context_ai' | None."""
         cid = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
         mid = int(getattr(event, "id", 0) or 0)
+        snd_id = int(getattr(event, "sender_id", 0) or 0)
+        if snd_id and snd_id != int(self.settings.owner_id or 0):
+            snd_un = str(getattr(getattr(event, "sender", None), "username", "") or "")
+            if await self.db.is_user_ignored(snd_id, snd_un):
+                self._record_trigger_meta(cid, mid, reason="ignored_sender")
+                return None
+
         if is_dm:
             if event.sender_id == self.settings.owner_id:
                 self._record_trigger_meta(cid, mid, reason="dm_owner")
@@ -1936,13 +1962,6 @@ class SlavikUserbot:
                 return "direct"
             self._record_trigger_meta(cid, mid, reason="dm_disabled")
             return None
-
-        snd_id = int(getattr(event, "sender_id", 0) or 0)
-        if snd_id and snd_id != int(self.settings.owner_id or 0):
-            snd_un = str(getattr(getattr(event, "sender", None), "username", "") or "")
-            if await self.db.is_user_ignored(snd_id, snd_un):
-                self._record_trigger_meta(cid, mid, reason="ignored_sender")
-                return None
 
         if self._is_write_blocked(cid):
             # Muted/restricted: Telegram rejects any send, so a turn would only burn tokens and time.
@@ -2429,6 +2448,8 @@ class SlavikUserbot:
         chat = await self.db.get_chat(chat_id)
         if not chat or not chat.get("enabled") or not chat.get("allow_deletion_react", 0):
             return
+        if self._is_write_blocked(chat_id):
+            return
         if not _in_active_hours(chat.get("active_hours", "")):
             return
         _, hour, _ = self.living._today_local()
@@ -2436,6 +2457,10 @@ class SlavikUserbot:
             return
         for row in cand_rows[:3]:
             if not row or row.get("is_bot"):
+                continue
+            r_sid = int(row.get("sender_id") or 0)
+            r_sun = str(row.get("sender_username") or "")
+            if r_sid and r_sid != int(self.settings.owner_id or 0) and await self.db.is_user_ignored(r_sid, r_sun):
                 continue
             age = time.time() - float(row.get("ts") or 0)
             txt = (row.get("text") or "").strip()
@@ -2864,14 +2889,20 @@ class SlavikUserbot:
                 )
             return
 
-        try:
-            if await self.commands.try_handle(
-                self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
-            ):
+        is_ignored_sender = bool(
+            sender_id
+            and not is_owner
+            and await self.db.is_user_ignored(sender_id, sender_username)
+        )
+        if not is_ignored_sender and (is_owner or not self._is_write_blocked(chat_id)):
+            try:
+                if await self.commands.try_handle(
+                    self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
+                ):
+                    return
+            except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
+                await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
-        except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-            await self._handle_chat_access_error(chat_id, chat_title, ae)
-            return
 
         if not chat.get("enabled") and not (is_dm and is_owner):
             return
@@ -2943,19 +2974,20 @@ class SlavikUserbot:
                 username=sender_username,
                 chat_allow_nsfw=bool(chat.get("allow_nsfw", 0)),
             )
-        # Correlate human replies to Slavik and post-autonomous follow-ups back to turn_id
-        try:
-            await self._correlate_incoming_followup(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                msg_id=int(event.id),
-                reply_to_id=reply_to_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                text=stored_text,
-            )
-        except Exception as e_fb:
-            log.debug("incoming followup correlation skipped: %s", e_fb)
+        # Correlate human replies to Slavik and post-autonomous follow-ups back to turn_id (skip ignored users!)
+        if not is_ignored_sender:
+            try:
+                await self._correlate_incoming_followup(
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    msg_id=int(event.id),
+                    reply_to_id=reply_to_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    text=stored_text,
+                )
+            except Exception as e_fb:
+                log.debug("incoming followup correlation skipped: %s", e_fb)
         triggered = await self._is_triggered(event, text, chat, is_dm)
         trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
         tmeta = self._pop_trigger_meta(chat_id, int(event.id))
@@ -3655,23 +3687,28 @@ class SlavikUserbot:
                             await self.db.update_message_media_desc(chat_id, int(reply_to_id), _v_desc[:500])
                     except Exception as _ve:
                         log.debug("On-demand reply vision skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ve)
-                elif _tgt_mt in ("голосовое", "кружок", "аудио", "voice", "audio") and not re.search(
-                    r"[А-Яа-яЁёA-Za-z]{3,}", re.sub(r"длительность|duration|Расшифровка|кружок|голосовое", "", _tgt_md)
-                ):
-                    # Review #1561: the owner replied to a fresh voice before background STT finished → "не расшифровалось".
-                    # Transcribe the reply target on demand (bounded) so Slavik actually hears what he is asked about.
-                    try:
-                        _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id)) if self.client is not None else None
-                        if _r_msg and getattr(_r_msg, "media", None):
-                            _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=25.0)
-                            _a_desc = (_a_desc or "").strip()
-                            if _a_desc and re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _a_desc):
-                                _a_desc = f"Расшифровка ({_tgt_mt}): {_a_desc}"[:800]
-                                tgt = dict(tgt)
-                                tgt["media_desc"] = _a_desc
-                                await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_desc)
-                    except Exception as _ae:
-                        log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
+                elif _tgt_mt in ("голосовое", "кружок", "аудио", "voice", "audio", "video_note"):
+                    _audio_meta_re = re.compile(
+                        r"длительность|duration|Расшифровка|кружок|голосовое|аудио|Трек|Исполнитель|файл|Речь в кружке",
+                        flags=re.I,
+                    )
+                    if not re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _tgt_md)):
+                        # Review #1561: transcribe the reply target on demand (bounded) so Slavik actually hears it.
+                        try:
+                            _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id)) if self.client is not None else None
+                            if _r_msg and getattr(_r_msg, "media", None):
+                                _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=25.0)
+                                _a_desc = (_a_desc or "").strip()
+                                if _a_desc and re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _a_desc)):
+                                    if _a_desc.startswith(("Расшифровка", "Речь в кружке:")):
+                                        _a_saved = _a_desc[:700]
+                                    else:
+                                        _a_saved = f"Расшифровка ({_tgt_mt}): {_a_desc}"[:700]
+                                    tgt = dict(tgt)
+                                    tgt["media_desc"] = _a_saved
+                                    await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_saved)
+                        except Exception as _ae:
+                            log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
                 who = "тебе (Славику)" if tgt.get("is_bot") else _safe_display_name(tgt.get("sender_name") or "участнику")
                 media = f" [{tgt.get('media_type')}: {tgt.get('media_desc')}]" if tgt.get("media_desc") else (
                     f" [{tgt.get('media_type')}]" if tgt.get("media_type") else ""
@@ -3947,6 +3984,8 @@ class SlavikUserbot:
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
             stream_moments=getattr(self, "stream_moments", None),
+            owner_alert_fn=self._send_owner_alert,
+            on_write_forbidden=lambda exc: self._handle_chat_access_error(chat_id, str(chat.get("title") or chat_id), exc),
             thread_id=thread_id,
             reply_to_id=reply_to_id,
             trigger_text=trigger_text,
@@ -3989,10 +4028,15 @@ class SlavikUserbot:
         last_effort_chosen = str(effort or "low")
         sandbox_boot_ms_total = 0
         sender_pacing_ms = 0
+        _hidden_tools: set[str] = set()
+        if not sandbox_allowed:
+            _hidden_tools.add("python_repl")
+        if not _sc_enabled:
+            _hidden_tools.add("style_consult")
         turn_tools = (
             TOOL_SCHEMAS
-            if sandbox_allowed
-            else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") != "python_repl"]
+            if not _hidden_tools
+            else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
         consec_dups = 0
         progress_nudged = False
@@ -4558,11 +4602,16 @@ class SlavikUserbot:
             suppressed_reason = "duplicate_of_progress"
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
-        # An unasked turn may read the chat first (the Decision-1 protocol asks for exactly that) and then decide to stay
-        # quiet: read-only recon must not turn `[SILENT]` into a forced "summary of what I found" posted to the group.
+        # An unasked turn may run any read-only recon tool and then decide to stay quiet:
+        # read-only recon must never turn `[SILENT]` into a forced third-person report posted to the group.
+        _all_ok_read_only = (
+            all(ToolExecutor.is_read_only_call(o.tool) for o in tctx.ledger.outcomes if o.ok)
+            if tctx.ledger.outcomes
+            else (ok_tool_names <= self.CONTEXT_RECON_TOOLS)
+        )
         _is_silent_opt_out = bool(
             trigger_kind in ("context_ai", "spontaneous")
-            and ok_tool_names <= self.CONTEXT_RECON_TOOLS
+            and _all_ok_read_only
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_texts_in_turn
@@ -4603,7 +4652,7 @@ class SlavikUserbot:
             _chose_silent = True
         _autonomous_no_tool_silent = bool(
             trigger_kind in ("context_ai", "spontaneous")
-            and not ok_tool_names
+            and _all_ok_read_only
             and (bool(inline_reacts) or bool(err_txt))
         )
         if (
@@ -4622,7 +4671,7 @@ class SlavikUserbot:
             if not err_txt:
                 try:
                     _fix_prompt = (
-                        "Ответь обычным человеческим текстом без каких-либо технических тегов и вызовов функций — кратко подведи итог по тому, что уже нашёл."
+                        "Ответь обычным человеческим текстом без технических тегов (включая [SILENT]) и вызовов функций — кратко подведи итог по тому, что уже нашёл/сделал."
                         if ok_tool_names
                         else f"Ответь коротко и живо обычным текстом без технических тегов (включая [SILENT]) по сообщению #{msg_id} («{clean_trig[:140]}»)."
                     )
@@ -4644,10 +4693,17 @@ class SlavikUserbot:
                     total_ct += int(res_fix.get("completion_tokens") or 0)
                     total_ms += int(res_fix.get("latency_ms") or 0)
                     final_text = self._clean_final_text(res_fix.get("content") or "")
-                    final_text, _ = extract_inline_reactions(final_text, int(msg_id or 0))
+                    final_text, fix_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+                    if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
+                        for fr_mid, fr_em in fix_reacts[:2]:
+                            try:
+                                await executor.execute("react_to_message", {"msg_id": fr_mid, "emoji": fr_em})
+                                sent_inline_reaction = True
+                            except Exception:
+                                pass
                     if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
                         final_text = ""
-                        if _chose_silent:
+                        if _chose_silent and (not ok_tool_names or _all_ok_read_only):
                             _silent_twice = True
                 except Exception as e_fix:
                     log.warning("Post-empty clean retry failed: %s", e_fix)
@@ -4657,7 +4713,7 @@ class SlavikUserbot:
                 suppressed_reason = "silent_twice"
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id,
                            data={"reason": suppressed_reason, "trigger_kind": trigger_kind})
-            elif not final_text and trigger_kind not in ("context_ai", "spontaneous"):
+            elif not final_text and not sent_inline_reaction and trigger_kind not in ("context_ai", "spontaneous"):
                 final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!
@@ -4679,7 +4735,27 @@ class SlavikUserbot:
             db_known_ids.update(int(k) for k in (extra_reply_targets or {}).keys() if int(k or 0) > 0)
             max_known_id = max(turn_verified_ids | db_known_ids, default=int(msg_id or 0))
 
-            # Minimal safety guard on inline [reply #id]: block ONLY self-reply or impossible future/zero IDs!
+            # Minimal safety guard on inline [reply #id] & [quote #id: ...]: block self-reply, impossible IDs, and ignored targets!
+            async def _is_ignored_msg_target(tid: int, row_hint: Optional[dict[str, Any]]) -> bool:
+                if eff_is_owner or tid <= 0 or not hasattr(self.db, "is_user_ignored"):
+                    return False
+                r_ig = row_hint
+                if r_ig is None:
+                    r_ig = await self.db.get_message_by_id(chat_id, tid)
+                ig_uid = int((r_ig or {}).get("sender_id") or 0)
+                ig_un = str((r_ig or {}).get("sender_username") or "")
+                if r_ig is None and self.client is not None:
+                    try:
+                        lm = await self.client.get_messages(chat_id, ids=tid)
+                        if isinstance(lm, list):
+                            lm = lm[0] if lm else None
+                        if lm is not None:
+                            ig_uid = int(getattr(lm, "sender_id", 0) or 0)
+                            ig_un = str(getattr(getattr(lm, "sender", None), "username", "") or "")
+                    except Exception:
+                        pass
+                return bool((ig_uid or ig_un) and await self.db.is_user_ignored(ig_uid, ig_un))
+
             _m_ro = re.match(r"^\s*\[\s*reply\s*#?\s*(\d+)\s*\]\s*", final_text, flags=re.I)
             if _m_ro:
                 _ro_id = int(_m_ro.group(1))
@@ -4690,10 +4766,17 @@ class SlavikUserbot:
                     _ro_id <= 0
                     or (max_known_id > 0 and _ro_id > max_known_id)
                     or (_ro_row and _ro_row.get("is_bot"))
+                    or await _is_ignored_msg_target(_ro_id, _ro_row)
                 )
                 if _is_self_or_impossible:
-                    log.info("Stripped invalid inline [reply #%s] chat=%s trig=#%s", _ro_id, chat_id, msg_id)
+                    log.info("Stripped invalid/ignored inline [reply #%s] chat=%s trig=#%s", _ro_id, chat_id, msg_id)
                     final_text = final_text[_m_ro.end() :].lstrip()
+            for _qm in list(re.finditer(r"\[\s*quote\s+#?(\d+)\s*:[^\]]*\]", final_text, flags=re.I)):
+                _q_tid = int(_qm.group(1))
+                _q_row = next((m for m in recent if int(m.get("msg_id") or 0) == _q_tid), None)
+                if await _is_ignored_msg_target(_q_tid, _q_row):
+                    log.info("Stripped ignored inline [quote #%s] chat=%s trig=#%s", _q_tid, chat_id, msg_id)
+                    final_text = final_text.replace(_qm.group(0), "", 1).strip()
 
             cand_link_ids = extract_candidate_msg_ids(final_text, chat_id=chat_id, chat_username=chat_un)
             valid_link_ids: set[int] = set(turn_verified_ids)
@@ -5086,7 +5169,7 @@ class SlavikUserbot:
             self._last_turn_activity_ts = time.monotonic()
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
-        if not _is_silent_opt_out:
+        if not _is_silent_opt_out and not _silent_twice:
             self._spawn_bg(
                 self.memory.maybe_reflect_episode(
                     chat_id=chat_id,

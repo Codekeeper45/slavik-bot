@@ -52,7 +52,7 @@ for attempt in range(3):
     out = generate_image(prompt, refs=refs, use_prompt_master=False)
     verdict = inspect_image(out, CHECK)
     print(attempt, verdict)
-    if '"ok": true' in verdict.replace(" ", "").replace("True", "true"):
+    if '"ok":true' in verdict.replace(" ", "").replace("True", "true"):
         break
     # Чини именно найденные дефекты: допиши в промпт конкретику по сломанной зоне
     prompt += " Fix: " + verdict[-300:]

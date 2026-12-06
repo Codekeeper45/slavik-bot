@@ -636,7 +636,10 @@ def format_art_generation_meta(
     req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:max_req]
     prm_s = re.sub(r"\s+", " ", str(gen.get("scene_prompt") or "")).strip()[:max_prompt]
     notes_s = re.sub(r"\s+", " ", str(gen.get("ref_notes") or "")).strip()[:240]
+    qa_s = re.sub(r"\s+", " ", str(gen.get("qa_verdict") or "")).strip()[:200]
     bits = [f"• Арт #{mid} ({kind}{edit_lbl}) | Рефы: [{refs_s}]"]
+    if qa_s:
+        bits.append(f"самопроверка: {qa_s}")
     if notes_s:
         bits.append(f"директивы рефов: «{notes_s}»")
     if req_s:
