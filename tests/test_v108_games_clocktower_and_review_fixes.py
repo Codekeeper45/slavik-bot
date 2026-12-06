@@ -531,3 +531,40 @@ async def test_chat_game_manager_all_6_modes_and_dm_bridge(tmp_path):
     finally:
         gm.stop_timers()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_zombie_game_auto_expires_and_mentions_only_chat_never_hijacked(tmp_path):
+    """Regression for Toster chat incident (zombie quiz #2 from 8 days ago triggering every message)."""
+    from slavik_bot.clocktower.tg_bridge import classify_group_game_trigger
+
+    db = Database(tmp_path / "zombie.db")
+    await db.connect()
+    try:
+        cid = -1001000001504
+        await db.upsert_chat(cid, title="Тостер Скрипт (Chat)", chat_type="group")
+        await db.update_chat(cid, enabled=1, allow_mentions=1, allow_spontaneous=0, allow_context_ai=0, strict_hard_limits=1)
+        chat_strict = await db.get_chat(cid)
+        gm = ChatGameManager(db, llm=None)
+
+        # 1. Fresh quiz in mentions-only / strict_hard_limits chat must NOT hijack arbitrary chatter!
+        r_q = await gm.start_game(cid, "quiz")
+        assert r_q["ok"]
+        trig_chatter, _ = await classify_group_game_trigger(gm, chat_strict, cid, 555, "как мило погода в гугле")
+        assert trig_chatter is None
+        trig_at, _ = await classify_group_game_trigger(gm, chat_strict, cid, 555, "@owner приди сюда")
+        assert trig_at is None
+        trig_dots, _ = await classify_group_game_trigger(gm, chat_strict, cid, 555, "...")
+        assert trig_dots is None
+        # Explicit 'ответ: ...' still works even in strict chat!
+        trig_exp, _ = await classify_group_game_trigger(gm, chat_strict, cid, 555, "ответ: торий")
+        assert trig_exp == "direct"
+
+        # 2. Stale (>1h old) quiz automatically expires on get_active_game() and never grants unlimited quota!
+        old_ts = time.time() - 7200.0
+        await db.conn.execute("UPDATE game_sessions SET created_at=?, updated_at=? WHERE id=?", (old_ts, old_ts, r_q["game_id"]))
+        await db.conn.commit()
+        assert await db.get_active_game(cid) is None
+        assert await gm.is_active_game_turn(cid, 555, is_dm=False) is False
+    finally:
+        await db.close()

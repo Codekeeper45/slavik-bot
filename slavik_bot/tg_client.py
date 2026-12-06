@@ -2149,7 +2149,7 @@ class SlavikUserbot:
                 return "context_ai"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
-        g_trig, g_rsn = await classify_group_game_trigger(self.games, cid, snd_id, low)
+        g_trig, g_rsn = await classify_group_game_trigger(self.games, chat, cid, snd_id, low)
         if g_trig:
             self._record_trigger_meta(cid, mid, reason=g_rsn)
             return g_trig
