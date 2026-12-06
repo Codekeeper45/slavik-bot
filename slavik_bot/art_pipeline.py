@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html as _html
 import io
 import json
@@ -64,6 +65,25 @@ def _user_facing_error(e: BaseException) -> str:
     if isinstance(e, httpx.HTTPError):
         return "генератор картинок сейчас недоступен"
     return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
+
+
+def _vision_part(raw: bytes, mime: str, max_side: int = 1600) -> dict[str, Any]:
+    """Image content part for a vision LLM call: refs are downscaled to keep small print legible but tokens bounded."""
+    data, out_mime = raw, (mime or "image/jpeg")
+    try:
+        from PIL import Image as _Img
+
+        with _Img.open(io.BytesIO(raw)) as im:
+            im.seek(0)
+            if max(im.size) > max_side or out_mime not in ("image/jpeg", "image/png"):
+                im2 = im.convert("RGB")
+                im2.thumbnail((max_side, max_side))
+                buf = io.BytesIO()
+                im2.save(buf, format="JPEG", quality=88)
+                data, out_mime = buf.getvalue(), "image/jpeg"
+    except Exception:
+        pass
+    return {"type": "image_url", "image_url": {"url": f"data:{out_mime};base64,{base64.b64encode(data).decode('ascii')}"}}
 
 
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
@@ -1122,8 +1142,13 @@ class ArtPipeline:
         ref_context: Optional[list[str]] = None,
         ref_notes: str = "",
         edit_mode: bool = False,
+        ref_images: Optional[list[tuple[bytes, str]]] = None,
+        ref_image_labels: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan."""
+        """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan.
+
+        When the references are already loaded it sees their pixels (not only short descriptions) and returns a
+        `checklist` of concrete, verifiable requirements that the visual self-check later compares against."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
         # "Промпт-мастер" model role from the panel (was configurable but never used)
         aux_model = (
@@ -1156,11 +1181,12 @@ class ArtPipeline:
             "Верни СТРОГО JSON-объект:\n"
             '{"idea": "одна фраза на русском — суть кадра", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"prompt": "vivid, concrete English art-directed prompt (100-180 words)", '
+            '"prompt": "vivid, concrete English art-directed prompt (100-180 words; longer when needed to list every required element and text)", '
             '"include_sender_avatar": true/false, '
             '"participant_names": ["..."], '
             '"fandom_queries": ["..."], '
-            '"web_ref_query": ""}\n'
+            '"web_ref_query": "", '
+            '"checklist": ["короткое проверяемое требование", "..."]}\n'
             "ПРАВИЛА АРТ-ДИРЕКШНА И АНТИ-НЕЙРОСЛОПА:\n"
             + sticker_rules
             + ref_mode_rule
@@ -1168,7 +1194,11 @@ class ArtPipeline:
             "- ПИК СОБЫТИЯ: показывай кульминацию действия и живую реакцию персонажей в сам момент события, а НЕ скучное статичное позирование в камеру.\n"
             "- АНТИ-НЕЙРОСЛОП (СТРОГО): НИКОГДА не используй дешёвые ИИ-клише вроде 'vibrant anime-comic', 'epic cinematic lighting', 'masterpiece, best quality, 8k', пластиковый 3D-глянец, бессмысленный teal-and-orange неон и случайные летающие искры. Выбери ОДИН убедительный физический медиум под идею (например: candid 35mm film photography with natural grain & practical lighting; или late-90s hand-inked cel-shaded anime frame with painted gouache background; или gritty editorial ink-and-wash graphic novel) и опиши конкретную камеру/ракурс, направление света, палитру и фактуру.\n"
             "- ЗОНЫ АРТЕФАКТОВ ПРОПИСЫВАЙ ПОДРОБНО: что делает каждая рука и как держит предмет (или спрячь руки), направление взгляда, кто кого касается и кто впереди, как сидят очки/наушники; мелкие лица и толпы на фоне упрощай.\n"
-            "- НАДПИСИ В КАДРЕ: только если нужны по смыслу — коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке); длинные монологи в картинку не пихай.\n"
+            "- НАДПИСИ В КАДРЕ: в новой сцене — только если нужны по смыслу, коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке). "
+            "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
+            "Сверь с рефом: сколько текстовых мест на исходнике, столько и элементов — ничего не склеивай, мелкие подписи и звуки отдельными пунктами; если в запросе реплик меньше, чем мест на исходнике, недостающие переведи сам по смыслу. Ни одно место не оставляй пустым.\n"
+            "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке перечисли, что меняется, и прямо скажи, что всё остальное сохраняется как на исходнике.\n"
+            "- CHECKLIST (6–20 пунктов, по-русски): конкретные проверяемые требования к результату — каждый запрошенный элемент, каждый реф и что с него должно быть узнаваемо, каждый текстовый элемент с точным текстом и местом, что при правке должно остаться без изменений. Без общих слов про «красиво».\n"
             "- ТОЧНОСТЬ ПЕРСОНАЖЕЙ И РЕФЕРЕНСОВ: если упомянуты конкретные персонажи (из чата, фандома или аватарок), явно пропиши для КАЖДОГО пол, ключевые черты/одежду и привязку к референсу, чтобы генератор НЕ путал и НЕ смешивал персонажей.\n"
             "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
             "- Если упомянуты участники чата (даже кириллицей или в падеже) -> сопоставь их со списком участников и добавь точные имена в participant_names. НИКОГДА не добавляй Славика или посторонних, которых не просили!\n"
@@ -1201,22 +1231,37 @@ class ArtPipeline:
             f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
             f"Запрос: {raw_request}"
         )
-        try:
-            res = await self.llm.chat_complete(
-                [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
-                model=aux_model,
-                temperature=0.35,
-                reasoning_effort="none",
-                max_tokens=900,
-                session_key="prompt_master",
-            )
-            m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
-            if m:
-                data = json.loads(m.group(0))
-                if isinstance(data, dict) and data.get("prompt"):
-                    return data
-        except Exception as e:
-            log.warning("Prompt master fallback: %s", e)
+        user_contents: list[Any] = []
+        if ref_images:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке, в каком их получит генератор:"}]
+            labels = list(ref_image_labels or [])
+            for i, (raw_r, mime_r) in enumerate(ref_images[:6]):
+                lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
+                parts.append({"type": "text", "text": lbl[:400]})
+                parts.append(_vision_part(raw_r, mime_r))
+            user_contents.append(parts)
+        user_contents.append(user_msg)  # text-only retry if the model or provider rejects images
+        for content in user_contents:
+            try:
+                res = await self.llm.chat_complete(
+                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
+                    model=aux_model,
+                    temperature=0.35,
+                    reasoning_effort="none",
+                    max_tokens=1800,
+                    session_key="prompt_master",
+                    allow_fallback=not isinstance(content, list),
+                )
+                m = re.search(r"\{.*\}", res.get("content") or "", flags=re.S)
+                if m:
+                    data = json.loads(m.group(0))
+                    if isinstance(data, dict) and data.get("prompt"):
+                        if not isinstance(data.get("checklist"), list):
+                            data["checklist"] = []
+                        data["checklist"] = [str(x).strip()[:300] for x in data["checklist"] if str(x).strip()][:20]
+                        return data
+            except Exception as e:
+                log.warning("Prompt master %s failed: %s", "vision" if isinstance(content, list) else "text", e)
         return {
             "prompt": f"{style_prefix} {raw_request}".strip(),
             "include_sender_avatar": bool(
@@ -1225,27 +1270,63 @@ class ArtPipeline:
             "participant_names": [],
             "fandom_queries": [],
             "web_ref_query": "",
+            "checklist": [],
         }
 
     async def visual_qa_check(
-        self, img_bytes: bytes, mime: str, prompt: str, vision_model: str, allow_nsfw: bool
+        self,
+        img_bytes: bytes,
+        mime: str,
+        prompt: str,
+        vision_model: str,
+        allow_nsfw: bool,
+        *,
+        raw_request: str = "",
+        checklist: Optional[list[str]] = None,
+        ref_images: Optional[list[tuple[bytes, str]]] = None,
+        ref_labels: Optional[list[str]] = None,
+        edit_mode: bool = False,
     ) -> tuple[bool, str]:
-        """Lightweight Visual QA inspired by Pocket_bitik gen_qa.py."""
-        qa_prompt = (
-            "Inspect this generated image strictly against the requested scene.\n"
-            f"Requested prompt: {prompt[:450]}\n"
-            "Return STRICT JSON: {\"ok\": true/false, \"reason\": \"short reason\", \"repair_hint\": \"specific fix if ok=false\"}.\n"
-            "Set ok=false for severe defects: blank/corrupted image, wrong character or wrong gender compared to prompt, "
-            "merged/confused characters from a multi-character sheet, severe anatomical horror, unreadable garbled main text, "
-            "or cheap plastic AI-slop artifacts"
-            + ("" if allow_nsfw else ", or NSFW/sexualized content")
-            + ". Otherwise set ok=true."
+        """Visual self-check of a generated image against the request, the Prompt Master checklist and EVERY reference
+        the generator was given. Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
+        Fail-open on transport errors: ("qa_skipped")."""
+        checks = [str(c).strip() for c in (checklist or []) if str(c).strip()][:20]
+        refs = list(ref_images or [])[:6]
+        labels = list(ref_labels or [])
+        task = (
+            "Ты — строгий проверщик сгенерированной картинки. Первое изображение — РЕЗУЛЬТАТ. "
+            + (f"Дальше {len(refs)} референс(ов), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
+            + "Сверь результат с запросом, со списком требований и с каждым референсом.\n"
+            + (f"Запрос пользователя: {raw_request[:1200]}\n" if raw_request else "")
+            + f"Промпт генератора: {prompt[:2500]}\n"
+            + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
+            + ("Это ПРАВКА исходной картинки: всё, что менять не просили, должно остаться как на исходнике.\n" if edit_mode else "")
+            + "Найди реальные проблемы:\n"
+            "1) артефакты: лишние, сросшиеся или искажённые пальцы и конечности, поломанные лица, слипшиеся или перепутанные персонажи, мусорный или нечитаемый текст;\n"
+            "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее;\n"
+            "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
+            "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
+            + ("" if allow_nsfw else "5) NSFW или сексуализированный контент.\n")
+            + "Мелкие стилистические расхождения проблемой не считай. Ответь СТРОГО JSON: "
+            '{"ok": true/false, "problems": ["что именно и где не так"], "repair_hint": "точные указания генератору на английском, что исправить, сохранив всё остальное"}'
         )
+        content: list[dict[str, Any]] = [{"type": "text", "text": task}, {"type": "text", "text": "РЕЗУЛЬТАТ:"}, _vision_part(img_bytes, mime)]
+        for i, (raw_r, mime_r) in enumerate(refs):
+            lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:400]}"})
+            content.append(_vision_part(raw_r, mime_r))
         try:
-            txt = await self.llm.vision_describe(
-                img_bytes, mime_type=mime, prompt=qa_prompt, model=vision_model, allow_fallback=False
+            res = await self.llm.chat_complete(
+                [{"role": "user", "content": content}],
+                model=vision_model,
+                temperature=0.1,
+                reasoning_effort="none",
+                max_tokens=1200,
+                session_key="vision_art_qa",
+                allow_fallback=False,
             )
-            m = re.search(r"\{.*\}", txt or "", flags=re.S)
+            txt = str(res.get("content") or "")
+            m = re.search(r"\{.*\}", txt, flags=re.S)
             if m:
                 j = json.loads(m.group(0))
                 raw_ok = j.get("ok", True)
@@ -1255,10 +1336,16 @@ class ArtPipeline:
                     ok = raw_ok.strip().lower() not in ("false", "0", "no", "нет")
                 else:
                     ok = bool(raw_ok)
-                hint = str(j.get("repair_hint") or j.get("reason") or "").strip()
-                return ok, hint
+                problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
+                if ok and not problems:
+                    return True, ""
+                if ok:
+                    return True, "; ".join(problems)[:600]
+                findings = "; ".join(problems)[:900]
+                return False, (f"{findings} || FIX: {fix}" if findings and fix else (findings or fix))[:1400]
         except Exception as e:
-            log.debug("Visual QA skipped: %s", e)
+            log.warning("Visual QA skipped: %s", e)
         return True, "qa_skipped"
 
     def get_active_jobs(self, chat_id: int, max_age_sec: float = 180.0) -> list[dict[str, Any]]:
@@ -1452,31 +1539,6 @@ class ArtPipeline:
             for ep in (extra_ref_paths or [])[:4]:
                 pre_ref_context.append(f"локальный файл ({Path(ep).name[:60]})")
 
-            plan: dict[str, Any]
-            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id)
-            pre_lore_ctx = [
-                f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
-                for lr in pre_lore if str(lr.get("content") or "").strip()
-            ]
-            if use_prompt_master:
-                plan = await self.run_prompt_master(
-                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
-                    roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
-                    ref_context=pre_ref_context, ref_notes=ref_notes, edit_mode=edit_mode,
-                )
-            else:
-                style_prefix = await self.db.get_setting("art_style_prefix", "")
-                p_txt = direct_prompt or job.raw_request
-                plan = {
-                    "prompt": f"{style_prefix}\n{p_txt}".strip() if style_prefix else p_txt,
-                    "include_sender_avatar": include_sender_avatar,
-                    "participant_names": participant_names,
-                    "fandom_queries": [],
-                    "web_ref_query": "",
-                }
-
-            prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
-            scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
             ref_images: list[tuple[bytes, str]] = []
             ref_labels: list[str] = []
             ref_sources: list[str] = []
@@ -1622,6 +1684,36 @@ class ArtPipeline:
                         ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
                         seen_uids.add(uid_r)
 
+            # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
+            # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
+            plan: dict[str, Any]
+            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id)
+            pre_lore_ctx = [
+                f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
+                for lr in pre_lore if str(lr.get("content") or "").strip()
+            ]
+            if use_prompt_master:
+                plan = await self.run_prompt_master(
+                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
+                    roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
+                    ref_context=pre_ref_context, ref_notes=ref_notes, edit_mode=edit_mode,
+                    ref_images=ref_images, ref_image_labels=ref_labels,
+                )
+            else:
+                style_prefix = await self.db.get_setting("art_style_prefix", "")
+                p_txt = direct_prompt or job.raw_request
+                plan = {
+                    "prompt": f"{style_prefix}\n{p_txt}".strip() if style_prefix else p_txt,
+                    "include_sender_avatar": include_sender_avatar,
+                    "participant_names": participant_names,
+                    "fandom_queries": [],
+                    "web_ref_query": "",
+                }
+
+            prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
+            scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
+            plan_checklist = [str(x) for x in (plan.get("checklist") or []) if str(x).strip()][:20]
+
             # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
             matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id)
@@ -1671,16 +1763,30 @@ class ArtPipeline:
                     or await self.db.get_setting("vision_model", "")
                     or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                 )
-                ok, hint = await self.visual_qa_check(img_bytes, mime, prompt, vis_model, allow_nsfw)
-                job.qa_verdict = "OK" if ok else f"REPAIR: {hint[:80]}"
+                _qa_kw = {
+                    "raw_request": job.raw_request, "checklist": plan_checklist,
+                    "ref_images": ref_images, "ref_labels": ref_labels, "edit_mode": bool(edit_mode),
+                }
+                ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                job.qa_verdict = "OK" if ok else f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint:
                     job.status = "qa_repair"
-                    repaired_prompt = f"{prompt}\nImportant fix: {hint}"
+                    repaired_prompt = (
+                        f"{prompt}\n\nSELF-CHECK OF THE PREVIOUS ATTEMPT FOUND THESE PROBLEMS — fix every one of them "
+                        f"and keep everything else exactly as required: {hint}"
+                    )
                     try:
-                        img_bytes, mime = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
-                        job.qa_verdict = f"REPAIRED ({hint[:60]})"
+                        img_bytes2, mime2 = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
+                        ok2, hint2 = await self.visual_qa_check(img_bytes2, mime2, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                        img_bytes, mime = img_bytes2, mime2
+                        job.qa_verdict = (
+                            f"ПЕРЕГЕНЕРИРОВАНО, проверка OK (было: {hint[:200]})"
+                            if ok2
+                            else f"ПЕРЕГЕНЕРИРОВАНО, но осталось: {hint2[:300]}"
+                        )
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
+                        job.qa_verdict = f"НАЙДЕНО, перегенерация не удалась: {hint[:300]}"
 
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
@@ -1714,6 +1820,7 @@ class ArtPipeline:
                 mdesc_saved = (
                     f"Сгенерированный стикер [рефы: {refs_str}]{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
+                    + (f" | самопроверка: {job.qa_verdict[:300]}" if job.qa_verdict else "")
                 )
             else:
                 ext = "png" if "png" in mime else "jpg"
@@ -1744,6 +1851,7 @@ class ArtPipeline:
                 mdesc_saved = (
                     f"Сгенерированный арт [рефы: {refs_str}]{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
+                    + (f" | самопроверка: {job.qa_verdict[:300]}" if job.qa_verdict else "")
                 )
             if sent_id:
                 try:
@@ -1805,7 +1913,7 @@ class ArtPipeline:
                             "step": 1,
                             "tool": "art_delivered",
                             "args": f"msg=#{sent_id} refs=[{refs_str[:220]}]",
-                            "out": f"запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:550]}",
+                            "out": f"самопроверка: {job.qa_verdict or 'off'} | запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:550]}",
                             "ms": int((time.monotonic() - t0) * 1000),
                             "ok": True,
                             "out_len": len(scene_prompt),
@@ -2482,10 +2590,16 @@ class ArtPipeline:
                 or await self.db.get_setting("vision_model", "")
                 or await self.db.get_setting("aux_model", self.settings.default_aux_model)
             )
-            ok, hint = await self.visual_qa_check(img_bytes, mime, prompt, vis_model, allow_nsfw)
+            ok, hint = await self.visual_qa_check(
+                img_bytes, mime, prompt, vis_model, allow_nsfw,
+                raw_request=raw_request, checklist=list(plan.get("checklist") or []), ref_images=ref_images,
+            )
             if not ok and hint:
                 try:
-                    img_bytes, mime = await self.llm.generate_image(f"{prompt}\nImportant fix: {hint}", ref_images=ref_images, model=img_model, **_nsfw_kw_s)
+                    img_bytes, mime = await self.llm.generate_image(
+                        f"{prompt}\n\nSELF-CHECK OF THE PREVIOUS ATTEMPT FOUND THESE PROBLEMS — fix every one of them: {hint}",
+                        ref_images=ref_images, model=img_model, **_nsfw_kw_s,
+                    )
                 except Exception:
                     pass
         return img_bytes, mime

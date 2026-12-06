@@ -98,7 +98,9 @@ async def run_chat_digest(
         p_prompt = (
             f"Сделай подробную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}».{focus_clause}\n"
             "Укажи: ключевые темы/события по хронологии, кто участвовал (точные имена), мемы, споры, арты, договорённости, интересные цитаты и #msg_id. "
-            "Используй ТОЛЬКО реальные #msg_id из лога ниже — НИКОГДА не выдумывай и не угадывай номера сообщений! Ничего не выдумывай, опирайся строго на лог.\n\n"
+            "Используй ТОЛЬКО реальные #msg_id из лога ниже — НИКОГДА не выдумывай и не угадывай номера сообщений! Ничего не выдумывай, опирайся строго на лог. "
+            "Автора каждого упомянутого сообщения бери строго из строки с этим #msg_id. "
+            "Личные беды участников (здоровье, семья, конфликты дома, паника) не пересказывай: максимум «был тяжёлый личный разговор», без имён и подробностей.\n\n"
             + ch_txt
         )
         try:
@@ -135,7 +137,29 @@ async def run_chat_digest(
         f"Полная сводка реальной истории чата из Telegram за «{label}»{scout_note} "
         f"(прочитано {len(formatted)} сообщений, с {first_tm} по {last_tm}):\n\n"
         + "\n\n".join(partials)
+        + _cited_authors_footer("\n".join(partials), rows)
     )
+
+
+def _cited_authors_footer(summary: str, rows: list[dict[str, Any]], cap: int = 30) -> str:
+    """Provenance for the summary: who actually wrote every #msg_id it cites (from the log itself), so the agent can
+    check attributions before repeating them (review 06.12: #26304 by Max was retold as dino's photos)."""
+    by_id = {int(r["msg_id"]): r for r in rows if r.get("msg_id")}
+    seen: list[int] = []
+    for m in re.finditer(r"#(\d+)", summary):
+        mid = int(m.group(1))
+        if mid in by_id and mid not in seen:
+            seen.append(mid)
+    if not seen:
+        return ""
+    parts = []
+    for mid in seen[:cap]:
+        r = by_id[mid]
+        who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
+        mk = r.get("media_kind") or r.get("media_type") or ""
+        parts.append(f"#{mid} {who}" + (f" [{mk}]" if mk else ""))
+    more = f" (+{len(seen) - cap})" if len(seen) > cap else ""
+    return "\n\nАвторы упомянутых сообщений по логу (сверяй, прежде чем приписывать): " + "; ".join(parts) + more
 
 
 async def run_chat_ant_search(
