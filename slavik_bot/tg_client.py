@@ -1453,15 +1453,20 @@ class SlavikUserbot:
     CONTEXT_RECON_TOOLS = frozenset({
         "chat_read_context", "chat_read_history", "chat_search", "chat_ant_search", "get_chat_digest",
         "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image",
-        "web_search", "web_extract", "chat_analytics", "chat_sql", "chat_info",
+        "web_search", "web_extract", "chat_analytics", "chat_sql", "chat_info", "toster_archive",
+    })
+    # Expressive / multimodal / creative actions that are valid autonomous interjections on their own.
+    CONTEXT_EXPRESSIVE_TOOLS = frozenset({
+        "send_sticker", "media_vault", "send_web_image", "generate_art",
+        "send_voice", "python_repl", "telegram_poll", "chat_game",
     })
 
     @classmethod
     def _context_ai_check_missing(
         cls, trigger_kind: str, draft_text: str, ok_tool_names: set[str], *, already_retried: bool, last_step: bool
     ) -> str:
-        """Protocol check for Decision-1 (`context_ai`) interjections only: before speaking unasked, Slavik must have
-        read the exchange around the trigger (or a source). Pure inline reactions and `[SILENT]` pass immediately."""
+        """Protocol check for Decision-1 (`context_ai`) interjections only: before making an ungrounded factual
+        claim unasked, check context/source; pure inline reactions, `[SILENT]` and expressive tools pass immediately."""
         if trigger_kind != "context_ai" or already_retried or last_step:
             return ""
         d = (draft_text or "").strip()
@@ -1469,13 +1474,13 @@ class SlavikUserbot:
             return ""
         if re.fullmatch(r"(?:\[\s*react\b[^\]]*\]\s*)+", d, flags=re.I):
             return ""
-        if ok_tool_names & cls.CONTEXT_RECON_TOOLS:
+        if ok_tool_names & (cls.CONTEXT_RECON_TOOLS | cls.CONTEXT_EXPRESSIVE_TOOLS):
             return ""
         return (
-            "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: к тебе не обращались, ты вклиниваешься сам. Прежде чем писать, проверь, "
-            "что понял ситуацию: прочитай сообщения вокруг #{msg_id} и то, на что оно отвечает (`chat_read_context`), "
-            "пойми, кто с кем и о чём говорит; если собираешься утверждать факт — проверь его. "
-            "Если реплика адресована другому человеку, ты не понял, о чём речь, или добавить по делу нечего — ответь `[SILENT]`."
+            "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: к тебе не обращались, ты вклиниваешься сам. Убедись, что не выдумываешь факт "
+            "и не путаешь, кто кому отвечает вокруг #{msg_id} (`chat_read_context` / `web_search` для спора о фактах); "
+            "либо, если это живой момент, можешь сразу ответить стикером/мемом/байкой/шуткой. "
+            "Если реплика строго личная другому человеку или добавить реально нечего — ответь `[SILENT]`."
         )
 
     @staticmethod
@@ -2394,14 +2399,15 @@ class SlavikUserbot:
                     "should_reply": {
                         "type": "noul",
                         "instructions": (
-                            "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте содержательный повод живому участнику Славику "
-                            "вклиниться прямо сейчас и принести в разговор что-то НОВОЕ (факт, аргумент, мнение, поворот темы)?"
+                            "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
+                            "вклиниться прямо сейчас и реально усилить момент (фактом, контраргументом, историей/анекдотом, "
+                            "острой или чёрной шуткой, воспоминанием из чата, стикером/мемом или неожиданным поворотом)?"
                         ),
                         "criteria": {
                             "true": (
-                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос в чат, новость или "
-                                "продолжает недавний диалог со Славиком — и Славик может реально дополнить беседу новой мыслью, "
-                                "фактом, контраргументом или неожиданным углом."
+                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость, смешную/абсурдную "
+                                "ситуацию или продолжает недавний диалог со Славиком — и Славик может реально усилить момент "
+                                "новой мыслью, фактом, историей/анекдотом, острой или чёрной шуткой, мемом/стикером или неожиданным углом."
                             ),
                             "false": (
                                 "Участники общаются строго 1-на-1 между собой (или реплика явно адресована другому конкретному "
@@ -2810,12 +2816,185 @@ class SlavikUserbot:
             )
         )
 
+    async def _run_proactive_agenda_turn(
+        self,
+        chat: dict[str, Any],
+        item: dict[str, Any],
+        *,
+        is_explicit: bool,
+    ) -> tuple[str, bool]:
+        """Run a full Slavik-voiced, memory-aware, tool-capable turn for reminders & proactive initiatives
+        (instead of a bare 1-line LLM call without persona, chat history, memory, or tools)."""
+        cid = int(chat["chat_id"])
+        tid = int(item.get("thread_id") or 0)
+        about = str(item.get("about") or "").strip()
+        target = str(item.get("target_user") or "чат").strip()
+        is_dm = cid > 0
+        mdl = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+        persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
+        allow_stickers = bool(chat.get("allow_stickers", 1))
+        stickers = await self.db.list_stickers(approved_only=True) if allow_stickers else []
+        recent = await self.db.get_recent_messages(cid, limit=18, thread_id=(tid or None))
+        summary_row = await self.db.get_summary(cid)
+        dl = self.living.get_cached_daily_life() if hasattr(self, "living") else {}
+        dl_hint = self.living.format_daily_life_hint(dl) if (dl and (dl.get("blocks") or dl.get("topics"))) else ""
+        s1_dyn = ""
+        stable_world = ""
+        if getattr(self, "memory_engine", None) is not None:
+            try:
+                s1 = await self.memory_engine.recall_system1(
+                    chat_id=cid,
+                    query=about or target,
+                    sender_id=0,
+                    thread_id=tid,
+                    owner_id=int(self.settings.owner_id or 0),
+                )
+                s1_dyn = s1.rendered_dynamic_block or ""
+                stable_world = s1.stable_world_block or ""
+            except Exception:
+                pass
+        if str(persona.get("id") or "slavik") == "slavik":
+            stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
+        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
+        hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(self.settings.owner_id or 0))
+        ctx_parts: list[str] = []
+        if stable_world.strip():
+            ctx_parts.append(stable_world.strip())
+        if summary_row.get("rolling_summary"):
+            ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
+        if s1_dyn.strip():
+            ctx_parts.append(s1_dyn.strip()[:1400])
+        if dl_hint.strip():
+            ctx_parts.append("### ТВОЙ НАСТРОЙ ДНЯ\n" + dl_hint.strip()[:600])
+        if hist_lines:
+            ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА\n" + "\n".join(hist_lines[-14:]))
+        if is_explicit:
+            task_note = (
+                f"Наступило время запланированного напоминания для {target}: «{about}». "
+                "Напиши живое, понятное и естественное сообщение в своём голосе Славика (можно при желании "
+                "подкрепить метким стикером или мемом, если к месту)."
+            )
+        else:
+            task_note = (
+                f"Ты сам решил проявить живую инициативу в чате (повод для {target}: «{about}»). "
+                "Выйди естественно, как свой участник чата — без ассистентских приветствий, без «кстати, хочу напомнить». "
+                "Можешь вспомнить историю, подкинуть тему/байку/острую шутку, кинуть стикер (`send_sticker`) или мем (`media_vault`), "
+                "либо вбросить дерзкий опрос (`telegram_poll`). Если видишь, что в чате сейчас это не в кассу — ответь `[SILENT]`."
+            )
+        ctx_parts.append(f"### ЗАДАЧА ВЫХОДА\n{task_note}")
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": static_sys},
+            {"role": "user", "content": "\n\n".join(ctx_parts)},
+        ]
+        # Safe proactive tool subset strictly respecting chat permissions
+        allowed_tool_names: set[str] = {"chat_search", "recall", "memory_open", "web_search", "chat_sql", "chat_analytics", "telegram_poll"}
+        if allow_stickers:
+            allowed_tool_names.update({"send_sticker", "media_vault"})
+        if not is_explicit and bool(chat.get("allow_art", 1)):
+            allowed_tool_names.add("generate_art")
+        if bool(chat.get("allow_sandbox", 1)) and not bool(chat.get("sandbox_owner_only", 0)):
+            allowed_tool_names.add("python_repl")
+        proactive_tools = [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in allowed_tool_names]
+
+        turn_id = f"ag_{uuid.uuid4().hex[:8]}"
+        tctx = ToolContext(
+            client=self.client,
+            db=self.db,
+            llm=self.llm,
+            memory=self.memory,
+            quotas=self.quotas,
+            sender=self.sender,
+            art=self.art,
+            fish=self.fish,
+            sandbox=self.sandbox,
+            settings=self.settings,
+            chat=chat,
+            chat_id=cid,
+            msg_id=int(tid or 0),
+            sender_id=0,
+            sender_name=target,
+            sender_username="",
+            is_dm=is_dm,
+            media_gate=self.media_gate,
+            vec_mem=self.vec_mem,
+            memory_engine=self.memory_engine,
+            ref_engine=self.ref_engine,
+            games=self.games,
+            skills_forge=self.skills_forge,
+            sticker_pack=self.sticker_pack,
+            stream_moments=getattr(self, "stream_moments", None),
+            owner_alert_fn=self._send_owner_alert,
+            on_write_forbidden=lambda exc: self._handle_chat_access_error(cid, str(chat.get("title") or cid), exc),
+            thread_id=tid,
+            reply_to_id=None,
+            trigger_text=about,
+            persona=persona,
+            turn_id=turn_id,
+            trigger_kind="proactive",
+            is_owner_verified=False,
+        )
+        executor = ToolExecutor(tctx)
+        final_txt = ""
+        t_start = time.monotonic()
+        for step_p in range(4):
+            last_p = (step_p == 3) or ((time.monotonic() - t_start) > 35.0)
+            res = await asyncio.wait_for(
+                self.llm.chat_complete(
+                    messages,
+                    model=mdl,
+                    tools=(None if last_p else proactive_tools),
+                    tool_choice="auto",
+                    temperature=float(persona.get("temperature") or 0.9),
+                    reasoning_effort="none",
+                    max_tokens=900,
+                    session_key=f"agenda_{cid}",
+                    allow_empty=bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn),
+                ),
+                timeout=25.0,
+            )
+            tcalls = res.get("tool_calls") or []
+            if not tcalls or last_p:
+                final_txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip())
+                break
+            messages.append(res.get("raw_message") or {"role": "assistant", "content": res.get("content") or "", "tool_calls": tcalls})
+            for tc in tcalls[:3]:
+                fn = (tc.get("function") or {}).get("name", "")
+                raw_a = (tc.get("function") or {}).get("arguments", "{}")
+                try:
+                    p_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
+                    if not isinstance(p_args, dict):
+                        p_args = {}
+                except Exception:
+                    p_args = {}
+                if fn not in allowed_tool_names:
+                    out_p = f"Инструмент {fn} недоступен в проактивном выходе."
+                else:
+                    try:
+                        out_p, _, _ = await asyncio.wait_for(executor.execute_detailed(fn, p_args), timeout=20.0)
+                    except Exception as te_p:
+                        out_p = f"Ошибка {fn}: {str(te_p)[:140]}"
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out_p)[:2000]})
+        if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_txt or "", flags=re.I):
+            final_txt = ""
+        sent_via_tools = bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn or tctx.sent_voice_in_turn)
+        return self._clean_final_text(final_txt), sent_via_tools
+
     async def _agenda_ticker(self) -> None:
         while True:
             try:
                 await asyncio.sleep(60)
                 if not self.client or not self.authorized:
                     continue
+                # One-time idempotent backfill of relationship_events from existing vivid chat events/memes
+                if getattr(self, "memory_engine", None) is not None and not getattr(self, "_rel_backfill_checked", False):
+                    self._rel_backfill_checked = True
+                    try:
+                        if await self.db.get_setting("rel_events_backfilled_v1", "") != "1":
+                            bf_res = await self.memory_engine.backfill_relationship_events(max_per_chat=80)
+                            await self.db.set_setting("rel_events_backfilled_v1", "1")
+                            log.info("Relationship events backfill completed: %s", bf_res)
+                    except Exception as _bfe:
+                        log.debug("Relationship events backfill skipped: %s", _bfe)
                 _, hour, _ = self.living._today_local()
                 now = time.time()
                 due = await self.db.list_due_agenda(now, limit=8)
@@ -2855,25 +3034,20 @@ class SlavikUserbot:
                         continue
                     await self.db.mark_agenda_status(iid, "sending")
                     try:
-                        mdl = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
-                        res = await self.llm.chat_complete(
-                            [{"role": "user", "content": (
-                                f"Ты Славик. Наступило время напоминания для {item['target_user']}: «{item['about']}». "
-                                "Напиши короткое, естественное и понятное сообщение в чат (1–2 короткие фразы, как живой друг)."
-                            )}],
-                            model=mdl, temperature=0.8, reasoning_effort="none", max_tokens=400, session_key=f"agenda_{cid}",
-                        )
-                        txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip()) or f"⏰ {item['target_user']}, напоминаю: {item['about']}"
-                        sent = await self.sender.send_burst(
-                            self.client, cid, txt,
-                            reply_to=(tid if tid > 0 else None),
-                            burst_enabled=False,
-                            human_typos=bool(chat.get("human_typos", 0)),
-                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                        )
-                        if sent:
-                            await self._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
-                        if not is_explicit:
+                        txt, sent_via_tools = await self._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
+                        if not txt and not sent_via_tools and is_explicit:
+                            txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
+                        if txt:
+                            sent = await self.sender.send_burst(
+                                self.client, cid, txt,
+                                reply_to=(tid if tid > 0 else None),
+                                burst_enabled=False,
+                                human_typos=bool(chat.get("human_typos", 0)),
+                                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                            )
+                            if sent:
+                                await self._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
+                        if not is_explicit and (txt or sent_via_tools):
                             self._last_proactive[cid] = time.time()
                         nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
                         if nxt:
@@ -2890,12 +3064,15 @@ class SlavikUserbot:
                         log.warning("agenda item %s failed: %s", iid, e)
                         await self.db.mark_agenda_status(iid, "failed")
 
-                # Phase 5: Memory-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1;
+                # Phase 5: Memory- & Life-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1;
                 # NEVER touches spontaneous! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).
                 if not (1 <= hour < 9) and (now - self._last_initiative_check_ts) >= 600.0 and self._active_turns_count == 0:
                     self._last_initiative_check_ts = now
                     today_init = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
                     try:
+                        dl_cur = self.living.get_cached_daily_life() if hasattr(self, "living") else {}
+                        dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
+                        dl_itch = str(dl_cur.get("creative_itch") or "").strip()
                         for ch_i in await self.db.list_chats():
                             cid_i = int(ch_i["chat_id"])
                             if (
@@ -2921,34 +3098,56 @@ class SlavikUserbot:
                             ripe_loops = await self.memory_engine.list_ripe_open_loops(
                                 cid_i, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=1
                             )
-                            if not ripe_loops:
-                                continue
-                            loop_it = ripe_loops[0]
-                            sub_u = int(loop_it.get("subject_user_id") or 0)
-                            target_lbl = "чат"
-                            if sub_u > 0:
-                                pt_u = await self.memory_engine.get_user_portrait(cid_i, sub_u)
-                                if pt_u and pt_u.get("display_name"):
-                                    target_lbl = str(pt_u["display_name"])[:40]
-                            stmt_l = str(loop_it.get("statement") or "").strip()[:180]
-                            if not stmt_l:
+                            if ripe_loops:
+                                loop_it = ripe_loops[0]
+                                sub_u = int(loop_it.get("subject_user_id") or 0)
+                                target_lbl = "чат"
+                                if sub_u > 0:
+                                    pt_u = await self.memory_engine.get_user_portrait(cid_i, sub_u)
+                                    if pt_u and pt_u.get("display_name"):
+                                        target_lbl = str(pt_u["display_name"])[:40]
+                                stmt_l = str(loop_it.get("statement") or "").strip()[:180]
+                                if not stmt_l:
+                                    continue
+                                await self.db.create_agenda_item(
+                                    chat_id=cid_i,
+                                    target_user=target_lbl,
+                                    about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
+                                    ping_at=now + 60.0,
+                                    created_by=0,
+                                )
+                                await self.db.set_setting(f"initiative_done_{cid_i}", today_init)
+                                await self.memory_engine.cool_down_item(
+                                    chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
+                                )
+                                emit_event(
+                                    "memory_initiative_scheduled",
+                                    chat_id=cid_i,
+                                    ok=True,
+                                    data={"kind": "open_loop", "loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
+                                )
+                                break
+                            # No ripe open_loop -> allow organic daily topic / creative itch / local meme spark!
+                            spark_seed = ""
+                            if dl_topics:
+                                spark_seed = dl_topics[abs(cid_i) % len(dl_topics)][:180]
+                            elif dl_itch:
+                                spark_seed = dl_itch[:180]
+                            if not spark_seed:
                                 continue
                             await self.db.create_agenda_item(
                                 chat_id=cid_i,
-                                target_user=target_lbl,
-                                about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
+                                target_user="чат",
+                                about=f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
                                 ping_at=now + 60.0,
                                 created_by=0,
                             )
                             await self.db.set_setting(f"initiative_done_{cid_i}", today_init)
-                            await self.memory_engine.cool_down_item(
-                                chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
-                            )
                             emit_event(
                                 "memory_initiative_scheduled",
                                 chat_id=cid_i,
                                 ok=True,
-                                data={"loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
+                                data={"kind": "daily_spark", "seed": spark_seed},
                             )
                             break  # At most 1 initiative scheduled per 10-minute sweep
                     except Exception as init_e:
@@ -4018,66 +4217,21 @@ class SlavikUserbot:
                 owner_id=int(self.settings.owner_id or 0),
             )
 
-        async def _run_style_coach():
-            nonlocal _sc_extra_ctx
-            if not _sc_enabled or not hasattr(self.llm, "chat_complete"):
-                return style_coach_res
-            _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-            _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
-            _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
-            _sc_extra_ctx = build_style_coach_context(
-                chat_custom_note=str(chat.get("custom_note") or ""),
-                self_profile=self_prof,
-                self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
-                self_lore=(self_lore_hits if _is_slavik_persona else None),
-                daily_vibe=str((dl or {}).get("vibe") or ""),
-                relationship_brief=str(rel_brief or ""),
-                golden_replies=golden_replies,
-                summary_row=summary_row,
-                matched_lore=lore_hits,
-                enrichment_bundle=enrichment_bundle,
-                recent_art_generations=recent_art_gens,
-                recent_reactions=recent_react_rows,
-                meme_hits=meme_hits,
-                owner_id=int(self.settings.owner_id or 0),
-                sender_id=sender_id,
-                include_profiles=False,
-            )
-            return await generate_style_coach_hint(
-                self.llm,
-                chat_id=chat_id,
-                chat_title=str(chat.get("title") or chat_id),
-                sender_name=sender_name,
-                trigger_text=trigger_text,
-                recent_msgs=recent,
-                model=_sc_mdl,
-                intensity=_sc_int,
-                custom_prompt=_sc_prm,
-                trigger_kind=trigger_kind,
-                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                allow_reactions=bool(chat.get("allow_reactions", 1)),
-                is_owner=eff_is_owner,
-                owner_id=int(self.settings.owner_id or 0),
-                reply_preview=reply_block[:400] if reply_block else "",
-                extra_context=_sc_extra_ctx,
-                timeout=12.0,
-            )
-
         assoc_res = None
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
         try:
-            _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
-            if isinstance(_s1_out, asyncio.CancelledError):
-                raise _s1_out
-            if isinstance(_sc_out, asyncio.CancelledError):
-                raise _sc_out
-            if not isinstance(_s1_out, BaseException) and _s1_out is not None:
-                s1_res = _s1_out
-                stable_world_block = s1_res.stable_world_block or ""
-                if s1_res.rendered_dynamic_block:
-                    dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
-            elif isinstance(_s1_out, BaseException):
-                log.debug("Memory3 System 1 recall skipped: %s", _s1_out)
+            # Stage 1 (fast local ~10-25ms): System 1 recall + unconscious associations run FIRST
+            # so StyleCoach receives full recalled memories, episodes, open loops, stickers & memes!
+            try:
+                s1_res = await _run_s1_recall()
+                if s1_res is not None:
+                    stable_world_block = s1_res.stable_world_block or ""
+                    if s1_res.rendered_dynamic_block:
+                        dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
+            except asyncio.CancelledError:
+                raise
+            except Exception as _s1_e:
+                log.debug("Memory3 System 1 recall skipped: %s", _s1_e)
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (
@@ -4085,7 +4239,7 @@ class SlavikUserbot:
                     if stable_world_block.strip()
                     else SLAVIK_SELF_CORE
                 )
-            # Phase 4: Fast zero-LLM unconscious associations (decaying focus + graph/episodes/lore + cooldown)
+            # Phase 4+: Fast local unconscious associations (focus + local dense + 1-2 hop graph + episodes + lore + optional Toster archive)
             if hasattr(self, "associations"):
                 try:
                     _shown_ids: set[int] = set()
@@ -4095,6 +4249,13 @@ class SlavikUserbot:
                             if _rid_s.isdigit():
                                 _shown_ids.add(int(_rid_s))
                     _shown_self_slugs = {str(r.get("slug") or "") for r in (self_lore_hits or ()) if r.get("slug")}
+                    _ta_assoc_path = ""
+                    try:
+                        from .tool_domains import toster_archive as _ta_mod
+                        if _ta_mod.offered(self.settings, chat_id):
+                            _ta_assoc_path = str(getattr(self.settings, "toster_archive_db", "") or "")
+                    except Exception:
+                        _ta_assoc_path = ""
                     assoc_res = await self.associations.surface_associations(
                         self.db,
                         self.memory_engine,
@@ -4104,7 +4265,8 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         already_shown_ids=_shown_ids,
                         already_shown_self_slugs=_shown_self_slugs,
-                        max_items=3,
+                        toster_archive_path=_ta_assoc_path,
+                        max_items=4,
                     )
                     if assoc_res and assoc_res.block_text:
                         dyn_ctx = (
@@ -4114,34 +4276,98 @@ class SlavikUserbot:
                         )
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
-            if isinstance(_sc_out, dict):
-                style_coach_res = _sc_out
-                if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                    _sc_hint_txt = str(style_coach_res["hint"])
-                    _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
-                    style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
-                if _sc_enabled:
-                    emit_event(
-                        "style_coach",
-                        chat_id=chat_id,
-                        user_id=sender_id,
-                        msg_id=msg_id,
-                        turn_id=turn_id,
-                        ms=int(style_coach_res.get("latency_ms") or 0),
-                        ok=bool(style_coach_res.get("ok")),
-                        echo_info=False,
-                        data={
-                            "model": style_coach_res.get("model") or "",
-                            "intensity": style_coach_res.get("intensity") or "",
-                            "error": style_coach_res.get("error") or "",
-                            "context_chars": len(_sc_extra_ctx),
-                            "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
-                        },
+
+            # Stage 2: Hidden StyleCoach now sees recalled memories, associations, stickers, memes & allowed creative moves!
+            if _sc_enabled and hasattr(self.llm, "chat_complete"):
+                try:
+                    _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+                    _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+                    _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
+                    _sc_recalled_lines: list[str] = []
+                    if s1_res is not None:
+                        for _f in (getattr(s1_res, "facts_situations", None) or [])[:5]:
+                            _sc_recalled_lines.append(f"• {str(_f.get('statement') or '')[:140]}")
+                        for _o in (getattr(s1_res, "open_loops", None) or [])[:2]:
+                            _sc_recalled_lines.append(f"• (незакрытое обещание) {str(_o.get('statement') or '')[:110]}")
+                    _cap_bits: list[str] = []
+                    if bool(chat.get("allow_stickers", 1)) and matched_stickers:
+                        _cap_bits.append("стикеры (`send_sticker`)")
+                    if meme_hits or vault_items:
+                        _cap_bits.append("мемы сейфа (`media_vault`)")
+                    if bool(chat.get("allow_art", 1)):
+                        _cap_bits.append("карикатура/арт (`generate_art`)")
+                    if sandbox_allowed:
+                        _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
+                    _cap_bits.append("опрос (`telegram_poll`)")
+                    _sc_extra_ctx = build_style_coach_context(
+                        chat_custom_note=str(chat.get("custom_note") or ""),
+                        self_profile=self_prof,
+                        self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
+                        self_lore=(self_lore_hits if _is_slavik_persona else None),
+                        daily_vibe=str((dl or {}).get("vibe") or ""),
+                        relationship_brief=str(rel_brief or ""),
+                        golden_replies=golden_replies,
+                        summary_row=summary_row,
+                        matched_lore=lore_hits,
+                        enrichment_bundle=enrichment_bundle,
+                        recent_art_generations=recent_art_gens,
+                        recent_reactions=recent_react_rows,
+                        meme_hits=meme_hits,
+                        recalled_memory="\n".join(_sc_recalled_lines),
+                        associations_text=(assoc_res.block_text if assoc_res else ""),
+                        matched_stickers=matched_stickers,
+                        capabilities_hint=", ".join(_cap_bits),
+                        owner_id=int(self.settings.owner_id or 0),
+                        sender_id=sender_id,
+                        include_profiles=False,
                     )
-            elif isinstance(_sc_out, BaseException):
-                log.warning("StyleCoach pre-turn error: %s", _sc_out)
-                if _sc_enabled:
+                    _sc_out = await generate_style_coach_hint(
+                        self.llm,
+                        chat_id=chat_id,
+                        chat_title=str(chat.get("title") or chat_id),
+                        sender_name=sender_name,
+                        trigger_text=trigger_text,
+                        recent_msgs=recent,
+                        model=_sc_mdl,
+                        intensity=_sc_int,
+                        custom_prompt=_sc_prm,
+                        trigger_kind=trigger_kind,
+                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        allow_reactions=bool(chat.get("allow_reactions", 1)),
+                        is_owner=eff_is_owner,
+                        owner_id=int(self.settings.owner_id or 0),
+                        reply_preview=reply_block[:400] if reply_block else "",
+                        extra_context=_sc_extra_ctx,
+                        timeout=12.0,
+                    )
+                    if isinstance(_sc_out, dict):
+                        style_coach_res = _sc_out
+                        if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                            _sc_hint_txt = str(style_coach_res["hint"])
+                            _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
+                            style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                        emit_event(
+                            "style_coach",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=msg_id,
+                            turn_id=turn_id,
+                            ms=int(style_coach_res.get("latency_ms") or 0),
+                            ok=bool(style_coach_res.get("ok")),
+                            echo_info=False,
+                            data={
+                                "model": style_coach_res.get("model") or "",
+                                "intensity": style_coach_res.get("intensity") or "",
+                                "error": style_coach_res.get("error") or "",
+                                "context_chars": len(_sc_extra_ctx),
+                                "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
+                            },
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as _sc_e:
+                    log.warning("StyleCoach pre-turn error: %s", _sc_e)
                     emit_event(
                         "style_coach",
                         chat_id=chat_id,
@@ -4151,7 +4377,7 @@ class SlavikUserbot:
                         ms=0,
                         ok=False,
                         echo_info=False,
-                        data={"error": f"{type(_sc_out).__name__}: {str(_sc_out)[:140]}"},
+                        data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
                     )
         except asyncio.CancelledError:
             raise

@@ -12,6 +12,7 @@ Zero-LLM, fast (~2-8ms) associative layer that makes Slavik feel alive:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -230,11 +231,12 @@ class AssociationEngine:
         sender_id: int = 0,
         already_shown_ids: Optional[set[int]] = None,
         already_shown_self_slugs: Optional[set[str]] = None,
-        max_items: int = 3,
-        max_chars: int = 420,
+        toster_archive_path: str = "",
+        max_items: int = 4,
+        max_chars: int = 620,
         now: Optional[float] = None,
     ) -> AssociationResult:
-        """Surface 0-3 subtle unconscious associations via focus + 1-2 hop graph/lore/episode activation."""
+        """Surface 0-4 vivid unconscious associations via focus + local dense + 1-2 hop graph/lore/episodes."""
         cid = int(chat_id)
         cur_ts = float(now if now is not None else time.time())
         shown_ids = set(already_shown_ids or set())
@@ -259,16 +261,16 @@ class AssociationEngine:
         # Scored candidates: (score, key, kind, text, self_slug, item_id)
         cands: list[tuple[float, str, str, str, str, int]] = []
 
-        # --- Source 1: Memory Items + 1-hop Memory Graph spreading activation ---
+        # --- Source 1: Memory Items + Local Semantic Dense + 1-2 hop Memory Graph spreading activation ---
         if memory_engine is not None:
             try:
                 await memory_engine.ensure_schema()
                 cur = await memory_engine.ro_conn.execute(
                     """SELECT id, family, kind, statement, associative_cues, salience, subject_user_id
                        FROM memory_items
-                       WHERE scope_chat_id = ? AND status = 'active' AND superseded_by_id IS NULL
+                       WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
                          AND family IN ('atomic', 'situation', 'culture', 'experience')
-                       ORDER BY salience DESC, modified_at DESC LIMIT 120""",
+                       ORDER BY salience DESC, modified_at DESC LIMIT 180""",
                     (cid,),
                 )
                 items_by_id: dict[int, dict[str, Any]] = {}
@@ -286,10 +288,30 @@ class AssociationEngine:
                             sc += fw
                             hits += 1
                     if hits > 0:
-                        direct_scores[iid] = sc * (1.0 + 0.04 * int(it.get("salience") or 5))
+                        fam_boost = 1.18 if (it.get("family") in ("culture", "situation") or it.get("kind") == "event") else 1.0
+                        direct_scores[iid] = sc * fam_boost * (1.0 + 0.04 * int(it.get("salience") or 5))
 
-                # 1-hop graph propagation from both already_shown_ids and direct_scores
-                seed_pool = set(shown_ids) | set(direct_scores.keys())
+                # Semantic local-dense lane (zero network, pure NumPy subword cosine -> surfaces parallels even when exact words differ!)
+                dense_scores: dict[int, float] = {}
+                if hasattr(memory_engine, "local_dense") and hasattr(memory_engine, "_ensure_local_dense_built"):
+                    try:
+                        await memory_engine._ensure_local_dense_built(cid)
+                        dense_q = " ".join(filter(None, [trigger_text[:220], " ".join(focus_terms[:10])])).strip()
+                        if dense_q:
+                            el_set = set(items_by_id.keys()) - shown_ids
+                            d_hits = await asyncio.to_thread(
+                                memory_engine.local_dense.score_chat, cid, dense_q, el_set, 16
+                            )
+                            for d_iid, d_sim in d_hits:
+                                if float(d_sim) >= 0.24:
+                                    it_d = items_by_id.get(int(d_iid)) or {}
+                                    fam_b = 1.18 if (it_d.get("family") in ("culture", "situation") or it_d.get("kind") == "event") else 1.0
+                                    dense_scores[int(d_iid)] = float(d_sim) * 3.1 * fam_b
+                    except Exception as _de:
+                        log.debug("Association local_dense skipped: %s", _de)
+
+                # 1-2 hop graph propagation from shown_ids, direct_scores, and strong dense_scores
+                seed_pool = set(shown_ids) | set(direct_scores.keys()) | set(list(dense_scores.keys())[:8])
                 graph_scores: dict[int, float] = {}
                 if seed_pool:
                     ph = ",".join("?" for _ in seed_pool)
@@ -298,18 +320,46 @@ class AssociationEngine:
                             FROM memory_edges
                             WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0
                               AND (src_version IN ({ph}) OR dst_version IN ({ph}))
-                            LIMIT 120""",
+                            LIMIT 160""",
                         (cid, *seed_pool, *seed_pool),
                     )
+                    hop1_seeds: set[int] = set()
                     for er in await c_ed.fetchall():
                         s_id, d_id = int(er["src_version"]), int(er["dst_version"])
                         ew = float(er["weight"] or 0.35)
                         if s_id in seed_pool and d_id in items_by_id and d_id not in shown_ids:
-                            base_act = direct_scores.get(s_id, 0.9)
-                            graph_scores[d_id] = max(graph_scores.get(d_id, 0.0), base_act * ew * 0.78)
+                            base_act = max(direct_scores.get(s_id, 0.0), dense_scores.get(s_id, 0.0), 0.9)
+                            val = base_act * ew * 0.80
+                            if val > graph_scores.get(d_id, 0.0):
+                                graph_scores[d_id] = val
+                            if val >= 0.65:
+                                hop1_seeds.add(d_id)
                         if er["direction"] == "symmetric" and d_id in seed_pool and s_id in items_by_id and s_id not in shown_ids:
-                            base_act = direct_scores.get(d_id, 0.9)
-                            graph_scores[s_id] = max(graph_scores.get(s_id, 0.0), base_act * ew * 0.78)
+                            base_act = max(direct_scores.get(d_id, 0.0), dense_scores.get(d_id, 0.0), 0.9)
+                            val = base_act * ew * 0.80
+                            if val > graph_scores.get(s_id, 0.0):
+                                graph_scores[s_id] = val
+                            if val >= 0.65:
+                                hop1_seeds.add(s_id)
+                    # Bounded 2nd hop from strongest 1-hop bridges (unexpected associative jump!)
+                    hop2_pool = hop1_seeds - seed_pool
+                    if hop2_pool:
+                        ph2 = ",".join("?" for _ in hop2_pool)
+                        c_ed2 = await memory_engine.ro_conn.execute(
+                            f"""SELECT src_version, dst_version, weight, direction
+                                FROM memory_edges
+                                WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0
+                                  AND (src_version IN ({ph2}) OR dst_version IN ({ph2}))
+                                LIMIT 80""",
+                            (cid, *hop2_pool, *hop2_pool),
+                        )
+                        for er2 in await c_ed2.fetchall():
+                            s2, d2 = int(er2["src_version"]), int(er2["dst_version"])
+                            ew2 = float(er2["weight"] or 0.35)
+                            if s2 in hop2_pool and d2 in items_by_id and d2 not in shown_ids and d2 not in seed_pool:
+                                graph_scores[d2] = max(graph_scores.get(d2, 0.0), graph_scores.get(s2, 0.0) * ew2 * 0.68)
+                            if er2["direction"] == "symmetric" and d2 in hop2_pool and s2 in items_by_id and s2 not in shown_ids and s2 not in seed_pool:
+                                graph_scores[s2] = max(graph_scores.get(s2, 0.0), graph_scores.get(d2, 0.0) * ew2 * 0.68)
 
                 for iid, it in items_by_id.items():
                     if iid in shown_ids:
@@ -317,33 +367,51 @@ class AssociationEngine:
                     k = f"mem:{iid}"
                     if k in cooldowns:
                         continue
-                    sc = max(direct_scores.get(iid, 0.0), graph_scores.get(iid, 0.0))
-                    if direct_scores.get(iid, 0.0) > 0 and graph_scores.get(iid, 0.0) > 0:
-                        sc = direct_scores[iid] + 0.4 * graph_scores[iid]
-                    if sc >= 0.75:
-                        stmt = re.sub(r"\s+", " ", str(it.get("statement") or "")).strip()[:130]
+                    d_sc = direct_scores.get(iid, 0.0)
+                    sem_sc = dense_scores.get(iid, 0.0)
+                    g_sc = graph_scores.get(iid, 0.0)
+                    sc = max(d_sc, sem_sc, g_sc)
+                    if d_sc > 0 and (sem_sc > 0 or g_sc > 0):
+                        sc = d_sc + 0.35 * max(sem_sc, g_sc)
+                    elif sem_sc > 0 and g_sc > 0:
+                        sc = sem_sc + 0.35 * g_sc
+                    if sc >= 0.72:
+                        stmt = re.sub(r"\s+", " ", str(it.get("statement") or "")).strip()[:150]
                         if stmt:
-                            tag = "связь памяти" if iid in graph_scores and iid not in direct_scores else "вспомнилось из чата"
+                            fam_i = str(it.get("family") or "")
+                            knd_i = str(it.get("kind") or "")
+                            if fam_i == "culture" or knd_i == "meme":
+                                tag = "мем чата"
+                            elif fam_i == "situation" or knd_i == "event":
+                                tag = "история чата"
+                            elif iid in graph_scores and d_sc == 0:
+                                tag = "связь памяти"
+                            elif sem_sc > 0 and d_sc == 0:
+                                tag = "похожий случай"
+                            else:
+                                tag = "вспомнилось из чата"
                             cands.append((sc, k, "memory", f"• ({tag}) {stmt}", "", iid))
             except Exception as e:
                 log.debug("Association memory/graph scan skipped: %s", e)
 
-            # --- Source 2: Relationship episodes overlapping focus ---
+            # --- Source 2: Relationship episodes overlapping focus (plus subtle speaker flashback) ---
             try:
                 cutoff = await memory_engine.get_erasure_cutoff(cid, int(sender_id or 0)) if int(sender_id or 0) > 0 else None
                 cur_ep = await memory_engine.ro_conn.execute(
                     """SELECT id, user_id, kind, summary, msg_id, salience, created_at
                        FROM relationship_events
                        WHERE chat_id = ?
-                       ORDER BY created_at DESC LIMIT 30""",
+                       ORDER BY salience DESC, created_at DESC LIMIT 45""",
                     (cid,),
                 )
+                speaker_best_ep: Optional[tuple[float, str, str]] = None
                 for ep in await cur_ep.fetchall():
                     ep_id = int(ep["id"])
                     k = f"rel:{ep_id}"
                     if k in cooldowns:
                         continue
-                    if int(ep["user_id"]) == int(sender_id or 0) and cutoff is not None and float(ep["created_at"] or 0.0) <= cutoff:
+                    is_cur_sp = int(sender_id or 0) > 0 and int(ep["user_id"]) == int(sender_id or 0)
+                    if is_cur_sp and cutoff is not None and float(ep["created_at"] or 0.0) <= cutoff:
                         continue
                     ep_txt = _norm(str(ep["summary"] or ""))
                     ep_terms = set(extract_focus_terms(ep_txt, max_terms=16))
@@ -351,13 +419,20 @@ class AssociationEngine:
                     for ft, fw in ranked_terms:
                         if ft in ep_terms or (len(ft) >= 4 and ft in ep_txt):
                             sc += fw
-                    if sc > 0 and int(ep["user_id"]) == int(sender_id or 0):
-                        sc *= 1.25
-                    if sc >= 0.9:
-                        mid = int(ep["msg_id"] or 0)
-                        s_clean = re.sub(r"\s+", " ", str(ep["summary"] or "")).strip()[:120]
-                        tail = f" (#{mid})" if mid > 0 else ""
+                    if sc > 0 and is_cur_sp:
+                        sc *= 1.30
+                    mid = int(ep["msg_id"] or 0)
+                    s_clean = re.sub(r"\s+", " ", str(ep["summary"] or "")).strip()[:135]
+                    tail = f" (#{mid})" if mid > 0 else ""
+                    if sc >= 0.85 and s_clean:
                         cands.append((sc, k, "episode", f"• (эпизод) {s_clean}{tail}", "", 0))
+                    elif is_cur_sp and s_clean and int(ep["salience"] or 0) >= 7:
+                        # High-salience shared story with the current speaker can surface as a light callback
+                        fb_sc = 0.78 + 0.03 * int(ep["salience"] or 7)
+                        if speaker_best_ep is None or fb_sc > speaker_best_ep[0]:
+                            speaker_best_ep = (fb_sc, k, f"• (помнишь про собеседника) {s_clean}{tail}")
+                if speaker_best_ep is not None and not any(c[2] == "episode" for c in cands):
+                    cands.append((speaker_best_ep[0], speaker_best_ep[1], "episode", speaker_best_ep[2], "", 0))
             except Exception as e:
                 log.debug("Association relationship scan skipped: %s", e)
 
@@ -378,12 +453,39 @@ class AssociationEngine:
                     slug = str(sr.get("slug") or "").strip()
                     if not slug or slug in skip_slugs:
                         continue
-                    content = re.sub(r"\s+", " ", str(sr.get("content") or "")).strip()[:145]
+                    content = re.sub(r"\s+", " ", str(sr.get("content") or "")).strip()[:150]
                     title = str(sr.get("title") or "").strip()[:36]
                     if content:
                         cands.append((1.15, f"self:{slug}", "self_lore", f"• (из своего опыта · {title}) {content}", slug, 0))
             except Exception as e:
                 log.debug("Association self_lore scan skipped: %s", e)
+
+        # --- Source 4: Optional local FTS5 flashback from Toster show archive (ONLY in Toster/Svetomafia chats!) ---
+        if toster_archive_path and len(focus_terms) >= 1:
+            try:
+                from ..tool_domains.toster_archive import TosterArchive
+                arch = TosterArchive.get(toster_archive_path)
+                if arch.available():
+                    ta_q = " ".join(focus_terms[:6])
+                    ta_res = await asyncio.wait_for(
+                        asyncio.to_thread(arch.search, ta_q, None, limit=2),
+                        timeout=0.35,
+                    )
+                    for hit in (ta_res.get("results") or [])[:1]:
+                        link_t = str(hit.get("link") or "").strip()
+                        v_title = str(hit.get("video") or "").strip()[:45]
+                        at_t = str(hit.get("at") or "").strip()[:12]
+                        tk = f"toster:{link_t or v_title}:{at_t}"
+                        if tk in cooldowns:
+                            continue
+                        raw_line = str(hit.get("line") or hit.get("text") or "").strip()
+                        quote_t = re.sub(r"\s+", " ", raw_line).strip()[:135]
+                        if quote_t and len(quote_t) >= 16:
+                            lbl = f"{v_title} · {at_t}".strip(" ·") if v_title else at_t
+                            head = f"из шоу Тостера ({lbl})" if lbl else "из шоу Тостера"
+                            cands.append((0.92, tk, "toster_archive", f"• ({head}) {quote_t}", "", 0))
+            except Exception as _tae:
+                log.debug("Association toster_archive scan skipped: %s", _tae)
 
         if not cands:
             return AssociationResult(focus_terms=focus_terms[:8])
