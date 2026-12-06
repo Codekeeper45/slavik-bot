@@ -3195,6 +3195,27 @@ class Database:
             await self.conn.commit()
             return int(cur.lastrowid or 0)
 
+    _GAME_INACTIVITY_TTL: dict[str, float] = {
+        "clocktower": 14400.0,   # 4h max idle for long tabletop game
+        "custom_show": 10800.0,  # 3h max idle
+        "spy": 7200.0,           # 2h max idle
+        "danetki": 3600.0,       # 1h max idle
+        "quiz": 3600.0,          # 1h max idle
+        "crop_guess": 3600.0,    # 1h max idle
+    }
+
+    async def _expire_if_stale_game(self, row: dict[str, Any]) -> bool:
+        gt = str(row.get("game_type") or "")
+        ttl = float(self._GAME_INACTIVITY_TTL.get(gt, 3600.0))
+        last_ts = float(row.get("updated_at") or row.get("created_at") or 0.0)
+        if last_ts > 0 and (time.time() - last_ts) > ttl:
+            try:
+                await self.finish_game(int(row["id"]), status="expired")
+            except Exception:
+                pass
+            return True
+        return False
+
     async def get_active_game(self, chat_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute(
             "SELECT * FROM game_sessions WHERE chat_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
@@ -3204,6 +3225,8 @@ class Database:
         if not row:
             return None
         d = dict(row)
+        if await self._expire_if_stale_game(d):
+            return None
         try:
             d["state"] = json.loads(d.get("state_json") or "{}")
         except Exception:
@@ -3217,6 +3240,8 @@ class Database:
         out: list[dict[str, Any]] = []
         for row in await cur.fetchall():
             d = dict(row)
+            if await self._expire_if_stale_game(d):
+                continue
             try:
                 d["state"] = json.loads(d.get("state_json") or "{}")
             except Exception:

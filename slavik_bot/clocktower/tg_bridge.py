@@ -161,23 +161,49 @@ async def sync_poll_vote_to_games(bot: Any, upd: Any) -> None:
     await bot.games.handle_poll_vote_update(g_cid, pid_g, v_uid, v_nm or f"id={v_uid}", ch_txts)
 
 
-async def classify_group_game_trigger(games: Any, cid: int, snd_id: int, low: str) -> tuple[Optional[str], str]:
-    """Return (trigger_kind, reason) when an active group game wants Slavik to hear guesses or madness."""
-    if games is None or len((low or "").strip()) < 2:
+async def classify_group_game_trigger(
+    games: Any,
+    chat: dict[str, Any],
+    cid: int,
+    snd_id: int,
+    low: str,
+) -> tuple[Optional[str], str]:
+    """Return (trigger_kind, reason) when an active group game wants Slavik to hear guesses or madness.
+    Strictly respects mentions-only / strict_hard_limits chats and ignores stale games or off-topic @mentions!"""
+    s = (low or "").strip()
+    if games is None or len(s) < 3 or s.startswith("@"):
+        return None, ""
+    if not any(ch.isalnum() for ch in s):
         return None, ""
     try:
         ag = await games.get_active(cid)
         if not ag:
             return None, ""
+        # Never wake autonomously on an idle game (>20 min since last activity)
+        last_ts = float(ag.get("updated_at") or ag.get("created_at") or 0.0)
+        if last_ts > 0 and (time.time() - last_ts) > 1200.0:
+            return None, ""
         gt_a = str(ag.get("game_type") or "")
         st_a = ag.get("state") if isinstance(ag.get("state"), dict) else {}
-        if gt_a in ("danetki", "quiz", "crop_guess"):
-            return "direct", f"active_game:{gt_a}"
+        mentions_only = bool(chat.get("strict_hard_limits")) or (
+            not bool(chat.get("allow_spontaneous")) and not bool(chat.get("allow_context_ai"))
+        )
+
         if gt_a == "clocktower" and st_a.get("phase") == "day" and snd_id > 0:
             if int(st_a.get("klutz_pending_uid") or 0) == snd_id:
                 return "direct", "active_game:clocktower_klutz"
-            if int(st_a.get("cerenovus_mad_uid") or 0) == snd_id and len(low.strip()) >= 12:
+            if not mentions_only and int(st_a.get("cerenovus_mad_uid") or 0) == snd_id and len(s) >= 12:
                 return "context_ai", "active_game:clocktower_madness"
+            return None, ""
+
+        if gt_a in ("danetki", "quiz", "crop_guess"):
+            # In mentions-only / strict chats (e.g. Toster chat), NEVER hijack arbitrary chatter!
+            # Players reply to Slavik's prompt, mention him, or prefix explicitly with 'ответ:' / 'версия:'.
+            if mentions_only:
+                if s.startswith(("ответ:", "ответ ", "версия:", "версия ")):
+                    return "direct", f"active_game_explicit:{gt_a}"
+                return None, ""
+            return "direct", f"active_game:{gt_a}"
     except Exception:
         pass
     return None, ""
