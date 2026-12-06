@@ -4562,6 +4562,8 @@ class SlavikUserbot:
             and not tctx.replied_in_turn
             and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I)
         )
+        _chose_silent = False
+        _silent_twice = False
         if _is_silent_opt_out:
             suppressed_reason = "silent_opt_out"
             log.info("Slavik opted out with [SILENT] (%s) chat=%s trig=#%s", trigger_kind, chat_id, msg_id)
@@ -4591,6 +4593,7 @@ class SlavikUserbot:
         elif re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
             # Never leak literal "[SILENT]" into chat (e.g. direct trigger or autonomous turn that already ran tools)
             final_text = ""
+            _chose_silent = True
         _autonomous_no_tool_silent = bool(
             trigger_kind in ("context_ai", "spontaneous")
             and not ok_tool_names
@@ -4637,9 +4640,17 @@ class SlavikUserbot:
                     final_text, _ = extract_inline_reactions(final_text, int(msg_id or 0))
                     if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
                         final_text = ""
+                        if _chose_silent:
+                            _silent_twice = True
                 except Exception as e_fix:
                     log.warning("Post-empty clean retry failed: %s", e_fix)
-            if not final_text and trigger_kind not in ("context_ai", "spontaneous"):
+            if _silent_twice:
+                # The model chose silence twice, the second time after being asked for a plain answer (e.g. "мут 30
+                # минут"): that is its decision. A filler like "тупанул, повтори" would be false, so send nothing.
+                suppressed_reason = "silent_twice"
+                emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id,
+                           data={"reason": suppressed_reason, "trigger_kind": trigger_kind})
+            elif not final_text and trigger_kind not in ("context_ai", "spontaneous"):
                 final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!

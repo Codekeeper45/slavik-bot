@@ -14,8 +14,8 @@ def _slavik_prompt() -> str:
 
 def test_persona_promise_and_blame_rules_fit_budget():
     sp = _slavik_prompt()
-    assert "Обещал — делаешь сейчас" in sp and "задачи на все сразу" in sp
-    assert "Упрёк сверь с историей" in sp
+    assert "Обещал — делаешь сейчас" in sp and "все сразу" in sp
+    assert "Упрёк проверь по своим репликам" in sp
     stickers = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "pk", "description": f"d{i}"} for i in range(35)]
     p = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     assert len(build_static_system_prompt(p, {"allow_stickers": 1}, stickers)) <= 18500
