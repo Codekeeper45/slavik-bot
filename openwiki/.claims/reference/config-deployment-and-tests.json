@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:058322d8f8a859588b4857bbb959b0d9a1b8a935c128957e24a9d29c5d460ca6",
+  "pageVersion": "sha256:c85fa06e2aa45fc2006cb17ec09022b8a454c96907c372d5adb3b0361b887cf1",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
-      "statement": "Settings loads Telegram, OpenCode Go, CliProxy, Fish Audio, rotating Google GenAI, Tavily, and Web Panel configuration from .env, defaulting to opencode-go/deepseek-v4.1-flash (chat/aux), gemini-3.8-flash (audio), gpt-image-2.6 (art), Fish Audio s2.1-pro-free (TTS), and 14 msgs/min global anti-ban cap.",
+      "statement": "Settings loads Telegram, OpenCode Go, CliProxy, Fish Audio, Toster archive (toster_archive_db, toster_archive_chats), rotating Google GenAI, Tavily, and Web Panel configuration from .env, defaulting to opencode-go/deepseek-v4.1-flash (chat/aux), gemini-3.8-flash (audio), gpt-image-2.6 (art), Fish Audio s2.1-pro-free (TTS), and 14 msgs/min global anti-ban cap.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L12-L71",
-          "version": "repo-lines-v1:sha256:a8f4a43d1efdde99aa02ee14884f68428e382b73f35a7d53d595a8970cbe8880:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmM2RjODhkOGNlODYxM2U4Mjg0MWY3OWJmZjA4NzNiNjMyMDAxNDZhYjQ3MzJhNWVlZTEyZmZiNDQ3YTEyM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2M2NjNThhZGYyYjFlYzQ4MTYxMmMxZGQyZmI3MmZkZmFiYWIyMTI5MGJkMmEwYzE1ZDYxYjA3NjM5MWU4ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/config.py#L12-L74",
+          "version": "repo-lines-v1:sha256:2673a02002c151aa2bb89cce95f4720d64c85e7b6d8497f3d931a8f9de133aed:eyJzZWxlY3RlZExpbmVDb3VudCI6NjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmM2RjODhkOGNlODYxM2U4Mjg0MWY3OWJmZjA4NzNiNjMyMDAxNDZhYjQ3MzJhNWVlZTEyZmZiNDQ3YTEyM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2M2NjNThhZGYyYjFlYzQ4MTYxMmMxZGQyZmI3MmZkZmFiYWIyMTI5MGJkMmEwYzE1ZDYxYjA3NjM5MWU4ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
@@ -122,25 +122,25 @@
     },
     {
       "id": "claim_f007b52eebc2439f9ab5d2bb2cd8765c",
-      "statement": "scripts/run_shadow_bench.py provides list, run, diff, branches, cleanup, promote-trace, and overlay-examiner commands over the 229-case JSON catalog (100% coverage of all 52 tools) loaded by slavik_bot/shadow_bench/suite.py, while tests/test_v93_shadow_bench.py verifies catalog integrity, hermetic DB isolation, Time-Travel slicing, shadow quota isolation, DB State Diff, 24h TTL GC, and /api/v2/telemetry/shadow/* endpoints.",
+      "statement": "scripts/run_shadow_bench.py provides list, run, diff, branches, cleanup, promote-trace, and overlay-examiner commands over the 233-case JSON catalog (including 62 review regressions and 100% coverage of all 52 tools) loaded by slavik_bot/shadow_bench/suite.py, while tests/test_v93_shadow_bench.py verifies catalog integrity, hermetic DB isolation, Time-Travel slicing, shadow quota isolation, DB State Diff, 24h TTL GC, and /api/v2/telemetry/shadow/* endpoints.",
       "evidence": [
         {
-          "resource": "repo://scripts/run_shadow_bench.py#L1-L296",
-          "version": "repo-lines-v1:sha256:3cee07134c438dfce00905ba00dfe76953527f1c97b5f166b7dd972979d3ee32:eyJzZWxlY3RlZExpbmVDb3VudCI6Mjk2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkNjgyY2JkYjRjOGIwNzUxOGJmNDg2YzU4OTkwZmMzOTE3ODNhYTIwYTkxNmJmYjI3YWQyMTFlYjFkNWMzNjQyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmYjY0ZTkyMDAwYTE5Y2EzODU5M2E0ZTZhMGJhYzc3MDk2ZDFlOTg2OTQ5YTNiNjI4MjZiN2NlYTRmNzNkOWU5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://scripts/run_shadow_bench.py#L1-L140",
+          "version": "repo-lines-v1:sha256:b24cb41a94c2b4c96260119cba741e1e9fdeb3877f7a1cfa803cad56a4bfaeeb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkNjgyY2JkYjRjOGIwNzUxOGJmNDg2YzU4OTkwZmMzOTE3ODNhYTIwYTkxNmJmYjI3YWQyMTFlYjFkNWMzNjQyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIzZmU0ZjFjYmJkOTRjZWQwNGRkNzFiMjY0YTEwMmIyNzQ5MGEyNTAzYTkyMjgzYmI5ZTFiNGEwOGY3YTA0MDBjIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2MDhlZDgyMWVmNjNhMjU2ZDI2MzdlODYwMTc3YzM2NWE1YjExZmQwZmI2MDk2NmU5Y2E4YjdlMjhjOWExY2RhIn0"
         },
         {
-          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L224",
-          "version": "repo-lines-v1:sha256:db5bd63eeb4e69b6c385ec5637505cce935b75d7c2fca3d20dcb0175f0f0eb71:eyJzZWxlY3RlZExpbmVDb3VudCI6MjI0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYThhM2UxYTc2NzU3YTk4YjE3ZmVjYTliOWY3Mjk3ZjdiYWNhOTIyYmRhNjlmNzQxZDJjYjAzMzdkMGUwZGM0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/shadow_bench/suite.py#L1-L140",
+          "version": "repo-lines-v1:sha256:efa7c36e1daea11a0b0e1e866fb38193406513ef1089a9be01bd40ee8c55b72d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJkYmJhMDRiMDQ2MGFiYzZjYTczN2M3YzM1MDU5MzMxOWMwZmUzOGM0NGQxMGVmMzUzOWYxOTExMmM0YzcyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmMmY0ZjE0YzI4MTViMGNiNGJkZWRmYjRjMDMwNGYzYjY4NDdlMGQxYmIzMGNiMGQ1MDgyMjg1MGFjNjE1ZGQ0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4MzhhYTY5NGU0YjA3MmJlNDY2YWI5MTE0ZTM3MWIzNDFlYjNmNGIyMWQ1NDRkMjFlNzhhMmZhM2NhMzY2NjgwIn0"
         },
         {
-          "resource": "repo://tests/test_v93_shadow_bench.py#L1-L478",
-          "version": "repo-lines-v1:sha256:52f30fc0d49e3d30da16fd9adec5320547f113467d0c83100682f89918cb0f51:eyJzZWxlY3RlZExpbmVDb3VudCI6NDc4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMjJjMWQ0ZWI5ZDhiMGQ2Y2IxOTE1MjQxY2Q5NzM4YzhlNjM2OTA3NWEwZmExMzM1YWQyMGFkMzBjZmVhNDU5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwZDRhODczNjQ2ZTViNTczZDJhMDIxMDYyMzAzMjRhYTk5ZGE5MDdlOGViOTM1ZGNlNWMxZDZiMTE2ODk0NWZmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://tests/test_v93_shadow_bench.py#L42-L65",
+          "version": "repo-lines-v1:sha256:6c24f11b0920d46d83d46d1d7569f525e3ef2a5c799ccb310c87ecd45fd5a93a:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjYzZhYzQ0ZDQ4OWUzN2QwNWU2ODUyNGM5Yjc0NGI2ZjE2MjQwZTczMDQ4YTFhZmY0ZDQzMGE3NmU1MTM4MDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjNDRlNWJmNDBmMGU5YTg3ODcyMWZmNzMyZGEyN2EwZjQ3ZDY5YzFjMmU3Y2ZlZGQ4NzBjNGY1ZGRlOTE1MmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImEyYjM0YzAwOTViYzFlMTc0ZGMwZjY3NzRiODQxMjYzYjgwOWQzYTYwMWZmMGIxZWIwZTYxZjI1MmUwNGE4OWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1ODUzMTJjOWY3ZTlmZjgxYWEwMDNkMWI4ZGQzYWVmOTJlNzcwNjY5YWJlNWI5MWUzYjIxYmFhZDNjMzQwZTAifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-04T08:26:56.603Z"
+    "at": "2026-12-06T16:51:51.456Z"
   }
 }

@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Память 3.0, ассоциативный граф и гибридный поиск"
-description: "Уровень 3: устройство Cognitive Memory 3.0 (System 1 и System 2, формулы Eq.1–Eq.5, граф связей, портреты, федерация, GDPR forget_user), гибридного векторного индекса и LivingEngine, а также точная граница с MemoryManager."
+title: "Память 3.0, граф, отношения, ассоциации и ночной сон"
+description: "Уровень 3: Cognitive Memory 3.0 (System 1/2, Eq.1–Eq.5, граф, федерация, GDPR forget_user) и 5 фаз живой памяти персонажа: канон self_*/self_note_*, таймлайн отношений со стадиями и гистерезисом, ночной «Сон», бессознательные ассоциации с кулдауном и инициатива/обратная связь."
 tags:
   - memory
   - knowledge-graph
@@ -9,25 +9,33 @@ tags:
   - embeddings
   - federation
   - privacy
+  - dream
+  - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
+  - id: openwiki-source-0da3b63a23357c5368cdd9cd
+    resource: repo://slavik_bot/memory_engine/associations.py
+  - id: openwiki-source-c8a5b1630779cbcb84e54774
+    resource: repo://slavik_bot/memory_engine/dream.py
   - id: openwiki-source-6737f2fd205ac68413a78e92
     resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-08c62c6ce44d88a1c1a9dac2
     resource: repo://slavik_bot/memory_engine/equations.py
   - id: openwiki-source-67d5741b09683050c50448c6
     resource: repo://slavik_bot/memory_engine/local_dense.py
+  - id: openwiki-source-ba74cd7d3caa2d696eb735db
+    resource: repo://slavik_bot/memory_engine/relationships.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-3c63c6b5722604aabe07fb0d
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -105,7 +113,7 @@ flowchart TB
 ### System 1: `recall_system1()` (цель `p95 ≤ 50 мс`, 0 сетевых вызовов) и RAM-кэширование
 Работает по трём независимым каналам + опциональному графу:
 1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + опциональный локальный NumPy dense (`LocalStaticDenseIndex`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
-2. **Канал 2 — Портреты и факты собеседников:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому (локальный портрет строго побеждает федеративный).
+2. **Канал 2 — Портреты, стадии и история отношений:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому, а также батчем подтягиваются последние эпизоды из `relationship_events` и рассчитывается стадия отношений с гистерезисом (`compute_relationship_stage`). Локальный портрет строго побеждает федеративный.
 3. **Канал 3 — Open Loops (незакрытые обещания/темы):** строго локальные (`scope_chat_id == cid`, до 4 штук).
 4. **Опционально — Граф Eq. 2 (`ultra` или `enable_graph=True`):** расширяет топ-8 допущенных фактов по активным, не подавленным админом рёбрам `memory_edges`.
 5. **RAM-кэш для SLA ≤ 50 мс на больших чатах (`1 300+` записей):**
@@ -134,17 +142,31 @@ flowchart TB
 
 ---
 
+## Пять фаз живой памяти персонажа (`v10.4`–`v10.6`)
+
+Поверх базового движка Памяти 3.0 выстроены 5 модульных слоёв, превращающих Славика в живого участника со своей памятью, историей отношений и послевкусием вчерашнего дня:
+
+| Фаза | Модуль / файлы | Что делает и как защищена |
+| :--- | :--- | :--- |
+| **Фаза 1: Канон и личная память (`self_*` / `self_note_*`)** | `persona.py`, `memory.py#L659-L735`, `db.py#L2020-L2115`, `tool_domains/memory_agency.py` | 16 записей `SELF_LORE` (плюс стабильное ядро `SLAVIK_SELF_CORE` в `stable_world_block` только для персоны `slavik`) и самообновляемые `self_note_*` исключительно из собственных сообщений Славика (`is_bot=1`) после `self_memory_since`. **Приватный скоупинг:** из ЛС, `private`/`dm`, `allow_nsfw=1`, изолированных чатов (`federation_mode='isolated'`) или не-`slavik` персон заметки пишутся в `scope=chat_{id}`, а в `global` — только из публичных SFW-групп. `bootstrap_defaults()` хранит per-item хеши и не затирает ручные правки Owner в панели. `memory_change(ref="self_note_...")` позволяет Славику править/удалять свои заметки (Ст. 9 Конституции). |
+| **Фаза 2: Таймлайн отношений и стадии с гистерезисом** | `memory_engine/relationships.py`, `memory_engine/schema.py`, `engine.py` | Таблица `relationship_events` хранит значимые совместные эпизоды (`debate`, `inside_joke`, `praise`, `conflict`, `dream_note` и др.) с дедупликацией за 24ч и лимитом 40 записей на `(chat_id, user_id)`. Функция `compute_relationship_stage()` выводит стадию (`stranger → familiar → ally → close / rival / tense`) с гистерезисом (разовый подкол не сбрасывает `close` в `rival`). Стадия и последние эпизоды выводятся в `recall_system1` и `StyleCoach` (`get_relationship_brief`). `forget_user()` полностью удаляет `relationship_events` пользователя. |
+| **Фаза 3: Живой ночной «Сон» (`run_chat_dream`)** | `memory_engine/dream.py`, `tg_client.py` (`_idle_sleep_scheduler`), `scripts/dream_dryrun.py` | Запускается в idle-режиме раз в сутки **строго** для включённых чатов с `chats.dream_enabled == 1` (отдельный тумблер в карточке чата веб-панели) и меткой `dream_done_{chat_id}`. Верификатор `verify_dream_output()` отбрасывает любые выводы без реальных `#msg_id` за последние 24ч (с учётом `memory_erasure_fences`) и защищает `pinned=1` и T4-записи. Подтверждённые выводы записываются в `memory_items` (`experience/insight`), `relationship_events`, закрывают `resolved_loops`, архивируют дубли, переводят устаревшее в `cooling`, сохраняют приват-скоупленные `self_note_*` и итог дня `last_dream_self_day` (питает `LivingEngine`), а метаданные и стоимость логируются в `dream_logs`. |
+| **Фаза 4: Бессознательные ассоциации (`AssociationEngine`)** | `memory_engine/associations.py`, `tg_client.py` | Zero-LLM слой (~2–8 мс): поддерживает затухающий фокус внимания чата (`observe_message`, полураспад 15 мин, LRU 64 чата), распространяет активацию на 1–2 шага по `memory_items` + `memory_edges` + `relationship_events` + вторичному `self_*` лору и выводит блок `### ВСПЛЫЛО В ГОЛОВЕ`. После фактической отправки ответа (`mark_used`) вешает пер-чатовый кулдаун (6ч на `self_*`, 8ч на ассоциации), исключая повтор одних и тех же историй за вечер. |
+| **Фаза 5: Обратная связь «что зашло» и инициатива по `open_loops`** | `db.py` (`get_top_liked_bot_replies`), `relationships.py` (`list_ripe_open_loops`), `tg_client.py` (`_agenda_ticker`) | Топ-3 наиболее заплюсованных реакциями реплик Славика в чате подаются в `StyleCoach` как живые эталоны голоса. В `_agenda_ticker` раз в день (днём, после ≥3ч тишины) Славик может запланировать ненавязчивый follow-up по созревшему локальному `open_loop` (12ч–7д) **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1`, никогда не затрагивая режим `spontaneous`. |
+
+---
+
 ## GDPR / Приватность (`forget_user`) и фоновая жизнь (`LivingEngine`)
 
-### Каскад `MemoryEngine.forget_user()` (`memory_engine/engine.py:3129-3395`)
+### Каскад `MemoryEngine.forget_user()` (`memory_engine/engine.py#L3456-L3660`)
 1. Атомарно инкрементирует монотонные эпохи `(global_epoch, chat_epoch)` в `memory_epochs` и записывает нестираемый барьер в `memory_erasure_fences` (защищает от возврата данных при бэкфилле или гонке с уже запущенным LLM-экстрактором).
 2. Собирает алиасы и имена пользователя **до** их удаления, чтобы найти даже несвязанные (`subject_user_id=0`) упоминания в общих записях.
-3. Затирает PII в личных записях, портретах и сниппетах `memory_evidence` (`status='erased'`), переводит общие L2/L3-записи с участием пользователя в `quarantined`, чистит `memory_fts_v3`, рёбра и `vec_index`.
+3. Затирает PII в личных записях, портретах и сниппетах `memory_evidence` (`status='erased'`), переводит общие L2/L3-записи с участием пользователя в `quarantined`, чистит `memory_fts_v3`, рёбра, **`relationship_events`** и `vec_index`.
 4. Немедленно сбрасывает кэш dense-матрицы и перепубликует `memory_snapshots`.
 
 ### Фоновая жизнь (`slavik_bot/living_engine.py`)
-- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости через Tavily, проверяет последние 5 файлов `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать реалистичный интеллектуальный фон дня **без выдуманных бытовых поломок** (жёсткий запрет в промпте). Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
-- **Реакции и удаления:** `classify_reaction()` раскладывает входящие эмодзи на `toxic / positive / funny / neutral` (для мягкого `nudge_portrait`), а `can_react_to_deletion()` держит 10-минутный кулдаун на подкол об удалённом сообщении.
+- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости по интересам Славика (игры/инди, ИИ/код, кино/аниме, интернет-культура) через Tavily, подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние 5 файлов `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать живой фон дня **без выдуманных бытовых поломок**. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
+- **Реакции и удаления:** `classify_reaction()` раскладывает входящие эмодзи на `toxic / positive / funny / neutral` (для `nudge_portrait` и записи лёгких эпизодов в `relationship_events`), а `can_react_to_deletion()` держит 10-минутный кулдаун на подкол об удалённом сообщении.
 
 ---
 

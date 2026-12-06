@@ -1,12 +1,13 @@
 ---
 type: "Механизм"
-title: "Агентные инструменты (52), батчинг, StreamMoments и песочница"
-description: "Уровень 3: арсенал из 52 инструментов Slavik Bot v10.3, модульная архитектура tool_domains/* (включая zero-Docker chat_info и style_consult), защищённый StreamMoments, send_album через MediaEgressGate, SandboxWarmPool и навыки."
+title: "Агентные инструменты, Docker-песочница и навыки"
+description: "Уровень 3: арсенал из 52 глобальных инструментов + чат-скоуп toster_archive (архив стримов Тостера), CRUD self_note_* в memory_change, модульная архитектура tool_domains/*, защищённый StreamMoments, SandboxWarmPool и навыки."
 tags:
   - tools
   - tool-domains
   - primitives
   - chat-info
+  - toster-archive
   - stream-moments
   - batching
   - sandbox
@@ -14,7 +15,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
@@ -50,11 +51,13 @@ sources:
     resource: repo://slavik_bot/tool_domains/sandbox_bridge.py
   - id: openwiki-source-42cc6cf7bb992f8f790da12a
     resource: repo://slavik_bot/tool_domains/schemas.py
+  - id: openwiki-source-da826c48c486675b27848930
+    resource: repo://slavik_bot/tool_domains/toster_archive.py
   - id: openwiki-source-91dfd3ab435dca4d3713e40c
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Агентные инструменты (52), батчинг, StreamMoments и песочница
@@ -70,7 +73,9 @@ generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 | Модуль | Строк | Ответственность |
 |---|---:|---|
 | `slavik_bot/tools.py` | 1 741 | Фасад `ToolExecutor`, `ToolContext`, `_do_chat_members` (до 200 участников с `mention`/`status`/`is_premium`), `_do_react`, `_do_be_quieter`, реэкспорты |
-| `tool_domains/schemas.py` | 996 | Байт-стабильные OpenAI-схемы всех **52 инструментов** (`30 696` симв., запас >800 под порогом `31 500`, префикс `КОГДА:`) |
+| `tool_domains/schemas.py` | 996 | Байт-стабильные OpenAI-схемы всех **52 глобальных инструментов** (`30 790` симв., ниже лимита `31 100`/`31 500`, префикс `КОГДА:`) |
+| `tool_domains/toster_archive.py` | 570 | Чат-скоуп read-only инструмент `toster_archive` (`search`/`read`/`videos`/`stats`) поверх внешней SQLite-БД архива стримов Тостера (`TOSTER_ARCHIVE_DB`, доступен в `TOSTER_ARCHIVE_CHATS` и в ЛС с Owner) |
+| `tool_domains/memory_agency.py` | 330 | `recall` (вкл. `lane="lore"` с `self_lore`), батч `memory_open(refs=[...])`, `remember`, `memory_change` (вкл. правку/удаление `self_note_*`), `forget_me` |
 | `tool_domains/dispatch.py` | 1 843 | Диспетчер `execute()`, gating `style_consult`, `chat_info`, `generate_art` (`no_refs`, `skip_cooldown`), кэш read-only, `on_write_forbidden` |
 | `tool_domains/web_dispatch.py` | 335 | Маршрутизация веб-инструментов и anti-loop nudge при `web_searches_in_turn ≥ 3` |
 | `tool_domains/chat_info.py` | 498 | Прямой zero-Docker инструмент `chat_info` (`info` / `members` / `admins` / `user` / `my_chats`), приватный барьер по ЛС, `[Имя](tg://user?id=ID)` |
@@ -82,7 +87,6 @@ generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 | `tool_domains/sandbox_bridge.py` | 1 313 | Мост `python_repl`, RPC хоста (`chat_sql`, `live_quote`, `media_*` StreamMoments, защищённый `send_album` через `MediaEgressGate`) |
 | `tool_domains/media_social.py` | 691 | `send_voice`, стикеры, видео-мемы, игры, реакции и `reply_to_message` (с живой проверкой игнор-листа на некэшированных сообщениях) |
 | `tool_domains/analytics.py` | 488 | Zero-RPC SQLite `chat_analytics` (топ, `night_owls_00_05`, `early_birds_06_11`, пары реплаев, подсчёт терминов) |
-| `tool_domains/memory_agency.py` | 288 | `recall`, батч `memory_open(refs=[...])`, `remember`, `memory_change`, `forget_me` |
 | `tool_domains/_shared.py` | 286 | Общие константы, ReDoS-паттерны (`_REDOS_ADJACENT_WILDCARD_RE`), нормализаторы |
 
 ---
@@ -96,6 +100,8 @@ generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 2. **`style_consult` (`tool_domains/dispatch.py#L29`):** консультация у скрытого режиссёра стиля `StyleCoach` (доступен только при `style_coach_enabled == "1"`, градус ограничен глобальной настройкой Owner).
 3. **`read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll` (`primitives.py`):** мгновенные хостовые примитивы (включая голосование и отмену голоса в опросах `telegram_poll(action='vote'|'retract'|'list')`, а также строгий read-only `chat_sql` с `set_authorizer`).
 4. **Восемь батч-инструментов:** `chat_inspect_image`, `web_inspect_image` (до 6 фото контакт-листом за 1 Vision-вызов), `web_search(queries)`, `web_image_search(queries)`, `fetch_url(urls)`, `chat_read_context(message_ids)`, `send_web_image(urls)` и `memory_open(refs)`.
+5. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py#L136-L570`):** подключается к списку инструментов хода только для разрешённых чатов (`TOSTER_ARCHIVE_CHATS` + ЛС с Owner) при наличии файла `TOSTER_ARCHIVE_DB`, не увеличивая глобальный бюджет `TOOL_SCHEMAS`. Открывает БД в `mode=ro` (`timeout=15.0`) с единым снимком `BEGIN DEFERRED` (без TOCTOU `KeyError`), фильтрует строго `stage='done'`, ищет по SQL-ограниченному FTS5 (`ё → е`) + L2-нормализованным векторным пассажам (RRF), поддерживает точный `order="oldest"|"newest"`, дробные таймкоды (`_parse_t`), алиасы спикеров (`Клод ↔ Claude`, `Зая ↔ Зэя`, без ложных склеек `Гемма == Гемини` / `Тостер == ТостерГПТ`) и отдаёт `ok: False` при ошибках `read`.
+6. **Агентная правка `self_note_*` (`tool_domains/memory_agency.py#L244-L285`):** `memory_change` принимает `ref="self_note_..."` (а для Owner и базовый канон `self_*`) и позволяет Славику редактировать (сохраняя «Раньше думал: ...») или удалять собственные личные заметки в соответствии со Ст. 9 Конституции, с проверкой скоупа чата; `recall(lane="lore")` возвращает community-лор и `self_lore` раздельно.
 
 ---
 

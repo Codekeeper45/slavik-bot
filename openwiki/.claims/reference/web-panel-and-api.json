@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:876e6bffce8e73f05ab840470d57b8817fd5811a6e06fed997254505f89520a4",
+  "pageVersion": "sha256:bd265741b5b9197e0c4ee1a69858a3553a36f2cc693dd372c95bc7ca5b9cc114",
   "claims": [
     {
       "id": "claim_faf22c47edc346db91ead4aaaf253075",
@@ -11,7 +11,7 @@
           "version": "repo-lines-v1:sha256:adabe5f8de56c2a048de2dd1093cd67b94dff9d4e18c42a75eb2a9dcb2b047b3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUxMTZkZGMyNWRkN2JiMjM1YWYyYTMxZGI4YzY2ZWZmYmRmODc1OWMyNzJkNmMyNTIwMDA3ZDQ5MGQ2YTJhMTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNjZGU0NmFlMzRkMzVlYTkxNzQ5YzE1OWFlOWVmMDZkNzZlNzcyYmU0MGI4NWQwNzMwMDg5NWM1Y2FhNjkxMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjFiNGY5NTlmZGI0YWJhOTMyY2Q1NjJjMzQ4ODg0MmQ0MTc5ZmQxYzk4NWY1ODI4MmRhODczOWNiY2Q5NWM2MmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L174-L320",
+          "resource": "repo://slavik_bot/web_panel.py#L175-L321",
           "version": "repo-lines-v1:sha256:c59cbe8978939b81bbe7668c292f72bc6116b4d12751935113fcc04413911271:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQ3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxYWFhMTk1MjAyZjg5OWFhOGM2YzRiNDQ3NjBkMjEzYzc0MjRkMDUyZWUyM2M1NmQ2YmU1ZjA3YzU2MTBkMDQ2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0Yjk2MjYwYTM2MmJiMjA1NjQyMzY4OWQ5YWEzNWU4ZGY1MzExYTA5Y2ViYjEwMjkxOGQ3NmMzZGExYzZiZGI4IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzZjBlZDVmYWQ4ZmQ2OTJhNjE2YjQ1NjZkNjg5MzQ3ZDY5ZDk4M2U2M2EzNjg0ZDJlMDc5NmZkYTdkODNhMzM0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIyMThhMjVhOTlkY2FiNzdjNGJjYjczN2I3MzVjMzA3NDQ0NTQxOTU1MjI5NTc5NzQwODBiMWI4ZDYzNjY4NzhjIn0"
         }
       ]
@@ -21,11 +21,11 @@
       "statement": "The classic /api/* operational surface in web_panel.py exposes 40+ per-chat PATCH controls (spawning background heal_recent_history when enabling a chat), bounded/background /sync_history (time_budget_sec=45.0), auto-backup before clearing in POST /api/chats/{id}/reset via db.export_chat_context, tiers, ignore list, Skills Forge moderation, media vault, sandbox sessions, and TG auth, while redirecting /panel 302 -> /#mem_workbench.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/web_panel.py#L256-L275",
+          "resource": "repo://slavik_bot/web_panel.py#L257-L276",
           "version": "repo-lines-v1:sha256:bc1927e78decf1d5c5ac06b627a1454e2b6d93a6a08e6c5e2baac26cedcc3b2b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2YjNiZTdmMmZhZDJmNDEwZGYzODVlYTdkODRjZWY4ZTU2MzVmZTRmZDcxOTM5YmM1MDgwN2I1ZmM4M2ZjYWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA1ZjA1MTk5NTBlYTRjYTgxZTFjYWU0MmQ5ZjJlNjc5YzBiZDVmZTQ4OTdjYmQ1ZTBhOGZkYTRlOGRiMWNjZTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI0YzRmYjQ4YjliMzkxMGY3M2M5MmM1NDM3ZmMzZDczY2QxYTA2MTMxYWVjYjQxYzdhMWEwNDQ3YjE5NTVkYzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk0ODkxYmJlNzExNGNkNDBiMTA0NjRkZTc2MGE0ZmMyZDc5ZThhOGJhMGVmYjdlMTRiYWZmZTY2YTE4ZDM5YmMifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L545-L625",
+          "resource": "repo://slavik_bot/web_panel.py#L546-L626",
           "version": "repo-lines-v1:sha256:5c2c5391a601210990d7efc82ccceecbe53b23ea8fae927e5ba72f14a97b1fe2:eyJzZWxlY3RlZExpbmVDb3VudCI6ODEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OGY0MTQxZDQwZmYyMzE0Y2YzNDQzMWEyNDMxMjBlMzg3NjJhMmMzMTg5YTk3NTkwODY3ZTBmOGE1ZGFjZTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg5YTAwNGUxYmRmMTAxNDliY2ZjY2Y4NmRiY2E3NzZiNGM2ZjI5YmE2NjExMDYxNjU3N2NhNjU3Njg4YWFlYmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZmYmU3NzgxYmE3MzEzMDc5ZTAzZmIxZDA5OTY3NzlmMjA5Yzk3NTBmYTExYTQxODYxYWQyMWZlZDYwNGRhNTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY5MjE1MzExNjg0NzQ5N2NjZDY1ZGZjMmZlZDRiY2ZhNDM2NTE0MDVlYzdjM2VhMjgyNTY3NjYyZjJlMzEwN2QifQ"
         }
       ]
@@ -89,10 +89,28 @@
           "version": "repo-lines-v1:sha256:7df1d7826f5a4f7fbd4d8bd4e439201c53ed6707a6be4998c05e88e11e578b0d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJmNzI2ODE1MWVlM2FmMGY5NGM2N2IxMDc2NDYzNWM3MDQ2MDFmNjkzZjJkNGQwYzRlZTE2MzRhMGM1YmU0MDAyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIwOTRmYzBjMTczZDFlYzNmYzUwMWQ3ZGZhOTI4NTUwMWM1MjdjZmI0NzEyNTgzZGEzY2MzNjE4MDU2NmI0YmUzIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
+    },
+    {
+      "id": "claim_cfc1ddb544454bce87b3b1dce07d8e03",
+      "statement": "Each chat card in Slavik Control Panel renders a dedicated tactile .ax-switch toggle 'Ночной сон (память)' (id=cdrm_${cid}) inside .chat-switch-grid that persists dream_enabled through the single saveChat() -> PATCH /api/chats/{chat_id} path via ChatUpdateReq.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L60-L85",
+          "version": "repo-lines-v1:sha256:da768678a6a724aaca2b4598b8a5d3e3ae61659dad391fc1b8b35b5c8d1c4423:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkMWRhZDdlY2FhNGYxYjg0YjU4MmVmOTMyYTRiYzlkMGQ5OTRmMmQ5YjZjMjljYmFkOTViNjA3YWY4NzUxYWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxM2Q2NGI5ZDNlNzg2NDI2NmVkMjY2ZGNlOWRmZWI5ZDdkNzA5MTQ0MWNkZjc3NzVkNGQ2YWNhNDE0MjNiNGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQzN2VkMDMxNGYwZmIzMjdhODAxYzg2ZjYyN2IzNGQzOWFkYTg3MDM5ZjBkZmRkNzA5ZjA2ZDc4NTBjNmMwMDgifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/web_ui.html#L3673-L3690",
+          "version": "repo-lines-v1:sha256:7241fc337edd0613538dfde158e4c350daa0922896a2643f19faea2410068dc4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcyZDVhNGI2YWQ0MTFkNDU0NmIzNDU1NjJlYzIwMzNhNTEwYjQzOWM0ODBhODNkY2U2OWM3OTczY2Q3ZGMwNjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNiZjcyMjE4YmE1ZDc5YTExZjYxOTQ0MzBmMDcxNzAyMzFhMjgwZjM0ZWNkYjdhYzY3NjI2NjEzM2RkOWE2ZGIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAyNmUzNDYwYTYwZDI0OGY5NjQwNjIzOTMyMDA1MzdiN2YxZTcwODUwY2RhM2RiMzRmOWE5NDZmZWEwNDZiMTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZkZTAzYWJjMjM3OWQ3NmVhNTdkMWM0ODYxYTIxZjVlY2EyMDA2ODBjOTRiMGVhZDk5MTU0NzYwNGFiY2YzNWEifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/web_ui.html#L3945-L3965",
+          "version": "repo-lines-v1:sha256:7e1c0a3eec22a5f5c62df9b5d2a9675ad104a65956637a296aaf882cac88f6f8:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0NmMwY2M3OWJjY2IxMmY0NDEwMTE2ODkzM2YwMDdhMWIwODE0YzhlMTU1MmMzZWVhNjk1Y2VmMzFiZjZkNDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg0NjdhNTQ0MGIzOWM1NzdiYWU4OTc0MGEwMDBmNmUyNTZjZjliNDMzM2YyNTg3Y2U1NTUzNzlkZWFjMjU3OWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNhN2QxYjgyY2JkMTY4ZmZlNmFiMmRlN2FiY2VhODc2NTIxMGY0NTBhZWJhNjRkMGI2ZjFiMTFmMTBjYjVjY2IiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAzY2EyM2U1MWIxNGI4ZmM3NDYyMTkzMjY1OWVkZDQ0ODMyMTJmZWExY2RmMTcxNjI2NzhkMzYyMTRmMjE1NWMifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-04T08:26:56.603Z"
+    "at": "2026-12-06T16:51:51.456Z"
   }
 }

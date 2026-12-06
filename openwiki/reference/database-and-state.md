@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
-title: "База данных SQLite, миграции, бэкапы и синхронизация истории"
-description: "Уровень 4: модель данных slavik.db v10.3 (db.py, memory_engine/schema.py и таблицы StreamMoments), 70 миграций MIGRATIONS, иерархия _vec_lock/_write_lock, атомарные бэкапы export_chat_context (0600, to_thread) и history_sync.py."
+title: "Модель данных SQLite и управление состоянием"
+description: "Уровень 4: модель данных slavik.db v10.6 (db.py, memory_engine/schema.py с relationship_events, dream_logs и portrait_details.stage, StreamMoments), 71 миграция MIGRATIONS (вкл. chats.dream_enabled), ранжированный search_lore и get_top_liked_bot_replies, блокировки _vec_lock/_write_lock и history_sync.py."
 tags:
   - reference
   - database
@@ -12,7 +12,7 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
@@ -26,7 +26,7 @@ sources:
     resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -84,10 +84,10 @@ erDiagram
 | Таблица | Назначение |
 | :--- | :--- |
 | `settings` | Глобальные KV-настройки рантайма (`chat_model`, `aux_model`, `tier_specs_json`, `pricing_config_json`, пороги ИИ-Оценщика, шортнеймы стикерпаков). |
-| `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`). |
-| `messages` | Локальный архив сообщений Telegram (до `max_stored_msgs_per_chat = 25000` на чат, поддержка `thread_id` форумов; индексы по `(chat_id, ts)`, `(chat_id, msg_id)`, `(chat_id, thread_id, ts)`, `(chat_id, sender_id, ts)`, `(chat_id, media_type, ts)`). |
+| `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`, **`dream_enabled`** по умолчанию `0`). |
+| `messages` | Локальный архив сообщений Telegram (до `max_stored_msgs_per_chat = 25000` на чат, поддержка `thread_id` форумов, `reactions_json` для `get_top_liked_bot_replies()`; индексы по `(chat_id, ts)`, `(chat_id, msg_id)`, `(chat_id, thread_id, ts)`, `(chat_id, sender_id, ts)`, `(chat_id, media_type, ts)`). |
 | `chat_summaries` | Сжатая память чата (`rolling_summary`), `last_summarized_msg_id` и `daily_pulse` / `pulse_date`. |
-| `personas`, `lore` | Пресеты персон (6 встроенных + кастомные с `voice_id`/`tts_provider`) и база локального лора комьюнити. |
+| `personas`, `lore` | Пресеты персон (6 встроенных + кастомные с `voice_id`/`tts_provider`) и база локального/личного лора (`kind='community'` vs `kind='self'` для `self_*`/`self_note_*`, ранжированный поиск `search_lore()` с 3-буквенными русскими стеммами, границами слов, взвешиванием по `focus_text` и поддержкой `cooldown_slugs`). |
 | `ignored_users`, `agenda_items` | Чёрный список по `user_id`/`username` и напоминания (`ping_at`, `recurrence`, `thread_id`). |
 | `game_sessions`, `game_scores`, `skill_drafts` | Активные партии 4 игр чата, лидерборды и черновики Skills Forge на модерацию. |
 
@@ -114,7 +114,8 @@ erDiagram
 | :--- | :--- |
 | `memory_items` + `memory_fts_v3` (FTS5) | Версионированное каноническое хранилище L1/L2/L3/experience с уникальным активным слотом `idx_mem_items_active_slot`, композитным индексом ускорения System 1 `idx_mem_items_scope_status_fam` (`schema.py:71`) и индексированным по `scope` FTS5. |
 | `memory_evidence`, `memory_derivations`, `memory_item_people`, `entity_aliases` | Двунаправленный журнал доказательств L0, происхождение L1↔L2↔L3, привязка всех упомянутых людей с композитным индексом `idx_mem_people_item_uid` (`schema.py:117`) и алиасы участников. |
-| `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
+| `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`, **`stage`** для гистерезиса стадий отношений) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
+| `relationship_events`, `dream_logs` | Фазы 2 и 3 (`schema.py#L156-L186`): `relationship_events` — таймлайн значимых совместных эпизодов `(chat_id, user_id, kind, summary, msg_id, salience, created_at)` (полностью зачищается при `forget_user()`); `dream_logs` — журнал ночных «Снов» `(chat_id, dream_date, model, tokens, cost_usd, summary_md, stats_json)`. |
 | `memory_epochs`, `memory_erasure_fences` | Монотонные эпохи `(chat_id, user_id)` и нестираемые барьеры GDPR `forget_user`. |
 | `memory_policy`, `memory_snapshots`, `memory_jobs`, `memory_verified_uses`, `memory_null_calibrations` | Наследуемая политика чата (`legacy`/`lite`/`pro`/`ultra`), кэш-стабильные снимки мира, очередь System 2, журнал реальных использований и калибровка «нулевых» максимумов Eq. 1. |
 | `chat_federation_links`, `chat_window_state` | Связи кросс-чат федерации Eq. 5 (`chat_a < chat_b`, `auto`/`linked`/`blocked`) и монотонный якорь `anchor_msg_id` скользящего окна диалога. |
@@ -131,11 +132,11 @@ erDiagram
 
 ---
 
-## Автоматические миграции (`MIGRATIONS` в `db.py#L649-L722`, `#L775-L875`)
+## Автоматические миграции (`MIGRATIONS` в `db.py#L649-L724`, `#L775-L875`)
 
 Вместо внешнего Alembic используется лёгкий идемпотентный механизм при каждом запуске `Database.connect()`:
 1. `executescript(SCHEMA_SQL)` создаёт отсутствующие таблицы и индексы (`CREATE TABLE IF NOT EXISTS`).
-2. `_apply_migrations()` проходит по списку из **70 кортежей** `(table, column, ddl)`, проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`.
+2. `_apply_migrations()` проходит по списку из **71 кортежа** `(table, column, ddl)` (включая `("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0")`), проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`. Отдельно `MemoryEngine.ensure_schema()` идемпотентно добавляет `portrait_details.stage` на существующих БД.
 3. `_sync_vec_fts_rowids()` внутри `SAVEPOINT fts_sync` гарантирует 1-в-1 соответствие `vec_fts.rowid == vec_index.id` (и перестраивает FTS5 при расхождении счётчиков).
 
 ## Синхронизация истории (`history_sync.py`) и приватные бэкапы (`export_chat_context`)
@@ -200,7 +201,7 @@ erDiagram
 
 ### Подтверждённые факты
 - В `slavik.db` определены базовые таблицы `SCHEMA_SQL`, таблицы Памяти 3.0 / RefEngine `MEMORY3_DDL` (вкл. 3 FTS5-индекса `vec_fts`, `memory_fts_v3`, `media_ocr_fts`) и таблицы `media_sources`/`media_transcripts` из `StreamMoments`.
-- `Database._apply_migrations()` автоматически применяет **70** инкрементальных добавлений колонок и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
+- `Database._apply_migrations()` автоматически применяет **71** инкрементальное добавление колонок (включая `chats.dream_enabled`) и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
 - `Database.prune_old_records()` ограничивает рост журнальных таблиц ежечасно, а `save_messages_batch()` в `history_sync.py` сохраняет исторические окна без обрезки старых строк.
 - 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 

@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Жизненный цикл хода в Telegram, контекст и антибан-доставка"
-description: "Уровень 3: сквозной путь сообщения в Slavik Bot v10.3 — триггеры, закрытие 4 обходов игнор-листа, ContextEnrichmentEngine, метка Owner (с аккаунта Славика), адаптивный reasoning_effort, тул-луп без урезания бюджетов, честный [SILENT], нативные tg://user?id= упоминания и антибан-доставка."
+title: "Жизненный цикл хода в Telegram"
+description: "Уровень 3: сквозной путь сообщения в Slavik Bot v10.6 — наблюдение ассоциаций, триггеры, _repeat_request_note, KV-cache с SLAVIK_SELF_CORE в stable_world_block, параллельный StyleCoach с золотыми репликами и отношениями, тул-луп, пост-доставка mark_used, ночной сон по dream_enabled и инициатива по open_loops в Decision-1 чатах."
 tags:
   - telegram
   - turn-lifecycle
@@ -12,7 +12,7 @@ tags:
   - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -30,7 +30,7 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -78,10 +78,15 @@ sequenceDiagram
 
 1. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
 2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py#L108-L165`, `#L935-L968`):** `choose_adaptive_reasoning_effort()` при `reasoning_effort="auto"` направляет короткие разговорные реплики на `none`/`low`, а сложные и кодовые шаги — на `medium`; для CliProxy передаётся `prompt_cache_key` с безопасным 400-retry.
-3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L422-L426`) и Idle-Gated Sleep Cycle (`tg_client.py#L493-L530`):** при авторизации запускается standby-контейнер песочницы, а ночная консолидация памяти выполняется фоновым планировщиком только когда 0 активных ходов длится ≥90с.
+3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L465-L475`), Idle-Gated Sleep Cycle и ночной «Сон» (`tg_client.py#L587-L660`):** при авторизации запускается standby-контейнер песочницы, а планировщик `_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет системную консолидацию памяти и затем запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
 5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Owner с аккаунта Славика, помечаются как `Owner (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Owner`.
-6. **Zero-Wait Overlap Typing и 6-фазная телеметрия (`phases_json`):** `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует `pre_turn_db_ms`, `recall_ms`, `llm_ms`, `tools_ms`, `sandbox_boot_ms` и `sender_pacing_ms`.
+6. **Zero-Wait Overlap Typing, 6-фазная телеметрия и фазы живой памяти (`v10.6`):**
+   - Каждое входящее текстовое сообщение обновляет затухающий фокус внимания `self.associations.observe_message()` (zero LLM).
+   - На этапе пре-хода параллельно с `recall_system1()` подтягиваются `get_top_liked_bot_replies()` («что зашло»), `get_relationship_brief()` и `StyleCoach` (с транспортным таймаутом `12s`); для персоны `slavik` байт-стабильный `SLAVIK_SELF_CORE` помещается в начало префикс-кэшируемого `stable_world_block` (`tg_client.py#L4081-L4088`), а `self.associations.surface_associations()` добавляет блок `### ВСПЛЫЛО В ГОЛОВЕ`.
+   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used()`, `tg_client.py#L5224-L5234`) ставится **только после реальной доставки ответа** (не на `[SILENT]`).
+   - В `_agenda_ticker()` (`tg_client.py#L2813-L2960`) днём после ≥3ч тишины и не чаще 1 раза в сутки Славик может запланировать мягкий follow-up по созревшему `open_loop` (12ч–7д) **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1` (не затрагивая режим `spontaneous`).
+   - `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует все 6 фаз тайминга.
 
 ---
 

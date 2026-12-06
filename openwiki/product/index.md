@@ -1,3 +1,3 @@
 # Файлы
 
-- [Продукт Slavik Bot: назначение, возможности и сценарии](overview-and-scenarios.md) - Уровень 1: что представляет собой Slavik Bot v10.3 и Slavik Control Panel, какие задачи решает для владельца Owner, какие возможности реализованы (52 тула, chat_info, TurnAlbum, StreamMoments, защищённый /славик сброс) и как проходят живые сценарии.
+- [Обзор продукта и пользовательские сценарии](overview-and-scenarios.md) - Уровень 1: что представляет собой Slavik Bot v10.6 и Slavik Control Panel, 5 фаз живой памяти персонажа, тумблер ночного сна dream_enabled в карточке чата, архив стримов Тостера (toster_archive), 52 тула, TurnAlbum и живые сценарии.

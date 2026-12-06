@@ -1,7 +1,7 @@
 ---
 type: "Продукт"
-title: "Продукт Slavik Bot: назначение, возможности и сценарии"
-description: "Уровень 1: что представляет собой Slavik Bot v10.3 и Slavik Control Panel, какие задачи решает для владельца Owner, какие возможности реализованы (52 тула, chat_info, TurnAlbum, StreamMoments, защищённый /славик сброс) и как проходят живые сценарии."
+title: "Обзор продукта и пользовательские сценарии"
+description: "Уровень 1: что представляет собой Slavik Bot v10.6 и Slavik Control Panel, 5 фаз живой памяти персонажа, тумблер ночного сна dream_enabled в карточке чата, архив стримов Тостера (toster_archive), 52 тула, TurnAlbum и живые сценарии."
 tags:
   - product
   - overview
@@ -10,7 +10,7 @@ tags:
   - telegram-userbot
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -28,7 +28,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/chat_info.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Продукт Slavik Bot: назначение, возможности и сценарии
@@ -77,15 +77,15 @@ flowchart LR
 
 | Область | Статус | Что реально работает в коде |
 | :--- | :--- | :--- |
-| **Общение и 6 персон** | Реализовано | `slavik`, `slavik_critic`, `slavik_chill`, `noir_detective`, `tech_lead`, `radio_host` (`persona.py#L83-L160`), переключение через `/слрежим` и панель; опциональный скрытый режиссёр стиля `StyleCoach` (`style_consult`), нативные цитаты, авто-свёртка длинных ответов и кликабельные упоминания `[Имя](tg://user?id=ID)` даже для людей без `@username`. |
-| **Триггеры и автономность** | Реализовано | Независимо комбинируемые режимы чата: `allow_mentions`, `allow_spontaneous` (`%`), `allow_context_ai` (`Decision-1` с настраиваемым порогом и кулдауном) + право промолчать `[SILENT]` и админский режим «потише» (`quieter`, меняющий только `context_ai`). |
-| **Память 3.0 и поиск** | Реализовано | Единый движок `MemoryEngine` (System 1 `≤ 50 мс`, Eq. 1–Eq. 5, портреты, открытые петли, кэш-стабильные снапшоты мира, кросс-чат федерация, GDPR `forget_user`) + `HybridVectorMemory` (`gemini-embedding-2` 768d + FTS5 + `Decision-1` rerank) + дозагрузка пропусков `history_sync`. |
+| **Общение, живой характер и 6 персон** | Реализовано | `slavik` (с каноном `SLAVIK_SELF_CORE`, естественно обыгрывающим сохранённую Owner аватарку с аниме-девочкой), `slavik_critic`, `slavik_chill`, `noir_detective`, `tech_lead`, `radio_host` (`persona.py#L83-L160`); 6-регистровый `StyleCoach` на GLM 5.3 Flash с историей отношений и лучшими репликами чата («что зашло»), нативные цитаты и кликабельные упоминания `[Имя](tg://user?id=ID)`. |
+| **Триггеры, ночной сон и инициатива** | Реализовано | Независимо комбинируемые режимы чата: `allow_mentions`, `allow_spontaneous` (`%`), `allow_context_ai` (`Decision-1`), отдельный тумблер **`dream_enabled` («Ночной сон (память)»)** в карточке чата (по умолчанию `0`, контролирует запуск `run_chat_dream` и бюджет), дневная инициатива по созревшим `open_loops` (строго при `allow_context_ai=1` и `allow_proactive=1`, без касания `spontaneous`) + право промолчать `[SILENT]`. |
+| **Память 3.0 (фазы 1–5) и поиск** | Реализовано | Единый движок `MemoryEngine` (System 1 `≤ 50 мс`, Eq. 1–Eq. 5, федерация, GDPR `forget_user`), 16 записей `SELF_LORE` + приват-скоупленные `self_note_*`, таймлайн отношений `relationship_events` и стадии с гистерезисом, ночной «Сон» (`dream.py`), бессознательные ассоциации `AssociationEngine` с пер-чатовым кулдауном, `HybridVectorMemory` и `history_sync`. |
 | **Ассоциативный граф и локальный dense (System 1)** | Реализовано (опционально) | Граф Eq. 2 и `LocalStaticDenseIndex` полностью написаны и управляются из панели, но в политике по умолчанию (`mode = "pro"`) выключены (`enable_graph=False`, `enable_local_dense=False`) и активируются в режиме `ultra` или флагом политики. |
-| **52 агентных инструмента, `chat_info`, `StreamMoments` и Docker** | Реализовано | Прямые хостовые `chat_info` (участники, админы, профили и группы Славика с защитой приватности ЛС), `chat_sql`, `live_quote`, `inspect_attachment`, `telegram_poll` (создание/голосование/отмена), `read_skill`, поиск по истории и вебу, хостовый нарезатор стримов `StreamMoments`, 4+ игры и прогретый Docker IPython (`slavik-sandbox:v5`). |
-| **Арты, мульти-арт `TurnAlbum`, стикеры и Media Gate** | Реализовано | Фоновые арт-задачи с Prompt Master и Visual QA, мульти-арт батчинг до 6 картинок в единый Telegram-альбом (`TurnAlbum`), RefEngine 2.0, нарезка стикерсетов 2×2/3×2, автопубликация в официальный пак через `@Stickers`; генерация фото опирается на фильтры самой модели (Ст. 6), а веб/песочница-медиа (вкл. `send_album`) проходят fail-closed `MediaEgressGate`. |
+| **52 тула + `toster_archive`, `chat_info`, `StreamMoments` и Docker** | Реализовано | 52 глобальных инструмента плюс чат-скоуп **`toster_archive`** (поиск реплик и моментов по архиву стримов Тостера в чатах `TOSTER_ARCHIVE_CHATS` и в ЛС с Owner), прямые хостовые `chat_info`, `chat_sql`, `live_quote`, `inspect_attachment`, `telegram_poll`, `read_skill`, нарезатор `StreamMoments` и прогретый Docker IPython (`slavik-sandbox:v5`). |
+| **Арты (до 12 участников), мульти-арт `TurnAlbum`, стикеры и Media Gate** | Реализовано | Фоновые арт-задачи с Prompt Master и Visual QA, cast sheet до 12 участников (до 16 рефов в метаданных), изоляция `community`-лора от `self_*`, мульти-арт батчинг до 6 картинок в единый Telegram-альбом (`TurnAlbum`), RefEngine 2.0, официальный стикерпак через `@Stickers`; генерация фото опирается на фильтры самой модели (Ст. 6), а веб/песочница-медиа проходят fail-closed `MediaEgressGate`. |
 | **Голос (STT и TTS)** | Реализовано | Расшифровка входящих голосовых и кружков (`video_note`), вкл. on-demand STT по реплаю; синтез речи через **Fish Audio (`s2.1-pro-free`)**, резерв и 2-спикерные сценки через **Gemini TTS** (30 голосов), последний резерв `edge-tts`. |
-| **Квоты, ЧС и защищённый сброс** | Реализовано | 5 тарифов (`FREE..MAX`), 5ч окно + суточный лимит + динамическое сжатие, `strict_hard_limits`, `skip_cooldown` внутри батча артов одного хода, анти-флуд «скорострел», сквозной игнор-лист (ЛС, группы, команды, реплаи) и двухшаговый `/славик сброс` с 2-мин кодом и приватным автобэкапом `0600`. |
-| **Наблюдаемость, Экзамен 20/20 и Shadow Bench (229)** | Реализовано | 6-фазный Waterfall, биллинг `model_usage_log` (₽/$), `Slavik Index`, 20/20 детерминированных проверок `benchmark_suite.py`, 229-кейсовый Shadow Bench со 100% покрытием 52 тулов и цикл ИИ-Экзаменатора Antigravity. |
+| **Квоты, ЧС и защищённый сброс** | Реализовано | 5 тарифов (`FREE..MAX`), 5ч окно + суточный лимит + динамическое сжатие, сохранение заглушек квот/антифлуда в БД, детектор повторов `_repeat_request_note`, `strict_hard_limits`, `skip_cooldown`, сквозной игнор-лист и двухшаговый `/славик сброс` с 2-мин кодом и приватным автобэкапом `0600`. |
+| **Наблюдаемость, Экзамен 20/20 и Shadow Bench (233)** | Реализовано | 6-фазный Waterfall, биллинг `model_usage_log` (₽/$), `Slavik Index`, 20/20 детерминированных проверок `benchmark_suite.py`, 233-кейсовый Shadow Bench (включая 62 регрессионных кейса из ревью) со 100% покрытием 52 тулов и цикл ИИ-Экзаменатора Antigravity. |
 | **Саморастущие навыки (Skills Forge)** | Реализовано с ручной модерацией | 20 готовых плейбуков в `skills/` (включая `stream_moments.md`) + черновики `skill_drafts` с ручным одобрением Owner в панели. |
 | **Техдолг монолитов** | В планах / техдолг | `tools.py` выведен из монолитов (`1 741` строк); в фокусе Уровня 5 остаются `tg_client.py`, `db.py`, `web_ui.html`, `memory_engine/engine.py`, `art_pipeline.py`, `commands.py`, `llm.py`. |
 

@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Веб-панель управления и REST API"
-description: "Уровень 4: архитектура Slavik Control Panel v10.3 (FastAPI, авторизация и CSRF, zero-bundler фронтенд web_ui.html + static/panel/*, DESIGN.md) и справочник эндпоинтов /api/* (вкл. автобэкап reset и /sync_history) и /api/v2/* (Shadow Bench 229 кейсов)."
+description: "Уровень 4: архитектура Slavik Control Panel v10.6 (FastAPI, авторизация и CSRF, zero-bundler фронтенд web_ui.html + static/panel/*, DESIGN.md), переключатель «Ночной сон (память)» (dream_enabled) в карточке чата, эндпоинты /api/* и /api/v2/* (Shadow Bench 233 кейса)."
 tags:
   - reference
   - web-panel
@@ -11,7 +11,7 @@ tags:
   - frontend
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -41,7 +41,9 @@ sources:
     resource: repo://slavik_bot/static/panel/views/telemetry.js
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+  - id: openwiki-source-ce0a64f38957502ff6155fe3
+    resource: repo://slavik_bot/web_ui.html
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Веб-панель управления и REST API
@@ -92,7 +94,7 @@ flowchart LR
 | **UI и сессия** | `GET /`, `GET /panel` (`302 -> /#mem_workbench`), `POST /api/login`, `POST /api/logout` | Загрузка единой SPA-панели и управление сессией оператора |
 | **Статус и диагностика** | `GET /api/status`, `GET /api/health`, `GET /api/traces`, `GET /api/events`, `GET /api/audit`, `DELETE /api/agenda/{item_id}` | Живые метрики бота, здоровье подсистем, недавние трейсы, события JSONL, аудит и отмена напоминаний |
 | **Модели, голос и настройки** | `GET /api/models`, `GET /api/fish/search`, `POST /api/settings`, `GET /api/personas`, `POST /api/personas` | Список доступных моделей OpenCode Go/CliProxy, поиск голосов Fish Audio, глобальные настройки, CRUD персон |
-| **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/sync_history`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами чата (при включении чата запускается фоновая `heal_recent_history`), синхронизация истории (`background=True` либо ограничение HTTP-ожидания `time_budget_sec=45.0`), бэкфилл, переиндексация векторов, тюнинг счётчиков и защищённый сброс `/reset` с автоматическим приватным бэкапом `db.export_chat_context(chat_id)` перед очисткой |
+| **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/sync_history`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами чата через `ChatUpdateReq` (включая тумблер **`dream_enabled` — «Ночной сон (память)»** в `.chat-switch-grid` карточки чата, `web_ui.html#L3684`, сохраняемый единым путём `saveChat()` → `PATCH /api/chats/{chat_id}`), синхронизация истории (`background=True` либо `time_budget_sec=45.0`), бэкфилл, переиндексация векторов и защищённый сброс `/reset` с автобэкапом `db.export_chat_context(chat_id)` |
 | **Тарифы, подписки и ЧС** | `GET /api/tiers`, `PUT /api/tiers`, `POST /api/tiers/reset`, `GET/POST /api/subscriptions`, `GET/POST /api/ignore`, `DELETE /api/ignore/{item_id}` | Редактирование 5 тарифных множителей (`FREE..MAX`), выдача подписок/бонусов, управление игнор-листом |
 | **Навыки, лор, стикеры, сейф** | `GET /api/skills/drafts`, `POST /api/skills/drafts/{id}/approve|reject`, `GET/POST/DELETE /api/lore...`, `GET /api/stickers`, `POST /api/stickers/seed`, `PATCH /api/stickers/{doc_id}`, `GET/PATCH/DELETE /api/media_vault...` | Модерация черновиков Skills Forge, база лора с картинками, медиатека стикеров и файлы Медиа-сейфа |
 | **Песочница и TG Auth** | `GET /api/sandbox/sessions`, `POST /api/sandbox/reset/{chat_id}`, `POST /api/sandbox`, `POST /api/auth/send_code|verify_code|verify_password` | Мониторинг/сброс Docker-контейнеров, тестовый чат-симулятор и интерактивная переавторизация Telethon |
@@ -148,7 +150,7 @@ flowchart LR
 - `static/panel/views/telemetry.js` модульно разделён на `telemetry.js`, `telemetry_charts.js`, `telemetry_exams.js` (`534` строки: 229-кейсовый Shadow Benchmark Launcher, inline-превью артефактов, сравнение `Run A vs Run B`, Матрица регрессий) и `telemetry_reviewer.js`.
 
 ### Наблюдения и техдолг
-- `web_ui.html` (`4 314` строк) остаётся крупным единым файлом классических вкладок (чаты, тарифы, лор, стикеры, песочница).
+- `web_ui.html` (`4 316` строк) остаётся крупным единым файлом классических вкладок (чаты с `.ax-switch` переключателем `cdrm_${cid}` для `dream_enabled`, тарифы, лор, стикеры, песочница).
 
 ### Рекомендации
 - Постепенно выносить оставшиеся классические вкладки из `web_ui.html` в компактные ES-модули `static/panel/views/`, следуя образцу декомпозиции `telemetry.js`.
