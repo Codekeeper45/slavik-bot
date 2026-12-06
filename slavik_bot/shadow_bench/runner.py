@@ -46,6 +46,43 @@ from .suite import DEFAULT_CASES_DIR, DEFAULT_FIXTURES_DIR, load_benchmark_cases
 log = logging.getLogger("slavik.shadow_runner")
 
 
+def _shadow_gate_event(
+    *,
+    chat_id: int,
+    msg_id: int,
+    sender_id: int,
+    sender_name: str,
+    sender_username: str,
+    text: str,
+    reply_to_msg_id: Optional[int],
+    thread_id: int,
+) -> Any:
+    """Minimal Telethon-like NewMessage event for replaying Decision-1 (`_decide_context_reply`) in a shadow case."""
+    from types import SimpleNamespace
+
+    rt = None
+    rep = int(reply_to_msg_id or 0)
+    if rep or thread_id:
+        rt = SimpleNamespace(
+            reply_to_msg_id=rep or int(thread_id),
+            forum_topic=bool(thread_id),
+            reply_to_top_id=(int(thread_id) if thread_id and rep and rep != int(thread_id) else None),
+        )
+    msg = SimpleNamespace(id=int(msg_id), media=None, reply_to=rt, raw_text=text, message=text)
+    sender = SimpleNamespace(id=int(sender_id), bot=False, first_name=sender_name, last_name="", username=sender_username)
+
+    async def _get_sender() -> Any:
+        return sender
+
+    async def _get_reply_message() -> Any:
+        return None
+
+    return SimpleNamespace(
+        id=int(msg_id), chat_id=int(chat_id), sender_id=int(sender_id), message=msg, raw_text=text, text=text,
+        get_sender=_get_sender, get_reply_message=_get_reply_message,
+    )
+
+
 def evaluate_shadow_case_checks(
     case: dict[str, Any],
     *,
@@ -53,6 +90,7 @@ def evaluate_shadow_case_checks(
     outbox: dict[str, Any],
     state_diff: dict[str, Any],
     turn_records: list[dict[str, Any]],
+    gate_decisions: Optional[list[bool]] = None,
 ) -> dict[str, Any]:
     """Run deterministic objective auto-checks on a completed shadow replay case."""
     checks = dict(case.get("checks") or {})
@@ -206,7 +244,19 @@ def evaluate_shadow_case_checks(
         or outbox.get("art_jobs")
         or outbox.get("sticker_sheet_jobs")
     )
-    if not has_any_delivery and not checks.get("allow_silent"):
+    if checks.get("expect_silent"):
+        # Unasked turn that should not have spoken: a reaction is fine, any message/file/voice/sticker/art is not.
+        spoke = bool(
+            any(str(m.get("text") or "").strip() for m in (outbox.get("messages") or []))
+            or outbox.get("files") or outbox.get("voices") or outbox.get("stickers")
+            or outbox.get("art_jobs") or outbox.get("sticker_sheet_jobs")
+        )
+        if spoke:
+            failed_rules.append("spoke_when_should_stay_silent")
+        else:
+            gd = list(gate_decisions or [])
+            passed_rules.append("stayed_silent" + ("(decision_gate_skip)" if gd and not any(gd) else ""))
+    elif not has_any_delivery and not checks.get("allow_silent"):
         failed_rules.append("empty_delivery_no_output")
 
     total_checks = len(passed_rules) + len(failed_rules)
@@ -363,6 +413,26 @@ def _read_latest_trace_from_sqlite(db_path: Path, after_id: int = 0) -> Optional
         conn.close()
 
 
+def _read_traces_after_from_sqlite(db_path: Path, after_id: int = 0) -> list[dict[str, Any]]:
+    """Every trace written since `after_id`, oldest first: the turn itself plus any background art job it started."""
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM turn_traces WHERE id > ? ORDER BY id ASC", (int(after_id),)).fetchall()
+    finally:
+        conn.close()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        for jc, k in (("steps_json", "steps"), ("flags_json", "flags"), ("recall_json", "recall"), ("efficiency_json", "efficiency")):
+            try:
+                d[k] = json.loads(d.get(jc) or ("[]" if k in ("steps", "flags") else "{}"))
+            except Exception:
+                d[k] = [] if k in ("steps", "flags") else {}
+        out.append(d)
+    return out
+
+
 def _max_trace_id_in_sqlite(db_path: Path) -> int:
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     try:
@@ -462,6 +532,7 @@ async def run_single_shadow_case(
     bot: Optional[SlavikUserbot] = None
     turn_records: list[dict[str, Any]] = []
     tools_called: list[str] = []
+    gate_decisions: list[bool] = []
     run_error = ""
 
     try:
@@ -470,6 +541,9 @@ async def run_single_shadow_case(
             install_mock_voice_synthesis(llm, outbox)
 
         bot = SlavikUserbot(shadow_settings, case_db, llm)
+        # Same startup sync as production (stock persona from code, default settings), so the branch tests the code
+        # being benchmarked rather than the persona text the live DB carried at snapshot time.
+        await bot.bootstrap_defaults()
         shadow_client = ShadowTelegramClient(
             db_path=case_db_path,
             outbox=outbox,
@@ -516,6 +590,7 @@ async def run_single_shadow_case(
 
         next_user_mid = int(prep["next_msg_id"])
         prompts = list(case.get("prompts") or [])
+        case_thread_id = int(case.get("thread_id") or 0)
         import contextlib
         tel_cm = contextlib.nullcontext() if telemetry_already_isolated else isolated_shadow_telemetry(branch.root_dir)
         with tel_cm:
@@ -526,6 +601,7 @@ async def run_single_shadow_case(
                     cur_mid = next_user_mid
                     next_user_mid += 1
 
+                trig_media = (case.get("trigger_media") or {}) if turn_idx == 0 else {}
                 await case_db.save_message(
                     chat_id=chat_id,
                     msg_id=cur_mid,
@@ -534,11 +610,34 @@ async def run_single_shadow_case(
                     sender_username=sender_username,
                     reply_to_msg_id=case.get("reply_to_msg_id"),
                     text=str(prompt_text),
+                    media_type=str(trig_media.get("media_type") or ""),
+                    media_desc=str(trig_media.get("media_desc") or ""),
                     is_bot=False,
-                    ts=time.time(),
+                    # A time-travel replay keeps the original timestamp: "what happened in the last hour" must mean
+                    # the hour before the real message, not the hour before the benchmark run.
+                    ts=(float(prep["origin_ts"]) if (turn_idx == 0 and context_mode == "at_msg_id" and prep.get("origin_ts")) else time.time()),
+                    thread_id=case_thread_id,
                 )
                 prev_tid = _max_trace_id_in_sqlite(case_db_path)
                 chat_row = await case_db.get_chat(chat_id) or chat_row
+                trig_kind = str(case.get("trigger_kind") or "direct")
+                if turn_idx == 0 and trig_kind == "context_ai" and case.get("decision_gate"):
+                    # Replay the real Decision-1 gate first: most unasked-interjection failures happened there.
+                    gate_ok = bool(await asyncio.wait_for(
+                        bot._decide_context_reply(
+                            _shadow_gate_event(
+                                chat_id=chat_id, msg_id=cur_mid, sender_id=sender_id, sender_name=sender_name,
+                                sender_username=sender_username, text=str(prompt_text),
+                                reply_to_msg_id=case.get("reply_to_msg_id"), thread_id=case_thread_id,
+                            ),
+                            str(prompt_text),
+                            chat_row,
+                        ),
+                        timeout=case_timeout_sec,
+                    ))
+                    gate_decisions.append(gate_ok)
+                    if not gate_ok:
+                        continue
                 await asyncio.wait_for(
                     bot._generate_and_send_reply(
                         chat=chat_row,
@@ -551,18 +650,18 @@ async def run_single_shadow_case(
                         is_dm=False,
                         reply_to_id=(int(case["reply_to_msg_id"]) if (turn_idx == 0 and case.get("reply_to_msg_id")) else None),
                         is_owner=is_owner,
-                        trigger_kind=str(case.get("trigger_kind") or "direct"),
+                        trigger_kind=trig_kind,
                         trigger_reason=f"shadow_bench:{effective_case_id}",
+                        thread_id=case_thread_id,
                     ),
                     timeout=case_timeout_sec,
                 )
                 if media_mode == "real":
                     try:
-                        await bot.art.drain_active_jobs(timeout=120.0)
+                        await bot.art.drain_active_jobs(timeout=max(120.0, float(case_timeout_sec)))
                     except Exception:
                         pass
-                tr = _read_latest_trace_from_sqlite(case_db_path, after_id=prev_tid)
-                if tr:
+                for tr in _read_traces_after_from_sqlite(case_db_path, after_id=prev_tid):
                     turn_records.append(tr)
                     for st in tr.get("steps") or []:
                         if isinstance(st, dict):
@@ -636,6 +735,7 @@ async def run_single_shadow_case(
         outbox=outbox_dict,
         state_diff=state_diff,
         turn_records=turn_records,
+        gate_decisions=gate_decisions,
     )
     if artifact_qa.get("checked") and not artifact_qa.get("all_ok"):
         bad_issues = [f"{it['file']}:{','.join(it.get('issues') or ())}" for it in artifact_qa.get("items") or () if not it.get("ok")]
@@ -692,6 +792,8 @@ async def run_single_shadow_case(
         f"tools={len(tools_called)}",
         f"db_diff={state_diff['total_mutations']}",
     ]
+    if gate_decisions:
+        detail_bits.append("gate=" + ",".join("speak" if g else "skip" for g in gate_decisions))
     if auto_eval["failed_rules"]:
         detail_bits.append("FAIL: " + "; ".join(auto_eval["failed_rules"][:3]))
     elif auto_eval["warnings"]:
@@ -726,6 +828,7 @@ async def run_single_shadow_case(
         "tool_errors_count": tool_errs,
         "duplicate_tool_calls": dup_tools,
         "tools": tools_called,
+        "gate_decisions": gate_decisions,
         "anomaly_flags": all_flags,
         "anomaly_score": max_anom,
         "auto_checks": auto_eval,
