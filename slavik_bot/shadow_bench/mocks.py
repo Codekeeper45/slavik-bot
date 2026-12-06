@@ -123,6 +123,24 @@ class _ShadowDoc:
         self.attributes = [_ShadowDocAttr(file_name=file_name)]
 
 
+# The live DB stores the Russian labels the bot writes (`фото`, `стикер`, `голосовое`…); English ones come from fixtures.
+_SHADOW_MEDIA_KINDS: dict[str, str] = {
+    "photo": "photo", "фото": "photo", "картинка-файл": "photo",
+    "sticker": "sticker", "стикер": "sticker",
+    "voice": "voice", "голосовое": "voice", "аудио": "voice",
+    "video": "video", "видео": "video", "video_note": "video_note", "кружок": "video_note",
+    "gif": "gif", "гифка": "gif", "animation": "animation",
+    "document": "document",
+}
+
+
+def _shadow_media_kind(media_type: str) -> str:
+    mt = (media_type or "").strip().lower()
+    if mt.startswith("файл:"):
+        return "document"
+    return _SHADOW_MEDIA_KINDS.get(mt, "")
+
+
 class ShadowMessage:
     """Telethon Message duck-type hydrated from Shadow SQLite `messages` rows."""
     def __init__(
@@ -156,12 +174,13 @@ class ShadowMessage:
         self.media_desc = media_desc or ""
         self._file_bytes = file_bytes
         self._file_path = file_path
-        self.photo = object() if self.media_type == "photo" else None
-        self.sticker = _ShadowDoc(self.id, "image/webp", "sticker.webp") if self.media_type == "sticker" else None
-        self.voice = _ShadowDoc(self.id, "audio/ogg", "voice.ogg") if self.media_type == "voice" else None
-        self.video = _ShadowDoc(self.id, "video/mp4", "video.mp4") if self.media_type in ("video", "video_note", "gif", "animation") else None
-        self.gif = self.video if self.media_type in ("gif", "animation") else None
-        self.document = self.sticker or self.voice or self.video or (_ShadowDoc(self.id) if self.media_type == "document" else None)
+        kind = _shadow_media_kind(self.media_type)
+        self.photo = object() if kind == "photo" else None
+        self.sticker = _ShadowDoc(self.id, "image/webp", "sticker.webp") if kind == "sticker" else None
+        self.voice = _ShadowDoc(self.id, "audio/ogg", "voice.ogg") if kind == "voice" else None
+        self.video = _ShadowDoc(self.id, "video/mp4", "video.mp4") if kind in ("video", "video_note", "gif", "animation") else None
+        self.gif = self.video if kind in ("gif", "animation") else None
+        self.document = self.sticker or self.voice or self.video or (_ShadowDoc(self.id) if kind == "document" else None)
         self.media = self.photo or self.document
         self.file = type("ShadowFile", (), {"mime_type": getattr(self.document, "mime_type", "image/jpeg"), "ext": ".jpg" if self.photo else ".bin", "size": len(file_bytes or b"")})() if self.media else None
 
