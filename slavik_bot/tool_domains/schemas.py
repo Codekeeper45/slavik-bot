@@ -310,7 +310,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения (last_n=N или msg_ids); move_to_topic — перенести в раздел.",
+            "description": "КОГДА: удалить СВОИ сообщения (last_n=N или msg_ids) или перенести свои фото, арты, альбомы и тексты в другой раздел форума: move_to_topic=id раздела копирует их туда и удаляет здесь.",
             "parameters": {
                 "type": "object",
                 "properties": {

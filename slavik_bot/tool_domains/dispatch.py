@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from .batch_helpers import MAX_ART_PARTICIPANTS
 
 
 class ToolDispatchMixin:
@@ -357,7 +358,7 @@ class ToolDispatchMixin:
                             if m_it:
                                 media_ids.append(int(x))
                     ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
-                    p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
+                    p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:MAX_ART_PARTICIPANTS]
                     ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
                     include_sender_av_arg = bool(args.get("include_sender_avatar", False))
 
@@ -373,7 +374,7 @@ class ToolDispatchMixin:
 
                     # v4.1+: Auto-extract chat members the HUMAN named in the request (stretched nicks, Unicode fonts), even if the
                     # model forgot participant_names. Only the user's words are scanned (never Slavik's scene prompt).
-                    if len(p_raw) < 5 and c.trigger_text:
+                    if len(p_raw) < MAX_ART_PARTICIPANTS and c.trigger_text:
                         try:
                             me_uid = 0
                             try:
@@ -386,7 +387,7 @@ class ToolDispatchMixin:
                             )
                             existing_low = {x.lower() for x in p_raw}
                             for _, nm_h, _ in auto_hits:
-                                if nm_h.lower() not in existing_low and len(p_raw) < 5:
+                                if nm_h.lower() not in existing_low and len(p_raw) < MAX_ART_PARTICIPANTS:
                                     p_raw.append(nm_h)
                                     existing_low.add(nm_h.lower())
                         except Exception:
@@ -434,17 +435,16 @@ class ToolDispatchMixin:
                             unresolved_names.append(pn)
                     except Exception:
                         unresolved_names.append(pn)
-                refs_planned: list[str] = []
-                if include_sender_av_arg:
-                    refs_planned.append(f"аватар {c.sender_name}")
-                for rn in resolved_names:
-                    refs_planned.append(f"аватар {rn}")
-                for rmid in ref_msg_ids_clean:
-                    refs_planned.append(f"фото #{rmid}")
-                for mid_v in media_ids:
-                    refs_planned.append(f"сейф#{mid_v}")
-                for ru in ref_urls:
-                    refs_planned.append(f"веб-реф ({ru[:45]})")
+                # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
+                from .batch_helpers import layout_ref_slots
+                _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
+                             + [f"веб-реф ({ru[:45]})" for ru in ref_urls])
+                _avs = ([c.sender_name] if include_sender_av_arg else []) + [rn for rn in resolved_names if rn != c.sender_name]
+                _ex_used, _av_single, _av_sheet, _dropped = layout_ref_slots(_explicit, _avs)
+                refs_planned: list[str] = list(_ex_used) + [f"аватар {rn}" for rn in _av_single]
+                if _av_sheet:
+                    refs_planned.append(f"аватары одной сеткой: {', '.join(_av_sheet)}")
+                refs_planned += [f"НЕ влез: {x if x.startswith(('фото', 'сейф', 'веб')) else 'аватар ' + x}" for x in _dropped]
                 as_sticker = bool(args.get("as_sticker", False))
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 as_sticker_req = bool(args.get("as_sticker", False))

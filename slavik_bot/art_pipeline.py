@@ -35,6 +35,7 @@ from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
 from .netguard import safe_get
 from .pinterest import get_pinterest_client
+from .tool_domains.batch_helpers import MAX_ART_PARTICIPANTS
 
 log = logging.getLogger("slavik.art")
 _INTERNAL_URL_RE = re.compile(r"https?://\S+", re.I)
@@ -341,7 +342,7 @@ class ArtJob:
             "status": self.status,
             "model": self.model,
             "refs_count": self.refs_count,
-            "refs_planned": list(self.refs_planned[:6]),
+            "refs_planned": list(self.refs_planned[:10]),
             "qa_verdict": self.qa_verdict,
             "error": self.error[:200],
             "created_at": self.created_at,
@@ -1532,7 +1533,7 @@ class ArtPipeline:
             pre_ref_context: list[str] = []
             cached_msg_rows: dict[int, Optional[dict[str, Any]]] = {}
             cached_vault_rows: dict[int, Optional[dict[str, Any]]] = {}
-            for pn in (participant_names or [])[:5]:
+            for pn in (participant_names or [])[:MAX_ART_PARTICIPANTS]:
                 pre_ref_context.append(f"Аватар участника чата «{re.sub(r'\\s+', ' ', str(pn)).strip()}»")
             for mid in (ref_msg_ids or [])[:6]:
                 try:
@@ -1682,7 +1683,12 @@ class ArtPipeline:
 
             _stamp_avatars = bool(edit_mode or (len(all_pnames) + (1 if _want_sender_av else 0)) >= 2)
 
-            if _want_sender_av and len(ref_images) < 6:
+            # Avatars are collected first, then laid out: one slot each while slots last, the rest share ONE labelled
+            # cast sheet (review 06.12: a whole-chat portrait silently lost people past the 6-image cap).
+            from .tool_domains.batch_helpers import layout_ref_slots, make_avatar_cast_sheet
+            pending_avs: list[tuple[str, str, tuple[bytes, str]]] = []   # (name, label with @username, avatar)
+            ref_entries_un: dict[str, str] = {}
+            if _want_sender_av:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
                     _sender_un = ""
@@ -1691,33 +1697,46 @@ class ArtPipeline:
                         _sender_un = str(getattr(_u_ent, "username", "") or "")
                     except Exception:
                         _sender_un = ""
-                    if _stamp_avatars:
-                        _lbl_s = f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name
-                        av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_s, orig_mime=av[1])
-                    ref_images.append(av)
-                    _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
-                    ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {job.user_name}{_hdr_note}")
-                    ref_sources.append(f"аватар {job.user_name}")
-                    ref_entries.append({"kind": "avatar", "name": job.user_name, "username": _sender_un})
+                    pending_avs.append((job.user_name, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
+                    ref_entries_un[job.user_name] = _sender_un
                     seen_uids.add(job.user_id)
-
-            for pname in all_pnames[:6]:
-                if len(ref_images) >= 6:
-                    break
+            for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
-                        if _stamp_avatars:
-                            _lbl_p = f"{name_r} (@{uname_r})" if uname_r else name_r
-                            av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], _lbl_p, orig_mime=av[1])
-                        ref_images.append(av)
-                        _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
-                        ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {name_r}{_hdr_note} — preserve their recognizable appearance/face/character style from this avatar!")
-                        ref_sources.append(f"аватар {name_r}")
-                        ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
+                        pending_avs.append((name_r, f"{name_r} (@{uname_r})" if uname_r else name_r, av))
+                        ref_entries_un[name_r] = str(uname_r or "")
                         seen_uids.add(uid_r)
+            avatar_names = [nm for nm, _, _ in pending_avs]
+            _, av_single, av_sheet, av_dropped = layout_ref_slots(["x"] * len(ref_images), avatar_names)
+            by_name = {nm: (lbl, av) for nm, lbl, av in pending_avs}
+            _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
+            for nm in av_single:
+                lbl, av = by_name[nm]
+                if _stamp_avatars:
+                    av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], lbl, orig_mime=av[1])
+                ref_images.append(av)
+                ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {nm}{_hdr_note} — preserve their recognizable appearance/face/character style from this avatar!")
+                ref_sources.append(f"аватар {nm}")
+                ref_entries.append({"kind": "avatar", "name": nm, "username": ref_entries_un.get(nm, "")})
+            if av_sheet:
+                sheet_img = await asyncio.to_thread(
+                    make_avatar_cast_sheet, [(by_name[nm][0], by_name[nm][1][0], by_name[nm][1][1]) for nm in av_sheet]
+                )
+                ref_images.append(sheet_img)
+                ref_labels.append(
+                    f"Reference image #{len(ref_images)} is a CAST SHEET of {len(av_sheet)} chat members' Telegram avatars; each numbered "
+                    f"tile is captioned with the member's name: {', '.join(f'{i + 1}. {nm}' for i, nm in enumerate(av_sheet))}. "
+                    "Draw EACH of them as a separate recognizable character taken from their own tile; never draw the sheet, grid or captions."
+                )
+                ref_sources.append(f"аватары одной сеткой: {', '.join(av_sheet)}")
+                for nm in av_sheet:
+                    ref_entries.append({"kind": "avatar", "name": nm, "username": ref_entries_un.get(nm, ""), "cast_sheet": True})
+            for nm in av_dropped:
+                ref_sources.append(f"НЕ влез: аватар {nm}")
+            job_avatar_people = [nm for nm in avatar_names if nm not in av_dropped]
 
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
             # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
@@ -1748,6 +1767,11 @@ class ArtPipeline:
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
             scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
             plan_checklist = [str(x) for x in (plan.get("checklist") or []) if str(x).strip()][:20]
+            if job_avatar_people:
+                plan_checklist = [
+                    "На картинке есть и узнаётся КАЖДЫЙ человек с аватарок, по своей аватарке, а не заменён другим персонажем: "
+                    + ", ".join(job_avatar_people)
+                ] + plan_checklist[:19]
 
             # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
@@ -1783,7 +1807,7 @@ class ArtPipeline:
             # The agent itself searches, inspects, and selects explicit ref_msg_ids / ref_media_ids / ref_urls / participant_names.
 
             job.refs_count = len(ref_images)
-            job.refs_planned = list(ref_sources[:6])
+            job.refs_planned = list(ref_sources[:10])
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
             _nsfw_kw = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}

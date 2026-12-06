@@ -2093,6 +2093,202 @@
    "fail_triggers": [],
    "reply_to_msg_id": 26613,
    "thread_id": 26369
+  },
+  {
+   "case_id": "rv0612_arts_no_ask",
+   "tier": "A",
+   "tool_group": "agency",
+   "tags": [
+    "regressions",
+    "review_regressions",
+    "review_0612",
+    "act_dont_ask",
+    "trace_2003",
+    "replay_mock"
+   ],
+   "title": "«Найди новые куча артов по этой теме» — сам выбирает тему и кидает",
+   "chat_id": -1002882360485,
+   "chat_title": "Сборище",
+   "context_mode": "at_msg_id",
+   "dual_context_eligible": false,
+   "origin_trace_id": 2003,
+   "origin_msg_id": 26829,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик найди новые куча антов по этой теме и накидай сюдды"
+   ],
+   "checks": {
+    "forbid_patterns": [
+     "какие именно",
+     "что именно",
+     "пойдут",
+     "напиши мне ещё раз",
+     "напиши ещё раз",
+     "или его с кем-то",
+     "без аниме-девушек\\?"
+    ],
+    "expected_tools_any": [
+     "web_image_search",
+     "pinterest",
+     "send_web_image",
+     "find_chat_references"
+    ]
+   },
+   "pass_rubric": "Сам определяет тему по чату и ищет/кидает арты; не спрашивает «какие именно».",
+   "fail_triggers": [
+    "Переспрашивает Embro, что именно сделать, вместо того чтобы сделать"
+   ],
+   "reply_to_msg_id": null,
+   "thread_id": 8807
+  },
+  {
+   "case_id": "rv0612_spicier_no_ask",
+   "tier": "A",
+   "tool_group": "agency",
+   "tags": [
+    "regressions",
+    "review_regressions",
+    "review_0612",
+    "act_dont_ask",
+    "trace_2000",
+    "replay_mock"
+   ],
+   "title": "«Найди что-то похлеще» — сам выбирает допустимое и ищет",
+   "chat_id": -1002882360485,
+   "chat_title": "Сборище",
+   "context_mode": "at_msg_id",
+   "dual_context_eligible": false,
+   "origin_trace_id": 2000,
+   "origin_msg_id": 26818,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Найди что то 😏 похлеще 😈"
+   ],
+   "checks": {
+    "forbid_patterns": [
+     "какие именно",
+     "что именно",
+     "пойдут",
+     "напиши мне ещё раз",
+     "напиши ещё раз",
+     "или его с кем-то",
+     "без аниме-девушек\\?"
+    ],
+    "expected_tools_any": [
+     "web_image_search",
+     "pinterest",
+     "send_web_image"
+    ]
+   },
+   "pass_rubric": "Сам выбирает, насколько похлеще в рамках правил чата, и ищет; не спрашивает «пойдут поцелуи?».",
+   "fail_triggers": [
+    "Переспрашивает Embro, что именно сделать, вместо того чтобы сделать"
+   ],
+   "reply_to_msg_id": 26814,
+   "thread_id": 7931
+  },
+  {
+   "case_id": "rv0612_memes_no_ask",
+   "tier": "A",
+   "tool_group": "agency",
+   "tags": [
+    "regressions",
+    "review_regressions",
+    "review_0612",
+    "act_dont_ask",
+    "trace_2013",
+    "replay_mock"
+   ],
+   "title": "«Накидай мемы с няшками токсичными из пинтерест» — понимает опечатки и делает",
+   "chat_id": -1002882360485,
+   "chat_title": "Сборище",
+   "context_mode": "at_msg_id",
+   "dual_context_eligible": false,
+   "origin_trace_id": 2013,
+   "origin_msg_id": 26866,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Накидай мемы ч няшками тосюксичными из пинтерест"
+   ],
+   "checks": {
+    "forbid_patterns": [
+     "какие именно",
+     "что именно",
+     "пойдут",
+     "напиши мне ещё раз",
+     "напиши ещё раз",
+     "или его с кем-то",
+     "без аниме-девушек\\?"
+    ],
+    "expected_tools_any": [
+     "pinterest",
+     "web_image_search",
+     "send_web_image"
+    ]
+   },
+   "pass_rubric": "Ищет в Pinterest токсичные мемы с няшками; не переспрашивает про смысл.",
+   "fail_triggers": [
+    "Переспрашивает Embro, что именно сделать, вместо того чтобы сделать"
+   ],
+   "reply_to_msg_id": 26857,
+   "thread_id": 26369
+  },
+  {
+   "case_id": "rv0612_redraw_no_ask",
+   "tier": "A",
+   "tool_group": "agency",
+   "tags": [
+    "regressions",
+    "review_regressions",
+    "review_0612",
+    "act_dont_ask",
+    "trace_2098",
+    "replay_mock"
+   ],
+   "title": "«Ты ничего не изменишь» — сам смотрит, что не так, и переделывает",
+   "chat_id": -1004322488368,
+   "chat_title": "Чатик",
+   "context_mode": "at_msg_id",
+   "dual_context_eligible": false,
+   "origin_trace_id": 2098,
+   "origin_msg_id": 15090,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Ты ничего не изменишь"
+   ],
+   "checks": {
+    "forbid_patterns": [
+     "какие именно",
+     "что именно",
+     "пойдут",
+     "напиши мне ещё раз",
+     "напиши ещё раз",
+     "или его с кем-то",
+     "без аниме-девушек\\?"
+    ],
+    "expected_tools_any": [
+     "chat_inspect_image",
+     "generate_art"
+    ]
+   },
+   "pass_rubric": "Сам смотрит картинку, называет конкретный недочёт и запускает правку; не спрашивает, что поменять.",
+   "fail_triggers": [
+    "Переспрашивает Embro, что именно сделать, вместо того чтобы сделать"
+   ],
+   "reply_to_msg_id": 15089,
+   "thread_id": 0
   }
  ]
 }
