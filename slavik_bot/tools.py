@@ -900,6 +900,38 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                     pass
         return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
+    async def _do_be_quieter(self, reason: str = "") -> dict[str, Any]:
+        """«Вмешивайся реже» from Owner or a chat admin: only lowers Slavik's unasked activity in this chat
+        (random chance halves, Decision-1 bar +0.1, pause between interjections x2) and returns the real before/after."""
+        c = self.ctx
+        if c.is_dm:
+            raise ValueError("В личке Славик сам не вклинивается — менять нечего")
+        allowed = bool(c.is_owner)
+        if not allowed and c.client is not None:
+            try:
+                perms = await c.client.get_permissions(c.chat_id, c.sender_id)
+                allowed = bool(getattr(perms, "is_admin", False) or getattr(perms, "is_creator", False))
+            except Exception:
+                allowed = False
+        if not allowed:
+            raise PermissionError("Сделать Славика тише в чате могут только админы этого чата или Owner — у спросившего таких прав нет.")
+        ch = await c.db.get_chat(c.chat_id) or {}
+        before = {
+            "spontaneous_chance": float(ch.get("spontaneous_chance") or 0.0),
+            "context_reply_threshold": float(ch.get("context_reply_threshold") or 0.68),
+            "context_reply_cooldown_sec": int(ch.get("context_reply_cooldown_sec") or 25),
+        }
+        sp = round(before["spontaneous_chance"] * 0.5, 4)
+        after = {
+            "spontaneous_chance": sp if sp >= 0.005 else 0.0,
+            "context_reply_threshold": round(min(0.95, before["context_reply_threshold"] + 0.1), 2),
+            "context_reply_cooldown_sec": int(min(3600, max(60, before["context_reply_cooldown_sec"] * 2))),
+        }
+        await c.db.update_chat(c.chat_id, **after)
+        await c.db.log_audit("self_quieter", chat_id=c.chat_id, user_id=c.sender_id, summary=f"{before} -> {after} ({(reason or '')[:80]})")
+        return {"ok": True, "before": before, "after": after,
+                "note": "Сделано: в этом чате Славик теперь реже вклинивается сам. На прямые обращения отвечает как раньше."}
+
     async def _do_manage_self_settings(
         self,
         action: str,
@@ -908,6 +940,8 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         settings_patch: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         c = self.ctx
+        if (action or "").strip().lower() == "quieter":
+            return await self._do_be_quieter(reason)
         if not c.is_owner:
             if (action or "").strip().lower() == "get_settings":
                 raise PermissionError(

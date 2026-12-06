@@ -336,13 +336,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_self_settings",
-            "description": "КОГДА: Owner [владелец] меняет ЧС, лимиты, режимы или настройки чата/бота (строго owner-only).",
+            "description": "КОГДА: Owner меняет ЧС, лимиты, настройки. quieter: админ/Owner просит реже вклиниваться.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings", "reset_limits", "adjust_user_limit"],
+                        "enum": ["ignore_add", "ignore_remove", "ignore_list", "update_chat", "update_global", "get_settings", "reset_limits", "adjust_user_limit", "quieter"],
                     },
                     "target": {"type": "string"},
                     "reason": {"type": "string"},
