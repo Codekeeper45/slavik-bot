@@ -2008,8 +2008,12 @@ class Database:
                     break
         return out
 
-    async def search_lore(self, text: str, limit: int = 6, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
-        """Keyword + Russian-stemmed lore match. Strictly chat-scoped when chat_id is provided."""
+    async def search_lore(
+        self, text: str, limit: int = 6, chat_id: Optional[int] = None, kind: str = "all"
+    ) -> list[dict[str, Any]]:
+        """Keyword + Russian-stemmed lore match. Strictly chat-scoped when chat_id is provided.
+
+        kind: "all" | "community" (everything except Slavik's own `self_*` entries) | "self" (only those)."""
         low = (text or "").lower().replace("ё", "е")
         words = set(re.findall(r"[a-zа-я0-9]{3,}", low))
         word_stems: set[str] = set(words)
@@ -2024,6 +2028,9 @@ class Database:
         for r in all_rows:
             if not self._lore_visible(r, chat_id):
                 continue
+            is_self = str(r["slug"]).startswith("self_")
+            if (kind == "self" and not is_self) or (kind == "community" and is_self):
+                continue
             raw_keys = [r["slug"].lower(), r["title"].lower()] + [
                 a.strip().lower() for a in (r["aliases"] or "").split(",") if a.strip()
             ]
@@ -2032,14 +2039,17 @@ class Database:
                 kn = rk.replace("ё", "е").strip()
                 if len(kn) < 3:
                     continue
-                if kn in low:
-                    hit = True
-                    break
-                if " " not in kn:
-                    kvars = self._lore_key_variants(kn)
-                    if kvars & word_stems:
+                if " " in kn or not re.fullmatch(r"[a-zа-я0-9]+", kn):
+                    # Phrases (and keys with hyphens/dots) match as a substring
+                    if kn in low:
                         hit = True
                         break
+                    continue
+                # A single-word key matches a whole word or its Russian case form, never a fragment of
+                # another word («ешь» inside «любишь», «арт» inside «карта», «еда» inside «победа»).
+                if kn in words or (self._lore_key_variants(kn) & word_stems):
+                    hit = True
+                    break
             if hit:
                 matched.append(r)
         return matched[:limit]

@@ -73,7 +73,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
 
         # Mirror live tg_client.py volatile dyn_ctx (read-only, zero side-effects!)
         summary_row = await pctx.db.get_summary(int(req.chat_id))
-        matched_lore = await pctx.db.search_lore(req.query, limit=4) if req.query else []
+        matched_lore = await pctx.db.search_lore(req.query, limit=4, chat_id=int(req.chat_id), kind="community") if req.query else []
+        self_lore = await pctx.db.search_lore(req.query, limit=2, chat_id=int(req.chat_id), kind="self") if req.query else []
         vault_items = await pctx.db.list_media_vault(chat_id=int(req.chat_id), limit=9)
         raw_traces = await pctx.db.list_turn_traces(limit=10, chat_id=int(req.chat_id))
         recent_actions = [
@@ -98,6 +99,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             sender_username=sender_username,
             summary_row=summary_row,
             matched_lore=matched_lore,
+            self_lore=self_lore,
             daily_life_hint=living_hint,
             vault_items=vault_items,
             recent_actions=recent_actions,
