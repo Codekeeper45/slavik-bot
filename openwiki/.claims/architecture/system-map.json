@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:7fe554ee4cc90d93657d0adebe536c66dd449ff6f6998b7acf577d77456e58f7",
+  "pageVersion": "sha256:357f602a10951a745a7927dc0e8715277f0f8a99983d7cd4d81ad49d0d12325b",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
@@ -24,11 +24,11 @@
     },
     {
       "id": "claim_568df23e24a94a90b37adeac94c1baeb",
-      "statement": "SlavikUserbot.__init__ serves as the composition root for domain subsystems, wiring HybridVectorMemory, MemoryEngine, AssociationEngine, RefEngine, MemoryManager, QuotaManager, AntiBanSender, MediaEgressGate, ContextEnrichmentEngine, ChatGameManager, SkillsForge, SlavikStickerPackManager, StreamMoments, DiagnosticsMonitor, ArtPipeline, FishVoiceCatalog, SandboxManager, LivingEngine, and CommandHandler, while registering the LLMClient universal usage callback.",
+      "statement": "SlavikUserbot.__init__ serves as the composition root for domain subsystems, wiring HybridVectorMemory, MemoryEngine, AssociationEngine, RefEngine, MemoryManager, QuotaManager, AntiBanSender, MediaEgressGate, ContextEnrichmentEngine, ChatGameManager (bound via bind_bot_game_runtime), SkillsForge, SlavikStickerPackManager, StreamMoments, DiagnosticsMonitor, ArtPipeline, FishVoiceCatalog, SandboxManager, LivingEngine, and CommandHandler.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tg_client.py#L206-L258",
-          "version": "repo-lines-v1:sha256:ad6b65c0f565a70056e84c6344187196cda9661f5499fb1ebb5f1bab37dc122b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkY2Y3ZjI0MmM1MThjZjlmNDJhN2M2ZDM1OWM0YTRiNTMwNDIxNzkxYzllOWY5YmRhZWUwN2ZiMWMzYTU5ODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjN2RkODkwY2VkNWYwYTJlMmQwZmQ5ZWNjMGRlNDNkNjc1M2I2OWQ5ZDNmNjIyNTJmMjRmOTYzZTVhZjIzZGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM3NTYwM2M1NmI4MjUwYjVmOTkzOWMyNTg4NDk2M2RjYjEzNDI1ZWUzM2U0YjEwMjkzNDBkYjg2MjYyMTUzNjEifQ"
+          "resource": "repo://slavik_bot/tg_client.py#L206-L260",
+          "version": "repo-lines-v1:sha256:de59e1b4c3df9e965bfdfb230b5d8dd795b8d1da3c1ff019eb4bbc3bbc4335ea:eyJzZWxlY3RlZExpbmVDb3VudCI6NTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkY2Y3ZjI0MmM1MThjZjlmNDJhN2M2ZDM1OWM0YTRiNTMwNDIxNzkxYzllOWY5YmRhZWUwN2ZiMWMzYTU5ODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjN2RkODkwY2VkNWYwYTJlMmQwZmQ5ZWNjMGRlNDNkNjc1M2I2OWQ5ZDNmNjIyNTJmMjRmOTYzZTVhZjIzZGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM3NTYwM2M1NmI4MjUwYjVmOTkzOWMyNTg4NDk2M2RjYjEzNDI1ZWUzM2U0YjEwMjkzNDBkYjg2MjYyMTUzNjEifQ"
         }
       ]
     },
@@ -101,10 +101,24 @@
           "version": "repo-lines-v1:sha256:1deb6e070c02d245b91182dbb1314b568f11db11a250f1684f09489cac910431:eyJzZWxlY3RlZExpbmVDb3VudCI6NDAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY0ZDM3NzUyNmVjNzk3Y2Q4ZGVhNGY0ODRlNmM4YzRiMGE2YjZhNzVlM2I2YTllMTAwYWJmNzY0NmNkZTJkZjgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkNzJiNWQ4NzJhOTkxNzUzNTVhMmUzMzlhZmJhNWQyZjdkNDAyMTBhMzAwYTA3MTEyMjViM2EwYjE3M2U1OGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJlN2JjYzI3NDU0Zjg3YmUwNmI5YjA2YjQyNzczMjk5MzVhYmZhMmY1MDk1NmMxMjgxNmZiN2JmMzNkMzU3MmMifQ"
         }
       ]
+    },
+    {
+      "id": "claim_b5f0231464ce42048f349ecbdf0c09ca",
+      "statement": "Modular package slavik_bot/clocktower/ implements the 30-role Blood on the Clocktower Sects & Violets tabletop engine and Telethon runtime bridge for ChatGameManager without inflating tg_client.py beyond monolith budgets.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/clocktower/__init__.py",
+          "version": "repo-file-v1:sha256:a3bdab50f4dd1166c8f02c739a45611038e2b966b86001fb613e5ce32399c31e"
+        },
+        {
+          "resource": "repo://slavik_bot/games.py",
+          "version": "repo-file-v1:sha256:85b5bf120c74e799419f2e28aeffe9086203a28ff2065f4ae7427bd3a1c9909a"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T18:56:04.367Z"
   }
 }

@@ -8,12 +8,16 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T18:56:04.367Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
+  - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
+    resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
+  - id: openwiki-source-8403c7daf208164e60a83afc
+    resource: repo://slavik_bot/games.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
     resource: repo://slavik_bot/history_sync.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
@@ -34,7 +38,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -116,7 +120,7 @@ flowchart TB
 | 2 | **Telegram-ядро, обогащение и доставка** | `tg_client.py`, `burst_sender.py`, `commands.py`, `context_enrichment.py`, `history_sync.py`, `typos.py`, `harness.py` | Слушает живые чаты через `Telethon`, дозагружает пробелы истории из Telegram (`history_sync`), обогащает контекст реплаев, контролирует игнор-лист и доставляет ответы с нативным HTML и упоминаниями `tg://user?id=`. | Вызывает квоты, память, LLM, инструменты, визуальный контур и телеметрию. | Центральный узел системы; см. [Жизненный цикл хода в Telegram, контекст и антибан-доставка](../mechanisms/telegram-turn-lifecycle.md). |
 | 3 | **LLM-шлюз, Decision-1, StyleCoach и голос** | `llm.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Скрывает различия между OpenCode Go, CliProxy, Google GenAI и Fish Audio (`s2.1-pro-free`), держит fallback-цепочки, оценивает вклинивания Decision-1, даёт опционального режиссёра стиля `StyleCoach` и синтезирует голос. | Используется ботом, памятью, визуальным контуром и live-экзаменами. | Сбой роутинга, KV-кэша или формата usage ломает ответы и биллинг; см. [LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур](../mechanisms/llm-models-and-voice.md). |
 | 4 | **Память 3.0 и гибридный поиск** | `memory_engine/*`, `memory.py`, `vector_memory.py`, `living_engine.py` | Хранит долговременные факты, портреты людей, ассоциативный граф, векторные эмбеддинги (`gemini-embedding-2`) и поддерживает федерацию между чатами. | Читается перед каждым ходом (System 1 ≤50ms) и обновляется в фоне (System 2). | Изменения схемы или recall влияют на качество всех ответов и KV-cache; см. [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md). |
-| 5 | **Инструменты (52), StreamMoments, песочница и навыки** | `tools.py`, `tool_domains/*` (вкл. `chat_info.py`, `dispatch.py`, `sandbox_bridge.py`, `primitives.py`, `chat_history.py`, `schemas.py`), `stream_moments.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `video_meme.py` | Даёт Славику 52 ортогональных инструмента за фасадом `ToolExecutor` (включая прямой zero-Docker `chat_info`, `style_consult`, `telegram_poll`, локальный SQL/аналитику), а также хостовый нарезатор длинных видео/стримов `StreamMoments` (через `media_*` RPC из Docker-песочницы). | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures` (вкл. `StreamMoments`); см. [Агентные инструменты (52), батчинг, StreamMoments и песочница](../mechanisms/tools-sandbox-and-skills.md). |
+| 5 | **Инструменты (52), игры («Башня»), StreamMoments, песочница и навыки** | `tools.py`, `tool_domains/*` (вкл. `chat_info.py`, `dispatch.py`, `sandbox_bridge.py`, `primitives.py`, `chat_history.py`, `schemas.py`), `stream_moments.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `clocktower/*` (`roles_snv.py`, `grimoire.py`, `night_order.py`, `day_voting.py`, `board_render.py`, `tg_bridge.py`), `video_meme.py` | Даёт Славику 52 ортогональных инструмента за фасадом `ToolExecutor` (включая прямой zero-Docker `chat_info`, `style_consult`, `telegram_poll`, локальный SQL/аналитику), а также Host Runtime v2 для 6 живых чат-игр с ЛС-мостом и полным движком **«Башня: Секты и Фиалки»** (30 ролей) и хостовый нарезатор видео `StreamMoments`. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `tg_bridge.py` связывает `ChatGameManager` с Telethon DM/опросами/картами. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`; см. [Агентные инструменты](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы персонажей, генерирует арты (до 6 за ход с Visual QA) и склеивает арты + веб-картинки хода в единый Telegram-альбом (`TurnAlbum`), а `MediaEgressGate` проверяет исходящие медиа (включая `send_album` песочницы). | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели-генератора (без локальных NSFW-цензоров); см. [Визуальный контур](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход токенов и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` по просьбе админов и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот либо заблокирует чат, либо откроет неограниченный расход API; см. [Квоты, тарифные планы, управление активностью и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Shadow Bench (229) и ИИ-Экзаменатор** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, честный 5-столповый скоринг, гоняет 20/20 детерминированных экзаменов и 229-кейсовый изолированный Shadow Bench со 100% покрытием всех 52 тулов. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |

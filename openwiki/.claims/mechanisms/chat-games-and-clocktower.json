@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:1a8b850beaccd998475a2bf19ac91c8b21c606be444b107cb5f1ef7ffcc0f029",
+  "claims": [
+    {
+      "id": "claim_958d2dde29c34c008250d51ea63f4b35",
+      "statement": "roles_snv.py defines all 30 Sects & Violets roles (13 Townsfolk, 4 Outsiders, 4 Minions, 4 Demons, 5 Travellers), the exact 5..15+ player distribution table, and Fang Gu (+1 Outsider) / Vigormortis (-1 Outsider) bag modifiers.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/clocktower/roles_snv.py",
+          "version": "repo-file-v1:sha256:b0f483f156c574a805839c8b30559fbcf243fce777acf624aef0403de195839a"
+        }
+      ]
+    },
+    {
+      "id": "claim_a7b8c0e91eea465e8213324b63197baf",
+      "statement": "grimoire.py, night_order.py, and day_voting.py implement full deterministic Sects & Violets rules including No Dashii dead-Townsfolk neighbor poison retention, Vortox forced falsification even when drunk/poisoned, Mathematician malfunction tracking, Fang Gu jump, Evil Twin lock, hybrid Telegram Poll + text voting with Ghost Vote Tokens, Thief -1, Beggar, Judge, whispers, and 180s default AFK night timeouts.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/clocktower/day_voting.py",
+          "version": "repo-file-v1:sha256:75c4be3750dda5a050ea54bff607076f9121591810800756389c515334bb130f"
+        },
+        {
+          "resource": "repo://slavik_bot/clocktower/grimoire.py",
+          "version": "repo-file-v1:sha256:ad8ae7b96793d1995cc889b3ca3bf2fb0564034e89e995416f36c9a6dcaf015a"
+        },
+        {
+          "resource": "repo://slavik_bot/clocktower/night_order.py",
+          "version": "repo-file-v1:sha256:8cd552a734ca8d5eb2f0da7a1a78f483c138c26a13b28baa45d464a09cff262f"
+        }
+      ]
+    },
+    {
+      "id": "claim_04d2c6ae06924fe4995cf7f392b1eb6f",
+      "statement": "ChatGameManager and tg_bridge.py provide Host Runtime v2 for all 6 modes (clocktower, spy, danetki, quiz, crop_guess, custom_show) with anti-spoiler public context, scoped private Storyteller DM dossiers, live non-anonymous poll vote synchronization, and Pillow Town Square / Grimoire reveal renders.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/clocktower/board_render.py",
+          "version": "repo-file-v1:sha256:f46c1739355c66a20a56fd11fda743ccb37473ccdd4481e1daf600e12c8f2404"
+        },
+        {
+          "resource": "repo://slavik_bot/clocktower/tg_bridge.py",
+          "version": "repo-file-v1:sha256:b3be80662abc2e9ccd447a7f921d70d5fe9e94468568214267666b1c54d3c5ac"
+        },
+        {
+          "resource": "repo://slavik_bot/games.py",
+          "version": "repo-file-v1:sha256:85b5bf120c74e799419f2e28aeffe9086203a28ff2065f4ae7427bd3a1c9909a"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-06T18:56:04.367Z"
+  }
+}

@@ -11,7 +11,7 @@ tags:
   - quieter
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T18:56:04.367Z
 sources:
   - id: openwiki-source-512de4c01c3489ab83e91663
     resource: repo://slavik_bot/quotas.py
@@ -21,7 +21,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 ---
 
 # Квоты, тарифные планы, управление активностью и защита от флуда
@@ -52,8 +52,10 @@ flowchart TD
     BILL -->|"да (автономный)"| OWN_BILL["quota_uid = owner_id (не тратит лимит собеседника!)"]
     BILL -->|"нет (прямой)"| USR_BILL["quota_uid = sender_id"]
 
-    OWN_BILL --> LOCK["QuotaManager._lock (атомарный check-then-consume)"]
-    USR_BILL --> LOCK
+    OWN_BILL --> GAME_CHK{"Активная чат-игра или игровая личка game_dm?"}
+    USR_BILL --> GAME_CHK
+    GAME_CHK -->|"да (active_game_unlimited=True)"| ALLOW_GAME["Безлимит сообщений на время партии (tier=game)"]
+    GAME_CHK -->|"нет"| LOCK["QuotaManager._lock (атомарный check-then-consume)"]
 
     LOCK --> OWNER_CHK{"quota_uid == owner_id и не limit_owner?"}
     OWNER_CHK -->|"да и не strict_hard_limits"| ALLOW_OWN["Допуск OWNER (безлимит)"]

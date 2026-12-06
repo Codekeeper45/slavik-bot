@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:fba3421a1684f2c97f185baf6280a42bfb3f1b39c6e131f5ec683697bfc1646f",
+  "pageVersion": "sha256:1328400b7080fbf75946b50cee5b8967a5d63776147ebee671dd66e463474b02",
   "claims": [
     {
       "id": "claim_c7162701119e4d948dd5247e91c5d8a3",
@@ -22,15 +22,15 @@
     },
     {
       "id": "claim_94ff0d3c827c44b1b7b66d69ef23765d",
-      "statement": "QuotaManager serializes check-then-consume under an asyncio.Lock, compresses VIP tiers to FREE under peak load, enforces per-chat art cooldowns and daily budgets while supporting skip_cooldown for multi-art batches within a single turn, tracks owner usage against chat caps under strict_hard_limits, and throttles limit warnings to once per exhaustion cycle.",
+      "statement": "QuotaManager serializes check-then-consume under an asyncio.Lock, grants unlimited message quota (active_game_unlimited=True, tier='game') while a chat game or player game_dm is active, compresses VIP tiers to FREE under peak load, enforces per-chat art cooldowns and daily budgets with skip_cooldown for multi-art batches, and tracks owner usage against chat caps under strict_hard_limits.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/quotas.py#L134-L147",
           "version": "repo-lines-v1:sha256:3afab9ae4bc9ed3e5bc44b04ff46be28eb1b77011ca45873f95733cf6f79168a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2NmM4YjRkZDMwYmVjOGVmNGJhNzgyNWVlZTExMDRmNWZjZGUyMWY0MzZhZDQwNmEyZWY3NThlZDNiOWEwOWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM2MTVjMDk0ZDhkNzE0MDM4OTU3ZDUyYTc3ZmE0MjVkZWI3MGY4MDVhMDI2MmRhZTc5NTg3NWY1YTY2YWIzNGMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY3OWFlYjgxMTM2YjY5ZjIyNTI5Nzk4MDViMGUzMjM5MTg0NDBiYTU1Yzg1OTI2NGFhODA3MDM0MzJkNDc1MGYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ4YWJhMTkzODAyOTM0NDE3ZThkMmNmMjczN2JhYmFhYjdmNWI4YTJiYzc5NTM3YzkyMWExNDBmMjNmYjUxNzQifQ"
         },
         {
-          "resource": "repo://slavik_bot/quotas.py#L185-L355",
-          "version": "repo-lines-v1:sha256:e2a22ed4b79fe8c94355410066ca6aabf1d17b0510923c8f5113640b55d3cbfe:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI0ZDgzZTYzNTI1YTczMzdiYTJjNWQ1NzE0ZjgxYTU4NTEwNzAwYzJlZmZmMzljZDc5ZDYxMjA4YzEwM2JlY2M3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmMmE2ZGZlNWI1OGRiNzIyMTRlZTc3OWFmMTAwMTE0NTQ0YzIyMDY2YjQ5ZjA4YWZhZWYxZWVkNDM4YTU2ZDY5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIwZDcyZWE1ZDg0YmEwNGY0MGIyNzk4MWQ5OGFjNjNjMWExNWQ5OTgwMTI5ODQ4MzY5ZWEwNWMxODAyM2Q5NjcwIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjYzM0NzRiMDRmYzQyYjRmMjE3MTViNWM0MDNmNGI1ZTlhNjRhOTZhYmJkODUxOWExMTA1ZWRkYzVmYzFkZGNjIn0"
+          "resource": "repo://slavik_bot/quotas.py#L185-L245",
+          "version": "repo-lines-v1:sha256:98e71ed88ab43f26973b1f79876d91d1711c91d9cb60c825cb7f23e6b7e7347b:eyJzZWxlY3RlZExpbmVDb3VudCI6NjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkODNlNjM1MjVhNzMzN2JhMmM1ZDU3MTRmODFhNTg1MTA3MDBjMmVmZmYzOWNkNzlkNjEyMDhjMTAzYmVjYzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEzN2YzZGYwYzc4YjkyMmJmMWY3MjI3NGE1M2Y3ZGY1ZTFkM2EzZWVkMGMyMTk1MWE1NDNiYmZlYzQzZDMwOWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBkNzJlYTVkODRiYTA0ZjQwYjI3OTgxZDk4YWM2M2MxYTE1ZDk5ODAxMjk4NDgzNjllYTA1YzE4MDIzZDk2NzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU5ODNjNDcyZWNkOWQ5ODU2MmQ2ZmQ4MWNkZjI1NjBmNGRmMGI3YzkxNzEzMWVlMTQ1YTMyODE1N2E1YWQ5OGQifQ"
         },
         {
           "resource": "repo://slavik_bot/tool_domains/dispatch.py#L416-L428",
@@ -40,37 +40,29 @@
     },
     {
       "id": "claim_f558d881a295433585c135dd527f4720",
-      "statement": "Ignored users/bots in ignored_users are blocked across all entry paths including enabled DMs, slash commands, follow-up correlation, deletion triggers, uncached reply_to_message targets, and inline [reply]/[quote] tags (never blocking the owner).",
+      "statement": "Ignored users/bots in ignored_users are blocked across all entry paths including enabled DMs, fast game input, slash commands, follow-up correlation, deletion triggers, uncached reply_to_message targets, and inline [reply]/[quote] tags (never blocking the owner).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tg_client.py#L2061-L2103",
-          "version": "repo-lines-v1:sha256:e593b48587c8ca2d4f7af29587a40d7009f71a0c892dd08100636bb6b354c1f4:eyJzZWxlY3RlZExpbmVDb3VudCI6NDMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4NWNiZjE4ZmQwOWJiMjNkNjg5NjcxNmZjZTAwMzdjYTgyOGI4ZGU1Y2VjYjZhMzgwMGNlMGM1NWQzNjMzZjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkYmIxMTliYzg3N2JmYmIwYWFmYTcxZWIwZDdlYjgxZjg3MWU5NzMyZWZmZDRlOTcxYzM1YWRlN2RmMjFiNzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFhM2ZmYzJmZWE2NGZkYzQyNThkMWIwZTRhZmJjOTdjZGRkZTM4MDkzMzk0MjEzZWM3NDE2Yzc1MGViZGI3YzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE4N2YzODk2OGQyMTEyZDIwNTUxOTE0Y2Y4NzM5NDU3YzA1ZTI2MmIxNTYwNDFhODk3Y2RjMjRlZTk0NjEwZTcifQ"
+          "resource": "repo://slavik_bot/tg_client.py#L2045-L2120",
+          "version": "repo-lines-v1:sha256:edf988f5bbc91d6ba0576b9772b22b17b9f784fbea0696d55d889dd67fb52ce3:eyJzZWxlY3RlZExpbmVDb3VudCI6NzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyMTRhMjIzNGNjYzkyMmEwYjYyZmY1NGY0NjJmM2I0YTZkYzdkZWMyZmZhZmQ0YmU2MWRlMjBlZTBmNDJjMTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY5YzNmZmMxOTVlMDlhNGE2Y2RjZTAzODA4MTBiYmIxOWQ3YzNiZDNjODM4MmY2MjhlY2E5MjllMDBkNDM3ZjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU4Mzk2NDY2YzdlNWFkOGUxMTBmNWM2OGIxMzY1NmQzMjU1MGQ5NWI2OWY0OGI2MjMwMDkwYmJkNzkzY2NhNmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdhNTFjOTkwNjk5NTg3ODA2ZDdmNWMyZmExMTJiMzliOGM3Y2I0MzI2NGJiNTRjMzZiNTJlOGVkZWNlNThhZGMifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L3089-L3104",
-          "version": "repo-lines-v1:sha256:b2939dfe900f37229415e87123190ce775a94590991cfc6ee65c8d41c4a3cdde:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlN2JjZDM2ZWY1M2I0NDUyM2U2NWU5OGQxOTQ0OTkzZTBmZjE3NDZmNTUzNmMxYTUxMTc0NmYzZTAxZTc1NmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyYWI1NmFjMGE4NjliZjgwOWVlZTFiZGRjZTM4OGFmMDc3YzlmYjM2NzI1MjFkYzdmYzk1ZTIwOWExMTc3Y2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE5NjdkMjczZmY0M2YwN2VmZTYxMzI4OTczZmE0ODhjNzcwNWYyZDM2OTI5NzRhOTZmYzZhNzU0Yzg5ZDdkOGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMzY2YyYmJkNzUzOTgyY2Y1NzdmOTA2MWUwZDQzNjkzZjg0ZDM5ZTRhNjA3YzYzZWY0NzUyNWZiMWQ4MDQ1M2QifQ"
-        },
-        {
-          "resource": "repo://slavik_bot/tg_client.py#L5032-L5059",
-          "version": "repo-lines-v1:sha256:a8c9e04ceef209d7c06bf598076c22729efe20bb9bd2d8f6344649a365c6a439:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlmMzVhY2YxM2ZiYTJmNGE2Y2Y1MzI3OGY2MzRlZDQ3ODdkYjlhNjM5NGVjMDFhZTc4NzY3OTk3NWQ0Njg4ZWQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgxNTI3ODNjZGI4NjMyZTZjYjJkNzJmM2YyY2YzNWVlNWZiYWE3NTc0OTkzMmI1MDBjYmQwN2JhN2MzNWQzOTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVhYmNiZTBiOTU1ODk1ZTg5NDU5OTEzM2U0MTIwOTY1NmQyZGUzMWM3NjFmMWIyYTkwODJhMTkwOWFlYTk3MjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA5ZjIyYTQ2ZDk4ZDA5YWEwMmQ0NzI3NDE1Y2VlN2JmZWQ3NmM2OWNiMjIxMTM4NDkzODFmYTQzNjQ2OGEyYWMifQ"
+          "resource": "repo://slavik_bot/tg_client.py#L3080-L3115",
+          "version": "repo-lines-v1:sha256:230ff7c3a38142cf8bbb0339e5ef4dcfb5611c79342068ff70b348ec477e7191:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg2ZDhkZTRhNzQ5NTExY2FhODg1YjRjZTJiOWUxZDM4YWVhMGE0NzgwMWVjMzIyZTYzMmNhMmQ1OWQ4ZTVjNzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1N2MwYTM3MDEyMjg3ZjJhZTYwZGE0YTU0ZjFjM2NjZTc3N2U5MjUxMDRkMjAxMzkyYTkxNjM3MjFlMjAzMDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNhZTA5NmEwN2FlNDdmNjU1NzBlNDJiMzI1NWY2NjlhZTY5ZTY0YTdmMTQxYjM1ODBkMWM2MTJkZjQwYzJhNzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIwODU3NWMyOTNlNmE3ZGY4MWNmMzg3NzA5ZWMxZGQzNmZlZGMxMjNkZWMxMWI4YjQ3NjE0YmFlNjk1NjcwMGMifQ"
         }
       ]
     },
     {
       "id": "claim_9c525cc5d3e649a799836b07f706d5e9",
-      "statement": "SlavikUserbot enforces synchronous per-(chat,user) in-flight flood caps (max 2 for users, 4 for owner) with a single 'скорострел' warning, saves both flood and quota warning stubs via _save_bot_message, bills unsolicited context_ai and spontaneous replies to owner_id, caps chat_update to 1 per turn in strict_hard_limits chats (with pre-flight peek_art_remaining in find_chat_references), and records extra outgoing bubbles via record_extra_outgoing.",
+      "statement": "SlavikUserbot enforces synchronous per-(chat,user) in-flight flood caps (max 2 for users, 4 for owner) with a single 'скорострел' warning, saves flood/quota stubs via _save_bot_message, grants unlimited message quota for active games and game_dm turns, bills unsolicited context_ai and spontaneous replies to owner_id, and records extra outgoing bubbles via record_extra_outgoing.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/quotas.py#L425-L495",
-          "version": "repo-lines-v1:sha256:aaa6d45257d3b78956326f4bf81b93652493c69b7184bcb700ed122ff454c550:eyJzZWxlY3RlZExpbmVDb3VudCI6NzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ5MDY4OTY5MjIxOWVlMDU2ZDU2N2RhMWM1N2Y1MzYxMjMzZWQ3Njk2YjVhY2FiMTQyYTZlYTA1OWRkODBmODMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwYzE2ZTQ0YWY3NDI1MTQ2ZGZmZTU5ZDFkOTkzZjQ2NzY4NzIwYjBiZjE2M2ZlOTM1ZGM4MTZlZTU0YWQxMjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk1M2VmN2JlZTUxNWE0NTcxYWRmYTYzODU1NjQzMjczZTZjNTNlMjM3NWM4OWE1YTI0YzllMjJlMzgwOTIwYmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImIxMWEzM2ViNjBhMzNlMzIzNmM4ZTg1ZDBiN2U1OGYyZDMzNGQxOTdjNmIxNjkwNTA5YzMxZmM1ZWQ2MGU1OWIifQ"
+          "version": "repo-lines-v1:sha256:3b563c0cd6423af8f26b3eef8f2c2eb27b4b1d125d9f444bb22b8ecc416d2d33:eyJzZWxlY3RlZExpbmVDb3VudCI6NzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyNzVkZGM2NjcyYjk5MjI2MTI3Yjc0NzdjMjFlNWYxYWZlN2Y5NzYwNGI2ZWFlN2E5MzRhMzJmM2ZhMGQ5ZWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxYmZiZWEyN2ExODBmYTdkNzNhNzMwZDUwMzNjNTI3MjYxZmU5NmQxNDJmMmVlYWYzMDQ3NGMwYjVkZDVjZjYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFkY2Q2ZDFkOGIxZTg5Y2Y3NWJlMzI1ZWJmYjJkMWFiNTU1YWEyNjRkYzRjZjRmMzdiZjFlNWNmMDJlYjkwZTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY2Y2ViMjg5ZjExY2RkMjQ1ODE0NDkyMWY4OTEyNzc5MWJjNGIyYTM2ZGJmYTgxMjAyMjgwNTQ5ZDNkYzk0NGQifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L3342-L3430",
-          "version": "repo-lines-v1:sha256:9a0b86c4a873284f94897d77df0915597905d9d14d42da32fca21256a7b2442b:eyJzZWxlY3RlZExpbmVDb3VudCI6ODksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkzMDNiZWM0NTgyMDI1N2EzOGIwMjgyMjQ4OWNiMzA5ZjUzZTBmMmRlNGUyM2NhMWM0NTdhMDllYmMzNDkxZGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkMWVmOTUzZTliNGIwMjkwNzJmN2ZlYjNlNzI4NTVkNzc5NDAxNTBkNGVkNDBiZjg5YjIzOWEyYjYwOGIzNGMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc5OTFkNGM1ZGYzMDQ2MzZiZWJlNzhmMzI0MzU3M2YxZDRlMGFiMmM5NTRkMTQ5OGRmZDFjYzBmMjUzYzUxZjEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ4ODBiZDlkZDk2MzhlZTdlNzlmYTc3MWE5YzU4M2U1ZTBlYTdkZjU4ZTYzNjA1NDk5MjgzMmYzNWQ5MTJmNjEifQ"
-        },
-        {
-          "resource": "repo://slavik_bot/tg_client.py#L5205-L5225",
-          "version": "repo-lines-v1:sha256:eb8acdb9491f62abefe6f342b477067cb806fbe13ea660ba334380b434225197:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIzMTVlY2E4MzU2M2JhMTU1MTUyYjk0ZDljODdkNmQ2NzlmZGRlZjdmN2IyNjc5ODk2NzMxYWE2MzU0OTdiYmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1YTE4MDIxNDhhYTY0YzQzMGIxYWYzNWY1YTE4MjdmZGMyYzkwZmM5YzNjYmJkMThkNzA5YmFkMzliN2E4NTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5N2M1MmVkNDMwZTdhYTQ1NGY4ZTg4N2YyN2I0ZDlhOWU5NzdjZTdlNzU1N2M1YjQ4ZWJkZjJlNTRiYzY3MWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJmY2NmNzNhNDE3MzQ5MzMzZmM5ZDhiZGRkNTVhZWIxZWM5OTE2M2M5YjRjZjAyOWFkMjUzOTE0YTAwNzY4MzAifQ"
+          "resource": "repo://slavik_bot/tg_client.py#L3550-L3640",
+          "version": "repo-lines-v1:sha256:740fcff1049b45178e6928483e03db06c45b175e640a8f68afe93dfdcec900a4:eyJzZWxlY3RlZExpbmVDb3VudCI6OTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwNjcxMTRhNzM4NjQ0NDk3ODA4MzcwYzM2NDE0MDQwMDQ5MDQ1ZGIyNTdkOGY2YmU3ZGE5M2UzYjNhNzgyZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJmN2U5OTg2ZmJmZjQ3OWJlZWRhZTYzMDhmMjIzYmI1M2UzOTljNDM2ZWY4NGZlYjQ0NmIyMDgyOTFmYTNmY2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyOTg0NTU0NjgxODhiYzM5NTkzZjA4NGUzM2UyYjdhYzk3NGI5OTc5YzU5YzM2NDNmYTUzZjU0OWU0MzEwNTgifQ"
         },
         {
           "resource": "repo://slavik_bot/tool_domains/dispatch.py#L931-L950",
@@ -83,11 +75,11 @@
       "statement": "_do_be_quieter allows regular and anonymous chat admins to lower only context_ai parameters (preserving Owner's spontaneous_chance) with a 1-hour per-chat cooldown and owner DM alert while returning changed=False at floor, and mute DM alerts on ChatWriteForbiddenError are rate-limited via _mute_alert_last_ts.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tg_client.py#L1351-L1373",
+          "resource": "repo://slavik_bot/tg_client.py#L1342-L1364",
           "version": "repo-lines-v1:sha256:b17329d14834ac14e240a96bb9b2b6a6e061da49909250ef81db05ee19c96386:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNlNTY0ZGFlZjUyZjExNmI4ZTg3OTM4ZWNmOGYwODRkMjVhZjBiZTY4ZDViZDdjNmEwYzYyMzc4NTMyZDk1ZDYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlN2JjZDM2ZWY1M2I0NDUyM2U2NWU5OGQxOTQ0OTkzZTBmZjE3NDZmNTUzNmMxYTUxMTc0NmYzZTAxZTc1NmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI1NjUxNGZjODI5ZTEyYzMyY2NhMWI1OGVlNWI3YjE3YmQ5ZjU1MGU1MmQ3NzQxNTU1NTQ4NzMwNWJlOGQxNWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI2MGQ1NmE1MjE4NGI2NzU0MTMyNDIxNTVmNzVjODQ0ZmI5ODY0YmYyOTJmYWQ3MTkwNGIzNjAzNDVhN2UyOTkifQ"
         },
         {
-          "resource": "repo://slavik_bot/tools.py#L1000-L1105",
+          "resource": "repo://slavik_bot/tools.py#L1007-L1112",
           "version": "repo-lines-v1:sha256:247ed70589e07bb42f8b10e49302fffdfab47aec0ef51d691eafc055248276b9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJkODg3ZTA5YWU4NmU4NDcyZDcyZWFjMmExZThmOWYyZjcyMWRlZDcyMDQyMmFmYWRkOWU4OTYxZmNkZmExNWJmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4Zjk5MWEzNmI4MTEyNzBkNjQ2ODM1MzAwNTJjOGU3YWJiYzZhY2VlMjkyYjcwYzYwYTBhZGU4ZDk4ZmY2NDUyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlZTljZDZmNGVmZjAxM2MyZGRlMDYzMmNhMDUzOGM4NzY4NGM0ZDMwODIyNzc4MTcyYTk1ODZjMDZlNmU0ZDQwIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4YzZhMzY3MWVkMjU4ZjBlMzM2ZGRkMTc1NDQyZjM4NGRjYWZkZDhkOTc3YmNlNGQ0ZTkxMWZlZDJhYWNiNDc3In0"
         }
       ]
@@ -97,7 +89,7 @@
       "statement": "_repeat_request_note tracks literal repeated requests in a 256-key LRU keyed by (chat_id, sender_id, thread_id, reply_to_id, media_sig) over 15 minutes and injects a factual summary of earlier sent messages (including media_desc) and active art jobs without imposing any directive or semantic filter.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tg_client.py#L326-L382",
+          "resource": "repo://slavik_bot/tg_client.py#L328-L384",
           "version": "repo-lines-v1:sha256:64ba3366e2fa6c99c7eb8b6086d314cbf102ca74f4ebcf3241aa508724f95d32:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkNzQ1MzU4MTAzNzEyYTU2OWQyYTAwODA1NzlhZGQyM2QyN2E1ZDQ0NzU4MDYyNzUyNTZhMTA0OThjYmYwOTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIzNjFiNTAzYjE2NTkwNzg4Njg1MmIxMjcwNjBmNGUyZWVkOTUzMTVlZjk2MWQ3YjJiZmI0OTAyNzg1ZjdlMGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc5YmI5YTQyYWQ2YWEwNWQ5ODNhZjZjMWI2OTZkYjU3OWJkMDllODZmNzE3NmQxZGRkMDY1Mjk3NzEyNmZkMGYifQ"
         }
       ]
@@ -105,6 +97,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T18:56:04.367Z"
   }
 }

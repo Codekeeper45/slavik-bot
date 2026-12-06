@@ -15,8 +15,10 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T18:56:04.367Z
 sources:
+  - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
+    resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
   - id: openwiki-source-48405c1f28eb76331e89340b
@@ -55,9 +57,13 @@ sources:
     resource: repo://slavik_bot/tool_domains/toster_archive.py
   - id: openwiki-source-91dfd3ab435dca4d3713e40c
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
+  - id: openwiki-source-4d15b67b693d1461968c638a
+    resource: repo://slavik_bot/tool_domains/web_suite.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 ---
 
 # Агентные инструменты (52), батчинг, StreamMoments и песочница
@@ -99,7 +105,8 @@ generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
    - **Честный fallback:** если Telegram скрыл список участников (`ChatAdminRequiredError`), инструмент явно сообщает об этом и подтягивает активных авторов из локального SQLite-архива сообщений.
 2. **`style_consult` (`tool_domains/dispatch.py#L29`):** консультация у скрытого режиссёра стиля `StyleCoach` (доступен только при `style_coach_enabled == "1"`, градус ограничен глобальной настройкой Owner).
 3. **`read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll` (`primitives.py`):** мгновенные хостовые примитивы (включая голосование и отмену голоса в опросах `telegram_poll(action='vote'|'retract'|'list')`, а также строгий read-only `chat_sql` с `set_authorizer`).
-4. **Восемь батч-инструментов:** `chat_inspect_image`, `web_inspect_image` (до 6 фото контакт-листом за 1 Vision-вызов), `web_search(queries)`, `web_image_search(queries)`, `fetch_url(urls)`, `chat_read_context(message_ids)`, `send_web_image(urls)` и `memory_open(refs)`.
+4. **Восемь батч-инструментов:** `chat_inspect_image`, `web_inspect_image` (до 6 фото контакт-листом за 1 Vision-вызов), `web_search(queries)`, `web_image_search(queries)`, `fetch_url(urls)`, `chat_read_context(message_ids)`, `send_web_image(urls)` (в `web_suite.py#L452-L495` битые картинки отсеиваются на этапе `album_photo_bytes`, а при отказе альбома Telegram инструмент сам откатывается к поштучной отправке валидных фото без лишних LLM-шагов) и `memory_open(refs)`.
+5. **Чат-игры и «Башня» (`chat_game`, `games.py`, `clocktower/*`, `skills/clocktower_snv.md`):** в рамках инварианта `52 тула / 30 832 симв.` инструмент `chat_game` расширен до 6 режимов (`clocktower`, `spy`, `danetki`, `quiz`, `crop_guess`, `custom_show`) с поддержкой ЛС-моста и судейского `scope="grimoire"` (см. [Чат-игры, ведущий и движок «Башня»](./chat-games-and-clocktower.md)). В `delete_my_message` (`tools.py#L974-L999`) перенос в другой топик (`move_to_topic > 0`) и орг-чистки логируются как `neutral`, не искажая негативный фидбек.
 5. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py#L136-L570`):** подключается к списку инструментов хода только для разрешённых чатов (`TOSTER_ARCHIVE_CHATS` + ЛС с Owner) при наличии файла `TOSTER_ARCHIVE_DB`, не увеличивая глобальный бюджет `TOOL_SCHEMAS`. Открывает БД в `mode=ro` (`timeout=15.0`) с единым снимком `BEGIN DEFERRED` (без TOCTOU `KeyError`), фильтрует строго `stage='done'`, ищет по SQL-ограниченному FTS5 (`ё → е`) + L2-нормализованным векторным пассажам (RRF), поддерживает точный `order="oldest"|"newest"`, дробные таймкоды (`_parse_t`), алиасы спикеров (`Клод ↔ Claude`, `Зая ↔ Зэя`, без ложных склеек `Гемма == Гемини` / `Тостер == ТостерГПТ`) и отдаёт `ok: False` при ошибках `read`.
 6. **Агентная правка `self_note_*` (`tool_domains/memory_agency.py#L244-L285`):** `memory_change` принимает `ref="self_note_..."` (а для Owner и базовый канон `self_*`) и позволяет Славику редактировать (сохраняя «Раньше думал: ...») или удалять собственные личные заметки в соответствии со Ст. 9 Конституции, с проверкой скоупа чата; `recall(lane="lore")` возвращает community-лор и `self_lore` раздельно.
 
@@ -132,6 +139,7 @@ flowchart LR
 ---
 
 ## Связанные страницы
+- [Чат-игры, ведущий и движок «Башня» (Секты и Фиалки)](./chat-games-and-clocktower.md)
 - [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./telegram-turn-lifecycle.md)
 - [Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа](./visual-refs-art-and-safety.md)
 - [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
