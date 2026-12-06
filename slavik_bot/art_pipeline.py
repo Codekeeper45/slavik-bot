@@ -1244,7 +1244,7 @@ class ArtPipeline:
         )
         refs_block = (
             "ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ (что реально изображено на каждом переданном рефе):\n"
-            + "\n".join(f"- {rc[:320]}" for rc in (ref_context or [])[:6])
+            + "\n".join(f"- {rc[:320]}" for rc in (ref_context or [])[:18])
             + "\n"
             if ref_context else ""
         )
@@ -1266,7 +1266,7 @@ class ArtPipeline:
             labels = list(ref_image_labels or [])
             for i, (raw_r, mime_r) in enumerate(ref_images[:6]):
                 lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
-                parts.append({"type": "text", "text": lbl[:400]})
+                parts.append({"type": "text", "text": lbl[:1100]})
                 parts.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
             user_contents.append((parts, pm_vision_model))
         user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
@@ -1343,7 +1343,7 @@ class ArtPipeline:
         ]
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
-            content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:400]}"})
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:1100]}"})
             content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
         try:
             res = await self.llm.chat_complete(
@@ -1424,7 +1424,7 @@ class ArtPipeline:
             user_id=user_id,
             user_name=user_name,
             raw_request=raw_request,
-            refs_planned=list(refs_planned or [])[:6],
+            refs_planned=list(refs_planned or [])[:16],
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -1472,7 +1472,7 @@ class ArtPipeline:
                 "ref_media_ids": list(ref_media_ids or []),
                 "ref_urls": list(ref_urls or []),
                 "extra_ref_paths": [str(p) for p in (extra_ref_paths or [])],
-                "refs_planned": list(refs_planned or [])[:6],
+                "refs_planned": list(refs_planned or [])[:16],
                 "use_prompt_master": bool(use_prompt_master),
                 "as_sticker": bool(as_sticker),
                 "sticker_emoji": (sticker_emoji or "😎")[:4],
@@ -1522,7 +1522,10 @@ class ArtPipeline:
         t0 = time.monotonic()
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         try:
-            lore_rows = await self.db.list_lore_for_chat(int(job.chat_id))
+            lore_rows = [
+                r for r in await self.db.list_lore_for_chat(int(job.chat_id))
+                if not str(r.get("slug") or "").startswith("self_")
+            ]
             roster = await self._get_chat_roster(client, job.chat_id, limit=25)
             roster_lines = [
                 f"{r['name']}{(' (@' + r['username'] + ')') if r.get('username') else ''}"
@@ -1686,8 +1689,7 @@ class ArtPipeline:
             # Avatars are collected first, then laid out: one slot each while slots last, the rest share ONE labelled
             # cast sheet (review 06.12: a whole-chat portrait silently lost people past the 6-image cap).
             from .tool_domains.batch_helpers import layout_ref_slots, make_avatar_cast_sheet
-            pending_avs: list[tuple[str, str, tuple[bytes, str]]] = []   # (name, label with @username, avatar)
-            ref_entries_un: dict[str, str] = {}
+            pending_avs: list[tuple[str, str, str, tuple[bytes, str]]] = []   # (name, username, label, avatar)
             if _want_sender_av:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
@@ -1697,8 +1699,7 @@ class ArtPipeline:
                         _sender_un = str(getattr(_u_ent, "username", "") or "")
                     except Exception:
                         _sender_un = ""
-                    pending_avs.append((job.user_name, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
-                    ref_entries_un[job.user_name] = _sender_un
+                    pending_avs.append((job.user_name, _sender_un, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
                     seen_uids.add(job.user_id)
             for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
@@ -1706,42 +1707,45 @@ class ArtPipeline:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
-                        pending_avs.append((name_r, f"{name_r} (@{uname_r})" if uname_r else name_r, av))
-                        ref_entries_un[name_r] = str(uname_r or "")
+                        un_s = str(uname_r or "")
+                        pending_avs.append((name_r, un_s, f"{name_r} (@{un_s})" if un_s else name_r, av))
                         seen_uids.add(uid_r)
-            avatar_names = [nm for nm, _, _ in pending_avs]
-            _, av_single, av_sheet, av_dropped = layout_ref_slots(["x"] * len(ref_images), avatar_names)
-            by_name = {nm: (lbl, av) for nm, lbl, av in pending_avs}
+            # Index avatars by unique slot key so two members sharing display_name never overwrite each other
+            av_keys = [str(i) for i in range(len(pending_avs))]
+            _, av_single_k, av_sheet_k, av_dropped_k = layout_ref_slots(["x"] * len(ref_images), av_keys)
             _hdr_note = " (identified by top 'AVATAR:' strip — match this exact character to this name; never draw the top strip itself)" if _stamp_avatars else ""
-            for nm in av_single:
-                lbl, av = by_name[nm]
+            for sk in av_single_k:
+                nm, un_s, lbl, av = pending_avs[int(sk)]
                 if _stamp_avatars:
                     av = await asyncio.to_thread(stamp_avatar_reference_banner, av[0], lbl, orig_mime=av[1])
                 ref_images.append(av)
                 ref_labels.append(f"Reference image #{len(ref_images)} is the Telegram avatar/character of {nm}{_hdr_note} — preserve their recognizable appearance/face/character style from this avatar!")
                 ref_sources.append(f"аватар {nm}")
-                ref_entries.append({"kind": "avatar", "name": nm, "username": ref_entries_un.get(nm, "")})
-            if av_sheet:
+                ref_entries.append({"kind": "avatar", "name": nm, "username": un_s})
+            if av_sheet_k:
+                sheet_items = [pending_avs[int(sk)] for sk in av_sheet_k]
                 sheet_img = await asyncio.to_thread(
-                    make_avatar_cast_sheet, [(by_name[nm][0], by_name[nm][1][0], by_name[nm][1][1]) for nm in av_sheet]
+                    make_avatar_cast_sheet, [(nm, av[0], av[1]) for nm, _un, _lbl, av in sheet_items]
                 )
                 ref_images.append(sheet_img)
                 ref_labels.append(
-                    f"Reference image #{len(ref_images)} is a CAST SHEET of {len(av_sheet)} chat members' Telegram avatars; each numbered "
-                    f"tile is captioned with the member's name: {', '.join(f'{i + 1}. {nm}' for i, nm in enumerate(av_sheet))}. "
+                    f"Reference image #{len(ref_images)} is a CAST SHEET of {len(sheet_items)} chat members' Telegram avatars; each numbered "
+                    f"tile is captioned with the member's name: {', '.join(f'{i + 1}. {nm}' for i, (nm, _, _, _) in enumerate(sheet_items))}. "
                     "Draw EACH of them as a separate recognizable character taken from their own tile; never draw the sheet, grid or captions."
                 )
-                ref_sources.append(f"аватары одной сеткой: {', '.join(av_sheet)}")
-                for nm in av_sheet:
-                    ref_entries.append({"kind": "avatar", "name": nm, "username": ref_entries_un.get(nm, ""), "cast_sheet": True})
-            for nm in av_dropped:
+                ref_sources.append(f"аватары одной сеткой: {', '.join(nm for nm, _, _, _ in sheet_items)}")
+                for nm, un_s, _lbl, _av in sheet_items:
+                    ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "cast_sheet": True})
+            for sk in av_dropped_k:
+                nm = pending_avs[int(sk)][0]
                 ref_sources.append(f"НЕ влез: аватар {nm}")
-            job_avatar_people = [nm for nm in avatar_names if nm not in av_dropped]
+            dropped_set = set(av_dropped_k)
+            job_avatar_people = [pending_avs[int(sk)][0] for sk in av_keys if sk not in dropped_set]
 
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
             # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
             plan: dict[str, Any]
-            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id)
+            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id, kind="community")
             pre_lore_ctx = [
                 f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
                 for lr in pre_lore if str(lr.get("content") or "").strip()
@@ -1775,7 +1779,7 @@ class ArtPipeline:
 
             # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
-            matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id)
+            matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id, kind="community")
             pre_slugs = {lr.get("slug") for lr in pre_lore}
             lore_text_notes: list[str] = []
             for lr in matched_lore:
@@ -1807,7 +1811,7 @@ class ArtPipeline:
             # The agent itself searches, inspects, and selects explicit ref_msg_ids / ref_media_ids / ref_urls / participant_names.
 
             job.refs_count = len(ref_images)
-            job.refs_planned = list(ref_sources[:10])
+            job.refs_planned = list(ref_sources[:16])
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
             _nsfw_kw = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
@@ -1881,7 +1885,7 @@ class ArtPipeline:
                     sent_id = await self.sender.send_file_safe(
                         client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
                     )
-                refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
+                refs_str = ", ".join(ref_sources[:16]) if ref_sources else "без рефов"
                 mtype_saved = "sticker"
                 _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
                 _qa_part = f" [самопроверка: {job.qa_verdict[:180]}]" if job.qa_verdict else ""
@@ -1916,7 +1920,7 @@ class ArtPipeline:
                         action="photo",
                         allow_tg_links=art_allow_links,
                     )
-                refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
+                refs_str = ", ".join(ref_sources[:16]) if ref_sources else "без рефов"
                 mtype_saved = "photo"
                 _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
                 _album_part = f" [{album_note}]" if album_note else ""
@@ -2643,7 +2647,10 @@ class ArtPipeline:
     ) -> tuple[bytes, str]:
         """Synchronous art pipeline for Python Sandbox generate_image() RPC."""
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
-        lore_rows = await self.db.list_lore_for_chat(int(chat.get('chat_id') or 0))
+        lore_rows = [
+            r for r in await self.db.list_lore_for_chat(int(chat.get('chat_id') or 0))
+            if not str(r.get("slug") or "").startswith("self_")
+        ]
         ref_images: list[tuple[bytes, str]] = []
         ref_labels: list[str] = []
         for idx_e, ep in enumerate((extra_ref_paths or [])[:4], 1):

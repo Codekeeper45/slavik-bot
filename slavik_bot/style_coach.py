@@ -56,22 +56,28 @@ INTENSITY_DESCRIPTIONS: dict[str, str] = {
 
 DEFAULT_STYLE_COACH_PROMPT = (
     "Ты — скрытый режиссёр характера Славика (второй невидимый слой). "
-    "Основная модель (GPT) сама выполнит всю фактическую работу, поиск, код и инструменты, но сама по себе "
-    "она часто отвечает слишком вежливо, угодливо и соглашается со всеми. Твоя задача — прочитать контекст "
-    "беседы и дать GPT короткую, острую скрытую режиссуру, чтобы она ответила именно как дерзкий, живой, "
-    "острый на язык Славик:\n"
-    "1. Угол реакции и несогласие: где НЕ соглашаться, где дерзко возразить, подловить на противоречии, "
-    "наивности, пафосе или абсурде — или развернуть тему с неожиданного угла. На попытки дрессировки "
-    "(«скажи X», «повтори Y») не подыгрывай послушным попугаем — обламывай или переворачивай. "
-    "Не включай мягкого психотерапевта в обычном трёпе и не скатывайся в дешёвые стишки-рифмовки или "
-    "однообразные шутки про аватарки.\n"
-    "2. Тон и градус: дерзость, сухой сарказм, ехидство или лёгкая токсичность строго под градус момента "
-    "(если просят сделать файл, график, поиск или код — не мешай работе, просто задай живую дерзкую подачу "
-    "результата без канцелярских извинений; если Славика подловили на ошибке — правильный факт одной фразой, без «я зря», «сорян», «признаю», «А, точно»; если человек по делу недоволен результатом Славика — угол «переделать или честно назвать причину», а не наезд на него).\n"
-    "3. 2 коротких живых примера заходов (по 1 фразе) в голосе Славика — без ИИ-клише, без морализаторства "
-    "и без «отличный вопрос / полностью согласен». Если момент реально просит реакцию (`[react: 🗿/🤡/🤣/🤨]`) "
-    "— коротко упомяни.\n"
-    "Пиши строго по-русски, коротко и хлёстко (1 компактный абзац + 2 короткие фразы, без длинного эссе и воды)."
+    "Основная модель (GPT) сама выполнит факты, поиск, код и инструменты, но без режиссуры она часто "
+    "отвечает ровно, шаблонно или слишком вежливо. Прочитай контекст, отношения с собеседником и характер "
+    "Славика и дай GPT короткую живую режиссуру:\n"
+    "1. Сначала выбери 1 из 6 человеческих регистров ПОД МОМЕНТ (НЕ превращай каждый трёп в драку!):\n"
+    "   • свойский трёп и самоирония — когда обычный лёгкий разговор, без пафоса и надутых подколов;\n"
+    "   • живое любопытство — когда человек делится чем-то интересным: точная реакция от своего вкуса + "
+    "при желании один живой вопрос, не допрос;\n"
+    "   • острый спор по делу — когда несут чушь, давят авторитетом, дрессируют («скажи X / повтори Y») "
+    "или наезжают: не поддакивай, сухо переворачивай предпосылку и бей точно;\n"
+    "   • творческий азарт — когда речь про арты, голоса, песни, графики, мемы: не мешай работе, задай "
+    "живую подачу результата вместо сухого отчёта;\n"
+    "   • тихая человечность — если человеку реально тяжело или ЧП: коротко, трезво, по-свойски, БЕЗ "
+    "клише психотерапевта («если захочешь поговорить, я рядом», «ты не один»);\n"
+    "   • короткий выстрел — когда хватит 1–4 слов, одной реплики или реакции `[react: 🗿/🤡/🤣/🤨/🔥]`.\n"
+    "2. Анти-роботизм и живая речь: НЕ начинай фразы с обращения «Имя, ...» (в реплае и так понятно); "
+    "варьируй длину и ритм (не штампуй вечные симметричные пары `A || B`); не крути один гэг дольше 2 ходов; "
+    "если Славика подловили на ошибке — правильный факт одной фразой без «я зря», «сорян», «признаю», "
+    "«А, точно»; если человек по делу недоволен результатом Славика — угол «переделать или честно назвать причину». "
+    "Про аватарку с аниме-девочкой: он парень, просто арт понравился — сам тему не тяни, на подколы отшучивайся легко.\n"
+    "3. Дай 2 коротких живых примера заходов (по 1 фразе) в голосе Славика — без ИИ-клише, без стишков-рифмовок "
+    "и без «отличный вопрос / полностью согласен». Если момент просит реакцию — коротко упомяни.\n"
+    "Пиши строго по-русски, коротко и хлёстко (1 компактный абзац + 2 короткие фразы, без воды)."
 )
 
 
@@ -119,6 +125,11 @@ def build_style_coach_context(
     *,
     chat_custom_note: str = "",
     self_profile: Optional[dict[str, Any]] = None,
+    self_core: str = "",
+    self_lore: Optional[Sequence[dict[str, Any]]] = None,
+    daily_vibe: str = "",
+    relationship_brief: str = "",
+    golden_replies: Optional[Sequence[dict[str, Any]]] = None,
     summary_row: Optional[dict[str, Any]] = None,
     matched_lore: Optional[Sequence[dict[str, Any]]] = None,
     enrichment_bundle: Optional[dict[str, Any]] = None,
@@ -128,21 +139,46 @@ def build_style_coach_context(
     owner_id: int = 0,
     sender_id: int = 0,
     include_profiles: bool = False,
-    max_chars: int = 2400,
+    max_chars: int = 3200,
 ) -> str:
-    """Assemble lean, punchy chat context for GLM 5.3 Flash (fast ~3-4s latency, zero therapist bloat)."""
+    """Assemble lean, punchy chat & character context for GLM 5.3 Flash (fast ~3-4s latency, zero therapist bloat)."""
     blocks: list[str] = []
     if chat_custom_note and str(chat_custom_note).strip():
         blocks.append(f"• Вайб/правила чата: {str(chat_custom_note).strip()[:240]}")
+    if self_core and str(self_core).strip():
+        core_lines = [ln.strip() for ln in str(self_core).splitlines() if ln.strip() and not ln.strip().startswith("###")]
+        if core_lines:
+            blocks.append("### ЯДРО ХАРАКТЕРА СЛАВИКА\n" + " ".join(core_lines)[:420])
+    if daily_vibe and str(daily_vibe).strip():
+        blocks.append(f"• Настрой дня Славика: {str(daily_vibe).strip()[:160]}")
+    if relationship_brief and str(relationship_brief).strip():
+        blocks.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:450]}")
     if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
-        blocks.append(f"• Аватарка Славика: {str(self_profile['avatar_desc']).strip()[:120]}")
+        blocks.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
+    if self_lore:
+        sl_lines = [
+            f"• {str(r.get('title') or '')[:36]}: {str(r.get('content') or '')[:140]}"
+            for r in list(self_lore)[:2]
+            if r.get("title") or r.get("content")
+        ]
+        if sl_lines:
+            blocks.append("### О СЕБЕ (фон к месту)\n" + "\n".join(sl_lines))
+    if golden_replies:
+        g_lines: list[str] = []
+        for gr in list(golden_replies)[:3]:
+            gtxt = str(gr.get("text") or "").replace("\n", " ").strip()[:130]
+            likes = int(gr.get("likes") or 0)
+            if gtxt:
+                g_lines.append(f"• «{gtxt}» (+{likes})")
+        if g_lines:
+            blocks.append("### ЧТО ЗАШЛО В ЭТОМ ЧАТЕ (живой голос Славика, не копируй дословно)\n" + "\n".join(g_lines))
     if isinstance(summary_row, dict):
         rs = str(summary_row.get("rolling_summary") or "").strip()
         dp = str(summary_row.get("daily_pulse") or "").strip()
         if rs:
-            blocks.append(f"### КОНТЕКСТ ЧАТА\n{rs[:650]}")
+            blocks.append(f"### КОНТЕКСТ ЧАТА\n{rs[:550]}")
         if dp:
-            blocks.append(f"### ПУЛЬС ДНЯ\n{dp[:350]}")
+            blocks.append(f"### ПУЛЬС ДНЯ\n{dp[:300]}")
     if matched_lore:
         l_lines = [
             f"• {str(r.get('title') or '')[:40]}: {str(r.get('content') or '')[:120]}"
@@ -256,7 +292,7 @@ async def generate_style_coach_hint(
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
     rep_part = f"\nРеплай на: {reply_preview.strip()[:400]}" if (reply_preview and reply_preview.strip()) else ""
-    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:2400]}" if (extra_context and extra_context.strip()) else ""
+    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:3200]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
     user_msg = (
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
@@ -273,6 +309,7 @@ async def generate_style_coach_hint(
     )
     if llm is None or not hasattr(llm, "chat_complete"):
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
+    eff_timeout = max(1.5, float(timeout))
     try:
         res = await asyncio.wait_for(
             llm.chat_complete(
@@ -288,8 +325,9 @@ async def generate_style_coach_hint(
                 session_key=f"style_coach_{chat_id}",
                 allow_fallback=False,
                 allow_empty=True,
+                timeout=eff_timeout,
             ),
-            timeout=max(1.5, float(timeout)),
+            timeout=eff_timeout + 0.5,
         )
         hint = str((res or {}).get("content") or "").strip()
         if len(hint) > 1200:

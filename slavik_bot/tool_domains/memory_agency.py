@@ -67,13 +67,21 @@ async def handle_memory_tool(
             lessons = await c.memory_engine.list_active_lessons(c.chat_id, include_global=True, limit=12)
             return wrap_untrusted("уроки памяти", json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False))
         if lane == "lore":
-            lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id)
+            lore = await c.db.search_lore(q_m, limit=6, chat_id=c.chat_id, kind="community")
+            self_notes = await c.db.search_lore(q_m, limit=4, chat_id=c.chat_id, kind="self")
+            if not self_notes and not q_m:
+                all_l = await c.db.list_lore()
+                self_notes = [
+                    r for r in all_l
+                    if str(r.get("slug") or "").startswith("self_note_")
+                    and str(r.get("scope") or "global") in ("global", f"chat_{int(c.chat_id)}")
+                ][:6]
             media = await c.db.search_media_vault(q_m, limit=5, chat_id=c.chat_id, exclude_generated=False)
             for m_it in media:
                 m_it["is_bot_generated"] = is_bot_generated_media_item(m_it, bot_name=c.settings.bot_name)
             return wrap_untrusted(
                 "лор и медиа-сейф чата",
-                json.dumps({"ok": True, "lane": "lore", "lore": lore, "media_vault": media}, ensure_ascii=False, default=str),
+                json.dumps({"ok": True, "lane": "lore", "lore": lore, "self_lore": self_notes, "media_vault": media}, ensure_ascii=False, default=str),
             )
         focused_rec: list[int] = [c.sender_id] if c.sender_id > 0 else []
         if q_m:
@@ -238,10 +246,44 @@ async def handle_memory_tool(
             return json.dumps({"ok": False, "error": "MemoryEngine 3.0 не инициализирован"}, ensure_ascii=False)
         from ..memory_engine import AuthorityTier, VersionConflictError
         ref_s = str(args.get("ref") or "").strip()
+        op_s = str(args.get("op") or "").strip().lower()
+        # Constitution Art. 9: allow editing/deleting Slavik's self_note_* lore entries directly via memory_change
+        if ref_s.lower().startswith("self_"):
+            slug = ref_s.strip()
+            all_l = await c.db.list_lore()
+            hit = next((r for r in all_l if str(r.get("slug") or "") == slug), None)
+            if not hit:
+                return json.dumps({"ok": False, "error": f"Запись лора `{slug}` не найдена"}, ensure_ascii=False)
+            if not slug.startswith("self_note_") and not c.is_owner:
+                return json.dumps({"ok": False, "error": "forbidden", "detail": "Базовый канон self_* может менять только Owner"}, ensure_ascii=False)
+            hit_scope = str(hit.get("scope") or "global")
+            if hit_scope != "global" and hit_scope != f"chat_{int(c.chat_id)}" and not c.is_owner:
+                return json.dumps({"ok": False, "error": "forbidden", "detail": "Чужая чат-запись self_note_*"}, ensure_ascii=False)
+            if op_s in ("delete", "archive", "retract", "remove"):
+                await c.db.delete_lore(slug)
+                record_call_effect("written_refs", [slug])
+                return json.dumps({"ok": True, "slug": slug, "op": "deleted"}, ensure_ascii=False)
+            new_stmt = normalize_owner_name(str(args.get("statement") or "").strip())
+            if not new_stmt:
+                return json.dumps({"ok": False, "error": "Нужен непустой statement для правки self_note"}, ensure_ascii=False)
+            prev_c = str(hit.get("content") or "").split(" Раньше думал:")[0].strip()
+            if prev_c and prev_c.split(" (сам сказал")[0].strip() != new_stmt:
+                updated_c = f"{new_stmt} Раньше думал: {prev_c[:200]}"
+            else:
+                updated_c = new_stmt
+            await c.db.upsert_lore(
+                slug,
+                str(hit.get("title") or slug)[:60],
+                str(hit.get("aliases") or "")[:240],
+                updated_c[:700],
+                str(hit.get("image_path") or ""),
+                hit_scope,
+            )
+            record_call_effect("written_refs", [slug])
+            return json.dumps({"ok": True, "slug": slug, "op": "updated", "content": updated_c[:700]}, ensure_ascii=False)
         iid = int(re.sub(r"[^0-9]", "", ref_s) or 0)
         if not iid:
-            return "Ошибка: нужен корректный ref (#id)."
-        op_s = str(args.get("op") or "").strip().lower()
+            return "Ошибка: нужен корректный ref (#id или self_note_*)."
         exp_v = int(args["expected_version"]) if args.get("expected_version") is not None else None
         raw_mrefs = args.get("merge_refs") if isinstance(args.get("merge_refs"), list) else []
         merge_ids = [

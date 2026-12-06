@@ -150,8 +150,40 @@ CREATE TABLE IF NOT EXISTS portrait_details (
     trust           INTEGER NOT NULL DEFAULT 0,
     friction        INTEGER NOT NULL DEFAULT 0,
     debate_style    TEXT NOT NULL DEFAULT '',
-    dynamic_note    TEXT NOT NULL DEFAULT ''
+    dynamic_note    TEXT NOT NULL DEFAULT '',
+    stage           TEXT NOT NULL DEFAULT ''
 );
+
+-- Phase 2: Relationship timeline (shared episodes per user in a chat; scrubbed by forget_me!)
+CREATE TABLE IF NOT EXISTS relationship_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'moment', -- moment | inside_joke | debate | help | art | praise | conflict | reconciliation | dream_note
+    summary     TEXT NOT NULL,
+    msg_id      INTEGER NOT NULL DEFAULT 0,
+    salience    INTEGER NOT NULL DEFAULT 5,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
+    ON relationship_events(chat_id, user_id, created_at DESC);
+
+-- Phase 3: Nightly Dream ("Сон") run logs & cost/citation observability
+CREATE TABLE IF NOT EXISTS dream_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id       INTEGER NOT NULL,
+    dream_date    TEXT NOT NULL,
+    model         TEXT NOT NULL DEFAULT '',
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL NOT NULL DEFAULT 0.0,
+    summary_md    TEXT NOT NULL DEFAULT '',
+    stats_json    TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL,
+    UNIQUE(chat_id, dream_date)
+);
+CREATE INDEX IF NOT EXISTS idx_dream_logs_chat
+    ON dream_logs(chat_id, dream_date DESC);
 
 -- Associative Graph edges (v6.0 Eq. 2 — zero-LLM creation + persistent admin suppression)
 CREATE TABLE IF NOT EXISTS memory_edges (

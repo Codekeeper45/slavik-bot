@@ -891,7 +891,7 @@ class ToolDispatchMixin:
             if name == "send_fandom_image":
                 q = str(args.get("query") or "").strip()
                 cap = str(args.get("caption") or "").strip()[:1000] or None
-                hits = await c.db.search_lore(q, limit=3, chat_id=c.chat_id)
+                hits = await c.db.search_lore(q, limit=3, chat_id=c.chat_id, kind="community")
                 for h in hits:
                     ip = (h.get("image_path") or "").strip()
                     if ip and Path(ip).is_file():

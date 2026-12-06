@@ -92,13 +92,14 @@ from .style_coach import (
 )
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines, mark_other_topic_rows, name_match_score, normalize_owner_name
-from .memory_engine import MemoryEngine
+from .memory_engine import AssociationEngine, MemoryEngine, run_chat_dream
 from .prompt_assembler import _safe_display_name, assemble_chat_messages
 from .ref_engine import RefEngine
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
     SELF_LORE,
+    SLAVIK_SELF_CORE,
     build_dynamic_context_block,
     build_static_system_prompt,
 )
@@ -211,6 +212,7 @@ class SlavikUserbot:
             self.llm.set_usage_callback(self._on_llm_usage)
         self.vec_mem = HybridVectorMemory(db, llm)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
+        self.associations = AssociationEngine()
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
@@ -282,8 +284,9 @@ class SlavikUserbot:
         self._trigger_meta: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
         # Maps (chat_id, bot_msg_id) -> {"turn_id", "trigger_kind", "ts", "trigger_msg_id", "thread_id"}
         self._recent_bot_turns: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
-        # (chat_id, sender_id) -> [(normalized text, msg_id, ts)] of recent direct triggers, for the repeat note
-        self._recent_trigger_texts: dict[tuple[int, int], list[tuple[str, int, float]]] = {}
+        # (chat_id, sender_id, thread_id, reply_to_id, media_sig) -> [(normalized text, msg_id, ts)]
+        self._recent_trigger_texts: "OrderedDict[tuple[int, int, int, int, str], list[tuple[str, int, float]]]" = OrderedDict()
+        self._last_initiative_check_ts: float = 0.0
         # Maps (chat_id, thread_id) -> latest autonomous ('context_ai'|'spontaneous') turn for 180s follow-up correlation
         self._latest_autonomous_by_chat: dict[tuple[int, int], dict[str, Any]] = {}
         self._last_gallery_ts: dict[int, float] = {}
@@ -320,19 +323,35 @@ class SlavikUserbot:
 
         task.add_done_callback(_done_cb)
 
-    async def _repeat_request_note(self, chat_id: int, sender_id: int, msg_id: int, text: str) -> str:
-        """Same person sent the same text again while an earlier turn was already on it (review 06.12: four identical
-        «найди новые арты» became four turns, each redoing the work). Returns a factual note for the turn — what the
-        earlier turn already sent — and leaves the decision to Slavik. Exact text match only, no meaning filter."""
+    async def _repeat_request_note(
+        self,
+        chat_id: int,
+        sender_id: int,
+        msg_id: int,
+        text: str,
+        *,
+        thread_id: int = 0,
+        reply_to_id: int = 0,
+        media_sig: str = "",
+    ) -> str:
+        """Same person sent the same text in the same reply/topic/media context while an earlier turn was already on it.
+        Returns a factual note for the turn (what the earlier turn sent or started) and leaves the decision to Slavik."""
         norm = re.sub(r"\s+", " ", str(text or "")).strip().lower()
         if len(norm) < 6:
             return ""
         now = time.time()
-        key = (int(chat_id), int(sender_id))
+        key = (int(chat_id), int(sender_id), int(thread_id or 0), int(reply_to_id or 0), str(media_sig or "")[:64])
         hist = [h for h in self._recent_trigger_texts.get(key, []) if now - h[2] < 900.0]
         prev = next((h for h in reversed(hist) if h[0] == norm and h[1] != int(msg_id)), None)
         hist.append((norm, int(msg_id), now))
         self._recent_trigger_texts[key] = hist[-8:]
+        if isinstance(self._recent_trigger_texts, OrderedDict):
+            self._recent_trigger_texts.move_to_end(key)
+            while len(self._recent_trigger_texts) > 256:
+                self._recent_trigger_texts.popitem(last=False)
+        else:
+            while len(self._recent_trigger_texts) > 256:
+                self._recent_trigger_texts.pop(next(iter(self._recent_trigger_texts)), None)
         if prev is None:
             return ""
         sent = sorted(mid for (cid, mid), info in list(self._recent_bot_turns.items())
@@ -342,13 +361,18 @@ class SlavikUserbot:
             row = await self.db.get_message_by_id(chat_id, int(mid))
             if row:
                 body = str(row.get("text") or "").replace("\n", " ").strip()[:90]
+                if not body and row.get("media_desc"):
+                    body = str(row.get("media_desc") or "").replace("\n", " ").strip()[:90]
                 kind = f"[{row.get('media_type')}] " if row.get("media_type") else ""
                 briefs.append(f"#{mid} {kind}{body}".strip())
-        done = ("Тот ход уже отправил: " + "; ".join(briefs)) if briefs else "Тот ход в чат ничего не отправил."
+        active_jobs = self.art.get_active_jobs(chat_id) if hasattr(self, "art") and hasattr(self.art, "get_active_jobs") else []
+        job_note = ""
+        if active_jobs:
+            job_note = f" Сейчас в фоне уже идут арт-задания ({len(active_jobs)} шт.)."
+        done = ("Тот ход уже отправил: " + "; ".join(briefs) + ".") if briefs else "Тот ход в чат пока ничего не отправил."
         return (
-            f"Сообщение #{msg_id} дословно повторяет #{prev[1]} того же человека ({int(now - prev[2])} с назад), "
-            f"и ты на него уже отработал отдельным ходом. {done} Не делай то же самое второй раз: сам реши, "
-            "продолжить, добавить новое или просто ответить по ситуации."
+            f"Факт контекста: сообщение #{msg_id} дословно повторяет #{prev[1]} того же человека ({int(now - prev[2])} с назад). "
+            f"{done}{job_note} Тут сам реши по ситуации, нужно ли дополнить, продолжить или ответить коротко."
         )
 
     def _chat_lock(self, chat_id: int) -> asyncio.Lock:
@@ -384,20 +408,46 @@ class SlavikUserbot:
                     )
                     await self.db.set_setting(hash_key, code_hash)
                     log.info("Auto-synced stock persona 'slavik' to latest HuntYourMind prompt (%s)", code_hash)
-        existing_lore = {r["slug"] for r in await self.db.list_lore()}
+        existing_lore_rows = await self.db.list_lore()
+        existing_lore_by_slug = {str(r["slug"]): r for r in existing_lore_rows}
         for item in DEFAULT_LORE:
-            if item["slug"] not in existing_lore:
+            if item["slug"] not in existing_lore_by_slug:
                 await self.db.upsert_lore(item["slug"], item["title"], item["aliases"], item["content"], "", item["scope"])
-        # Slavik's canon lives in code: re-sync the `self_*` canon rows whenever the code version changes.
+        # Slavik's canon lives in code: sync stock `self_*` entries without clobbering manual Web Panel edits.
         # His own later self-notes (`self_note_*`) are data and are never touched here.
         canon_hash = hashlib.sha256(json.dumps(SELF_LORE, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
         if await self.db.get_setting("self_lore_hash", "") != canon_hash:
+            try:
+                prev_item_hashes = json.loads(await self.db.get_setting("self_lore_item_hashes", "{}") or "{}")
+                if not isinstance(prev_item_hashes, dict):
+                    prev_item_hashes = {}
+            except Exception:
+                prev_item_hashes = {}
+            new_item_hashes: dict[str, str] = {}
+            synced_n = 0
             for item in SELF_LORE:
-                await self.db.upsert_lore(item["slug"], item["title"], item["aliases"], item["content"], "", "global")
+                sl = item["slug"]
+                code_h = hashlib.sha256(f"{item['title']}\n{item['aliases']}\n{item['content']}".encode()).hexdigest()[:16]
+                new_item_hashes[sl] = code_h
+                cur_row = existing_lore_by_slug.get(sl)
+                if cur_row is None:
+                    await self.db.upsert_lore(sl, item["title"], item["aliases"], item["content"], "", "global")
+                    synced_n += 1
+                    continue
+                cur_h = hashlib.sha256(
+                    f"{cur_row.get('title') or ''}\n{cur_row.get('aliases') or ''}\n{cur_row.get('content') or ''}".encode()
+                ).hexdigest()[:16]
+                prev_stock_h = str(prev_item_hashes.get(sl) or "")
+                # Update only if the row was untouched since previous stock sync (or first-time migration before per-item tracking)
+                if (not prev_stock_h) or cur_h == prev_stock_h or cur_h == code_h:
+                    if cur_h != code_h:
+                        await self.db.upsert_lore(sl, item["title"], item["aliases"], item["content"], "", "global")
+                        synced_n += 1
             await self.db.set_setting("self_lore_hash", canon_hash)
+            await self.db.set_setting("self_lore_item_hashes", json.dumps(new_item_hashes, ensure_ascii=False, sort_keys=True))
             if not await self.db.get_setting("self_memory_since", ""):
                 await self.db.set_setting("self_memory_since", str(int(time.time())))
-            log.info("Synced Slavik canon lore (%d entries, %s)", len(SELF_LORE), canon_hash)
+            log.info("Synced Slavik canon lore (%d/%d updated, %s)", synced_n, len(SELF_LORE), canon_hash)
 
         defaults = {
             "chat_model": self.settings.default_chat_model,
@@ -578,6 +628,25 @@ class SlavikUserbot:
                         self._pending_sleep_chats.discard(_sc)
                     except Exception as se:
                         log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
+                # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
+                try:
+                    all_chats = await self.db.list_chats()
+                    for ch_d in all_chats:
+                        if self._active_turns_count > 0:
+                            break
+                        cid_d = int(ch_d["chat_id"])
+                        if not int(ch_d.get("enabled") or 0) or not int(ch_d.get("dream_enabled") or 0):
+                            continue
+                        if await self.db.get_setting(f"dream_done_{cid_d}", "") == today_s:
+                            continue
+                        try:
+                            d_res = await run_chat_dream(self.db, self.memory_engine, self.llm, cid_d)
+                            if d_res.get("ok") and not d_res.get("skipped"):
+                                log.info("Nightly dream completed chat=%s cost=$%.5f applied=%s", cid_d, float(d_res.get("cost_usd") or 0.0), d_res.get("applied"))
+                        except Exception as de:
+                            log.warning("Nightly dream failed chat=%s: %s", cid_d, de)
+                except Exception as d_loop_e:
+                    log.debug("Nightly dream scan skipped: %s", d_loop_e)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -2694,6 +2763,28 @@ class SlavikUserbot:
                     "delay_sec": delay,
                 },
             )
+            # Phase 2: Record salient positive/funny/negative reactions as lightweight relationship episodes
+            _me_rx = getattr(self, "memory_engine", None)
+            if int(uid) > 0 and sent_lbl in ("positive", "funny", "negative") and hasattr(_me_rx, "add_relationship_event"):
+                try:
+                    ev_kind = "praise" if sent_lbl == "positive" else ("inside_joke" if sent_lbl == "funny" else "conflict")
+                    ev_txt = (
+                        f"Поставил {em} на реплику Славика"
+                        if sent_lbl in ("positive", "funny")
+                        else f"Негативная реакция {em} на реплику Славика"
+                    )
+                    self._spawn_bg(
+                        _me_rx.add_relationship_event(
+                            chat_id=chat_id,
+                            user_id=int(uid),
+                            kind=ev_kind,
+                            summary=ev_txt,
+                            msg_id=msg_id,
+                            salience=4 if sent_lbl != "negative" else 5,
+                        )
+                    )
+                except Exception:
+                    pass
 
     async def _save_bot_message(
         self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int], thread_id: int = 0
@@ -2798,6 +2889,70 @@ class SlavikUserbot:
                     except Exception as e:
                         log.warning("agenda item %s failed: %s", iid, e)
                         await self.db.mark_agenda_status(iid, "failed")
+
+                # Phase 5: Memory-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1;
+                # NEVER touches spontaneous! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).
+                if not (1 <= hour < 9) and (now - self._last_initiative_check_ts) >= 600.0 and self._active_turns_count == 0:
+                    self._last_initiative_check_ts = now
+                    today_init = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+                    try:
+                        for ch_i in await self.db.list_chats():
+                            cid_i = int(ch_i["chat_id"])
+                            if (
+                                not int(ch_i.get("enabled") or 0)
+                                or not int(ch_i.get("allow_context_ai") or 0)
+                                or not int(ch_i.get("allow_proactive") or 0)
+                            ):
+                                continue
+                            if not _in_active_hours(ch_i.get("active_hours", "")):
+                                continue
+                            if (now - self._last_proactive.get(cid_i, 0.0)) < max(PROACTIVE_MIN_GAP_SEC, 6 * 3600.0):
+                                continue
+                            if await self.db.get_setting(f"initiative_done_{cid_i}", "") == today_init:
+                                continue
+                            recent_i = await self.db.get_recent_messages(cid_i, limit=1)
+                            if not recent_i:
+                                continue
+                            last_ts_i = float(recent_i[-1].get("ts") or 0.0)
+                            age_i = now - last_ts_i
+                            # Only gently nudge chats that were active recently (within 7d) and quiet for >= 3h
+                            if age_i < 3 * 3600.0 or age_i > 7 * 86400.0:
+                                continue
+                            ripe_loops = await self.memory_engine.list_ripe_open_loops(
+                                cid_i, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=1
+                            )
+                            if not ripe_loops:
+                                continue
+                            loop_it = ripe_loops[0]
+                            sub_u = int(loop_it.get("subject_user_id") or 0)
+                            target_lbl = "чат"
+                            if sub_u > 0:
+                                pt_u = await self.memory_engine.get_user_portrait(cid_i, sub_u)
+                                if pt_u and pt_u.get("display_name"):
+                                    target_lbl = str(pt_u["display_name"])[:40]
+                            stmt_l = str(loop_it.get("statement") or "").strip()[:180]
+                            if not stmt_l:
+                                continue
+                            await self.db.create_agenda_item(
+                                chat_id=cid_i,
+                                target_user=target_lbl,
+                                about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
+                                ping_at=now + 60.0,
+                                created_by=0,
+                            )
+                            await self.db.set_setting(f"initiative_done_{cid_i}", today_init)
+                            await self.memory_engine.cool_down_item(
+                                chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
+                            )
+                            emit_event(
+                                "memory_initiative_scheduled",
+                                chat_id=cid_i,
+                                ok=True,
+                                data={"loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
+                            )
+                            break  # At most 1 initiative scheduled per 10-minute sweep
+                    except Exception as init_e:
+                        log.debug("Memory initiative sweep skipped: %s", init_e)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -3007,6 +3162,11 @@ class SlavikUserbot:
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
         )
+        if stored_text and hasattr(self, "associations"):
+            try:
+                self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)
+            except Exception:
+                pass
         if sender_id > 0 and not is_self_chat_admin and not is_peer_chan:
             if not is_dm and hasattr(self.db, "touch_chat_member_activity"):
                 self._spawn_bg(self.db.touch_chat_member_activity(chat_id, sender_id, seen_ts=time.time()))
@@ -3201,13 +3361,19 @@ class SlavikUserbot:
                 if not is_unsolicited_trigger and not st_inf["warned"] and not bool(chat.get("silent_on_limit")):
                     st_inf["warned"] = True
                     try:
-                        await self.sender.send_burst(
+                        _sent_fl = await self.sender.send_burst(
                             self.client, chat_id,
                             "Подожди, скорострел, я ещё на прошлое не ответил",
                             reply_to=event.id, burst_enabled=False,
                             allow_tg_links=bool(chat.get("allow_tg_links", 1)),
                             thread_id=thread_id,
                         )
+                        if _sent_fl:
+                            await self._save_bot_message(
+                                chat_id, int(_sent_fl[-1]),
+                                "Подожди, скорострел, я ещё на прошлое не ответил",
+                                event.id, thread_id=thread_id,
+                            )
                     except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                         await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
@@ -3246,11 +3412,15 @@ class SlavikUserbot:
             if not q.allowed:
                 if (not is_unsolicited_trigger) and q.should_warn and q.warning_text:
                     try:
-                        await self.sender.send_burst(
+                        _sent_qw = await self.sender.send_burst(
                             self.client, chat_id, q.warning_text, reply_to=event.id, burst_enabled=False,
                             allow_tg_links=bool(chat.get("allow_tg_links", 1)),
                             thread_id=thread_id,
                         )
+                        if _sent_qw:
+                            await self._save_bot_message(
+                                chat_id, int(_sent_qw[-1]), q.warning_text, event.id, thread_id=thread_id
+                            )
                     except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                         await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
@@ -3307,7 +3477,16 @@ class SlavikUserbot:
                 repeat_note = ""
                 if not is_unsolicited_trigger:
                     try:
-                        repeat_note = await self._repeat_request_note(chat_id, sender_id, int(event.id), stored_text)
+                        _rep_media_sig = f"{m_label}:{m_cheap[:40]}" if (m_label or m_cheap) else ""
+                        repeat_note = await self._repeat_request_note(
+                            chat_id,
+                            sender_id,
+                            int(event.id),
+                            stored_text,
+                            thread_id=thread_id,
+                            reply_to_id=int(reply_to_id or 0),
+                            media_sig=_rep_media_sig,
+                        )
                     except Exception as _rp_e:
                         log.debug("repeat note skipped chat=%s msg=%s: %s", chat_id, event.id, _rp_e)
 
@@ -3535,9 +3714,14 @@ class SlavikUserbot:
             return {}
 
         lore_q = trigger_text + " " + " ".join(tail_hist_lines[-6:])
-        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle = await asyncio.gather(
-            self.db.search_lore(lore_q, limit=4, chat_id=chat_id, kind="community"),
-            self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self"),
+        _cd_self_slugs = (
+            self.associations.get_cooldown_self_slugs(chat_id)
+            if hasattr(self, "associations")
+            else set()
+        )
+        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
+            self.db.search_lore(lore_q, limit=4, chat_id=chat_id, kind="community", focus_text=trigger_text),
+            self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
             self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
@@ -3553,6 +3737,10 @@ class SlavikUserbot:
                 is_dm=is_dm,
                 allow_bg_refresh=(not str(trigger_reason or "").startswith("shadow_bench:")),
             ) if hasattr(self, "enrichment") else _empty_dict(),
+            self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(),
+            self.memory_engine.get_relationship_brief(
+                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4
+            ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
         matched_stickers: list[dict[str, Any]] = []
         sticker_packs_summary = ""
@@ -3687,6 +3875,7 @@ class SlavikUserbot:
                     sbx_status = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
                 except Exception:
                     sbx_status = ""
+        _is_slavik_persona = str(persona.get("id") or "slavik") == "slavik"
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -3696,7 +3885,8 @@ class SlavikUserbot:
             sender_username=sender_username,
             summary_row=summary_row,
             matched_lore=lore_hits,
-            self_lore=self_lore_hits,
+            self_lore=(self_lore_hits if _is_slavik_persona else None),
+            include_self_core=False,
             vault_items=vault_items,
             daily_life_hint=dl_hint,
             active_game=active_game,
@@ -3838,6 +4028,11 @@ class SlavikUserbot:
             _sc_extra_ctx = build_style_coach_context(
                 chat_custom_note=str(chat.get("custom_note") or ""),
                 self_profile=self_prof,
+                self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
+                self_lore=(self_lore_hits if _is_slavik_persona else None),
+                daily_vibe=str((dl or {}).get("vibe") or ""),
+                relationship_brief=str(rel_brief or ""),
+                golden_replies=golden_replies,
                 summary_row=summary_row,
                 matched_lore=lore_hits,
                 enrichment_bundle=enrichment_bundle,
@@ -3868,6 +4063,7 @@ class SlavikUserbot:
                 timeout=12.0,
             )
 
+        assoc_res = None
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
         try:
             _s1_out, _sc_out = await asyncio.gather(_run_s1_recall(), _run_style_coach(), return_exceptions=True)
@@ -3882,6 +4078,42 @@ class SlavikUserbot:
                     dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
             elif isinstance(_s1_out, BaseException):
                 log.debug("Memory3 System 1 recall skipped: %s", _s1_out)
+            # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
+            if _is_slavik_persona:
+                stable_world_block = (
+                    SLAVIK_SELF_CORE + "\n\n" + stable_world_block
+                    if stable_world_block.strip()
+                    else SLAVIK_SELF_CORE
+                )
+            # Phase 4: Fast zero-LLM unconscious associations (decaying focus + graph/episodes/lore + cooldown)
+            if hasattr(self, "associations"):
+                try:
+                    _shown_ids: set[int] = set()
+                    if s1_res is not None:
+                        for _rref in (getattr(s1_res, "shown_refs", None) or ()):
+                            _rid_s = re.sub(r"[^0-9]", "", str(_rref or ""))
+                            if _rid_s.isdigit():
+                                _shown_ids.add(int(_rid_s))
+                    _shown_self_slugs = {str(r.get("slug") or "") for r in (self_lore_hits or ()) if r.get("slug")}
+                    assoc_res = await self.associations.surface_associations(
+                        self.db,
+                        self.memory_engine,
+                        chat_id,
+                        trigger_text=trigger_text,
+                        recent_texts=tail_hist_lines[-4:],
+                        sender_id=sender_id,
+                        already_shown_ids=_shown_ids,
+                        already_shown_self_slugs=_shown_self_slugs,
+                        max_items=3,
+                    )
+                    if assoc_res and assoc_res.block_text:
+                        dyn_ctx = (
+                            dyn_ctx
+                            + "\n\n### ВСПЛЫЛО В ГОЛОВЕ (мимолётные ассоциации памяти — не пересказывай в лоб, вплетай только если реально к месту)\n"
+                            + assoc_res.block_text
+                        )
+                except Exception as _as_e:
+                    log.debug("AssociationEngine skipped: %s", _as_e)
             if isinstance(_sc_out, dict):
                 style_coach_res = _sc_out
                 if style_coach_res.get("ok") and style_coach_res.get("hint"):
@@ -4989,8 +5221,17 @@ class SlavikUserbot:
                     thread_id=thread_id,
                 )
 
-        # v6.0 Verified-Use Feedback (strictly AFTER delivery; NEVER incremented by raw prompt injection!)
+        # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
+            if hasattr(self, "associations") and not str(trigger_reason or "").startswith("shadow_bench:"):
+                try:
+                    self.associations.mark_used(
+                        chat_id,
+                        assoc_res,
+                        self_lore_hits=(self_lore_hits if _is_slavik_persona else None),
+                    )
+                except Exception:
+                    pass
             verified_ids: dict[int, str] = {}
             for rref in getattr(tctx.ledger, "read_refs", ()) or ():
                 rid_s = re.sub(r"[^0-9]", "", str(rref or ""))
@@ -5477,7 +5718,8 @@ class SlavikUserbot:
             sender_username=sender_uname,
             summary_row={},
             matched_lore=await self.db.search_lore(prompt_text, limit=3, kind="community"),
-            self_lore=await self.db.search_lore(prompt_text, limit=2, kind="self"),
+            self_lore=(await self.db.search_lore(prompt_text, limit=2, kind="self") if str(persona.get("id") or "slavik") == "slavik" else None),
+            include_self_core=(str(persona.get("id") or "slavik") == "slavik"),
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]
         for turn in (history or [])[-12:]:

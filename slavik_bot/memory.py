@@ -40,7 +40,7 @@ _SYS_COMPRESS_HISTORY = (
     "{\n"
     "  \"summary\": \"обновлённая выжимка чата до 1200 симв\",\n"
     "  \"palace\": [\n"
-    "    {\"hall\": \"memes|open_loops|events|facts|preferences\", \"quote\": \"краткая самодостаточная запись\", \"keywords\": \"3-6 ключевых слов\", \"salience\": 6, \"update_situation_id\": null, \"src\": [12345]}\n"
+    "    {\"hall\": \"memes|open_loops|events|facts|preferences|self\", \"topic\": \"тема (только для hall=self)\", \"quote\": \"краткая самодостаточная запись\", \"keywords\": \"3-6 ключевых слов\", \"salience\": 6, \"update_situation_id\": null, \"src\": [12345]}\n"
     "  ]\n"
     "}"
 )
@@ -657,10 +657,8 @@ class MemoryManager:
             self._compress_inflight.discard(chat_id)
 
     async def _save_self_note(self, chat_id: int, it: dict[str, Any], fold_by_id: dict[int, dict[str, Any]]) -> str:
-        """Slavik's own statement about himself -> global lore `self_note_*` (shared by every chat, editable in the panel).
-
-        Counted only when every cited source is his own message written after the canon went live: before that he was
-        an impersonal bot and his old words are not his character."""
+        """Slavik's own statement about himself -> `self_note_*` lore (global only from public SFW Slavik groups;
+        chat-scoped from DMs, private/isolated chats, NSFW chats or alternate personas)."""
         try:
             since = float(await self.db.get_setting("self_memory_since", "") or 0)
         except (TypeError, ValueError):
@@ -672,20 +670,59 @@ class MemoryManager:
         if not topic:
             return ""
         topic_key = re.sub(r"[^a-zа-я0-9]+", " ", topic.lower().replace("ё", "е")).strip()
+        if len(topic_key) < 2:
+            return ""
+        # Privacy & persona isolation gate (Constitution Art. 4, 5, 6, 9):
+        # never leak DM, private/isolated, NSFW, or alternate-persona statements into global self lore.
+        scope = "global"
+        if int(chat_id) > 0:
+            scope = f"chat_{int(chat_id)}"
+        else:
+            chat_row = await self.db.get_chat(int(chat_id))
+            if chat_row:
+                if (
+                    str(chat_row.get("chat_type") or "").lower() in ("private", "dm")
+                    or int(chat_row.get("allow_nsfw", 0))
+                    or str(chat_row.get("persona_id") or "slavik") != "slavik"
+                ):
+                    scope = f"chat_{int(chat_id)}"
+            if scope == "global" and self.memory_engine is not None:
+                try:
+                    pol = await self.memory_engine.get_effective_policy(int(chat_id))
+                    if str((pol.get("effective") or {}).get("federation_mode") or "") == "isolated":
+                        scope = f"chat_{int(chat_id)}"
+                except Exception:
+                    pass
+
         rows = await self.db.list_lore()
-        same = [r for r in rows if str(r.get("slug") or "").startswith("self_") and
-                re.sub(r"[^a-zа-я0-9]+", " ", str(r.get("title") or "").lower().replace("ё", "е")).strip() == topic_key]
-        slug = (str(same[0]["slug"]) if same and str(same[0]["slug"]).startswith("self_note_")
-                else "self_note_" + hashlib.sha1(topic_key.encode()).hexdigest()[:10])
+        same = [
+            r for r in rows
+            if str(r.get("slug") or "").startswith("self_note_")
+            and str(r.get("scope") or "global") == scope
+            and re.sub(r"[^a-zа-я0-9]+", " ", str(r.get("title") or "").lower().replace("ё", "е")).strip() == topic_key
+        ]
+        if same:
+            slug = str(same[0]["slug"])
+        else:
+            hash_src = topic_key if scope == "global" else f"{scope}:{topic_key}"
+            slug = "self_note_" + hashlib.sha1(hash_src.encode()).hexdigest()[:10]
         first = srcs[0]
         day = datetime.fromtimestamp(float(first.get("ts") or time.time()), TZ_LOCAL).strftime("%d.%m.%Y")
-        content = f"{it['quote']} (сам сказал {day}, #{int(first['msg_id'])})"
+        src_ref = f"чат {int(chat_id)}, #{int(first['msg_id'])}" if scope == "global" else f"#{int(first['msg_id'])}"
+        content = f"{it['quote']} (сам сказал {day}, {src_ref})"
         prev = next((r for r in rows if r.get("slug") == slug), None)
         if prev and str(prev.get("content") or "").split(" (сам сказал")[0].strip() != it["quote"].strip():
             content += " Раньше думал: " + str(prev.get("content") or "").split(" Раньше думал:")[0][:200]
-        aliases = ", ".join(dict.fromkeys([topic.lower()] + [k for k in str(it.get("keywords") or "").lower().split() if len(k) >= 3]))
-        await self.db.upsert_lore(slug, topic[:60], aliases[:200], content[:700], "", "global")
-        emit_event("self_note_saved", chat_id=chat_id, ok=True, data={"slug": slug, "topic": topic[:60], "msg_id": int(first["msg_id"])})
+        prev_aliases = [a.strip().lower() for a in str((prev or {}).get("aliases") or "").split(",") if a.strip()]
+        kw_tokens = [k for k in re.findall(r"[a-zа-яё0-9]+", str(it.get("keywords") or "").lower()) if len(k) >= 3]
+        aliases = ", ".join(dict.fromkeys([topic.lower()] + prev_aliases + kw_tokens))
+        await self.db.upsert_lore(slug, topic[:60], aliases[:240], content[:700], "", scope)
+        emit_event(
+            "self_note_saved",
+            chat_id=chat_id,
+            ok=True,
+            data={"slug": slug, "scope": scope, "topic": topic[:60], "msg_id": int(first["msg_id"])},
+        )
         return slug
 
     async def _compress_history(self, chat_id: int) -> bool:

@@ -1148,7 +1148,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         if act == "update_chat":
             allowed_chat = {
                 "enabled", "allow_spontaneous", "spontaneous_chance", "human_typos", "allow_deletion_react",
-                "allow_proactive", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
+                "allow_proactive", "dream_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
                 "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override", "voice_override",
@@ -1704,6 +1704,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             "web_research", "media_vault", "list_saved_media",
             "recall", "memory_open",
             "read_skill", "inspect_attachment", "chat_sql", "live_quote",
+            "toster_archive", "chat_info",
         }
         if not is_failed and name in _research_tools:
             self.ctx.used_research_in_turn = True

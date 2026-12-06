@@ -914,6 +914,7 @@ class LLMClient:
         tool_choice: str = "auto",
         allow_fallback: bool = True,
         allow_empty: bool = False,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         primary = model or self.settings.default_chat_model
         candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
@@ -950,6 +951,8 @@ class LLMClient:
 
             t0 = time.monotonic()
             rem_budget = max(10.0, CHAT_FALLBACK_BUDGET_SEC - (t0 - started)) if idx > 0 else 120.0
+            if timeout is not None and float(timeout) > 0:
+                rem_budget = min(rem_budget, max(1.5, float(timeout)))
             try:
                 r = await self._http.post(
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
