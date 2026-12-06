@@ -4551,9 +4551,11 @@ class SlavikUserbot:
             suppressed_reason = "duplicate_of_progress"
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
+        # An unasked turn may read the chat first (the Decision-1 protocol asks for exactly that) and then decide to stay
+        # quiet: read-only recon must not turn `[SILENT]` into a forced "summary of what I found" posted to the group.
         _is_silent_opt_out = bool(
             trigger_kind in ("context_ai", "spontaneous")
-            and not ok_tool_names
+            and ok_tool_names <= self.CONTEXT_RECON_TOOLS
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_texts_in_turn
