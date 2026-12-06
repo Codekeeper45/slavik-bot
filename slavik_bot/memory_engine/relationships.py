@@ -296,3 +296,84 @@ async def list_dream_logs(engine: Any, chat_id: Optional[int] = None, limit: int
             d["stats"] = {}
         out.append(d)
     return out
+
+
+async def backfill_relationship_events(
+    engine: Any,
+    chat_id: Optional[int] = None,
+    *,
+    max_per_chat: int = 80,
+) -> dict[str, int]:
+    """Idempotently populate `relationship_events` from existing vivid chat events/situations/memes
+    so Slavik immediately remembers shared stories and past episodes without waiting for nightly sleep."""
+    await engine.ensure_schema()
+    cap = max(5, min(200, int(max_per_chat or 80)))
+    where_chat = "AND m.scope_chat_id = ?" if chat_id is not None else "AND m.scope_chat_id != 0"
+    params: tuple[Any, ...] = (int(chat_id),) if chat_id is not None else ()
+    cur = await engine.ro_conn.execute(
+        f"""SELECT m.id, m.scope_chat_id, m.family, m.kind, m.subject_user_id, m.statement, m.salience, m.authored_at,
+                   COALESCE(
+                       NULLIF(m.subject_user_id, 0),
+                       (SELECT p.user_id FROM memory_item_people p WHERE p.item_version_id = m.id AND p.user_id > 0 LIMIT 1),
+                       (SELECT e.speaker_user_id FROM memory_evidence e WHERE e.item_version_id = m.id AND e.speaker_user_id > 0 LIMIT 1),
+                       0
+                   ) AS resolved_uid,
+                   COALESCE(
+                       (SELECT e.msg_id FROM memory_evidence e WHERE e.item_version_id = m.id AND e.msg_id > 0 ORDER BY e.id ASC LIMIT 1),
+                       0
+                   ) AS resolved_msg_id
+            FROM memory_items m
+            WHERE m.status IN ('active', 'cooling') AND m.superseded_by_id IS NULL
+              AND (
+                  m.family IN ('situation', 'culture')
+                  OR (m.family = 'atomic' AND m.kind = 'event')
+                  OR (m.family = 'experience' AND m.kind IN ('clash', 'win', 'social'))
+              )
+              {where_chat}
+            ORDER BY m.salience DESC, m.authored_at DESC
+            LIMIT 2000""",
+        params,
+    )
+    rows = [dict(r) for r in await cur.fetchall()]
+    per_chat: dict[int, int] = {}
+    scanned = 0
+    added = 0
+    deduped = 0
+    skipped = 0
+    for r in rows:
+        cid = int(r["scope_chat_id"] or 0)
+        uid = int(r["resolved_uid"] or 0)
+        if cid == 0 or uid <= 0:
+            skipped += 1
+            continue
+        if per_chat.get(cid, 0) >= cap:
+            continue
+        scanned += 1
+        fam = str(r["family"] or "")
+        knd = str(r["kind"] or "")
+        if fam == "culture" or knd == "meme":
+            ev_kind = "inside_joke"
+        elif knd == "clash":
+            ev_kind = "debate"
+        elif knd == "win":
+            ev_kind = "praise"
+        else:
+            ev_kind = "moment"
+        res = await add_relationship_event(
+            engine,
+            chat_id=cid,
+            user_id=uid,
+            kind=ev_kind,
+            summary=str(r["statement"] or "")[:220],
+            msg_id=int(r["resolved_msg_id"] or 0),
+            salience=int(r["salience"] or 6),
+            created_at=float(r["authored_at"] or time.time()),
+        )
+        if res.get("ok") and not res.get("deduped"):
+            added += 1
+            per_chat[cid] = per_chat.get(cid, 0) + 1
+        elif res.get("deduped"):
+            deduped += 1
+        else:
+            skipped += 1
+    return {"scanned": scanned, "added": added, "deduped": deduped, "skipped": skipped}

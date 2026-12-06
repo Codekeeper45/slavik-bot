@@ -47,17 +47,17 @@ log = logging.getLogger("slavik.memory3")
 _TOKEN_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}")
 _DEFAULT_POLICY: dict[str, Any] = {
     "mode": "pro",  # legacy | lite | pro | ultra
-    "l1_char_budget": 1200,
-    "l2_char_budget": 700,
-    "l3_portrait_char_budget": 550,
-    "l3_culture_char_budget": 1100,
-    "l2_index_char_budget": 1200,
-    "open_loops_char_budget": 350,
+    "l1_char_budget": 1600,
+    "l2_char_budget": 950,
+    "l3_portrait_char_budget": 2200,
+    "l3_culture_char_budget": 1200,
+    "l2_index_char_budget": 1300,
+    "open_loops_char_budget": 400,
     "alpha": 0.005,
     "system1_deadline_ms": 50,
     "snapshot_interval_hours": 6,
-    "enable_graph": False,
-    "enable_local_dense": False,
+    "enable_graph": True,
+    "enable_local_dense": True,
     # Strided 50-message dialogue sliding window (KV-cache friendly!)
     "dialogue_window_size": 50,
     "dialogue_window_stride": 16,
@@ -261,6 +261,8 @@ class MemoryEngine:
         self._own_conn: Optional[aiosqlite.Connection] = None
         self._own_ro_conn: Optional[aiosqlite.Connection] = None
         self._null_refresh_inflight: set[tuple[str, str]] = set()
+        self._dense_refresh_inflight: set[int] = set()
+        self._dense_built_at: dict[int, float] = {}
         self.local_dense = local_dense or LocalStaticDenseIndex()
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
@@ -453,7 +455,8 @@ class MemoryEngine:
         cid = int(chat_id)
         rev = self._corpus_revs.get(cid, 0) + 1
         self._corpus_revs[cid] = rev
-        self.local_dense.invalidate_chat(cid)
+        # Keep resident dense matrix for stale-while-revalidate on large chats (>=60 items);
+        # _ensure_local_dense_built compares cached rev and rebuilds immediately for small chats or async for large!
         for ck in [k for k in self._eligible_cache if k[0] == cid or cid in k[1]]:
             self._eligible_cache.pop(ck, None)
         return rev
@@ -2177,12 +2180,7 @@ class MemoryEngine:
         self._null_cache[(scope_key, lane)] = (rev_sig, now_m, max(0, int(corpus_size or 0)), maxima)
         return maxima
 
-    async def _ensure_local_dense_built(self, chat_id: int) -> None:
-        cid = int(chat_id)
-        rev = self._corpus_revs.get(cid, 0)
-        cached = self.local_dense.get_cached(cid)
-        if cached and cached[0] == rev:
-            return
+    async def _rebuild_local_dense(self, cid: int, rev: int) -> None:
         cur = await self.ro_conn.execute(
             """SELECT id, statement, associative_cues FROM memory_items
                WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
@@ -2191,6 +2189,35 @@ class MemoryEngine:
         )
         rows = [(int(r["id"]), f"{r['statement']} {r['associative_cues'] or ''}") for r in await cur.fetchall()]
         await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev, rows)
+        self._dense_built_at[cid] = time.monotonic()
+
+    async def _ensure_local_dense_built(self, chat_id: int) -> None:
+        cid = int(chat_id)
+        rev = self._corpus_revs.get(cid, 0)
+        cached = self.local_dense.get_cached(cid)
+        if cached and cached[0] == rev:
+            return
+        # Stale-while-revalidate on large live corpora (>=60 items): match null-cache cadence (>=25 writes or >=10m)
+        # so single background writes never cause GIL-bound 200ms matrix rebuilds during hot System 1 turns!
+        if cached and len(cached[1]) >= 60:
+            age_s = time.monotonic() - self._dense_built_at.get(cid, 0.0)
+            if (abs(rev - cached[0]) >= 25 or age_s >= 600.0) and cid not in self._dense_refresh_inflight:
+                self._dense_refresh_inflight.add(cid)
+                async def _bg_dense() -> None:
+                    try:
+                        await self._rebuild_local_dense(cid, self._corpus_revs.get(cid, rev))
+                    except Exception:
+                        pass
+                    finally:
+                        self._dense_refresh_inflight.discard(cid)
+                try:
+                    t_d = asyncio.get_running_loop().create_task(_bg_dense())
+                    self._bg_vec_tasks.add(t_d)
+                    t_d.add_done_callback(self._bg_vec_tasks.discard)
+                except Exception:
+                    self._dense_refresh_inflight.discard(cid)
+            return
+        await self._rebuild_local_dense(cid, rev)
 
     async def _load_eligible_items_map(
         self,
@@ -2678,10 +2705,11 @@ class MemoryEngine:
             from ..persona import format_relationship_vector
             p_lines = []
             used_p = 0
-            cap_p = max(250, int(pol.get("l3_portrait_char_budget", 550)))
-            for p in portraits_out:
+            cap_p = max(250, int(pol.get("l3_portrait_char_budget", 2200)))
+            for p_idx, p in enumerate(portraits_out):
                 uid_p = int(p["user_id"])
                 is_own = bool(owner_id and uid_p == int(owner_id))
+                is_primary = (p_idx == 0)
                 uname = f"@{p['username']}" if p.get("username") else f"id={uid_p}"
                 nm = "Owner" if is_own else (p.get("display_name") or uname)
                 fed_tag = f" [из чата «{p['source_chat_title']}»]" if p.get("is_federated") and p.get("source_chat_title") else ""
@@ -2695,15 +2723,16 @@ class MemoryEngine:
                 p_ref_tag = f" [P-{p['id']} v{int(p.get('version_num') or 1)}]" if p.get("statement") else ""
                 segs: list[str] = []
                 if p.get("statement"):
-                    segs.append(f"В твоих глазах: {str(p['statement']).strip()[:300]}")
-                if p.get("debate_style"):
+                    segs.append(f"В твоих глазах: {str(p['statement']).strip()[:(300 if is_primary else 160)]}")
+                if p.get("debate_style") and is_primary:
                     segs.append(f"Манера: {str(p['debate_style']).strip()[:120]}")
                 if p.get("dynamic_note"):
-                    segs.append(f"Динамика: {str(p['dynamic_note']).strip()[:120]}")
+                    segs.append(f"Динамика: {str(p['dynamic_note']).strip()[:(120 if is_primary else 90)]}")
                 if p.get("episodes"):
+                    ep_cap = 2 if is_primary else 1
                     ep_bits = [
                         f"{str(ep.get('summary') or '')[:80]}" + (f" (#{int(ep['msg_id'])})" if int(ep.get("msg_id") or 0) > 0 else "")
-                        for ep in list(p["episodes"])[:2]
+                        for ep in list(p["episodes"])[:ep_cap]
                         if str(ep.get("summary") or "").strip()
                     ]
                     if ep_bits:
@@ -2711,13 +2740,14 @@ class MemoryEngine:
                 if p.get("facts"):
                     f_ids = list(p.get("fact_ids") or [])
                     f_vers = list(p.get("fact_versions") or [])
+                    f_cap = 5 if is_primary else 3
                     f_chunks = []
-                    for idx_f, f_stmt in enumerate(p["facts"][:5]):
+                    for idx_f, f_stmt in enumerate(p["facts"][:f_cap]):
                         if idx_f < len(f_ids):
                             fv = f_vers[idx_f] if idx_f < len(f_vers) else 1
-                            f_chunks.append(f"[M-{f_ids[idx_f]} v{fv}] {str(f_stmt)[:110]}")
+                            f_chunks.append(f"[M-{f_ids[idx_f]} v{fv}] {str(f_stmt)[:(110 if is_primary else 85)]}")
                         else:
-                            f_chunks.append(str(f_stmt)[:110])
+                            f_chunks.append(str(f_stmt)[:(110 if is_primary else 85)])
                     segs.append("Факты: " + "; ".join(f_chunks))
                 if not segs:
                     continue
@@ -3962,3 +3992,6 @@ class MemoryEngine:
 
     async def list_dream_logs(self, chat_id: Optional[int] = None, limit: int = 10) -> list[dict[str, Any]]:
         return await _rel.list_dream_logs(self, chat_id=chat_id, limit=limit)
+
+    async def backfill_relationship_events(self, chat_id: Optional[int] = None, *, max_per_chat: int = 80) -> dict[str, int]:
+        return await _rel.backfill_relationship_events(self, chat_id=chat_id, max_per_chat=max_per_chat)

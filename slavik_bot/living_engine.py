@@ -24,10 +24,10 @@ log = logging.getLogger("slavik.living")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
 _DAILY_TOPIC_QUERIES: tuple[str, ...] = (
-    "indie PC game release OR Steam hit review",
-    "AI coding model open source LLM benchmark release",
-    "anime cinema cult series discussion OR release news",
-    "internet culture weird tech hardware software drama",
+    "weird indie game drama OR Steam surprise hit OR gaming controversy",
+    "AI model release drama OR absurd benchmark fail OR developer meme",
+    "cult anime movie series hot take OR internet pop culture weird story",
+    "funny bizarre tech news OR internet rabbit hole OR software meltdown",
 )
 
 TOXIC_EMOJIS = {"👎", "💩", "🤮", "🖕"}
@@ -215,36 +215,39 @@ class LivingEngine:
                 )
             )
             prompt = (
-                f"Собери дневной настрой и зацепки Славика (живой парень в чатах: любит честные игры, рисование, "
-                f"кино/аниме, технологии/ИИ, интернет-культуру и живые споры без снобизма и сухой академичности). "
+                f"Собери дневной настрой, живые зацепки и творческий зуд Славика (свой парень в Telegram-чатах: любит честные игры, "
+                f"рисование, кино/аниме, интернет-абсурд, технологии/ИИ, чёрный юмор, байки и живые споры — БЕЗ академической скуки, "
+                f"научпоп-лекций и канцелярита вроде «исследую, как научные идеи превращаются в технологии»). "
                 f"Сегодня: {weekday}, {day_str}. "
                 f"СТРОГО ЗАПРЕЩЕНО придумывать фейковую бытовую биографию и поломки («сломался наушник», «доел пасту», "
                 f"выдуманные адреса/родственников).{dream_block}{recent_block}{news_block}\n\n"
                 "Верни СТРОГО JSON:\n"
                 "{\n"
-                '  "vibe": "1 короткая фраза общего настроя (напр. острый аналитический / ленивый скепсис / бодрый интерес)",\n'
+                '  "vibe": "1 короткая живая фраза настроя (напр. игривый цинизм / охота поддеть чат / тянет порисовать дичь / ленивая ирония)",\n'
                 '  "blocks": [\n'
-                '    {"from_hour": 9, "to_hour": 13, "activity": "разбираю свежие релизы и ленту", "mood": "сосредоточенный"},\n'
-                '    ... (4-6 блоков, покрывая 09..01, без фейковых бытовых поломок)\n'
+                '    {"from_hour": 9, "to_hour": 13, "activity": "листаю свежие игровые/интернет-замесы и мемы", "mood": "бодрый"},\n'
+                '    ... (4-6 блоков, покрывая 09..01, живым человеческим языком без научного официоза и бытовых поломок)\n'
                 "  ],\n"
-                '  "topics": ["2-3 конкретные реальные темы/факта дня с цепким углом (до 160 симв каждая)"],\n'
+                '  "topics": ["2-3 конкретные цепкие темы/факта дня с ироничным или неожиданным углом (до 160 симв каждая)"],\n'
                 '  "events": ["те же 2-3 коротких заголовка тем дня (до 100 симв каждый)"],\n'
-                '  "wants": ["2 коротких интеллектуальных интереса на сегодня"]\n'
+                '  "creative_itch": "1 конкретный спонтанный творческий порыв на сегодня (напр. при удачном разгоне нарисовать карикатуру на спор / подловить хвастуна цифрами чата / вбросить абсурдный опрос)",\n'
+                '  "wants": ["2 коротких живых желания на сегодня (поспорить, порисовать, рассказать байку, подколоть)"]\n'
                 "}"
             )
             dl: dict[str, Any] = {
                 "date": day_str,
                 "weekday": weekday,
-                "vibe": "спокойный аналитический тонус",
+                "vibe": "игривый скепсис и охота на годный разговор",
                 "blocks": [
-                    {"from_hour": 9, "to_hour": 13, "activity": "листаю свежие новости и разборы по ИИ и играм", "mood": "спокойный"},
-                    {"from_hour": 13, "to_hour": 18, "activity": "копаюсь в технических задачах и интересных статьях", "mood": "бодрый"},
-                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний разбор фильмов, игр и чатовых споров", "mood": "расслабленный"},
-                    {"from_hour": 23, "to_hour": 24, "activity": "поздний вечер, отвечаю короче и суше", "mood": "сонный"},
+                    {"from_hour": 9, "to_hour": 13, "activity": "разбираю свежие замесы по играм, ИИ и сети", "mood": "бодрый"},
+                    {"from_hour": 13, "to_hour": 18, "activity": "ловлю смешные детали в чатах и кручу идеи для артов", "mood": "азартный"},
+                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний трёп, байки, споры про кино и игры", "mood": "живой"},
+                    {"from_hour": 23, "to_hour": 24, "activity": "поздний вечер — короче, честнее и чуть злее в шутках", "mood": "ночной"},
                 ],
                 "topics": list(real_news[:3]) if real_news else [],
-                "events": [t[:100] for t in real_news[:3]] if real_news else ["свежий срез по ИИ и играм"],
-                "wants": ["найти годный спор по сути", "разобрать свежие техно-релизы"],
+                "events": [t[:100] for t in real_news[:3]] if real_news else ["свежий замес по играм и ИИ"],
+                "creative_itch": "если кто-то начнёт хвастаться или спорить впустую — подловить цифрами из истории чата или влепить меткий стикер/карикатуру",
+                "wants": ["поймать годный спор или байку", "кинуть в чат что-то неожиданное"],
                 "yesterday_echo": dream_note[:220] if dream_note else "",
             }
             generated_ok = False
@@ -289,6 +292,7 @@ class LivingEngine:
                             "blocks": clean_blocks,
                             "topics": raw_topics,
                             "events": raw_events,
+                            "creative_itch": str(parsed.get("creative_itch") or dl["creative_itch"])[:200],
                             "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
                             "yesterday_echo": dream_note[:220] if dream_note else "",
                         }
@@ -333,6 +337,8 @@ class LivingEngine:
             lines.append("- Поздняя ночь: отвечаешь короче и суше обычного.")
         if dl.get("yesterday_echo"):
             lines.append(f"- Послевкусие вчерашнего дня: {str(dl['yesterday_echo'])[:220]}")
+        if dl.get("creative_itch"):
+            lines.append(f"- Творческий зуд дня (можешь провернуть по настроению): {str(dl['creative_itch'])[:200]}")
         topics = [str(x).strip() for x in (dl.get("topics") or dl.get("events") or []) if str(x).strip()][:3]
         if topics:
             lines.append("- Интересные темы/факты, которые сегодня зацепили тебя (можешь органично вкинуть одну, если в тему): " + " | ".join(topics))

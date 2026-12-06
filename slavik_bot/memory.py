@@ -22,9 +22,9 @@ _SYS_COMPRESS_HISTORY = (
     "1) Сожми историю Telegram-чата в компактную фактическую выжимку на русском (поле \"summary\", до 1200 символов).\n"
     "Сохрани: главные темы, локальные шутки/мемы, кто с кем спорил или что делал, важные события.\n"
     "2) Из НОВЫХ СООБЩЕНИЙ выдели 0–5 самых ярких долгоживущих записей для Дворца Памяти (поле \"palace\"):\n"
-    "   - hall=\"memes\": локальные мемы, крылатые фразы, прозвища, смешные цитаты участников чата;\n"
+    "   - hall=\"memes\": локальные мемы, крылатые фразы, прозвища, смешные дословные цитаты участников чата;\n"
     "   - hall=\"open_loops\": незакрытые обещания, дедлайны и планы («завтра доделаю», «потом скину», «скоро релиз»);\n"
-    "   - hall=\"events\": яркие стычки, споры (кто кого уделал), пари, неожиданные признания, итоги игр;\n"
+    "   - hall=\"events\": яркие стычки, споры (кто кого уделал), смешные истории/байки/фейлы чата, пари, неожиданные признания, итоги игр — сохраняй ЖИВУЮ ФАКТУРУ и соль истории (кто что ляпнул и чем кончилось), а не сухое «участники обсудили X»;\n"
     "   - hall=\"facts\": устойчивые факты о чате, проектах, фандомах;\n"
     "   - hall=\"preferences\": явные правила/вкусы чата.\n"
     "   - hall=\"self\": что ты сам (строки «Славик (ты)», и только они) сказал О СЕБЕ: новое мнение, вкус, позицию в споре, "
@@ -903,6 +903,23 @@ class MemoryManager:
                                     new_culture += 1
                                 elif kind == "open_loop":
                                     new_open_loops += 1
+                                if hall in ("events", "memes") and sal >= 7 and hasattr(self.memory_engine, "add_relationship_event"):
+                                    rel_uids = list(dict.fromkeys(
+                                        u for u in ([src_prov["speaker_user_id"]] + list(src_prov["people"])) if int(u or 0) > 0
+                                    ))[:2]
+                                    for ruid in rel_uids:
+                                        try:
+                                            await self.memory_engine.add_relationship_event(
+                                                chat_id=chat_id,
+                                                user_id=int(ruid),
+                                                kind=("inside_joke" if hall == "memes" else "moment"),
+                                                summary=it["quote"][:220],
+                                                msg_id=int(src_prov["source_msg_id"] or 0),
+                                                salience=sal,
+                                                created_at=src_prov["authored_at"] or max_fold_ts,
+                                            )
+                                        except Exception:
+                                            pass
                         except Exception as pe:
                             log.debug("auto memory_item insert skipped chat=%s: %s", chat_id, pe)
                     if added_items:
@@ -1708,6 +1725,22 @@ class MemoryManager:
             "salience": sal,
             "created_at": time.time(),
         }
+
+        # Record standout shared episodes directly into relationship_events so Славик remembers stories live!
+        if int(sender_id or 0) > 0 and etype in ("clash", "win", "social", "insight") and hasattr(self.memory_engine, "add_relationship_event"):
+            try:
+                _ev_kind = "debate" if etype == "clash" else ("praise" if etype == "win" else "moment")
+                _ev_sum = situation or lesson
+                await self.memory_engine.add_relationship_event(
+                    chat_id=int(chat_id),
+                    user_id=int(sender_id),
+                    kind=_ev_kind,
+                    summary=_ev_sum[:220],
+                    msg_id=int(msg_id or 0),
+                    salience=sal,
+                )
+            except Exception:
+                pass
 
         # Optional quick relational nudge on the interlocutor's canonical portrait (strictly positive user_id & epoch-checked)
         nudge = obj.get("portrait_nudge")
