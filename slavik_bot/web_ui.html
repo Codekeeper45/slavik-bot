@@ -3681,6 +3681,7 @@ function renderChats() {
             <label class="sw-row"><span>Живые опечатки</span><input type="checkbox" role="switch" class="ax-switch" id="ctypo_${cid}" ${c.human_typos ? 'checked' : ''}></label>
             <label class="sw-row"><span>Реакция на удаления</span><input type="checkbox" role="switch" class="ax-switch" id="cdel_${cid}" ${c.allow_deletion_react ? 'checked' : ''}></label>
             <label class="sw-row"><span>Проактивные пинги</span><input type="checkbox" role="switch" class="ax-switch" id="cpro_${cid}" ${c.allow_proactive ? 'checked' : ''}></label>
+            <label class="sw-row"><span>Ночной сон (память)</span><input type="checkbox" role="switch" class="ax-switch" id="cdrm_${cid}" ${c.dream_enabled ? 'checked' : ''}></label>
             <label class="sw-row"><span>Ссылки t.me</span><input type="checkbox" role="switch" class="ax-switch" id="ctgl_${cid}" ${c.allow_tg_links !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>NSFW</span><input type="checkbox" role="switch" class="ax-switch" id="cnsfw_${cid}" ${c.allow_nsfw ? 'checked' : ''}></label>
           </div>
@@ -3955,6 +3956,7 @@ async function saveChat(id) {
       human_typos: document.getElementById('ctypo_' + id).checked ? 1 : 0,
       allow_deletion_react: document.getElementById('cdel_' + id).checked ? 1 : 0,
       allow_proactive: document.getElementById('cpro_' + id).checked ? 1 : 0,
+      dream_enabled: document.getElementById('cdrm_' + id)?.checked ? 1 : 0,
       allow_tg_links: document.getElementById('ctgl_' + id).checked ? 1 : 0,
       allow_nsfw: document.getElementById('cnsfw_' + id).checked ? 1 : 0,
       custom_note: document.getElementById('cn_' + id).value,

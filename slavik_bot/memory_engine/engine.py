@@ -37,6 +37,8 @@ from .equations import (
     select_slot_winner,
 )
 from .local_dense import LocalStaticDenseIndex
+from . import relationships as _rel
+from .relationships import compute_relationship_stage
 from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL
 from ..telemetry import emit_event
 
@@ -437,6 +439,13 @@ class MemoryEngine:
             await self.conn.execute(
                 "UPDATE memory_items SET share_scope = 'local' WHERE kind = 'open_loop' AND share_scope = 'federated'"
             )
+            # Safe idempotent migration for Phase 2 relationship stage column on portrait_details
+            cur_pd_cols = await self.conn.execute("PRAGMA table_info(portrait_details)")
+            pd_cols = {str(r["name"]) for r in await cur_pd_cols.fetchall()}
+            if "stage" not in pd_cols:
+                await self.conn.execute(
+                    "ALTER TABLE portrait_details ADD COLUMN stage TEXT NOT NULL DEFAULT ''"
+                )
             await self.conn.commit()
             self._schema_ready = True
 
@@ -1113,16 +1122,26 @@ class MemoryEngine:
                 new_r = max(-10, min(10, old_r + int(respect_delta or 0)))
                 new_t = max(-10, min(10, old_t + int(trust_delta or 0)))
                 new_f = max(0, min(10, old_f + int(friction_delta or 0)))
+                prev_stage = str(cur_p.get("stage") or "")
                 now = time.time()
                 async with self.db._write_lock:
+                    cur_ec = await self.conn.execute(
+                        "SELECT COUNT(*) AS n FROM relationship_events WHERE chat_id = ? AND user_id = ?",
+                        (cid, uid),
+                    )
+                    ev_row = await cur_ec.fetchone()
+                    ev_cnt = int((ev_row["n"] if ev_row else 0) or 0)
+                    new_stage, _ = compute_relationship_stage(
+                        new_r, new_t, new_f, ev_cnt, prev_stage=prev_stage
+                    )
                     await self.conn.execute(
-                        """INSERT INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note)
-                           VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                        """INSERT INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note, stage)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(item_version_id) DO UPDATE SET
                              display_name=excluded.display_name, username=excluded.username,
                              respect=excluded.respect, trust=excluded.trust, friction=excluded.friction,
-                             dynamic_note=excluded.dynamic_note""",
-                        (item_id, new_dn, new_un, new_r, new_t, new_f, str(cur_p.get("debate_style") or "")[:200], new_dyn),
+                             dynamic_note=excluded.dynamic_note, stage=excluded.stage""",
+                        (item_id, new_dn, new_un, new_r, new_t, new_f, str(cur_p.get("debate_style") or "")[:200], new_dyn, new_stage),
                     )
                     await self.conn.execute(
                         "UPDATE memory_items SET modified_at = ?, version_num = version_num + 1 WHERE id = ?",
@@ -1460,8 +1479,8 @@ class MemoryEngine:
                     vec_del_ids.append(mid)
                 if row["family"] == "portrait":
                     await self.conn.execute(
-                        """INSERT OR REPLACE INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note)
-                           SELECT ?, display_name, username, respect, trust, friction, debate_style, dynamic_note
+                        """INSERT OR REPLACE INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note, stage)
+                           SELECT ?, display_name, username, respect, trust, friction, debate_style, dynamic_note, stage
                            FROM portrait_details WHERE item_version_id = ?""",
                         (new_id, int(item_id)),
                     )
@@ -2539,6 +2558,44 @@ class MemoryEngine:
             key=lambda x: (0 if x["user_id"] == int(sender_id) else 1, 1 if x.get("is_federated") else 0, -x["id"]),
         )[:6]
 
+        # Phase 2: Batch-load recent relationship episodes & compute relationship stage with hysteresis
+        rel_events_by_uid: dict[int, list[dict[str, Any]]] = {}
+        rel_counts_by_uid: dict[int, int] = {}
+        if portraits_out:
+            p_uids = [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
+            if p_uids:
+                ph_re = ",".join("?" for _ in p_uids)
+                try:
+                    c_re = await self.ro_conn.execute(
+                        f"""SELECT user_id, kind, summary, msg_id, salience, created_at
+                            FROM relationship_events
+                            WHERE chat_id = ? AND user_id IN ({ph_re})
+                            ORDER BY created_at DESC LIMIT 36""",
+                        (cid, *p_uids),
+                    )
+                    for rer in await c_re.fetchall():
+                        u_re = int(rer["user_id"])
+                        rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
+                        bucket = rel_events_by_uid.setdefault(u_re, [])
+                        if len(bucket) < 3:
+                            bucket.append(dict(rer))
+                except Exception:
+                    pass
+            for p in portraits_out:
+                uid_p = int(p["user_id"])
+                is_own_p = bool(owner_id and uid_p == int(owner_id))
+                st_code, st_lbl = compute_relationship_stage(
+                    p.get("respect", 0),
+                    p.get("trust", 0),
+                    p.get("friction", 0),
+                    rel_counts_by_uid.get(uid_p, 0),
+                    prev_stage=str(p.get("stage") or ""),
+                    is_owner=is_own_p,
+                )
+                p["stage"] = st_code
+                p["stage_label"] = st_lbl
+                p["episodes"] = rel_events_by_uid.get(uid_p, [])
+
         # --- Channel 3: Open Loops / Promises (STRICTLY local to THIS chat — never spam sibling chats!) ---
         open_loops_out: list[dict[str, Any]] = []
         for iid, row in eligible_map.items():
@@ -2631,6 +2688,9 @@ class MemoryEngine:
                 rel = format_relationship_vector(
                     p.get("respect", 0), p.get("trust", 0), p.get("friction", 0), is_owner=is_own
                 )
+                st_lbl = str(p.get("stage_label") or "").strip()
+                if st_lbl and st_lbl != "почти незнакомы" and st_lbl not in rel:
+                    rel = f"{st_lbl}; {rel}" if rel else st_lbl
                 rel_part = f" [{rel}]" if rel else ""
                 p_ref_tag = f" [P-{p['id']} v{int(p.get('version_num') or 1)}]" if p.get("statement") else ""
                 segs: list[str] = []
@@ -2640,6 +2700,14 @@ class MemoryEngine:
                     segs.append(f"Манера: {str(p['debate_style']).strip()[:120]}")
                 if p.get("dynamic_note"):
                     segs.append(f"Динамика: {str(p['dynamic_note']).strip()[:120]}")
+                if p.get("episodes"):
+                    ep_bits = [
+                        f"{str(ep.get('summary') or '')[:80]}" + (f" (#{int(ep['msg_id'])})" if int(ep.get("msg_id") or 0) > 0 else "")
+                        for ep in list(p["episodes"])[:2]
+                        if str(ep.get("summary") or "").strip()
+                    ]
+                    if ep_bits:
+                        segs.append("Общая история: " + "; ".join(ep_bits))
                 if p.get("facts"):
                     f_ids = list(p.get("fact_ids") or [])
                     f_vers = list(p.get("fact_versions") or [])
@@ -3503,8 +3571,10 @@ class MemoryEngine:
 
             if all_chats:
                 await self.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
+                await self.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))
             else:
                 await self.conn.execute("DELETE FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
+                await self.conn.execute("DELETE FROM relationship_events WHERE chat_id = ? AND user_id = ?", (cid, uid))
 
             # Collect user's msg_ids & media_vault rows to purge from vec_index/vec_fts & auxiliary stores
             try:
@@ -3672,6 +3742,7 @@ class MemoryEngine:
                     "memory_items", "memory_evidence", "memory_derivations", "memory_item_people",
                     "entity_aliases", "situation_details", "portrait_details", "memory_edges",
                     "memory_snapshots", "memory_verified_uses", "memory_null_calibrations",
+                    "relationship_events", "dream_logs",
                 ):
                     await self.conn.execute(f"DELETE FROM {t_clear}")
                 await self.conn.execute("DELETE FROM memory_fts_v3")
@@ -3870,3 +3941,24 @@ class MemoryEngine:
             "size_bytes": bak_path.stat().st_size,
             "integrity_check": integrity,
         }
+
+    async def add_relationship_event(self, **kw: Any) -> dict[str, Any]:
+        return await _rel.add_relationship_event(self, **kw)
+
+    async def get_relationship_events(self, chat_id: int, user_id: int, *, limit: int = 5) -> list[dict[str, Any]]:
+        return await _rel.get_relationship_events(self, chat_id, user_id, limit=limit)
+
+    async def get_relationship_brief(self, chat_id: int, user_id: int, *, owner_id: int = 0, limit: int = 4) -> str:
+        return await _rel.get_relationship_brief(self, chat_id, user_id, owner_id=owner_id, limit=limit)
+
+    async def cool_down_item(self, *, chat_id: int, item_id: int, reason: str = "dream_cooldown") -> dict[str, Any]:
+        return await _rel.cool_down_item(self, chat_id=chat_id, item_id=item_id, reason=reason)
+
+    async def list_ripe_open_loops(self, chat_id: int, *, min_age_sec: float = 12 * 3600.0, max_age_sec: float = 7 * 86400.0, limit: int = 3) -> list[dict[str, Any]]:
+        return await _rel.list_ripe_open_loops(self, chat_id, min_age_sec=min_age_sec, max_age_sec=max_age_sec, limit=limit)
+
+    async def record_dream_log(self, **kw: Any) -> None:
+        await _rel.record_dream_log(self, **kw)
+
+    async def list_dream_logs(self, chat_id: Optional[int] = None, limit: int = 10) -> list[dict[str, Any]]:
+        return await _rel.list_dream_logs(self, chat_id=chat_id, limit=limit)

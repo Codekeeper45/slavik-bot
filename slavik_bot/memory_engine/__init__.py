@@ -16,9 +16,13 @@ from .equations import (
     rrf_rank_key,
     select_slot_winner,
 )
-from .engine import MemoryEngine, System1Result, VersionConflictError
+from .associations import AssociationEngine, AssociationResult, extract_focus_terms
+from .dream import run_chat_dream, verify_dream_output
+from .engine import MemoryEngine, System1Result, VersionConflictError, compute_relationship_stage
 
 __all__ = [
+    "AssociationEngine",
+    "AssociationResult",
     "AuthorityTier",
     "EDGE_WEIGHTS",
     "HALF_LIFE_DEFAULTS",
@@ -32,9 +36,13 @@ __all__ = [
     "bounded_max_path_beam",
     "compute_chat_overlap",
     "compute_heat",
+    "compute_relationship_stage",
     "conformal_p_value",
     "effective_half_life",
+    "extract_focus_terms",
     "next_situation_stage",
     "rrf_rank_key",
+    "run_chat_dream",
     "select_slot_winner",
+    "verify_dream_output",
 ]

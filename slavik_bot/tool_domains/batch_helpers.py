@@ -585,7 +585,7 @@ def format_art_refs_caption(
 
     _append_section("Из чата", chat_items, 6)
     _append_section("Из интернета", web_items, 6)
-    _append_section("Аватарки", avatar_items, 6)
+    _append_section("Аватарки", avatar_items, MAX_ART_PARTICIPANTS)
     _append_section("Прочее", other_items, 4)
 
     return "\n".join(lines)
@@ -632,7 +632,7 @@ def format_art_generation_meta(
     edit_lbl = " [правка существующего арта]" if gen.get("edit_mode") else ""
     raw_refs = gen.get("refs") or []
     ref_parts = [s for s in (format_art_Entry_short(x) for x in raw_refs) if s]
-    refs_s = ", ".join(ref_parts[:8]) if ref_parts else "без рефов (с нуля)"
+    refs_s = ", ".join(ref_parts[:16]) if ref_parts else "без рефов (с нуля)"
     req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:max_req]
     prm_s = re.sub(r"\s+", " ", str(gen.get("scene_prompt") or "")).strip()[:max_prompt]
     notes_s = re.sub(r"\s+", " ", str(gen.get("ref_notes") or "")).strip()[:240]
@@ -785,15 +785,8 @@ def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int =
 def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
     """One reference image with several chat members' avatars, each tile captioned with the member's name, so a group
     scene can carry more people than the generator has image slots."""
-    n = max(1, len(items))
-    cols = min(4, max(2, math.ceil(math.sqrt(n))))
-    rows = math.ceil(n / cols)
-    cap_h = 34
-    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (16, 18, 24))
-    draw = ImageDraw.Draw(sheet)
-    font = _load_bold_font(16)
-    for i, (label, raw, _mime) in enumerate(items):
-        x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
+    decoded: list[tuple[str, Image.Image]] = []
+    for label, raw, _mime in items:
         try:
             with Image.open(io.BytesIO(raw)) as im:
                 if im.mode in ("RGBA", "LA", "P"):
@@ -802,12 +795,31 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
                     rgb.paste(rgba, mask=rgba.split()[-1])
                 else:
                     rgb = im.convert("RGB")
-            rgb.thumbnail((tile - 8, tile - 8), Image.Resampling.LANCZOS)
-            sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
+                rgb.thumbnail((tile - 8, tile - 8), Image.Resampling.LANCZOS)
+                decoded.append((str(label or ""), rgb))
         except Exception:
-            pass
-        clean = re.sub(r"\s+", " ", str(label or "")).strip()[:26]
-        draw.text((x0 + 8, y0 + 8), f"{i + 1}. {clean}", fill=(255, 238, 130), font=font)
+            continue
+    if not decoded:
+        buf = io.BytesIO()
+        Image.new("RGB", (tile, tile), (16, 18, 24)).save(buf, format="JPEG", quality=90)
+        return buf.getvalue(), "image/jpeg"
+    n = len(decoded)
+    cols = min(4, max(2, math.ceil(math.sqrt(n))))
+    rows = math.ceil(n / cols)
+    cap_h = 34
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (16, 18, 24))
+    draw = ImageDraw.Draw(sheet)
+    font = _load_bold_font(15)
+    max_cap_px = tile - 14
+    for i, (label, rgb) in enumerate(decoded):
+        x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
+        sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
+        clean = re.sub(r"\s+", " ", label).strip()[:28]
+        txt = f"{i + 1}. {clean}"
+        # Trim caption so it never bleeds across into the adjacent tile
+        while len(txt) > 5 and draw.textlength(txt, font=font) > max_cap_px:
+            txt = txt[:-2].rstrip() + "…"
+        draw.text((x0 + 7, y0 + 8), txt, fill=(255, 238, 130), font=font)
     buf = io.BytesIO()
     sheet.save(buf, format="JPEG", quality=90)
     return buf.getvalue(), "image/jpeg"

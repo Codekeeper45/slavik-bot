@@ -46,7 +46,7 @@ def test_gate_event_carries_forum_topic_and_reply_target():
 
 def test_review_cases_cover_both_reviews_in_native_chats():
     cases = load_benchmark_cases(suite="review_regressions")
-    assert len(cases) == 58
+    assert len(cases) == 62
     traces = {c["origin_trace_id"] for c in cases}
     for t in (1190, 1229, 1427, 1564, 1739, 1877, 1878, 1879, 1896, 1939, 1940, 1957):
         assert t in traces, f"review failure #{t} must be replayed"

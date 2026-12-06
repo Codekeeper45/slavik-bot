@@ -1,0 +1,298 @@
+"""Phase 2 / 3 / 5 helper module for MemoryEngine:
+- Relationship timeline (`relationship_events`) + hysteresis stages (`compute_relationship_stage`)
+- Compact relationship brief for StyleCoach & prompts
+- Dream run logs (`dream_logs`), item cool-down, and ripe open_loop queries.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Optional
+
+from .equations import AuthorityTier
+
+_REL_STAGE_LABELS: dict[str, str] = {
+    "stranger": "почти незнакомы",
+    "familiar": "знакомы по чату",
+    "ally": "свой в чате",
+    "close": "близкий свой человек",
+    "rival": "достойный спарринг-партнёр",
+    "tense": "напряжённые отношения",
+}
+
+
+def _norm_stmt(s: str) -> str:
+    return re.sub(r"\W+", " ", str(s or "").lower().replace("ё", "е")).strip()
+
+
+def _near_dup(a: str, b: str) -> bool:
+    na, nb = _norm_stmt(a), _norm_stmt(b)
+    if not na or not nb:
+        return False
+    if na == nb or (len(na) >= 40 and len(nb) >= 40 and na[:40] == nb[:40]):
+        return True
+    ta = {w for w in na.split() if len(w) >= 3}
+    tb = {w for w in nb.split() if len(w) >= 3}
+    if len(ta) >= 4 and len(tb) >= 4:
+        inter, union = len(ta & tb), len(ta | tb)
+        if union > 0 and (inter / union) >= 0.72:
+            return True
+    return False
+
+
+def compute_relationship_stage(
+    respect: int = 0,
+    trust: int = 0,
+    friction: int = 0,
+    event_count: int = 0,
+    *,
+    prev_stage: str = "",
+    is_owner: bool = False,
+) -> tuple[str, str]:
+    """Phase 2 relationship stage with hysteresis so single playful jabs never flip a stage abruptly."""
+    if is_owner:
+        return ("close", "давний друг на равных")
+    r = int(respect or 0)
+    t = int(trust or 0)
+    f = int(friction or 0)
+    n = max(0, int(event_count or 0))
+    prev = str(prev_stage or "").strip().lower()
+
+    if f >= 6 or (f >= 5 and t <= -2) or (prev == "tense" and f >= 4):
+        code = "tense"
+    elif (
+        (t >= 5 and r >= 3 and f <= 2)
+        or (t >= 4 and r >= 2 and n >= 4 and f <= 2)
+        or (prev == "close" and t >= 3 and f <= 3)
+    ):
+        code = "close"
+    elif (f >= 3 and r >= 2) or (prev == "rival" and f >= 2 and r >= 1):
+        code = "rival"
+    elif ((t >= 3 or r >= 3) and f <= 3) or (prev == "ally" and (t >= 2 or r >= 2) and f <= 4):
+        code = "ally"
+    elif n >= 1 or abs(r) >= 1 or abs(t) >= 1 or f >= 1 or prev in ("familiar", "ally", "close", "rival"):
+        code = "familiar"
+    else:
+        code = "stranger"
+    return (code, _REL_STAGE_LABELS[code])
+
+
+async def add_relationship_event(
+    engine: Any,
+    *,
+    chat_id: int,
+    user_id: int,
+    kind: str,
+    summary: str,
+    msg_id: int = 0,
+    salience: int = 5,
+    created_at: Optional[float] = None,
+) -> dict[str, Any]:
+    await engine.ensure_schema()
+    cid = int(chat_id)
+    uid = int(user_id or 0)
+    clean_sum = re.sub(r"\s+", " ", str(summary or "")).strip()[:240]
+    if uid <= 0 or not clean_sum:
+        return {"ok": False, "error": "invalid_args"}
+    now = float(created_at if created_at is not None else time.time())
+    cutoff = await engine.get_erasure_cutoff(cid, uid)
+    if cutoff is not None and now <= cutoff:
+        return {"ok": False, "skipped": "erased_fence"}
+    clean_kind = str(kind or "moment").strip().lower()[:32] or "moment"
+    eff_sal = max(1, min(10, int(salience or 5)))
+    mid = max(0, int(msg_id or 0))
+    async with engine.db._write_lock:
+        cur_rec = await engine.conn.execute(
+            """SELECT id, msg_id, summary, created_at FROM relationship_events
+               WHERE chat_id = ? AND user_id = ? AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 12""",
+            (cid, uid, now - 86400.0),
+        )
+        for rr in await cur_rec.fetchall():
+            if (mid > 0 and int(rr["msg_id"] or 0) == mid) or _near_dup(str(rr["summary"] or ""), clean_sum):
+                return {"ok": True, "deduped": True, "id": int(rr["id"])}
+        cur_ins = await engine.conn.execute(
+            """INSERT INTO relationship_events(chat_id, user_id, kind, summary, msg_id, salience, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?)""",
+            (cid, uid, clean_kind, clean_sum, mid, eff_sal, now),
+        )
+        new_id = int(cur_ins.lastrowid or 0)
+        await engine.conn.execute(
+            """DELETE FROM relationship_events
+               WHERE chat_id = ? AND user_id = ? AND id NOT IN (
+                   SELECT id FROM relationship_events
+                   WHERE chat_id = ? AND user_id = ?
+                   ORDER BY salience DESC, created_at DESC LIMIT 40
+               )""",
+            (cid, uid, cid, uid),
+        )
+        await engine.conn.commit()
+    return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind}
+
+
+async def get_relationship_events(
+    engine: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    await engine.ensure_schema()
+    cid = int(chat_id)
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return []
+    cutoff = await engine.get_erasure_cutoff(cid, uid)
+    cur = await engine.ro_conn.execute(
+        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at
+           FROM relationship_events
+           WHERE chat_id = ? AND user_id = ?
+           ORDER BY created_at DESC LIMIT ?""",
+        (cid, uid, max(1, min(30, int(limit or 5)))),
+    )
+    rows = [dict(r) for r in await cur.fetchall()]
+    if cutoff is not None:
+        rows = [r for r in rows if float(r.get("created_at") or 0.0) > cutoff]
+    return rows
+
+
+async def get_relationship_brief(
+    engine: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    owner_id: int = 0,
+    limit: int = 4,
+) -> str:
+    await engine.ensure_schema()
+    cid = int(chat_id)
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return ""
+    is_own = bool(owner_id and uid == int(owner_id))
+    portrait = await engine.get_user_portrait(cid, uid)
+    events = await get_relationship_events(engine, cid, uid, limit=limit)
+    r = int((portrait or {}).get("respect") or 0)
+    t = int((portrait or {}).get("trust") or 0)
+    f = int((portrait or {}).get("friction") or 0)
+    prev_st = str((portrait or {}).get("stage") or "")
+    _, st_lbl = compute_relationship_stage(r, t, f, len(events), prev_stage=prev_st, is_owner=is_own)
+    lines: list[str] = []
+    if is_own or portrait or events:
+        lines.append(f"• Стадия: {st_lbl} (уважение {r:+d}, доверие {t:+d}, трение {f}/10)")
+    if portrait and str(portrait.get("dynamic_note") or "").strip():
+        lines.append(f"• Динамика: {str(portrait['dynamic_note']).strip()[:140]}")
+    if events:
+        ep_parts = [
+            f"{str(ev.get('summary') or '').strip()[:90]}"
+            + (f" (#{int(ev['msg_id'])})" if int(ev.get("msg_id") or 0) > 0 else "")
+            for ev in events[:limit]
+            if str(ev.get("summary") or "").strip()
+        ]
+        if ep_parts:
+            lines.append("• Общая история: " + "; ".join(ep_parts))
+    return "\n".join(lines)
+
+
+async def cool_down_item(engine: Any, *, chat_id: int, item_id: int, reason: str = "dream_cooldown") -> dict[str, Any]:
+    await engine.ensure_schema()
+    cid, iid, now = int(chat_id), int(item_id), time.time()
+    async with engine.db._write_lock:
+        cur = await engine.conn.execute(
+            "SELECT id, scope_chat_id, status, pinned, authority_tier FROM memory_items WHERE id = ?",
+            (iid,),
+        )
+        row = await cur.fetchone()
+        if not row or int(row["scope_chat_id"]) != cid:
+            return {"ok": False, "error": "not_found"}
+        if row["status"] != "active" or int(row["pinned"] or 0) or int(row["authority_tier"] or 0) >= int(AuthorityTier.ADMIN_POLICY):
+            return {"ok": False, "skipped": "protected_or_inactive"}
+        await engine.conn.execute(
+            "UPDATE memory_items SET status = 'cooling', modified_at = ? WHERE id = ?",
+            (now, iid),
+        )
+        await engine.conn.commit()
+    engine._bump_corpus_rev(cid)
+    return {"ok": True, "id": iid, "status": "cooling", "reason": reason}
+
+
+async def list_ripe_open_loops(
+    engine: Any,
+    chat_id: int,
+    *,
+    min_age_sec: float = 12 * 3600.0,
+    max_age_sec: float = 7 * 86400.0,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    await engine.ensure_schema()
+    now = time.time()
+    cur = await engine.ro_conn.execute(
+        """SELECT id, statement, subject_user_id, salience, authored_at, version_num
+           FROM memory_items
+           WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active'
+             AND superseded_by_id IS NULL AND authored_at BETWEEN ? AND ?
+           ORDER BY salience DESC, authored_at DESC LIMIT ?""",
+        (int(chat_id), now - float(max_age_sec), now - float(min_age_sec), max(1, min(10, int(limit or 3)))),
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def record_dream_log(
+    engine: Any,
+    *,
+    chat_id: int,
+    dream_date: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cost_usd: float,
+    summary_md: str,
+    stats: dict[str, Any],
+) -> None:
+    await engine.ensure_schema()
+    async with engine.db._write_lock:
+        await engine.conn.execute(
+            """INSERT INTO dream_logs(chat_id, dream_date, model, input_tokens, output_tokens, cost_usd, summary_md, stats_json, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(chat_id, dream_date) DO UPDATE SET
+                 model=excluded.model, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                 cost_usd=excluded.cost_usd, summary_md=excluded.summary_md,
+                 stats_json=excluded.stats_json, created_at=excluded.created_at""",
+            (
+                int(chat_id),
+                str(dream_date)[:16],
+                str(model or "")[:80],
+                int(input_tokens or 0),
+                int(output_tokens or 0),
+                float(cost_usd or 0.0),
+                str(summary_md or "")[:8000],
+                json.dumps(stats or {}, ensure_ascii=False),
+                time.time(),
+            ),
+        )
+        await engine.conn.commit()
+
+
+async def list_dream_logs(engine: Any, chat_id: Optional[int] = None, limit: int = 10) -> list[dict[str, Any]]:
+    await engine.ensure_schema()
+    lim = max(1, min(50, int(limit or 10)))
+    if chat_id is not None:
+        cur = await engine.ro_conn.execute(
+            "SELECT * FROM dream_logs WHERE chat_id = ? ORDER BY dream_date DESC LIMIT ?",
+            (int(chat_id), lim),
+        )
+    else:
+        cur = await engine.ro_conn.execute(
+            "SELECT * FROM dream_logs ORDER BY created_at DESC LIMIT ?",
+            (lim,),
+        )
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        try:
+            d["stats"] = json.loads(d.get("stats_json") or "{}")
+        except Exception:
+            d["stats"] = {}
+        out.append(d)
+    return out
