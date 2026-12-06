@@ -340,7 +340,11 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
 
         # Prompt Master MUST receive BOTH actual visual descriptions of attached refs AND ref_notes!
         assert pm_calls
-        pm_user = pm_calls[0][1]["content"]
+        pm_content = pm_calls[0][1]["content"]
+        # Prompt Master now sees the ref pixels too: content is [text, label, image, label, image...]
+        assert isinstance(pm_content, list)
+        assert sum(1 for c in pm_content if c.get("type") == "image_url") == 2
+        pm_user = "\n".join(c.get("text", "") for c in pm_content if c.get("type") == "text")
         assert "ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ" in pm_user
         assert "форме почтальона" in pm_user
         assert "УКАЗАНИЯ ПО РЕФЕРЕНСАМ" in pm_user
