@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:84a6be69860560342efb52074934d0767169ba3c2430bb17c50241ec2c150ce2",
+  "pageVersion": "sha256:643082fd85d4c97fae6b7478051886600a9fcce98fb80ae2741f522bc3805a37",
   "claims": [
     {
       "id": "claim_e86a91e2be32414caf3d6afe4bcd00e7",
@@ -82,7 +82,7 @@
     },
     {
       "id": "claim_8b932f0383cc4624a2525232cfb854c2",
-      "statement": "persona.py defines six DEFAULT_PERSONAS presets bound to Fish Audio voices, SLAVIK_SELF_CORE (<1,400 chars with anime-girl avatar canon), build_static_system_prompt (<=18,500 chars for both SFW and NSFW with 12 stickers), and build_dynamic_context_block (with include_self_core toggle, separated community/self lore, and associations_block).",
+      "statement": "persona.py defines six DEFAULT_PERSONAS presets bound to Fish Audio voices, SLAVIK_SELF_CORE (<1,400 chars with anime-girl avatar canon), build_static_system_prompt (<=18,500 chars for both SFW and NSFW), and build_dynamic_context_block with anti-spoiler ChatGameManager.format_group_context_summary and private Storyteller active_game_dm_brief.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/persona.py#L180-L186",
@@ -90,15 +90,15 @@
         },
         {
           "resource": "repo://slavik_bot/persona.py#L290-L340",
-          "version": "repo-lines-v1:sha256:96ed272b4b94478e556e52e040ae133dcb787ab0d4de70bfdc89fc25602e9d58:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY3MTljYWNhN2JiOGNlOWMzYmEzMzdjOTJmN2FiOTNiMmJiYmY3NzcwYTYyNzc2ZDdjZWNjZWZjMzFlZTM0ZWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkNzQ1ZmEwOGFlZmQ5NWIxMDAyNTRhZjYxYTQ3MjZhNjI1MmNlYzk1OWRlNzVhM2JjOTM0YjgyOGRlYzY3ZGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU2ZmNlYWFiOWMwMzhjYjMyOGI3YjI4ZWZiMmU0YmQ5YzZiZDVhMjUzZjU4OGQ1NjFhMjQ1ZGEzMjI0OWE1N2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUxMjY1OTJjMjFjYjYyNzA0ZDNkMTYwZWI5M2NjYTNlZGUxZjNkYmM3NTRkYzFjZWZiYjUzZDkzMmVlOGQxOTcifQ"
+          "version": "repo-lines-v1:sha256:96ed272b4b94478e556e52e040ae133dcb787ab0d4de70bfdc89fc25602e9d58:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY3MTljYWNhN2JiOGNlOWMzYmEzMzdjOTJmN2FiOTNiMmJiYmY3NzcwYTYyNzc2ZDdjZWNjZWZjMzFlZTM0ZWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkNzQ1ZmEwOGFlZmQ5NWIxMDAyNTRhZjYxYTQ3MjZhNjI1MmNlYzk1OWRlNzVhM2JjOTM0YjgyOGRlYzY3ZGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIxNzc5ZTFlNjYzMmM3ZDBlNTQ0ZjAyYTE4OTQ2ZDY2NDVhNjNiZTQ4OGM1NThiZGE3NTAzODVhYmZjYmE0NzIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUxMjY1OTJjMjFjYjYyNzA0ZDNkMTYwZWI5M2NjYTNlZGUxZjNkYmM3NTRkYzFjZWZiYjUzZDkzMmVlOGQxOTcifQ"
         },
         {
-          "resource": "repo://slavik_bot/persona.py#L388-L510",
-          "version": "repo-lines-v1:sha256:5ff9374f2037a5fb75a2da88302081c3c43dc796f27fd857f7fc633832764dfb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwYTM4ZTBjYzQ2Y2E0MGUyMGE5Nzg0MzNhYmMwMmIwYmI4NTgyZWU2YTI5N2I4OWZhZjk1ZTVkZDJjY2RhMjZlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4YmNkMzFmZmJkNmFiY2U4ZjZhMzRkOTFiNWNkNWUwNTE0NDJhODIxY2M0NzRjOTJhMzhmZmQyZjk4ZTdiZDFmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI5OWQ0OWJjYjQ5MTBjNmNjZWQ1Njc3OTEzZGMxZTI4Mjg1ZjAwYWNjMmZlZDA1MjYzMjRmM2FlNjNmNmNlZDUwIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJiY2E0OTVlMzFiNjgwOWYwMGMxMzFhMGFiMmI1YWE4OTg0NjYzMjIwMGUxMWIxZjQ1NjhhMDhiMWNlMmUzYzllIn0"
+          "resource": "repo://slavik_bot/persona.py#L388-L450",
+          "version": "repo-lines-v1:sha256:3b62e0bbb2e27d6dfef13d1c0141569d2a06c2e0ba10638f2dcb96c1bda31290:eyJzZWxlY3RlZExpbmVDb3VudCI6NjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhMzhlMGNjNDZjYTQwZTIwYTk3ODQzM2FiYzAyYjBiYjg1ODJlZTZhMjk3Yjg5ZmFmOTVlNWRkMmNjZGEyNmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdmYzc4OTBhZmM1NjY2NDk1NjAwZjM1YWY3MmQ2ZjY2NjEwODdkZTE1YTlkMzg4YWYyNjk0YzhjZDE2YzQwM2UiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk5ZDQ5YmNiNDkxMGM2Y2NlZDU2Nzc5MTNkYzFlMjgyODVmMDBhY2MyZmVkMDUyNjMyNGYzYWU2M2Y2Y2VkNTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE1ZGI5OTk1ZDgyNmYxMjEyMjEwYzYyZmVjZTUwZTJlYzYwMDIyODQxOTcxNTE0NGJiNzk3ZWVmZmI2OWNmMDAifQ"
         },
         {
-          "resource": "repo://slavik_bot/persona.py#L83-L160",
-          "version": "repo-lines-v1:sha256:f2ef77bf5202125e8f914205ab2e7c67c92caa45816e09306171e8795d3eb936:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5Y2E4OTFiZmY3YWMxZjdjZWFhZTQwZWYwNTEwNjZiZTllZmU0N2I0ZTQyODFlODZjMzE5YmUyYzU1ZWJjZTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMwYjEyZWI3ODY3NmQ3MDFjOWY5ZDUwNzIyZDhjYzAxMGFkZTQ5MzNmODU0MTUxZmZhNjhiMDhiN2YyODFiZmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI2MzQ3YTQxZmY0ZmIxOTM1ZjZlODFjZGNlZjZmM2NjMTYwYjVjMjY2MDQ2NDhiYjcwMWNlMGQyMGU4YmY1ZDYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY3NzRmNjBhZWQ1NDdhYWYzNjc3OGYyN2QyYzFjMzE2MjBmNjcxYjBmN2EzZWZlMGIxNTU2NzMyMmMwODE1YzEifQ"
+          "resource": "repo://slavik_bot/persona.py#L690-L720",
+          "version": "repo-lines-v1:sha256:b9ba6308eee29400374c0fe4597da3bb1bb6b5364afa79ab7cfb8fec7cc1c256:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkxZjI2YjIxMWRmNzE1NjI0NzhjZWVkNWJjZDA3MWRlOWU4Nzc0ODNkYmQ4ZTg4MmVjZGNjMDkzMmQ3MmFmMDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJlMmEzMTkyNTY2MmZjMjc3OGEwNWY2M2UzZGNhMzU1MjFjMzM3YWQ4Y2VlNjYwODI0MTZlOWFlMzIyMTRlNzAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFjZWM2NTdkYmZlYzYzYmFmNDg1NjYxN2M3ZDE1MDZjYTEzOTc3MjcxNDQ3ZWQ3ZTM1OTY2ODNkYzcyYjBlZmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhjYWJhMDI4ZWU0ZmFkMmRmN2M1Mzk4NWIzNjAyYzI0MGMzNTBhYWY4YzYwNjk5MWQ0NjRhYWEyYTYyZjkxNTYifQ"
         }
       ]
     },
@@ -119,10 +119,20 @@
           "version": "repo-lines-v1:sha256:2de1688e157f6a4c22b0cf2c1df6d448cfdb92c1b1b58964eba0b31506177f42:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiZDQ4NmUxM2MyM2FhN2UzNzllZTQ2M2QyMTY0ZDRjYTVjMjAyYzRhMTY2MDFkMDBlYzhjNGQ3MWI2NjJjMzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkyN2I3Mzk5NzdiMTMzZWI5NWQ2OTRlNGRhY2Y0MGFiMDQ4ZTFkNjU3Zjk3MjUyZjNiN2JjZDAwY2FjMTZlMzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5YmE0ODRkYjBkYTBjMTRmNWZlMDkzMmYwMGU3NGUwZjczMjA1ZTMzZTZkNDM3NTc1MTExYmUyMjg4NDJlMDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAwOWUzNDRkNDkxZWMzODIwZWYyMzU5ZDYwMDUyNGYxNmNiMTYxMGFhNmZlMmVjOGVkYzM3N2FjMTMyOTlmMDcifQ"
         }
       ]
+    },
+    {
+      "id": "claim_a6f39e9c3f954eb19f3f19773630a537",
+      "statement": "should_skip_style_coach_trivial in style_coach.py bypasses StyleCoach on 1-2 word liveness pings and literal quote-echo commands to avoid 4-6s overhead on trivial turns.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/style_coach.py#L379-L389",
+          "version": "repo-lines-v1:sha256:cef472f96c11ab363a3f806bc933b803dd55d60680ee42744519980fdb76398a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk5MjM2YzllMWE0NDkwOTMwNzQzN2JkNDA3YzI1Y2M5ZDBmYzI4OTExMWY1NjI4MjRmNWFlYWNlN2VjNWVjMGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBmOGNmNmU2MjBjMDg2ZDAzMTIyYzIxNThkMTY2ODZkMmIzYzBkZGE3YjY1ZDdkMjc4YjVkNWFlOGE2MDMxMmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFkYjI1OWEzMmNhNGY5YzhjMjIzMTU3OGUwODE4ZTAxZDk2YjZjNzdkMmU2OGNmZjhjODc5MTE5YWRkNDc0NmIifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T17:51:59.289Z"
+    "at": "2026-12-06T18:56:04.367Z"
   }
 }

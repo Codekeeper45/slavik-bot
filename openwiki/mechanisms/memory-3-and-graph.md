@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T17:51:59.289Z
+    at: 2026-12-06T18:56:04.367Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
@@ -35,7 +35,7 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
+generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -112,7 +112,7 @@ flowchart TB
 
 ### System 1: `recall_system1()` (цель `p95 ≤ 50 мс`, 0 сетевых вызовов) и RAM-кэширование
 Работает по трём независимым каналам + опциональному графу:
-1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + локальный NumPy dense (`LocalStaticDenseIndex`, **включён по умолчанию** в `_DEFAULT_POLICY` при `mode="pro"` и `ultra`, отключается в `lite`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
+1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + локальный NumPy dense (`LocalStaticDenseIndex` в `local_dense.py`: **включён по умолчанию** в `_DEFAULT_POLICY` при `mode="pro"` и `ultra`, ускорен кэшем токен-векторов `_tok_cache` до 25 000 уникальных токенов, быстрым `np.argpartition` top-k и фоновым прогревом на старте через `warm_startup_caches_for_bot`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
 2. **Канал 2 — Портреты, стадии и история отношений:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому, а также батчем подтягиваются последние эпизоды из `relationship_events` и рассчитывается стадия отношений с гистерезисом (`compute_relationship_stage`). Бюджет `l3_portrait_char_budget = 2 200` символов (полный портрет + 2 эпизода на основного собеседника и компактные карточки на остальных 4–5 участников ветки), чтобы Славик видел контекст всех людей в диалоге. Локальный портрет строго побеждает федеративный.
 3. **Канал 3 — Open Loops (незакрытые обещания/темы):** строго локальные (`scope_chat_id == cid`, до 4 штук, `open_loops_char_budget = 400`).
 4. **Граф Eq. 2 (`enable_graph=True` по умолчанию в `pro`/`ultra`, выключен в `lite`):** расширяет топ-8 допущенных фактов по активным, не подавленным админом рёбрам `memory_edges`.

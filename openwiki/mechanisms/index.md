@@ -1,5 +1,6 @@
 # Файлы
 
+- [Чат-игры, ведущий и движок «Башня» (Секты и Фиалки)](chat-games-and-clocktower.md) - Host Runtime v2 (ЛС-мост game_dm, безлимитная квота, анти-спойлер, синхронизация опросов), 5 модернизированных чат-игр и полный 30-ролевой движок Blood on the Clocktower «Секты и Фиалки».
 - [LLM-шлюз, персона, StyleCoach и голос](llm-models-and-voice.md) - Уровень 3: маршрутизация LLMClient (вкл. per-call timeout), Decision-1, Vision, STT/TTS, обновлённый 6-регистровый StyleCoach на GLM 5.3 Flash и трёхслойная сборка промптов persona.py (static_sys + стабильный SLAVIK_SELF_CORE в stable_world_block + dyn_ctx).
 - [Память 3.0, граф, отношения, ассоциации и ночной сон](memory-3-and-graph.md) - Уровень 3: Cognitive Memory 3.0 (System 1/2, Eq.1–Eq.5, граф, федерация, GDPR forget_user) и 5 фаз живой памяти персонажа: канон self_*/self_note_*, таймлайн отношений со стадиями и гистерезисом, ночной «Сон», бессознательные ассоциации с кулдауном и инициатива/обратная связь.
 - [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](observability-exams-and-ai-reviewer.md) - Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v10.3 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, KV-кэш по моделям, детектор unbatched_serial_calls, 20/20 детерминированный Экзамен, 229-кейсовый Shadow Bench со 100% покрытием 52 тулов и ИИ-Экзаменатор.

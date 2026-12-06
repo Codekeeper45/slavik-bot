@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:2101dcc0b5ba15a5e71a96b29dbe70472a2f72f7d49b0671a0a2778cf9af8a61",
+  "pageVersion": "sha256:4ab26399e20f278e013441c4aa7f2075ec59a4d7d4690ced2f1041ad3916ec4e",
   "claims": [
     {
       "id": "claim_5d523a9e3d644c95b92ef15c3b2824e2",
@@ -72,11 +72,15 @@
     },
     {
       "id": "claim_17eb48bb3add4dbcb287c248afaca2e0",
-      "statement": "Specialized tool backends provide 4 persistent SQLite chat games (danetki, spy, quiz, progressive crop_guess), YouTube/GitHub/PDF/article link digestion, keyless public Pinterest search/board RSS extraction, and Pillow+ffmpeg GIF/WEBM Telegram video stickers (<=512px, <=2.95s, <=256KB).",
+      "statement": "Specialized tool backends provide 6 persistent SQLite chat games (clocktower Sects & Violets 30-role Grimoire engine, spy with DM role delivery & polls, danetki with clue board, quiz with podium, smart-crop crop_guess, custom_show with DM card dealer), YouTube/GitHub/PDF/article link digestion, keyless public Pinterest search/board extraction, and Pillow+ffmpeg GIF/WEBM Telegram video stickers.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/games.py#L52-L90",
-          "version": "repo-lines-v1:sha256:e7e8ac751116665d809b71c2936d56e26f2b63c843a5b3489f3e2bfb3b882167:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhNWYzMjJhY2JiMzkzYTU1MjlhNjcxMjc1ZmE3MTMwYzc5ZDkwODNmYTlhMmMyN2QwN2RkMGRmMTY1ZmU4YjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQzZDE3MWRlNzU0MzFhMDIxYTBkOTRmYTc2ZmFiZjBkNzEzOWM4OThjMWEwYjQ0YjQzY2E2MDkwM2ZhMWI4NDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFiZWZkNTBmNzdjZWUyMDFhMDc3NWQzZTVjY2E5MWZlMWVhNjBlYjRkNTAxM2UxMjZiZTZlZTY4NTBiNDJlNzYifQ"
+          "resource": "repo://slavik_bot/clocktower/__init__.py",
+          "version": "repo-file-v1:sha256:a3bdab50f4dd1166c8f02c739a45611038e2b966b86001fb613e5ce32399c31e"
+        },
+        {
+          "resource": "repo://slavik_bot/games.py#L220-L320",
+          "version": "repo-lines-v1:sha256:eb2c66432c70babd0d15f3d53ed59a837b7cf885818418296a0f93d81dd845c8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2ZTQ0Y2UwM2MzOWE0ZDVkNDNkYjZkYTdhNWE2YjVkZWZkNDI5ODM1Mjk0ZDgxYTVjMDBmM2QyY2ViOGU3MDJiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIzZmU0ZjFjYmJkOTRjZWQwNGRkNzFiMjY0YTEwMmIyNzQ5MGEyNTAzYTkyMjgzYmI5ZTFiNGEwOGY3YTA0MDBjIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1OWNkZDk4MmQyNTU3M2M0YjFjYjg4MzhkMmUwOTllMTMzOWE1OTJmODIyNjg3YTEzOTJiYzYyZDI3ZDMwNWZkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2NTg1ZjEzMzdiNGZjMDRhMWIzMWVmNTg0NTg3NGVkOTkyZTdlMjI1MWViYjhmOGUzMWNhYjRkZTA1OWY5NzJkIn0"
         },
         {
           "resource": "repo://slavik_bot/link_digest.py#L26-L90",
@@ -185,10 +189,28 @@
           "version": "repo-lines-v1:sha256:00c7dba30a64500a6244f6ade5757162d3b4855f51a50d05b3dd279cff32e2e9:eyJzZWxlY3RlZExpbmVDb3VudCI6NTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0ZTFlNTYxYTk4MDk2MzQzMWQ5OTBmMTNiNzJiZjMzYTQ3NjE2MWU1OWQ1M2U3ZTljYzc5MzFhYWI4NmY5ZWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEwMzVhMWY4MjQ0MzQ1OTEwN2M2MjY4YmIwYmM3MWRmMmZlZTVkMWMzNTViNTJlNzhlZGVkYTgyNjlmZjI4ZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg1MGUwMDBkOWEyM2ZkMjgwYWI3NTgwYzAxZGFmNTZmY2IwMGE1ZWYxZThlNTRiNTMzNGM5NDEwYTE2YWUwODgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJkM2YxNWZjNjAwMDAxZGVlODkwMmM2YmMwNWM4NDc4MmRlMGViYzI1Yzc4MmVkMDZhNjUzOGJlZDY2YjY0MTQifQ"
         }
       ]
+    },
+    {
+      "id": "claim_3d8f3b4e5ae04cfeb1009d0f42701a62",
+      "statement": "chat_game stays within the 52-tool (<31,100 char) global schema budget; _do_send_web_album filters invalid images via album_photo_bytes and falls back to individual photo delivery if Telegram rejects an album; delete_my_message logs topic moves and cleanup reorganizations as neutral feedback instead of negative deletions.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/schemas.py#L664-L686",
+          "version": "repo-lines-v1:sha256:25b6168d2b8884085dd15fe9d5090186ea72cf4ae0dd60b83d73b6880af66e06:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2MDk1MTNiMGUyYzY3Y2JkOGJkNDkyOGIzZjZiODdkZTQ0ZTMzNTBiOGYzZWQ1NmFiYzY1YmVjMjgwYmVmOWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1MjhlM2U3MDM4ZGVjMWJjOWRiNTY3MzU2MDE1YzA0ODczNzA3NmYxY2I1MWM5MTM4YzlhMWFhMzNlZjdjY2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJmMjkwNzU3YmRhZWNhNTNjYzUwMjUyMDg1NzZkZDgxZTQ0YTQwNTQ3NjVhYTM0YWI1MWM1NGQyOTUxMDBkMDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkzNWRlMTU5OWZmMzA2ZTc1NzEzMTg3ZGMzYjVhY2IyZmFmMTQ4NWI4MTAzYTE4NWE0YzYxNTJiY2E0ZGQ5NDAifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/web_suite.py#L452-L495",
+          "version": "repo-lines-v1:sha256:c75d0e87c4bce8f2c3b0c76253538fd71371d01d3ef95b13423d2e246644f7e6:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2NTc2YmJiMGQyMmQ4OTQ4NzE1MGUyN2RkYjllNDYzYmE0YTQ5NzliNTdhNzgyYjMzYzEzNGZhN2Y2NmYwNTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhZjgwNmE2Y2Q3ZGM4MmNjYzAwMWJjZTQyMDNmZTMzZmMyM2EzYjNjNzI0NzI5MWY0OTdjYzJjYmRhNDhiN2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ1YzI3MDAyNTFmOTFjZDgzZjhiNDU1YTg2MjI1NjljZTczOGIzMjQ5NDJmZTAzYTE1NmYyNjAyYmJlMzk4MDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY4YTE4ZTJlNDIwYjc4ODNlYjU2NzdlNTE4ODBhZDEzOWU3MDk4YmQ2NGMwNTZjNDI5NzFiNGMwNDk4ZDk1NjMifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tools.py#L974-L1005",
+          "version": "repo-lines-v1:sha256:b129d904e57d477d4f90297544e33fc6517d946695568e148fe00d121deda8d7:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjNTMxNWY2YWE0ZWMzOGQ5Yzc4YjE5ZWVjNDlkOTlkNTY5NzUzMDMxZTQ4MjVkNTcyNzcyYTM1MjEyZTBlZGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUzY2IxNmYxYmM4ZTlkYWU5NzRhZjQ0YTZkOGY3Nzc1ZWFjZTE2MWQ1NWYxZDU4OWQzMWFjN2EyMWI1MDAxYTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVlMTkzN2ExMjA2ZjFkZWI3MGMyZmI2OTE0ZjkyMDMyMDlkZGY1YjJhN2U5ODA4YzUyM2ExYTdhMGFlMmUyZWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU5YTA1OWY5YmRmMzM0YzEyMTdhZDAxNGZiMjc5MzQ3NGIwNzc3YzA0YTdhMGI4ZjJlNWRjMDhhMmIxMjg1MGYifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T18:56:04.367Z"
   }
 }
