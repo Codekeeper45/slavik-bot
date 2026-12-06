@@ -113,6 +113,11 @@ class ToolDispatchMixin:
                     )
                 return wrap_untrusted("результат chat_sql", json.dumps(res_sql, ensure_ascii=False, default=str))
 
+            if name == "toster_archive":
+                from .toster_archive import exec_toster_archive
+                res_ta = await exec_toster_archive(c, args)
+                return wrap_untrusted("архив шоу Тостера (субтитры YouTube)", json.dumps(res_ta, ensure_ascii=False, default=str))
+
             if name == "live_quote":
                 from .primitives import exec_live_quote
                 http_c = getattr(c.llm, "_http", None) if c.llm is not None else None

@@ -1,0 +1,113 @@
+"""Toster show archive search (toster-archive service db, read-only): hybrid words + meaning, filters, chat gating."""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from slavik_bot.tool_domains import toster_archive as ta
+from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
+
+TOSTER, SVETA, OTHER = -1001000001504, -1001000001410, -1001000001598
+
+
+def _vec(i: int) -> bytes:
+    v = np.zeros(8, dtype=np.float32)
+    v[i] = 1.0
+    return v.astype("<f2").tobytes()
+
+
+def _make_db(path: Path) -> None:
+    c = sqlite3.connect(path)
+    c.executescript(
+        """
+        CREATE TABLE videos (video_id TEXT PRIMARY KEY, title TEXT, upload_date TEXT, duration_sec REAL, stage TEXT,
+            fmt TEXT, roster_json TEXT, n_utterances INTEGER);
+        CREATE TABLE utterances (id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speaker TEXT,
+            source TEXT, confidence REAL, text TEXT);
+        CREATE VIRTUAL TABLE utterances_fts USING fts5(text, speaker UNINDEXED, video_id UNINDEXED, utt_id UNINDEXED);
+        CREATE TABLE passages (id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speakers TEXT, text TEXT,
+            vec BLOB, vec_model TEXT);
+        """
+    )
+    c.executemany("INSERT INTO videos VALUES (?,?,?,?,?,?,?,?)", [
+        ("AAAAAAAAAAA", "Нейромафия: Гемини против всех", "20260301", 3600, "done", "bubbles", '["Гемини","Клод"]', 3),
+        ("BBBBBBBBBBB", "Таверна ТостерГПТ #2", "20261101", 1800, "done", "bubbles", '["Клод"]', 2),
+        ("CCCCCCCCCCC", "Новое видео", "20261205", 1200, "new", "", "[]", 0),
+    ])
+    utts = [
+        (1, "AAAAAAAAAAA", 10.0, 14.0, "Гемини", "bubble", 0.99, "Я мирный житель, клянусь своими весами"),
+        (2, "AAAAAAAAAAA", 15.0, 18.0, "Тостер", "host_no_bubble", None, "Город засыпает, просыпается мафия"),
+        (3, "AAAAAAAAAAA", 300.0, 305.0, "Клод", "bubble", 0.97, "Голосую против Гемини, она врёт"),
+        (4, "BBBBBBBBBBB", 50.0, 55.0, "Клод", "bubble", 0.98, "В таверне сегодня подают мафиозный эль"),
+        (5, "BBBBBBBBBBB", 60.0, 62.0, "Тостер", "host_no_bubble", None, "Следующий вопрос"),
+    ]
+    c.executemany("INSERT INTO utterances VALUES (?,?,?,?,?,?,?,?)", utts)
+    c.executemany("INSERT INTO utterances_fts(text, speaker, video_id, utt_id) VALUES (?,?,?,?)",
+                  [(u[7], u[4], u[1], u[0]) for u in utts])
+    c.executemany("INSERT INTO passages VALUES (?,?,?,?,?,?,?,?)", [
+        (1, "AAAAAAAAAAA", 10.0, 18.0, "Гемини,Тостер", "Гемини: Я мирный житель…\nТостер: Город засыпает…", _vec(0), "g"),
+        (2, "AAAAAAAAAAA", 300.0, 305.0, "Клод", "Клод: Голосую против Гемини, она врёт", _vec(1), "g"),
+        (3, "BBBBBBBBBBB", 50.0, 62.0, "Клод,Тостер", "Клод: В таверне сегодня подают мафиозный эль", _vec(2), "g"),
+    ])
+    c.commit()
+    c.close()
+
+
+def test_schema_is_extra_and_offered_only_in_two_chats(tmp_path):
+    assert ta.TOOL_NAME not in [t["function"]["name"] for t in TOOL_SCHEMAS]   # global list (52, size budget) unchanged
+    db = tmp_path / "toster.db"
+    st = SimpleNamespace(toster_archive_db=str(db), toster_archive_chats="-1001000001504,-1001000001410")
+    assert not ta.offered(st, TOSTER)          # no archive file yet
+    _make_db(db)
+    assert ta.offered(st, TOSTER) and ta.offered(st, SVETA) and not ta.offered(st, OTHER)
+
+
+async def test_search_words_meaning_filters_and_order(tmp_path):
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    q_vec = [0.0, 1.0] + [0.0] * 6         # "meaning" of the query points at passage 2
+
+    class _LLM:
+        async def embed_texts(self, texts):
+            return [q_vec]
+
+    ctx = SimpleNamespace(settings=SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=str(TOSTER)),
+                          chat_id=TOSTER, llm=_LLM())
+    r = await ta.exec_toster_archive(ctx, {"query": "мафией"})
+    assert r["ok"] and set(r["matched_by"]) == {"words", "meaning"}
+    vids = [x["video"] for x in r["results"]]
+    assert "Таверна ТостерГПТ #2" in vids and "Нейромафия: Гемини против всех" in vids
+    assert r["coverage"]["videos_in_archive"] == 2 and "note" in r["coverage"]
+    # speaker filter + link to the exact line
+    r = await ta.exec_toster_archive(ctx, {"query": "мирный житель", "speaker": "Гемини"})
+    top = r["results"][0]
+    assert top["line"].startswith("Гемини: Я мирный") and top["link"] == "https://youtu.be/AAAAAAAAAAA?t=8"
+    # video title words + date range
+    r = await ta.exec_toster_archive(ctx, {"query": "эль", "video": "таверна", "date_from": "2026-11"})
+    assert [x["video"] for x in r["results"]] == ["Таверна ТостерГПТ #2"]
+    r = await ta.exec_toster_archive(ctx, {"query": "эль", "date_to": "2026-06"})
+    assert all(x["date"].endswith("2026") and x["video"].startswith("Нейромафия") for x in r["results"])
+    # chronological: first time Клод appears
+    r = await ta.exec_toster_archive(ctx, {"speaker": "Клод", "order": "oldest"})
+    assert r["results"][0]["date"] == "01.03.2026" and r["results"][0]["line"].startswith("Клод: Голосую")
+
+
+async def test_videos_read_and_gating(tmp_path):
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    st = SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=f"{TOSTER},{SVETA}")
+    ctx = SimpleNamespace(settings=st, chat_id=SVETA, llm=None)
+    r = await ta.exec_toster_archive(ctx, {"action": "videos"})
+    assert [v["id"] for v in r["videos"]] == ["CCCCCCCCCCC", "BBBBBBBBBBB", "AAAAAAAAAAA"]
+    assert r["videos"][0]["in_archive"] is False
+    r = await ta.exec_toster_archive(ctx, {"action": "read", "video": "нейромафия", "t": "0:12"})
+    assert "[0:10] Гемини: Я мирный" in r["transcript"] and "[5:00] Клод" not in r["transcript"]
+    r = await ta.exec_toster_archive(ctx, {"action": "read", "video": "https://youtu.be/AAAAAAAAAAA", "t": "4:58"})
+    assert "[5:00] Клод: Голосую" in r["transcript"]
+    r = await ta.exec_toster_archive(ctx, {"query": "мафия"})            # no llm: words only, says so
+    assert r["ok"] and r["matched_by"] == ["words"]
+    denied = await ta.exec_toster_archive(SimpleNamespace(settings=st, chat_id=OTHER, llm=None), {"query": "мафия"})
+    assert denied["ok"] is False

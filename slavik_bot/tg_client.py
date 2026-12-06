@@ -4053,6 +4053,10 @@ class SlavikUserbot:
             if not _hidden_tools
             else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
+        # Chat-specific capability: the Toster show archive exists only for the Toster and Svetomafia chats
+        from .tool_domains import toster_archive as _ta
+        if _ta.offered(self.settings, chat_id):
+            turn_tools = list(turn_tools) + [_ta.TOOL_SCHEMA]
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False

@@ -38,6 +38,9 @@ class Settings:
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
+    # Archive of the Toster Script AI shows (built by the separate toster-archive service on Kubik, read-only here).
+    toster_archive_db: str = os.getenv("TOSTER_ARCHIVE_DB", "/home/slavik/projects/toster-archive/data/toster.db")
+    toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1001000001504,-1001000001410")
     fish_audio_model: str = os.getenv("FISH_AUDIO_MODEL", "s2.1-pro-free")
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
     gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
