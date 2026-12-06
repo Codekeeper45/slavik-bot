@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..media_utils import album_photo_bytes
 
 
 
@@ -410,40 +411,83 @@ class WebSuiteMixin:
                 return u, None, "", str(e)[:120]
 
         checked = list(await asyncio.gather(*(_one(u) for u in urls[:10])))
-        files: list[io.BytesIO] = []
-        ok_urls: list[str] = []
+        stills: list[tuple[str, bytes]] = []
+        gifs: list[tuple[str, bytes]] = []
         failed: list[dict[str, str]] = []
-        for idx, (u, raw, ext, err) in enumerate(checked, 1):
-            if raw:
-                bio = io.BytesIO(raw)
-                bio.name = f"web_album_{idx}.{ext or 'jpg'}"
-                files.append(bio)
-                ok_urls.append(u)
-            else:
+        for u, raw, ext, err in checked:
+            if not raw:
                 failed.append({"url": u, "error": err})
-        if not files:
+            elif ext == "gif":
+                gifs.append((u, raw))  # an animation can not sit in a photo album: it goes on its own
+            else:
+                stills.append((u, raw))
+        if not stills and not gifs:
             return {"ok": False, "error": "Ни одна картинка не прошла загрузку/фильтр безопасности.", "failed": failed}
         self._consume_media_send()
         cap = (caption or "").strip()[:900]
-        if len(files) == 1:
-            sent_id = await self.ctx.sender.send_file_safe(
-                self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
-                reply_to=self.ctx.msg_id, action="photo",
-                allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+        links = bool(self.ctx.chat.get("allow_tg_links", 1))
+
+        album = self.ctx.turn_album
+        if album is not None and not album.sealed:
+            # Arts of this turn are being drawn: found pictures join them in ONE album.
+            for n, (u, raw) in enumerate(stills):
+                async def _rec(mid: int, note: str, _u: str = u, _c: str = (cap if n == 0 else "")) -> None:
+                    await self._record_bot_media(mid, "photo", f"веб-картинка ({_u[:100]})" + (f" [{note}]" if note else ""), _c)
+                album.add_ready("web", u[:80], raw, name=f"web_{n + 1}.jpg", caption=(cap if n == 0 else ""), on_sent=_rec)
+            gif_ids = await self._send_web_gifs(gifs, cap if not stills else "")
+            return {
+                "ok": True, "queued_in_album": len(stills), "sent_msg_ids": gif_ids, "failed": failed,
+                "note": "Картинки встали в альбом этого хода и уйдут одним сообщением вместе с артами, когда те дорисуются.",
+            }
+
+        sent_ids: list[int] = []
+        if len(stills) == 1:
+            bio = io.BytesIO(stills[0][1])
+            bio.name = "web_image.jpg"
+            sid1 = await self.ctx.sender.send_file_safe(
+                self.ctx.client, self.ctx.chat_id, bio, caption=cap or None,
+                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
             )
-            sent_ids = [sent_id] if sent_id else []
-        else:
+            sent_ids = [int(sid1)] if sid1 else []
+        elif stills:
+            files: list[io.BytesIO] = []
+            for idx, (_u, raw) in enumerate(stills, 1):
+                try:
+                    norm = await asyncio.to_thread(album_photo_bytes, raw)
+                except Exception:
+                    norm = raw
+                bio = io.BytesIO(norm)
+                bio.name = f"web_album_{idx}.jpg"
+                files.append(bio)
             sent_ids = await self.ctx.sender.send_album_safe(
                 self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
-                reply_to=self.ctx.msg_id, allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+                reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=int(self.ctx.thread_id or 0),
             )
-        self.ctx.sent_media_in_turn = True
-        for sid in sent_ids:
+        self.ctx.sent_media_in_turn = bool(sent_ids) or self.ctx.sent_media_in_turn
+        n_all = len(sent_ids)
+        for pos, sid in enumerate(sent_ids):
+            if not sid:
+                continue
+            note = f" [часть альбома из {n_all} шт. (#{sent_ids[0]}–#{sent_ids[-1]}), это {pos + 1}-я]" if n_all > 1 else ""
+            u_pos = stills[pos][0] if pos < len(stills) else ""
+            await self._record_bot_media(sid, "photo", f"веб-картинка ({u_pos[:100]}){note}", cap if pos == 0 else "")
+        sent_ids += await self._send_web_gifs(gifs, cap if not stills else "")
+        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(stills) + len(gifs), "failed": failed}
+
+    async def _send_web_gifs(self, gifs: list[tuple[str, bytes]], caption: str = "") -> list[int]:
+        out: list[int] = []
+        for n, (u, raw) in enumerate(gifs):
+            bio = io.BytesIO(raw)
+            bio.name = "web_image.gif"
+            sid = await self.ctx.sender.send_file_safe(
+                self.ctx.client, self.ctx.chat_id, bio, caption=(caption if n == 0 else "") or None,
+                reply_to=self.ctx.msg_id, action="video", allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+            )
             if sid:
-                self.ctx.sent_msg_ids_in_turn.append(int(sid))
-        if sent_ids:
-            await self._record_bot_media(sent_ids[-1], "photo", f"веб-альбом ({len(ok_urls)} фото)", cap)
-        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(ok_urls), "failed": failed}
+                out.append(int(sid))
+                self.ctx.sent_media_in_turn = True
+                await self._record_bot_media(sid, "gif", f"веб-гифка ({u[:100]})", caption if n == 0 else "")
+        return out
 
     async def _do_save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
@@ -537,6 +581,13 @@ class WebSuiteMixin:
         raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{caption} {title} {tags}")
         self._consume_media_send()
         cap = (caption or "").strip()[:900]
+        album = self.ctx.turn_album
+        if album is not None and not album.sealed and ext != "gif" and not save_to_vault:
+            async def _rec(mid: int, note: str) -> None:
+                await self._record_bot_media(mid, "photo", f"веб-картинка ({url[:100]})" + (f" [{note}]" if note else ""), cap)
+            album.add_ready("web", url[:80], raw, name="web_image.jpg", caption=cap, on_sent=_rec)
+            return {"ok": True, "queued_in_album": 1, "safety": {"safe": True, "model": verdict.get("model"), "score": verdict.get("score")},
+                    "note": "Картинка встала в альбом этого хода и уйдёт вместе с артами, когда те дорисуются."}
         bio = io.BytesIO(raw)
         bio.name = f"web_image.{ext}"
         sent_id = await self.ctx.sender.send_file_safe(

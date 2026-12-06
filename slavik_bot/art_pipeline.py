@@ -1386,6 +1386,8 @@ class ArtPipeline:
         ref_notes: str = "",
         edit_mode: bool = False,
         no_refs: bool = False,
+        album: Any = None,
+        album_slot: int = -1,
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -1419,6 +1421,8 @@ class ArtPipeline:
                 ref_notes=str(ref_notes or "").strip()[:500],
                 edit_mode=bool(edit_mode),
                 no_refs=bool(no_refs),
+                album=album if not as_sticker else None,
+                album_slot=int(album_slot),
             )
         )
         self._tasks.add(task)
@@ -1478,8 +1482,11 @@ class ArtPipeline:
         ref_notes: str = "",
         edit_mode: bool = False,
         no_refs: bool = False,
+        album: Any = None,
+        album_slot: int = -1,
     ) -> None:
         job.status = "running"
+        album_note = ""
         if no_refs:
             ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths = [], [], [], []
             participant_names, include_sender_avatar = [], False
@@ -1836,20 +1843,25 @@ class ArtPipeline:
                     as_html=False,
                 )
                 job.delivered = True
-                sent_id = await self.sender.send_file_safe(
-                    client,
-                    job.chat_id,
-                    bio,
-                    caption=art_caption,
-                    reply_to=reply_to_msg_id,
-                    action="photo",
-                    allow_tg_links=art_allow_links,
-                )
+                if album is not None and album_slot >= 0:
+                    # Part of this turn's album: wait until every picture of the turn is ready, go out together.
+                    sent_id, album_note = await album.fulfil(album_slot, img_bytes, name=bio.name, caption=art_caption or "")
+                else:
+                    sent_id = await self.sender.send_file_safe(
+                        client,
+                        job.chat_id,
+                        bio,
+                        caption=art_caption,
+                        reply_to=reply_to_msg_id,
+                        action="photo",
+                        allow_tg_links=art_allow_links,
+                    )
                 refs_str = ", ".join(ref_sources[:6]) if ref_sources else "без рефов"
                 mtype_saved = "photo"
                 _notes_part = f" | директивы=«{ref_notes_clean[:200]}»" if ref_notes_clean else ""
+                _album_part = f" [{album_note}]" if album_note else ""
                 mdesc_saved = (
-                    f"Сгенерированный арт [рефы: {refs_str}]{_notes_part}: "
+                    f"Сгенерированный арт{_album_part} [рефы: {refs_str}]{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
                     + (f" | самопроверка: {job.qa_verdict[:300]}" if job.qa_verdict else "")
                 )
@@ -1967,11 +1979,18 @@ class ArtPipeline:
         except asyncio.CancelledError:
             job.status = "interrupted"
             job.finished_at = time.time()
+            if album is not None and album_slot >= 0:
+                asyncio.ensure_future(album.withdraw(album_slot))
             raise
         except Exception as e:
             job.status = "failed"
             job.error = str(e)
             job.finished_at = time.time()
+            if album is not None and album_slot >= 0:
+                try:
+                    await album.withdraw(album_slot)
+                except Exception:
+                    pass
             art_ms = int((time.monotonic() - t0) * 1000)
             log.warning("Background art job %s failed: %s", job.job_id, e)
             emit_event(

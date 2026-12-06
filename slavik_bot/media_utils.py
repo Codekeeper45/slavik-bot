@@ -471,6 +471,31 @@ async def extract_fullres_video_frame(raw_video: bytes, *, timeout: float = 15.0
     return b""
 
 
+async def unwrap_story_media(client: Any, msg: Any) -> Any:
+    """A forwarded/shared Telegram story arrives as MessageMediaStory, usually WITHOUT the story itself: fetch the
+    story by id and put its real photo/video in place, so every downloader sees ordinary media (06.12, Чатик #14871)."""
+    media = getattr(msg, "media", None)
+    if media is None or type(media).__name__ != "MessageMediaStory":
+        return msg
+    story = getattr(media, "story", None)
+    if story is None or getattr(story, "media", None) is None:
+        try:
+            from telethon.tl.functions.stories import GetStoriesByIDRequest
+
+            peer = await client.get_input_entity(media.peer)
+            res = await client(GetStoriesByIDRequest(peer=peer, id=[int(media.id)]))
+            story = next((st for st in (getattr(res, "stories", None) or []) if getattr(st, "media", None) is not None), None)
+        except Exception as e:
+            log.debug("story fetch failed: %s", e)
+            story = None
+    if story is not None and getattr(story, "media", None) is not None:
+        try:
+            msg.media = story.media
+        except Exception:
+            pass
+    return msg
+
+
 async def download_best_visual(
     client: Any,
     msg: Any,
@@ -490,6 +515,7 @@ async def download_best_visual(
     """
     if not msg:
         return b"", ""
+    msg = await unwrap_story_media(client, msg)
 
     mime, size = msg_mime_and_size(msg)
 
@@ -550,3 +576,30 @@ async def download_best_visual(
         log.debug("download_best_visual thumb fallback failed: %s", e)
 
     return b"", ""
+
+
+def album_photo_bytes(raw: bytes, max_side: int = 2560) -> bytes:
+    """Re-encode any still image as a Telegram-safe album photo: RGB JPEG, longest side <= 2560, sides ratio <= 20.
+    WEBP/PNG with alpha, CMYK, huge or odd-sized files are what made web albums fail with «media object is invalid»."""
+    with Image.open(io.BytesIO(raw)) as im:
+        im.seek(0)
+        if im.mode in ("RGBA", "LA", "P"):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            out = bg
+        else:
+            out = im.convert("RGB")
+        w, h = out.size
+        if max(w, h) > max_side:
+            k = max_side / float(max(w, h))
+            out = out.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+            w, h = out.size
+        if max(w, h) > 20 * max(1, min(w, h)):
+            side = max(w, h) // 20 + 1
+            canvas = Image.new("RGB", (max(w, side), max(h, side)), (255, 255, 255))
+            canvas.paste(out, ((canvas.width - w) // 2, (canvas.height - h) // 2))
+            out = canvas
+        buf = io.BytesIO()
+        out.save(buf, "JPEG", quality=92, optimize=True)
+        return buf.getvalue()
