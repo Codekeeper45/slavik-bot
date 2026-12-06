@@ -108,6 +108,7 @@ async def test_direct_turn_that_chooses_silence_twice_sends_no_filler(tmp_path: 
 def test_honest_refusal_and_art_echo_guard_and_verbatim_credits():
     ms = inspect.getsource(tool_domains.media_social)
     assert "Не выдумывай другую причину" in ms and "Остальные части просьбы" in ms
+    assert "реплаить на его сообщения нельзя" in ms and "Обратиться к нему можно" in ms
     dp = inspect.getsource(tool_domains.dispatch)
     assert "свои прошлые сообщения о прошлых генерациях не повторяй" in dp
     ap = inspect.getsource(art_pipeline)
