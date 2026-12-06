@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:3aa5ed88ccc2e33ff6bbd6eb2aeb2883c72f65bd12931527bb7e7d112d2e2627",
+  "pageVersion": "sha256:57947c5539d24a7e441e8a2f0a75d3e4bad3a8f155c6082336b8d9618a0eb627",
   "claims": [
     {
       "id": "claim_c9d946ab4bbd4b7694eb43c19d773c0b",
-      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI/Uvicorn Control Panel, and a 15-minute maintenance_loop (performing global chat_id=None boot/hourly benchmark snapshots, automatic >24h shadow branch GC via gc_expired_shadow_branches, history compression, and hourly DB pruning) inside one asyncio process with ordered graceful shutdown, governed by the AGENTS.md Development Constitution and scripts/build_sandbox.sh for sandbox image builds.",
+      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database (70 migrations), LLMClient, SlavikUserbot (with SandboxWarmPool and StreamMoments), FastAPI/Uvicorn Control Panel, and a 15-minute maintenance_loop (boot/hourly global snapshots, >24h shadow branch GC, history compression, hourly DB pruning) inside one asyncio process with ordered graceful shutdown, governed by the 10-article AGENTS.md Constitution and 6-rule operational reglament.",
       "evidence": [
         {
-          "resource": "repo://AGENTS.md#L18-L38",
-          "version": "repo-lines-v1:sha256:3e98d6bf5a012e164ee848a8570e9491ae4d59fdb62a5941df61a05c6f822d84:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://AGENTS.md#L18-L41",
+          "version": "repo-lines-v1:sha256:db1aac50adc641fa719ffd0287691900d012c22a43c0231d2db0d107ab1bb773:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
         },
         {
           "resource": "repo://scripts/build_sandbox.sh#L1-L37",
@@ -33,7 +33,7 @@
           "version": "repo-lines-v1:sha256:e62424d99ad594e267f434cd9f9ab41cb8d53550064e04619fdb8823267dca08:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyY2VjMzIwZDgzNTk4NTI5OTIyZGRkODA5NGUwOWQyNGY4ZmNlYjU5YzNlYTA5ZmRlNzA3MWZkYTQ3MzUxMzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIxOTYyM2U4MjY1NWNjMGI0ZTg2ZmY3ODkwYWRhNGY3NjQ3OTRiOWViYjFkZTJlNzNjN2NjZDI5NmNlMWY0ODYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoyLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ5MTY5YWZhMzUxYTA4MDBjZjVlNTU0ZmMyNGM3ZjgyYjQ4NDk2OTBhN2ViYjlhMTRhYWY5NzlhMmU2MTIzMzkifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L256-L275",
+          "resource": "repo://slavik_bot/web_panel.py#L264-L283",
           "version": "repo-lines-v1:sha256:9cce52a7c7cb4ed25119a32155448fa89c1bb665d72835e69c70d28b0762f23f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2NDI4YzNiY2FlMDYyY2NmMzlmMmU5YTBhNDAxZmRmZjUzMWQxYjAzNTk5NzlmN2ZhY2Y3NDdmOWE3Y2Q2NWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2M2ZmNTM0NWQ4NzJkNTAzMGMzODY4OTYyZGYxZGE1YjRkZWI1ZWFmZGQ2YzczZGU2NmRmYzc1NzhkZWM0NjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA3MzE5MDc1MWMwNTk4ZjgyYzJhNWU0Mzg0M2FiMDc4NTJhNTUxNWExNjkxNWE0MDM4NDJhMThmYjYyMTFmN2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNkOGFhZDUyNWQyM2EwNDViMWQ1NGQwM2IwZDk0NzA2NmNlMDBiMzA2Y2NlYTZmODgwYWEwZTFkZTA5YzBjMjcifQ"
         }
       ]
@@ -41,6 +41,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-03T14:05:23.831Z"
+    "at": "2026-12-04T08:26:56.603Z"
   }
 }
