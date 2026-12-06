@@ -759,6 +759,60 @@ def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str, *, orig_mim
         return img_bytes, _sniff_raw_mime(img_bytes, orig_mime or "image/jpeg")
 
 
+REF_IMAGE_SLOTS = 6          # images one generation call takes
+MAX_CAST_AVATARS = 12        # avatars one cast-sheet image holds
+MAX_ART_PARTICIPANTS = 12    # chat members one art can carry (past the image slots they share one cast sheet)
+
+
+def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int = REF_IMAGE_SLOTS
+                     ) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Split references over the generator's image slots: explicit refs (photos, vault, web) keep theirs first; avatars
+    that do not fit one per slot share ONE labelled cast-sheet image instead of being dropped.
+    Returns (explicit_used, avatars_single, avatars_in_sheet, dropped)."""
+    ex = list(explicit)[:cap]
+    dropped = list(explicit)[cap:]
+    avs = list(avatars)
+    free = cap - len(ex)
+    if free <= 0:
+        return ex, [], [], dropped + avs
+    if len(avs) <= free:
+        return ex, avs, [], dropped
+    singles = avs[: free - 1]
+    sheet = avs[free - 1:][:MAX_CAST_AVATARS]
+    return ex, singles, sheet, dropped + avs[free - 1 + MAX_CAST_AVATARS:]
+
+
+def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
+    """One reference image with several chat members' avatars, each tile captioned with the member's name, so a group
+    scene can carry more people than the generator has image slots."""
+    n = max(1, len(items))
+    cols = min(4, max(2, math.ceil(math.sqrt(n))))
+    rows = math.ceil(n / cols)
+    cap_h = 34
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (16, 18, 24))
+    draw = ImageDraw.Draw(sheet)
+    font = _load_bold_font(16)
+    for i, (label, raw, _mime) in enumerate(items):
+        x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.mode in ("RGBA", "LA", "P"):
+                    rgba = im.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, (16, 18, 24))
+                    rgb.paste(rgba, mask=rgba.split()[-1])
+                else:
+                    rgb = im.convert("RGB")
+            rgb.thumbnail((tile - 8, tile - 8), Image.Resampling.LANCZOS)
+            sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
+        except Exception:
+            pass
+        clean = re.sub(r"\s+", " ", str(label or "")).strip()[:26]
+        draw.text((x0 + 8, y0 + 8), f"{i + 1}. {clean}", fill=(255, 238, 130), font=font)
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=90)
+    return buf.getvalue(), "image/jpeg"
+
+
 EMOJI_MOOD_KEYWORDS: dict[str, str] = {
     "😂": "смех угар ор ржач ахах смешно",
     "🤣": "смех истерика ор вголос ржач",

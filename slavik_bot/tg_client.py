@@ -282,6 +282,8 @@ class SlavikUserbot:
         self._trigger_meta: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
         # Maps (chat_id, bot_msg_id) -> {"turn_id", "trigger_kind", "ts", "trigger_msg_id", "thread_id"}
         self._recent_bot_turns: "OrderedDict[tuple[int, int], dict[str, Any]]" = OrderedDict()
+        # (chat_id, sender_id) -> [(normalized text, msg_id, ts)] of recent direct triggers, for the repeat note
+        self._recent_trigger_texts: dict[tuple[int, int], list[tuple[str, int, float]]] = {}
         # Maps (chat_id, thread_id) -> latest autonomous ('context_ai'|'spontaneous') turn for 180s follow-up correlation
         self._latest_autonomous_by_chat: dict[tuple[int, int], dict[str, Any]] = {}
         self._last_gallery_ts: dict[int, float] = {}
@@ -317,6 +319,37 @@ class SlavikUserbot:
                 log.warning("Background task %s failed: %s: %s", t.get_name(), type(exc).__name__, exc)
 
         task.add_done_callback(_done_cb)
+
+    async def _repeat_request_note(self, chat_id: int, sender_id: int, msg_id: int, text: str) -> str:
+        """Same person sent the same text again while an earlier turn was already on it (review 06.12: four identical
+        «найди новые арты» became four turns, each redoing the work). Returns a factual note for the turn — what the
+        earlier turn already sent — and leaves the decision to Slavik. Exact text match only, no meaning filter."""
+        norm = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+        if len(norm) < 6:
+            return ""
+        now = time.time()
+        key = (int(chat_id), int(sender_id))
+        hist = [h for h in self._recent_trigger_texts.get(key, []) if now - h[2] < 900.0]
+        prev = next((h for h in reversed(hist) if h[0] == norm and h[1] != int(msg_id)), None)
+        hist.append((norm, int(msg_id), now))
+        self._recent_trigger_texts[key] = hist[-8:]
+        if prev is None:
+            return ""
+        sent = sorted(mid for (cid, mid), info in list(self._recent_bot_turns.items())
+                      if cid == int(chat_id) and int(info.get("trigger_msg_id") or 0) == prev[1])
+        briefs: list[str] = []
+        for mid in sent[:5]:
+            row = await self.db.get_message_by_id(chat_id, int(mid))
+            if row:
+                body = str(row.get("text") or "").replace("\n", " ").strip()[:90]
+                kind = f"[{row.get('media_type')}] " if row.get("media_type") else ""
+                briefs.append(f"#{mid} {kind}{body}".strip())
+        done = ("Тот ход уже отправил: " + "; ".join(briefs)) if briefs else "Тот ход в чат ничего не отправил."
+        return (
+            f"Сообщение #{msg_id} дословно повторяет #{prev[1]} того же человека ({int(now - prev[2])} с назад), "
+            f"и ты на него уже отработал отдельным ходом. {done} Не делай то же самое второй раз: сам реши, "
+            "продолжить, добавить новое или просто ответить по ситуации."
+        )
 
     def _chat_lock(self, chat_id: int) -> asyncio.Lock:
         if chat_id not in self._chat_locks:
@@ -3271,6 +3304,12 @@ class SlavikUserbot:
                             )
                 if event.is_reply and reply_to_id:
                     await self._ensure_reply_target_cached(event, chat_id, chat)
+                repeat_note = ""
+                if not is_unsolicited_trigger:
+                    try:
+                        repeat_note = await self._repeat_request_note(chat_id, sender_id, int(event.id), stored_text)
+                    except Exception as _rp_e:
+                        log.debug("repeat note skipped chat=%s msg=%s: %s", chat_id, event.id, _rp_e)
 
                 await self._generate_and_send_reply(
                     chat=chat,
@@ -3289,6 +3328,7 @@ class SlavikUserbot:
                     decision_score=decision_score,
                     decision_log_id=decision_log_id,
                     trigger_reason=trigger_reason,
+                    repeat_note=repeat_note,
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -3391,6 +3431,7 @@ class SlavikUserbot:
         decision_score: Optional[float] = None,
         decision_log_id: Optional[int] = None,
         trigger_reason: str = "",
+        repeat_note: str = "",
     ) -> None:
         turn_id = uuid.uuid4().hex[:10]
         _pre_t0 = time.monotonic()
@@ -3766,6 +3807,8 @@ class SlavikUserbot:
         except Exception:
             pass
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
+        if repeat_note:
+            skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
         clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
         stable_world_block = ""
         s1_res = None
