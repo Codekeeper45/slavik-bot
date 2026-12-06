@@ -91,7 +91,7 @@ from .style_coach import (
     generate_style_coach_hint,
 )
 from .media_gate import MediaEgressGate, compute_dhash
-from .memory import MemoryManager, build_multiturn_messages, format_history_lines, name_match_score, normalize_owner_name
+from .memory import MemoryManager, build_multiturn_messages, format_history_lines, mark_other_topic_rows, name_match_score, normalize_owner_name
 from .memory_engine import MemoryEngine
 from .prompt_assembler import _safe_display_name, assemble_chat_messages
 from .ref_engine import RefEngine
@@ -3381,6 +3381,9 @@ class SlavikUserbot:
             recent = await self.db.get_recent_messages(chat_id, limit=66, thread_id=(thread_id or None))
             if thread_id and len(recent) < 10:
                 recent = await self.db.get_recent_messages(chat_id, limit=66)
+        # A quiet forum topic borrows the whole chat as context: mark what was said in OTHER topics, so Slavik never
+        # takes art he sent to another topic for something «выше» in this one (06.12, #26842).
+        recent = mark_other_topic_rows(recent, thread_id)
         summary_row = await self.db.get_summary(chat_id)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         # Focused dossier selection: current sender + reply target + up to 5 active recent participants + mentioned users
@@ -4462,6 +4465,10 @@ class SlavikUserbot:
             err_txt = str(e)[:300]
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
+
+        if tctx.turn_album is not None:
+            # Turn is over: no more pictures will join, the album leaves as soon as its arts are ready.
+            self._spawn_bg(tctx.turn_album.seal())
 
         final_text = self._clean_final_text(final_text)
         from .tool_domains.batch_helpers import extract_inline_reactions

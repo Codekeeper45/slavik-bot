@@ -6,6 +6,7 @@ while exercising the FULL real `SlavikUserbot._generate_and_send_reply()` + `Too
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -694,6 +695,9 @@ class ShadowArtPipeline(ArtPipeline):
     def spawn_background_art(self, **kwargs) -> ArtJob:
         if self.media_mode == "real":
             return super().spawn_background_art(**kwargs)
+        alb, slot = kwargs.get("album"), int(kwargs.get("album_slot", -1) or -1)
+        if alb is not None and slot >= 0:
+            asyncio.ensure_future(alb.withdraw(slot))  # mock art never renders: do not hold the turn album
         jid = f"mock_art_{uuid.uuid4().hex[:8]}"
         raw_req = str(kwargs.get("raw_request") or kwargs.get("direct_prompt") or "")
         job = ArtJob(

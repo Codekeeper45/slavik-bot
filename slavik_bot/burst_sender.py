@@ -1068,10 +1068,26 @@ class AntiBanSender:
         reply_to: Optional[int] = None,
         allow_tg_links: bool = True,
         thread_id: int = 0,
+        captions: Optional[list[str]] = None,
     ) -> list[int]:
-        """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
+        """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption.
+        `captions` gives every item its own caption (mixed albums of generated arts and found images)."""
         cap_pm: Optional[str] = None
-        if caption:
+        if captions is not None:
+            rendered: list[str] = []
+            for c_one in list(captions)[: len(file_objs)]:
+                c_one = re.sub(r"\s*\|\|\s*", "\n", str(c_one or "")).strip()
+                if len(c_one) > 1024:
+                    c_one = c_one[:1020] + "…"
+                if c_one:
+                    c_html, pm_one = render_telegram_html(c_one, allow_tg_links=allow_tg_links)
+                    cap_pm = cap_pm or pm_one
+                    rendered.append(c_html)
+                else:
+                    rendered.append("")
+            rendered += [""] * (len(file_objs) - len(rendered))
+            caption = rendered  # type: ignore[assignment]
+        elif caption:
             if "||" in caption:
                 _segs = re.split(r"(```.*?```|`[^`\n]+`)", caption, flags=re.S)
                 caption = "".join(

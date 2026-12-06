@@ -304,17 +304,19 @@ class ToolDispatchMixin:
             if name == "generate_art":
                 if not c.chat.get("allow_art", 1):
                     return "Генерация картинок отключена в этом чате."
-                if c.art_jobs_spawned_in_turn >= 1:
+                from ..album_batch import MAX_ART_JOBS_PER_TURN
+                if c.art_jobs_spawned_in_turn >= MAX_ART_JOBS_PER_TURN:
                     return (
-                        "В этом ходе генерация арта уже запущена (лимит: 1 арт за ход, чтобы не спамить чат). "
-                        "Для комикса или серии собирай все панели на ОДНОЙ странице в одном вызове generate_art."
+                        f"В этом ходе уже запущено {c.art_jobs_spawned_in_turn} генераций — это предел за ход. "
+                        "Они придут одним альбомом; остальное предложи следующим заходом."
                     )
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
                 # Anti-duplicate active background art guard (prevents spawning 3 duplicate jobs on "ну и где?")
                 active_jobs = c.art.get_active_jobs(c.chat_id)
-                if active_jobs:
+                # Jobs of THIS turn are a planned batch (several pictures in one album), not duplicates.
+                if active_jobs and c.art_jobs_spawned_in_turn == 0:
                     aj = active_jobs[-1]
                     age_s = int(aj.get("age_sec") or 0)
                     p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
@@ -349,9 +351,10 @@ class ToolDispatchMixin:
                         pass
                 eff_edit_mode = edit_mode_arg
 
-                # v4.1+: Auto-extract explicitly named chat members from user's original trigger_text + prompt
-                # (catches stretched nicks like Muuuuuuurs, Unicode fonts like 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, even if LLM forgot participant_names!)
-                if len(p_raw) < 5 and (c.trigger_text or prompt):
+                # v4.1+: Auto-extract chat members the HUMAN named in the request (stretched nicks, Unicode fonts), even if the
+                # model forgot participant_names. Only the user's words are scanned: Slavik's own scene prompt is description
+                # («чашки кофе»), and matching it pulled in «Злой Кофе Чайников» on 06.12. Whom to add himself, Slavik names.
+                if len(p_raw) < 5 and c.trigger_text:
                     try:
                         me_uid = 0
                         try:
@@ -360,7 +363,7 @@ class ToolDispatchMixin:
                         except Exception:
                             me_uid = 0
                         auto_hits = await c.art.extract_requested_participants(
-                            c.client, c.chat_id, f"{c.trigger_text} {prompt}", exclude_bot_id=me_uid
+                            c.client, c.chat_id, str(c.trigger_text), exclude_bot_id=me_uid
                         )
                         existing_low = {x.lower() for x in p_raw}
                         for _, nm_h, _ in auto_hits:
@@ -418,7 +421,19 @@ class ToolDispatchMixin:
                     refs_planned.append(f"веб-реф ({ru[:45]})")
                 as_sticker = bool(args.get("as_sticker", False))
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
+                as_sticker_req = bool(args.get("as_sticker", False))
+                album_slot = -1
+                if not as_sticker_req:
+                    if c.turn_album is None:
+                        from ..album_batch import TurnAlbum
+                        c.turn_album = TurnAlbum(
+                            sender=c.sender, client=c.client, chat_id=c.chat_id, reply_to=c.msg_id,
+                            thread_id=int(c.thread_id or 0), allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                        )
+                    album_slot = c.turn_album.reserve("art", prompt[:80])
                 job = c.art.spawn_background_art(
+                    album=c.turn_album if album_slot >= 0 else None,
+                    album_slot=album_slot,
                     client=c.client,
                     chat=c.chat,
                     chat_id=c.chat_id,
@@ -450,13 +465,18 @@ class ToolDispatchMixin:
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 mode_note = " | edit_mode=True" if eff_edit_mode else ""
                 prm_echo = f" | запрос: «{prompt[:140]}»"
+                batch_note = (
+                    f" В этом ходе это генерация №{c.art_jobs_spawned_in_turn}: все придут ОДНИМ альбомом вместе с картинками "
+                    "send_web_image этого хода."
+                    if c.art_jobs_spawned_in_turn > 1 else ""
+                )
                 if c.progress_sent_in_turn and not unresolved_names:
                     return (
-                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}. "
+                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}.{batch_note} "
                         "Промежуточный статус в чат УЖЕ отправлен — НЕ дублируй однотипное «ща рисую / минуту» (верни пустой ответ, арт придёт сам!)."
                     )
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}. "
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}.{batch_note} "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
                     "(называй ТОЛЬКО тех, кто реально в списке рефов выше!). О рефах и результате верно только написанное здесь и в art_delivered — "
                     "свои прошлые сообщения о прошлых генерациях не повторяй."
@@ -952,6 +972,7 @@ class ToolDispatchMixin:
                     args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None,
                     int(args.get("last_n") or 1),
                     str(args.get("query") or ""),
+                    move_to_topic=int(args.get("move_to_topic") or 0),
                 )
 
             if name == "check_my_quota":

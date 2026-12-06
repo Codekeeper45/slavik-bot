@@ -54,6 +54,7 @@ class ToolContext:
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
     art_jobs_spawned_in_turn: int = 0
+    turn_album: Any = None  # album_batch.TurnAlbum: all pictures of this turn go out as one album
     used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)
@@ -447,6 +448,9 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         return fp, safe_read_workspace(fp, root=allowed_root, max_bytes=max_bytes)
 
     async def _download_msg_media(self, msg, max_bytes: int = MAX_FILE_BYTES, thumb: bool = False) -> bytes:
+        from .media_utils import unwrap_story_media
+
+        msg = await unwrap_story_media(self.ctx.client, msg)
         size = _msg_file_size(msg)
         if not thumb and size and size > max_bytes:
             raise ValueError(f"Медиа слишком большое ({size // 1_000_000} МБ, лимит {max_bytes // 1_000_000} МБ)")
@@ -714,11 +718,55 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 out.append(str(getattr(r, "emoticon", "") or getattr(r, "document_id", "") or "?"))
         return out
 
+    async def _copy_own_messages_to_topic(self, ids: list[int], topic_id: int) -> list[int]:
+        """Re-post own messages into another forum topic without the «forwarded» header; returns the new msg ids and
+        stores them with their old descriptions so Slavik still knows what each picture is."""
+        import random as _rnd
+
+        from telethon.tl.functions.messages import ForwardMessagesRequest
+
+        c = self.ctx
+        peer = await c.client.get_input_entity(c.chat_id)
+        res = await c.sender.run_action_safe(
+            c.chat_id,
+            lambda: c.client(ForwardMessagesRequest(
+                from_peer=peer, id=list(ids), to_peer=peer, random_id=[_rnd.randrange(-2**63, 2**63) for _ in ids],
+                top_msg_id=int(topic_id), drop_author=True,
+            )),
+            remember_own=False,
+        )
+        new_ids: list[int] = []
+        for upd in getattr(res, "updates", None) or []:
+            msg = getattr(upd, "message", None)
+            if msg is not None and getattr(msg, "id", None) and getattr(upd, "__class__", type(None)).__name__ in (
+                "UpdateNewChannelMessage", "UpdateNewMessage"
+            ):
+                new_ids.append(int(msg.id))
+        new_ids.sort()
+        me = await c.client.get_me()
+        for old_id, new_id in zip(sorted(ids), new_ids):
+            row = await c.db.get_message_by_id(c.chat_id, int(old_id)) or {}
+            try:
+                await c.db.save_message(
+                    chat_id=c.chat_id, msg_id=int(new_id), sender_id=int(getattr(me, "id", 0) or 0),
+                    sender_name=c.settings.bot_name, sender_username=str(getattr(me, "username", "") or ""),
+                    reply_to_msg_id=None, text=str(row.get("text") or ""), media_type=str(row.get("media_type") or ""),
+                    media_desc=(f"перенесено из #{old_id}; " + str(row.get("media_desc") or ""))[:900],
+                    is_bot=True, max_keep=c.settings.max_stored_msgs_per_chat, thread_id=int(topic_id),
+                )
+            except Exception:
+                pass
+            sid_i = int(new_id)
+            if sid_i not in c.sent_msg_ids_in_turn:
+                c.sent_msg_ids_in_turn.append(sid_i)
+        return new_ids
+
     async def _do_delete_my_messages(
         self,
         msg_ids: Optional[list[int]] = None,
         last_n: int = 1,
         query: str = "",
+        move_to_topic: int = 0,
     ) -> str:
         c = self.ctx
         me = await c.client.get_me()
@@ -854,6 +902,18 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 return f"Не нашёл среди своих недавних сообщений в этом чате ничего по теме «{query}»."
             return "Не получилось удалить: либо это не мои сообщения, либо они старше 15 минут / относятся к чужой ветке (такие может удалять только Owner)."
 
+        moved_note = ""
+        if int(move_to_topic or 0) > 0:
+            # Move = re-post the same messages into the target forum topic (as Slavik's own, albums stay albums),
+            # and only after that succeeded delete them here. On failure nothing is deleted.
+            try:
+                moved_ids = await self._copy_own_messages_to_topic(sorted(verified), int(move_to_topic))
+            except Exception as mv_e:
+                return f"Перенести в раздел #{int(move_to_topic)} не вышло ({str(mv_e)[:160]}), здесь ничего не удалял."
+            if not moved_ids:
+                return f"Перенести в раздел #{int(move_to_topic)} не вышло, здесь ничего не удалял."
+            moved_note = f"Перенёс {len(moved_ids)} в раздел #{int(move_to_topic)} (там #{moved_ids[0]}–#{moved_ids[-1]}). "
+
         await c.client.delete_messages(c.chat_id, verified)
         await c.db.delete_messages_by_ids(c.chat_id, verified)
         await c.db.log_audit(
@@ -898,7 +958,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                     )
                 except Exception:
                     pass
-        return f"Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
+        return f"{moved_note}Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
     async def _do_be_quieter(self, reason: str = "") -> dict[str, Any]:
         """«Вмешивайся реже» from Owner or a chat admin: only lowers Slavik's unasked activity in this chat

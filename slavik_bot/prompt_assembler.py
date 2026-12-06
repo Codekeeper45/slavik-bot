@@ -166,9 +166,17 @@ def assemble_chat_messages(
         txt = (m.get("text") or "").replace("\n", " ").strip()
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"
-        return f"[#{m['msg_id']} {dt}] {who}{re_part}:{media_part} {txt}".strip()
+        topic_part = f" [другой раздел форума #{int(m.get('thread_id') or 0)}]" if m.get("_other_topic") else ""
+        return f"[#{m['msg_id']} {dt}] {who}{topic_part}{re_part}:{media_part} {txt}".strip()
 
     def _fmt_one_bot_msg(m: dict[str, Any]) -> str:
+        body = _fmt_one_bot_body(m)
+        if body and m.get("_other_topic"):
+            # Own message from ANOTHER forum topic: not «выше» in this topic, never report it as done here.
+            return f"[#{int(m.get('msg_id') or 0)}, другой раздел форума #{int(m.get('thread_id') or 0)}] {body}"
+        return body
+
+    def _fmt_one_bot_body(m: dict[str, Any]) -> str:
         txt = (m.get("text") or "").strip()
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"

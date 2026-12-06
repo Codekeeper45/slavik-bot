@@ -112,11 +112,14 @@ async def test_1_send_file_docs_forbidden_preserves_quota_and_caches(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_2_generate_art_capped_at_one_per_turn(tmp_path: Path):
+async def test_2_generate_art_batch_per_turn_shares_one_album(tmp_path: Path):
+    """06.12: several arts per turn are a planned batch delivered as ONE album (cap 6), no longer 1 per turn."""
     spawned = []
+    albums = []
 
     def _spawn(**kw):
         spawned.append(kw["raw_request"])
+        albums.append((kw.get("album"), kw.get("album_slot")))
         return SimpleNamespace(job_id=f"job_{len(spawned)}")
 
     sender = SimpleNamespace()
@@ -130,11 +133,12 @@ async def test_2_generate_art_capped_at_one_per_turn(tmp_path: Path):
     ex = ToolExecutor(ctx)
     ex._record_bot_media = AsyncMock()
 
-    # 1st generate_art spawns job, 2nd parallel panel in same turn is blocked
-    a1 = await ex.execute("generate_art", {"prompt": "4-panel comic page of cats building a PC"})
-    a2 = await ex.execute("generate_art", {"prompt": "Panel 2 close-up of RGB motherboard"})
-    assert "job_1" in a1 and len(spawned) == 1
-    assert "1 арт за ход" in a2 and len(spawned) == 1
+    outs = [await ex.execute("generate_art", {"prompt": f"Panel {i} of cats building a PC, variant {i}"}) for i in range(1, 8)]
+    assert "job_1" in outs[0] and len(spawned) == 6
+    assert "одним альбомом" in outs[1].lower()
+    assert "предел за ход" in outs[6]
+    assert len({id(a) for a, _ in albums}) == 1 and [sl for _, sl in albums] == [0, 1, 2, 3, 4, 5]
+    assert ctx.turn_album is albums[0][0] and ctx.turn_album.art_slots() == 6
 
 
 @pytest.mark.asyncio

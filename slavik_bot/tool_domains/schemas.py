@@ -52,7 +52,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: нарисовать/отредактировать арт, мем или 1 стикер (as_sticker=true → 512x512 WebP; фон, 1/ход). "
+                "КОГДА: нарисовать/отредактировать арт, мем или стикер (as_sticker=true → 512x512 WebP). До 6 за ход: арты и send_web_image после них — один альбом. "
                 "Передавай рефы (ref_media_ids/ref_msg_ids/ref_urls/participant_names) и ref_notes; для правки ставь edit_mode=true."
             ),
             "parameters": {
@@ -310,13 +310,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения Славика (для последних N передавай только last_n=N; msg_ids — при явных #id).",
+            "description": "КОГДА: удалить СВОИ сообщения (last_n=N или msg_ids); move_to_topic — перенести в раздел.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "last_n": {"type": "integer", "default": 1},
                     "query": {"type": "string"},
+                    "move_to_topic": {"type": "integer"},
                 },
             },
         },
@@ -812,7 +813,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: отправить 1 проверенную веб-картинку (url) или сразу альбом из 2–10 картинок (urls=[...]) в чат (SFW-фильтр; save_to_vault=true сохранит в сейф).",
+            "description": "КОГДА: отправить проверенную веб-картинку (url) или альбом 2–10 (urls=[...]); save_to_vault=true — в сейф.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -862,7 +863,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: мгновенно (<1мс, БЕЗ запуска Docker!) прочитать один или несколько плейбуков из `skills/*.md` (например `chat_multi_donut_activity`, `art_and_references`, `html_canvas_mini_game`, `chat_leader_race_gif`) и/или сигнатуры SDK песочницы (`include_api_help`). Работает во всех чатах!",
+            "description": "КОГДА: сразу (без Docker) прочитать один или несколько плейбуков из `skills/*.md` (например `chat_multi_donut_activity`, `art_and_references`, `html_canvas_mini_game`, `chat_leader_race_gif`) и/или сигнатуры SDK песочницы (`include_api_help`). Работает во всех чатах!",
             "parameters": {
                 "type": "object",
                 "properties": {
