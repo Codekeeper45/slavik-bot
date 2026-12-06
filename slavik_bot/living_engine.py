@@ -31,8 +31,8 @@ _DAILY_TOPIC_QUERIES: tuple[str, ...] = (
 )
 
 TOXIC_EMOJIS = {"👎", "💩", "🤮", "🖕"}
-POSITIVE_EMOJIS = {"❤", "❤️", "🔥", "👏", "🤝", "⚡", "🤩", "💯"}
-FUNNY_EMOJIS = {"😂", "🤣", "😆", "😁", "💀"}
+POSITIVE_EMOJIS = {"❤", "❤️", "❤‍🔥", "❤️‍🔥", "🔥", "👍", "👏", "🤝", "⚡", "🤩", "💯", "😍", "🥰", "🎉", "👌", "🙌", "🫡"}
+FUNNY_EMOJIS = {"😂", "🤣", "😆", "😁", "💀", "😭"}
 
 
 class LivingEngine:

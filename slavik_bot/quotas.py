@@ -183,8 +183,24 @@ class QuotaManager:
             await self.db.add_chat_budget_used(today_str(), chat_id, delta_msg=dm)
 
     async def check_and_consume(
-        self, chat_id: int, user_id: int, kind: str = "msg", is_dm: bool = False, *, skip_cooldown: bool = False
+        self,
+        chat_id: int,
+        user_id: int,
+        kind: str = "msg",
+        is_dm: bool = False,
+        *,
+        skip_cooldown: bool = False,
+        active_game_unlimited: bool = False,
     ) -> QuotaDecision:
+        if active_game_unlimited and kind == "msg":
+            return QuotaDecision(
+                allowed=True,
+                reason="active_game_unlimited",
+                tier="game",
+                remaining_daily=99999,
+                remaining_5h=99999,
+                remaining_art=9999,
+            )
         if user_id == self.owner_id and is_dm:
             return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999)
         async with self._lock:

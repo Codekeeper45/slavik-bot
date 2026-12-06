@@ -972,6 +972,13 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             },
         )
         if hasattr(c.db, "log_chat_feedback"):
+            _trig_del_low = f"{c.trigger_text or ''} {q_clean}".lower()
+            _is_reorg_del = bool(
+                int(move_to_topic or 0) > 0
+                or any(k in _trig_del_low for k in ("перешл", "перенес", "другой раздел", "другую тему", "другую ветк", "очисти", "почисти"))
+            )
+            _del_kind = "bot_msg_moved" if int(move_to_topic or 0) > 0 else "bot_msg_deleted"
+            _del_sent = "neutral" if _is_reorg_del else "negative"
             for del_mid in verified[:5]:
                 try:
                     orig_t = (
@@ -986,10 +993,10 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                         bot_msg_id=int(del_mid),
                         actor_user_id=int(c.sender_id or 0),
                         actor_name=str(c.sender_name or ""),
-                        feedback_kind="bot_msg_deleted",
-                        sentiment="negative",
+                        feedback_kind=_del_kind,
+                        sentiment=_del_sent,
                         preview=(q_clean or f"deleted #{del_mid}")[:160],
-                        meta={"deleted_by_turn_id": c.turn_id},
+                        meta={"deleted_by_turn_id": c.turn_id, "move_to_topic": int(move_to_topic or 0)},
                     )
                 except Exception:
                     pass

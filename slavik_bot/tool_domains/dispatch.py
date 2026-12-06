@@ -1651,14 +1651,36 @@ class ToolDispatchMixin:
                 if c.games is None:
                     return "Игровой движок не инициализирован."
                 aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+                resolved_players: Optional[list[Any]] = None
+                if isinstance(args.get("players"), list) and args["players"]:
+                    resolved_players = []
+                    for raw_p in args["players"][:20]:
+                        if isinstance(raw_p, dict):
+                            resolved_players.append(raw_p)
+                            continue
+                        p_str = str(raw_p).strip()
+                        if not p_str:
+                            continue
+                        try:
+                            p_uid, p_name, p_un = await self._resolve_user(p_str)
+                            if p_uid:
+                                resolved_players.append({"uid": p_uid, "name": p_name or p_str, "username": p_un or ""})
+                            else:
+                                resolved_players.append(p_str)
+                        except Exception:
+                            resolved_players.append(p_str)
+                g_data = args.get("data") if isinstance(args.get("data"), dict) else {}
                 res = await c.games.start_game(
                     c.chat_id,
                     str(args.get("game_type") or "quiz"),
                     starter_id=c.sender_id,
                     starter_name=c.sender_name,
+                    starter_username=c.sender_username,
                     topic=str(args.get("topic") or ""),
-                    players=args.get("players") if isinstance(args.get("players"), list) else None,
+                    players=resolved_players,
                     aux_model=aux_mdl,
+                    chat_title=str(c.chat.get("title") or ""),
+                    night_timeout_sec=int(g_data.get("night_timeout_sec") or 180),
                 )
                 if not res.get("ok"):
                     return str(res.get("message") or "Не удалось запустить игру.")
@@ -1675,31 +1697,62 @@ class ToolDispatchMixin:
                 if c.games is None:
                     return "Игровой движок не инициализирован."
                 act = str(args.get("action") or "").strip().lower()
-                uid_a, uname_a = c.sender_id, c.sender_name
+                g_data = args.get("data") if isinstance(args.get("data"), dict) else {}
+                # Cross-chat DM bridge: if Slavik calls chat_game from a player's DM, target their active group game!
+                target_cid = int(g_data.get("chat_id") or c.chat_id)
+                if c.is_dm and target_cid == c.chat_id:
+                    dm_g = await c.games.get_active_game_for_player(c.sender_id)
+                    if dm_g:
+                        target_cid = int(dm_g["chat_id"])
+                uid_a, uname_a, uun_a = c.sender_id, c.sender_name, c.sender_username
                 if args.get("user"):
                     try:
-                        uid_a, uname_a, _ = await self._resolve_user(str(args["user"]))
+                        uid_a, uname_a, uun_a = await self._resolve_user(str(args["user"]))
                     except Exception:
                         uname_a = str(args["user"])
                 res = await c.games.advance_action(
-                    c.chat_id, act, user_id=uid_a, user_name=uname_a, points=int(args.get("points") or 0),
+                    target_cid,
+                    act,
+                    user_id=uid_a,
+                    user_name=uname_a,
+                    username=uun_a,
+                    points=int(args.get("points") or 0),
+                    target=str(args.get("target") or ""),
+                    role=str(args.get("role") or ""),
+                    data=g_data,
                 )
                 crop_b = res.pop("crop_bytes", None)
                 if crop_b:
                     self._consume_media_send()
                     bio = io.BytesIO(crop_b)
-                    bio.name = f"crop_stage{res.get('stage', 2)}.jpg"
-                    cap = f"Этап {res.get('stage')}/4 ({res.get('points')} очков)!" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}"
-                    await c.sender.send_file_safe(c.client, c.chat_id, bio, caption=cap, reply_to=c.msg_id, action="photo")
+                    bio.name = f"crop_stage{res.get('stage', 4)}.jpg"
+                    cap = (
+                        f"Полная картинка! Победил {res.get('winner')}! Ответ: {res.get('answer')}"
+                        if res.get("winner")
+                        else (f"Этап {res.get('stage')}/4 ({res.get('points')} очков)!" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}")
+                    )
+                    await c.sender.send_file_safe(c.client, target_cid, bio, caption=cap, reply_to=(c.msg_id if target_cid == c.chat_id else None), action="photo")
                     c.sent_media_in_turn = True
-                return json.dumps(res, ensure_ascii=False)
+                return json.dumps(res, ensure_ascii=False, default=str)
 
             if name == "game_status":
                 if c.games is None:
                     return "Игровой движок не инициализирован."
+                g_data = args.get("data") if isinstance(args.get("data"), dict) else {}
+                scope = str(g_data.get("scope") or "public").strip().lower()
                 g = await c.games.get_active(c.chat_id)
+                if not g and c.is_dm:
+                    g = await c.games.get_active_game_for_player(c.sender_id)
                 if not g:
-                    return "Активной игры в этом чате сейчас нет."
+                    return "Активной игры сейчас нет."
+                if g["game_type"] == "clocktower":
+                    from ..clocktower import build_public_board, build_storyteller_grimoire
+                    view = build_storyteller_grimoire(g["state"]) if scope == "grimoire" else build_public_board(g["state"])
+                    return json.dumps({"game_id": g["id"], "game_type": "clocktower", "scope": scope, "data": view}, ensure_ascii=False)
+                if g["game_type"] == "spy" and scope != "grimoire":
+                    st_pub = {k: v for k, v in (g["state"] or {}).items() if k not in ("location", "spy", "spy_uids")}
+                    st_pub["players"] = [p["name"] if isinstance(p, dict) else p for p in (g["state"].get("players") or [])]
+                    return json.dumps({"game_id": g["id"], "game_type": "spy", "state": st_pub}, ensure_ascii=False)
                 return json.dumps({"game_id": g["id"], "game_type": g["game_type"], "state": g["state"]}, ensure_ascii=False)
 
             if name == "game_leaderboard":

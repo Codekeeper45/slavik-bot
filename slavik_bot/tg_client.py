@@ -223,6 +223,8 @@ class SlavikUserbot:
         self.media_gate = MediaEgressGate(db, llm)
         self.enrichment = ContextEnrichmentEngine(db, llm, settings)
         self.games = ChatGameManager(db, llm)
+        from .clocktower.tg_bridge import bind_bot_game_runtime
+        bind_bot_game_runtime(self)
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
         from .stream_moments import StreamMoments
@@ -544,7 +546,8 @@ class SlavikUserbot:
             self._spawn_bg(self._channel_pts_keepalive())
         self._spawn_bg(self.sync_self_profile())
         self._spawn_bg(self.sync_account_stickers(describe_with_vision=False))
-        self._spawn_bg(self._warm_chat_enrichments())
+        from .clocktower.tg_bridge import warm_startup_caches_for_bot
+        self._spawn_bg(warm_startup_caches_for_bot(self))
 
     async def _warm_active_channels(self) -> None:
         """Immediately prime Telethon global state & channel pts for enabled supergroups
@@ -568,21 +571,6 @@ class SlavikUserbot:
                         pass
         except Exception as e:
             log.debug("Channel pts prime skipped: %s", e)
-
-    async def _warm_chat_enrichments(self) -> None:
-        """Background startup warmup of pinned messages & admin custom titles for enabled group chats."""
-        if not self.client or not self.authorized:
-            return
-        try:
-            chats = await self.db.list_chats()
-            for c in chats:
-                cid = int(c["chat_id"])
-                if c.get("enabled") and cid < 0:
-                    await self.enrichment.refresh_chat_pins(self.client, cid, 0)
-                    await self.enrichment.refresh_chat_admins(self.client, cid)
-                    await asyncio.sleep(0.25)
-        except Exception as e:
-            log.debug("Startup chat enrichment warmup skipped: %s", e)
 
     async def _idle_sleep_scheduler(self) -> None:
         """v9.6 Idle-Gated Daily Sleep Cycle: runs System-2 consolidation ONLY when no live turns have
@@ -686,6 +674,7 @@ class SlavikUserbot:
                 await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=5.0)
             except Exception:
                 pass
+        self.games.stop_timers()
         await self.sandbox.stop_all()
         if getattr(self, "fish", None) and hasattr(self.fish, "aclose"):
             try:
@@ -1204,6 +1193,8 @@ class SlavikUserbot:
         async def on_poll_vote_update(upd):
             try:
                 await self.enrichment.handle_poll_vote_update(upd)
+                from .clocktower.tg_bridge import sync_poll_vote_to_games
+                await sync_poll_vote_to_games(self, upd)
             except Exception as pve:
                 log.debug("on_poll_vote_update skipped: %s", pve)
 
@@ -2078,6 +2069,10 @@ class SlavikUserbot:
             if bool(chat.get("enabled")):
                 self._record_trigger_meta(cid, mid, reason="dm_enabled")
                 return "direct"
+            from .clocktower.tg_bridge import is_active_game_dm_player
+            if await is_active_game_dm_player(self.games, snd_id):
+                self._record_trigger_meta(cid, mid, reason="game_dm")
+                return "direct"
             self._record_trigger_meta(cid, mid, reason="dm_disabled")
             return None
 
@@ -2136,19 +2131,28 @@ class SlavikUserbot:
                     return "direct"
 
         if allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
-            try:
-                chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
-            except (TypeError, ValueError):
-                chance = 0.0
-            if chance > 0:
-                roll = random.random()
-                if roll < chance:
-                    self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
-                    return "spontaneous"
+            if len(low.strip()) < 14 and len(low.split()) < 3:
+                self._record_trigger_meta(cid, mid, reason="spontaneous_skip:micro")
+            else:
+                try:
+                    chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
+                except (TypeError, ValueError):
+                    chance = 0.0
+                if chance > 0:
+                    roll = random.random()
+                    if roll < chance:
+                        self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
+                        return "spontaneous"
 
         if allow_ctx_ai:
             if await self._decide_context_reply(event, text, chat):
                 return "context_ai"
+
+        from .clocktower.tg_bridge import classify_group_game_trigger
+        g_trig, g_rsn = await classify_group_game_trigger(self.games, cid, snd_id, low)
+        if g_trig:
+            self._record_trigger_meta(cid, mid, reason=g_rsn)
+            return g_trig
 
         if cid and mid and (cid, mid) not in (getattr(self, "_trigger_meta", None) or {}):
             self._record_trigger_meta(cid, mid, reason="no_trigger")
@@ -3391,6 +3395,15 @@ class SlavikUserbot:
                 )
             except Exception as e_fb:
                 log.debug("incoming followup correlation skipped: %s", e_fb)
+        if not is_ignored_sender:
+            from .clocktower.tg_bridge import try_send_fast_game_reply
+            if await try_send_fast_game_reply(
+                self, event, chat, chat_id=chat_id, thread_id=thread_id,
+                sender_id=sender_id, sender_name=sender_name, sender_username=sender_username,
+                text=text, is_dm=is_dm,
+            ):
+                return
+
         triggered = await self._is_triggered(event, text, chat, is_dm)
         trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
         tmeta = self._pop_trigger_meta(chat_id, int(event.id))
@@ -3582,6 +3595,7 @@ class SlavikUserbot:
             self._user_inflight[ukey] = st_inf
 
         try:
+            is_game_turn = bool(self.games and await self.games.is_active_game_turn(chat_id, sender_id, is_dm))
             # Spontaneous & Gemini Decision-1 (`context_ai`) triggers are billed to the owner (Owner),
             # NEVER deducted from the triggering user's personal daily / 5h limits!
             quota_uid = (
@@ -3589,7 +3603,9 @@ class SlavikUserbot:
                 if (is_unsolicited_trigger and int(self.settings.owner_id or 0) > 0)
                 else sender_id
             )
-            q = await self.quotas.check_and_consume(chat_id, quota_uid, kind="msg", is_dm=is_dm)
+            q = await self.quotas.check_and_consume(
+                chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
+            )
             _q_payload = {
                 "kind": "msg",
                 "allowed": bool(q.allowed),
@@ -3629,7 +3645,7 @@ class SlavikUserbot:
                 fresh_chat = await self.db.get_chat(chat_id)
                 if fresh_chat:
                     chat = fresh_chat
-                if not chat.get("enabled") and not (is_dm and is_owner):
+                if not chat.get("enabled") and not (is_dm and (is_owner or is_game_turn)):
                     emit_event("state_change", chat_id=chat_id, msg_id=event.id, state={"aborted": "chat_disabled_during_wait"})
                     return
                 media_evs = [ev_a for ev_a in album_events if getattr(ev_a, "media", None)][:4]
@@ -3924,7 +3940,7 @@ class SlavikUserbot:
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
             self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
-            self.games.get_active(chat_id),
+            (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)),
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
             self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(),
             self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(),
@@ -4104,6 +4120,11 @@ class SlavikUserbot:
             sticker_packs_summary=sticker_packs_summary,
             enrichment_bundle=enrichment_bundle,
             reply_to_msg_id=reply_to_id,
+            active_game_dm_brief=(
+                self.games.format_dm_context_summary(active_game, sender_id)
+                if (is_dm and active_game and hasattr(self.games, "format_dm_context_summary"))
+                else ""
+            ),
         )
 
         reply_block = ""
@@ -4277,8 +4298,8 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
-            # Stage 2: Hidden StyleCoach now sees recalled memories, associations, stickers, memes & allowed creative moves!
-            if _sc_enabled and hasattr(self.llm, "chat_complete"):
+            from .style_coach import should_skip_style_coach_trivial
+            if _sc_enabled and not should_skip_style_coach_trivial(trigger_text, has_media=has_media) and hasattr(self.llm, "chat_complete"):
                 try:
                     _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
                     _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY

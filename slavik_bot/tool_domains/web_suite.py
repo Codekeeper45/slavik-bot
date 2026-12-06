@@ -450,19 +450,52 @@ class WebSuiteMixin:
             )
             sent_ids = [int(sid1)] if sid1 else []
         elif stills:
+            valid_stills: list[tuple[str, bytes]] = []
             files: list[io.BytesIO] = []
-            for idx, (_u, raw) in enumerate(stills, 1):
+            for idx, (u_i, raw) in enumerate(stills, 1):
                 try:
                     norm = await asyncio.to_thread(album_photo_bytes, raw)
-                except Exception:
-                    norm = raw
+                except Exception as norm_e:
+                    failed.append({"url": u_i, "error": f"Невалидная картинка для альбома ({str(norm_e)[:90]})"})
+                    continue
+                valid_stills.append((u_i, norm))
                 bio = io.BytesIO(norm)
                 bio.name = f"web_album_{idx}.jpg"
                 files.append(bio)
-            sent_ids = await self.ctx.sender.send_album_safe(
-                self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
-                reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=int(self.ctx.thread_id or 0),
-            )
+            stills = valid_stills
+            if len(files) == 1:
+                sid1 = await self.ctx.sender.send_file_safe(
+                    self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
+                    reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
+                )
+                sent_ids = [int(sid1)] if sid1 else []
+            elif files:
+                try:
+                    sent_ids = await self.ctx.sender.send_album_safe(
+                        self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
+                        reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=int(self.ctx.thread_id or 0),
+                    )
+                except Exception:
+                    # One weird image can fail the whole Telegram album — fall back cleanly per-photo inside the tool!
+                    sent_ids = []
+                    sent_stills: list[tuple[str, bytes]] = []
+                    for pos_f, (u_f, norm_f) in enumerate(valid_stills):
+                        try:
+                            b_f = io.BytesIO(norm_f)
+                            b_f.name = f"web_photo_{pos_f + 1}.jpg"
+                            s_f = await self.ctx.sender.send_file_safe(
+                                self.ctx.client, self.ctx.chat_id, b_f,
+                                caption=(cap if not sent_ids else "") or None,
+                                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
+                            )
+                            if s_f:
+                                sent_ids.append(int(s_f))
+                                sent_stills.append((u_f, norm_f))
+                        except Exception as one_e:
+                            failed.append({"url": u_f, "error": str(one_e)[:120]})
+                    stills = sent_stills
+                    if not sent_ids and not gifs:
+                        return {"ok": False, "error": "Telegram отклонил все картинки в пачке.", "failed": failed}
         self.ctx.sent_media_in_turn = bool(sent_ids) or self.ctx.sent_media_in_turn
         n_all = len(sent_ids)
         for pos, sid in enumerate(sent_ids):
