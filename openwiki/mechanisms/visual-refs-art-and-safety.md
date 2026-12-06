@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа"
-description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline с мульти-арт альбомами TurnAlbum, честным no_refs и Visual QA без локальной NSFW-цензуры (Ст. 6 Конституции), StickerPackManager и MediaEgressGate (включая send_album песочницы)."
+title: "Визуальный контур: референсы, арты и безопасность медиа"
+description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline с поддержкой до 12 участников на cast sheet и до 16 рефов, изоляцией community-лора от self_*, мульти-арт альбомами TurnAlbum, честным no_refs, Visual QA (Ст. 6 Конституции) и MediaEgressGate."
 tags:
   - art-pipeline
   - turn-album
@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T16:51:51.456Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -35,7 +35,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -117,7 +117,11 @@ sequenceDiagram
 ## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, `album_batch.py`)
 
 ### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py#L1492-L2020`)
-1. **Сбор контекста, `no_refs=True` и Prompt Master:** при `no_refs=True` (`tool_domains/dispatch.py#L339-L485`) все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`. В обычном режиме собираются аватарки, рефы из чата и SSRF-безопасные веб-рефы, кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
+1. **Сбор контекста, до 12 участников на cast sheet, изоляция `community`-лора и Prompt Master:**
+   - При `no_refs=True` (`tool_domains/dispatch.py#L339-L485`) все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`.
+   - В обычном режиме поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L764`): когда аватарок больше, чем свободных слотов модели, лишние собираются на единый подписанный лист `make_avatar_cast_sheet()` (`batch_helpers.py#L785`, устойчивый к битым файлам и точно подрезающий длинные подписи по `draw.textlength`), а `pending_avs` индексируется по номеру слота (без коллизий одинаковых имён). Лимиты вывода и метаданных подняты соответственно (`format_art_refs_caption` до 12 аватарок, `format_art_generation_meta` и `refs_planned` до 16 рефов).
+   - Все запросы лора внутри `ArtPipeline` и `send_fandom_image` используют строго `kind="community"` (и отфильтровывают `self_*` в `list_lore_for_chat`), чтобы личные заметки Славика никогда не утекали в промпты генерации изображений.
+   - Кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
 2. **Генерация (Ст. 6 Конституции) и честный Visual QA (`art_pipeline.py#L1302-L1380`, `#L1800-L1835`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
    - `visual_qa_check()` парсит JSON через `JSONDecoder().raw_decode` (`_extract_json_obj`, `#L94`), проверяет качество, композицию и соответствие рефам/промпту, делает максимум 1 `qa_repair`, а при транспортной ошибке честно ставит `job.qa_verdict = "пропущена (ошибка проверки)"` (никогда не `"OK"`). Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).

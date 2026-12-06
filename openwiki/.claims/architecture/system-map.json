@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:4e2b7f0c63c023b2d8f1e9e25a753a51003537295bdaf66228627b1bef6dda13",
+  "pageVersion": "sha256:7fe554ee4cc90d93657d0adebe536c66dd449ff6f6998b7acf577d77456e58f7",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
@@ -24,11 +24,11 @@
     },
     {
       "id": "claim_568df23e24a94a90b37adeac94c1baeb",
-      "statement": "SlavikUserbot.__init__ serves as the composition root for domain subsystems, wiring HybridVectorMemory, MemoryEngine, RefEngine, MemoryManager, QuotaManager, AntiBanSender, MediaEgressGate, ContextEnrichmentEngine, ChatGameManager, SkillsForge, SlavikStickerPackManager, StreamMoments, DiagnosticsMonitor, ArtPipeline, FishVoiceCatalog, SandboxManager, LivingEngine, and CommandHandler, while registering the LLMClient universal usage callback.",
+      "statement": "SlavikUserbot.__init__ serves as the composition root for domain subsystems, wiring HybridVectorMemory, MemoryEngine, AssociationEngine, RefEngine, MemoryManager, QuotaManager, AntiBanSender, MediaEgressGate, ContextEnrichmentEngine, ChatGameManager, SkillsForge, SlavikStickerPackManager, StreamMoments, DiagnosticsMonitor, ArtPipeline, FishVoiceCatalog, SandboxManager, LivingEngine, and CommandHandler, while registering the LLMClient universal usage callback.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tg_client.py#L204-L255",
-          "version": "repo-lines-v1:sha256:96240424795333f1a1f8dc33cd9e32e7429743ebfce98f4c64e0aebb518f500c:eyJzZWxlY3RlZExpbmVDb3VudCI6NTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkY2Y3ZjI0MmM1MThjZjlmNDJhN2M2ZDM1OWM0YTRiNTMwNDIxNzkxYzllOWY5YmRhZWUwN2ZiMWMzYTU5ODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjN2RkODkwY2VkNWYwYTJlMmQwZmQ5ZWNjMGRlNDNkNjc1M2I2OWQ5ZDNmNjIyNTJmMjRmOTYzZTVhZjIzZGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM3NTYwM2M1NmI4MjUwYjVmOTkzOWMyNTg4NDk2M2RjYjEzNDI1ZWUzM2U0YjEwMjkzNDBkYjg2MjYyMTUzNjEifQ"
+          "resource": "repo://slavik_bot/tg_client.py#L206-L258",
+          "version": "repo-lines-v1:sha256:ad6b65c0f565a70056e84c6344187196cda9661f5499fb1ebb5f1bab37dc122b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkY2Y3ZjI0MmM1MThjZjlmNDJhN2M2ZDM1OWM0YTRiNTMwNDIxNzkxYzllOWY5YmRhZWUwN2ZiMWMzYTU5ODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjN2RkODkwY2VkNWYwYTJlMmQwZmQ5ZWNjMGRlNDNkNjc1M2I2OWQ5ZDNmNjIyNTJmMjRmOTYzZTVhZjIzZGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM3NTYwM2M1NmI4MjUwYjVmOTkzOWMyNTg4NDk2M2RjYjEzNDI1ZWUzM2U0YjEwMjkzNDBkYjg2MjYyMTUzNjEifQ"
         }
       ]
     },
@@ -51,18 +51,18 @@
       "statement": "The web panel fails closed with HTTP 401 when WEB_PANEL_TOKEN is unset, issues revocable server-side session cookies instead of storing the master token in cookies, enforces verify_same_origin CSRF checks in require_auth as well as /api/login and /api/logout, applies rate limiting to failed auth attempts, and serves the unified UI on / with /panel redirecting to /#mem_workbench.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/web_panel.py#L182-L283",
+          "resource": "repo://slavik_bot/web_panel.py#L183-L284",
           "version": "repo-lines-v1:sha256:704f2a5a180afeb626f03ad62938fe1a71d02450c714db9ea07cf791c8290922:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJhZTllN2Y0YjE0NGZmYmEyOGE4ZTg0YTlmZDk1NmQ1ZWY2NDc4MGUyOTM3ZTA4ZmE4ZWUyZTg2Njg2YmMyMDE3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlNjNmZjUzNDVkODcyZDUwMzBjMzg2ODk2MmRmMWRhNWI0ZGViNWVhZmRkNmM3M2RlNjZkZmM3NTc4ZGVjNDY5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI2MmQ2NTdjZDNkODk3NzNjYmM4ZDhiZGIxMTI5NzNhYzBiMWE3ZTAzNzY4MTM4ODZmZTY0Y2YxOWY0ZGUyMTdmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjZDhhYWQ1MjVkMjNhMDQ1YjFkNTRkMDNiMGQ5NDcwNjZjZTAwYjMwNmNjZWE2Zjg4MGFhMGUxZGUwOWMwYzI3In0"
         }
       ]
     },
     {
       "id": "claim_644ffc7ae78b41dda0288025998216da",
-      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints, owner identity, anti-ban thresholds, and default chat/aux/audio/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
+      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints, owner identity, toster_archive_db/toster_archive_chats paths, anti-ban thresholds, and default chat/aux/audio/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L23-L71",
-          "version": "repo-lines-v1:sha256:3c446366beddf275b44507f5ffad58b3c5992bba06ab5e11ffec4df46bb72b5f:eyJzZWxlY3RlZExpbmVDb3VudCI6NDksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/config.py#L23-L74",
+          "version": "repo-lines-v1:sha256:d6b2095d56349ae46f239f3c762ddff2d3df58ef6d890f5e530ad26e5ed2fd44:eyJzZWxlY3RlZExpbmVDb3VudCI6NTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
@@ -105,6 +105,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-04T08:26:56.603Z"
+    "at": "2026-12-06T16:51:51.456Z"
   }
 }
