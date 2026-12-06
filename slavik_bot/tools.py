@@ -1599,7 +1599,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
             "list_saved_media", "list_reminders", "game_status", "game_leaderboard", "get_sticker_pack",
             "search_lore", "fish_voice_search",
-            "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult",
+            "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "toster_archive",
         ):
             return True
         if name == "voice_settings":
