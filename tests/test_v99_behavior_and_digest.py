@@ -39,3 +39,12 @@ def test_digest_footer_names_real_authors_of_cited_messages():
     assert "#26262 Славик (ты)" in footer
     assert "#99999" not in footer and "#26240" not in footer, "only ids that the summary cites and the log has"
     assert _cited_authors_footer("без ссылок", rows) == ""
+
+
+def test_art_skill_text_limit_applies_to_new_scenes_not_translations():
+    from pathlib import Path
+
+    skill = (Path(__file__).resolve().parent.parent / "skills" / "art_and_references.md").read_text(encoding="utf-8")
+    assert "максимум ОДНА короткая (1–4 слова)" not in skill
+    assert "Длиннее — добавь потом через Pillow" not in skill
+    assert skill.count("в новой сцене") >= 2 and "ничего не склеивая" in skill
