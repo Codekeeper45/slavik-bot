@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:bc04d756e94f27d4ea8b397a99243253a5e0dc6f40d0b2e27f4a4cdbf1afba29",
+  "pageVersion": "sha256:e535958b17bb1affea8ede9449f8fbc2fd1151038c76a708e392c87ee1ac6cda",
   "claims": [
     {
       "id": "claim_2b3a222f35484f9ea2f4f20e3bb7c697",
@@ -32,11 +32,11 @@
     },
     {
       "id": "claim_8cf68fec05dd4f3aaf3cbfa580ea35b6",
-      "statement": "Per-chat configuration exposes combinable reply triggers (allow_mentions, allow_spontaneous, allow_context_ai with threshold and cooldown), strict hard limits, NSFW toggles, dedicated dream_enabled nightly dream switch (default 0), and sandbox access controls, while Memory 3.0 defaults to mode='pro' with graph and local dense disabled unless opted into ultra/policy overrides.",
+      "statement": "Per-chat configuration exposes combinable reply triggers (allow_mentions, allow_spontaneous, allow_context_ai with threshold and cooldown), strict hard limits, NSFW toggles, dedicated dream_enabled nightly dream switch (default 0), and sandbox access controls, while Memory 3.0 defaults to mode='pro' with enable_graph=True, enable_local_dense=True, and l3_portrait_char_budget=2200 (lite mode disables graph and local dense).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L46-L71",
-          "version": "repo-lines-v1:sha256:a463b9b2149d854f1ae414962c81b52847ff9cf117b1a82835191778cc452da2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4NjUzOTJlNGI4NjU2MGZkNzM4ZjZlYTVhZTM5M2EzM2EyYzEwYjczMzVmN2NkYzA3NjdkMTEzMzBmOTJhZTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI4ZDM3Y2Q3OTk0OTNhODE3OTFjMzNiMThiYjlmZjFmOTg1NzA4MTM4NGYwNGJlZThlZmY3MWIwNzM1MjEyNTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI1NWM1OGRmOGQ1ZGE1NGQ0MmNkNGM1ZjE3NDY4MTEyZGI1NDQ1ZGNkYWI5OGRiMTcwN2JlMzJiMGVlODNlMzgifQ"
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L48-L73",
+          "version": "repo-lines-v1:sha256:d33c034ef707ceca8d64adce8fb629361e4ff2babd92d45d79c8633ad6774689:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNlMjYyMmYwM2NhOTY3ZTMwODA3YTczODYyYjhiMTM2Yzc0OTBiNjEzMGUyNjA5MzU3YzAyYzhiZTAwZjBmNzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkzNGNlOWU0M2I0ZThjYmVmODRiMDg1ZmM4OTU1MjcyOTk0ZDM0YjAyNjFiYjBiNjAxZDNjMDc2YTMyYjgxNzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlMjBhOWU0ZDNiZTA1MDU1ZTBiYjc1ZDU2OWIxNjc5YTc1NWI4N2Y4YmRmOGVmNjYwZmNhNzkzMTkwZmJhMmIifQ"
         },
         {
           "resource": "repo://slavik_bot/web_panel.py#L37-L88",
@@ -75,6 +75,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T17:51:59.289Z"
   }
 }

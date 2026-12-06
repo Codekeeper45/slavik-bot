@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:add344a669f7c943b21df34b932eebbf04c16b81f49dfb900089725347635c22",
+  "pageVersion": "sha256:84a6be69860560342efb52074934d0767169ba3c2430bb17c50241ec2c150ce2",
   "claims": [
     {
       "id": "claim_e86a91e2be32414caf3d6afe4bcd00e7",
@@ -104,25 +104,25 @@
     },
     {
       "id": "claim_fbbfee78741845678b34e5c72260b9a3",
-      "statement": "generate_style_coach_hint implements the fail-open 6-register hidden style director (StyleCoach) and style_consult backend on opencode-go/glm-5.3-flash with transport timeout passed to llm.chat_complete, receiving SLAVIK_SELF_CORE, self_lore, daily_vibe, relationship_brief, and top liked golden_replies from build_style_coach_context.",
+      "statement": "generate_style_coach_hint implements the fail-open 6-register hidden style director (StyleCoach) and style_consult backend on opencode-go/glm-5.3-flash with transport timeout passed to llm.chat_complete, receiving SLAVIK_SELF_CORE, self_lore, daily_vibe, relationship_brief, golden_replies, recalled_memory, associations_text, matched_stickers, and capabilities_hint from build_style_coach_context and directing storytelling, dark/sharp humor, and spontaneous sticker/meme/art/code moves.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/style_coach.py#L124-L238",
-          "version": "repo-lines-v1:sha256:51a4ac3c24b1c203f829a297de16a313f71c82ff6a504623db3d5a3db477c667:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwZWI1ZWY2ZTgwNDY2ZTNkMmU0NTAwMjdlYjVlMDlmYmZkNjY2NmI2ODkyYjA1MWE3OThlNDFmYjNhNmIyYmJiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJkOTljNDZhZWI4NDZkZDM2NjJkNDEwMTc1NDFkMGMzNjhmOGUzY2VmNDY0ZTAzZTk4MjJlMjNiNDllOThjYzQ3IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1OTY0NDQzNThjMjRmODViMzQxNDI3Njk3YTY0YWEzZjdkNTE4ZGYxNDNlZjA0OTdjNDA1ZWYwODIyMThiNDkxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2MTY1M2Y1NmJiMDY1MTI0YTdlZWVkN2FkZDlmOWYwOTYzZGJhNTAxOGVmYjhhMzk2MjUwNGIwZWJlNGZmNWJiIn0"
+          "resource": "repo://slavik_bot/style_coach.py#L120-L253",
+          "version": "repo-lines-v1:sha256:1fbe7c976f4ce6f135cdc0b024c49581409a43eeb7aa3214ff054264f3a5da9d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwZWI1ZWY2ZTgwNDY2ZTNkMmU0NTAwMjdlYjVlMDlmYmZkNjY2NmI2ODkyYjA1MWE3OThlNDFmYjNhNmIyYmJiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1OTY0NDQzNThjMjRmODViMzQxNDI3Njk3YTY0YWEzZjdkNTE4ZGYxNDNlZjA0OTdjNDA1ZWYwODIyMThiNDkxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlMjFiNDk1MzA2YjkxODk1MWM5ZWVmZDFkYmE5ZTc4YTRhZTZkNDZhYmM5NTAzMzY1MDdiYzlmY2ZlNDVkZDZiIn0"
         },
         {
-          "resource": "repo://slavik_bot/style_coach.py#L241-L355",
-          "version": "repo-lines-v1:sha256:d1595057a706cb7f6d769c400127ee93ab8e2cbd8f343ff125cd0f9b4694b656:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4MTc4NTgxNDU0ZDU1ZDhiMDI3ZDcyNzk0NzYxNzE4M2I1MDI2MmI5ZmE5ZTEzMjU0ODU1NzA3NWM4NjgwMmZmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxMzllYjE1MTVlODIxNTRmOTI3ZDA5ZDczZDY5M2M1MjIzOTJjMzkxZWMwMDJlYWRiN2ZmNGRkZjYzNWNmMmQyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzYzEyZjM1NDUzYzYzYjE5YzI3Y2EyYWVjM2IxNzNlMmI3YjRiZDYxMDE4YmNhMjc0N2IwODYxNWM4MDMwYzM0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkZDg4NTNiMDlhZTk4OTdmODIxODI1YTMyZTBiYzcxNWUzODUxN2EyMTA4NDM3ODM5YjUyNTAyY2VkNDFmY2E0In0"
+          "resource": "repo://slavik_bot/style_coach.py#L255-L378",
+          "version": "repo-lines-v1:sha256:e8823560559567a74101ce15e9e4c265ceff8e502afa883149792d968ead77fa:eyJzZWxlY3RlZExpbmVDb3VudCI6MTI0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4MTc4NTgxNDU0ZDU1ZDhiMDI3ZDcyNzk0NzYxNzE4M2I1MDI2MmI5ZmE5ZTEzMjU0ODU1NzA3NWM4NjgwMmZmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzYzEyZjM1NDUzYzYzYjE5YzI3Y2EyYWVjM2IxNzNlMmI3YjRiZDYxMDE4YmNhMjc0N2IwODYxNWM4MDMwYzM0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIxZGIyNTlhMzJjYTRmOWM4YzIyMzE1NzhlMDgxOGUwMWQ5NmI2Yzc3ZDJlNjhjZmY4Yzg3OTExOWFkZDQ3NDZiIn0"
         },
         {
           "resource": "repo://slavik_bot/style_coach.py#L57-L82",
-          "version": "repo-lines-v1:sha256:034ed46b522ed8b29d72009a9a034208b057af4a90a70a694a0dbfe9987d1541:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiZDQ4NmUxM2MyM2FhN2UzNzllZTQ2M2QyMTY0ZDRjYTVjMjAyYzRhMTY2MDFkMDBlYzhjNGQ3MWI2NjJjMzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5YmE0ODRkYjBkYTBjMTRmNWZlMDkzMmYwMGU3NGUwZjczMjA1ZTMzZTZkNDM3NTc1MTExYmUyMjg4NDJlMDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNjY2Q0YmU5ZmEwZDdlMDk2YmUzODRjMmM5Nzc4NjA5OWE2OWVlOGExMzg4NWIzZGJjODY3ZmFiOTUyZWM1M2YifQ"
+          "version": "repo-lines-v1:sha256:2de1688e157f6a4c22b0cf2c1df6d448cfdb92c1b1b58964eba0b31506177f42:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiZDQ4NmUxM2MyM2FhN2UzNzllZTQ2M2QyMTY0ZDRjYTVjMjAyYzRhMTY2MDFkMDBlYzhjNGQ3MWI2NjJjMzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkyN2I3Mzk5NzdiMTMzZWI5NWQ2OTRlNGRhY2Y0MGFiMDQ4ZTFkNjU3Zjk3MjUyZjNiN2JjZDAwY2FjMTZlMzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5YmE0ODRkYjBkYTBjMTRmNWZlMDkzMmYwMGU3NGUwZjczMjA1ZTMzZTZkNDM3NTc1MTExYmUyMjg4NDJlMDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAwOWUzNDRkNDkxZWMzODIwZWYyMzU5ZDYwMDUyNGYxNmNiMTYxMGFhNmZlMmVjOGVkYzM3N2FjMTMyOTlmMDcifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T17:51:59.289Z"
   }
 }

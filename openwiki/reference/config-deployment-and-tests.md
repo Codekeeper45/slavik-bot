@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Конфигурация, деплой и тестовая база"
-description: "Уровень 4: переменные окружения Settings (вкл. TOSTER_ARCHIVE_DB/TOSTER_ARCHIVE_CHATS), карта директорий v10.6 (52 тула + toster_archive, 233 кейса Shadow Bench, 55 тестовых файлов, 273 офлайн-теста), Конституция, Docker-слои, CLI-скрипты и словарь терминов."
+description: "Уровень 4: переменные окружения Settings (вкл. TOSTER_ARCHIVE_DB/TOSTER_ARCHIVE_CHATS), карта директорий v10.7 (52 тула + toster_archive, 233 кейса Shadow Bench, 56 тестовых файлов, 278 офлайн-тестов), расширенная Конституция AGENTS.md, Docker-слои, CLI-скрипты и словарь терминов."
 tags:
   - reference
   - config
@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -43,6 +43,8 @@ sources:
     resource: repo://tests/test_audit_fixes.py
   - id: openwiki-source-ae35fbdae414f2af7a5fbb0b
     resource: repo://tests/test_v103_review_hardening.py
+  - id: openwiki-source-717ce11ce608db1af6fa55af
+    resource: repo://tests/test_v107_depth_memory_and_initiative.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
   - id: openwiki-source-91ef6cbe0f5e5febb9d6c118
@@ -53,7 +55,7 @@ sources:
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -109,9 +111,9 @@ generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
 | `skills/` | **20 Markdown-рецептов** (включая `stream_moments.md`, `art_and_references.md`, `memes_and_collages.md`); монтируется в Docker-песочницу как `/skills:ro` и читается напрямую через `read_skill`. |
 | `sandbox_image/` | 3 Dockerfile для многослойного образа `slavik-sandbox:v5` + единый скрипт сборки `scripts/build_sandbox.sh`. |
 | `scripts/` | 8 активных утилит оператора (`auth_telegram.py`, `run_slavik_exam.py`, `run_shadow_bench.py`, `run_omni_polygon.py`, `ai_review_cli.py`, `analyze_behavior.py`, `dream_dryrun.py`, `build_sandbox.sh`) + `scripts/archive/`. |
-| `tests/` | **55 тестовых файлов `test_*.py`** (`273 passed, 4 skipped`), включая `test_v104_canon_self_memory.py`, `test_v104_toster_archive_tool.py`, `test_v105_act_dont_ask.py` и **`test_v106_fixes_and_memory.py`** (реальные SQLite-тесты всех P0-фиксов, фаз памяти 2–5 и `dream_enabled` в Web Panel). |
+| `tests/` | **56 тестовых файлов `test_*.py`** (`278 passed, 4 skipped`), включая `test_v104_canon_self_memory.py`, `test_v104_toster_archive_tool.py`, `test_v105_act_dont_ask.py`, `test_v106_fixes_and_memory.py` и **`test_v107_depth_memory_and_initiative.py`** (реальные SQLite-тесты графа+dense по умолчанию, портретов всех участников ветки, бэкфилла `relationship_events`, семантических/2-хоповых/`toster_archive` ассоциаций, `StyleCoach`, `LivingEngine.creative_itch` и агентного `_run_proactive_agenda_turn`). |
 | `PRODUCT.md`, `DESIGN.md` | Спецификация продукта и дизайн-система **Slavik Minimalist Control Surface** (Light Paper / Dark Graphite). |
-| `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и **Конституция разработки Slavik Bot** (`AGENTS.md#L18-L41`: 10 статей Конституции + 6 правил операционного регламента + правила поддержки OpenWiki). |
+| `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и расширенная **Конституция разработки Slavik Bot** (`AGENTS.md#L18-L41`: Славик как свободный обучаемый агент, запрет хардкода/костылей/искусственных ограничений, 4 рычага улучшений, речевая ДНК и 6 регистров, 10 статей + 6 правил операционного регламента + правила OpenWiki). |
 | `data/` *(не в git)* | Runtime-данные: `slavik.db`, сессия Telethon, `data/logs/slavik_events.jsonl*`, `data/media_vault/`, `data/daily_life/`, `data/sandbox/`. |
 
 ---
@@ -148,12 +150,12 @@ flowchart LR
 
 ## Тестовая база и жёсткие архитектурные контракты (`tests/`)
 
-В `tests/` собраны **51 файл `test_*.py`**, покрывающих эволюцию бота от v2 до v10.3: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_*`), Панель v2 (`test_v55_panel_v2.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_*`), Fish Audio (`test_v81_*`), наблюдаемость (`test_v87_*`, `test_v88_*`), P1-харднинг (`test_v89_openwiki_p1_fixes.py`), v9.0–v9.6 (`test_v90_*`, `test_v91_reset_confirmation.py`, `test_v92_history_coverage.py`, `test_v93_shadow_bench.py`, `test_v94_stream_moments.py`, `test_v96_speed_primitives_and_gauntlet.py`) и декабрьские пакеты (`test_v97_*`..`test_v102_*` и **`test_v103_review_hardening.py`** на реальной SQLite `Database`).
+В `tests/` собраны **56 файлов `test_*.py`**, покрывающих эволюцию бота от v2 до v10.7: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_*`), Панель v2 (`test_v55_panel_v2.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_*`), Fish Audio (`test_v81_*`), наблюдаемость (`test_v87_*`, `test_v88_*`), P1-харднинг (`test_v89_openwiki_p1_fixes.py`), v9.0–v9.6 (`test_v90_*`, `test_v91_reset_confirmation.py`, `test_v92_history_coverage.py`, `test_v93_shadow_bench.py`, `test_v94_stream_moments.py`, `test_v96_speed_primitives_and_gauntlet.py`) и декабрьские пакеты (`test_v97_*`..`test_v107_depth_memory_and_initiative.py` на реальной SQLite `Database`).
 
 ### Особые тесты-стражи, о которых важно знать перед правками
 1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`#L69-L145`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов) и межмодульные вызовы по **20 атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
 2. **`tests/test_v78_perf_and_timeouts.py::test_v78_raised_timeouts_and_config_defaults`:** проверяет числовые таймауты песочницы и хода, а также исходный код `SlavikUserbot._generate_and_send_reply` через `inspect.getsource()`.
-3. **Запуск офлайн-набора:** `PYTHONPATH=. .venv/bin/python -m pytest -q tests/` — **273 passed, 4 skipped** (только 4 live-теста, требующие ключи/прод-БД) + **20/20** детерминированных кейсов «Экзамена Славика» (`slavik_bot/benchmark_suite.py`).
+3. **Запуск офлайн-набора:** `PYTHONPATH=. .venv/bin/python -m pytest -q tests/` — **278 passed, 4 skipped** (только 4 live-теста, требующие ключи/прод-БД) + **20/20** детерминированных кейсов «Экзамена Славика» (`slavik_bot/benchmark_suite.py`).
 
 ---
 
@@ -202,7 +204,7 @@ flowchart LR
 - Все секретные значения конфигурируются исключительно через `.env` и не вшиты в `config.py`.
 - `sandbox_image/Dockerfile.v5` запускает контейнер под непривилегированным пользователем `sandbox` (`uid 10001`), а `scripts/build_sandbox.sh` обеспечивает единую воспроизводимую сборку всех 3 слоёв.
 - `scripts/bootstrap_v50_portraits.py` архивирован в `scripts/archive/bootstrap_v50_portraits.py`, а в `AGENTS.md#L18-L41` зафиксированы 10 статей Конституции Славика и 6 правил операционного регламента.
-- В `tests/` собраны **51 файл `test_*.py`**, включая статический AST-валидатор `test_h1_static_ast_signatures` (20 атрибутов), `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py`, `test_v93_shadow_bench.py` и `test_v103_review_hardening.py`.
+- В `tests/` собраны **56 файлов `test_*.py`** (`278 passed, 4 skipped`), включая статический AST-валидатор `test_h1_static_ast_signatures` (20 атрибутов), `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py`, `test_v93_shadow_bench.py`, `test_v103_review_hardening.py`, `test_v106_fixes_and_memory.py` и `test_v107_depth_memory_and_initiative.py`.
 
 ### Наблюдения и техдолг
 - `sandbox_image/` сохраняет историческое деление на 3 Dockerfile (`Dockerfile`, `Dockerfile.extend`, `Dockerfile.v5`), но порядок сборки теперь жёстко закреплён в `scripts/build_sandbox.sh`.
