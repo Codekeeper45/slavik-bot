@@ -98,6 +98,7 @@ from .ref_engine import RefEngine
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
+    SELF_LORE,
     build_dynamic_context_block,
     build_static_system_prompt,
 )
@@ -354,6 +355,16 @@ class SlavikUserbot:
         for item in DEFAULT_LORE:
             if item["slug"] not in existing_lore:
                 await self.db.upsert_lore(item["slug"], item["title"], item["aliases"], item["content"], "", item["scope"])
+        # Slavik's canon lives in code: re-sync the `self_*` canon rows whenever the code version changes.
+        # His own later self-notes (`self_note_*`) are data and are never touched here.
+        canon_hash = hashlib.sha256(json.dumps(SELF_LORE, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+        if await self.db.get_setting("self_lore_hash", "") != canon_hash:
+            for item in SELF_LORE:
+                await self.db.upsert_lore(item["slug"], item["title"], item["aliases"], item["content"], "", "global")
+            await self.db.set_setting("self_lore_hash", canon_hash)
+            if not await self.db.get_setting("self_memory_since", ""):
+                await self.db.set_setting("self_memory_since", str(int(time.time())))
+            log.info("Synced Slavik canon lore (%d entries, %s)", len(SELF_LORE), canon_hash)
 
         defaults = {
             "chat_model": self.settings.default_chat_model,
@@ -3482,8 +3493,10 @@ class SlavikUserbot:
         async def _empty_dict() -> dict[str, Any]:
             return {}
 
-        lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle = await asyncio.gather(
-            self.db.search_lore(trigger_text + " " + " ".join(tail_hist_lines[-6:]), limit=4, chat_id=chat_id),
+        lore_q = trigger_text + " " + " ".join(tail_hist_lines[-6:])
+        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle = await asyncio.gather(
+            self.db.search_lore(lore_q, limit=4, chat_id=chat_id, kind="community"),
+            self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self"),
             self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
             self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
@@ -3642,6 +3655,7 @@ class SlavikUserbot:
             sender_username=sender_username,
             summary_row=summary_row,
             matched_lore=lore_hits,
+            self_lore=self_lore_hits,
             vault_items=vault_items,
             daily_life_hint=dl_hint,
             active_game=active_game,
@@ -3950,6 +3964,7 @@ class SlavikUserbot:
                 "open_loop_ids": [int(o["id"]) for o in (getattr(s1_res, "open_loops", None) or [])],
                 "graph_pointer_ids": [int(g["id"]) for g in (getattr(s1_res, "graph_pointers", None) or [])],
                 "lore_count": len(lore_hits),
+                "self_lore": [str(r.get("slug") or "") for r in self_lore_hits],
                 "vault_count": len(vault_items),
                 "meme_hits_count": len(meme_hits),
                 "reply_to_id": reply_to_id,
@@ -5414,7 +5429,8 @@ class SlavikUserbot:
             sender_name=sender_name,
             sender_username=sender_uname,
             summary_row={},
-            matched_lore=await self.db.search_lore(prompt_text, limit=3),
+            matched_lore=await self.db.search_lore(prompt_text, limit=3, kind="community"),
+            self_lore=await self.db.search_lore(prompt_text, limit=2, kind="self"),
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]
         for turn in (history or [])[-12:]:

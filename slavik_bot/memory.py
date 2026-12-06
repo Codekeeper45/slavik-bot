@@ -27,6 +27,9 @@ _SYS_COMPRESS_HISTORY = (
     "   - hall=\"events\": яркие стычки, споры (кто кого уделал), пари, неожиданные признания, итоги игр;\n"
     "   - hall=\"facts\": устойчивые факты о чате, проектах, фандомах;\n"
     "   - hall=\"preferences\": явные правила/вкусы чата.\n"
+    "   - hall=\"self\": что ты сам (строки «Славик (ты)», и только они) сказал О СЕБЕ: новое мнение, вкус, позицию в споре, "
+    "эпизод из своей жизни. Добавь \"topic\" (2–4 слова, тема для склейки; если тема уже есть в списке О СЕБЕ, возьми её дословно). "
+    "Если это противоречит прежней записи на ту же тему, всё равно запиши: это смена мнения.\n"
     "ВАЖНО (антидубль ситуаций): если событие/спор — это ПРОДОЛЖЕНИЕ уже активной ситуации из списка ниже, "
     "укажи её числовой \"update_situation_id\" (обнови её вместо создания дубликата!) или пропусти, если ничего существенно нового не произошло.\n"
     "НЕ выдумывай фактов и не добавляй бытовой мусор (если ярких мемов/обещаний нет — верни \"palace\": []).\n"
@@ -495,7 +498,7 @@ def build_multiturn_messages(
     return assembled.messages, assembled.tail_ids
 
 
-_VALID_PALACE_HALLS = frozenset({"memes", "open_loops", "events", "facts", "preferences"})
+_VALID_PALACE_HALLS = frozenset({"memes", "open_loops", "events", "facts", "preferences", "self"})
 
 
 def _compress_item_provenance(src_ids: list[int], fold_by_id: dict[int, dict[str, Any]], fallback_id: int) -> dict[str, Any]:
@@ -584,6 +587,7 @@ class MemoryManager:
                     src_ids.append(xi)
             clean_items.append({
                 "hall": hall,
+                "topic": re.sub(r"\s+", " ", str(it.get("topic") or "")).strip()[:60],
                 "quote": quote,
                 "keywords": kw,
                 "salience": sal,
@@ -652,6 +656,38 @@ class MemoryManager:
         finally:
             self._compress_inflight.discard(chat_id)
 
+    async def _save_self_note(self, chat_id: int, it: dict[str, Any], fold_by_id: dict[int, dict[str, Any]]) -> str:
+        """Slavik's own statement about himself -> global lore `self_note_*` (shared by every chat, editable in the panel).
+
+        Counted only when every cited source is his own message written after the canon went live: before that he was
+        an impersonal bot and his old words are not his character."""
+        try:
+            since = float(await self.db.get_setting("self_memory_since", "") or 0)
+        except (TypeError, ValueError):
+            since = 0.0
+        srcs = [fold_by_id[int(i)] for i in (it.get("src") or []) if int(i) in fold_by_id]
+        if not since or not srcs or not all(m.get("is_bot") and float(m.get("ts") or 0) >= since for m in srcs):
+            return ""
+        topic = str(it.get("topic") or "").strip() or str(it.get("keywords") or "").strip()[:40]
+        if not topic:
+            return ""
+        topic_key = re.sub(r"[^a-zа-я0-9]+", " ", topic.lower().replace("ё", "е")).strip()
+        rows = await self.db.list_lore()
+        same = [r for r in rows if str(r.get("slug") or "").startswith("self_") and
+                re.sub(r"[^a-zа-я0-9]+", " ", str(r.get("title") or "").lower().replace("ё", "е")).strip() == topic_key]
+        slug = (str(same[0]["slug"]) if same and str(same[0]["slug"]).startswith("self_note_")
+                else "self_note_" + hashlib.sha1(topic_key.encode()).hexdigest()[:10])
+        first = srcs[0]
+        day = datetime.fromtimestamp(float(first.get("ts") or time.time()), TZ_LOCAL).strftime("%d.%m.%Y")
+        content = f"{it['quote']} (сам сказал {day}, #{int(first['msg_id'])})"
+        prev = next((r for r in rows if r.get("slug") == slug), None)
+        if prev and str(prev.get("content") or "").split(" (сам сказал")[0].strip() != it["quote"].strip():
+            content += " Раньше думал: " + str(prev.get("content") or "").split(" Раньше думал:")[0][:200]
+        aliases = ", ".join(dict.fromkeys([topic.lower()] + [k for k in str(it.get("keywords") or "").lower().split() if len(k) >= 3]))
+        await self.db.upsert_lore(slug, topic[:60], aliases[:200], content[:700], "", "global")
+        emit_event("self_note_saved", chat_id=chat_id, ok=True, data={"slug": slug, "topic": topic[:60], "msg_id": int(first["msg_id"])})
+        return slug
+
     async def _compress_history(self, chat_id: int) -> bool:
         t0 = time.monotonic()
         summary = await self.db.get_summary(chat_id)
@@ -717,8 +753,16 @@ class MemoryManager:
                     active_sits_txt = "\n".join(f"- id={r['id']}: {str(r['title'] or '')[:70]} — {str(r['statement'] or '')[:100]}" for r in s_rows)
             except Exception:
                 pass
+        self_topics_txt = ""
+        try:
+            self_rows = [r for r in await self.db.list_lore() if str(r.get("slug") or "").startswith("self_")]
+            if self_rows and any(m.get("is_bot") for m in to_fold):
+                self_topics_txt = ", ".join(str(r.get("title") or "") for r in self_rows[:40])
+        except Exception:
+            self_topics_txt = ""
         user_payload = (
-            (f"УЖЕ АКТИВНЫЕ СИТУАЦИИ ЧАТА (НЕ плоди дубли, обновляй через update_situation_id!):\n{active_sits_txt}\n\n" if active_sits_txt else "")
+            (f"О СЕБЕ (темы, которые у тебя уже есть): {self_topics_txt}\n\n" if self_topics_txt else "")
+            + (f"УЖЕ АКТИВНЫЕ СИТУАЦИИ ЧАТА (НЕ плоди дубли, обновляй через update_situation_id!):\n{active_sits_txt}\n\n" if active_sits_txt else "")
             + f"ПРЕДЫДУЩАЯ ВЫЖИМКА:\n{prev or '(пусто)'}\n\n"
             + f"НОВЫЕ СООБЩЕНИЯ:\n{chunk_text}"
         )
@@ -755,6 +799,11 @@ class MemoryManager:
                         it["quote"] = normalize_owner_name(it["quote"])
                         src_prov = _compress_item_provenance(it.get("src") or [], fold_by_id, last_id)
                         hall = str(it["hall"])
+                        if hall == "self":
+                            note = await self._save_self_note(chat_id, it, fold_by_id)
+                            if note:
+                                added_items.append({"id": note, "hall": hall, "quote": it["quote"]})
+                            continue
                         sal = int(it["salience"])
                         if hall == "memes":
                             fam, kind = "culture", "meme"
