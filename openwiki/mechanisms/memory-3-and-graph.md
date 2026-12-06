@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
@@ -35,7 +35,7 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -112,13 +112,13 @@ flowchart TB
 
 ### System 1: `recall_system1()` (цель `p95 ≤ 50 мс`, 0 сетевых вызовов) и RAM-кэширование
 Работает по трём независимым каналам + опциональному графу:
-1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + опциональный локальный NumPy dense (`LocalStaticDenseIndex`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
-2. **Канал 2 — Портреты, стадии и история отношений:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому, а также батчем подтягиваются последние эпизоды из `relationship_events` и рассчитывается стадия отношений с гистерезисом (`compute_relationship_stage`). Локальный портрет строго побеждает федеративный.
-3. **Канал 3 — Open Loops (незакрытые обещания/темы):** строго локальные (`scope_chat_id == cid`, до 4 штук).
-4. **Опционально — Граф Eq. 2 (`ultra` или `enable_graph=True`):** расширяет топ-8 допущенных фактов по активным, не подавленным админом рёбрам `memory_edges`.
-5. **RAM-кэш для SLA ≤ 50 мс на больших чатах (`1 300+` записей):**
-   - `_load_eligible_items_map()` (`engine.py:2127-2197`) кэширует карту допустимых записей в `_eligible_cache` по `(chat_id, peers)` с инвалидацией по `_corpus_revs` и `_fence_rev`.
-   - `_get_or_build_null_maxima()` (`engine.py:2031-2106`) для крупных корпусов (`≥ 60` записей) переиспользует калибровку Eq. 1 до 25 инкрементов ревизии / 10 минут (с немедленным сбросом на `forget_user`), убирая 30 синхронных FTS5-запросов после каждой фоновой записи.
+1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + локальный NumPy dense (`LocalStaticDenseIndex`, **включён по умолчанию** в `_DEFAULT_POLICY` при `mode="pro"` и `ultra`, отключается в `lite`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
+2. **Канал 2 — Портреты, стадии и история отношений:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому, а также батчем подтягиваются последние эпизоды из `relationship_events` и рассчитывается стадия отношений с гистерезисом (`compute_relationship_stage`). Бюджет `l3_portrait_char_budget = 2 200` символов (полный портрет + 2 эпизода на основного собеседника и компактные карточки на остальных 4–5 участников ветки), чтобы Славик видел контекст всех людей в диалоге. Локальный портрет строго побеждает федеративный.
+3. **Канал 3 — Open Loops (незакрытые обещания/темы):** строго локальные (`scope_chat_id == cid`, до 4 штук, `open_loops_char_budget = 400`).
+4. **Граф Eq. 2 (`enable_graph=True` по умолчанию в `pro`/`ultra`, выключен в `lite`):** расширяет топ-8 допущенных фактов по активным, не подавленным админом рёбрам `memory_edges`.
+5. **RAM-кэш для SLA ≤ 50 мс на больших чатах (`1 400+` записей):**
+   - `_load_eligible_items_map()` (`engine.py`) кэширует карту допустимых записей в `_eligible_cache` по `(chat_id, peers)` с инвалидацией по `_corpus_revs` и `_fence_rev`.
+   - `_get_or_build_null_maxima()` и `_ensure_local_dense_built()` (`engine.py#L2194-L2220`) используют **stale-while-revalidate** для крупных корпусов (`≥ 60` записей): переиспользуют калибровку Eq. 1 и плотную NumPy-матрицу в RAM до 25 инкрементов ревизии / 10 минут (обновляя асинхронно в фоне без GIL-блокировки горячего хода и с немедленным сбросом на `forget_user`), удерживая `recall_system1` ниже 50 мс даже при активных dense + графе.
 6. **Активная субъектность агента (1-шаговое управление памятью):**
    - В `rendered_dynamic_block` каждая запись выводится с компактным якорем `[M-id vN]`, `[O-id vN]`, `[P-id vN]`, а список `System1Result.shown_refs` автоматически регистрируется в `TurnLedger.prompt_shown_refs`.
    - Это позволяет Славику за 1 шаг вызывать `memory_change` (`supersede`, `archive`, `resolve_loop`, `merge` + `merge_refs`, `pin`/`unpin`) и `remember(kind='portrait_note', target_user=...)` (модуль `slavik_bot/tool_domains/memory_agency.py`) без лишнего раунда `memory_open`, при этом `verified_use_count` по-прежнему не накручивается от одного показа в промпте.
@@ -149,10 +149,10 @@ flowchart TB
 | Фаза | Модуль / файлы | Что делает и как защищена |
 | :--- | :--- | :--- |
 | **Фаза 1: Канон и личная память (`self_*` / `self_note_*`)** | `persona.py`, `memory.py#L659-L735`, `db.py#L2020-L2115`, `tool_domains/memory_agency.py` | 16 записей `SELF_LORE` (плюс стабильное ядро `SLAVIK_SELF_CORE` в `stable_world_block` только для персоны `slavik`) и самообновляемые `self_note_*` исключительно из собственных сообщений Славика (`is_bot=1`) после `self_memory_since`. **Приватный скоупинг:** из ЛС, `private`/`dm`, `allow_nsfw=1`, изолированных чатов (`federation_mode='isolated'`) или не-`slavik` персон заметки пишутся в `scope=chat_{id}`, а в `global` — только из публичных SFW-групп. `bootstrap_defaults()` хранит per-item хеши и не затирает ручные правки Owner в панели. `memory_change(ref="self_note_...")` позволяет Славику править/удалять свои заметки (Ст. 9 Конституции). |
-| **Фаза 2: Таймлайн отношений и стадии с гистерезисом** | `memory_engine/relationships.py`, `memory_engine/schema.py`, `engine.py` | Таблица `relationship_events` хранит значимые совместные эпизоды (`debate`, `inside_joke`, `praise`, `conflict`, `dream_note` и др.) с дедупликацией за 24ч и лимитом 40 записей на `(chat_id, user_id)`. Функция `compute_relationship_stage()` выводит стадию (`stranger → familiar → ally → close / rival / tense`) с гистерезисом (разовый подкол не сбрасывает `close` в `rival`). Стадия и последние эпизоды выводятся в `recall_system1` и `StyleCoach` (`get_relationship_brief`). `forget_user()` полностью удаляет `relationship_events` пользователя. |
+| **Фаза 2: Таймлайн отношений, бэкфилл и стадии с гистерезисом** | `memory_engine/relationships.py`, `memory_engine/schema.py`, `memory.py`, `engine.py` | Таблица `relationship_events` хранит значимые совместные эпизоды (`debate`, `inside_joke`, `praise`, `conflict`, `moment`, `dream_note`) с дедупликацией за 24ч и лимитом 40 записей на `(chat_id, user_id)`. Заполняется не только во время ночного сна, но и в реальном времени из `_compress_history` (яркие `events`/`memes` с `salience ≥ 7`) и `_reflect_episode` (`clash`/`win`/`social`/`insight`), а одноразовый идемпотентный `backfill_relationship_events()` (`relationships.py`, флаг `rel_events_backfilled_v1`) гидрирует историю из уже накопленных записей `memory_items` с соблюдением erasure-барьеров. `compute_relationship_stage()` выводит стадию (`stranger → familiar → ally → close / rival / tense`) с гистерезисом. `forget_user()` полностью удаляет `relationship_events` пользователя. |
 | **Фаза 3: Живой ночной «Сон» (`run_chat_dream`)** | `memory_engine/dream.py`, `tg_client.py` (`_idle_sleep_scheduler`), `scripts/dream_dryrun.py` | Запускается в idle-режиме раз в сутки **строго** для включённых чатов с `chats.dream_enabled == 1` (отдельный тумблер в карточке чата веб-панели) и меткой `dream_done_{chat_id}`. Верификатор `verify_dream_output()` отбрасывает любые выводы без реальных `#msg_id` за последние 24ч (с учётом `memory_erasure_fences`) и защищает `pinned=1` и T4-записи. Подтверждённые выводы записываются в `memory_items` (`experience/insight`), `relationship_events`, закрывают `resolved_loops`, архивируют дубли, переводят устаревшее в `cooling`, сохраняют приват-скоупленные `self_note_*` и итог дня `last_dream_self_day` (питает `LivingEngine`), а метаданные и стоимость логируются в `dream_logs`. |
-| **Фаза 4: Бессознательные ассоциации (`AssociationEngine`)** | `memory_engine/associations.py`, `tg_client.py` | Zero-LLM слой (~2–8 мс): поддерживает затухающий фокус внимания чата (`observe_message`, полураспад 15 мин, LRU 64 чата), распространяет активацию на 1–2 шага по `memory_items` + `memory_edges` + `relationship_events` + вторичному `self_*` лору и выводит блок `### ВСПЛЫЛО В ГОЛОВЕ`. После фактической отправки ответа (`mark_used`) вешает пер-чатовый кулдаун (6ч на `self_*`, 8ч на ассоциации), исключая повтор одних и тех же историй за вечер. |
-| **Фаза 5: Обратная связь «что зашло» и инициатива по `open_loops`** | `db.py` (`get_top_liked_bot_replies`), `relationships.py` (`list_ripe_open_loops`), `tg_client.py` (`_agenda_ticker`) | Топ-3 наиболее заплюсованных реакциями реплик Славика в чате подаются в `StyleCoach` как живые эталоны голоса. В `_agenda_ticker` раз в день (днём, после ≥3ч тишины) Славик может запланировать ненавязчивый follow-up по созревшему локальному `open_loop` (12ч–7д) **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1`, никогда не затрагивая режим `spontaneous`. |
+| **Фаза 4: Бессознательные ассоциации (`AssociationEngine`)** | `memory_engine/associations.py`, `tg_client.py` | Zero-LLM слой (~2–15 мс, до 4 ассоциаций / 620 симв.): поддерживает затухающий фокус внимания чата (`observe_message`, полураспад 15 мин, LRU 64 чата), совмещает лексический фокус, **локальный семантический `LocalStaticDenseIndex`**, **2-хоповое распространение по графу `memory_edges`**, эпизоды и вспышки памяти о собеседнике из `relationship_events`, вторичный `self_*` лор и (только в чатах, где включён `toster_archive`) локальный FTS5-подхват реплик из архива шоу Тостера. Блок `### ВСПЛЫЛО В ГОЛОВЕ` передаётся и в промпт Славика, и в `StyleCoach`. После доставки ответа (`mark_used`) вешается пер-чатовый кулдаун (6ч на `self_*`, 8ч на остальные ассоциации). |
+| **Фаза 5: Обратная связь «что зашло» и живая инициатива** | `db.py` (`get_top_liked_bot_replies`), `relationships.py` (`list_ripe_open_loops`), `tg_client.py` (`_agenda_ticker`, `_run_proactive_agenda_turn`) | Топ-3 наиболее заплюсованных реакциями реплик Славика в чате подаются в `StyleCoach` как живые эталоны голоса. В `_agenda_ticker` раз в день (днём, после ≥3ч тишины) Славик может запланировать инициативу по созревшему локальному `open_loop` (12ч–7д) либо по свежей теме / `creative_itch` из `LivingEngine` **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1` (не затрагивая `spontaneous`), исполняя выход через полноценный агентный ход `_run_proactive_agenda_turn()` с персоной, памятью и разрешёнными инструментами. |
 
 ---
 
@@ -165,7 +165,7 @@ flowchart TB
 4. Немедленно сбрасывает кэш dense-матрицы и перепубликует `memory_snapshots`.
 
 ### Фоновая жизнь (`slavik_bot/living_engine.py`)
-- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости по интересам Славика (игры/инди, ИИ/код, кино/аниме, интернет-культура) через Tavily, подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние 5 файлов `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать живой фон дня **без выдуманных бытовых поломок**. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
+- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 живые новости по интересам Славика (инди-игры/драмы, ИИ-релизы/мемы, культовое кино/аниме, интернет-абсурд) через Tavily, подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние 5 файлов `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать неформальный фон дня, темы и творческий зуд (`creative_itch`) **без академического официоза и без выдуманных бытовых поломок**. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
 - **Реакции и удаления:** `classify_reaction()` раскладывает входящие эмодзи на `toxic / positive / funny / neutral` (для `nudge_portrait` и записи лёгких эпизодов в `relationship_events`), а `can_react_to_deletion()` держит 10-минутный кулдаун на подкол об удалённом сообщении.
 
 ---
@@ -185,12 +185,12 @@ flowchart TB
 ## Подтверждённые факты, наблюдения и рекомендации
 
 ### Подтверждённые факты
-- Политика по умолчанию (`_DEFAULT_POLICY` в `memory_engine/engine.py:46-71`) запускает чаты в режиме `mode = "pro"`, где `enable_graph = False` и `enable_local_dense = False`; граф Eq. 2 и локальный dense включаются в режиме `ultra` либо явным флагом политики.
+- Политика по умолчанию (`_DEFAULT_POLICY` в `memory_engine/engine.py:48-73`) запускает чаты в режиме `mode = "pro"`, где `enable_graph = True`, `enable_local_dense = True` и `l3_portrait_char_budget = 2 200`; в режиме `lite` граф и локальный dense отключаются.
 - `HybridVectorMemory` использует `opencode-go/gemini-embedding-2` (768d float16) с пропуском повторного эмбеддинга неизменившихся записей (`skip_upsert`).
 - Все фоновые записи `MemoryManager` защищены проверкой `memory_epochs`, чтобы `forget_user` не мог быть перезаписан параллельно выполнявшимся LLM-анализом.
 
 ### Наблюдения и техдолг
-- `memory_engine/engine.py` (3 872 строки) объединяет сразу схему/политики, CRUD, федерацию, скользящее окно, System 1, System 2, `forget_user`, артефакты и бэкапы.
+- `memory_engine/engine.py` (3 997 строк) удерживается ниже порога 4 000 строк за счёт выноса таймлайна отношений в `relationships.py`, сна в `dream.py` и ассоциаций в `associations.py`.
 - При росте чата выше `MAX_VEC_CANDIDATES_SCAN = 15000` записей в `vec_index` плотный косинусный поиск в `HybridVectorMemory` сканирует только последние 15 000 записей (более старые остаются доступны через FTS5 и Telegram-поиск).
 
 ### Рекомендации

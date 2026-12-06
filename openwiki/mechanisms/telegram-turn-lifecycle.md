@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Жизненный цикл хода в Telegram"
-description: "Уровень 3: сквозной путь сообщения в Slavik Bot v10.6 — наблюдение ассоциаций, триггеры, _repeat_request_note, KV-cache с SLAVIK_SELF_CORE в stable_world_block, параллельный StyleCoach с золотыми репликами и отношениями, тул-луп, пост-доставка mark_used, ночной сон по dream_enabled и инициатива по open_loops в Decision-1 чатах."
+description: "Уровень 3: сквозной путь сообщения в Slavik Bot v10.7 — наблюдение ассоциаций, триггеры Decision-1, последовательный пайплайн System 1 + Associations → StyleCoach, допуск выразительных тулов в _context_ai_check_missing, тул-луп, пост-доставка mark_used, ночной сон по dream_enabled и полноценный агентный выход _run_proactive_agenda_turn в _agenda_ticker."
 tags:
   - telegram
   - turn-lifecycle
@@ -12,7 +12,7 @@ tags:
   - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -30,7 +30,7 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -81,11 +81,13 @@ sequenceDiagram
 3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L465-L475`), Idle-Gated Sleep Cycle и ночной «Сон» (`tg_client.py#L587-L660`):** при авторизации запускается standby-контейнер песочницы, а планировщик `_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет системную консолидацию памяти и затем запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
 5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Owner с аккаунта Славика, помечаются как `Owner (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Owner`.
-6. **Zero-Wait Overlap Typing, 6-фазная телеметрия и фазы живой памяти (`v10.6`):**
+6. **Последовательный контекстный пайплайн, Zero-Wait Overlap Typing, 6-фазная телеметрия и фазы живой памяти (`v10.7`):**
    - Каждое входящее текстовое сообщение обновляет затухающий фокус внимания `self.associations.observe_message()` (zero LLM).
-   - На этапе пре-хода параллельно с `recall_system1()` подтягиваются `get_top_liked_bot_replies()` («что зашло»), `get_relationship_brief()` и `StyleCoach` (с транспортным таймаутом `12s`); для персоны `slavik` байт-стабильный `SLAVIK_SELF_CORE` помещается в начало префикс-кэшируемого `stable_world_block` (`tg_client.py#L4081-L4088`), а `self.associations.surface_associations()` добавляет блок `### ВСПЛЫЛО В ГОЛОВЕ`.
-   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used()`, `tg_client.py#L5224-L5234`) ставится **только после реальной доставки ответа** (не на `[SILENT]`).
-   - В `_agenda_ticker()` (`tg_client.py#L2813-L2960`) днём после ≥3ч тишины и не чаще 1 раза в сутки Славик может запланировать мягкий follow-up по созревшему `open_loop` (12ч–7д) **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1` (не затрагивая режим `spontaneous`).
+   - На этапе пре-хода **Stage 1 (~10–25 мс локально)** сначала выполняются `recall_system1()` (с `enable_graph=True`, `enable_local_dense=True`, бюджетом портретов `2 200` симв.) и `self.associations.surface_associations()` (семантический dense + 2-хоповый граф + `relationship_events` + вторичный `self_*` + опциональный локальный FTS5-подхват `toster_archive` в чатах шоу), а для персоны `slavik` байт-стабильный `SLAVIK_SELF_CORE` кладётся в префикс-кэшируемый `stable_world_block`.
+   - **Stage 2 (`tg_client.py#L4280-L4365`):** только после этого вызывается `StyleCoach` (с транспортным таймаутом `12s`), получая в `build_style_coach_context()` уже найденные воспоминания (`recalled_memory`), всплывшие ассоциации (`associations_text`), подборку стикеров (`matched_stickers`), локальные мемы, `relationship_brief`, топ «золотых» реплик и разрешённые спонтанные ходы (`capabilities_hint`).
+   - В протоколе вклинивания `_context_ai_check_missing()` (`tg_client.py#L1464-L1486`) выразительные и творческие тулы (`CONTEXT_EXPRESSIVE_TOOLS`: `send_sticker`, `media_vault`, `send_web_image`, `generate_art`, `send_voice`, `python_repl`, `telegram_poll`, `chat_game`) и `toster_archive` проходят сразу без штрафного ретрая, сохраняя при этом защиту от голословных фактов.
+   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used()`, `tg_client.py#L5454`) ставится **только после реальной доставки ответа** (не на `[SILENT]`).
+   - В `_agenda_ticker()` (`tg_client.py#L2982-L3155`) при первом запуске выполняется идемпотентный бэкфилл `relationship_events` (`rel_events_backfilled_v1`), а все напоминания и дневная инициатива (`open_loop` либо живая тема/`creative_itch` из `LivingEngine`, строго в чатах `allow_context_ai=1` И `allow_proactive=1`, не чаще 1 раза/день и без вмешательства в `spontaneous`) исполняются через полноценный агентный ход `_run_proactive_agenda_turn()` (`tg_client.py#L2819-L2980`) с полной персоной, историей чата, памятью и разрешёнными инструментами.
    - `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует все 6 фаз тайминга.
 
 ---
@@ -96,7 +98,7 @@ sequenceDiagram
    - Проверка `is_user_ignored` выполняется **выше** `if is_dm:` в `_classify_trigger`, а также блокирует команды в `commands.try_handle`, корреляцию follow-up, триггеры удаления, некэшированный `reply_to_message` и вырезает инлайн `[reply #id]`/`[quote #id: ...]` на сообщения из ЧС (владелец никогда не блокируется).
    - Классификация: `direct` (ЛС / реплай / `@mention` / обращение по имени), `spontaneous` (случайный шанс) или `context_ai` (Decision-1).
 2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L394`):**
-   - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров.
+   - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы (от стикера/мема до байки, анекдота, острой/чёрной шутки или спонтанного тула).
    - Инструмент `style_consult` автоматически скрывается из `turn_tools`, когда глобальная настройка `style_coach_enabled` выключена.
 3. **Агентный цикл и Runtime Harness (`tg_client.py#L4045-L4400`, `harness.py`):**
    - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 600.0`**, `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), таймаут `420.0` для `python_repl` и `150.0` для остальных.

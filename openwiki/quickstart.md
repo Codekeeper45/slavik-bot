@@ -1,7 +1,7 @@
 ---
 type: "Навигатор"
 title: "Быстрый старт и карта документации Slavik Bot"
-description: "Входная навигационная карта живой энциклопедии Slavik Bot v10.3 для владельца Owner и ИИ-агентов: все 5 уровней документации, 52 инструмента, 229 кейсов Shadow Bench, Конституция 10 статей и жизненный цикл процесса."
+description: "Входная навигационная карта живой энциклопедии Slavik Bot v10.7 для владельца Owner и ИИ-агентов: все 5 уровней документации, 52 инструмента + toster_archive, 233 кейса Shadow Bench, расширенная Конституция 10 статей (свободный обучаемый агент, 4 рычага, анти-хардкод) и жизненный цикл процесса."
 tags:
   - quickstart
   - navigation
@@ -9,7 +9,7 @@ tags:
   - openwiki
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -23,12 +23,12 @@ sources:
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Быстрый старт и карта документации Slavik Bot
 
-> **Для Owner:** эта база знаний собрана и поддерживается штатным движком **OpenWiki** поверх актуального исходного кода `slavik_bot` (`v10.3`). Она построена **сверху вниз — от смысла продукта к таблицам, эндпоинтам и рискам**, чтобы ты мог быстро восстановить картину системы и безопасно контролировать изменения ИИ-агентов.
+> **Для Owner:** эта база знаний собрана и поддерживается штатным движком **OpenWiki** поверх актуального исходного кода `slavik_bot` (`v10.7`). Она построена **сверху вниз — от смысла продукта к таблицам, эндпоинтам и рискам**, чтобы ты мог быстро восстановить картину системы и безопасно контролировать изменения ИИ-агентов.
 
 ---
 
@@ -39,7 +39,7 @@ generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 ```mermaid
 flowchart LR
     START["python -m slavik_bot.main"] --> TEL["init_telemetry() (gzip JSONL + ring)"]
-    TEL --> DB["Database.connect() (WAL + 70 MIGRATIONS)"]
+    TEL --> DB["Database.connect() (WAL + 71 MIGRATIONS)"]
     DB --> LLM["LLMClient(settings) (httpx pool + TTS/STT)"]
     LLM --> BOT["SlavikUserbot.start() (Telethon + MemoryEngine + WarmPool + StreamMoments)"]
     BOT --> WEB["FastAPI + Uvicorn (WEB_HOST:WEB_PORT)"]
@@ -58,9 +58,9 @@ flowchart LR
 - [Глобальная архитектура и карта подсистем Slavik Bot](./architecture/system-map.md) — общая карта 9 подсистем, `TurnAlbum`, `history_sync`, `StreamMoments`, провайдеров, хранилищ и последствий изменений.
 
 ### Уровень 3. Внутренние механизмы
-1. [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./mechanisms/telegram-turn-lifecycle.md) — путь сообщения, закрытие 4 обходов игнор-листа, метка `Owner (с аккаунта Славика)`, `ContextEnrichmentEngine`, `PromptAssembler`, тул-луп без урезания бюджетов, честный `[SILENT]` и нативные `tg://user?id=` упоминания в `burst_sender.py`.
-2. [LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур](./mechanisms/llm-models-and-voice.md) — маршрутизация OpenCode Go / CliProxy / Google GenAI / Fish Audio (`s2.1-pro-free`), `StyleCoach` (`style_coach.py`), `gemini-decision-1`, `check_image_safety`, STT/TTS и бюджеты `persona.py`.
-3. [Память 3.0, ассоциативный граф и гибридный поиск](./mechanisms/memory-3-and-graph.md) — `MemoryEngine` (System 1 `≤ 50 мс`, System 2, формулы Eq. 1–Eq. 5, федерация, GDPR `forget_user`), роль `MemoryManager`, `HybridVectorMemory` и `LivingEngine`.
+1. [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./mechanisms/telegram-turn-lifecycle.md) — последовательный пайплайн `System 1 + Associations → StyleCoach`, допуск выразительных тулов в `_context_ai_check_missing`, полноценный агентный ход `_run_proactive_agenda_turn` в `_agenda_ticker`, `PromptAssembler`, тул-луп без урезания бюджетов и нативные `tg://user?id=` упоминания в `burst_sender.py`.
+2. [LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур](./mechanisms/llm-models-and-voice.md) — маршрутизация OpenCode Go / CliProxy / Google GenAI / Fish Audio (`s2.1-pro-free`), контекстно-оснащённый 6-регистровый `StyleCoach` (байки, чёрный юмор, спонтанные стикеры/мемы/арт/код), `gemini-decision-1`, `check_image_safety`, STT/TTS и бюджеты `persona.py`.
+3. [Память 3.0, ассоциативный граф и гибридный поиск](./mechanisms/memory-3-and-graph.md) — `MemoryEngine` (System 1 `≤ 50 мс` с включёнными по умолчанию графом Eq. 2 и локальным dense со stale-while-revalidate, бюджет портретов `2 200`, федерация, GDPR `forget_user`), 5 фаз живой памяти персонажа, бэкфилл `relationship_events`, `AssociationEngine` (dense + 2-хоп + `toster_archive`), `HybridVectorMemory` и `LivingEngine` с `creative_itch`.
 4. [Агентные инструменты (52), батчинг, StreamMoments и песочница](./mechanisms/tools-sandbox-and-skills.md) — **52** компактных инструмента в `tool_domains/*` (вкл. zero-Docker `chat_info`, `style_consult`, `telegram_poll`, `chat_sql`, `live_quote`), защищённый `StreamMoments`, `send_album` через `MediaEgressGate`, `SandboxWarmPool` и 20 навыков `skills/`.
 5. [Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа](./mechanisms/visual-refs-art-and-safety.md) — `RefEngine 2.0`, `ArtPipeline` с честным `no_refs=True`, `TurnAlbum` (единый альбом до 6 артов за ход), Visual QA без локальной NSFW-цензуры (Ст. 6 Конституции), официальный стикерпак и fail-closed `MediaEgressGate`.
 6. [Квоты, тарифные планы, управление активностью и защита от флуда](./mechanisms/quotas-and-antiabuse.md) — 5 тарифов (`FREE..MAX`), `skip_cooldown` для мульти-арт батча в одном ходе, `_do_be_quieter` для админов без правки `spontaneous_chance`, rate-limit mute-уведомлений и «скорострел».
@@ -68,8 +68,8 @@ flowchart LR
 
 ### Уровень 4. Техническая документация
 1. [Веб-панель управления и REST API](./reference/web-panel-and-api.md) — FastAPI, авторизация/CSRF, `/api/*` (автобэкап `/reset`, `/sync_history`, `heal_recent_history` при включении чата) и 6 роутеров `/api/v2/*`, zero-bundler фронтенд и дизайн-система `DESIGN.md`.
-2. [База данных SQLite, миграции, бэкапы и синхронизация истории](./reference/database-and-state.md) — таблицы `SCHEMA_SQL`, `MEMORY3_DDL` и `StreamMoments`, **70** автомиграций `MIGRATIONS`, порядок блокировок `_vec_lock → _write_lock`, пакетный `history_sync` без обрезки и приватные off-loop бэкапы `export_chat_context` (`0600`).
-3. [Конфигурация, деплой, CLI-утилиты и тестовая база](./reference/config-deployment-and-tests.md) — `Settings` (без секретов), Конституция 10 статей + 6 правил регламента в `AGENTS.md`, карта файлов, `scripts/build_sandbox.sh`, **51 тестовый файл** (249 офлайн-тестов, AST-страж по 20 атрибутам) и словарь терминов.
+2. [База данных SQLite, миграции, бэкапы и синхронизация истории](./reference/database-and-state.md) — таблицы `SCHEMA_SQL`, `MEMORY3_DDL` и `StreamMoments`, **71** автомиграция `MIGRATIONS` (вкл. `chats.dream_enabled`), `relationship_events` и `dream_logs`, порядок блокировок `_vec_lock → _write_lock`, пакетный `history_sync` и приватные off-loop бэкапы `export_chat_context` (`0600`).
+3. [Конфигурация, деплой, CLI-утилиты и тестовая база](./reference/config-deployment-and-tests.md) — `Settings` (без секретов), расширенная Конституция 10 статей (свободный обучаемый агент, 4 рычага, анти-хардкод) + 6 правил регламента в `AGENTS.md`, карта файлов, `scripts/build_sandbox.sh`, **56 тестовых файлов** (278 офлайн-тестов, AST-страж по 20 атрибутам) и словарь терминов.
 
 ### Уровень 5. Управление проектом
 - [Технический долг, архитектурные риски и дорожная карта](./governance/tech-debt-risks-and-roadmap.md) — аудит 7 оставшихся монолитов (`arch score 11.3/15`), закрытые в `v10.3` критические риски, матрица blast radius и приоритеты развития.
@@ -100,6 +100,6 @@ flowchart LR
 
 ## Подтверждённые факты и рекомендации
 
-- **Подтверждённый факт:** `slavik_bot/main.py` поднимает телеметрию, SQLite (70 миграций), `LLMClient`, `SlavikUserbot`, FastAPI/Uvicorn и `maintenance_loop` (с глобальными снапшотами `chat_id=None` и 24ч GC shadow-веток) в одном процессе, а при остановке последовательно завершает `maintenance_loop`, `bot.stop()` (вкл. `StreamMoments`), `llm.close()` и `db.close()`.
-- **Конституция и сборка:** 10 статей Конституции и 6 правил операционного регламента закреплены в `AGENTS.md#L18-L41`, а сборка Docker-образа песочницы `slavik-sandbox:v5` вынесена в `scripts/build_sandbox.sh`.
-- **Рекомендация:** после значимых правок прогоняй полный `pytest -q tests/` (249+ офлайн-тестов), `test_h1_static_ast_signatures`, детерминированный «Экзамен Славика» (20/20) и обновляй затронутые страницы OpenWiki.
+- **Подтверждённый факт:** `slavik_bot/main.py` поднимает телеметрию, SQLite (71 миграция), `LLMClient`, `SlavikUserbot`, FastAPI/Uvicorn и `maintenance_loop` (с глобальными снапшотами `chat_id=None` и 24ч GC shadow-веток) в одном процессе, а при остановке последовательно завершает `maintenance_loop`, `bot.stop()` (вкл. `StreamMoments`), `llm.close()` и `db.close()`.
+- **Конституция и сборка:** расширенные 10 статей Конституции (свободный обучаемый агент, 4 законных рычага, запрет хардкода/искусственных ограничений, речевая ДНК) и 6 правил операционного регламента закреплены в `AGENTS.md#L18-L41`, а сборка Docker-образа песочницы `slavik-sandbox:v5` вынесена в `scripts/build_sandbox.sh`.
+- **Рекомендация:** после значимых правок прогоняй полный `pytest -q tests/` (278 офлайн-тестов), `test_h1_static_ast_signatures`, детерминированный «Экзамен Славика» (20/20) и обновляй затронутые страницы OpenWiki.

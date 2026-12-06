@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:a348abdd622c402e0485ec631a0f227bf1f1b52237feecd51b25f88455904977",
+  "pageVersion": "sha256:cf60ba22b4875376034e3ecd135fb331796048cb08e7528afbb7efc045ecc5d2",
   "claims": [
     {
       "id": "claim_670c373e813c489789bd4656f78e62b1",
@@ -55,18 +55,18 @@
       "statement": "slavik_bot/memory.py coexists with MemoryEngine and retains backward-compatibility helpers such as owner-name normalization alongside episode reflection and history compression.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/memory.py#L141-L148",
+          "resource": "repo://slavik_bot/memory.py#L144-L151",
           "version": "repo-lines-v1:sha256:5aec92c4ba21a1e75b4160f46a88a856c3d375d46b3667f1ad424c6d2bdbeb08:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzk5ZjY1YTRiMTBjN2JmYzRhMWRmZDY1MmQyNWUxMjQ1ZDA0MjkyMmU1NWM4OTk0NmFiNzg0Y2Y4ZGJiMWMxYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWM0ZjU3ZjhkYTUxMjBkYWZmYWRiODljY2RjMmUyMWQ1ZWYyYWYzN2IzMWIyNTk2YmYwYTY2Y2U1MzRhZGE1OSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTk4YjA2M2Q5YjQ3ZTY1Mzc5NjI1NTcyY2NlMTk3NjY5ZDU3NjdlMTJjMThiZTA3NTY1MmI4Y2Q5ODFjZThkNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTcyYjdkODA1OTg3Y2ZmMDExNDA0NjUxMGNkMjk4MTY1MWVlOGMzZDZmZWZjYjVmMWQyMmU4MTJmNTFjNGY0MSJ9"
         }
       ]
     },
     {
       "id": "claim_665904e4c275431db93996fc47e82141",
-      "statement": "AGENTS.md codifies the 10-article Slavik Bot Development Constitution and 6-rule operational reglament governing anti-band-aid root-cause fixes, capability-first engineering, provider-delegated image safety (Article 6), parameter awareness, honest verification, and safe Kubik releases.",
+      "statement": "AGENTS.md codifies the 10-article Slavik Bot Development Constitution and 6-rule operational reglament, explicitly establishing Slavik as a free trainable agent improved strictly via four levers (behavior/learning, environment, tools, context/memory), forbidding hardcoded scenario crutches and unrequested artificial restrictions, enshrining persona.py speech DNA and anti-moralizing (Art. 5), provider-delegated image safety (Art. 6), honest verification, and safe Kubik releases.",
       "evidence": [
         {
           "resource": "repo://AGENTS.md#L18-L41",
-          "version": "repo-lines-v1:sha256:db1aac50adc641fa719ffd0287691900d012c22a43c0231d2db0d107ab1bb773:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
+          "version": "repo-lines-v1:sha256:47cb2de4f158770fdc502fc9beb83cc3777068b0e1007305aff2ccfa6d65a314:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
         },
         {
           "resource": "repo://tests/test_v90_root_cause_upgrades.py#L1-L40",
@@ -101,6 +101,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-04T08:26:56.603Z"
+    "at": "2026-12-06T17:51:59.289Z"
   }
 }

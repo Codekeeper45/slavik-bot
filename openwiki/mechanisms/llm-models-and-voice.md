@@ -13,7 +13,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
     resource: repo://slavik_bot/fish_voice.py
@@ -25,7 +25,7 @@ sources:
     resource: repo://slavik_bot/persona.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -72,7 +72,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | Основной чат и тул-луп | `LLMClient.chat_complete()` (`llm.py#L905`) | `opencode-go/deepseek-v4.1-flash` (живой override на Kubik: `gpt-6.1-terra`) | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
 | Вспомогательные задачи и Vision | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy | Для Vision: `vision_model → default_aux_model → default_chat_model → FALLBACK_VISION_MODELS` |
-| Режиссёр стиля (`StyleCoach`) | `generate_style_coach_hint()` (`style_coach.py#L241`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`, не подменяется) | OpenCode Go / CliProxy (fail-open, транспортный `timeout=12s` в `llm.chat_complete`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; управляется глобальным тумблером Owner |
+| Режиссёр стиля (`StyleCoach`) | `generate_style_coach_hint()` (`style_coach.py#L255`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`, не подменяется) | OpenCode Go / CliProxy (fail-open, транспортный `timeout=12s` в `llm.chat_complete`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; управляется глобальным тумблером Owner |
 | Быстрый классификатор и скоринг чанков | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L585`, `#L755`) | `gemini-decision-1` | OpenCode Go SystemOne | `gpt-6-luna-decision` (для текста); в `score_chat_chunks` — fallback на LLM JSON-ранжировщик `_score_batch_llm_fallback` |
 | Модерация веб/песочница-медиа (fail-closed) | `check_image_safety()` (`llm.py#L1255`) | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra` и резервы) → прямой Google GenAI Vision → при полном отказе `safe=False` (`fail_closed`) |
 | Семантические эмбеддинги | `embed_texts()` (`llm.py#L539`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
@@ -99,8 +99,8 @@ flowchart LR
 
 ### 4. Скрытый режиссёр стиля `StyleCoach` (`slavik_bot/style_coach.py`)
 - Работает на `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`) в двух режимах: скрытый пред-бриф перед ходом (`style_coach_enabled == "1"`) и явный инструмент `style_consult` (виден модели **только** при `style_coach_enabled == "1"`, причём `intensity` ограничен сверху глобальной настройкой Owner).
-- Промпт `DEFAULT_STYLE_COACH_PROMPT` (`style_coach.py#L57-L82`) задаёт **6 человеческих регистров** под момент (свойский трёп, живое любопытство, острый спор по делу, творческий азарт, тихая человечность без клише психотерапевта, короткий выстрел), а также запреты на вокатив «Имя, ...», симметричный метроном `A || B` и зацикливание одного гэга.
-- `build_style_coach_context()` (`style_coach.py#L124-L238`) передаёт в GLM компактное ядро `SLAVIK_SELF_CORE`, совпавший `self_*` лор, настрой дня (`living_engine.py`), историю и стадию отношений с собеседником (`relationship_brief`) и топ-3 «золотых» реплик Славика по реакциям чата (`golden_replies`).
+- Промпт `DEFAULT_STYLE_COACH_PROMPT` (`style_coach.py#L57-L82`) задаёт **6 человеческих регистров** под момент, включая байки/истории/анекдоты, острый и чёрный юмор (с полным стопом на реальные ЧП/трагедии/болезни), живое любопытство с инициативой/опросами, спор с фактчекингом, **творческий и инструментальный ход без просьбы юзера** (один меткий стикер `send_sticker`, локальный мем `media_vault`, спонтанная карикатура `generate_art`, пробивка цифрами `chat_sql`/`python_repl`) и тихую человечность.
+- `build_style_coach_context()` (`style_coach.py#L120-L253`, лимит `4 200` симв.) получает от последовательно отработавших `System 1 + Associations` ядро `SLAVIK_SELF_CORE`, совпавший `self_*` лор, настрой дня (`living_engine.py`), историю и стадию отношений с собеседником (`relationship_brief`), топ-3 «золотых» реплик Славика (`golden_replies`), **вспомнившиеся факты и открытые ветки (`recalled_memory`)**, **всплывшие ассоциации (`associations_text`)**, **подходящие стикеры (`matched_stickers`)**, локальные мемы сейфа и список разрешённых спонтанных ходов (`capabilities_hint`).
 - `_compact_recent_dialogue()` (`style_coach.py#L84`) сохраняет метку `Owner (с аккаунта Славика)` без подмены на `Owner`.
 - Выполняется строго fail-open с транспортным таймаутом `timeout` в `llm.chat_complete(..., timeout=eff_timeout)`: при таймауте или сбое возвращает `ok=False`, не ломая основной ответ.
 
@@ -119,9 +119,9 @@ flowchart LR
 
 ## Персоны, канон и трёхслойная сборка промпта (`slavik_bot/persona.py`)
 
-1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L290-L340`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 52 инструментов `AUTONOMOUS_SKILLS_RULES`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). Жёсткий бюджет `≤ 18 500` символов соблюдается и для SFW (`17 675`), и для NSFW (`18 011`).
+1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L290-L340`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 52 инструментов `AUTONOMOUS_SKILLS_RULES` с правом на спонтанные стикеры/мемы/арты/код/опросы, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `SLAVIK_DEEP_PROMPT` сняты искусственные ограничения на длину байки/анекдота и разрешён острый/чёрный юмор (кроме ЧП/беды). Жёсткий бюджет `≤ 18 500` символов соблюдается и для SFW (`17 923`), и для NSFW (`18 259`).
 2. **`SLAVIK_SELF_CORE` (`persona.py#L180-L185`, `1 120 < 1 400` симв.):** байт-стабильное ядро канона (живой парень по характеру, естественное объяснение сохранённой Owner аватарки с аниме-девочкой, прежний жилец Рейнхард, вкусы и ремесло). В боевых ходах `tg_client.py` кладёт его в префикс-кэшируемый `stable_world_block` **только** для персоны `slavik` (передавая `include_self_core=False` в `build_dynamic_context_block`), чтобы не раздувать `static_sys` и не смешивать канон с альтернативными персонами.
-3. **`build_dynamic_context_block(...)` (`persona.py#L388-L725`):** изменчивый per-turn блок (время `UTC+5`, метаданные чата/собеседника, квоты, память, разделённые блоки `БАЗА ЛОРА СООБЩЕСТВА`, `### О СЕБЕ` (`self_*`/`self_note_*`), `### ВСПЛЫЛО В ГОЛОВЕ` (`associations_block`), `living_engine` с послевкусием вчерашнего сна `yesterday_echo`, медиа-сейф, топики, активные арты до 16 рефов, `[СРЕДА КОНТЕЙНЕРА]`, последние действия и активная игра).
+3. **`build_dynamic_context_block(...)` (`persona.py#L388-L725`):** изменчивый per-turn блок (время `UTC+5`, метаданные чата/собеседника, квоты, память, разделённые блоки `БАЗА ЛОРА СООБЩЕСТВА`, `### О СЕБЕ` (`self_*`/`self_note_*`), `### ВСПЛЫЛО В ГОЛОВЕ` (`associations_block`), `living_engine` с послевкусием вчерашнего сна `yesterday_echo` и творческим зудом дня `creative_itch`, медиа-сейф, топики, активные арты до 16 рефов, `[СРЕДА КОНТЕЙНЕРА]`, последние действия и активная игра).
 
 ---
 

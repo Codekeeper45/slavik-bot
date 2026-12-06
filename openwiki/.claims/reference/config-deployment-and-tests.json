@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:c85fa06e2aa45fc2006cb17ec09022b8a454c96907c372d5adb3b0361b887cf1",
+  "pageVersion": "sha256:caad73f9add652a5d20ac7bcaa41b701910604d7b467330e8ca853e4040dffd3",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -86,15 +86,19 @@
     },
     {
       "id": "claim_368ed172d2be497b8fd649b963dc167b",
-      "statement": "AGENTS.md codifies the 10-article Slavik Bot Constitution and 6-rule operational reglament alongside OpenWiki rules, backed by 51 test_*.py suites including P1 hardening (test_v89), v9.0 upgrades (test_v90), and Dec 2026 review hardening & chat_info contracts (test_v103_review_hardening.py).",
+      "statement": "AGENTS.md codifies the expanded 10-article Slavik Bot Constitution (free trainable agent, 4 improvement levers, no hardcoded crutches or artificial restrictions, persona.py speech DNA) and 6-rule operational reglament alongside OpenWiki rules, backed by 56 test_*.py suites (278 passed, 4 skipped) including P1 hardening (test_v89), v9.0 upgrades (test_v90), review hardening (test_v103), v10.6 memory phases, and v10.7 deep recall/initiative tests (test_v107_depth_memory_and_initiative.py).",
       "evidence": [
         {
           "resource": "repo://AGENTS.md#L18-L41",
-          "version": "repo-lines-v1:sha256:db1aac50adc641fa719ffd0287691900d012c22a43c0231d2db0d107ab1bb773:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
+          "version": "repo-lines-v1:sha256:47cb2de4f158770fdc502fc9beb83cc3777068b0e1007305aff2ccfa6d65a314:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
         },
         {
           "resource": "repo://tests/test_v103_review_hardening.py#L1-L551",
           "version": "repo-lines-v1:sha256:ea0e46732356574394c2f3f08decad4c8370b0052dc821726f9505bb4d28cf74:eyJzZWxlY3RlZExpbmVDb3VudCI6NTUxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxYmQ5M2EzNDg0MGQwNzcwNDQyYzM4Njc3NDYzYTgwZTE3YjYxN2M2ZmM4N2I0NzVmODFiMGU5NWVhMmRjODM2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIzYjU3Njc5NGQyM2I4ZDUwNjdhNjhkNTczYjAzODM5MzdlMTFjOTI4NmE3ZGVhZjIzM2ViNDAwNGY0MDcwZTQyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://tests/test_v107_depth_memory_and_initiative.py#L1-L260",
+          "version": "repo-lines-v1:sha256:c7a51952e9aa2dcf698e6de9ea461b1ead88538760f1e3934adfc1b57f46ca23:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1OWMwZWY4ZDA2MDVhNDdiM2I2OTc0OGEyZjI3MTM3MjNmNDViYzE2ZGU3ZjU4YjkzNGU5MmM0NWY5ZjZlNTE0IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI5ODBlM2Y2NmJhMDYxODI4OWRjNGEyMmNkYTgzNjc5MTRjNDVjNjM3MTUyZTYzN2IyZmY2YzA1MTM2Yzk5YzI5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkYjZiMzQ1NmE1YzBmNTE3MjlhZmZhMzliNGIwZDI0MzEzYjU4ZjVjMmZiMWFlNTZjZmQ1MzE0OTdkMzU2ODEzIn0"
         },
         {
           "resource": "repo://tests/test_v89_openwiki_p1_fixes.py#L1-L259",
@@ -141,6 +145,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T16:51:51.456Z"
+    "at": "2026-12-06T17:51:59.289Z"
   }
 }

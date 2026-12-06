@@ -1,7 +1,7 @@
 ---
 type: "Продукт"
 title: "Обзор продукта и пользовательские сценарии"
-description: "Уровень 1: что представляет собой Slavik Bot v10.6 и Slavik Control Panel, 5 фаз живой памяти персонажа, тумблер ночного сна dream_enabled в карточке чата, архив стримов Тостера (toster_archive), 52 тула, TurnAlbum и живые сценарии."
+description: "Уровень 1: что представляет собой Slavik Bot v10.7 и Slavik Control Panel — свободный обучаемый агент, глубокая Память 3.0 с активными графом и семантикой по умолчанию, 5 фаз живой памяти персонажа, расширенная инициатива (байки, чёрный юмор, спонтанные стикеры/мемы/арт/код), тумблер ночного сна dream_enabled, архив стримов Тостера (toster_archive) и 52 тула."
 tags:
   - product
   - overview
@@ -10,7 +10,7 @@ tags:
   - telegram-userbot
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -28,7 +28,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/chat_info.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Продукт Slavik Bot: назначение, возможности и сценарии
@@ -77,10 +77,10 @@ flowchart LR
 
 | Область | Статус | Что реально работает в коде |
 | :--- | :--- | :--- |
-| **Общение, живой характер и 6 персон** | Реализовано | `slavik` (с каноном `SLAVIK_SELF_CORE`, естественно обыгрывающим сохранённую Owner аватарку с аниме-девочкой), `slavik_critic`, `slavik_chill`, `noir_detective`, `tech_lead`, `radio_host` (`persona.py#L83-L160`); 6-регистровый `StyleCoach` на GLM 5.3 Flash с историей отношений и лучшими репликами чата («что зашло»), нативные цитаты и кликабельные упоминания `[Имя](tg://user?id=ID)`. |
-| **Триггеры, ночной сон и инициатива** | Реализовано | Независимо комбинируемые режимы чата: `allow_mentions`, `allow_spontaneous` (`%`), `allow_context_ai` (`Decision-1`), отдельный тумблер **`dream_enabled` («Ночной сон (память)»)** в карточке чата (по умолчанию `0`, контролирует запуск `run_chat_dream` и бюджет), дневная инициатива по созревшим `open_loops` (строго при `allow_context_ai=1` и `allow_proactive=1`, без касания `spontaneous`) + право промолчать `[SILENT]`. |
-| **Память 3.0 (фазы 1–5) и поиск** | Реализовано | Единый движок `MemoryEngine` (System 1 `≤ 50 мс`, Eq. 1–Eq. 5, федерация, GDPR `forget_user`), 16 записей `SELF_LORE` + приват-скоупленные `self_note_*`, таймлайн отношений `relationship_events` и стадии с гистерезисом, ночной «Сон» (`dream.py`), бессознательные ассоциации `AssociationEngine` с пер-чатовым кулдауном, `HybridVectorMemory` и `history_sync`. |
-| **Ассоциативный граф и локальный dense (System 1)** | Реализовано (опционально) | Граф Eq. 2 и `LocalStaticDenseIndex` полностью написаны и управляются из панели, но в политике по умолчанию (`mode = "pro"`) выключены (`enable_graph=False`, `enable_local_dense=False`) и активируются в режиме `ultra` или флагом политики. |
+| **Общение, живой характер и 6 персон** | Реализовано | `slavik` (с каноном `SLAVIK_SELF_CORE`, естественно обыгрывающим сохранённую Owner аватарку с аниме-девочкой), `slavik_critic`, `slavik_chill`, `noir_detective`, `tech_lead`, `radio_host` (`persona.py#L83-L160`); контекстно-оснащённый 6-регистровый `StyleCoach` на GLM 5.3 Flash (видит память, ассоциации, стикеры и мемы) со свободой на байки, анекдоты, острый/чёрный юмор и спонтанные стикеры/мемы/арты/код, нативные цитаты и кликабельные упоминания `[Имя](tg://user?id=ID)`. |
+| **Триггеры, ночной сон и инициатива** | Реализовано | Независимо комбинируемые режимы чата: `allow_mentions`, `allow_spontaneous` (`%`), `allow_context_ai` (`Decision-1` с допуском шуток/историй/стикеров), отдельный тумблер **`dream_enabled` («Ночной сон (память)»)** в карточке чата (по умолчанию `0`), дневная инициатива по созревшим `open_loops` и живым темам/`creative_itch` (строго при `allow_context_ai=1` и `allow_proactive=1`, через полноценный агентный ход `_run_proactive_agenda_turn`, без касания `spontaneous`) + право промолчать `[SILENT]`. |
+| **Память 3.0 (фазы 1–5) и поиск** | Реализовано | Единый движок `MemoryEngine` (System 1 `≤ 50 мс`, Eq. 1–Eq. 5, бюджет портретов `2 200` симв. на всех участников ветки, федерация, GDPR `forget_user`), 16 записей `SELF_LORE` + приват-скоупленные `self_note_*`, автонаполняемый и бэкфиллящийся таймлайн отношений `relationship_events`, ночной «Сон» (`dream.py`), бессознательные ассоциации `AssociationEngine` (фокус + dense + 2-хоповый граф + `relationship_events` + локальный FTS5 `toster_archive` в чатах шоу), `HybridVectorMemory` и `history_sync`. |
+| **Ассоциативный граф и локальный dense (System 1)** | Реализовано (включено по умолчанию) | В `_DEFAULT_POLICY` (`mode = "pro"`) граф Eq. 2 и локальный `LocalStaticDenseIndex` **включены по умолчанию** (`enable_graph=True`, `enable_local_dense=True`) со stale-while-revalidate кэшированием, сохраняющим SLA `≤ 50 мс`; режим `lite` отключает оба канала. |
 | **52 тула + `toster_archive`, `chat_info`, `StreamMoments` и Docker** | Реализовано | 52 глобальных инструмента плюс чат-скоуп **`toster_archive`** (поиск реплик и моментов по архиву стримов Тостера в чатах `TOSTER_ARCHIVE_CHATS` и в ЛС с Owner), прямые хостовые `chat_info`, `chat_sql`, `live_quote`, `inspect_attachment`, `telegram_poll`, `read_skill`, нарезатор `StreamMoments` и прогретый Docker IPython (`slavik-sandbox:v5`). |
 | **Арты (до 12 участников), мульти-арт `TurnAlbum`, стикеры и Media Gate** | Реализовано | Фоновые арт-задачи с Prompt Master и Visual QA, cast sheet до 12 участников (до 16 рефов в метаданных), изоляция `community`-лора от `self_*`, мульти-арт батчинг до 6 картинок в единый Telegram-альбом (`TurnAlbum`), RefEngine 2.0, официальный стикерпак через `@Stickers`; генерация фото опирается на фильтры самой модели (Ст. 6), а веб/песочница-медиа проходят fail-closed `MediaEgressGate`. |
 | **Голос (STT и TTS)** | Реализовано | Расшифровка входящих голосовых и кружков (`video_note`), вкл. on-demand STT по реплаю; синтез речи через **Fish Audio (`s2.1-pro-free`)**, резерв и 2-спикерные сценки через **Gemini TTS** (30 голосов), последний резерв `edge-tts`. |

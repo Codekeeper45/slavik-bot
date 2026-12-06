@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Технический долг, архитектурные риски и дорожная карта"
-description: "Уровень 5: актуальный аудит монолитов Slavik Bot v10.3 (arch score 11.3/15), закрытые критические риски аудита 06.12.2026, матрица blast radius, Конституция 10 статей и приоритеты развития."
+description: "Уровень 5: актуальный аудит монолитов Slavik Bot v10.7 (arch score 11.3/15), закрытые риски аудитов, матрица blast radius, расширенная Конституция 10 статей (свободный обучаемый агент, 4 рычага, анти-хардкод) и приоритеты развития."
 tags:
   - governance
   - tech-debt
@@ -10,7 +10,7 @@ tags:
   - architecture-audit
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -36,7 +36,7 @@ sources:
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
   - id: openwiki-source-498f2316aad080cb291fdedd
     resource: repo://tests/test_v90_root_cause_upgrades.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # Технический долг, архитектурные риски и дорожная карта
@@ -56,7 +56,7 @@ generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
 | `slavik_bot/tg_client.py` | 5 443 | Приём событий Telethon, игнор-лист, альбомы, Decision-1, `StyleCoach`, `_generate_and_send_reply`, on-demand STT, 6-фазная телеметрия, Sleep Cycle. | **Критический** — главный оркестратор системы. |
 | `slavik_bot/db.py` | 5 310 | Схема `SCHEMA_SQL`, `MIGRATIONS`, `_write_lock`, RO WAL-пул, CRUD чатов/сообщений/квот/медиа/телеметрии, атомарный бэкап `export_chat_context`. | **Критический** — единая точка хранения состояния. |
 | `slavik_bot/web_ui.html` | 4 314 | Разметка админки, встроенные стили и inline-JS классических вкладок рядом с ES-модулями `static/panel/`. | **Высокий** — трудно ревьюить без дальнейшего выноса в `static/panel/views/`. |
-| `slavik_bot/memory_engine/engine.py` | 3 872 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms, Eq.1/Eq.2 граф, федерация, System 2 и GDPR `forget_user`. | **Высокий** — влияет на точность контекста и latency каждого хода. |
+| `slavik_bot/memory_engine/engine.py` | 3 997 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms (stale-while-revalidate для плотной матрицы), Eq.1/Eq.2 граф и локальная семантика по умолчанию, федерация, System 2 и GDPR `forget_user`. Вынос таймлайна отношений в `relationships.py`, ночного сна в `dream.py` и ассоциаций в `associations.py` удерживает файл ниже порога 4 000 строк. | **Высокий** — влияет на точность контекста и latency каждого хода. |
 | `slavik_bot/art_pipeline.py` | 2 662 | Подготовка промптов (Prompt Master + Vision), референсы, мульти-арт батчинг с `TurnAlbum`, Visual QA без локальной NSFW-цензуры и доставка. | **Средний/Высокий** — чувствителен к контрактам референсов и Ст. 6 Конституции. |
 | `slavik_bot/commands.py` | 2 434 | Все текстовые команды владельца и участников в Telegram (вкл. `/славик сброс` с двухшаговым кодом и бэкапом). | **Средний** — пересекается с частью операций веб-панели. |
 | `slavik_bot/llm.py` | 2 242 | Роутинг OpenCode Go / CliProxy / Google GenAI / Fish Audio, адаптивный `reasoning_effort`, KV-cache affinity, Decision-1, Vision и STT. | **Критический** — общая шина всех ИИ-вызовов. |
@@ -104,10 +104,10 @@ flowchart LR
 
 ### Жёсткие контракты, о которых обязан знать каждый агент
 
-1. **Конституция разработки (`AGENTS.md#L18-L41`):** 10 статей (Anti-Band-Aid, смысл определяет модель, Capability-First, контроль параметров/результатов, характер, уважение настроек Owner и отказ от локальной цензуры фото в пользу фильтров модели, фактчекинг, происхождение медиа, субъектная память, приёмка по реальному результату) + 6 правил операционного регламента (вкл. обязательную проверку активных ходов/артов/контейнеров/стримов перед рестартом на Kubik).
+1. **Конституция разработки (`AGENTS.md#L18-L41`):** 10 статей, дополненных принципами свободного обучаемого агента (Преамбула, ст. 1–3, ст. 5): прямой запрет хардкода сценариев, `if`-подпорок и самовольных искусственных ограничений; единственные 4 законных рычага улучшений — поведение/обучение, среда, инструменты и контекст/память; закрепление речевой ДНК (`slavik_bot/persona.py`), 6 человеческих регистров, анти-морализаторства и защиты канона/аватарки/памяти; уважение настроек Owner и отказ от локальной цензуры артов (ст. 6); фактчекинг, происхождение медиа, субъектная память и приёмка по наблюдаемому результату + 6 правил операционного регламента.
 2. **Статический AST-анализ сигнатур (`tests/test_audit_fixes.py#L69-L145`):** парсит AST всех `slavik_bot/*.py` и через `inspect.signature` проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов `ToolExecutor`) и кросс-модульные вызовы по **20 ключевым атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
 3. **Инспекция исходного кода (`tests/test_v78_perf_and_timeouts.py`):** фиксирует сохранение бюджетов (`DEFAULT_EXEC_TIMEOUT_SEC == 150.0`, `RPC_EXTRA_BUDGET_SEC == 360.0`, `MAX_RPC_PER_EXEC == 80`, `MAX_TURN_WALL_SEC == 600.0`) и наличие `ro_sem = asyncio.Semaphore(6)` в `_generate_and_send_reply`.
-4. **Контракты бюджетов и каталога (`test_v80`, `test_v93_shadow_bench`, `test_v96`, `test_v103`):** `build_static_system_prompt(...)` с 12 стикерами `≤ 18 500` символов (факт `18 043`), все **52** схемы в `TOOL_SCHEMAS` начинаются с `КОГДА:` и суммарно `< 31 100` символов (факт `30 696`), каталог Shadow Bench содержит **229 кейсов** со 100% покрытием всех 52 инструментов.
+4. **Контракты бюджетов и каталога (`test_v80`, `test_v93_shadow_bench`, `test_v96`, `test_v106`, `test_v107`):** `build_static_system_prompt(...)` с 12 стикерами `≤ 18 500` символов (факт v10.7: SFW `17 923`, NSFW `18 259`), все **52** схемы в `TOOL_SCHEMAS` начинаются с `КОГДА:` и суммарно `< 31 100` символов, каталог Shadow Bench содержит **233 кейса**, а `memory_engine/engine.py` удерживается `< 4 000` строк (`3 997`).
 
 ---
 

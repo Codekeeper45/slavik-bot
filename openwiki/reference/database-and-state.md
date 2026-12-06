@@ -12,7 +12,7 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-06T17:51:59.289Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
@@ -26,7 +26,7 @@ sources:
     resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -115,7 +115,7 @@ erDiagram
 | `memory_items` + `memory_fts_v3` (FTS5) | Версионированное каноническое хранилище L1/L2/L3/experience с уникальным активным слотом `idx_mem_items_active_slot`, композитным индексом ускорения System 1 `idx_mem_items_scope_status_fam` (`schema.py:71`) и индексированным по `scope` FTS5. |
 | `memory_evidence`, `memory_derivations`, `memory_item_people`, `entity_aliases` | Двунаправленный журнал доказательств L0, происхождение L1↔L2↔L3, привязка всех упомянутых людей с композитным индексом `idx_mem_people_item_uid` (`schema.py:117`) и алиасы участников. |
 | `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`, **`stage`** для гистерезиса стадий отношений) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
-| `relationship_events`, `dream_logs` | Фазы 2 и 3 (`schema.py#L156-L186`): `relationship_events` — таймлайн значимых совместных эпизодов `(chat_id, user_id, kind, summary, msg_id, salience, created_at)` (полностью зачищается при `forget_user()`); `dream_logs` — журнал ночных «Снов» `(chat_id, dream_date, model, tokens, cost_usd, summary_md, stats_json)`. |
+| `relationship_events`, `dream_logs` | Фазы 2 и 3 (`schema.py#L156-L186`): `relationship_events` — таймлайн значимых совместных эпизодов `(chat_id, user_id, kind, summary, msg_id, salience, created_at)` (наполняется из сна, `_compress_history`, `_reflect_episode` и одноразового идемпотентного бэкфилла `backfill_relationship_events()` с меткой `rel_events_backfilled_v1`; полностью зачищается при `forget_user()`); `dream_logs` — журнал ночных «Снов» `(chat_id, dream_date, model, tokens, cost_usd, summary_md, stats_json)`. |
 | `memory_epochs`, `memory_erasure_fences` | Монотонные эпохи `(chat_id, user_id)` и нестираемые барьеры GDPR `forget_user`. |
 | `memory_policy`, `memory_snapshots`, `memory_jobs`, `memory_verified_uses`, `memory_null_calibrations` | Наследуемая политика чата (`legacy`/`lite`/`pro`/`ultra`), кэш-стабильные снимки мира, очередь System 2, журнал реальных использований и калибровка «нулевых» максимумов Eq. 1. |
 | `chat_federation_links`, `chat_window_state` | Связи кросс-чат федерации Eq. 5 (`chat_a < chat_b`, `auto`/`linked`/`blocked`) и монотонный якорь `anchor_msg_id` скользящего окна диалога. |
@@ -173,7 +173,7 @@ erDiagram
 
 ### Вне-БД состояние на диске (`data/`) и в RAM
 - **Диск:** `data/slavik.session` (Telethon), `data/logs/slavik_events.jsonl` + до 10 `.gz` архивов (до 25 МБ каждый), `data/media_vault/` (сохранённые фото/стикеры/арты), `data/daily_life/YYYY-MM-DD.json` (повестка дня `LivingEngine`), `data/sandbox/chat_<id>[_owner]/` (рабочие директории Docker), `data/cache/` (кэш стикерпаков `RefEngine`).
-- **RAM (сбрасывается при рестарте):** кольцевой буфер телеметрии (`1 500` событий), `_own_msgs` в `AntiBanSender` (`5 000` ID), `_img_safety_cache` (`512` вердиктов), кэш `FishVoiceCatalog` (`256` запросов, TTL 180с), `_user_inflight` и `_chat_locks`, матрицы `LocalStaticDenseIndex`, а также RAM-кэши System 1 в `MemoryEngine` (`_eligible_cache` с инвалидацией по `_corpus_revs`/`_fence_rev` и `_null_cache` для больших корпусов `>= 60` записей — удерживают recall `< 50 мс`).
+- **RAM (сбрасывается при рестарте):** кольцевой буфер телеметрии (`1 500` событий), `_own_msgs` в `AntiBanSender` (`5 000` ID), `_img_safety_cache` (`512` вердиктов), кэш `FishVoiceCatalog` (`256` запросов, TTL 180с), `_user_inflight` и `_chat_locks`, матрицы `LocalStaticDenseIndex` (со stale-while-revalidate через `_dense_built_at` и `_dense_refresh_inflight` на крупных корпусах `≥ 60` записей: пересборка в фоне при `≥ 25` записях или `≥ 10 мин` без GIL-блокировки горячего хода), а также RAM-кэши System 1 в `MemoryEngine` (`_eligible_cache` с инвалидацией по `_corpus_revs`/`_fence_rev` и `_null_cache` — удерживают recall `< 50 мс`).
 
 ---
 
