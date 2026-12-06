@@ -91,15 +91,25 @@ def test_exact_and_regex() -> None:
 
 
 async def test_live_gemini_decision_scout() -> None:
+    from pathlib import Path
+    import pytest
+
     s = Settings()
+    db_file = Path("data/slavik.db")
+    if not db_file.is_file() or db_file.stat().st_size == 0 or not (s.opencode_go_api_key or s.cliproxy_api_key):
+        pytest.skip("live DB data/slavik.db or API keys unavailable in local checkout")
     llm = LLMClient(s)
     try:
         # Load ALL real backfilled messages from чат Мафия от Влады (-1001000001410)
         conn = sqlite3.connect("data/slavik.db")
-        rows = conn.execute(
-            "SELECT msg_id, ts, sender_name, text, media_type, media_desc FROM messages WHERE chat_id=-1001000001410 ORDER BY msg_id ASC"
-        ).fetchall()
-        conn.close()
+        try:
+            rows = conn.execute(
+                "SELECT msg_id, ts, sender_name, text, media_type, media_desc FROM messages WHERE chat_id=-1001000001410 ORDER BY msg_id ASC"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            pytest.skip("data/slavik.db has no messages table in local checkout")
+        finally:
+            conn.close()
         assert len(rows) >= 200, f"Expected >=200 backfilled msgs in mafia chat, got {len(rows)}"
 
         formatted = []

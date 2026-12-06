@@ -86,6 +86,7 @@ def test_h1_static_ast_signatures() -> None:
         "sticker_pack": "SlavikStickerPackManager",
         "diag": "DiagnosticsMonitor",
         "enrichment": "ContextEnrichmentEngine",
+        "stream_moments": "StreamMoments",
     }
 
     errors: list[str] = []

@@ -39,8 +39,8 @@ from slavik_bot.tools import ToolContext, ToolExecutor
 # 1. Contract & Schema Fuzzing across all 50 tools
 def test_v96_contract_all_50_schemas_valid_and_no_duplicates():
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 51
-    assert len(set(names)) == 51, "Duplicate tool schema detected"
+    assert len(names) == 52
+    assert len(set(names)) == 52, "Duplicate tool schema detected"
     for schema in TOOL_SCHEMAS:
         fn = schema["function"]
         assert fn["description"].strip()
@@ -362,7 +362,7 @@ def test_v96_batching_anomaly_and_tools_decomposition():
 # 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
 def test_v96_omni_gauntlet_catalog_integrity():
     meta = catalog_summary()
-    assert meta["total_cases"] == 228
+    assert meta["total_cases"] == 229
     assert meta["suite_counts"]["gauntlet"] == 16
     g_cases = load_benchmark_cases(suite="gauntlet")
     assert len(g_cases) == 16

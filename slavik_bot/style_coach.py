@@ -90,10 +90,11 @@ def _compact_recent_dialogue(
             who = "Славик (я)"
         else:
             sid_r = int(r.get("sender_id") or 0)
+            raw_sn_r = str(r.get("sender_name") or "").strip()
             if owner_id and sid_r == int(owner_id):
-                who = "Owner"
+                who = raw_sn_r if raw_sn_r == "Owner (с аккаунта Славика)" else "Owner"
             else:
-                who = _safe_display_name(str(r.get("sender_name") or "Участник"))[:36]
+                who = _safe_display_name(raw_sn_r or "Участник")[:36]
         ts_v = float(r.get("ts") or 0.0)
         tm_s = datetime.fromtimestamp(ts_v, TZ_LOCAL).strftime("%H:%M") if ts_v > 0 else ""
         mid_s = f"#{r['msg_id']}" if r.get("msg_id") else ""
@@ -182,7 +183,11 @@ def build_style_coach_context(
                 who_r = f"Славик #{rm_id}"
             else:
                 rm_sid = int(rm.get("sender_id") or 0)
-                rm_nm = "Owner" if (owner_id and rm_sid == int(owner_id)) else _safe_display_name(str(rm.get("sender_name") or "участник"))[:22]
+                rm_raw = str(rm.get("sender_name") or "").strip()
+                if owner_id and rm_sid == int(owner_id):
+                    rm_nm = rm_raw if rm_raw == "Owner (с аккаунта Славика)" else "Owner"
+                else:
+                    rm_nm = _safe_display_name(rm_raw or "участник")[:22]
                 who_r = f"#{rm_id} {rm_nm}"
             snip = str(rm.get("text") or rm.get("media_desc") or "").replace("\n", " ").strip()[:40]
             rx_lines.append(f"• {who_r}" + (f" («{snip}»)" if snip else "") + f": {rf}")

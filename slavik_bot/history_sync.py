@@ -16,10 +16,32 @@ from typing import Any, Optional
 log = logging.getLogger("slavik.history_sync")
 
 _CHAT_LOCKS: dict[int, asyncio.Lock] = {}
+# Remember verified-empty deleted-message gaps so supergroup spam purges are not rescanned forever.
+_EMPTY_HOLES_CACHE: dict[tuple[int, int, int], float] = {}
+_EMPTY_HOLE_TTL_SEC = 6 * 3600.0
 
 # A cached period counts as covered when the oldest local message is within this slack of the
 # requested start (chats are not active every second; quiet nights must not trigger refetches).
 COVERAGE_SLACK_SEC = 3 * 3600.0
+
+
+def _is_known_empty_hole(chat_id: int, from_id: int, to_id: int) -> bool:
+    key = (int(chat_id), int(from_id), int(to_id))
+    ts = _EMPTY_HOLES_CACHE.get(key)
+    if ts is None:
+        return False
+    if time.monotonic() - ts > _EMPTY_HOLE_TTL_SEC:
+        _EMPTY_HOLES_CACHE.pop(key, None)
+        return False
+    return True
+
+
+def _mark_empty_hole(chat_id: int, from_id: int, to_id: int) -> None:
+    if len(_EMPTY_HOLES_CACHE) > 256:
+        oldest = sorted(_EMPTY_HOLES_CACHE.items(), key=lambda kv: kv[1])[:64]
+        for k, _ in oldest:
+            _EMPTY_HOLES_CACHE.pop(k, None)
+    _EMPTY_HOLES_CACHE[(int(chat_id), int(from_id), int(to_id))] = time.monotonic()
 
 
 def _lock_for(chat_id: int) -> asyncio.Lock:
@@ -113,12 +135,18 @@ async def sync_history_range(
     max_msgs: int = 20000,
     time_budget_sec: float = 75.0,
     me_id: int = 0,
+    owner_id: int = 0,
     max_keep: int = 25000,
     wait_time: float = 0.25,
 ) -> dict[str, Any]:
     """Walk real Telegram history newest→oldest from `until_ts` down to `since_ts` and store every message
-    that is missing locally. Returns what was scanned/saved and whether the whole range was reached."""
+    that is missing locally using atomic locked batches (no open transactions across network awaits, no pruning)."""
     from .tg_client import SlavikUserbot
+
+    try:
+        from telethon.errors import FloodWaitError
+    except Exception:
+        FloodWaitError = None  # type: ignore[assignment,misc]
 
     res: dict[str, Any] = {
         "saved": 0,
@@ -126,6 +154,7 @@ async def sync_history_range(
         "reached_since": False,
         "oldest_seen_ts": 0.0,
         "stopped": "",
+        "flood_wait_sec": 0,
     }
     if client is None or db is None or getattr(db, "conn", None) is None:
         res["stopped"] = "no_client"
@@ -149,7 +178,24 @@ async def sync_history_range(
         iter_kw: dict[str, Any] = {"limit": None, "wait_time": wait_time}
         if until_ts is not None:
             iter_kw["offset_date"] = datetime.fromtimestamp(float(until_ts), timezone.utc)
-        pending = 0
+        batch: list[tuple[int, int, int, str, str, Optional[int], str, str, str, int, float, int]] = []
+
+        async def _flush_batch() -> None:
+            if not batch:
+                return
+            to_write = list(batch)
+            batch.clear()
+            if hasattr(db, "save_messages_batch"):
+                await db.save_messages_batch(to_write)
+            else:
+                for row in to_write:
+                    await db.save_message(
+                        chat_id=row[0], msg_id=row[1], sender_id=row[2], sender_name=row[3],
+                        sender_username=row[4], reply_to_msg_id=row[5], text=row[6], media_type=row[7],
+                        media_desc=row[8], is_bot=bool(row[9]), ts=row[10], max_keep=max_keep,
+                        commit=True, thread_id=row[11], prune=False,
+                    )
+
         try:
             async for m in client.iter_messages(int(chat_id), **iter_kw):
                 if m is None or getattr(m, "date", None) is None:
@@ -170,30 +216,31 @@ async def sync_history_range(
                 s_id = int(getattr(m, "sender_id", 0) or 0)
                 from_me = bool(me_id and s_id == int(me_id))
                 if from_me and int(m.id) in manual_ids:
-                    # Owner typed it by hand from Slavik's account
-                    from_me, s_name, s_user = False, "Owner (с аккаунта Славика)", ""
+                    # Owner typed it by hand from Slavik's account (consistent with tg_client & chat_history).
+                    from_me = False
+                    if owner_id:
+                        s_id = int(owner_id)
+                    s_name = SlavikUserbot.OWNER_VIA_ACCOUNT_NAME
+                    s_user = ""
                 rt = getattr(m, "reply_to", None)
-                await db.save_message(
-                    chat_id=int(chat_id),
-                    msg_id=int(m.id),
-                    sender_id=s_id,
-                    sender_name=s_name,
-                    sender_username=s_user,
-                    reply_to_msg_id=(getattr(rt, "reply_to_msg_id", None) if rt else None),
-                    text=_forward_label(m, raw),
-                    media_type=mt,
-                    media_desc=md,
-                    is_bot=from_me,
-                    ts=m_ts,
-                    max_keep=max_keep,
-                    commit=False,
-                    thread_id=SlavikUserbot._extract_thread_id(m),
-                )
+                batch.append((
+                    int(chat_id),
+                    int(m.id),
+                    s_id,
+                    s_name or "",
+                    s_user or "",
+                    getattr(rt, "reply_to_msg_id", None) if rt else None,
+                    _forward_label(m, raw) or "",
+                    mt or "",
+                    md or "",
+                    1 if from_me else 0,
+                    m_ts,
+                    int(SlavikUserbot._extract_thread_id(m) or 0),
+                ))
+                have.add(int(m.id))
                 res["saved"] += 1
-                pending += 1
-                if pending >= 300:
-                    await db.conn.commit()
-                    pending = 0
+                if len(batch) >= 300:
+                    await _flush_batch()
                 if res["scanned"] >= max_msgs:
                     res["stopped"] = f"max_msgs={max_msgs}"
                     break
@@ -204,12 +251,18 @@ async def sync_history_range(
                 # Iterator exhausted: we reached the very first message of the chat.
                 res["reached_since"] = True
         except Exception as e:
-            res["stopped"] = f"error: {type(e).__name__}: {str(e)[:160]}"
-            log.warning("sync_history_range chat=%s failed: %s", chat_id, e)
+            if FloodWaitError is not None and isinstance(e, FloodWaitError):
+                fw = int(getattr(e, "seconds", 0) or 0)
+                res["flood_wait_sec"] = fw
+                res["stopped"] = f"flood_wait={fw}s"
+                log.warning("sync_history_range chat=%s hit FloodWaitError(%ss)", chat_id, fw)
+            else:
+                res["stopped"] = f"error: {type(e).__name__}: {str(e)[:160]}"
+                log.warning("sync_history_range chat=%s failed: %s", chat_id, e)
         finally:
-            if pending:
+            if batch:
                 try:
-                    await db.conn.commit()
+                    await _flush_batch()
                 except Exception:
                     pass
         res["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
@@ -228,15 +281,15 @@ async def ensure_history_coverage(
     start_ts: Optional[float],
     end_ts: Optional[float] = None,
     me_id: int = 0,
+    owner_id: int = 0,
     max_msgs: int = 20000,
     time_budget_sec: float = 60.0,
     max_keep: int = 25000,
 ) -> dict[str, Any]:
-    """Make sure local `messages` covers [start_ts, end_ts). Pulls the uncovered part from Telegram.
-
-    Returns a `coverage` dict that tools put into their answer: what was requested, what the local
-    cache held, how many messages were fetched now and whether gaps remain."""
+    """Make sure local `messages` covers [start_ts, end_ts). Pulls missing head, tail (downtime), and interior holes
+    from Telegram under a single shared wall-clock deadline."""
     now = time.time()
+    deadline = time.monotonic() + max(5.0, float(time_budget_sec))
     span_before = await local_span(db, chat_id)
     cov: dict[str, Any] = {
         "source": "local_cache",
@@ -245,9 +298,9 @@ async def ensure_history_coverage(
         "local_from_before": _fmt_ts(span_before["min_ts"]),
         "fetched_from_telegram": 0,
         "complete": True,
+        "flood_wait_sec": 0,
     }
     if start_ts is None:
-        # "all" periods: the archive cannot be guaranteed to start at #1; say so instead of guessing.
         cov["complete"] = bool(span_before["min_msg_id"] and span_before["min_msg_id"] <= 5)
         if not cov["complete"]:
             cov["note"] = (
@@ -255,41 +308,91 @@ async def ensure_history_coverage(
                 "через chat_read_history / chat_search или задай date_from — недостающий период дозагрузится."
             )
         return cov
+
+    def _rem_budget() -> float:
+        return deadline - time.monotonic()
+
     need_until = min(end_ts or now, now)
-    has_gap = (not span_before["count"]) or (span_before["min_ts"] > float(start_ts) + COVERAGE_SLACK_SEC)
-    if has_gap and client is not None:
-        until_ts = span_before["min_ts"] if span_before["count"] else need_until
-        sync = await sync_history_range(
-            client, db, chat_id,
-            since_ts=float(start_ts), until_ts=until_ts,
-            max_msgs=max_msgs, time_budget_sec=time_budget_sec, me_id=me_id, max_keep=max_keep,
-        )
-        cov["source"] = "local_cache+telegram"
-        cov["fetched_from_telegram"] = int(sync["saved"])
-        cov["telegram_scanned"] = int(sync["scanned"])
-        if not sync["reached_since"]:
-            cov["complete"] = False
-            cov["covered_from"] = _fmt_ts(sync["oldest_seen_ts"])
-            cov["note"] = (
-                f"Дозагрузка остановлена ({sync['stopped'] or 'лимит'}) на {cov['covered_from']}: "
-                "статистика посчитана с этого момента, раннюю часть периода назови как неохваченную или повтори вызов."
+    has_head_gap = (not span_before["count"]) or (span_before["min_ts"] > float(start_ts) + COVERAGE_SLACK_SEC)
+    has_tail_gap = bool(
+        span_before["count"]
+        and need_until > float(start_ts)
+        and span_before["max_ts"] < need_until - COVERAGE_SLACK_SEC
+    )
+
+    # 1. Head gap: pull [start_ts, min(min_ts, need_until)) — never scan past requested end_ts!
+    if has_head_gap and client is not None and _rem_budget() > 2.0:
+        until_ts = min(span_before["min_ts"], need_until) if span_before["count"] else need_until
+        if until_ts > float(start_ts):
+            sync = await sync_history_range(
+                client, db, chat_id,
+                since_ts=float(start_ts), until_ts=until_ts,
+                max_msgs=max_msgs, time_budget_sec=max(2.0, _rem_budget()),
+                me_id=me_id, owner_id=owner_id, max_keep=max_keep,
             )
-    elif has_gap:
+            cov["source"] = "local_cache+telegram"
+            cov["fetched_from_telegram"] = int(sync["saved"])
+            cov["telegram_scanned"] = int(sync["scanned"])
+            if sync.get("flood_wait_sec"):
+                cov["flood_wait_sec"] = int(sync["flood_wait_sec"])
+            if not sync["reached_since"]:
+                cov["complete"] = False
+                cov["covered_from"] = _fmt_ts(sync["oldest_seen_ts"])
+                cov["note"] = (
+                    f"Дозагрузка остановлена ({sync['stopped'] or 'лимит'}) на {cov['covered_from']}: "
+                    "статистика посчитана с этого момента, раннюю часть периода назови как неохваченную или повтори вызов."
+                )
+    elif has_head_gap and client is None:
         cov["complete"] = False
         cov["note"] = "Telegram-клиент недоступен: посчитано только по локальному кэшу."
-    # Interior holes (e.g. after a reset + partial restore). In supergroups message ids are sequential
-    # per chat, so a jump of hundreds of ids between neighbouring local rows means missing history.
-    if client is not None and str(int(chat_id)).startswith("-100"):
+
+    # 2. Tail/downtime gap: local cache ended earlier than requested end_ts (e.g. bot was offline).
+    if has_tail_gap and client is not None and not cov["flood_wait_sec"] and _rem_budget() > 2.0:
+        tail_since = max(float(start_ts), float(span_before["max_ts"]))
+        if need_until > tail_since:
+            # Telethon's offset_date is strictly-less; for live tail ("up to now") pass until_ts=None so newest msg is included.
+            tail_until = None if (end_ts is None or end_ts >= now - 5.0) else (need_until + 1.0)
+            sync_t = await sync_history_range(
+                client, db, chat_id,
+                since_ts=tail_since, until_ts=tail_until,
+                max_msgs=max_msgs, time_budget_sec=max(2.0, _rem_budget()),
+                me_id=me_id, owner_id=owner_id, max_keep=max_keep,
+            )
+            cov["source"] = "local_cache+telegram"
+            cov["fetched_from_telegram"] = int(cov.get("fetched_from_telegram") or 0) + int(sync_t["saved"])
+            if sync_t.get("flood_wait_sec"):
+                cov["flood_wait_sec"] = int(sync_t["flood_wait_sec"])
+            if not sync_t["reached_since"]:
+                cov["complete"] = False
+                cov["note"] = (
+                    f"Дозагрузка свежего хвоста остановлена ({sync_t['stopped'] or 'лимит'}) на "
+                    f"{_fmt_ts(sync_t['oldest_seen_ts'])}; повтори вызов, чтобы добрать остаток."
+                )
+    elif has_tail_gap and client is None:
+        cov["complete"] = False
+        cov["note"] = "Telegram-клиент недоступен: посчитано только по локальному кэшу."
+
+    # 3. Interior holes (e.g. after a reset + partial restore). Skip holes already confirmed empty (deleted spam).
+    if client is not None and not cov["flood_wait_sec"] and str(int(chat_id)).startswith("-100") and _rem_budget() > 2.0:
         holes = await interior_holes(db, chat_id, since_ts=start_ts, until_ts=end_ts)
         for h in holes[:3]:
+            if cov["flood_wait_sec"] or _rem_budget() <= 2.0:
+                break
+            if _is_known_empty_hole(chat_id, h["from_id"], h["to_id"]):
+                continue
             sync_h = await sync_history_range(
                 client, db, chat_id,
                 since_ts=h["from_ts"], until_ts=h["to_ts"],
-                max_msgs=max_msgs, time_budget_sec=time_budget_sec, me_id=me_id, max_keep=max_keep,
+                max_msgs=max_msgs, time_budget_sec=max(2.0, _rem_budget()),
+                me_id=me_id, owner_id=owner_id, max_keep=max_keep,
             )
             cov["source"] = "local_cache+telegram"
             cov["fetched_from_telegram"] = int(cov.get("fetched_from_telegram") or 0) + int(sync_h["saved"])
-            if not sync_h["reached_since"]:
+            if sync_h.get("flood_wait_sec"):
+                cov["flood_wait_sec"] = int(sync_h["flood_wait_sec"])
+            if sync_h["reached_since"] and int(sync_h["saved"]) == 0:
+                _mark_empty_hole(chat_id, h["from_id"], h["to_id"])
+            elif not sync_h["reached_since"]:
                 cov["complete"] = False
                 cov["note"] = (
                     f"Внутри периода остался пропуск {_fmt_ts(h['from_ts'])} .. {_fmt_ts(sync_h['oldest_seen_ts'])} "

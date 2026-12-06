@@ -1,19 +1,9 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
-
-
-async def _video_frame_png(fp) -> bytes:
-    """One frame of a short clip for the image safety check."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-nostdin", "-ss", "1", "-i", str(fp), "-frames:v", "1", "-f", "image2", "-c:v", "png", "pipe:1",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        return out or b""
-    except Exception:
-        return b""
+from ..media_gate import sniff_media_kind
+from ..netguard import assert_public_url
+from ..stream_moments import MAX_DURATION_SEC, NON_OWNER_MAX_DURATION_SEC
 
 
 class SandboxBridgeMixin:
@@ -759,33 +749,42 @@ class SandboxBridgeMixin:
             cap = str(args.get("caption") or "").strip()[:1000] or None
             bios: list[io.BytesIO] = []
             names: list[str] = []
+            kinds: list[str] = []
+            total_bytes = 0
+            max_album_bytes = 100 * 1024 * 1024
             for rp in raw_paths:
                 fp, data = self._read_ws_file(rp, max_bytes=48 * 1024 * 1024)
-                is_video = fp.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv")
+                total_bytes += len(data)
+                if total_bytes > max_album_bytes:
+                    raise ValueError(f"Суммарный размер альбома превышает {max_album_bytes // (1024 * 1024)} МБ")
+                m_kind, m_mime = sniff_media_kind(data, mime_hint=mimetypes.guess_type(fp.name)[0] or "")
+                if m_kind not in ("image", "video") or m_mime == "image/gif":
+                    raise ValueError(
+                        f"Файл {fp.name} ({m_mime or m_kind}) нельзя смешивать в фото/видео-альбоме Telegram — отправь отдельно."
+                    )
                 if not c.chat.get("allow_nsfw", 0):
-                    if is_video:
-                        frame = await _video_frame_png(fp)
-                        if not frame:
-                            raise ValueError(f"не удалось проверить видео {fp.name}")
-                        await self._assert_media_safe(frame, label=f"album_video:{fp.name}")
-                    else:
-                        await self._assert_media_safe(data, label=f"album:{fp.name}")
+                    await self._assert_media_safe(data, mime=m_mime, label=f"album:{fp.name}")
                 b = io.BytesIO(data)
-                b.name = _safe_fname(fp.name, "img.png")
+                b.name = _safe_fname(fp.name, "clip.mp4" if m_kind == "video" else "img.png")
                 bios.append(b)
                 names.append(b.name)
-            self._consume_media_send()
+                kinds.append("video" if m_kind == "video" else "photo")
             ids = await c.sender.send_album_safe(
                 c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                 thread_id=c.thread_id,
             )
+            self._consume_media_send()
             for idx_a, aid in enumerate(ids):
+                m_t = kinds[idx_a] if idx_a < len(kinds) else "photo"
                 await self._record_bot_media(
-                    aid, "photo", f"Альбом ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'img'})",
+                    aid, m_t, f"Альбом ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'img'})",
                     caption=(cap or "") if idx_a == 0 else "",
                 )
             c.sent_media_in_turn = True
+            if cap:
+                c.sent_media_caption_in_turn = True
+                c.sent_texts_in_turn.append(cap)
             return {"ok": True, "sent_msg_ids": ids}
 
         if method == "send_dice":
@@ -1037,22 +1036,51 @@ class SandboxBridgeMixin:
             sm = getattr(c, "stream_moments", None)
             if sm is None:
                 raise RuntimeError("нарезатор моментов недоступен")
+            aud_mdl = c.chat.get("audio_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
             if method == "media_index":
+                self._consume_rpc_budget("media_index", non_owner_max=1, owner_max=3)
                 running = sum(1 for t in sm._tasks.values() if not t.done())
                 if running >= 2:
                     raise RuntimeError("уже идут 2 индексации, дождись их (media_status)")
-                return await sm.start_index(str(args.get("source") or ""), chat_id=c.chat_id, client=c.client)
+                raw_src = str(args.get("source") or "").strip()
+                if raw_src and not raw_src.lstrip("#").isdigit():
+                    allow_nsfw_m = bool(c.chat.get("allow_nsfw", 0))
+                    bad_m, reason_m = (
+                        is_hard_banned_web_query_or_url(raw_src)
+                        if allow_nsfw_m
+                        else is_unsafe_web_query_or_url(raw_src)
+                    )
+                    if bad_m:
+                        raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_m}).")
+                    await assert_public_url(raw_src)
+                return await sm.start_index(
+                    raw_src,
+                    chat_id=c.chat_id,
+                    client=c.client,
+                    max_duration_sec=(MAX_DURATION_SEC if c.is_owner else NON_OWNER_MAX_DURATION_SEC),
+                    audio_model=aud_mdl,
+                )
             key = str(args.get("source_key") or "").strip()
             if method == "media_status":
-                st = await sm.status(key)
+                st = await sm.status(key, chat_id=c.chat_id)
                 return {k: st.get(k) for k in ("ok", "error", "status", "title", "duration", "chunks_done", "chunks_total", "running")}
             if method == "media_find":
-                return await sm.find(key, str(args.get("query") or ""), top=int(args.get("top") or 3))
+                self._consume_rpc_budget("media_find", non_owner_max=4, owner_max=15)
+                return await sm.find(
+                    key, str(args.get("query") or ""), top=int(args.get("top") or 3),
+                    chat_id=c.chat_id, audio_model=aud_mdl,
+                )
+            self._consume_rpc_budget("media_clip", non_owner_max=2, owner_max=6)
             fname = _safe_fname(args.get("filename"), f"clip_{uuid.uuid4().hex[:6]}.mp4")
             if not fname.endswith(".mp4"):
                 fname += ".mp4"
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
-            res = await sm.clip(key, float(args.get("start") or 0), float(args.get("end") or 0), dest, chat_id=c.chat_id, client=c.client)
+            ws_root = self._ws_root()
+            res = await sm.clip(
+                key, float(args.get("start") or 0), float(args.get("end") or 0), dest,
+                chat_id=c.chat_id, client=c.client,
+                write_fn=lambda raw: safe_write_workspace(dest, raw, root=ws_root),
+            )
             if res.get("ok"):
                 res["path"] = f"/workspace/{dest.name}"
             return res

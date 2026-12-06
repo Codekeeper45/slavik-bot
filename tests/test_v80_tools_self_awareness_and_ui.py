@@ -64,9 +64,9 @@ def _make_tool_executor(db: Database, fake_client, chat_id: int = -1008001) -> T
 
 def test_1_all_44_tool_schemas_rewritten_and_within_budget():
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 51
-    assert len(set(names)) == 51
-    assert "chat_analytics" in names
+    assert len(names) == 52
+    assert len(set(names)) == 52
+    assert "chat_analytics" in names and "chat_info" in names
 
     raw = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     assert len(raw) < 33000, f"TOOL_SCHEMAS too big: {len(raw)}"

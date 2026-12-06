@@ -49,15 +49,21 @@ async def _ctx(td: str, *, sender_id: int, is_admin: bool):
     return db, ToolExecutor(tctx)
 
 
-@pytest.mark.parametrize("sender_id,is_admin", [(1000001066, True), (1000000001, False)])
-async def test_quieter_for_chat_admin_or_owner_lowers_only_unasked_activity(sender_id, is_admin):
+@pytest.mark.parametrize("sender_id,is_admin,expect_sp", [(1000001066, True, 0.08), (1000000001, False, 0.04)])
+async def test_quieter_for_chat_admin_or_owner_lowers_only_unasked_activity(sender_id, is_admin, expect_sp):
+    ToolExecutor._quieter_admin_cd.clear()
     with tempfile.TemporaryDirectory() as td:
         db, ex = await _ctx(td, sender_id=sender_id, is_admin=is_admin)
         try:
             res = await ex._do_manage_self_settings("quieter", reason="Макс просит не лезть сходу")
-            assert res["ok"] and res["before"]["spontaneous_chance"] == 0.08
-            assert res["after"] == {"spontaneous_chance": 0.04, "context_reply_threshold": 0.78, "context_reply_cooldown_sec": 60}
+            assert res["ok"] and res["changed"] is True and res["before"]["spontaneous_chance"] == 0.08
+            assert res["after"] == {
+                "spontaneous_chance": expect_sp,
+                "context_reply_threshold": 0.78,
+                "context_reply_cooldown_sec": 60,
+            }
             ch = await db.get_chat(CID)
+            assert float(ch["spontaneous_chance"]) == expect_sp
             assert float(ch["context_reply_threshold"]) == 0.78 and int(ch["context_reply_cooldown_sec"]) == 60
         finally:
             await db.close()

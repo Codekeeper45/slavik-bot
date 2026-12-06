@@ -74,6 +74,8 @@ class ToolContext:
     tool_results: dict[str, str] = field(default_factory=dict)
     turn_t0: float = 0.0
     max_turn_wall_sec: float = 600.0
+    owner_alert_fn: Any = None
+    on_write_forbidden: Any = None
     media_gate: Optional[MediaEgressGate] = None
     vec_mem: Optional[HybridVectorMemory] = None
     memory_engine: Any = None
@@ -270,16 +272,34 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 resolved.append(best_tid)
         return (resolved if resolved else None), title_map
 
-    async def _do_chat_members(self, query: str = "", limit: int = 50, admins_only: bool = False) -> list[dict[str, Any]]:
-        """List/search chat members WITH real admin/creator roles, custom titles, and anonymous-admin flags."""
+    async def _do_chat_members(
+        self,
+        query: str = "",
+        limit: int = 50,
+        admins_only: bool = False,
+        target_chat_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """List/search chat members WITH real admin/creator roles, custom titles, online status, and tg://user mentions."""
         c = self.ctx
         if not c.client:
             return []
         from telethon.tl.types import ChannelParticipantsAdmins, ChannelParticipantCreator, ChannelParticipantAdmin
 
+        cid_t = int(target_chat_id) if target_chat_id is not None else int(c.chat_id)
+
+        def _u_mention(name: str, un: str, uid: int) -> str:
+            if un:
+                return f"@{un.lstrip('@')}"
+            clean_nm = (name or f"id{uid}").replace("[", "(").replace("]", ")").strip()[:48] or f"id{uid}"
+            return f"[{clean_nm}](tg://user?id={uid})"
+
+        def _u_status(u: Any) -> str:
+            st = getattr(u, "status", None)
+            return type(st).__name__.replace("UserStatus", "").lower() if st is not None else ""
+
         admin_meta: dict[int, dict[str, Any]] = {}
         try:
-            adm_parts = await c.client.get_participants(c.chat_id, filter=ChannelParticipantsAdmins(), limit=50)
+            adm_parts = await c.client.get_participants(cid_t, filter=ChannelParticipantsAdmins(), limit=50)
             for u in (adm_parts or []):
                 p_obj = getattr(u, "participant", None)
                 is_creator = isinstance(p_obj, ChannelParticipantCreator)
@@ -295,18 +315,23 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                     "user": u,
                 }
         except Exception as e:
-            log.debug("get_participants(Admins) skipped chat=%s: %s", c.chat_id, e)
+            log.debug("get_participants(Admins) skipped chat=%s: %s", cid_t, e)
 
-        lim = max(1, min(100, int(limit or 50)))
+        lim = max(1, min(200, int(limit or 50)))
         if admins_only:
             out_a: list[dict[str, Any]] = []
             for uid_a, meta in admin_meta.items():
                 u = meta["user"]
+                nm = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64]
+                un = getattr(u, "username", "") or ""
                 out_a.append({
                     "user_id": uid_a,
-                    "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
-                    "username": getattr(u, "username", "") or "",
+                    "name": nm,
+                    "username": un,
+                    "mention": _u_mention(nm, un, uid_a),
                     "is_bot": bool(getattr(u, "bot", False)),
+                    "is_premium": bool(getattr(u, "premium", False)),
+                    "status": _u_status(u),
                     "is_admin": True,
                     "role": meta["role"],
                     "custom_title": meta["custom_title"],
@@ -315,16 +340,21 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             return out_a[:lim]
 
         q = str(query or "").strip()[:60]
-        parts = await c.client.get_participants(c.chat_id, limit=lim, search=q)
+        parts = await c.client.get_participants(cid_t, limit=lim, search=q)
         out_u: list[dict[str, Any]] = []
         for u in (parts or []):
             uid_u = int(u.id)
             am = admin_meta.get(uid_u)
+            nm = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64]
+            un = getattr(u, "username", "") or ""
             out_u.append({
                 "user_id": uid_u,
-                "name": f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()[:64],
-                "username": getattr(u, "username", "") or "",
+                "name": nm,
+                "username": un,
+                "mention": _u_mention(nm, un, uid_u),
                 "is_bot": bool(getattr(u, "bot", False)),
+                "is_premium": bool(getattr(u, "premium", False)),
+                "status": _u_status(u),
                 "is_admin": bool(am),
                 "role": am["role"] if am else "member",
                 "custom_title": am["custom_title"] if am else "",
@@ -654,15 +684,15 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 lambda: c.client(SendReactionRequest(peer=c.chat_id, msg_id=mid, reaction=[])),
                 remember_own=False,
             )
+            left = await self._own_reactions_now(mid)
+            if left:
+                return f"Ошибка: снять не вышло — на #{mid} по-прежнему стоит твоя реакция {' '.join(left)}."
             if c.db is not None and hasattr(c.db, "remove_bot_reaction"):
                 try:
                     await c.db.remove_bot_reaction(chat_id=c.chat_id, msg_id=mid)
                 except Exception:
                     pass
             emit_event("reaction_removed", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={})
-            left = await self._own_reactions_now(mid)
-            if left:
-                return f"Снять не вышло: на #{mid} по-прежнему стоит твоя реакция {' '.join(left)}."
             checked = " (проверено в Telegram)" if left is not None else ""
             return f"Своя реакция с сообщения #{mid} снята{checked}. Реакции на других сообщениях этим вызовом не трогались."
         em = normalize_tg_reaction_emoji((emoji or "👍").strip()[:8] or "👍")
@@ -682,6 +712,12 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 )
             else:
                 raise
+        now_own = await self._own_reactions_now(mid)
+        if now_own is not None:
+            em_norm = em.replace("\ufe0f", "")
+            own_norm = {str(x).replace("\ufe0f", "") for x in now_own}
+            if em_norm not in own_norm:
+                return f"Ошибка: Telegram не показал реакцию {em} на #{mid} после отправки (сейчас твои: {' '.join(now_own) or 'нет'})."
         if c.db is not None and hasattr(c.db, "upsert_message_reactions"):
             try:
                 me = await c.client.get_me() if c.client else None
@@ -694,9 +730,6 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             except Exception:
                 pass
         emit_event("reaction_sent", chat_id=c.chat_id, user_id=c.sender_id, msg_id=mid, turn_id=c.turn_id, data={"emoji": em})
-        now_own = await self._own_reactions_now(mid)
-        if now_own is not None and em not in now_own:
-            return f"Telegram не показал реакцию {em} на #{mid} после отправки (сейчас твои: {' '.join(now_own) or 'нет'})."
         return f"Реакция {em} на #{mid} поставлена."
 
     async def _own_reactions_now(self, msg_id: int) -> Optional[list[str]]:
@@ -708,6 +741,8 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             m = await c.client.get_messages(c.chat_id, ids=int(msg_id))
         except Exception:
             return None
+        if isinstance(m, list):
+            m = m[0] if m else None
         if not m:
             return None
         res = getattr(getattr(m, "reactions", None), "results", None) or []
@@ -960,13 +995,20 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                     pass
         return f"{moved_note}Удалил свои сообщения: {', '.join(f'#{i}' for i in verified)}."
 
+    _quieter_admin_cd: dict[int, float] = {}
+
     async def _do_be_quieter(self, reason: str = "") -> dict[str, Any]:
-        """«Вмешивайся реже» from Owner or a chat admin: only lowers Slavik's unasked activity in this chat
-        (random chance halves, Decision-1 bar +0.1, pause between interjections x2) and returns the real before/after."""
+        """«Вмешивайся реже» from Owner or a chat admin (incl. anonymous group admins).
+        For non-owner chat admins, lowers ONLY Decision-1 (`context_ai`) threshold/cooldown with a 1h per-chat
+        cooldown and owner alert (Owner's `spontaneous_chance` stays untouched per AGENTS.md Art. 6).
+        Owner himself lowers both `spontaneous_chance` and `context_ai`."""
         c = self.ctx
         if c.is_dm:
             raise ValueError("В личке Славик сам не вклинивается — менять нечего")
         allowed = bool(c.is_owner)
+        is_anon_admin = bool(not c.is_dm and int(c.sender_id or 0) == int(c.chat_id or 0))
+        if not allowed and is_anon_admin:
+            allowed = True
         if not allowed and c.client is not None:
             try:
                 perms = await c.client.get_permissions(c.chat_id, c.sender_id)
@@ -975,22 +1017,58 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
                 allowed = False
         if not allowed:
             raise PermissionError("Сделать Славика тише в чате могут только админы этого чата или Owner — у спросившего таких прав нет.")
+        now = time.time()
+        if not c.is_owner:
+            last_cd = float(self._quieter_admin_cd.get(int(c.chat_id), 0.0))
+            if now - last_cd < 3600.0:
+                rem_min = max(1, int((3600.0 - (now - last_cd)) // 60))
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "note": f"В этом чате порог уже снижали недавно — следующее снижение админом доступно через ~{rem_min} мин.",
+                }
         ch = await c.db.get_chat(c.chat_id) or {}
         before = {
             "spontaneous_chance": float(ch.get("spontaneous_chance") or 0.0),
             "context_reply_threshold": float(ch.get("context_reply_threshold") or 0.68),
             "context_reply_cooldown_sec": int(ch.get("context_reply_cooldown_sec") or 25),
         }
-        sp = round(before["spontaneous_chance"] * 0.5, 4)
-        after = {
-            "spontaneous_chance": sp if sp >= 0.005 else 0.0,
-            "context_reply_threshold": round(min(0.95, before["context_reply_threshold"] + 0.1), 2),
-            "context_reply_cooldown_sec": int(min(3600, max(60, before["context_reply_cooldown_sec"] * 2))),
-        }
+        after = dict(before)
+        if c.is_owner and before["spontaneous_chance"] > 0.0:
+            sp = round(before["spontaneous_chance"] * 0.5, 4)
+            after["spontaneous_chance"] = sp if sp >= 0.005 else 0.0
+        after["context_reply_threshold"] = round(min(0.95, before["context_reply_threshold"] + 0.1), 2)
+        after["context_reply_cooldown_sec"] = int(min(3600, max(60, before["context_reply_cooldown_sec"] * 2)))
+        if after == before:
+            return {
+                "ok": True,
+                "changed": False,
+                "before": before,
+                "after": after,
+                "note": "Автономные вклинивания в этом чате уже выключены или стоят на минимуме — ничего не менялось.",
+            }
         await c.db.update_chat(c.chat_id, **after)
+        if not c.is_owner:
+            self._quieter_admin_cd[int(c.chat_id)] = now
         await c.db.log_audit("self_quieter", chat_id=c.chat_id, user_id=c.sender_id, summary=f"{before} -> {after} ({(reason or '')[:80]})")
-        return {"ok": True, "before": before, "after": after,
-                "note": "Сделано: в этом чате Славик теперь реже вклинивается сам. На прямые обращения отвечает как раньше."}
+        if not c.is_owner and callable(getattr(c, "owner_alert_fn", None)):
+            try:
+                title_c = str(ch.get("title") or c.chat_id)
+                await c.owner_alert_fn(
+                    f"ℹ️ Админ {c.sender_name} в чате «{title_c}» (`{c.chat_id}`) снизил автономные вклинивания (`quieter`): "
+                    f"threshold {before['context_reply_threshold']}→{after['context_reply_threshold']}, "
+                    f"cooldown {before['context_reply_cooldown_sec']}→{after['context_reply_cooldown_sec']}с "
+                    f"(spontaneous не тронут). Причина: {(reason or 'не указана')[:100]}"
+                )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "changed": True,
+            "before": before,
+            "after": after,
+            "note": "Сделано: в этом чате Славик теперь реже вклинивается сам. На прямые обращения отвечает как раньше.",
+        }
 
     async def _do_manage_self_settings(
         self,
@@ -1514,7 +1592,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
         if name in (
-            "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
+            "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "chat_info", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_analytics", "recall", "memory_open",
             "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
             "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",

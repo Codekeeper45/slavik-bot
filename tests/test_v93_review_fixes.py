@@ -86,6 +86,7 @@ async def test_style_consult_passes_facts_to_style_model(tmp_path: Path):
     db = Database(settings.db_path)
     await db.connect()
     try:
+        await db.set_setting("style_coach_enabled", "1")
         seen: dict = {}
 
         async def _chat_complete(*, messages, model, **kw):

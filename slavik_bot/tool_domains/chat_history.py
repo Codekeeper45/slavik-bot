@@ -46,7 +46,7 @@ class ChatHistoryMixin:
         return None
 
     async def _ensure_period_coverage(
-        self, start_ts: Optional[float], end_ts: Optional[float] = None, *, time_budget_sec: float = 60.0
+        self, start_ts: Optional[float], end_ts: Optional[float] = None, *, time_budget_sec: float = 35.0
     ) -> dict[str, Any]:
         """Local-cache tools call this first: pull the uncovered part of [start_ts, end_ts) from Telegram."""
         from ..history_sync import ensure_history_coverage
@@ -62,7 +62,8 @@ class ChatHistoryMixin:
             return await ensure_history_coverage(
                 c.client, c.db, c.chat_id,
                 start_ts=start_ts, end_ts=end_ts, me_id=me_id,
-                time_budget_sec=time_budget_sec,
+                owner_id=int(getattr(c.settings, "owner_id", 0) or 0),
+                time_budget_sec=min(float(time_budget_sec), 45.0),
                 max_keep=int(getattr(c.settings, "max_stored_msgs_per_chat", 25000) or 25000),
             )
         except Exception as e:

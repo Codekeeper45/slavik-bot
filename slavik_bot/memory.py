@@ -404,7 +404,7 @@ def format_history_lines(
             sid_m = int(m.get("sender_id") or 0)
             raw_sn = str(m.get("sender_name") or "").strip()
             if owner_id and sid_m == int(owner_id):
-                who = "Owner"
+                who = raw_sn if raw_sn == "Owner (с аккаунта Славика)" else "Owner"
             elif sid_m == 0 or raw_sn == "0":
                 who = "Админ чата [анонимный админ]"
             elif sid_m < 0:

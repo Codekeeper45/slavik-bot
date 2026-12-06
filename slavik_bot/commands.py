@@ -2133,30 +2133,44 @@ class CommandHandler:
             if sub in ("reset", "сброс", "очистить"):
                 # Safety catch: the reset wipes the whole local archive of the chat (not just the
                 # recent window), so it runs only after a fresh, chat-bound confirmation code.
+                from .persona import TZ_LOCAL
+
                 now_ts = time.time()
                 pending = self._pending_resets.get(chat_id)
                 code_arg = args[1].strip() if len(args) > 1 else ""
                 if pending and code_arg and code_arg == pending[0] and now_ts <= pending[1]:
                     self._pending_resets.pop(chat_id, None)
-                    backup = await self.db.export_chat_context(chat_id)
+                    try:
+                        backup = await self.db.export_chat_context(chat_id)
+                    except Exception as bk_err:
+                        log.error("Reset backup failed chat=%s: %s", chat_id, bk_err)
+                        await reply_html(
+                            f"⚠️ Не удалось сохранить резервную копию ({esc_html(type(bk_err).__name__)}). "
+                            "Сброс отменён, архив не тронут."
+                        )
+                        return True
                     await self.db.clear_chat_context(chat_id)
                     log.warning("Owner reset chat context chat=%s backup=%s", chat_id, backup)
                     await reply_html(
                         "Архив сообщений, выжимка и векторный индекс этого чата удалены.\n"
-                        + (f"Копия удалённого: <code>{esc_html(str(backup))}</code>" if backup else "Удалять было нечего")
+                        + (f"Копия удалённого сохранена: <code>{esc_html(backup.name)}</code>" if backup else "Удалять было нечего")
                     )
                     return True
-                if code_arg and pending:
+                if code_arg:
                     self._pending_resets.pop(chat_id, None)
-                    await reply_html("Код не подошёл или истёк. Сброс отменён, ничего не удалено")
+                    await reply_html(
+                        "Код не подошёл или истёк. Сброс отменён, ничего не удалено"
+                        if pending
+                        else "Нет активного запроса на сброс. Чтобы запросить новый код, отправь просто <code>/славик сброс</code>."
+                    )
                     return True
                 st = await self.db.count_chat_context(chat_id)
                 code = f"{uuid.uuid4().int % 10000:04d}"
                 self._pending_resets[chat_id] = (code, now_ts + 120.0)
                 span = ""
                 if st["messages"]:
-                    d_from = datetime.fromtimestamp(st["ts_min"]).strftime("%d.%m.%Y")
-                    d_to = datetime.fromtimestamp(st["ts_max"]).strftime("%d.%m.%Y")
+                    d_from = datetime.fromtimestamp(st["ts_min"], TZ_LOCAL).strftime("%d.%m.%Y")
+                    d_to = datetime.fromtimestamp(st["ts_max"], TZ_LOCAL).strftime("%d.%m.%Y")
                     span = f" (с {d_from} по {d_to})"
                 await reply_html(
                     "⚠️ <b>Сброс необратим.</b> Будет удалено в этом чате:\n"

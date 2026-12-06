@@ -319,7 +319,18 @@ class MediaSocialMixin:
         if target_id and not c.is_owner:
             row_ig = await c.db.get_message_by_id(c.chat_id, int(target_id))
             ig_uid = int((row_ig or {}).get("sender_id") or 0)
-            if ig_uid and hasattr(c.db, "is_user_ignored") and await c.db.is_user_ignored(ig_uid, str((row_ig or {}).get("sender_username") or "")):
+            ig_un = str((row_ig or {}).get("sender_username") or "")
+            if not row_ig and c.client is not None:
+                try:
+                    live_ig = await c.client.get_messages(c.chat_id, ids=int(target_id))
+                    if isinstance(live_ig, list):
+                        live_ig = live_ig[0] if live_ig else None
+                    if live_ig is not None:
+                        ig_uid = int(getattr(live_ig, "sender_id", 0) or 0)
+                        ig_un = str(getattr(getattr(live_ig, "sender", None), "username", "") or "")
+                except Exception:
+                    ig_uid = 0
+            if (ig_uid or ig_un) and hasattr(c.db, "is_user_ignored") and await c.db.is_user_ignored(ig_uid, ig_un):
                 return {
                     "ok": False,
                     "error": (

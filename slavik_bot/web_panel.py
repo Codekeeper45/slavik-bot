@@ -547,7 +547,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             fields["active_hours"] = ah_s
         updated = await db.update_chat(chat_id, **fields)
         if fields.get("enabled") == 1 and not (prev and prev.get("enabled")):
-            bot._spawn_bg(bot.backfill_chat_history(chat_id, limit=150))
+            if hasattr(bot, "heal_recent_history"):
+                bot._spawn_bg(bot.heal_recent_history(chat_id))
+            else:
+                bot._spawn_bg(bot.backfill_chat_history(chat_id, limit=150))
         return {"ok": True, "chat": updated}
 
     @app.post("/api/chats/{chat_id}/backfill", dependencies=[Depends(require_auth)])
@@ -556,9 +559,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         return {"ok": True, "chat_id": chat_id, "saved": saved}
 
     @app.post("/api/chats/{chat_id}/sync_history", dependencies=[Depends(require_auth)])
-    async def sync_chat_history(chat_id: int, days: float = 7.0):
-        """Pull missing real Telegram history (head + interior holes) for the last `days` into the local cache."""
-        return await bot.heal_recent_history(chat_id, days=max(1.0, min(60.0, float(days))))
+    async def sync_chat_history(chat_id: int, days: float = 7.0, background: bool = False):
+        """Pull missing real Telegram history (head + tail + interior holes) for the last `days` into the local cache."""
+        d_clamped = max(1.0, min(60.0, float(days)))
+        if background:
+            bot._spawn_bg(bot.heal_recent_history(chat_id, days=d_clamped))
+            return {"ok": True, "chat_id": chat_id, "status": "queued", "days": d_clamped}
+        return await bot.heal_recent_history(chat_id, days=d_clamped, time_budget_sec=45.0)
 
     @app.post("/api/chats/{chat_id}/reindex", dependencies=[Depends(require_auth)])
     async def reindex_chat(chat_id: int):
@@ -596,8 +603,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/chats/{chat_id}/reset", dependencies=[Depends(require_auth)])
     async def reset_chat(chat_id: int):
+        backup = await db.export_chat_context(chat_id)
         await db.clear_chat_context(chat_id)
-        return {"ok": True}
+        return {"ok": True, "backup": backup.name if backup else None}
 
     @app.post("/api/chats/{chat_id}/pulse", dependencies=[Depends(require_auth)])
     async def refresh_pulse(chat_id: int):

@@ -73,24 +73,41 @@ class TurnAlbum:
 
     async def fulfil(self, idx: int, raw: bytes, *, name: str, caption: str = "") -> tuple[int, str]:
         """An art job delivers its picture and waits for the album to go out. Returns (msg_id, album note)."""
-        sl = self.slots[idx]
         loop = asyncio.get_running_loop()
-        sl.future = loop.create_future()
-        sl.state, sl.raw, sl.name, sl.caption, sl.ready_at = "ready", raw, name, caption, time.time()
-        if self.flushed:
-            # The album already left without this straggler: send it alone now.
+        send_alone = False
+        batch_to_send: list[int] = []
+        async with self._lock:
+            sl = self.slots[idx]
+            sl.future = loop.create_future()
+            sl.raw, sl.name, sl.caption, sl.ready_at = raw, name, caption, time.time()
+            if self.flushed:
+                # The album already left without this straggler: claim solo send atomically so timer cannot double-send.
+                sl.state = "sending"
+                send_alone = True
+            else:
+                sl.state = "ready"
+                if self.sealed and not any(s.state == "pending" for s in self.slots):
+                    self.flushed = True
+                    batch_to_send = [i for i, s in enumerate(self.slots) if s.state == "ready"]
+                    for i in batch_to_send:
+                        self.slots[i].state = "sending"
+        if send_alone:
             await self._send([idx])
-        else:
-            await self._maybe_flush()
-        return await sl.future
+        elif batch_to_send:
+            if self._timer is not None and not self._timer.done() and self._timer is not asyncio.current_task():
+                self._timer.cancel()
+            await self._send(batch_to_send)
+        return await self.slots[idx].future
 
     async def withdraw(self, idx: int) -> None:
-        if 0 <= idx < len(self.slots) and self.slots[idx].state == "pending":
-            self.slots[idx].state = "failed"
+        async with self._lock:
+            if 0 <= idx < len(self.slots) and self.slots[idx].state == "pending":
+                self.slots[idx].state = "failed"
         await self._maybe_flush()
 
     async def seal(self) -> None:
-        self.sealed = True
+        async with self._lock:
+            self.sealed = True
         await self._maybe_flush()
         if not self.flushed and self._timer is None:
             self._timer = asyncio.create_task(self._straggler_timer())
@@ -100,19 +117,29 @@ class TurnAlbum:
         try:
             while not self.flushed:
                 await asyncio.sleep(STRAGGLER_POLL_SEC)
-                ready_ts = [s.ready_at for s in self.slots if s.state == "ready"]
-                if ready_ts and time.time() - min(ready_ts) >= STRAGGLER_WAIT_SEC:
-                    async with self._lock:
-                        if not self.flushed:
-                            self.flushed = True
-                            await self._send([i for i, s in enumerate(self.slots) if s.state == "ready"])
-                    return
-                if not ready_ts and not any(s.state == "pending" for s in self.slots):
+                to_send: list[int] = []
+                done = False
+                async with self._lock:
+                    if self.flushed:
+                        return
+                    ready_ts = [s.ready_at for s in self.slots if s.state == "ready"]
+                    if ready_ts and time.time() - min(ready_ts) >= STRAGGLER_WAIT_SEC:
+                        self.flushed = True
+                        to_send = [i for i, s in enumerate(self.slots) if s.state == "ready"]
+                        for i in to_send:
+                            self.slots[i].state = "sending"
+                        done = True
+                    elif not ready_ts and not any(s.state == "pending" for s in self.slots):
+                        done = True
+                if to_send:
+                    await self._send(to_send)
+                if done:
                     return
         except asyncio.CancelledError:
             return
 
     async def _maybe_flush(self) -> None:
+        ready: list[int] = []
         async with self._lock:
             if self.flushed or not self.sealed:
                 return
@@ -120,6 +147,8 @@ class TurnAlbum:
                 return
             self.flushed = True
             ready = [i for i, s in enumerate(self.slots) if s.state == "ready"]
+            for i in ready:
+                self.slots[i].state = "sending"
         if self._timer is not None and not self._timer.done() and self._timer is not asyncio.current_task():
             self._timer.cancel()
         if ready:

@@ -32,16 +32,24 @@ class ToolDispatchMixin:
                     DEFAULT_STYLE_COACH_MODEL,
                     generate_style_coach_hint,
                 )
+                sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+                if not sc_on:
+                    return "ОТКАЗ: StyleCoach отключён в глобальных настройках Owner — формулируй сам."
                 facts_sc = str(args.get("facts") or "").strip()
                 draft_sc = str(args.get("draft") or "").strip()
                 goal_sc = str(args.get("goal") or "").strip()
                 if not (facts_sc or draft_sc):
                     return "Ошибка: передай facts (что нашёл и проверил) и/или draft (свой черновик ответа)."
                 mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-                int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+                base_int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower() or DEFAULT_STYLE_COACH_INTENSITY
+                _int_levels = ("soft", "balanced", "sharp", "spicy")
+                if base_int_sc not in _int_levels:
+                    base_int_sc = DEFAULT_STYLE_COACH_INTENSITY if DEFAULT_STYLE_COACH_INTENSITY in _int_levels else "balanced"
+                int_sc = base_int_sc
                 intensity_arg = str(args.get("intensity") or "").strip().lower()
-                if intensity_arg in ("soft", "balanced", "sharp", "spicy"):
-                    int_sc = intensity_arg
+                if intensity_arg in _int_levels:
+                    # Never allow tool args / prompt injection to escalate above Owner's global intensity cap.
+                    int_sc = _int_levels[min(_int_levels.index(intensity_arg), _int_levels.index(base_int_sc))]
                 prm_sc = str(await c.db.get_setting("style_coach_prompt", "") or "").strip()
                 recent_sc = await c.db.get_recent_messages(c.chat_id, limit=16, thread_id=(int(c.thread_id) if c.thread_id else None))
                 req_sc = (
@@ -68,7 +76,7 @@ class ToolDispatchMixin:
                     consult_request=req_sc,
                 )
                 if not res_sc.get("ok"):
-                    return f"Совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
+                    return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
                 return (
                     f"Варианты подачи (градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). Это совет, не текст для "
                     "копирования: факты бери только свои, в чат не упоминай, что советовался.\n" + str(res_sc.get("hint") or "")
@@ -328,56 +336,63 @@ class ToolDispatchMixin:
                             f"В этом чате прямо сейчас уже рисуется арт #{aj['job_id']} («{str(aj.get('raw_request') or '')[:80]}», идёт {age_s}с). "
                             "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
                         )
+                no_refs_arg = bool(args.get("no_refs", False))
                 media_ids: list[int] = []
-                for x in (args.get("ref_media_ids") or [])[:6]:
-                    if str(x).isdigit():
-                        m_it = await self._get_visible_media(int(x))
-                        if m_it:
-                            media_ids.append(int(x))
-                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
-                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
-                ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
+                ref_urls: list[str] = []
+                p_raw: list[str] = []
+                ref_msg_ids_clean: list[int] = []
+                include_sender_av_arg = False
                 ref_notes = str(args.get("ref_notes") or "").strip()[:500]
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
-                # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
-                # If edit_mode=True and no ref_msg_ids were supplied while replying to visual media, auto-carry that replied image.
-                if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean:
-                    try:
-                        r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
-                        if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
-                            ref_msg_ids_clean.append(int(c.reply_to_id))
-                    except Exception:
-                        pass
-                eff_edit_mode = edit_mode_arg
+                if not no_refs_arg:
+                    for x in (args.get("ref_media_ids") or [])[:6]:
+                        if str(x).isdigit():
+                            m_it = await self._get_visible_media(int(x))
+                            if m_it:
+                                media_ids.append(int(x))
+                    ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
+                    p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:5]
+                    ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
+                    include_sender_av_arg = bool(args.get("include_sender_avatar", False))
 
-                # v4.1+: Auto-extract chat members the HUMAN named in the request (stretched nicks, Unicode fonts), even if the
-                # model forgot participant_names. Only the user's words are scanned: Slavik's own scene prompt is description
-                # («чашки кофе»), and matching it pulled in «Злой Кофе Чайников» on 06.12. Whom to add himself, Slavik names.
-                if len(p_raw) < 5 and c.trigger_text:
-                    try:
-                        me_uid = 0
+                    # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
+                    # If edit_mode=True and no ref_msg_ids were supplied while replying to visual media, auto-carry that replied image.
+                    if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean:
                         try:
-                            me_o = await c.client.get_me() if c.client else None
-                            me_uid = int(getattr(me_o, "id", 0) or 0)
+                            r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
+                            if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
+                                ref_msg_ids_clean.append(int(c.reply_to_id))
                         except Exception:
-                            me_uid = 0
-                        auto_hits = await c.art.extract_requested_participants(
-                            c.client, c.chat_id, str(c.trigger_text), exclude_bot_id=me_uid
-                        )
-                        existing_low = {x.lower() for x in p_raw}
-                        for _, nm_h, _ in auto_hits:
-                            if nm_h.lower() not in existing_low and len(p_raw) < 5:
-                                p_raw.append(nm_h)
-                                existing_low.add(nm_h.lower())
-                    except Exception:
-                        pass
+                            pass
 
-                has_any_ref = bool(media_ids or ref_urls or ref_msg_ids_clean or p_raw or args.get("include_sender_avatar"))
+                    # v4.1+: Auto-extract chat members the HUMAN named in the request (stretched nicks, Unicode fonts), even if the
+                    # model forgot participant_names. Only the user's words are scanned (never Slavik's scene prompt).
+                    if len(p_raw) < 5 and c.trigger_text:
+                        try:
+                            me_uid = 0
+                            try:
+                                me_o = await c.client.get_me() if c.client else None
+                                me_uid = int(getattr(me_o, "id", 0) or 0)
+                            except Exception:
+                                me_uid = 0
+                            auto_hits = await c.art.extract_requested_participants(
+                                c.client, c.chat_id, str(c.trigger_text), exclude_bot_id=me_uid
+                            )
+                            existing_low = {x.lower() for x in p_raw}
+                            for _, nm_h, _ in auto_hits:
+                                if nm_h.lower() not in existing_low and len(p_raw) < 5:
+                                    p_raw.append(nm_h)
+                                    existing_low.add(nm_h.lower())
+                        except Exception:
+                            pass
+                eff_edit_mode = edit_mode_arg and not no_refs_arg
+
+                has_any_ref = bool(media_ids or ref_urls or ref_msg_ids_clean or p_raw or include_sender_av_arg)
                 # Agentic Pre-Generation Research Gate:
-                # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn,
-                # nudge the model ONCE to gather & inspect real refs first (Research -> Inspect -> Select -> Generate)!
-                if not has_any_ref and not c.used_research_in_turn and not c.art_research_nudged:
+                # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn
+                # (and NOT explicitly requesting `no_refs=True`), nudge ONCE to gather & inspect real refs first!
+                if not no_refs_arg and not has_any_ref and not c.used_research_in_turn and not c.art_research_nudged:
                     needs_refs = self._needs_art_canon_check(c.trigger_text, prompt, as_sticker=bool(args.get("as_sticker")))
                     if needs_refs:
                         c.art_research_nudged = True
@@ -393,7 +408,13 @@ class ToolDispatchMixin:
                             "2) Если это аниме/игра/фандом/известный персонаж — вызови параллельно `pinterest(action='search')` + `web_image_search` (+ `web_search` для деталей внешности), "
                             "осмотри 1–2 лучших кандидата через `web_inspect_image`, выбери самый точный URL в `ref_urls` — и только потом вызывай `generate_art`!"
                         )
-                q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
+                q = await c.quotas.check_and_consume(
+                    c.chat_id,
+                    c.quota_user_id,
+                    kind="art",
+                    is_dm=c.is_dm,
+                    skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
+                )
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
                 resolved_names: list[str] = []
@@ -409,7 +430,7 @@ class ToolDispatchMixin:
                     except Exception:
                         unresolved_names.append(pn)
                 refs_planned: list[str] = []
-                if bool(args.get("include_sender_avatar", False)):
+                if include_sender_av_arg:
                     refs_planned.append(f"аватар {c.sender_name}")
                 for rn in resolved_names:
                     refs_planned.append(f"аватар {rn}")
@@ -442,7 +463,7 @@ class ToolDispatchMixin:
                     user_name=c.sender_name,
                     raw_request=prompt,
                     participant_names=resolved_names,
-                    include_sender_avatar=bool(args.get("include_sender_avatar", False)),
+                    include_sender_avatar=include_sender_av_arg,
                     ref_msg_ids=ref_msg_ids_clean,
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
@@ -453,13 +474,13 @@ class ToolDispatchMixin:
                     thread_id=int(c.thread_id or 0),
                     ref_notes=ref_notes,
                     edit_mode=eff_edit_mode,
-                    no_refs=bool(args.get("no_refs", False)),
+                    no_refs=no_refs_arg,
                 )
                 c.art_jobs_spawned_in_turn += 1
                 refs_note = (
                     f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
                     if refs_planned
-                    else (" | Без единого референса (no_refs)" if bool(args.get("no_refs", False)) else " | Рефов нет: ни аватаров, ни фото (лор-лист фандома может подтянуться, если нужен строгий ноль — no_refs=true)")
+                    else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото (лор-лист фандома может подтянуться, если нужен строгий ноль — no_refs=true)")
                 )
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
@@ -1121,6 +1142,17 @@ class ToolDispatchMixin:
                     "или topic_ids=['all'] в chat_read_history / chat_search / get_chat_digest / find_chat_references / hybrid_search:\n"
                     + "\n".join(lines_tp)
                 )
+
+            if name == "chat_info":
+                from .chat_info import exec_chat_info
+                out_ci = await exec_chat_info(
+                    self,
+                    action=str(args.get("action") or "info"),
+                    chat_query=str(args.get("chat_query") or ""),
+                    query=str(args.get("query") or ""),
+                    limit=int(args.get("limit") or 100),
+                )
+                return wrap_untrusted("данные о чатах и участниках из Telegram", out_ci)
 
             if name == "chat_read_history":
                 mode = str(args.get("mode") or "oldest").strip().lower()
@@ -1800,6 +1832,12 @@ class ToolDispatchMixin:
 
             return f"Неизвестный инструмент: {name}"
         except Exception as e:
+            if type(e).__name__ in ("ChatWriteForbiddenError", "ChannelPrivateError", "UserBannedInChannelError"):
+                if callable(getattr(c, "on_write_forbidden", None)):
+                    try:
+                        await c.on_write_forbidden(e)
+                    except Exception:
+                        pass
             err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             log.warning("Tool %s error: %s", name, err_msg)
             return f"Ошибка инструмента {name}: {public_error(e) or type(e).__name__}"
