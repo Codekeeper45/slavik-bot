@@ -1118,6 +1118,15 @@ class AntiBanSender:
                     raise
             mid = msg.id if msg else None
             self._mark_sent(chat_id, mid)
+            if mid and self._sim_capture_chat_id and int(chat_id) == self._sim_capture_chat_id:
+                self._sim_capture_out.append({
+                    "kind": "voice" if voice_note else action,
+                    "msg_id": int(mid),
+                    "filename": str(getattr(file_obj, "name", "") or ""),
+                    "text": strip_html_tags(caption or "")[:950],
+                    "thread_id": int(thread_id or 0),
+                    "reply_to": eff_rt,
+                })
             emit_event(
                 "outbound_send",
                 chat_id=chat_id,

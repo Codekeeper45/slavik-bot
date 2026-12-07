@@ -167,12 +167,14 @@ class CommandHandler:
         is_dm: bool = False,
         parse_mode: str | None = "html",
         auto_delete_sec: float = 30.0,
+        thread_id: int = 0,
     ) -> list[int]:
         chat_cfg = await self.db.get_chat(chat_id) or {}
         allow_links = bool(chat_cfg.get("allow_tg_links", 1))
+        tid_i = int(thread_id or 0)
         receipts = await self.sender.send_burst(
             client, chat_id, text, reply_to=reply_to, burst_enabled=False, parse_mode=parse_mode,
-            allow_tg_links=allow_links, return_receipts=True,
+            allow_tg_links=allow_links, thread_id=tid_i, return_receipts=True,
         )
         sent_ids = [int(rc["msg_id"]) for rc in receipts if rc.get("msg_id")]
         if receipts:
@@ -191,6 +193,7 @@ class CommandHandler:
                         text=str(rc.get("text") or "")[:4000],
                         is_bot=True,
                         max_keep=self.settings.max_stored_msgs_per_chat,
+                        thread_id=tid_i,
                     )
             except Exception:
                 pass
@@ -987,9 +990,23 @@ class CommandHandler:
         args = parts[1:]
         chat_id = event.chat_id
 
+        _rt_cmd = getattr(getattr(event, "message", None), "reply_to", None) or getattr(event, "reply_to", None)
+        cmd_thread_id = (
+            int(getattr(_rt_cmd, "reply_to_top_id", None) or getattr(_rt_cmd, "reply_to_msg_id", None) or 0)
+            if (_rt_cmd and getattr(_rt_cmd, "forum_topic", False))
+            else 0
+        )
+
         async def reply_html(msg: str, auto_delete_sec: float = 30.0) -> None:
             await self._send_cmd_reply(
-                client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=auto_delete_sec
+                client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode="html",
+                auto_delete_sec=auto_delete_sec, thread_id=cmd_thread_id,
+            )
+
+        async def reply_md(msg: str, auto_delete_sec: float = 0.0) -> None:
+            await self._send_cmd_reply(
+                client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode=None,
+                auto_delete_sec=auto_delete_sec, thread_id=cmd_thread_id,
             )
 
         # ---- Owner Blacklist (/слигнор, /слразигнор, /слчс) ----
@@ -1687,43 +1704,43 @@ class CommandHandler:
                     await reply_html("Остановить игру может только её запустивший или владелец бота.", auto_delete_sec=20.0)
                     return True
                 res = await self.games.stop_game(chat_id)
-                await reply_html(esc_html(res.get("message") or "Игра остановлена."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or "Игра остановлена."), auto_delete_sec=0.0)
                 return True
             if sub in ("+", "войти", "join", "играю"):
                 res = await self.games.advance_action(chat_id, "join", user_id=sender_id, user_name=sender_name, username=sender_un, role=rest)
-                await reply_html(esc_html(res.get("message") or "Готово."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or "Готово."), auto_delete_sec=0.0)
                 return True
             if sub in ("-", "выйти", "leave"):
                 res = await self.games.advance_action(chat_id, "leave", user_id=sender_id, user_name=sender_name, username=sender_un)
-                await reply_html(esc_html(res.get("message") or "Вышел из лобби."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or "Вышел из лобби."), auto_delete_sec=0.0)
                 return True
             if sub in ("старт", "раздать", "deal", "поехали"):
                 if not await _can_manage_game():
                     await reply_html("Запустить раздачу может только инициатор игры или владелец бота.", auto_delete_sec=20.0)
                     return True
                 res = await self.games.advance_action(chat_id, "deal", user_id=sender_id, user_name=sender_name, role=rest)
-                await reply_html(esc_html(res.get("public_prompt") or res.get("message") or "Раздача завершена!"), auto_delete_sec=0.0)
+                await reply_md(str(res.get("public_prompt") or res.get("message") or "Раздача завершена!"), auto_delete_sec=0.0)
                 return True
             if sub in ("площадь", "карта", "square"):
                 res = await self.games.advance_action(chat_id, "town_square", user_id=sender_id, user_name=sender_name)
                 if not res.get("ok"):
-                    await reply_html(esc_html(res.get("message") or "Не удалось показать площадь."))
+                    await reply_md(str(res.get("message") or "Не удалось показать площадь."), auto_delete_sec=20.0)
                 return True
             if sub in ("лист", "роли", "script"):
                 from .clocktower import format_script_reference_ru
-                await reply_html(esc_html(format_script_reference_ru()), auto_delete_sec=0.0)
+                await reply_md(format_script_reference_ru(), auto_delete_sec=0.0)
                 return True
             if sub in ("номинация", "выдвигаю", "nom"):
                 res = await self.games.advance_action(chat_id, "nominate", user_id=sender_id, user_name=sender_name, target=rest)
-                await reply_html(esc_html(res.get("msg") or res.get("message") or "Номинация открыта."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("msg") or res.get("message") or "Номинация открыта."), auto_delete_sec=0.0)
                 return True
             if sub in ("изгнать", "exile"):
                 res = await self.games.advance_action(chat_id, "exile", user_id=sender_id, user_name=sender_name, target=rest)
-                await reply_html(esc_html(res.get("msg") or res.get("message") or "Голосование за изгнание открыто."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("msg") or res.get("message") or "Голосование за изгнание открыто."), auto_delete_sec=0.0)
                 return True
             if sub in ("голосование", "vote_start"):
                 res = await self.games.advance_action(chat_id, "start_vote", user_id=sender_id, user_name=sender_name)
-                await reply_html(esc_html(res.get("message") or "Голосование запущено."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or "Голосование запущено."), auto_delete_sec=0.0)
                 return True
             if sub in ("закрыть", "итог", "close_vote"):
                 if not await _can_manage_game():
@@ -1732,14 +1749,14 @@ class CommandHandler:
                 active = await self.games.get_active(chat_id)
                 act_v = "resolve_vote" if (active and active.get("game_type") == "spy") else "close_vote"
                 res = await self.games.advance_action(chat_id, act_v, user_id=sender_id, user_name=sender_name)
-                await reply_html(esc_html(res.get("msg") or res.get("message") or "Голосование закрыто."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("msg") or res.get("message") or "Голосование закрыто."), auto_delete_sec=0.0)
                 return True
             if sub in ("закат", "ночь", "dusk"):
                 if not await _can_manage_game():
                     await reply_html("Объявить закат может только инициатор игры или владелец бота.", auto_delete_sec=20.0)
                     return True
                 res = await self.games.advance_action(chat_id, "dusk", user_id=sender_id, user_name=sender_name)
-                await reply_html(esc_html(res.get("message") or res.get("msg") or "Наступила ночь."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or res.get("msg") or "Наступила ночь."), auto_delete_sec=0.0)
                 return True
             if sub in ("таймер", "timeout"):
                 if not await _can_manage_game():
@@ -1749,11 +1766,11 @@ class CommandHandler:
                 if sec_v <= 10:
                     sec_v *= 60  # allow "/слигра таймер 3" -> 180s
                 res = await self.games.advance_action(chat_id, "set_timeout", data={"seconds": sec_v})
-                await reply_html(esc_html(res.get("message") or "Таймер обновлён."), auto_delete_sec=0.0)
+                await reply_md(str(res.get("message") or "Таймер обновлён."), auto_delete_sec=0.0)
                 return True
             if sub in ("подсказка", "hint"):
                 res = await self.games.advance_action(chat_id, "hint")
-                await reply_html(f"💡 <b>Подсказка:</b> {esc_html(res.get('hint') or res.get('message') or '—')}", auto_delete_sec=0.0)
+                await reply_md(f"💡 **Подсказка:** {res.get('hint') or res.get('message') or '—'}", auto_delete_sec=0.0)
                 return True
             if sub in ("дальше", "next", "кроп+"):
                 if not await _can_manage_game():
@@ -1771,13 +1788,26 @@ class CommandHandler:
                     bio.name = f"crop_stage{res.get('stage', 2)}.jpg"
                     cap = f"Этап {res.get('stage')}/4 ({res.get('points')} очк.)" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}"
                     ch_g = await self.db.get_chat(chat_id) or {}
-                    await self.sender.send_file_safe(
+                    mid_c = await self.sender.send_file_safe(
                         client, chat_id, bio, caption=cap, reply_to=event.id, action="photo",
-                        allow_tg_links=bool(ch_g.get("allow_tg_links", 1)),
+                        allow_tg_links=bool(ch_g.get("allow_tg_links", 1)), thread_id=cmd_thread_id,
                     )
+                    if mid_c:
+                        try:
+                            me_s = await client.get_me()
+                            await self.db.save_message(
+                                chat_id=chat_id, msg_id=int(mid_c),
+                                sender_id=int(getattr(me_s, "id", 0) or 0),
+                                sender_name=self.settings.bot_name, sender_username="",
+                                text=f"[photo] {cap}"[:4000], is_bot=True,
+                                reply_to_msg_id=event.id,
+                                max_keep=self.settings.max_stored_msgs_per_chat, thread_id=cmd_thread_id,
+                            )
+                        except Exception:
+                            pass
                     return True
                 txt_out = res.get("next_question") or res.get("podium") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
-                await reply_html(esc_html(txt_out), auto_delete_sec=0.0)
+                await reply_md(str(txt_out), auto_delete_sec=0.0)
                 return True
             if sub == "status":
                 active = await self.games.get_active(chat_id)
@@ -1795,7 +1825,7 @@ class CommandHandler:
                     )
                     return True
                 summary_s = self.games.format_public_status_message(active)
-                await reply_html(f"<b>Идёт игра #{active['id']}</b>\n{esc_html(summary_s)}", auto_delete_sec=0.0)
+                await reply_md(f"**Идёт игра #{active['id']}**\n{summary_s}", auto_delete_sec=0.0)
                 return True
             chat_row = await self.db.get_chat(chat_id) or {}
             aux_mdl = chat_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
@@ -1808,21 +1838,35 @@ class CommandHandler:
                 topic=rest,
                 aux_model=aux_mdl,
                 chat_title=str(chat_row.get("title") or ""),
-                thread_id=int(getattr(getattr(event, "reply_to", None), "reply_to_top_id", 0) or (getattr(getattr(event, "reply_to", None), "reply_to_msg_id", 0) if getattr(getattr(event, "reply_to", None), "forum_topic", False) else 0) or 0),
+                thread_id=cmd_thread_id,
             )
             if not res.get("ok"):
-                await reply_html(esc_html(res.get("message") or "Не удалось запустить игру."))
+                await reply_md(str(res.get("message") or "Не удалось запустить игру."), auto_delete_sec=20.0)
                 return True
             crop_b = res.pop("crop_bytes", None)
             if crop_b:
                 bio = io.BytesIO(crop_b)
                 bio.name = "crop_stage1.jpg"
-                await self.sender.send_file_safe(
-                    client, chat_id, bio, caption=res.get("public_prompt") or "", reply_to=event.id, action="photo",
-                    allow_tg_links=bool(chat_row.get("allow_tg_links", 1)),
+                cap_c = res.get("public_prompt") or ""
+                mid_c = await self.sender.send_file_safe(
+                    client, chat_id, bio, caption=cap_c, reply_to=event.id, action="photo",
+                    allow_tg_links=bool(chat_row.get("allow_tg_links", 1)), thread_id=cmd_thread_id,
                 )
+                if mid_c:
+                    try:
+                        me_s = await client.get_me()
+                        await self.db.save_message(
+                            chat_id=chat_id, msg_id=int(mid_c),
+                            sender_id=int(getattr(me_s, "id", 0) or 0),
+                            sender_name=self.settings.bot_name, sender_username="",
+                            text=f"[photo] {cap_c}"[:4000], is_bot=True,
+                            reply_to_msg_id=event.id,
+                            max_keep=self.settings.max_stored_msgs_per_chat, thread_id=cmd_thread_id,
+                        )
+                    except Exception:
+                        pass
                 return True
-            await reply_html(esc_html(res.get("public_prompt") or "Игра запущена!"), auto_delete_sec=0.0)
+            await reply_md(str(res.get("public_prompt") or "Игра запущена!"), auto_delete_sec=0.0)
             return True
 
         # ---- v3: Natural Russian Reminders & Recurring (/слнапомни, /слнапоминания) ----
