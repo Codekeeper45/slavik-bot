@@ -271,9 +271,10 @@ class ChatGameManager:
         elif gt == "crop_guess":
             reveal = f" На картинке было: {st.get('answer', '')}"
         elif gt == "clocktower" and st.get("phase") != "lobby":
+            tid_s = int(st.get("thread_id") or 0)
             try:
                 png = await asyncio.to_thread(render_grimoire_reveal, st)
-                await self._post_group_photo(chat_id, png, "grimoire_reveal.png", "📜 Раскрытие Гримуара (партия остановлена)")
+                await self._post_group_photo(chat_id, png, "grimoire_reveal.png", "📜 Раскрытие Гримуара (партия остановлена)", thread_id=tid_s)
             except Exception:
                 pass
             reveal = " Гримуар раскрыт!"
@@ -369,17 +370,19 @@ class ChatGameManager:
         if int(st.get("klutz_pending_uid") or 0) > 0:
             kp = get_player(st, int(st["klutz_pending_uid"]))
             cap += f"\n🍌 Внимание! Погиб Растяпа ({kp['name'] if kp else '?'}) — выбери публично одного живого игрока (`растяпа <имя>`)."
+        tid_d = int(st.get("thread_id") or 0)
         try:
             png = await asyncio.to_thread(render_town_square, st)
-            await self._post_group_photo(chat_id, png, f"town_square_day{st['day_num']}.png", cap)
+            await self._post_group_photo(chat_id, png, f"town_square_day{st['day_num']}.png", cap, thread_id=tid_d)
         except Exception:
-            await self._post_group_text(chat_id, cap)
+            await self._post_group_text(chat_id, cap, thread_id=tid_d)
 
     async def _finalize_clocktower(self, chat_id: int, game_id: int, st: dict[str, Any]) -> None:
         self._cancel_night_timer(chat_id)
         await self.db.finish_game(game_id, status="finished")
         win = st.get("winner") or {}
         win_team = str(win.get("team") or "")
+        tid_f = int(st.get("thread_id") or 0)
         for p in st.get("players") or []:
             won = (p.get("alignment") == win_team)
             pts = 300 if won else 50
@@ -387,9 +390,9 @@ class ChatGameManager:
         cap = f"🏁 {'🔵 ПОБЕДА ДОБРА!' if win_team == 'good' else '🔴 ПОБЕДА ЗЛА!'}\n{win.get('reason', '')}"
         try:
             png = await asyncio.to_thread(render_grimoire_reveal, st)
-            await self._post_group_photo(chat_id, png, "grimoire_reveal.png", cap)
+            await self._post_group_photo(chat_id, png, "grimoire_reveal.png", cap, thread_id=tid_f)
         except Exception:
-            await self._post_group_text(chat_id, cap)
+            await self._post_group_text(chat_id, cap, thread_id=tid_f)
 
     # ---------------- START GAME ----------------
 
@@ -948,11 +951,31 @@ class ChatGameManager:
                         await self.db.update_game_state(g["id"], st)
                     return {"ok": True, "players_count": len(st.get("players") or []), "message": f"{user_name} в составе шоу!"}
                 if act == "leave":
-                    if st.get("phase") != "lobby":
-                        return {"ok": False, "message": "Шоу уже идёт."}
-                    st["players"] = [p for p in (st.get("players") or []) if int(p.get("uid") or 0) != int(user_id)]
+                    if st.get("phase") == "lobby":
+                        st["players"] = [p for p in (st.get("players") or []) if int(p.get("uid") or 0) != int(user_id)]
+                        await self.db.update_game_state(g["id"], st)
+                        return {"ok": True, "players_count": len(st["players"]), "message": f"{user_name} вышел из состава шоу."}
+                    for p in st.get("players") or []:
+                        if int(p.get("uid") or 0) == int(user_id):
+                            p["status"] = "left"
+                            await self.db.update_game_state(g["id"], st)
+                            return {"ok": True, "player": p["name"], "status": "left", "message": f"{p['name']} покинул шоу (выбыл из раунда)."}
+                    return {"ok": False, "message": "Ты не числишься среди участников шоу."}
+                if act in ("deal", "start", "start_round"):
+                    pls = st.get("players") or []
+                    if len(pls) < 2:
+                        return {"ok": False, "message": f"Для старта шоу нужно минимум 2 участника (сейчас {len(pls)})."}
+                    st["phase"] = "playing"
+                    st["round"] = max(1, int(st.get("round") or 1))
                     await self.db.update_game_state(g["id"], st)
-                    return {"ok": True, "players_count": len(st["players"]), "message": f"{user_name} вышел из состава шоу."}
+                    names_s = ", ".join(p["name"] for p in pls)
+                    return {
+                        "ok": True,
+                        "phase": "playing",
+                        "round": st["round"],
+                        "players_count": len(pls),
+                        "public_prompt": f"🎬 **Шоу «{st['topic']}» — Раунд {st['round']} стартовал!**\nУчастники ({len(pls)}): {names_s}.\nПоехали! Если нужны секретные карточки ролей в ЛС — скажите мне, и я раздам.",
+                    }
                 if act == "next_round":
                     st["phase"] = "playing"
                     st["round"] = int(st.get("round") or 1) + 1
@@ -967,12 +990,23 @@ class ChatGameManager:
                             return {"ok": True, "player": p["name"], "status": new_st}
                     return {"ok": False, "message": "Участник не найден в шоу."}
                 if act == "deal_cards":
-                    # Secretly DM custom cards (e.g., Bunker traits) to each player!
+                    # Secretly DM custom cards (e.g., Bunker traits) to each player (exact uid/name or fuzzy prefix/username match)
                     cards_map = payload.get("cards") if isinstance(payload.get("cards"), dict) else {}
+                    low_map = {str(k).strip().lstrip("@").lower(): v for k, v in cards_map.items() if str(k).strip()}
                     dms = []
                     for p in st.get("players") or []:
                         uid_p = int(p.get("uid") or 0)
-                        c_txt = cards_map.get(str(uid_p)) or cards_map.get(p["name"])
+                        pname_l = str(p.get("name") or "").strip().lower()
+                        pun_l = str(p.get("username") or "").strip().lstrip("@").lower()
+                        first_tok = pname_l.split()[0] if pname_l else ""
+                        c_txt = (
+                            cards_map.get(str(uid_p))
+                            or cards_map.get(p["name"])
+                            or low_map.get(pname_l)
+                            or (low_map.get(pun_l) if pun_l else None)
+                            or (low_map.get(first_tok) if first_tok else None)
+                            or next((v for k_l, v in low_map.items() if len(k_l) >= 3 and (k_l in pname_l or pname_l.startswith(k_l))), None)
+                        )
                         if uid_p and c_txt:
                             st.setdefault("cards", {})[str(uid_p)] = str(c_txt)
                             dms.append({"uid": uid_p, "text": f"🎬 **Шоу «{st['topic']}» — Твоя секретная карточка:**\n{c_txt}"})
@@ -1482,12 +1516,22 @@ class ChatGameManager:
                             return {"reply": f"🕵️ Ты — **ШПИОН**!\nЛокации стола: {', '.join(st.get('candidate_locations') or [])}"}
                         return {"reply": f"🌍 Локация: **{st.get('location')}** | Твоя роль: **{p.get('role_on_loc')}**"}
 
-            # Whisper from DM: "шепот 3: привет" or "/шепот Вася: текст"
-            m_wh = re.match(r"^(?:/?шепот|/?шёпот)\s+(\S+)\s*[:\-]?\s+(.+)$", raw, re.I | re.S)
+            # Whisper from DM: "шепот 3: привет", "/шепот Вася: текст", or "/шепот Лика (Owner) привет"
+            m_wh_colon = re.match(r"^(?:/?шепот|/?шёпот)\s+([^:\n]+?)\s*:\s*(.+)$", raw, re.I | re.S)
+            m_wh = m_wh_colon or re.match(r"^(?:/?шепот|/?шёпот)\s+(\S+)\s*[:\-]?\s+(.+)$", raw, re.I | re.S)
             if gt == "clocktower" and m_wh:
+                w_tgt, w_body = m_wh.group(1).strip(), m_wh.group(2).strip()
+                if not m_wh_colon:
+                    # If target had a multi-word display name like "Лика (Owner) текст", match longest player name prefix
+                    for pl_w in st.get("players") or []:
+                        pn_w = str(pl_w.get("name") or "").strip()
+                        if pn_w and raw.lower().split(None, 1)[-1].startswith(pn_w.lower() + " "):
+                            w_tgt = pn_w
+                            w_body = raw.split(None, 1)[-1][len(pn_w):].strip()
+                            break
                 res_w = await self.advance_action(
                     g_cid, "whisper", user_id=sender_id, user_name=sender_name,
-                    target=m_wh.group(1), role=m_wh.group(2),
+                    target=w_tgt, role=w_body,
                 )
                 return {"reply": res_w.get("msg") or res_w.get("message") or "Готово."}
 
@@ -1541,14 +1585,20 @@ class ChatGameManager:
                     res_l = await self.advance_action(chat_id, "leave", user_id=sender_id, user_name=sender_name, username=sender_username)
                     return {"handled": True, "reply": res_l.get("message")}
 
+        # Custom show mid-game leave
+        if gt == "custom_show" and st.get("phase") == "playing" and not mentions_only and low in ("выхожу", "я выхожу"):
+            res_l = await self.advance_action(chat_id, "leave", user_id=sender_id, user_name=sender_name, username=sender_username)
+            if res_l.get("ok"):
+                return {"handled": True, "reply": res_l.get("message")}
+
         # Clocktower group fast commands
         if gt == "clocktower" and st.get("phase") == "day":
             # Text voting during active nomination / exile (works alongside Telegram Poll!)
             if st.get("active_vote"):
-                if low in ("+", "за", "+ жетон", "+жетон", "жетон", "голосую", "казнить"):
+                if low in ("+", "+1", "за", "+ жетон", "+жетон", "жетон", "голосую", "казнить"):
                     res_v = await self.advance_action(chat_id, "vote", user_id=sender_id, user_name=sender_name, data={"yes": True})
                     return {"reply": res_v.get("msg")} if res_v.get("msg") and not res_v.get("ignored") else None
-                if low in ("-", "против", "воздержусь"):
+                if low in ("-", "-1", "против", "воздержусь"):
                     res_v = await self.advance_action(chat_id, "vote", user_id=sender_id, user_name=sender_name, data={"yes": False})
                     return {"reply": res_v.get("msg")} if res_v.get("msg") and not res_v.get("ignored") else None
                 m_judge = re.match(r"^(?:судья|приговор)\s+(казнить|казнь|помиловать|оправдать)\b", low)
@@ -1577,18 +1627,18 @@ class ChatGameManager:
                 return {"reply": res_bg.get("msg")}
 
             if int(st.get("klutz_pending_uid") or 0) == int(sender_id):
-                m_kl = re.match(r"^(?:растяпа\s*[:\-]?\s*)?(.+)$", raw, re.I)
+                m_kl = re.match(r"^(?:(?:растяпа\s*[:\-]?|выбираю|ставлю\s+на)\s+)?(.+)$", raw, re.I)
                 if m_kl and find_player_by_query(st, m_kl.group(1).strip()):
                     res_kl = await self.advance_action(chat_id, "klutz_pick", user_id=sender_id, user_name=sender_name, target=m_kl.group(1).strip())
                     return {"reply": (res_kl.get("winner") or {}).get("reason") or res_kl.get("msg")}
 
         # Spy group fast commands (text vote / spy location guess)
         if gt == "spy" and st.get("phase") == "playing":
-            m_sv = re.match(r"^голос\s+(.+)$", raw, re.I)
+            m_sv = re.match(r"^(?:голос|голосую(?:\s+за)?)\s+(.+)$", raw, re.I)
             if m_sv:
                 res_sv = await self.advance_action(chat_id, "vote", user_id=sender_id, user_name=sender_name, target=m_sv.group(1).strip())
                 return {"reply": f"Голос принят за {res_sv['voted_for']} ({res_sv['tally']})." if res_sv.get("ok") else res_sv.get("message")}
-            m_sg = re.match(r"^локация\s*[:\-]\s*(.+)$", raw, re.I)
+            m_sg = re.match(r"^(?:локация|шпион)\s*[:\-]\s*(.+)$", raw, re.I)
             if m_sg and int(sender_id) in [int(u) for u in (st.get("spy_uids") or [])]:
                 res_sg = await self.advance_action(chat_id, "spy_guess", user_id=sender_id, user_name=sender_name, target=m_sg.group(1).strip())
                 return {"reply": res_sg.get("message")}
@@ -1780,7 +1830,7 @@ class ChatGameManager:
                 t_hint = f" на тему «{topic}»" if topic else " (нуарная, детективная, ироничная или жизненная — не банальная про лифт и не про пустыню с рюкзаком)"
                 out = await self.llm.chat_complete(
                     [
-                        {"role": "system", "content": "Придумай оригинальную нетривиальную данетку на русском для взрослой компании. Ответь строго JSON: {\"riddle\": \"...\", \"answer\": \"...\", \"hint\": \"...\"}."},
+                        {"role": "system", "content": "Придумай оригинальную логически безупречную данетку на русском для взрослой компании. Перед ответом проверь, что в тексте загадки и разгадке нет никаких противоречий по времени, числам и фактам. Ответь строго JSON: {\"riddle\": \"...\", \"answer\": \"...\", \"hint\": \"...\"}."},
                         {"role": "user", "content": f"Сделай свежую данетку{t_hint}."},
                     ],
                     model=aux_model,

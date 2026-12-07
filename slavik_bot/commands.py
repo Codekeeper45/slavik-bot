@@ -1756,6 +1756,9 @@ class CommandHandler:
                     await reply_html("Объявить закат может только инициатор игры или владелец бота.", auto_delete_sec=20.0)
                     return True
                 res = await self.games.advance_action(chat_id, "dusk", user_id=sender_id, user_name=sender_name)
+                if res.get("winner"):
+                    # Victory banner & Grimoire reveal PNG already posted by _finalize_clocktower
+                    return True
                 await reply_md(str(res.get("message") or res.get("msg") or "Наступила ночь."), auto_delete_sec=0.0)
                 return True
             if sub in ("таймер", "timeout"):
@@ -1780,7 +1783,8 @@ class CommandHandler:
                 if not active:
                     await reply_html("Нет активной игры.")
                     return True
-                act_name = "next_crop" if active["game_type"] == "crop_guess" else "next_question"
+                gt_cur = str(active.get("game_type") or "")
+                act_name = "next_crop" if gt_cur == "crop_guess" else ("next_round" if gt_cur == "custom_show" else "next_question")
                 res = await self.games.advance_action(chat_id, act_name)
                 crop_b = res.pop("crop_bytes", None)
                 if crop_b:
@@ -1806,7 +1810,16 @@ class CommandHandler:
                         except Exception:
                             pass
                     return True
-                txt_out = res.get("next_question") or res.get("podium") or (f"Прошлый ответ: {res.get('prev_answer')}. Игра завершена!" if res.get("finished") else res.get("message", "Готово"))
+                prev_ans = str(res.get("prev_answer") or "").strip()
+                prev_prefix = f"Прошлый ответ: **{prev_ans}**\n\n" if prev_ans else ""
+                if res.get("next_question"):
+                    txt_out = f"{prev_prefix}{res['next_question']}"
+                elif res.get("podium"):
+                    txt_out = f"{prev_prefix}{res['podium']}"
+                elif res.get("finished"):
+                    txt_out = f"{prev_prefix}Игра завершена!"
+                else:
+                    txt_out = str(res.get("message") or "Готово")
                 await reply_md(str(txt_out), auto_delete_sec=0.0)
                 return True
             if sub == "status":
