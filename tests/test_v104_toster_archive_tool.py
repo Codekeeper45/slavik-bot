@@ -146,3 +146,16 @@ def test_archive_is_only_for_the_two_fandom_chats(tmp_path):
     st = SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=f"{TOSTER},{SVETA}", owner_id=12345)
     assert ta.offered(st, TOSTER) and ta.offered(st, SVETA)
     assert not ta.offered(st, 12345) and not ta.offered(st, OTHER)   # not even the owner's DM (Owner 07.12)
+
+
+async def test_search_lists_every_speaker_with_all_query_words(tmp_path):
+    """«Who said this phrase» needs every speaker, not only the top results (exam 07.12)."""
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    ctx = SimpleNamespace(settings=SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=str(TOSTER)),
+                          chat_id=TOSTER, llm=None)
+    r = await ta.exec_toster_archive(ctx, {"query": "мирный житель", "limit": 1})
+    assert r["all_words_by_speaker"] == [
+        {"speaker": "Гемини", "lines": 1, "example": "https://youtu.be/AAAAAAAAAAA?t=8"}]
+    r = await ta.exec_toster_archive(ctx, {"query": "голосую мирный"})      # no line has both words
+    assert "all_words_by_speaker" not in r

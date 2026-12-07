@@ -34,7 +34,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
-            "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order); "
+            "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order), all_words_by_speaker — все говорящие со всеми словами запроса; "
             "videos: список видео; read: стенограмма с секунды t; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
             "sql: аналитический SELECT по базе, только чтение. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
@@ -414,9 +414,16 @@ class TosterArchive:
                     except sqlite3.OperationalError:
                         hits = []
                     rank = 0
+                    stems_all = [_stem(t) for t in dict.fromkeys(toks) if len(t) >= 3]
+                    all_words: dict[str, list[tuple[str, float]]] = {}
                     for h in hits:
                         if not self._speaker_match(speaker, h["speaker"]):
                             continue
+                        if len(stems_all) >= 2:
+                            words_h = _TOKEN_RE.findall(_norm(h["text"]))
+                            if all(any(w.startswith(st) for w in words_h) for st in stems_all):
+                                all_words.setdefault(str(h["speaker"] or "Неизвестно"), []).append(
+                                    (str(h["video_id"]), float(h["start"])))
                         pid = passage_of(h["video_id"], float(h["start"]))
                         if pid is None or pid in best_line:
                             continue
@@ -424,6 +431,12 @@ class TosterArchive:
                         fused[pid] = fused.get(pid, 0.0) + 1.0 / (RRF_K + rank)
                         rank += 1
                     modes.append("words")
+                    if all_words:
+                        # every speaker whose line holds ALL the query words, not only the top results: answers
+                        # «who said this» completely (Owner 07.12 exam: Гемини found, Перплексити missed)
+                        res["all_words_by_speaker"] = [
+                            {"speaker": sp, "lines": len(v), "example": _link(v[0][0], v[0][1] - 2)}
+                            for sp, v in sorted(all_words.items(), key=lambda kv: -len(kv[1]))[:12]]
 
                 if qvec:
                     self._load_vectors(conn)
