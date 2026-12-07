@@ -49,6 +49,11 @@ class CreateForumReq(BaseModel):
     invite_username: str = "owner"
 
 
+class CreateTopicsReq(BaseModel):
+    chat_id: int
+    topics: list[str]
+
+
 class RegisterPlayersReq(BaseModel):
     user_ids: list[int]
 
@@ -289,6 +294,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 invite_err = f"invite:{ei}"
 
         # Create forum topics
+        peer_ch = await client.get_input_entity(chat_id)
         topics_out: list[dict[str, Any]] = []
         for t_title in req.topics:
             tt = str(t_title or "").strip()[:120]
@@ -297,7 +303,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             try:
                 tres = await client(
                     CreateForumTopicRequest(
-                        channel=ch,
+                        peer=peer_ch,
                         title=tt,
                         random_id=random.randint(1, (1 << 62) - 1),
                     )
@@ -345,6 +351,41 @@ def build_router(pctx: PanelContext) -> APIRouter:
             "invite_err": invite_err,
             "topics": topics_out,
         }
+
+    @router.post("/games/sim/create-topics")
+    async def sim_create_topics(req: CreateTopicsReq) -> dict[str, Any]:
+        bot = pctx.bot
+        if not bot or not getattr(bot, "client", None) or not getattr(bot, "authorized", False):
+            raise HTTPException(status_code=503, detail="Telethon client not authorized")
+        from telethon.tl.functions.messages import CreateForumTopicRequest
+        client = bot.client
+        peer_ch = await client.get_input_entity(int(req.chat_id))
+        topics_out: list[dict[str, Any]] = []
+        for t_title in req.topics:
+            tt = str(t_title or "").strip()[:120]
+            if not tt:
+                continue
+            try:
+                tres = await client(
+                    CreateForumTopicRequest(
+                        peer=peer_ch,
+                        title=tt,
+                        random_id=random.randint(1, (1 << 62) - 1),
+                    )
+                )
+                tid = 0
+                for u in getattr(tres, "updates", None) or []:
+                    m = getattr(u, "message", None)
+                    if m is not None and getattr(m, "id", None):
+                        tid = int(m.id)
+                        break
+                    if getattr(u, "id", None) and isinstance(getattr(u, "id"), int):
+                        tid = int(u.id)
+                topics_out.append({"title": tt, "thread_id": tid})
+                await asyncio.sleep(0.4)
+            except Exception as te:
+                topics_out.append({"title": tt, "thread_id": 0, "error": str(te)[:120]})
+        return {"ok": True, "chat_id": int(req.chat_id), "topics": topics_out}
 
     @router.post("/games/sim/register-players")
     async def sim_register_players(req: RegisterPlayersReq) -> dict[str, Any]:
