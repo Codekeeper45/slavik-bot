@@ -159,3 +159,25 @@ async def test_search_lists_every_speaker_with_all_query_words(tmp_path):
         {"speaker": "Гемини", "lines": 1, "example": "https://youtu.be/AAAAAAAAAAA?t=8"}]
     r = await ta.exec_toster_archive(ctx, {"query": "голосую мирный"})      # no line has both words
     assert "all_words_by_speaker" not in r
+
+
+def test_sql_like_and_lower_ignore_cyrillic_case(tmp_path):
+    """07.12 «Лия Глянец»: SQLite's lower()/LIKE fold ASCII only, so a capitalised Cyrillic nick was counted as 0."""
+    db = tmp_path / "t.db"
+    _make_db(db)
+    c = sqlite3.connect(db)
+    c.executemany("INSERT INTO utterances VALUES (?,?,?,?,?,?,?,?)", [
+        (6, "BBBBBBBBBBB", 70.0, 72.0, "Письмо доната", "host_no_bubble", None, "Донат-письмо от Лии Глянец на 500 руб"),
+        (7, "BBBBBBBBBBB", 80.0, 82.0, "Гемини", "bubble", 0.99, "Хризоблеск и Лучник, спасибо"),
+        (8, "BBBBBBBBBBB", 90.0, 92.0, "Гемма", "bubble", 0.99, "Ёлка ЗЕЛЁНАЯ"),
+    ])
+    c.commit()
+    c.close()
+    a = ta.TosterArchive(str(db))
+    r = a.sql("SELECT id FROM utterances WHERE lower(text) LIKE '%лии глянец%' OR text LIKE '%хризоблеск%' ORDER BY id")
+    assert [x["id"] for x in r["rows"]] == [6, 7]
+    r = a.sql("SELECT lower('ХРИЗОБЛЕСК') AS l, upper('лия') AS u, "
+              "(SELECT COUNT(*) FROM utterances WHERE text LIKE '%елка зеленая%') AS yo, "
+              "'100%' LIKE '100!%' ESCAPE '!' AS esc, 'abc' LIKE 'a_c' AS one, NULL LIKE 'x' AS n")
+    assert r["rows"][0] == {"l": "хризоблеск", "u": "ЛИЯ", "yo": 1, "esc": 1, "one": 1, "n": None}
+    assert "НИКИ ЗРИТЕЛЕЙ" in ta.SCHEMA_GUIDE

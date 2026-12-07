@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import functools
 from contextlib import closing
 import json
 import re
@@ -185,6 +186,11 @@ SCHEMA_GUIDE = """\
 • «кто говорил такую фразу / кто так себя называл» — ответ «все, кто», а не первый найденный: проверь все совпадения
   sql-запросом по utterances_fts MATCH '"фраза"' (GROUP BY speaker) и назови каждого со ссылкой на момент.
 • «сколько / кто чаще / в скольких видео / когда впервые / по месяцам» — action=sql, называй период и охват.
+• НИКИ ЗРИТЕЛЕЙ И РЕДКИЕ ИМЕНА: субтитры YouTube их коверкают и склоняют («Лия Глянец» → «Лии Глянец», «реблеск»;
+  «Хризоблеск» → «Хлизоблеск», «Кризоблеск», «Хризоблес»). Ищи по устойчивому куску и сразу по нескольким:
+  WHERE text LIKE '%блеск%' OR text LIKE '%хризо%' (LIKE и lower() здесь без учёта регистра и ё), просмотри найденное
+  глазами и отбрось чужое («блеск золота»). «0 упоминаний» говори только после такого поиска и action=search по
+  смыслу; в подсчётах пиши «не меньше N» и перечисли найденные варианты написания со ссылками.
 • Цитаты ведущего с source='host_no_bubble' — вывод; если важно, кто именно сказал, проверь read.
 • ИСТОЧНИК В ОТВЕТЕ: каждый факт из архива подкрепляй ссылкой на YouTube с таймкодом момента, откуда он взят
   (search даёт link у каждого результата; read — t= у каждой строки и link_template; в sql выбери video_id и start —
@@ -204,6 +210,37 @@ SELECT u.speaker, COUNT(*) AS n FROM utterances_fts f JOIN utterances u ON u.id 
 SELECT substr(upload_date,1,6) AS month, COUNT(*) AS videos, ROUND(SUM(duration_sec)/3600.0,1) AS hours
  FROM videos GROUP BY month ORDER BY month;
 """
+
+
+def _fold(s: str) -> str:
+    return s.casefold().replace("ё", "е")
+
+
+@functools.lru_cache(maxsize=256)
+def _like_re(pattern: str, escape: str) -> "re.Pattern[str]":
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if escape and ch == escape and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1])); i += 2; continue
+        out.append(".*" if ch == "%" else "." if ch == "_" else re.escape(ch)); i += 1
+    return re.compile("".join(out), re.S)
+
+
+def _sql_like(pattern: Any, value: Any, escape: Any = "") -> Optional[int]:
+    """LIKE that ignores case for every alphabet (SQLite's own does it for ASCII only, so 'Лия' NOT LIKE '%лия%')
+    and treats ё as е."""
+    if pattern is None or value is None:
+        return None
+    return 1 if _like_re(_fold(str(pattern)), str(escape or "")).fullmatch(_fold(str(value))) else 0
+
+
+def _unicode_case(conn: sqlite3.Connection) -> None:
+    """Replace SQLite's ASCII-only lower/upper/LIKE with Unicode ones on this connection."""
+    conn.create_function("lower", 1, lambda v: v.lower() if isinstance(v, str) else v, deterministic=True)
+    conn.create_function("upper", 1, lambda v: v.upper() if isinstance(v, str) else v, deterministic=True)
+    conn.create_function("like", 2, _sql_like, deterministic=True)
+    conn.create_function("like", 3, _sql_like, deterministic=True)
 
 
 class TosterArchive:
@@ -801,6 +838,7 @@ class TosterArchive:
 
         with self._lock, closing(self._conn()) as conn:
             conn.execute("PRAGMA query_only = ON")
+            _unicode_case(conn)
             conn.set_authorizer(_auth)
             deadline = time.monotonic() + timeout_s
             conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
