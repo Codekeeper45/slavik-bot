@@ -277,3 +277,29 @@ def test_director_fallback_code_picks_video_else_pictures_and_track(tmp_path):
     (tmp_path / "edit.mp4").write_bytes(b"v" * 70000)
     exec(code, env)
     assert calls["sent"].endswith("edit.mp4") and "scenes" not in calls
+
+
+def test_locate_word_takes_exact_bounds_from_word_timestamps(monkeypatch):
+    """No local model and no laptop: a 2.4 s window around the caption start goes to an STT with word times."""
+    windows: list[tuple[float, float, bool]] = []
+
+    async def fake_wav(vid, st, en, pad=True):
+        windows.append((round(st, 3), round(en, 3), pad))
+        return b"wav"
+
+    async def locate(wav):
+        # window starts 1.0 s before the caption start 50.0; «спальне» is said 1.12-1.58 s into it
+        return [{"word": "в", "start": 0.95, "end": 1.08}, {"word": "Спальне,", "start": 1.12, "end": 1.58},
+                {"word": "спальне", "start": 2.2, "end": 2.39}]
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    cd = {"video_id": "AAAAAAAAAAA", "start_sec": 50.0, "end_sec": 50.6, "aligned": False}
+    async def nothing(wav):
+        return []
+
+    # the first STT does not hear the word, the second does; its own trim applies
+    got = asyncio.run(ac.locate_word("спальне", cd, [(nothing, 0.04, 0.04), (locate, 0.02, 0.02)],
+                                     asyncio.Semaphore(2)))
+    assert windows == [(49.0, 51.4, False)]                                    # one window for both
+    assert got == pytest.approx((49.0 + 1.12 + 0.02, 49.0 + 1.58 - 0.02))     # the hit nearest the caption start
+    assert asyncio.run(ac.locate_word("спальне", cd, nothing, asyncio.Semaphore(2))) is None

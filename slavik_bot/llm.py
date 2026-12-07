@@ -2157,6 +2157,33 @@ class LLMClient:
                     continue
         return ""
 
+    WORD_TIME_MODELS = ("fish-audio/transcribe-2-pro:free", "elevenlabs/scribe-v2")
+
+    async def word_times(self, wav_bytes: bytes, language: str = "ru", model: str = "") -> list[dict[str, Any]]:
+        """Word-level timestamps of a short clip from OpenRouter speech-to-text: [{"word", "start", "end"}].
+        Exact word boundaries for archive mashups without any local model (07.12: the laptop is not always on,
+        and Kubik must not run models). Free Fish model first, ElevenLabs Scribe as the fallback."""
+        if not (wav_bytes and self.settings.openrouter_api_key):
+            return []
+        url = f"{self.settings.openrouter_base_url}/audio/transcriptions"
+        for model in ((model,) if model else self.WORD_TIME_MODELS):
+            try:
+                r = await self._http.post(
+                    url, headers={"Authorization": f"Bearer {self.settings.openrouter_api_key}"},
+                    files={"file": ("w.wav", wav_bytes, "audio/wav")},
+                    data={"model": model, "language": language, "response_format": "verbose_json",
+                          "timestamp_granularities[]": "word"},
+                    timeout=25.0,
+                )
+                words = (r.json() or {}).get("words") if r.status_code == 200 else None
+            except Exception as e:  # noqa: BLE001 - next model
+                log.info("word_times %s: %s", model, type(e).__name__)
+                continue
+            if words:
+                return [{"word": str(w.get("word") or ""), "start": float(w.get("start") or 0.0),
+                         "end": float(w.get("end") or 0.0)} for w in words if isinstance(w, dict)]
+        return []
+
     async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
         """Short-clip transcription with a caller's prompt (word mashup ear check); '' when STT is unavailable."""
         return await self._transcribe_gemini_direct(wav_bytes, mime_type="audio/wav", prompt=prompt)

@@ -159,7 +159,7 @@ async def resolve_streams(video_id: str) -> dict[str, Any]:
         raise RuntimeError(f"YouTube {video_id}: {type(last).__name__}: {str(last)[:160]}")
 
 
-async def cut_audio_wav(video_id: str, start: float, end: float) -> bytes:
+async def cut_audio_wav(video_id: str, start: float, end: float, pad: bool = True) -> bytes:
     """16 kHz mono WAV of [start, end] with 0.3 s of silence around it (STT hears short clips better so)."""
     s = await resolve_streams(video_id)
     a = s["audio"]
@@ -171,13 +171,13 @@ async def cut_audio_wav(video_id: str, start: float, end: float) -> bytes:
         if not ok or not raw.is_file():
             return b""
         pcm = raw.read_bytes()
-    pad = b"\x00\x00" * 4800
+    pad_b = b"\x00\x00" * 4800 if pad else b""
     bio = io.BytesIO()
     with wave.open(bio, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(pad + pcm + pad)
+        w.writeframes(pad_b + pcm + pad_b)
     return bio.getvalue()
 
 
@@ -215,12 +215,64 @@ def _trim_cache(cache: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+LOCATE_BEFORE = 1.0      # s of audio before the caption start sent to the word-timestamp STT
+LOCATE_LEN = 2.4
+
+
+# A locator: (word-timestamp STT call, trim into its start, trim into its end). Measured 08.12 on 30 words by ear
+# (exact / with a piece of a neighbour / miss): Fish free trimmed 40 ms 19/0/5 (+4 not found), Scribe trimmed
+# 20 ms 18/0/9; forced alignment on the laptop 17/6/6, caption times 9/12/7. Both STTs mark words a bit wide.
+Locator = tuple[Callable[[bytes], Awaitable[list[dict[str, Any]]]], float, float]
+
+
+async def locate_word(word: str, cd: dict[str, Any], locators: "list[Locator] | Locator | Callable[..., Any]",
+                      sem: asyncio.Semaphore) -> Optional[tuple[float, float]]:
+    """Exact [start, end] of `word` near a caption-timed occurrence, from word timestamps of a 2.4 s window.
+    On demand, for only the words a mashup needs: no local model and no laptop (Owner 08.12: the laptop is not
+    always on, Kubik must not run models). Locators are tried in order until one hears the word."""
+    if callable(locators):
+        locators = [(locators, 0.0, 0.0)]
+    elif isinstance(locators, tuple):
+        locators = [locators]
+    a = max(0.0, float(cd["start_sec"]) - LOCATE_BEFORE)
+    async with sem:
+        try:
+            wav = await cut_audio_wav(cd["video_id"], a, a + LOCATE_LEN, pad=False)
+        except Exception as e:  # noqa: BLE001
+            log.info("locate %s %s: %s", word, cd["video_id"], e)
+            return None
+    if not wav:
+        return None
+    t = _norm(word)
+    near = float(cd["start_sec"]) - a
+    for fn, trim_s, trim_e in locators:
+        try:
+            words = await fn(wav)
+        except Exception as e:  # noqa: BLE001
+            log.info("locate %s: %s", word, type(e).__name__)
+            continue
+        hits = [w for w in words if _close(_norm(str(w.get("word") or "")).strip(".,!?…-—«»\"'"), t)]
+        if not hits:
+            continue
+        w = min(hits, key=lambda x: abs(float(x["start"]) - near))
+        s0, e0 = a + float(w["start"]) + trim_s, a + float(w["end"]) - trim_e
+        if 0.05 <= e0 - s0 <= 2.5:
+            return s0, e0
+    return None
+
+
 async def pick_clip(word: str, cands: list[dict[str, Any]], stt: Optional[Callable[[bytes], Awaitable[str]]],
-                    sem: asyncio.Semaphore) -> Optional[dict[str, Any]]:
+                    sem: asyncio.Semaphore,
+                    locate: Any = None,
+                    ) -> Optional[dict[str, Any]]:
     """Hear up to CANDIDATES occurrences of `word`, trimming or widening once on a near miss; best one wins."""
     best: Optional[dict[str, Any]] = None
     for cd in cands[:CANDIDATES]:
         st, en = float(cd["start_sec"]), float(cd["end_sec"])
+        if locate is not None and not cd.get("aligned"):
+            got_loc = await locate_word(word, cd, locate, sem)
+            if got_loc:
+                st, en = got_loc
         if stt is None:
             return {**cd, "cut": [st, en], "heard": "", "check": "unchecked"}
         verdict, heard = "miss", ""
@@ -278,6 +330,7 @@ async def prepare_word_clips(
     stt: Optional[Callable[[bytes], Awaitable[str]]],
     tts: Optional[Callable[[str, str], Awaitable[bytes]]],
     cache_dir: Path,
+    locate: Any = None,
     tts_fill: bool = True,
     deadline_s: float = 150.0,
 ) -> dict[str, Any]:
@@ -329,7 +382,7 @@ async def prepare_word_clips(
 
     # 2. hear and choose
     async def _choose(tk: dict[str, Any]) -> None:
-        tk["pick"] = await pick_clip(tk["word"], tk["cands"], stt, hear_sem) if tk["cands"] else None
+        tk["pick"] = await pick_clip(tk["word"], tk["cands"], stt, hear_sem, locate) if tk["cands"] else None
     await asyncio.gather(*(_choose(tk) for tk in toks))
 
     # 3. cut the winners' video
