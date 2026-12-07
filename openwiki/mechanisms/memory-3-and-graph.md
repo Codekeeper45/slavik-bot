@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T18:56:04.367Z
+    at: 2026-12-07T04:53:46.790Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
@@ -33,9 +33,11 @@ sources:
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-3c63c6b5722604aabe07fb0d
     resource: repo://slavik_bot/memory.py
+  - id: openwiki-source-720aef2e1b56d594ea969112
+    resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
+generated: { by: "antigravity", at: "2026-12-07T04:53:46.790Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -142,17 +144,17 @@ flowchart TB
 
 ---
 
-## Пять фаз живой памяти персонажа (`v10.4`–`v10.6`)
+## Пять фаз живой памяти персонажа (`v10.4`–`v11.0`)
 
 Поверх базового движка Памяти 3.0 выстроены 5 модульных слоёв, превращающих Славика в живого участника со своей памятью, историей отношений и послевкусием вчерашнего дня:
 
 | Фаза | Модуль / файлы | Что делает и как защищена |
 | :--- | :--- | :--- |
 | **Фаза 1: Канон и личная память (`self_*` / `self_note_*`)** | `persona.py`, `memory.py#L659-L735`, `db.py#L2020-L2115`, `tool_domains/memory_agency.py` | 16 записей `SELF_LORE` (плюс стабильное ядро `SLAVIK_SELF_CORE` в `stable_world_block` только для персоны `slavik`) и самообновляемые `self_note_*` исключительно из собственных сообщений Славика (`is_bot=1`) после `self_memory_since`. **Приватный скоупинг:** из ЛС, `private`/`dm`, `allow_nsfw=1`, изолированных чатов (`federation_mode='isolated'`) или не-`slavik` персон заметки пишутся в `scope=chat_{id}`, а в `global` — только из публичных SFW-групп. `bootstrap_defaults()` хранит per-item хеши и не затирает ручные правки Owner в панели. `memory_change(ref="self_note_...")` позволяет Славику править/удалять свои заметки (Ст. 9 Конституции). |
-| **Фаза 2: Таймлайн отношений, бэкфилл и стадии с гистерезисом** | `memory_engine/relationships.py`, `memory_engine/schema.py`, `memory.py`, `engine.py` | Таблица `relationship_events` хранит значимые совместные эпизоды (`debate`, `inside_joke`, `praise`, `conflict`, `moment`, `dream_note`) с дедупликацией за 24ч и лимитом 40 записей на `(chat_id, user_id)`. Заполняется не только во время ночного сна, но и в реальном времени из `_compress_history` (яркие `events`/`memes` с `salience ≥ 7`) и `_reflect_episode` (`clash`/`win`/`social`/`insight`), а одноразовый идемпотентный `backfill_relationship_events()` (`relationships.py`, флаг `rel_events_backfilled_v1`) гидрирует историю из уже накопленных записей `memory_items` с соблюдением erasure-барьеров. `compute_relationship_stage()` выводит стадию (`stranger → familiar → ally → close / rival / tense`) с гистерезисом. `forget_user()` полностью удаляет `relationship_events` пользователя. |
-| **Фаза 3: Живой ночной «Сон» (`run_chat_dream`)** | `memory_engine/dream.py`, `tg_client.py` (`_idle_sleep_scheduler`), `scripts/dream_dryrun.py` | Запускается в idle-режиме раз в сутки **строго** для включённых чатов с `chats.dream_enabled == 1` (отдельный тумблер в карточке чата веб-панели) и меткой `dream_done_{chat_id}`. Верификатор `verify_dream_output()` отбрасывает любые выводы без реальных `#msg_id` за последние 24ч (с учётом `memory_erasure_fences`) и защищает `pinned=1` и T4-записи. Подтверждённые выводы записываются в `memory_items` (`experience/insight`), `relationship_events`, закрывают `resolved_loops`, архивируют дубли, переводят устаревшее в `cooling`, сохраняют приват-скоупленные `self_note_*` и итог дня `last_dream_self_day` (питает `LivingEngine`), а метаданные и стоимость логируются в `dream_logs`. |
-| **Фаза 4: Бессознательные ассоциации (`AssociationEngine`)** | `memory_engine/associations.py`, `tg_client.py` | Zero-LLM слой (~2–15 мс, до 4 ассоциаций / 620 симв.): поддерживает затухающий фокус внимания чата (`observe_message`, полураспад 15 мин, LRU 64 чата), совмещает лексический фокус, **локальный семантический `LocalStaticDenseIndex`**, **2-хоповое распространение по графу `memory_edges`**, эпизоды и вспышки памяти о собеседнике из `relationship_events`, вторичный `self_*` лор и (только в чатах, где включён `toster_archive`) локальный FTS5-подхват реплик из архива шоу Тостера. Блок `### ВСПЛЫЛО В ГОЛОВЕ` передаётся и в промпт Славика, и в `StyleCoach`. После доставки ответа (`mark_used`) вешается пер-чатовый кулдаун (6ч на `self_*`, 8ч на остальные ассоциации). |
-| **Фаза 5: Обратная связь «что зашло» и живая инициатива** | `db.py` (`get_top_liked_bot_replies`), `relationships.py` (`list_ripe_open_loops`), `tg_client.py` (`_agenda_ticker`, `_run_proactive_agenda_turn`) | Топ-3 наиболее заплюсованных реакциями реплик Славика в чате подаются в `StyleCoach` как живые эталоны голоса. В `_agenda_ticker` раз в день (днём, после ≥3ч тишины) Славик может запланировать инициативу по созревшему локальному `open_loop` (12ч–7д) либо по свежей теме / `creative_itch` из `LivingEngine` **строго** в чатах с `allow_context_ai=1` И `allow_proactive=1` (не затрагивая `spontaneous`), исполняя выход через полноценный агентный ход `_run_proactive_agenda_turn()` с персоной, памятью и разрешёнными инструментами. |
+| **Фаза 2: Таймлайн отношений с опорами исхода (`v11.0`)** | `memory_engine/relationships.py#L44-L270`, `memory_engine/schema.py#L158-L176`, `memory_engine/engine.py#L444-L455` | Таблица `relationship_events` в `v11.0` расширена идемпотентной миграцией на 5 колонок: `slavik_action` (что сделал Славик), `human_reaction` (как отреагировал человек), `unresolved_note` (что осталось незавершённым, напр. обещание вернуться), `reaction_msg_id` и `evidence_kind` (`observation` vs пересматриваемое `impression`). В `get_relationship_brief()` факты наблюдения чётко отделены от пересматриваемых впечатлений. `list_unresolved_relationship_notes()` / `resolve_relationship_unresolved_note()` питают проактивный планировщик. `compute_relationship_stage()` выводит стадию с гистерезисом; `forget_user()` полностью затирает `relationship_events`. |
+| **Фаза 3: Живой ночной «Сон» со сдвигами опыта (`v11.0`)** | `memory_engine/dream.py#L26-L290`, `#L320-L734`, `proactive_scheduler.py` | Запускается в idle-режиме раз в сутки **строго** для включённых чатов с `chats.dream_enabled == 1` и меткой `dream_done_{chat_id}`. В `v11.0` `_DREAM_SYS` и `verify_dream_output()` ищут реальные сдвиги опыта `experiential_shifts` (`opinion_shift` с обязательным `#msg_id` самого Славика, `closed_question`, `resolved_misunderstanding`, `shared_interest`) и фиксируют 3 опоры эпизода в `portrait_diffs`. Если за день реального сдвига не произошло, сон честно записывает `no_shift_today: true` без искусственного раздувания биографии. |
+| **Фаза 4: Бессознательные ассоциации — 3-стадийный учёт (`v11.0`)** | `memory_engine/associations.py#L91-L320`, `#L321-L626`, `tg_client.py#L5104-L5120` | Zero-LLM слой (~2–15 мс, до 4 ассоциаций / 620 симв.): затухающий фокус внимания, `LocalStaticDenseIndex`, 2-хоповый граф `memory_edges`, `relationship_events`, вторичный `self_*` лор и локальный FTS5-подхват `toster_archive`. В `v11.0` `mark_used(..., delivered_text=..., opened_refs=...)` разделяет 3 состояния: **`surfaced`** (показано в контексте), **`opened`** (открыто через `memory_open`) и **`actually_used`** (действительно использовано в доставленном ответе). На пер-чатовый кулдаун (6ч `self_*` / 8ч ассоциации) ставятся **только `actually_used`** воспоминания, чтобы не прятать неиспользованную память и при этом остужать повторяющиеся шутки. |
+| **Фаза 5: Обратная связь и проактивный планировщик (`v11.0`)** | `proactive_scheduler.py#L305-L490`, `db.py` (`get_top_liked_bot_replies`), `relationships.py` | Топ-3 заплюсованных реплик Славика подаются в `StyleCoach`. В `v11.0` проактивный отбор выделен в чистые тестируемые функции `evaluate_proactive_candidate()` и `run_proactive_sweep_once()` с приоритетами: (1) `promised_return` (незакрытое обещание из `relationship_events.unresolved_note`), (2) `open_loop` (событие, которого ждал собеседник ≥12ч), (3) `daily_spark`. Детерминированный фильтр `_is_topic_already_exhausted()` + явный стоп-сигнал `[SILENT]` в `run_proactive_agenda_turn()` гарантируют тишину, если тема уже закрыта/исчерпана. Строго при `allow_context_ai=1` И `allow_proactive=1`. |
 
 ---
 
@@ -190,7 +192,7 @@ flowchart TB
 - Все фоновые записи `MemoryManager` защищены проверкой `memory_epochs`, чтобы `forget_user` не мог быть перезаписан параллельно выполнявшимся LLM-анализом.
 
 ### Наблюдения и техдолг
-- `memory_engine/engine.py` (3 997 строк) удерживается ниже порога 4 000 строк за счёт выноса таймлайна отношений в `relationships.py`, сна в `dream.py` и ассоциаций в `associations.py`.
+- `memory_engine/engine.py` (`3 593` строки) уверенно удерживается ниже порога `4 000` строк за счёт выноса таймлайна отношений в `relationships.py`, сна в `dream.py`, обслуживания в `maintenance.py` и ассоциаций в `associations.py`.
 - При росте чата выше `MAX_VEC_CANDIDATES_SCAN = 15000` записей в `vec_index` плотный косинусный поиск в `HybridVectorMemory` сканирует только последние 15 000 записей (более старые остаются доступны через FTS5 и Telegram-поиск).
 
 ### Рекомендации

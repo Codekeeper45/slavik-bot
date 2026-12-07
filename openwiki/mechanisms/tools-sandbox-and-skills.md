@@ -15,7 +15,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T18:56:04.367Z
+    at: 2026-12-07T04:53:46.790Z
 sources:
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
@@ -39,6 +39,10 @@ sources:
     resource: repo://slavik_bot/tool_domains/analytics.py
   - id: openwiki-source-df37e768100836f89312588f
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
+  - id: openwiki-source-82bab34d2edb9d2cd03da419
+    resource: repo://slavik_bot/tool_domains/chat_history_digest.py
+  - id: openwiki-source-c685f0d87c0d861ff3e94aec
+    resource: repo://slavik_bot/tool_domains/chat_history_dispatch.py
   - id: openwiki-source-62640df9a45a30d950616eae
     resource: repo://slavik_bot/tool_domains/chat_history.py
   - id: openwiki-source-b682f18ea0656935c64dd889
@@ -63,7 +67,7 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
-generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
+generated: { by: "antigravity", at: "2026-12-07T04:53:46.790Z" }
 ---
 
 # Агентные инструменты (52), батчинг, StreamMoments и песочница
@@ -79,16 +83,17 @@ generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 | Модуль | Строк | Ответственность |
 |---|---:|---|
 | `slavik_bot/tools.py` | 1 741 | Фасад `ToolExecutor`, `ToolContext`, `_do_chat_members` (до 200 участников с `mention`/`status`/`is_premium`), `_do_react`, `_do_be_quieter`, реэкспорты |
-| `tool_domains/schemas.py` | 996 | Байт-стабильные OpenAI-схемы всех **52 глобальных инструментов** (`30 790` симв., ниже лимита `31 100`/`31 500`, префикс `КОГДА:`) |
-| `tool_domains/toster_archive.py` | 570 | Чат-скоуп read-only инструмент `toster_archive` (`search`/`read`/`videos`/`stats`) поверх внешней SQLite-БД архива стримов Тостера (`TOSTER_ARCHIVE_DB`, доступен в `TOSTER_ARCHIVE_CHATS` и в ЛС с Owner) |
-| `tool_domains/memory_agency.py` | 330 | `recall` (вкл. `lane="lore"` с `self_lore`), батч `memory_open(refs=[...])`, `remember`, `memory_change` (вкл. правку/удаление `self_note_*`), `forget_me` |
-| `tool_domains/dispatch.py` | 1 843 | Диспетчер `execute()`, gating `style_consult`, `chat_info`, `generate_art` (`no_refs`, `skip_cooldown`), кэш read-only, `on_write_forbidden` |
-| `tool_domains/web_dispatch.py` | 335 | Маршрутизация веб-инструментов и anti-loop nudge при `web_searches_in_turn ≥ 3` |
+| `tool_domains/schemas.py` | 1 006 | Байт-стабильные OpenAI-схемы всех **52 глобальных инструментов** (`30 964` симв., ниже лимита `31 100`, добавлены `chat_read_context.mode='thread'`, `recall.lane='artifact_history'` и `get_tool_result.query`) |
+| `tool_domains/toster_archive.py` | 577 | Чат-скоуп read-only инструмент `toster_archive` (`search`/`read`/`videos`/`stats`) поверх внешней SQLite-БД архива стримов Тостера (`TOSTER_ARCHIVE_DB`); в `v11.0` добавлены поля `attribution_basis` и `attribution_confidence` (`observed` для `speech_bubble` vs `inferred` для `host_no_bubble`) |
+| `tool_domains/memory_agency.py` | 569 | `recall` (`memory`/`lore`/`my_trace` по до 120 доставленных ходов включая обычный текст без тулов + ответную реакцию собеседника / `artifact_history` с полной цепочкой прослеживаемости артов/комиксов и `provenance_gaps`), батч `memory_open(refs=[...])`, `remember`, `memory_change` (`self_note_*`), `forget_me` |
+| `tool_domains/dispatch.py` | 1 769 | Диспетчер `execute()` (ниже порога 2 000 строк), `get_tool_result(query=...)`, `fish_voice_search` с честным различением `exact_match`/`similar_match`/`search_result`, `generate_art` с вшиванием уточнений в активный in-flight джоб, `find_chat_references` с `[src=...]` |
+| `tool_domains/chat_history_dispatch.py` | 296 | Вынесенный в `v11.0` диспетчер `chat_read_history` (`unique_count` + `next_cursor`), `count_mentions` (3 раздельные метрики: вхождения / уникальные сообщения / уникальные авторы), `chat_search` и `chat_read_context` (метки `[ПРЕДОК]`/`[РОДИТЕЛЬ]`/`[>>> ЦЕЛЬ]`/`[ОТВЕТ]`/`[СОСЕД]`, `reply_to_sender`, форумные ссылки `t.me/c/<cid>/<tid>/<mid>`) |
+| `tool_domains/web_dispatch.py` | 335 | Маршрутизация веб-инструментов, anti-loop nudge при `web_searches_in_turn ≥ 3`, явные маркеры `[candidate_uninspected]` на результатах `web_image_search`, `pinterest_search` и `pinterest_board` |
 | `tool_domains/chat_info.py` | 498 | Прямой zero-Docker инструмент `chat_info` (`info` / `members` / `admins` / `user` / `my_chats`), приватный барьер по ЛС, `[Имя](tg://user?id=ID)` |
 | `tool_domains/primitives.py` | 1 164 | Ортогональные примитивы: `read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll` (`create`/`vote`/`retract`/`list`) |
 | `tool_domains/batch_helpers.py` | 894 | Контакт-лист Vision до 6 фото (`build_labeled_contact_sheet`), `resolve_lyrics_for_voice`, `format_art_generation_meta` (вкл. вердикт Visual QA) |
-| `tool_domains/chat_history.py` | 1 760 | `_fetch_tg_history`, поиск по чату, `_validate_safe_regex`, `chat_read_context(message_ids=[...])`, `chat_ant_search` (с периодом/датами/топиками + локальным SQLite) |
-| `tool_domains/chat_history_digest.py` | 469 | Построение дайджестов с дозагрузкой `history_sync` (`time_budget_sec ≤ 45s`) |
+| `tool_domains/chat_history.py` | 1 896 | `_fetch_tg_history` (с защитой при `client=None`), поиск по чату, `_validate_safe_regex`, `_do_chat_read_context(..., mode="window"|"thread")` с обходом предков вверх (до 10 хопов) и прямых ответов вниз с изоляцией топика, `_do_count_mentions` с 3 метриками |
+| `tool_domains/chat_history_digest.py` | 602 | `run_chat_digest` и `run_chat_ant_search`: строгая изоляция `thread_id` и `sender` на локальном 250-msg fallback, SQL/векторных подмешиваниях и соседях, пометка нецелевых соседей `[контекст рядом]` и явный заголовок охвата (`область`/`источник`/`уникальных сообщ.`/`период`) |
 | `tool_domains/web_suite.py` | 1 122 | Батч `web_search(queries=[...])`, `web_image_search`, `web_inspect_image`, `send_web_image(urls=[...])`, `fetch_url` |
 | `tool_domains/sandbox_bridge.py` | 1 313 | Мост `python_repl`, RPC хоста (`chat_sql`, `live_quote`, `media_*` StreamMoments, защищённый `send_album` через `MediaEgressGate`) |
 | `tool_domains/media_social.py` | 691 | `send_voice`, стикеры, видео-мемы, игры, реакции и `reply_to_message` (с живой проверкой игнор-листа на некэшированных сообщениях) |
@@ -108,7 +113,8 @@ generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
 4. **Восемь батч-инструментов:** `chat_inspect_image`, `web_inspect_image` (до 6 фото контакт-листом за 1 Vision-вызов), `web_search(queries)`, `web_image_search(queries)`, `fetch_url(urls)`, `chat_read_context(message_ids)`, `send_web_image(urls)` (в `web_suite.py#L452-L495` битые картинки отсеиваются на этапе `album_photo_bytes`, а при отказе альбома Telegram инструмент сам откатывается к поштучной отправке валидных фото без лишних LLM-шагов) и `memory_open(refs)`.
 5. **Чат-игры и «Башня» (`chat_game`, `games.py`, `clocktower/*`, `skills/clocktower_snv.md`):** в рамках инварианта `52 тула / 30 832 симв.` инструмент `chat_game` расширен до 6 режимов (`clocktower`, `spy`, `danetki`, `quiz`, `crop_guess`, `custom_show`) с поддержкой ЛС-моста и судейского `scope="grimoire"` (см. [Чат-игры, ведущий и движок «Башня»](./chat-games-and-clocktower.md)). В `delete_my_message` (`tools.py#L974-L999`) перенос в другой топик (`move_to_topic > 0`) и орг-чистки логируются как `neutral`, не искажая негативный фидбек.
 5. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py#L136-L570`):** подключается к списку инструментов хода только для разрешённых чатов (`TOSTER_ARCHIVE_CHATS` + ЛС с Owner) при наличии файла `TOSTER_ARCHIVE_DB`, не увеличивая глобальный бюджет `TOOL_SCHEMAS`. Открывает БД в `mode=ro` (`timeout=15.0`) с единым снимком `BEGIN DEFERRED` (без TOCTOU `KeyError`), фильтрует строго `stage='done'`, ищет по SQL-ограниченному FTS5 (`ё → е`) + L2-нормализованным векторным пассажам (RRF), поддерживает точный `order="oldest"|"newest"`, дробные таймкоды (`_parse_t`), алиасы спикеров (`Клод ↔ Claude`, `Зая ↔ Зэя`, без ложных склеек `Гемма == Гемини` / `Тостер == ТостерГПТ`) и отдаёт `ok: False` при ошибках `read`.
-6. **Агентная правка `self_note_*` (`tool_domains/memory_agency.py#L244-L285`):** `memory_change` принимает `ref="self_note_..."` (а для Owner и базовый канон `self_*`) и позволяет Славику редактировать (сохраняя «Раньше думал: ...») или удалять собственные личные заметки в соответствии со Ст. 9 Конституции, с проверкой скоупа чата; `recall(lane="lore")` возвращает community-лор и `self_lore` раздельно.
+6. **Агентная правка `self_note_*` и прослеживаемость `v11.0` (`tool_domains/memory_agency.py#L28-L569`):** `memory_change` принимает `ref="self_note_..."` (а для Owner и базовый канон `self_*`) и позволяет Славику редактировать или удалять свои личные заметки. В `v11.0` расширен `recall`: `lane="my_trace"` ищет до 120 последних доставленных ходов Славика (включая обычные текстовые реплики без тулов!) с показом исходного запроса, ответа, `#msg_id` и следующей реакции собеседника; `lane="artifact_history"` восстанавливает полную историю сгенерированной картинки/комикса из `art_generations`, `media_vault` и `messages` (исходник, рефы, версии, критика пользователя и явные `provenance_gaps`), не увеличивая число глобальных инструментов (`52` тула).
+7. **Честность инструментов и ветко-изоляция (`v11.0`):** `chat_read_context(mode="thread")` отделяет ветку реплаев (`[ПРЕДОК]`, `[РОДИТЕЛЬ]`, `[>>> ЦЕЛЬ]`, `[ОТВЕТ]`) от параллельных `[СОСЕД]`; `chat_ant_search` и `get_chat_digest` сохраняют фильтр `thread_id`/`sender` даже на локальном fallback и подмешивании кандидатов; `count_mentions` явно разделяет вхождения, уникальные сообщения и уникальных авторов; `voice_settings(action="search")` маркирует `exact_match` vs `similar_match` с предупреждением против тихой подмены голоса (`#2170`); `get_tool_result(query=...)` прыгает сразу к совпадающим строкам сохранённого результата.
 
 ---
 
