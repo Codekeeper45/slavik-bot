@@ -12,7 +12,7 @@ tags:
   - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T18:56:04.367Z
+    at: 2026-12-07T04:53:46.790Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -20,12 +20,18 @@ sources:
     resource: repo://slavik_bot/clocktower/tg_bridge.py
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
+  - id: openwiki-source-197f34535dca6388944f0f21
+    resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
   - id: openwiki-source-1e363b4b117e01c310d34333
     resource: repo://slavik_bot/harness.py
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
   - id: openwiki-source-0b68bf9afe47fbec950a92df
     resource: repo://slavik_bot/llm.py
+  - id: openwiki-source-720aef2e1b56d594ea969112
+    resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
@@ -36,7 +42,7 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
+generated: { by: "antigravity", at: "2026-12-07T04:53:46.790Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -82,7 +88,11 @@ sequenceDiagram
 
 ## Speed Engine и ключевые механизмы жизненного цикла (`v10.3`)
 
-1. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
+1. **Ветко-центричный контекст Decision-1 и авто-история артефакта (`slavik_bot/context_threads.py`, `v11.0`):**
+   - `build_decision1_thread_state()` (`context_threads.py#L45-L170`) поднимает цепочку предков реплая (до 4 хопов из БД + разрешение 1-хоповых целей в последних репликах) и явно размечает строки как `[ЭТА ВЕТКА #id]` против `[ПАРАЛЛЕЛЬНАЯ ТЕМА #id]` с указанием `-> #id Автор («сниппет»)` и `Раздел форума`, исключая путаницу параллельных тем (`#2257`).
+   - В `_decide_context_reply()` (`tg_client.py#L2177-L2505`) перехватывается `DecisionProviderCooldownError` и логируется отдельно как `decision="provider_cooldown"` (а сетевые сбои как `decision="provider_error"`), а `db.get_behavior_summary()` (`db.py#L3730-L3755`) выводит `decisions.context_ai_health`, где `effective_reply_rate_pct` считается строго по `reply / (reply + skip)` без смешивания отказов провайдера с осмысленной тишиной.
+   - `build_reply_thread_and_artifact_block()` (`context_threads.py#L173-L258`) разворачивает до 3 уровней предков в `reply_block` и автоматически прикрепляет блок `### ИСТОРИЯ ТВОЕГО АРТЕФАКТА (#mid)` (исходный запрос, `edit_mode`, модель, рефы, `qa_verdict`), когда пользователь отвечает на собственный сгенерированный арт Славика (`art_generations`), и **не срабатывает** на чужие картинки (контрольный кейс `#2098–2109`).
+2. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
 2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py#L108-L165`, `#L935-L968`):** `choose_adaptive_reasoning_effort()` при `reasoning_effort="auto"` направляет короткие разговорные реплики на `none`/`low`, а сложные и кодовые шаги — на `medium`; для CliProxy передаётся `prompt_cache_key` с безопасным 400-retry.
 3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L465-L475`), Idle-Gated Sleep Cycle и ночной «Сон» (`tg_client.py#L587-L660`):** при авторизации запускается standby-контейнер песочницы, а планировщик `_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет системную консолидацию памяти и затем запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
@@ -90,11 +100,9 @@ sequenceDiagram
 6. **Последовательный контекстный пайплайн, Zero-Wait Overlap Typing, 6-фазная телеметрия и фазы живой памяти (`v10.7`):**
    - Каждое входящее текстовое сообщение обновляет затухающий фокус внимания `self.associations.observe_message()` (zero LLM).
    - На этапе пре-хода **Stage 1 (~10–25 мс локально)** сначала выполняются `recall_system1()` (с `enable_graph=True`, `enable_local_dense=True`, бюджетом портретов `2 200` симв.) и `self.associations.surface_associations()` (семантический dense + 2-хоповый граф + `relationship_events` + вторичный `self_*` + опциональный локальный FTS5-подхват `toster_archive` в чатах шоу), а для персоны `slavik` байт-стабильный `SLAVIK_SELF_CORE` кладётся в префикс-кэшируемый `stable_world_block`.
-   - **Stage 2 (`tg_client.py#L4280-L4365`):** только после этого вызывается `StyleCoach` (с транспортным таймаутом `12s`, пропуская тривиальные 1–2-словные пинги и буквальные эхо-команды через `should_skip_style_coach_trivial()`), получая в `build_style_coach_context()` уже найденные воспоминания (`recalled_memory`), всплывшие ассоциации (`associations_text`), подборку стикеров (`matched_stickers`), локальные мемы, `relationship_brief`, топ «золотых» реплик и разрешённые спонтанные ходы (`capabilities_hint`).
-   - При запуске бота `warm_startup_caches_for_bot` (`clocktower/tg_bridge.py`) в фоне прогревает пины, админов и локальные dense-матрицы `MemoryEngine`, устраняя холодный старт на первом ходе. В `living_engine.py` расширен позитивный словарь реакций (`👍`, `❤‍🔥`, `❤️‍🔥` → `positive`; `😭` → `funny`).
-   - В протоколе вклинивания `_context_ai_check_missing()` (`tg_client.py#L1464-L1486`) выразительные и творческие тулы (`CONTEXT_EXPRESSIVE_TOOLS`: `send_sticker`, `media_vault`, `send_web_image`, `generate_art`, `send_voice`, `python_repl`, `telegram_poll`, `chat_game`) и `toster_archive` проходят сразу без штрафного ретрая, сохраняя при этом защиту от голословных фактов.
-   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used()`, `tg_client.py#L5454`) ставится **только после реальной доставки ответа** (не на `[SILENT]`).
-   - В `_agenda_ticker()` (`tg_client.py#L2982-L3155`) при первом запуске выполняется идемпотентный бэкфилл `relationship_events` (`rel_events_backfilled_v1`), а все напоминания и дневная инициатива (`open_loop` либо живая тема/`creative_itch` из `LivingEngine`, строго в чатах `allow_context_ai=1` И `allow_proactive=1`, не чаще 1 раза/день и без вмешательства в `spontaneous`) исполняются через полноценный агентный ход `_run_proactive_agenda_turn()` (`tg_client.py#L2819-L2980`) с полной персоной, историей чата, памятью и разрешёнными инструментами.
+   - **Stage 2 (`tg_client.py#L3934-L4040`):** только после этого вызывается `StyleCoach` (с транспортным таймаутом `12s`, пропуская тривиальные 1–2-словные пинги и буквальные эхо-команды через `should_skip_style_coach_trivial()`), получая в `build_style_coach_context()` уже найденные воспоминания (`recalled_memory`), всплывшие ассоциации (`associations_text`), последние ~8 реплик самого Славика в чате (`recent_bot_replies` для анти-повтора гэгов), подборку стикеров (`matched_stickers`), локальные мемы, `relationship_brief`, топ «золотых» реплик и `capabilities_hint`.
+   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used(..., delivered_text=..., opened_refs=...)`, `tg_client.py#L5104-L5120`) ставится **только после реальной доставки ответа** и охлаждает исключительно действительно использованные (`actually_used`) воспоминания.
+   - Проактивные напоминания и инициатива делегируются из `tg_client.py` в `proactive_scheduler.py` (`run_agenda_ticker`, `run_proactive_sweep_once`, `evaluate_proactive_candidate`, `run_proactive_agenda_turn`).
    - `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует все 6 фаз тайминга.
 
 ---
@@ -104,8 +112,8 @@ sequenceDiagram
 1. **Приём, игнор-лист и триггеры (`tg_client.py#L1945-L2120`, `commands.py#L890-L950`):**
    - Проверка `is_user_ignored` выполняется **выше** `if is_dm:` в `_classify_trigger`, а также блокирует команды в `commands.try_handle`, корреляцию follow-up, триггеры удаления, некэшированный `reply_to_message` и вырезает инлайн `[reply #id]`/`[quote #id: ...]` на сообщения из ЧС (владелец никогда не блокируется).
    - Классификация: `direct` (ЛС, временный игровой пропуск `game_dm` для участников активных групповых игр при `dm.enabled = 0`, активные догадки/безумие/Растяпа в чат-играх через `classify_group_game_trigger`, реплай, `@mention`, алиас), `spontaneous` (случайный шанс с отсевом коротких 1–2-словных междометий `< 14` симв. и `< 3` слов) или `context_ai` (Decision-1). До вызова LLM `try_send_fast_game_reply()` обрабатывает механические игровые вводы (`+`/`-` в лобби, текстовые голоса, `/мояроль`, `/шепот`, лаконичные ночные выборы), а `sync_poll_vote_to_games()` синхронизирует открытые Telegram-опросы в реальном времени.
-2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L394`):**
-   - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы (от стикера/мема до байки, анекдота, острой/чёрной шутки или спонтанного тула).
+2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L410`):**
+   - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы. В `v11.0` (`prompt_assembler.py#L145-L165`) при реплае через ≥2 промежуточных сообщения параллельной беседы автоматически встраивается сниппет цели `[ответ на #rid от Автор: «...»]`, чтобы основная модель не путала ветки.
    - Инструмент `style_consult` автоматически скрывается из `turn_tools`, когда глобальная настройка `style_coach_enabled` выключена.
 3. **Агентный цикл и Runtime Harness (`tg_client.py#L4045-L4400`, `harness.py`):**
    - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 600.0`**, `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), таймаут `420.0` для `python_repl` и `150.0` для остальных.
@@ -114,7 +122,7 @@ sequenceDiagram
    - `[SILENT]` opt-out (`_is_silent_opt_out`, `_silent_twice`) проверяет `ToolExecutor.is_read_only_call` по записям `TurnLedger`: не подавляет отчёт после мутирующих тулов, корректно исполняет инлайн-реакции `[react:]` из `res_fix` и пропускает фоновую рефлексию `maybe_reflect_episode` при двойном `[SILENT]`.
    - `_text_integrity_issue()` (`tg_client.py#L1322-L1375`) отлавливает CJK/не-русскую кириллическую порчу токенов, но допускает осознанный перевод/ответ на казахском, японском, китайском или корейском, когда об этом просил собеседник.
    - 4-слойная проверка `#msg_id` (`extract_candidate_msg_ids`): несуществующие/удалённые ID вычищаются из БД и рендерятся обычным текстом.
-   - **Нативные упоминания `tg://user?id=` (`burst_sender.py#L415-L530`):** `[Имя](tg://user?id=123456)` преобразуется в `<a href="tg://user?id=123456">Имя</a>` и **сохраняется даже в строгих чатах с `allow_tg_links=False`** (Telethon компилирует их в `InputMessageEntityMentionName`, а не URL), тогда как `t.me`/`tg://join` ссылки по-прежнему вырезаются. В `send_album_safe()` (`burst_sender.py#L1087`) подписи усекаются до 1024 символов уже после HTML-экранирования.
+   - **Нативные упоминания `tg://user?id=` и форумные диплинки (`burst_sender.py#L338-L360`, `#L458-L595`):** `[Имя](tg://user?id=123456)` преобразуется в `<a href="tg://user?id=123456">Имя</a>` и **сохраняется даже в строгих чатах с `allow_tg_links=False`**, тогда как `t.me`/`tg://join` ссылки вырезаются. В `v11.0` `build_tg_msg_url(..., thread_id=...)` и `render_telegram_html(..., thread_id=...)` (вызывается из `send_burst` с `thread_id`) формируют точные диплинки внутри разделов форума `https://t.me/c/<cid>/<tid>/<mid>` (`#2134–2135`). В `send_album_safe()` (`burst_sender.py#L1155`) подписи усекаются до 1024 символов уже после HTML-экранирования.
 
 > [!WARNING]
 > В `tests/test_v78_perf_and_timeouts.py` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `base_to = 420.0 if item["fn"] == "python_repl" else 150.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и 20 кросс-модульных атрибутов.

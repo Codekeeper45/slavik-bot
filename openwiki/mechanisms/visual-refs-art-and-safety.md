@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T16:51:51.456Z
+    at: 2026-12-07T04:53:46.790Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -35,7 +35,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-generated: { by: "antigravity", at: "2026-12-06T16:51:51.456Z" }
+generated: { by: "antigravity", at: "2026-12-07T04:53:46.790Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -122,9 +122,11 @@ sequenceDiagram
    - В обычном режиме поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L764`): когда аватарок больше, чем свободных слотов модели, лишние собираются на единый подписанный лист `make_avatar_cast_sheet()` (`batch_helpers.py#L785`, устойчивый к битым файлам и точно подрезающий длинные подписи по `draw.textlength`), а `pending_avs` индексируется по номеру слота (без коллизий одинаковых имён). Лимиты вывода и метаданных подняты соответственно (`format_art_refs_caption` до 12 аватарок, `format_art_generation_meta` и `refs_planned` до 16 рефов).
    - Все запросы лора внутри `ArtPipeline` и `send_fandom_image` используют строго `kind="community"` (и отфильтровывают `self_*` в `list_lore_for_chat`), чтобы личные заметки Славика никогда не утекали в промпты генерации изображений.
    - Кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
-2. **Генерация (Ст. 6 Конституции) и честный Visual QA (`art_pipeline.py#L1302-L1380`, `#L1800-L1835`):**
+2. **Генерация (Ст. 6 Конституции), групповая полнота Visual QA и in-flight уточнения (`art_pipeline.py#L1308-L1485`, `#L1750-L1940`, `tool_domains/dispatch.py#L338-L370`, `v11.0`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
-   - `visual_qa_check()` парсит JSON через `JSONDecoder().raw_decode` (`_extract_json_obj`, `#L94`), проверяет качество, композицию и соответствие рефам/промпту, делает максимум 1 `qa_repair`, а при транспортной ошибке честно ставит `job.qa_verdict = "пропущена (ошибка проверки)"` (никогда не `"OK"`). Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
+   - В `v11.0` `visual_qa_check()` принимает явные списки `expected_people` (все запрошенные участники группового портрета) и `unverified_people` (участники, чьи аватарки не удалось загрузить или не поместились в слоты): если `missing_people` не пуст, QA принудительно выставляет `ok=False` и запускает `qa_repair`, а для участников без референса честно дописывает в `qa_verdict` пометку «сходство не подтверждено для: ...» (`#2073–2075`).
+   - В `v11.0` `ArtJob` отслеживает `stage_generation_started` и `pending_clarifications`, а метод `attach_clarification_to_active_job()` (`art_pipeline.py#L1450-L1486`) и проверка в `dispatch.py#L338-L368` (ДО списания квоты!) позволяют вшивать уточнение пользователя прямо в ещё не начавшийся рендер (`folded=True`, 0 лишней квоты) или блокировать конфликтующий параллельный дубль, если пиксельный рендер уже пошёл (`#2112`).
+   - Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
 3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**
    - До 6 вызовов `generate_art` и последующие `send_web_image` в одном ходе резервируют слоты в `TurnAlbum` и уходят одним нативным Telegram-альбомом в порядке вызовов.
    - Переходы состояния слотов `"ready" → "sending"` и проверка `flushed` полностью защищены `self._lock` (исключена гонка double-send между `fulfil()` и `_straggler_timer()`), а сетевая отправка идёт вне блокировки.
@@ -180,7 +182,7 @@ sequenceDiagram
 - Для генерации артов (`ArtPipeline` и `visual_qa_check`) в соответствии со Ст. 6 Конституции локальные NSFW-фильтры сняты в пользу встроенных фильтров самой модели-генератора, при этом в `allow_nsfw=True` чатах стикеры по-прежнему не добавляются в публичный стикерпак Славика.
 
 ### Наблюдения и техдолг
-- `slavik_bot/art_pipeline.py` (`2 662` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA, интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
+- `slavik_bot/art_pipeline.py` (`2 789` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA (вкл. полноту групповых портретов и in-flight уточнения), интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
 
 ### Рекомендации
 - Регулярно следить в телеметрии за счётчиком `caption_traps_caught` в `ref_deep_search` и событиями `art_safety_block`: они показывают, сколько ложных референсов отбил RefEngine 2.0 и как отрабатывает пиксельный фильтр в обоих режимах.
