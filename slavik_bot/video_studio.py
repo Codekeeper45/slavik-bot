@@ -158,7 +158,6 @@ def _ytdlp_studio_opts(
         "noplaylist": True,
         "noprogress": True,
         "socket_timeout": 20,
-        "max_downloads": 1,
         "playlist_items": "1",
         "allowed_extractors": list(ALLOWED_STUDIO_EXTRACTORS),
         "retries": 2,
