@@ -2030,10 +2030,15 @@ class LLMClient:
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
         }
         vision_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+        dead_km = getattr(self, "_gemini_dead_km", None)
+        if dead_km is None:
+            dead_km = self._gemini_dead_km = set()
         for gm in vision_models:
-            for _ in range(min(len(keys), 5)):
+            for _ in range(len(keys)):
                 k_idx = self._stt_key_idx % len(keys)
                 self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
+                if (gm, k_idx) in dead_km:
+                    continue
                 key = keys[k_idx]
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
                 try:
@@ -2057,6 +2062,9 @@ class LLMClient:
                                 ok=True,
                             )
                             return txt, f"google-direct/{gm}"
+                    elif r.status_code == 404 and "new users" in r.text.lower():
+                        dead_km.add((gm, k_idx))
+                        continue
                     elif r.status_code in (401, 403, 429, 503) or (
                         r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
                     ):
@@ -2094,10 +2102,15 @@ class LLMClient:
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1536 if timestamps else 1024},
         }
         stt_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+        dead_km = getattr(self, "_gemini_dead_km", None)
+        if dead_km is None:
+            dead_km = self._gemini_dead_km = set()
         for gm in stt_models:
-            for _ in range(min(len(keys), 5)):
+            for _ in range(len(keys)):
                 k_idx = self._stt_key_idx % len(keys)
                 self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
+                if (gm, k_idx) in dead_km:
+                    continue
                 key = keys[k_idx]
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
                 try:
@@ -2125,6 +2138,10 @@ class LLMClient:
                         if txt and is_stt_refusal(txt):
                             log.warning("Gemini STT %s returned refusal boilerplate, skipping: %s", gm, txt[:100])
                             continue
+                    elif r.status_code == 404 and "new users" in r.text.lower():
+                        dead_km.add((gm, k_idx))
+                        log.debug("Gemini STT %s key#%d unavailable for new users (cached skip)", gm, k_idx + 1)
+                        continue
                     elif r.status_code in (401, 403, 429, 503) or (
                         r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
                     ):
