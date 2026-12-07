@@ -364,6 +364,10 @@ class SandboxVideoHelpersMixin:
 
         od = self._ws_resolve(out_dir) if out_dir else (self._workspace_dir() / f"frames_{p.stem[:18]}_{uuid.uuid4().hex[:5]}")
         od.mkdir(parents=True, exist_ok=True)
+        try:
+            od.chmod(0o777)
+        except OSError:
+            pass
         frames: list[dict[str, Any]] = []
         tiles: list[tuple[float, Any]] = []
         for idx, ts in enumerate(stamps, 1):

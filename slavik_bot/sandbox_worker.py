@@ -1645,6 +1645,7 @@ def main() -> None:
     if PROTO_IN is None or PROTO_OUT is None:
         PROTO_IN, PROTO_OUT = _setup_protocol_channel()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
+    os.umask(0o000)
     os.chdir(WORKSPACE)
 
     from IPython.core.interactiveshell import InteractiveShell
