@@ -76,6 +76,29 @@ class QuotaDecision:
     remaining_daily: int = 0
     remaining_5h: int = 0
     remaining_art: int = 0
+    detail: str = ""
+
+
+_REASON_FALLBACK_RU: dict[str, str] = {
+    "chat_daily_art_limit": "исчерпан общий дневной лимит картинок по чату на сегодня",
+    "user_daily_art_limit": "исчерпан личный дневной лимит картинок участника на сегодня",
+    "chat_art_cooldown": "действует кулдаун на рисование в чате — нужно немного подождать",
+    "chat_daily_msg_limit": "исчерпан общий дневной лимит сообщений по чату на сегодня",
+    "user_daily_msg_limit": "исчерпан личный дневной лимит сообщений участника на сегодня",
+    "user_5h_msg_limit": "исчерпан 5-часовой лимит сообщений участника",
+}
+
+
+def format_quota_denial_reason(q: QuotaDecision) -> str:
+    """Always return a non-empty human-readable denial reason for tool/LLM feedback, even when silent_on_limit=1."""
+    for cand in (q.warning_text, q.detail):
+        s = str(cand or "").strip()
+        if s:
+            return s
+    r = str(q.reason or "").strip()
+    if r in _REASON_FALLBACK_RU:
+        return _REASON_FALLBACK_RU[r]
+    return r or "превышен лимит запросов"
 
 
 class QuotaManager:
@@ -249,6 +272,7 @@ class QuotaManager:
                     warning_text="",
                     reason="chat_daily_art_limit",
                     tier="owner",
+                    detail=f"исчерпан общий дневной лимит картинок чата ({cb_o['art_used']}/{cap_ca})",
                 )
             await self.db.add_chat_budget_used(day, chat_id, delta_art=1)
             return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=max(0, cap_ca - (cb_o["art_used"] + 1)) if cap_ca else 9999)
@@ -337,6 +361,7 @@ class QuotaManager:
                     warning_text="" if silent else f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
                     reason="chat_art_cooldown",
                     tier=tier,
+                    detail=f"кулдаун на рисование в чате: осталось {rem} сек",
                 )
         if not is_dm and chat_art_cap > 0 and cb["art_used"] >= chat_art_cap:
             warn = (not silent) and (not bool(usage["warned_art"]))
@@ -348,6 +373,7 @@ class QuotaManager:
                 warning_text="" if silent else "Дневной лимит картинок по чату уже всё на сегодня",
                 reason="chat_daily_art_limit",
                 tier=tier,
+                detail=f"общий дневной лимит картинок по чату исчерпан ({cb['art_used']}/{chat_art_cap})",
             )
         if usage["art_used"] >= user_art_cap:
             warn = (not silent) and (not bool(usage["warned_art"]))
@@ -359,6 +385,7 @@ class QuotaManager:
                 warning_text="" if silent else "По картинкам у тебя лимит на сегодня кончился, завтра нарисую",
                 reason="user_daily_art_limit",
                 tier=tier,
+                detail=f"личный дневной лимит картинок участника исчерпан ({usage['art_used']}/{user_art_cap})",
             )
 
         await self.db.increment_usage(day, chat_id, user_id, "art", now)

@@ -718,12 +718,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: ВСЕГДА при любом незнакомом или изменчивом внешнем факте — НИКОГДА не гадай (новости, патчи, игры/аниме, версии; для курсов валют/крипты/погоды лучше live_quote!). Поддерживает queries=[...] (до 4 параллельных запросов за 1 вызов!).",
+            "description": "КОГДА: любой свежий/незнакомый факт — НИКОГДА не гадай (новости, слухи, соцсети platform='x'|'instagram'|'tiktok'|'reddit'|'github'; queries=[...] до 4). Курсы/погода → live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 параллельных запросов."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 запросов."},
+                    "platform": {"type": "string", "enum": ["web", "x", "instagram", "tiktok", "reddit", "github"]},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "max_results": {"type": "integer"},
@@ -740,7 +741,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "КОГДА: прочитать полный текст 1–5 страниц в markdown (первоисточник из web_search, текст песни, доки; обходит JS/Cloudflare).",
+            "description": "КОГДА: прочитать полный текст 1–5 страниц/постов (первоисточник, доки, посты X/Instagram/TikTok с фото; обходит JS/Cloudflare).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -788,12 +789,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: найти канон-рефы на Fandom Wiki/Wiki.gg/Wikipedia (prefer_canon=true → инфобокс + галерея + описание) или веб-картинки/мемы. Поддерживает queries=[...] (до 5 персонажей/запросов за 1 вызов!).",
+            "description": "КОГДА: найти канон-рефы Wiki (prefer_canon=true), картинки в вебе или фото в X/Instagram/TikTok (source='x'|'instagram'|'tiktok'). Поддерживает queries=[...] (до 5).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 параллельных запросов."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 запросов."},
+                    "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok"]},
                     "prefer_canon": {"type": "boolean", "default": False},
                     "max_results": {"type": "integer"},
                 },
@@ -857,7 +859,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_digest_link",
-            "description": "КОГДА: разобрать ссылку YouTube/GitHub/PDF/статью («кратко о чём») → 5 тезисов + вердикт.",
+            "description": "КОГДА: разобрать ссылку YouTube/GitHub/PDF/X/Instagram/TikTok/статью («кратко о чём») → тезисы + вердикт.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -872,7 +874,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "КОГДА: прочитать 1 или сразу до 5 (urls=[...]) вики-страниц (*.fandom.com / *.wiki.gg / Wikipedia → текст + прямые URL портретов) или прямых URL за 1 вызов.",
+            "description": "КОГДА: прочитать 1–5 (urls=[...]) постов X/Instagram/TikTok (текст+прямые фото), вики-страниц или прямых URL.",
             "parameters": {
                 "type": "object",
                 "properties": {

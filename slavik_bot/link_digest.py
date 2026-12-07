@@ -17,6 +17,7 @@ from pypdf import PdfReader
 from .llm import LLMClient
 from .netguard import SSRFError, html_to_text, safe_get
 from .pinterest import get_pinterest_client, is_pinterest_url, parse_board_ref
+from .social_media import detect_social_platform, extract_social_post
 
 log = logging.getLogger("slavik.link_digest")
 
@@ -89,7 +90,25 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
     if not u.startswith(("http://", "https://")):
         raise ValueError("Нужен корректный http/https URL")
 
-    # 1. YouTube
+    # 1. Social posts (Instagram / X / TikTok — ported from Raxel_bot)
+    if detect_social_platform(u) is not None:
+        sp = await extract_social_post(u)
+        if sp and sp.ok:
+            who = f"@{sp.author_handle.lstrip('@')}" if sp.author_handle else (sp.author or sp.platform)
+            st_meta = ", ".join(f"{k}={v}" for k, v in sp.stats.items() if v is not None)
+            meta_s = f"{sp.platform.upper()} · {who}" + (f" · {st_meta}" if st_meta else "") + f" · медиа: {len(sp.media)}"
+            body_s = sp.format_text(max_text_chars=22000)
+            return {
+                "kind": sp.platform,
+                "url": sp.canonical_url,
+                "title": f"{sp.platform.upper()} пост {who}",
+                "meta": meta_s,
+                "text": body_s,
+                "image_urls": sp.image_urls,
+                "has_source_text": bool(sp.text or sp.quoted_text or sp.image_urls),
+            }
+
+    # 2. YouTube
     yt_id = extract_youtube_id(u)
     if yt_id:
         title = ""

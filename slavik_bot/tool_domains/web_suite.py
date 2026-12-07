@@ -2,6 +2,13 @@ from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
 from ..media_utils import album_photo_bytes
+from ..social_media import (
+    detect_social_platform,
+    enrich_social_urls,
+    extract_social_post,
+    resolve_platform_domains,
+    social_download_headers,
+)
 
 
 
@@ -69,6 +76,7 @@ class WebSuiteMixin:
         include_domains: Optional[list[str]] = None,
         exclude_domains: Optional[list[str]] = None,
         include_raw_content: bool = False,
+        platform: str = "",
     ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
@@ -81,6 +89,8 @@ class WebSuiteMixin:
             if bad:
                 return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
         n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
+        plat_norm = str(platform or "").strip().lower()
+        plat_domains = resolve_platform_domains(plat_norm)
         payload: dict[str, Any] = {
             "query": q,
             "topic": topic if topic in ("general", "news", "finance") else "general",
@@ -89,6 +99,9 @@ class WebSuiteMixin:
             "include_answer": True,
         }
         inc_d = self._clean_domains(include_domains)
+        for pd in plat_domains:
+            if pd not in inc_d:
+                inc_d.append(pd)
         exc_d = self._clean_domains(exclude_domains)
         if inc_d:
             payload["include_domains"] = inc_d
@@ -127,10 +140,12 @@ class WebSuiteMixin:
                     continue
                 images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
         results_clean: list[dict[str, Any]] = []
+        social_cand_urls: list[str] = []
         for item in (data.get("results") or [])[:WEB_SEARCH_MAX_RESULTS]:
+            u_item = str(item.get("url") or "")
             row: dict[str, Any] = {
                 "title": item.get("title", ""),
-                "url": item.get("url", ""),
+                "url": u_item,
                 "published_date": item.get("published_date", ""),
                 "score": round(float(item.get("score") or 0.0), 4),
                 "snippet": (item.get("content") or "")[:WEB_SEARCH_SNIPPET_CHARS],
@@ -138,16 +153,61 @@ class WebSuiteMixin:
             if include_raw_content and item.get("raw_content"):
                 row["raw_content"] = str(item.get("raw_content") or "")[:5000]
             results_clean.append(row)
+            if u_item and detect_social_platform(u_item) is not None:
+                social_cand_urls.append(u_item)
+
+        # Auto-enrich discovered Instagram / X / TikTok post URLs via Raxel-ported extractors
+        social_posts_out: list[dict[str, Any]] = []
+        if social_cand_urls:
+            max_enr = 3 if plat_norm in ("x", "twitter", "instagram", "ig", "tiktok") else 2
+            try:
+                enriched = await enrich_social_urls(social_cand_urls, max_urls=max_enr)
+            except Exception:
+                enriched = []
+            seen_img_u = {im["url"] for im in images_clean}
+            for sp in enriched:
+                safe_sp_imgs: list[str] = []
+                for iu in sp.image_urls[:6]:
+                    bad_si, _ = (
+                        is_hard_banned_web_query_or_url(f"{iu} {sp.text[:160]}")
+                        if allow_nsfw
+                        else is_unsafe_web_query_or_url(f"{iu} {sp.text[:160]}")
+                    )
+                    if bad_si:
+                        continue
+                    safe_sp_imgs.append(iu)
+                    if include_images and iu not in seen_img_u:
+                        seen_img_u.add(iu)
+                        images_clean.append({
+                            "url": iu,
+                            "title": f"[{sp.platform.upper()}] @{sp.author_handle or sp.author}",
+                            "description": (sp.text or "")[:220],
+                        })
+                social_posts_out.append({
+                    "platform": sp.platform,
+                    "url": sp.canonical_url,
+                    "author": sp.author,
+                    "author_handle": sp.author_handle,
+                    "published_at": sp.published_at,
+                    "text": (sp.text or "")[:900],
+                    "quoted_text": (sp.quoted_text or "")[:360],
+                    "stats": sp.stats,
+                    "image_urls": safe_sp_imgs,
+                    "backend": sp.backend,
+                })
+
         return {
             "query": q,
+            "platform": plat_norm or "web",
             "answer": data.get("answer") or "",
             "results": results_clean,
-            "images": images_clean[:8],
+            "social_posts": social_posts_out,
+            "images": images_clean[:10],
             "response_time": data.get("response_time"),
         }
 
     async def _do_web_image_search(
-        self, query: str, max_results: int = 6, *, prefer_canon: bool = False
+        self, query: str, max_results: int = 6, *, prefer_canon: bool = False, source: str = "all"
     ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
@@ -169,6 +229,90 @@ class WebSuiteMixin:
             return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason}). Откажи коротко в своём стиле."}
         lim = max(1, min(8, int(max_results or 6)))
         q_low = q.lower()
+        src_norm = str(source or "all").strip().lower()
+        # Detect explicit social source either via `source` param or `site:x.com` / `site:instagram.com`
+        social_src = ""
+        if src_norm in ("x", "twitter", "instagram", "ig", "tiktok"):
+            social_src = "x" if src_norm in ("x", "twitter") else ("instagram" if src_norm in ("instagram", "ig") else "tiktok")
+        elif "site:instagram.com" in q_low:
+            social_src = "instagram"
+        elif "site:x.com" in q_low or "site:twitter.com" in q_low:
+            social_src = "x"
+        elif "site:tiktok.com" in q_low:
+            social_src = "tiktok"
+
+        if social_src:
+            # Dedicated social image discovery: Tavily scoped to platform + Raxel-ported post media extraction!
+            q_clean_soc = re.sub(r"\bsite:\S+", " ", q, flags=re.I).strip() or _q_no_ops
+            soc_data = await self._do_web_search(
+                q_clean_soc,
+                topic="general",
+                max_results=max(6, lim),
+                search_depth="advanced",
+                include_images=True,
+                platform=social_src,
+            )
+            if isinstance(soc_data, dict) and soc_data.get("error"):
+                return soc_data
+            # Enrich up to 4 discovered post URLs for high-res direct CDN images (carousels, 4-photo tweets)
+            post_urls = [
+                str(r.get("url") or "")
+                for r in (soc_data.get("results") or [])
+                if r.get("url") and detect_social_platform(str(r["url"])) is not None
+            ]
+            already_enr = {sp["url"]: sp for sp in (soc_data.get("social_posts") or []) if sp.get("url")}
+            extra_urls = [u for u in post_urls if u not in already_enr][:4]
+            if extra_urls:
+                try:
+                    extra_sp = await enrich_social_urls(extra_urls, max_urls=4)
+                    for sp in extra_sp:
+                        already_enr[sp.canonical_url] = {
+                            "platform": sp.platform,
+                            "url": sp.canonical_url,
+                            "author": sp.author,
+                            "author_handle": sp.author_handle,
+                            "text": (sp.text or "")[:240],
+                            "image_urls": sp.image_urls[:6],
+                        }
+                except Exception:
+                    pass
+            social_imgs: list[dict[str, str]] = []
+            seen_su: set[str] = set()
+            for sp in already_enr.values():
+                who = f"@{sp.get('author_handle') or sp.get('author') or social_src}"
+                cap_s = str(sp.get("text") or "")[:200]
+                for iu in (sp.get("image_urls") or []):
+                    if not iu or iu in seen_su:
+                        continue
+                    bad_si, _ = (
+                        is_hard_banned_web_query_or_url(f"{iu} {cap_s}")
+                        if allow_nsfw
+                        else is_unsafe_web_query_or_url(f"{iu} {cap_s}")
+                    )
+                    if bad_si:
+                        continue
+                    seen_su.add(iu)
+                    social_imgs.append({
+                        "url": iu,
+                        "platform": str(sp.get("platform") or social_src),
+                        "post_url": str(sp.get("url") or ""),
+                        "author": who,
+                        "title": f"[{social_src.upper()}] {who}",
+                        "description": cap_s,
+                    })
+                    if len(social_imgs) >= lim:
+                        break
+                if len(social_imgs) >= lim:
+                    break
+            fallback_imgs = [im for im in (soc_data.get("images") or []) if im.get("url") not in seen_su][:lim]
+            return {
+                "query": q,
+                "source": social_src,
+                "social_images": social_imgs,
+                "images": fallback_imgs,
+                "post_links": post_urls[:6],
+            }
+
         # Only launch an extra "fandom wiki" query when explicitly requested via prefer_canon=True
         # (never sniff "canon" substring in "Canon EOS R5"!); still extract MediaWiki URLs opportunistically from any Tavily hit.
         want_wiki = bool(prefer_canon)
@@ -312,9 +456,13 @@ class WebSuiteMixin:
                 pass
             raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL/контекст заблокирован фильтром безопасности ({reason}).")
 
-        # Layer 2: SSRF-safe download + magic-byte validation
+        # Layer 2: SSRF-safe download + magic-byte validation (with social CDN Referer when needed)
+        soc_hdrs = social_download_headers(u)
         try:
-            r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0)
+            if soc_hdrs:
+                r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0, headers=soc_hdrs)
+            else:
+                r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0)
         except SSRFError as e:
             raise ValueError(f"URL заблокирован защитой SSRF: {e}") from None
         r.raise_for_status()
@@ -877,6 +1025,15 @@ class WebSuiteMixin:
         if not u:
             raise ValueError("Пустой URL")
 
+        # 0. Social media post extractor (Instagram / X / TikTok — ported from Raxel_bot)
+        if detect_social_platform(u) is not None:
+            try:
+                sp = await extract_social_post(u)
+                if sp and sp.ok:
+                    return sp.format_text(max_text_chars=4500)
+            except Exception as se:
+                log.debug("Social fetch_url bypass skipped for %s: %s", u[:80], se)
+
         # 1. Fandom / Wiki.gg / Wikipedia MediaWiki API smart bypass + direct canon image URLs
         mw_url = self._build_fandom_api_url(u)
         if mw_url:
@@ -985,17 +1142,38 @@ class WebSuiteMixin:
                 continue
         if not clean_urls:
             return {"error": "Нет допустимых публичных URL"}
+        # First extract any Instagram / X / TikTok post URLs via Raxel-ported social extractors
+        social_pages: list[dict[str, Any]] = []
+        non_social_urls: list[str] = []
+        for u in clean_urls:
+            if detect_social_platform(u) is not None:
+                try:
+                    sp = await extract_social_post(u)
+                    if sp and sp.ok:
+                        body_sp = sp.format_text(max_text_chars=WEB_EXTRACT_MAX_CHARS)
+                        social_pages.append({
+                            "url": sp.canonical_url,
+                            "title": f"[{sp.platform.upper()}] @{sp.author_handle or sp.author}",
+                            "content": body_sp[:WEB_EXTRACT_MAX_CHARS],
+                            "truncated": len(body_sp) > WEB_EXTRACT_MAX_CHARS,
+                        })
+                        continue
+                except Exception as se:
+                    log.debug("Social web_extract bypass failed for %s: %s", u[:80], se)
+            non_social_urls.append(u)
+        if not non_social_urls:
+            return {"pages": social_pages, "failed": []}
         if self.ctx.settings.tavily_api_key:
             try:
                 payload: dict[str, Any] = {
-                    "urls": clean_urls,
+                    "urls": non_social_urls,
                     "format": format if format in ("markdown", "text") else "markdown",
                     "extract_depth": extract_depth if extract_depth in ("basic", "advanced") else "basic",
                 }
                 if include_images:
                     payload["include_images"] = True
                 data = await self._tavily_post("extract", payload, timeout=90.0)
-                pages = []
+                pages = list(social_pages)
                 for x in (data.get("results") or []):
                     raw_c = (x.get("raw_content") or "").strip()
                     pages.append({
@@ -1014,9 +1192,9 @@ class WebSuiteMixin:
             except Exception as e:
                 log.debug("Tavily extract fallback to HTTP: %s", e)
         # Fallback direct HTTP (no recursive Tavily retry)
-        pages = []
+        pages = list(social_pages)
         failed_fb = []
-        for u in clean_urls[:3]:
+        for u in non_social_urls[:3]:
             try:
                 pages.append({"url": u, "content": await self._do_fetch_url(u, _allow_tavily_fallback=False)})
             except Exception as e:

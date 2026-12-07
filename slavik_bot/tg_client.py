@@ -472,6 +472,8 @@ class SlavikUserbot:
         await self.bootstrap_defaults()
         try:
             await self.memory_engine.ensure_schema()
+            self.memory_engine._prefer_bg_cold_dense = True
+            self._spawn_bg(self.memory_engine.warm_active_chats(limit=8))
         except Exception as e:
             log.warning("Memory 3.0 ensure_schema failed: %s", e)
         try:
@@ -1396,12 +1398,25 @@ class SlavikUserbot:
         "send_voice", "python_repl", "telegram_poll", "chat_game",
     })
 
+    _CONTEXT_FACT_GUESS_RE = re.compile(
+        r"(?:^\s*это\s+же\b|\b(?:по\s+статистике|официально\s+выш|релиз\s+состоялс|вчера\s+ты\s+писал|ты\s+же\s+сам\s+говорил|на\s+самом\s+деле\s+это|версия\s+\d+\.\d+|стоит\s+\d+\s*(?:\$|₽|руб|долл)))\b",
+        re.I,
+    )
+
     @classmethod
     def _context_ai_check_missing(
-        cls, trigger_kind: str, draft_text: str, ok_tool_names: set[str], *, already_retried: bool, last_step: bool
+        cls,
+        trigger_kind: str,
+        draft_text: str,
+        ok_tool_names: set[str],
+        *,
+        already_retried: bool,
+        last_step: bool,
+        trigger_text: str = "",
     ) -> str:
-        """Protocol check for Decision-1 (`context_ai`) interjections only: before making an ungrounded factual
-        claim unasked, check context/source; pure inline reactions, `[SILENT]` and expressive tools pass immediately."""
+        """Protocol check for Decision-1 (`context_ai`) interjections: only nudge when making an ungrounded
+        factual/identification guess without tools; self-contained forwarded posts, casual jokes/banter,
+        pure inline reactions, `[SILENT]` and expressive tools pass immediately on round 1."""
         if trigger_kind != "context_ai" or already_retried or last_step:
             return ""
         d = (draft_text or "").strip()
@@ -1411,11 +1426,20 @@ class SlavikUserbot:
             return ""
         if ok_tool_names & (cls.CONTEXT_RECON_TOOLS | cls.CONTEXT_EXPRESSIVE_TOOLS):
             return ""
+        trig = (trigger_text or "").strip()
+        # Self-contained forwarded channel news / posts are public broadcasts into the chat —
+        # don't burn a 2nd 24k-token round scolding a witty reaction into [SILENT]!
+        if trig.startswith("[переслано из канала") and not cls._CONTEXT_FACT_GUESS_RE.search(d):
+            return ""
+        # When trigger_text is provided (real live turn) and the draft is a normal conversational quip/reaction
+        # rather than a sharp factual identification guess ("Это же Opus", stats, prices, past quotes), let it pass!
+        if trig and not cls._CONTEXT_FACT_GUESS_RE.search(d):
+            return ""
         return (
-            "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: к тебе не обращались, ты вклиниваешься сам. Убедись, что не выдумываешь факт "
-            "и не путаешь, кто кому отвечает вокруг #{msg_id} (`chat_read_context` / `web_search` для спора о фактах); "
-            "либо, если это живой момент, можешь сразу ответить стикером/мемом/байкой/шуткой. "
-            "Если реплика строго личная другому человеку или добавить реально нечего — ответь `[SILENT]`."
+            "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: перед тем как утверждать факт/имя/источник в чужом разговоре — проверь "
+            "вокруг #{msg_id} (`chat_read_context` / `web_search`). Если это просто живая шутка или реакция по уже "
+            "видному контексту без домыслов — спокойно оставь реплику; отвечай `[SILENT]` только если реплика "
+            "строго личная чужому собеседнику."
         )
 
     @staticmethod
@@ -4396,7 +4420,12 @@ class SlavikUserbot:
                         )})
                         continue
                     ctx_check = self._context_ai_check_missing(
-                        trigger_kind, draft_text, ok_tool_names, already_retried=context_check_retries > 0, last_step=last_step
+                        trigger_kind,
+                        draft_text,
+                        ok_tool_names,
+                        already_retried=context_check_retries > 0,
+                        last_step=last_step,
+                        trigger_text=trigger_text,
                     )
                     if ctx_check:
                         context_check_retries += 1

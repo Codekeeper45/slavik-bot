@@ -220,8 +220,9 @@ class SlavikSandboxAPI:
         exclude_domains: Optional[list[str]] = None,
         include_images: bool = False,
         include_raw_content: bool = False,
+        platform: str = "",
     ) -> dict[str, Any]:
-        """Search the web via Tavily (topic='general'|'news'|'finance', time_range='day'|'week'|'month'|'year', domain filters)."""
+        """Search the web or social platforms (platform='web'|'x'|'instagram'|'tiktok'|'reddit'|'github') via Tavily + social post enrichment."""
         return _rpc_call(
             "web_search",
             query=query,
@@ -233,6 +234,7 @@ class SlavikSandboxAPI:
             exclude_domains=list(exclude_domains) if exclude_domains else None,
             include_images=bool(include_images),
             include_raw_content=bool(include_raw_content),
+            platform=str(platform or ""),
         )
 
     def tavily_api(self, endpoint: str, payload: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
@@ -243,9 +245,9 @@ class SlavikSandboxAPI:
             body.update(kwargs)
         return _rpc_call("tavily_api", endpoint=str(endpoint), payload=body)
 
-    def web_image_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
-        """Search safe images on the web (returns direct URLs, titles, descriptions; NSFW filtered)."""
-        return _rpc_call("web_image_search", query=query, max_results=int(max_results))
+    def web_image_search(self, query: str, max_results: int = 6, source: str = "all") -> dict[str, Any]:
+        """Search safe images on the web or social platforms (source='all'|'web'|'x'|'instagram'|'tiktok')."""
+        return _rpc_call("web_image_search", query=query, max_results=int(max_results), source=str(source or "all"))
 
     def pinterest_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
         """Public Pinterest search (returns direct i.pinimg.com URLs & titles; NSFW filtered)."""

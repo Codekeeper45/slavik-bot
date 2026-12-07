@@ -25,6 +25,7 @@ class SandboxBridgeMixin:
                 include_domains=args.get("include_domains"),
                 exclude_domains=args.get("exclude_domains"),
                 include_raw_content=bool(args.get("include_raw_content", False)),
+                platform=str(args.get("platform") or ""),
             )
         if method == "web_image_search":
             self._consume_rpc_budget("web", non_owner_max=10)
@@ -33,6 +34,7 @@ class SandboxBridgeMixin:
                 str(args.get("query") or ""),
                 max_results=int(args.get("max_results") or 6),
                 prefer_canon=bool(args.get("prefer_canon", False)),
+                source=str(args.get("source") or "all"),
             )
         if method == "web_inspect_image":
             c.used_research_in_turn = True
@@ -811,6 +813,7 @@ class SandboxBridgeMixin:
                 str(args.get("sql") or ""),
                 params=args.get("params") if isinstance(args.get("params"), list) else None,
                 limit=int(args.get("limit") or 200),
+                max_limit=2000,
             )
 
         if method == "live_quote":

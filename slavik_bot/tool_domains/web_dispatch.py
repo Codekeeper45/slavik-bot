@@ -41,13 +41,14 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             q_list.insert(0, q_single)
         if not q_list:
             return "Укажи query или queries для веб-поиска."
-        if c.web_searches_in_turn >= 6:
+        if c.web_searches_in_turn >= 10:
             return (
-                "СТОП — достигнут лимит веб-поисков за один ход (6). Хватит повторять однотипные поиски: "
-                "прямо сейчас подведи итог по уже найденному или честно скажи, что точного совпадения в сети не нашлось."
+                "СТОП — достигнут лимит веб-поисков за один ход (10). Подведи честный итог по всему собранному "
+                "из разных источников (отдельно отметь подтверждённые факты и слухи/инсайды)."
             )
         c.web_searches_in_turn += 1
         q_list = q_list[:4]
+        plat_arg = str(args.get("platform") or "").strip().lower()
         for qs in q_list:
             c.web_search_queries_in_turn.append(qs.lower())
         datas = list(
@@ -62,6 +63,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         include_images=inc_img,
                         include_domains=args.get("include_domains"),
                         exclude_domains=args.get("exclude_domains"),
+                        platform=plat_arg,
                     )
                     for qs in q_list
                 )
@@ -69,14 +71,19 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         )
         lines = []
         seen_urls_ws: set[str] = set()
+        total_hits_ws = 0
+        has_answer_ws = False
         for qs, data in zip(q_list, datas):
             if data.get("error"):
                 lines.append(f"⚠️ Поиск «{qs}»: {data['error']}")
                 continue
             results = data.get("results") or []
+            total_hits_ws += len(results)
+            plat_lbl = f" [{str(data.get('platform') or plat_arg).upper()}]" if (plat_arg and plat_arg != "web") else ""
             if results:
-                lines.append(f"Веб-поиск «{qs}»: {len(results)} результатов.")
+                lines.append(f"Веб-поиск{plat_lbl} «{qs}»: {len(results)} результатов.")
             if data.get("answer"):
+                has_answer_ws = True
                 lines.append(f"💡 Краткий ответ поисковика: {data['answer']}")
             for r in results:
                 u_r = str(r.get("url") or "")
@@ -86,26 +93,51 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     seen_urls_ws.add(u_r)
                 dt = f" | 📅 {r['published_date']}" if r.get("published_date") else ""
                 lines.append(f"• {r['title']}{dt}\n  {u_r}\n  {r['snippet']}")
+            soc_posts = data.get("social_posts") or []
+            if soc_posts:
+                lines.append("\n=== РАСКРЫТЫЕ ПОСТЫ ИЗ СОЦСЕТЕЙ ===")
+                for sp in soc_posts:
+                    who = f"@{sp['author_handle']}" if sp.get("author_handle") else (sp.get("author") or sp.get("platform", ""))
+                    st_bits = ", ".join(f"{k}={v}" for k, v in (sp.get("stats") or {}).items() if v is not None)
+                    lines.append(
+                        f"• [{str(sp.get('platform') or '').upper()}] {who}"
+                        + (f" ({st_bits})" if st_bits else "")
+                        + f"\n  URL: {sp.get('url') or ''}\n  Текст: {(sp.get('text') or '')[:550]}"
+                    )
+                    if sp.get("quoted_text"):
+                        lines.append(f"  Цитата: {sp['quoted_text'][:260]}")
+                    for idx_si, siu in enumerate((sp.get("image_urls") or [])[:4], 1):
+                        lines.append(f"  🖼 Фото #{idx_si}: {siu}")
             if inc_img and data.get("images"):
                 lines.append("\nНайденные изображения:")
                 for idx_im, im in enumerate(data["images"], 1):
                     lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
-        rem_ws = max(0, 6 - c.web_searches_in_turn)
+        rem_ws = max(0, 10 - c.web_searches_in_turn)
         nudge = ""
-        if c.web_searches_in_turn >= 3:
+        if c.web_searches_in_turn >= 7:
             nudge = (
-                f" [Выполнено {c.web_searches_in_turn}/6 веб-поисков в этом ходе (осталось {rem_ws}): "
-                "не крути однотипные запросы впустую — синтезируй ответ из уже собранного или прямо и честно скажи, "
-                "что точного совпадения в сети не нашлось!]"
+                f" [Выполнено {c.web_searches_in_turn}/10 веб-поисков в этом ходе (осталось {rem_ws}): "
+                "не повторяй те же слова — смени угол/язык (EN/оригинал)/платформу (platform='x'|'instagram'|'reddit'|'github') "
+                "или синтезируй собранное.]"
+            )
+        elif (total_hits_ws <= 2 and not has_answer_ws) and c.web_searches_in_turn <= 5:
+            nudge = (
+                " [Мало/поверхностно — НЕ сдавайся после 1 захода! Попробуй переформулировать запрос на английском/оригинале, "
+                "добавить синонимы (release/leak/rumor/announcement), сменить topic='news' / search_depth='advanced', "
+                "или проверить соцсети через platform='x' / 'instagram' / 'reddit' / 'github'.]"
             )
         if lines:
-            tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для курсов валют/крипты используй live_quote, для полного текста страницы — web_extract!)" + nudge
+            tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/поста используй web_extract или fetch_url; для курсов — live_quote!)" + nudge
             lines.append(tail_note)
-        return wrap_untrusted("результаты веб-поиска", "\n\n".join(lines)) if lines else f"Веб-поиск по «{', '.join(q_list)}»: ничего не найдено.{nudge}"
+        return (
+            wrap_untrusted("результаты веб-поиска", "\n\n".join(lines))
+            if lines
+            else f"Веб-поиск по «{', '.join(q_list)}»: ничего не найдено.{nudge}"
+        )
 
     if name == "web_image_search":
-        if c.web_searches_in_turn >= 8:
-            return "СТОП — достигнут лимит веб-поисков за один ход (8). Используй уже найденные результаты."
+        if c.web_searches_in_turn >= 10:
+            return "СТОП — достигнут лимит веб-поисков за один ход (10). Используй уже найденные результаты."
         q_imgs: list[str] = []
         if isinstance(args.get("queries"), list):
             for qx in args.get("queries"):
@@ -119,6 +151,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             return "Укажи query или queries для поиска картинок."
         c.web_searches_in_turn += 1
         q_imgs = q_imgs[:5]
+        src_arg = str(args.get("source") or "all").strip().lower()
         img_datas = list(
             await asyncio.gather(
                 *(
@@ -126,6 +159,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         qi,
                         max_results=int(args.get("max_results") or (4 if len(q_imgs) > 1 else 6)),
                         prefer_canon=bool(args.get("prefer_canon", False)),
+                        source=src_arg,
                     )
                     for qi in q_imgs
                 )
@@ -139,10 +173,23 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 lines.append(f"⚠️ {data['error']}")
                 continue
             wiki_pages = data.get("canon_wiki_pages") or []
+            soc_imgs = data.get("social_images") or []
             imgs = data.get("images") or []
-            if not wiki_pages and not imgs:
-                lines.append("Безопасных картинок и канонов не найдено.")
+            if not wiki_pages and not soc_imgs and not imgs:
+                post_links = data.get("post_links") or []
+                if post_links:
+                    lines.append("Найдены посты соцсети (можешь открыть через fetch_url): " + ", ".join(post_links[:4]))
+                else:
+                    lines.append("Безопасных картинок не найдено. Попробуй переформулировать (EN/оригинал) или другой source ('web'|'x'|'instagram') / pinterest.")
                 continue
+            if soc_imgs:
+                lines.append(f"=== ИЗОБРАЖЕНИЯ ИЗ СОЦСЕТИ ({str(data.get('source') or src_arg).upper()}, status=candidate_uninspected — проверь через web_inspect_image!) ===")
+                for i, im in enumerate(soc_imgs, 1):
+                    lines.append(
+                        f"{i}. [candidate_uninspected] URL: {im['url']}\n"
+                        f"   Автор: {im.get('author') or '—'} | Пост: {im.get('post_url') or '—'}\n"
+                        f"   Подпись: {im.get('description') or '—'}"
+                    )
             if wiki_pages:
                 lines.append("=== ★ КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI (высший приоритет — оригиналы канона!) ===")
                 for wp in wiki_pages:
@@ -163,7 +210,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     lines.append(
                         f"{i}. [candidate_uninspected] URL: {im['url']}\n   Название: {im['title'] or '—'}\n   Описание: {im['description'] or '—'}"
                     )
-        return wrap_untrusted("найденные картинки и каноны Fandom/Wiki в интернете", "\n".join(lines))
+        return wrap_untrusted("найденные картинки из интернета и соцсетей", "\n".join(lines))
 
     if name == "pinterest_search":
         q_pin = str(args.get("query") or "").strip()

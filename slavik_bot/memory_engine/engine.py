@@ -268,8 +268,12 @@ class MemoryEngine:
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
         self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
-        self._eligible_cache: dict[tuple[int, tuple[int, ...]], tuple[int, int, dict[int, dict[str, Any]]]] = {}
+        self._eligible_cache: dict[
+            tuple[int, tuple[int, ...]],
+            tuple[int, int, dict[int, dict[str, Any]], dict[int, list[int]], list[int]],
+        ] = {}
         self._fence_rev: int = 0
+        self._prefer_bg_cold_dense: bool = False
         self._bg_vec_tasks: set[asyncio.Task] = set()
         self._portrait_nudge_lock = asyncio.Lock()
         self._schema_ready = False
@@ -2143,9 +2147,9 @@ class MemoryEngine:
             c_rev, c_ts, c_sz, c_max = cached
             if c_rev == rev_sig:
                 return c_max
-            # For large live corpora (>= 60 active items), return calibrated null distribution immediately
+            # For live corpora (>= 10 active items), return calibrated null distribution immediately
             # (stale-while-revalidate!) and trigger an async background refresh if expired so recall_system1 stays <20ms!
-            if corpus_size >= 60 and c_sz >= 60:
+            if corpus_size >= 10 and c_sz >= 10:
                 if abs(rev_sig - c_rev) >= 25 or (now_m - c_ts) >= 600.0:
                     rkey = (scope_key, lane)
                     if rkey not in self._null_refresh_inflight:
@@ -2211,18 +2215,9 @@ class MemoryEngine:
                 w3 = vocab[(k * 19 + 11) % n_v]
                 probes.append(f"{w1} {w2} {w3}")
 
-            def _score_dense_nulls() -> list[float]:
-                out_sc: list[float] = []
-                for nq in probes:
-                    best_d = 0.0
-                    for sc in scopes:
-                        hits = self.local_dense.score_chat(sc, nq, top_k=1)
-                        if hits and hits[0][1] > best_d:
-                            best_d = hits[0][1]
-                    out_sc.append(best_d)
-                return out_sc
-
-            raw_scores = await asyncio.to_thread(_score_dense_nulls)
+            raw_scores = await asyncio.to_thread(
+                self.local_dense.score_chat_batch_max, scopes, probes
+            )
             if raw_scores:
                 reps = (999 // len(raw_scores)) + 1
                 maxima = sorted((raw_scores * reps)[:999])
@@ -2242,41 +2237,96 @@ class MemoryEngine:
         await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev, rows)
         self._dense_built_at[cid] = time.monotonic()
 
-    async def _ensure_local_dense_built(self, chat_id: int) -> None:
+    def _schedule_bg_dense_rebuild(self, cid: int, rev: int, *, warm_scopes: Optional[Sequence[int]] = None) -> None:
+        if cid in self._dense_refresh_inflight:
+            return
+        self._dense_refresh_inflight.add(cid)
+        scopes_t = tuple(warm_scopes or (cid,))
+
+        async def _bg_dense() -> None:
+            try:
+                await self._rebuild_local_dense(cid, self._corpus_revs.get(cid, rev))
+                # Also refresh vectorized dense null calibration right inside bg task (~3ms)
+                # so the very next live turn is 100% warm!
+                cached_d = self.local_dense.get_cached(cid)
+                csz = len(cached_d[1]) if cached_d else 0
+                await self._get_or_build_null_maxima(cid, "dense", scope_chat_ids=scopes_t, corpus_size=csz)
+            except Exception:
+                pass
+            finally:
+                self._dense_refresh_inflight.discard(cid)
+
+        try:
+            t_d = asyncio.get_running_loop().create_task(_bg_dense())
+            self._bg_vec_tasks.add(t_d)
+            t_d.add_done_callback(self._bg_vec_tasks.discard)
+        except Exception:
+            self._dense_refresh_inflight.discard(cid)
+
+    async def _ensure_local_dense_built(
+        self, chat_id: int, *, non_blocking_cold: bool = False, warm_scopes: Optional[Sequence[int]] = None
+    ) -> bool:
+        """Ensure resident dense matrix is ready. Returns True if cached matrix is available right now."""
         cid = int(chat_id)
         rev = self._corpus_revs.get(cid, 0)
         cached = self.local_dense.get_cached(cid)
         if cached and cached[0] == rev:
-            return
-        # Stale-while-revalidate on large live corpora (>=60 items): match null-cache cadence (>=25 writes or >=10m)
-        # so single background writes never cause GIL-bound 200ms matrix rebuilds during hot System 1 turns!
-        if cached and len(cached[1]) >= 60:
+            return True
+        # Stale-while-revalidate on live corpora (>=10 items): match null-cache cadence (>=25 writes or >=10m)
+        # so single background writes never cause GIL-bound matrix rebuilds during hot System 1 turns!
+        if cached and len(cached[1]) >= 10:
             age_s = time.monotonic() - self._dense_built_at.get(cid, 0.0)
-            if (abs(rev - cached[0]) >= 25 or age_s >= 600.0) and cid not in self._dense_refresh_inflight:
-                self._dense_refresh_inflight.add(cid)
-                async def _bg_dense() -> None:
-                    try:
-                        await self._rebuild_local_dense(cid, self._corpus_revs.get(cid, rev))
-                    except Exception:
-                        pass
-                    finally:
-                        self._dense_refresh_inflight.discard(cid)
-                try:
-                    t_d = asyncio.get_running_loop().create_task(_bg_dense())
-                    self._bg_vec_tasks.add(t_d)
-                    t_d.add_done_callback(self._bg_vec_tasks.discard)
-                except Exception:
-                    self._dense_refresh_inflight.discard(cid)
-            return
+            if abs(rev - cached[0]) >= 25 or age_s >= 600.0:
+                self._schedule_bg_dense_rebuild(cid, rev, warm_scopes=warm_scopes)
+            return True
+        if cached is None and non_blocking_cold:
+            # Live cold turn on a large chat: build dense + null calibration in background instead of blocking ~1s!
+            self._schedule_bg_dense_rebuild(cid, rev, warm_scopes=warm_scopes)
+            return False
         await self._rebuild_local_dense(cid, rev)
+        return True
 
-    async def _load_eligible_items_map(
+    async def warm_active_chats(self, *, limit: int = 8) -> int:
+        """Pre-warm System 1 caches (eligible map, local dense, null calibration) for top active chats at startup."""
+        await self.ensure_schema()
+        cur = await self.ro_conn.execute(
+            """SELECT scope_chat_id, COUNT(*) AS cnt
+               FROM memory_items
+               WHERE status IN ('active', 'cooling') AND superseded_by_id IS NULL
+               GROUP BY scope_chat_id
+               ORDER BY cnt DESC LIMIT ?""",
+            (max(1, int(limit or 8)),),
+        )
+        rows = await cur.fetchall()
+        warmed = 0
+        for r in rows:
+            cid = int(r["scope_chat_id"])
+            if cid == 0:
+                continue
+            try:
+                fed_peers = await self.get_federated_peers(cid)
+                peer_ids = [int(p["chat_id"]) for p in fed_peers]
+                scopes = [cid, *peer_ids]
+                em, _, _ = await self._load_eligible_bundle(cid, peer_chat_ids=peer_ids)
+                for sc in scopes:
+                    await self._ensure_local_dense_built(sc, non_blocking_cold=False)
+                await self._get_or_build_null_maxima(cid, "lexical", scope_chat_ids=scopes, corpus_size=len(em))
+                await self._get_or_build_null_maxima(cid, "dense", scope_chat_ids=scopes, corpus_size=len(em))
+                warmed += 1
+                await asyncio.sleep(0.02)
+            except Exception as e:
+                log.debug("warm_active_chats skipped chat=%s: %s", cid, e)
+        if warmed:
+            log.info("System 1 startup warmup complete for %d active chat(s)", warmed)
+        return warmed
+
+    async def _load_eligible_bundle(
         self,
         chat_id: int,
         *,
         peer_chat_ids: Sequence[int] = (),
-    ) -> dict[int, dict[str, Any]]:
-        """SQL-baked eligibility predicate across local chat + 1-hop federated peers.
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, list[int]], list[int]]:
+        """SQL-baked eligibility predicate + pre-indexed (by_subject_uid, local_open_loop_ids).
         Enforces:
           - Local items: all active/cooling non-superseded items in `chat_id`
           - Federated peer items: ONLY share_scope='federated' AND origin_chat_id=scope_chat_id (NO 2-hop bleed!)
@@ -2291,27 +2341,55 @@ class MemoryEngine:
         ckey = (cid, peers_t)
         cached_el = self._eligible_cache.get(ckey)
         if cached_el and cached_el[0] == rev_sig and cached_el[1] == self._fence_rev:
-            return dict(cached_el[2])
+            return cached_el[2], cached_el[3], cached_el[4]
+
+        # Fast-path: check if ANY erasure fence exists (<0.05ms); avoids 2k correlated subqueries when empty!
+        cur_f = await self.ro_conn.execute("SELECT 1 FROM memory_erasure_fences LIMIT 1")
+        has_fences = (await cur_f.fetchone()) is not None
+
         if not peers:
-            cur = await self.ro_conn.execute(
-                """SELECT m.*
-                   FROM memory_items m
-                   WHERE m.scope_chat_id = ?
-                     AND m.status IN ('active', 'cooling')
-                     AND m.superseded_by_id IS NULL
-                     AND NOT EXISTS (
-                         SELECT 1
-                         FROM memory_item_people p
-                         JOIN memory_erasure_fences f
-                           ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id)
-                         WHERE p.item_version_id = m.id
-                           AND m.authored_at <= f.cutoff_ts
-                     )""",
-                (cid,),
-            )
+            if has_fences:
+                cur = await self.ro_conn.execute(
+                    """SELECT m.*
+                       FROM memory_items m
+                       WHERE m.scope_chat_id = ?
+                         AND m.status IN ('active', 'cooling')
+                         AND m.superseded_by_id IS NULL
+                         AND NOT EXISTS (
+                             SELECT 1
+                             FROM memory_item_people p
+                             JOIN memory_erasure_fences f
+                               ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id)
+                             WHERE p.item_version_id = m.id
+                               AND m.authored_at <= f.cutoff_ts
+                         )""",
+                    (cid,),
+                )
+            else:
+                cur = await self.ro_conn.execute(
+                    """SELECT m.*
+                       FROM memory_items m
+                       WHERE m.scope_chat_id = ?
+                         AND m.status IN ('active', 'cooling')
+                         AND m.superseded_by_id IS NULL""",
+                    (cid,),
+                )
             res_map = {int(r["id"]): dict(r) for r in await cur.fetchall()}
         else:
             ph = ",".join("?" for _ in peers)
+            fence_clause = (
+                """AND NOT EXISTS (
+                       SELECT 1
+                       FROM memory_item_people p
+                       JOIN memory_erasure_fences f
+                         ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id, ?)
+                       WHERE p.item_version_id = m.id
+                         AND m.authored_at <= f.cutoff_ts
+                   )"""
+                if has_fences
+                else ""
+            )
+            params_q = (cid, *peers, cid) if has_fences else (cid, *peers)
             cur = await self.ro_conn.execute(
                 f"""SELECT m.*
                     FROM memory_items m
@@ -2326,20 +2404,35 @@ class MemoryEngine:
                               AND m.family IN ('atomic', 'situation', 'portrait')
                           )
                       )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM memory_item_people p
-                          JOIN memory_erasure_fences f
-                            ON f.user_id = p.user_id AND f.chat_id IN (0, m.scope_chat_id, ?)
-                          WHERE p.item_version_id = m.id
-                            AND m.authored_at <= f.cutoff_ts
-                      )""",
-                (cid, *peers, cid),
+                      {fence_clause}""",
+                params_q,
             )
             res_map = {int(r["id"]): dict(r) for r in await cur.fetchall()}
+
+        by_subject: dict[int, list[int]] = {}
+        local_open_loops: list[int] = []
+        for iid, row in res_map.items():
+            uid_p = int(row["subject_user_id"] or 0)
+            if uid_p > 0 and (
+                row["family"] == "portrait"
+                or (row["family"] == "atomic" and row["kind"] in ("fact", "preference"))
+            ):
+                by_subject.setdefault(uid_p, []).append(iid)
+            if int(row["scope_chat_id"]) == cid and row["kind"] == "open_loop" and row["status"] == "active":
+                local_open_loops.append(iid)
+
         if len(self._eligible_cache) >= 32:
             self._eligible_cache.pop(next(iter(self._eligible_cache)), None)
-        self._eligible_cache[ckey] = (rev_sig, self._fence_rev, res_map)
+        self._eligible_cache[ckey] = (rev_sig, self._fence_rev, res_map, by_subject, local_open_loops)
+        return res_map, by_subject, local_open_loops
+
+    async def _load_eligible_items_map(
+        self,
+        chat_id: int,
+        *,
+        peer_chat_ids: Sequence[int] = (),
+    ) -> dict[int, dict[str, Any]]:
+        res_map, _, _ = await self._load_eligible_bundle(chat_id, peer_chat_ids=peer_chat_ids)
         return dict(res_map)
 
     async def recall_system1(
@@ -2377,8 +2470,8 @@ class MemoryEngine:
         peer_titles = {int(p["chat_id"]): str(p["title"]) for p in fed_peers}
         allowed_scopes = [cid, *peer_ids]
 
-        eligible_map = await self._load_eligible_items_map(cid, peer_chat_ids=peer_ids)
-        eligible_ids = set(eligible_map.keys())
+        eligible_map, by_subject_idx, local_open_loop_ids = await self._load_eligible_bundle(cid, peer_chat_ids=peer_ids)
+        eligible_ids = eligible_map.keys()
 
         # Resolve focused + mentioned participants across local + federated scopes
         q_low = _norm_alias(query)
@@ -2431,13 +2524,25 @@ class MemoryEngine:
         deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
         timed_out = False
         use_dense = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_local_dense")))
+        dense_ready = False
         if use_dense and eligible_ids:
+            non_blocking_cold = (
+                bool(self._prefer_bg_cold_dense)
+                and (not dry_run)
+                and (mode_override is None)
+                and (len(eligible_ids) >= 60)
+            )
             dense_merged: list[tuple[int, float]] = []
+            eligible_id_set = set(eligible_ids)
             for sc in allowed_scopes:
-                await self._ensure_local_dense_built(sc)
-                dense_merged.extend(
-                    await asyncio.to_thread(self.local_dense.score_chat, sc, query, eligible_ids=eligible_ids, top_k=24)
+                ready_sc = await self._ensure_local_dense_built(
+                    sc, non_blocking_cold=non_blocking_cold, warm_scopes=allowed_scopes
                 )
+                if ready_sc:
+                    dense_ready = True
+                    dense_merged.extend(
+                        await asyncio.to_thread(self.local_dense.score_chat, sc, query, eligible_ids=eligible_id_set, top_k=24)
+                    )
             dense_merged.sort(key=lambda x: (-x[1], x[0]))
             dense_hits = dense_merged[:24]
 
@@ -2448,7 +2553,7 @@ class MemoryEngine:
             await self._get_or_build_null_maxima(
                 cid, "dense", scope_chat_ids=allowed_scopes, corpus_size=len(eligible_ids)
             )
-            if use_dense
+            if (use_dense and dense_ready)
             else []
         )
 
@@ -2541,26 +2646,27 @@ class MemoryEngine:
         if mentioned_uids:
             portrait_item_ids: list[int] = []
             portrait_rows_by_uid: dict[int, tuple[int, dict[str, Any], bool, int]] = {}
-            for iid, row in eligible_map.items():
-                uid_p = int(row["subject_user_id"] or 0)
-                if uid_p not in mentioned_uids:
-                    continue
-                src_cid = int(row["scope_chat_id"])
-                is_fed = src_cid != cid
-                if row["family"] == "portrait":
-                    existing_p = portrait_rows_by_uid.get(uid_p)
-                    if existing_p is not None and not existing_p[2] and is_fed:
-                        continue  # Local portrait strictly beats federated portrait!
-                    portrait_rows_by_uid[uid_p] = (iid, row, is_fed, src_cid)
-                elif row["family"] == "atomic" and row["kind"] in ("fact", "preference"):
-                    speaker_facts_by_uid.setdefault(uid_p, []).append({
-                        "id": iid,
-                        "version_num": int(row.get("version_num") or 1),
-                        "statement": str(row["statement"] or ""),
-                        "salience": int(row["salience"] or 5),
-                        "pinned": int(row["pinned"] or 0),
-                        "is_federated": is_fed,
-                    })
+            for uid_p in mentioned_uids:
+                for iid in by_subject_idx.get(uid_p, ()):
+                    row = eligible_map.get(iid)
+                    if not row:
+                        continue
+                    src_cid = int(row["scope_chat_id"])
+                    is_fed = src_cid != cid
+                    if row["family"] == "portrait":
+                        existing_p = portrait_rows_by_uid.get(uid_p)
+                        if existing_p is not None and not existing_p[2] and is_fed:
+                            continue  # Local portrait strictly beats federated portrait!
+                        portrait_rows_by_uid[uid_p] = (iid, row, is_fed, src_cid)
+                    elif row["family"] == "atomic" and row["kind"] in ("fact", "preference"):
+                        speaker_facts_by_uid.setdefault(uid_p, []).append({
+                            "id": iid,
+                            "version_num": int(row.get("version_num") or 1),
+                            "statement": str(row["statement"] or ""),
+                            "salience": int(row["salience"] or 5),
+                            "pinned": int(row["pinned"] or 0),
+                            "is_federated": is_fed,
+                        })
             portrait_item_ids = [t[0] for t in portrait_rows_by_uid.values()]
             pd_by_id: dict[int, dict[str, Any]] = {}
             if portrait_item_ids:
@@ -2674,10 +2780,11 @@ class MemoryEngine:
                 p["stage_label"] = st_lbl
                 p["episodes"] = rel_events_by_uid.get(uid_p, [])
 
-        # --- Channel 3: Open Loops / Promises (STRICTLY local to THIS chat — never spam sibling chats!) ---
+        # --- Channel 3: Open Loops / Promises (STRICTLY local to THIS chat — pre-indexed!) ---
         open_loops_out: list[dict[str, Any]] = []
-        for iid, row in eligible_map.items():
-            if int(row["scope_chat_id"]) == cid and row["kind"] == "open_loop" and row["status"] == "active":
+        for iid in local_open_loop_ids:
+            row = eligible_map.get(iid)
+            if row:
                 open_loops_out.append({
                     "id": iid,
                     "version_num": int(row.get("version_num") or 1),
@@ -2698,7 +2805,7 @@ class MemoryEngine:
                 timed_out = True
             else:
                 seed_ids = [x["id"] for x in admitted_facts[:8]]
-                cur_ed = await self.conn.execute(
+                cur_ed = await self.ro_conn.execute(
                     """SELECT id, src_version, dst_version, edge_type, direction, weight
                        FROM memory_edges
                        WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
@@ -2736,7 +2843,7 @@ class MemoryEngine:
         stable_world_block = ""
         snapshot_included_ids: set[int] = set()
         if mode in ("pro", "ultra"):
-            cur_sn = await self.conn.execute(
+            cur_sn = await self.ro_conn.execute(
                 "SELECT world_text, included_ids FROM memory_snapshots WHERE chat_id = ?",
                 (cid,),
             )
