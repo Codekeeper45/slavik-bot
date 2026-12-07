@@ -1,6 +1,6 @@
 /** Antigravity AI Reviewer banner & tab submodule for Screen 6 Telemetry (v9.0). */
-import { apiFetch, el, toast } from "../api.js";
-import { copyJson, copyText, fmtShortTs, fmtTs, scoreStatus, toneClass, toneColor } from "./telemetry_charts.js";
+import { apiFetch, el, makeNumRow, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { copyJson, copyText, fmtShortTs, fmtTs, scoreStatus, toneClass, toneColor } from "./telemetry_charts.js?v=109";
 
 export const AI_CRITERIA_LABELS = {
   tool_rationality: "Рациональность тулов",
@@ -52,10 +52,9 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
   function renderCfg() {
     cfgHost.innerHTML = "";
     if (!uiState.showReviewerCfg) return;
-    const inT = el("input", { class: "inp tabular", type: "number", min: "5", max: "500", value: String(thrT), style: "width:84px" });
-    const inA = el("input", { class: "inp tabular", type: "number", min: "1", max: "100", value: String(thrA), style: "width:76px" });
-    const chkDm = el("input", { type: "checkbox" });
-    chkDm.checked = Boolean(rev.dm_enabled);
+    const { row: rowT, input: inT } = makeNumRow("Порог ходов", { value: thrT, min: 5, max: 500, step: 5 });
+    const { row: rowA, input: inA } = makeNumRow("Порог аномалий", { value: thrA, min: 1, max: 100, step: 1 });
+    const { row: rowDm, input: chkDm } = makeSwitchRow("Тихий DM в Telegram (1/сут)", Boolean(rev.dm_enabled), { compact: true });
     const saveB = el("button", { type: "button", class: "btn primary sm", text: "Сохранить пороги" });
     saveB.addEventListener("click", async () => {
       try {
@@ -73,13 +72,10 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
     cfgHost.appendChild(
       el(
         "div",
-        { class: "row", style: "margin-top:6px; padding-top:8px; border-top:1px solid var(--mem-border)" },
-        el("span", { class: "muted", style: "font-size:12.5px", text: "Звать каждые" }),
-        inT,
-        el("span", { class: "muted", style: "font-size:12.5px", text: "ходов или при ≥" }),
-        inA,
-        el("span", { class: "muted", style: "font-size:12.5px", text: "аномалиях ·" }),
-        el("label", { class: "row", style: "gap:5px; font-size:12.5px; cursor:pointer" }, chkDm, el("span", { text: "Тихий DM в Telegram (1/сут)" })),
+        { class: "row", style: "margin-top:6px; padding-top:8px; border-top:1px solid var(--mem-border); flex-wrap:wrap" },
+        el("div", { style: "min-width:190px" }, rowT),
+        el("div", { style: "min-width:210px" }, rowA),
+        rowDm,
         saveB,
       ),
     );
@@ -250,7 +246,7 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
         ),
       ),
     );
-    out.appendChild(el("div", {}, el("div", { class: "lbl", text: `История ревью (${reviews.length})` }), el("div", { class: "mem-tbl-wrap" }, hTbl)));
+    out.appendChild(el("div", {}, el("div", { class: "lbl", text: `История ревью (${reviews.length})` }), wrapResponsiveTable(hTbl, "История ревью")));
   }
 
   container.replaceChildren(out);

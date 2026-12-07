@@ -1,5 +1,5 @@
 /** Screen 1: Recall Workbench (Live System 1 + Eq. 1-4 + KV-cache Turn Traces, 0 side-effects). */
-import { apiFetch, el, toast } from "../api.js";
+import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=109";
 
 function fmtNum(v, digits = 3) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -155,24 +155,21 @@ export async function renderWorkbench(root, state) {
         });
         tbody.appendChild(row);
       }
-      tracesCard.appendChild(
-        el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Последние ходы чата" },
-          el("table", { class: "tbl" },
-            el("thead", {},
-              el("tr", {},
-                el("th", { text: "ID" }),
-                el("th", { text: "Кто" }),
-                el("th", { text: "Модель" }),
-                el("th", { text: "Cached / Prompt" }),
-                el("th", { text: "Hit %" }),
-                el("th", { text: "Latency" }),
-                el("th", { text: "Триггер" }),
-              ),
-            ),
-            tbody,
+      const trTbl = el("table", { class: "tbl" },
+        el("thead", {},
+          el("tr", {},
+            el("th", { text: "ID" }),
+            el("th", { text: "Кто" }),
+            el("th", { text: "Модель" }),
+            el("th", { text: "Cached / Prompt" }),
+            el("th", { text: "Hit %" }),
+            el("th", { text: "Latency" }),
+            el("th", { text: "Триггер" }),
           ),
         ),
+        tbody,
       );
+      tracesCard.appendChild(wrapResponsiveTable(trTbl, "Последние ходы чата"));
       tracesCard.appendChild(traceDetailBox);
     }
   } catch (e) {
@@ -258,23 +255,20 @@ function renderPreviewResult(host, data) {
         ),
       );
     }
-    admCard.appendChild(
-      el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Прошедшие Eq. 1 Admission" },
-        el("table", { class: "tbl" },
-          el("thead", {},
-            el("tr", {},
-              el("th", { text: "ID" }),
-              el("th", { text: "Tier" }),
-              el("th", { text: "Тип" }),
-              el("th", { text: "Eq. 1 p-values" }),
-              el("th", { text: "Auth" }),
-              el("th", { text: "Утверждение" }),
-            ),
-          ),
-          tbody,
+    const admTbl = el("table", { class: "tbl" },
+      el("thead", {},
+        el("tr", {},
+          el("th", { text: "ID" }),
+          el("th", { text: "Tier" }),
+          el("th", { text: "Тип" }),
+          el("th", { text: "Eq. 1 p-values" }),
+          el("th", { text: "Auth" }),
+          el("th", { text: "Утверждение" }),
         ),
       ),
+      tbody,
     );
+    admCard.appendChild(wrapResponsiveTable(admTbl, "Прошедшие Eq. 1 Admission"));
   }
   host.appendChild(admCard);
 
@@ -285,7 +279,7 @@ function renderPreviewResult(host, data) {
       el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Eq. 2 Graph Pointers (${pointers.length})` }),
     );
     if (!pointers.length) {
-      gCard.appendChild(el("div", { class: "muted", text: "Нет графовых переходов (включи режим ultra или добавь связи)." }));
+      gCard.appendChild(el("div", { class: "muted", text: "Нет графовых переходов (включи Eq. 2 Associative Graph в Политике или режим ultra)." }));
     } else {
       const list = el("div", { class: "item-list" });
       for (const p of pointers) {

@@ -104,8 +104,8 @@ class ToolContext:
 
     @property
     def quota_user_id(self) -> int:
-        """Bill autonomous triggers (`context_ai` / `spontaneous`) to the owner instead of the triggering user."""
-        if self.trigger_kind in ("context_ai", "spontaneous") and int(self.settings.owner_id or 0) > 0:
+        """Bill autonomous/proactive triggers (`context_ai`/`spontaneous`/`proactive`) to the owner."""
+        if self.trigger_kind in ("context_ai", "spontaneous", "proactive") and int(self.settings.owner_id or 0) > 0:
             return int(self.settings.owner_id)
         return int(self.sender_id)
 
@@ -975,7 +975,7 @@ class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBri
             _trig_del_low = f"{c.trigger_text or ''} {q_clean}".lower()
             _is_reorg_del = bool(
                 int(move_to_topic or 0) > 0
-                or any(k in _trig_del_low for k in ("перешл", "перенес", "другой раздел", "другую тему", "другую ветк", "очисти", "почисти"))
+                or any(k in _trig_del_low for k in ("перешл", "перенес", "другой раздел", "другую тему", "другую ветк"))
             )
             _del_kind = "bot_msg_moved" if int(move_to_topic or 0) > 0 else "bot_msg_deleted"
             _del_sent = "neutral" if _is_reorg_del else "negative"

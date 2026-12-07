@@ -189,6 +189,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         if request.url.path == "/" or request.url.path.startswith("/api/"):
             resp.headers.setdefault("Cache-Control", "no-store")
+        elif request.url.path.startswith("/static/panel/"):
+            resp.headers.setdefault("Cache-Control", "no-cache")
         return resp
 
     # Revocable server-side sessions (cookie never stores the raw master WEB_PANEL_TOKEN!) + thread-safe login rate limit
@@ -362,9 +364,24 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.get("/api/health", dependencies=[Depends(require_auth)])
     async def health():
+        db_p = Path(settings.db_path)
+        wal_p = Path(f"{db_p}-wal")
+        ta_path = str(getattr(settings, "toster_archive_db", "") or "").strip()
+        ta_avail = bool(ta_path and Path(ta_path).is_file())
         return {
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
+            "sqlite": {
+                "db_mb": round(db_p.stat().st_size / (1024 * 1024), 2) if db_p.is_file() else 0.0,
+                "wal_mb": round(wal_p.stat().st_size / (1024 * 1024), 2) if wal_p.is_file() else 0.0,
+                "write_lock_locked": bool(getattr(db, "_write_lock", None) and db._write_lock.locked()),
+                "ro_conn_active": bool(getattr(db, "_ro_conn", None) is not None),
+            },
+            "toster_archive": {
+                "configured": bool(ta_path),
+                "available": ta_avail,
+                "allowed_chats": str(getattr(settings, "toster_archive_chats", "") or ""),
+            },
             "tts_status": {
                 "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
                 "fish_model": settings.fish_audio_model,
@@ -471,9 +488,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
-            "chat_model", "aux_model", "image_model", "tts_provider", "tts_voice",
-            "reasoning_effort", "trigger_aliases", "art_style_prefix",
-            "visual_qa_enabled", "web_refs_enabled",
+            "chat_model", "aux_model", "vision_model", "dream_model", "image_model",
+            "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
+            "visual_qa_enabled", "history_keep_days",
             # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
             "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
         }
@@ -487,11 +504,16 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 raise HTTPException(status_code=400, detail=f"Некорректный reasoning_effort: {sv}")
             if k == "style_coach_intensity" and sv and sv.lower() not in VALID_STYLE_COACH_INTENSITIES:
                 raise HTTPException(status_code=400, detail=f"Некорректный style_coach_intensity: {sv}")
+            if k == "history_keep_days":
+                try:
+                    v = str(max(1, min(60, int(float(sv or "7")))))
+                except ValueError:
+                    raise HTTPException(status_code=400, detail=f"Некорректный history_keep_days: {sv}")
             if k == "style_coach_enabled":
                 v = "1" if sv in ("1", "true", "yes", "on") else "0"
             elif k == "style_coach_prompt":
-                sv_p = sv[:1800]
-                v = "" if sv_p == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_p
+                sv_clean = sv.strip()
+                v = "" if sv_clean == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_clean[:4000]
             await db.set_setting(k, str(v))
         return {"ok": True, "settings": await db.get_all_settings()}
 
@@ -499,9 +521,23 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.get("/api/chats", dependencies=[Depends(require_auth)])
     async def list_chats():
         chats = await db.list_chats()
+        active_by_cid = {}
+        try:
+            for ag in await db.list_active_games():
+                st_g = ag.get("state") if isinstance(ag.get("state"), dict) else {}
+                active_by_cid[int(ag["chat_id"])] = {
+                    "id": int(ag["id"]),
+                    "game_type": str(ag.get("game_type") or ""),
+                    "phase": str(st_g.get("phase") or "playing"),
+                    "players_count": len(st_g.get("players") or []) if isinstance(st_g.get("players"), list) else 0,
+                    "idle_sec": max(0, int(time.time() - float(ag.get("updated_at") or ag.get("created_at") or time.time()))),
+                }
+        except Exception:
+            pass
         for c in chats:
             c["summary"] = await db.get_summary(c["chat_id"])
             c["activity"] = await bot.quotas.get_chat_activity_rows(c["chat_id"])
+            c["active_game"] = active_by_cid.get(int(c["chat_id"]))
         return {"chats": chats}
 
     @app.post("/api/chats/sync", dependencies=[Depends(require_auth)])
@@ -783,9 +819,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.get("/api/media_vault/{media_id}/file", dependencies=[Depends(require_auth)])
     async def media_vault_file(media_id: int):
         item = await db.get_media_item(media_id)
-        if not item or not item.get("file_path") or not Path(item["file_path"]).is_file():
+        if not item or not item.get("file_path"):
             raise HTTPException(status_code=404, detail="Not found")
-        fp = Path(item["file_path"])
+        vault_root = (settings.db_path.parent / "media_vault").resolve()
+        fp = Path(item["file_path"]).resolve()
+        if not fp.is_file() or not fp.is_relative_to(vault_root):
+            raise HTTPException(status_code=404, detail="Not found")
         mime = (item.get("mime_type") or "").lower()
         if mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
             resp = FileResponse(fp, media_type=mime)
@@ -803,11 +842,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.delete("/api/media_vault/{media_id}", dependencies=[Depends(require_auth)])
     async def delete_media_vault(media_id: int):
         fp = await db.delete_media_item(media_id)
-        if fp and Path(fp).is_file():
-            try:
-                Path(fp).unlink()
-            except Exception:
-                pass
+        if fp:
+            vault_root = (settings.db_path.parent / "media_vault").resolve()
+            resolved = Path(fp).resolve()
+            if resolved.is_file() and resolved.is_relative_to(vault_root):
+                try:
+                    resolved.unlink()
+                except Exception:
+                    pass
         return {"ok": True}
 
     @app.get("/api/sandbox/sessions", dependencies=[Depends(require_auth)])

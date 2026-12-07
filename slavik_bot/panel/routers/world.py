@@ -61,7 +61,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         await eng.ensure_schema()
         cid = int(chat_id)
 
-        cur_c = await pctx.db.conn.execute(
+        cur_c = await pctx.db.ro_conn.execute(
             """SELECT * FROM memory_items
                WHERE scope_chat_id = ? AND family = 'culture' AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
                ORDER BY pinned DESC, id ASC""",
@@ -69,7 +69,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         culture = [dict(r) for r in await cur_c.fetchall()]
 
-        cur_s = await pctx.db.conn.execute(
+        cur_s = await pctx.db.ro_conn.execute(
             """SELECT m.*, s.title, s.stage, s.heat, s.last_obs_at, s.last_use_at
                FROM memory_items m
                JOIN situation_details s ON s.item_version_id = m.id
@@ -80,7 +80,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         situations = [dict(r) for r in await cur_s.fetchall()]
 
-        cur_o = await pctx.db.conn.execute(
+        cur_o = await pctx.db.ro_conn.execute(
             """SELECT * FROM memory_items
                WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active'
                ORDER BY authored_at DESC LIMIT 30""",
@@ -88,7 +88,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         open_loops = [dict(r) for r in await cur_o.fetchall()]
 
-        cur_sn = await pctx.db.conn.execute("SELECT * FROM memory_snapshots WHERE chat_id = ?", (cid,))
+        cur_sn = await pctx.db.ro_conn.execute("SELECT * FROM memory_snapshots WHERE chat_id = ?", (cid,))
         sn_row = await cur_sn.fetchone()
         snapshot = dict(sn_row) if sn_row else None
         if snapshot:

@@ -1,5 +1,5 @@
 /** Shared SVG charts, formatters & theme-adaptive series tokens for Screen 6 Telemetry (v9.0). */
-import { el, toast } from "../api.js";
+import { el, toast } from "../api.js?v=109";
 
 export const SERIES_COLORS = [
   "var(--series-1)",

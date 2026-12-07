@@ -92,6 +92,8 @@ def create_nomination(
     """Register a nomination (or Traveller Exile vote) and immediately evaluate Witch curse & Town Crier."""
     if state.get("phase") != "day":
         return {"ok": False, "msg": "Номинировать можно только днём."}
+    if not is_exile and int(state.get("klutz_pending_uid") or 0) > 0:
+        return {"ok": False, "msg": "Сначала Растяпа должен сделать свой публичный выбор!"}
     if state.get("active_vote"):
         return {"ok": False, "msg": "Сейчас уже идёт активное голосование — сначала закрой его."}
     nom_p = get_player(state, nominator_uid)
@@ -362,6 +364,7 @@ def close_active_vote(state: dict[str, Any]) -> dict[str, Any]:
 
     base_thr = int(av.get("base_threshold") or 1)
     prev_block = state.get("on_the_block")
+    tie_high = int(state.get("highest_tie_votes") or 0)
     if effective_votes < base_thr:
         msg = f"Голосование по {tgt_p['name'] if tgt_p else '?'}: {effective_votes} гол. (нужно ≥{base_thr}) — не хватает для плахи."
         state.setdefault("public_log", []).append(f"🗳 {msg}")
@@ -371,14 +374,19 @@ def close_active_vote(state: dict[str, Any]) -> dict[str, Any]:
         prev_v = int(prev_block.get("votes") or 0)
         if effective_votes > prev_v:
             state["on_the_block"] = {"uid": int(tgt_p["uid"]), "name": tgt_p["name"], "votes": effective_votes}
+            state["highest_tie_votes"] = 0
             msg = f"⚔️ {tgt_p['name']} набрал {effective_votes} гол. (обошёл {prev_block['name']} с {prev_v}) — теперь на плахе {tgt_p['name']}!"
         elif effective_votes == prev_v:
             state["on_the_block"] = None
-            msg = f"⚖️ НИЧЬЯ ({effective_votes} vs {prev_v})! Никто не на плахе — {prev_block['name']} и {tgt_p['name']} оба спасены!"
+            state["highest_tie_votes"] = max(tie_high, effective_votes)
+            msg = f"⚖️ НИЧЬЯ ({effective_votes} vs {prev_v})! Никто не на плахе — чтобы перебить ничью, нужно >{state['highest_tie_votes']} гол."
         else:
             msg = f"🗳 {tgt_p['name']} набрал {effective_votes} гол., но на плахе остаётся {prev_block['name']} ({prev_v} гол.)."
+    elif tie_high > 0 and effective_votes <= tie_high:
+        msg = f"⚖️ {tgt_p['name']} набрал {effective_votes} гол., но не перебил сегодняшнюю ничью ({tie_high} гол.) — никто не на плахе."
     else:
         state["on_the_block"] = {"uid": int(tgt_p["uid"]), "name": tgt_p["name"], "votes": effective_votes}
+        state["highest_tie_votes"] = 0
         msg = f"⚔️ {tgt_p['name']} набрал {effective_votes} гол. (порог {base_thr}) — отправляется на плаху!"
 
     state.setdefault("public_log", []).append(msg)

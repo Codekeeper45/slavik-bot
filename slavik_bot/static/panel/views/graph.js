@@ -1,5 +1,5 @@
 /** Screen 4: Associative Graph Explorer (Eq. 2 Neighborhood SVG + Edge Inspector & Admin Suppression). */
-import { apiFetch, el, toast } from "../api.js";
+import { apiFetch, el, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=109";
 
 const EDGE_TYPES = [
   "explicit_reference",
@@ -15,11 +15,11 @@ const EDGE_TYPES = [
 ];
 
 const FAMILY_COLORS = {
-  atomic: "#5b8cff",
-  situation: "#2dd4bf",
-  portrait: "#f59e0b",
-  culture: "#a78bfa",
-  experience: "#f472b6",
+  atomic: "var(--series-2)",
+  situation: "var(--series-3)",
+  portrait: "var(--series-4)",
+  culture: "var(--series-5)",
+  experience: "var(--series-6)",
 };
 
 function svgEl(tag, attrs = {}) {
@@ -46,8 +46,7 @@ export async function renderGraph(root, state) {
     el("option", { value: "2", text: "depth = 2" }),
   );
   depthSel.value = String(depth);
-  const supChk = el("input", { type: "checkbox" });
-  supChk.checked = includeSup;
+  const { row: supRow, input: supChk } = makeSwitchRow("Показывать подавленные", includeSup, { compact: true });
   const loadBtn = el("button", { class: "btn primary sm", text: "Загрузить окрестность" });
 
   const svgHost = el("div");
@@ -182,7 +181,7 @@ export async function renderGraph(root, state) {
       const p = pos.get(Number(n.id));
       if (!p) continue;
       const isCenter = Number(n.id) === Number(data.center);
-      const col = FAMILY_COLORS[n.family] || "#5b8cff";
+      const col = FAMILY_COLORS[n.family] || "var(--series-2)";
       const g = svgEl("g", { style: "cursor:pointer" });
       g.addEventListener("click", () => {
         refInp.value = String(n.id);
@@ -222,21 +221,18 @@ export async function renderGraph(root, state) {
       tbody.appendChild(tr);
     }
     tableHost.appendChild(el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Рёбра окрестности (${edges.length})` }));
-    tableHost.appendChild(
-      el("div", { class: "mem-tbl-wrap", tabindex: "0", role: "region", "aria-label": "Рёбра окрестности" },
-        el("table", { class: "tbl" },
-          el("thead", {}, el("tr", {},
-            el("th", { text: "ID" }),
-            el("th", { text: "Связь" }),
-            el("th", { text: "Тип" }),
-            el("th", { text: "Вес" }),
-            el("th", { text: "Основание" }),
-            el("th", { text: "Статус" }),
-          )),
-          tbody,
-        ),
-      ),
+    const edTbl = el("table", { class: "tbl" },
+      el("thead", {}, el("tr", {},
+        el("th", { text: "ID" }),
+        el("th", { text: "Связь" }),
+        el("th", { text: "Тип" }),
+        el("th", { text: "Вес" }),
+        el("th", { text: "Основание" }),
+        el("th", { text: "Статус" }),
+      )),
+      tbody,
     );
+    tableHost.appendChild(wrapResponsiveTable(edTbl, "Рёбра окрестности"));
   }
 
   loadBtn.addEventListener("click", refresh);
@@ -269,7 +265,7 @@ export async function renderGraph(root, state) {
         el("label", { class: "lbl", style: "margin:0", text: "Центр #id:" }),
         el("div", { style: "width:110px" }, refInp),
         el("div", { style: "width:120px" }, depthSel),
-        el("label", { class: "row muted", style: "cursor:pointer" }, supChk, "Показывать подавленные"),
+        supRow,
       ),
       loadBtn,
     ),

@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ...memory_engine import MemoryEngine
+from ...memory_engine.dream import run_chat_dream
 from ..deps import PanelContext
 
 
@@ -57,11 +58,30 @@ def build_router(pctx: PanelContext) -> APIRouter:
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
 
+    @router.delete("/policy/{scope_chat_id}")
+    async def reset_policy(scope_chat_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        res = await eng.reset_policy(int(scope_chat_id))
+        return {"ok": True, **res}
+
+    @router.get("/dreams")
+    async def list_dreams(chat_id: Optional[int] = None, limit: int = 20) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        logs = await eng.list_dream_logs(chat_id=chat_id, limit=max(1, min(50, int(limit or 20))))
+        return {"count": len(logs), "dreams": logs}
+
+    @router.post("/dreams/{chat_id}/run")
+    async def trigger_dream(chat_id: int, dry_run: int = 1) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        if pctx.llm is None:
+            raise HTTPException(status_code=503, detail="LLM client unavailable")
+        return await run_chat_dream(pctx.db, eng, pctx.llm, int(chat_id), dry_run=bool(int(dry_run)))
+
     @router.get("/jobs")
     async def list_jobs(limit: int = 30) -> dict[str, Any]:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
-        cur = await pctx.db.conn.execute(
+        cur = await pctx.db.ro_conn.execute(
             "SELECT * FROM memory_jobs ORDER BY created_at DESC LIMIT ?",
             (max(1, min(100, int(limit))),),
         )
@@ -127,7 +147,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def list_artifacts(chat_id: int, limit: int = 30) -> dict[str, Any]:
         eng = _get_engine(pctx)
         await eng.ensure_schema()
-        cur = await pctx.db.conn.execute(
+        cur = await pctx.db.ro_conn.execute(
             "SELECT * FROM artifact_versions WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?",
             (int(chat_id), max(1, min(100, int(limit)))),
         )

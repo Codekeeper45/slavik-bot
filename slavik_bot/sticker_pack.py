@@ -680,8 +680,9 @@ class SlavikStickerPackManager:
                 doc = getattr(getattr(sticker_msg, "media", None), "document", None)
                 if ok and doc and getattr(doc, "id", None):
                     try:
-                        await self.db.conn.execute("DELETE FROM stickers WHERE doc_id = ?", (int(doc.id),))
-                        await self.db.conn.commit()
+                        async with self.db._write_lock:
+                            await self.db.conn.execute("DELETE FROM stickers WHERE doc_id = ?", (int(doc.id),))
+                            await self.db.conn.commit()
                     except Exception:
                         pass
                 return {"ok": ok, "reply": txt[:200]}

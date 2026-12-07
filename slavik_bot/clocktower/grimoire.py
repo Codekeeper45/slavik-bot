@@ -112,7 +112,7 @@ def get_player(state: dict[str, Any], uid: int) -> Optional[dict[str, Any]]:
 
 def find_player_by_query(state: dict[str, Any], query: str) -> Optional[dict[str, Any]]:
     """Resolve player by seat number ('3' / '#3'), @username, uid, or display name substring."""
-    q = (query or "").strip()
+    q = str(query or "").strip()
     if not q:
         return None
     players = state.get("players") or []
@@ -233,8 +233,12 @@ def has_active_ability(state: dict[str, Any], p: dict[str, Any]) -> bool:
         return True
     uid = int(p.get("uid") or 0)
     if uid in (state.get("vigormortis_kept_minions") or []):
+        vigor_ok = any(
+            vp.get("alive") and vp.get("role_id") == "vigormortis" and is_sober_and_healthy(state, int(vp["uid"]))
+            for vp in (state.get("players") or [])
+        )
         spec = ROLES_BY_ID.get(str(p.get("role_id") or ""))
-        if spec and spec.team == "minion":
+        if vigor_ok and spec and spec.team == "minion":
             return True
     return False
 
@@ -348,7 +352,10 @@ def recompute_passive_statuses(state: dict[str, Any]) -> None:
 
     # 4. Vigormortis dead Minions poison their assigned neighbor Townsfolk
     # Only active while a living Vigormortis exists (or officially: Vigormortis keeps them active while Vigormortis is alive)
-    vigor_alive = any(p.get("alive") and p.get("role_id") == "vigormortis" for p in players)
+    vigor_alive = any(
+        p.get("alive") and p.get("role_id") == "vigormortis" and not p["drunk_sources"] and not p["poison_sources"]
+        for p in players
+    )
     if vigor_alive:
         for vp_uid in list(state.get("vigormortis_poisoned_uids") or []):
             tp = get_player(state, int(vp_uid))
@@ -881,6 +888,8 @@ def apply_barber_swap(state: dict[str, Any], uid1: int, uid2: int) -> dict[str, 
     p2 = get_player(state, uid2)
     if not p1 or not p2 or int(uid1) == int(uid2):
         return {"ok": False, "msg": "Для обмена Цирюльника нужны два разных игрока."}
+    if p1.get("is_traveller") or p2.get("is_traveller"):
+        return {"ok": False, "msg": "Цирюльник не может менять Странников."}
     # Barber cannot swap another Demon
     demons_in_pair = [p for p in (p1, p2) if ROLES_BY_ID.get(str(p.get("role_id") or ""), ROLES_BY_ID["clockmaker"]).team == "demon"]
     if len(demons_in_pair) > 1:
@@ -889,6 +898,11 @@ def apply_barber_swap(state: dict[str, Any], uid1: int, uid2: int) -> dict[str, 
     p1["role_id"], p2["role_id"] = r2, r1
     p1["philosopher_role_id"] = ""
     p2["philosopher_role_id"] = ""
+    # Newly gained roles start with fresh once-per-game abilities!
+    ou = state.get("once_used")
+    if isinstance(ou, dict):
+        for k_ou in (f"{r2}:{int(uid1)}", f"{r1}:{int(uid2)}", f"philosopher:{int(uid1)}", f"philosopher:{int(uid2)}"):
+            ou.pop(k_ou, None)
     state["barber_died_pending"] = False
     recompute_passive_statuses(state)
     state.setdefault("grimoire_log", []).append(

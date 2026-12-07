@@ -242,7 +242,9 @@ async def test_6_web_panel_v80_dropdowns_and_no_store_cache(tmp_path: Path):
             r = await client.get("/")
             assert r.status_code == 200
             assert "no-store" in r.headers.get("cache-control", "").lower()
-            html = r.text
+            r_css = await client.get("/static/panel/base.css")
+            assert r_css.status_code == 200
+            html = r.text + "\n" + r_css.text
             for frag in (
                 'id="cmbo_${cid}" class="ax-select sm"',
                 'id="chrs_sel_${cid}" class="ax-select sm"',

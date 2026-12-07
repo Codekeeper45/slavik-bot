@@ -1,5 +1,14 @@
 /** Screen 2: Participants 360° (Aliases, Portrait, Eq. 4 Facts, Optimistic Concurrency, forget_me). */
-import { apiFetch, el, toast } from "../api.js";
+import { apiFetch, el, makeNumRow, makeSwitchRow, openModalConfirm, openModalPrompt, toast } from "../api.js?v=109";
+
+const REL_KIND_LABELS = {
+  moment: "Момент",
+  joke: "Шутка / мем",
+  debate: "Спор",
+  help: "Помощь",
+  conflict: "Конфликт",
+  milestone: "Веха",
+};
 
 const TIER_LABELS = {
   0: "T0 Inferred/Joke",
@@ -54,7 +63,10 @@ export async function renderParticipants(root, state) {
         },
           el("div", { class: "row", style: "justify-content:space-between" },
             el("strong", { text: p.display_name || (p.username ? `@${p.username}` : `user_${p.user_id}`) }),
-            el("span", { class: "badge mono", text: `${p.fact_count || 0} facts` }),
+            el("div", { class: "row", style: "gap:5px" },
+              p.stage_label ? el("span", { class: "badge accent", text: p.stage_label }) : null,
+              el("span", { class: "badge mono", text: `${p.fact_count || 0} facts` }),
+            ),
           ),
           el("div", { class: "muted mono", text: `id:${p.user_id}${p.username ? ` · @${p.username}` : ""} · R:${p.respect} T:${p.trust} F:${p.friction}` }),
           p.portrait ? el("div", { class: "muted", style: "margin-top:4px", text: String(p.portrait).slice(0, 96) }) : null,
@@ -122,6 +134,8 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   const aliases = data.aliases || [];
   const facts = data.facts || [];
   const sits = data.situations || [];
+  const relEvents = data.relationship_events || [];
+  const relStageLbl = data.relationship_stage_label || "";
   const ep = data.epochs || { global: 0, chat: 0 };
 
   // Header + forget_me
@@ -131,7 +145,13 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
 
   async function doForget(allChats) {
     const label = allChats ? `ВО ВСЕХ ЧАТАХ` : `в чате ${cid}`;
-    if (!window.confirm(`Точно стереть и поставить erasure fence для user_id=${uid} ${label}?`)) return;
+    const ok = await openModalConfirm({
+      title: "Стереть память об участнике?",
+      message: `Точно стереть память и поставить erasure fence для user_id=${uid} ${label}? Это также очистит relationship_events.`,
+      confirmText: "Стереть",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const res = await apiFetch(`/api/v2/chats/${cid}/people/${uid}/forget`, {
         method: "POST",
@@ -152,8 +172,11 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
     el("div", { class: "card" },
       el("div", { class: "card-head" },
         el("div", {},
-          el("h2", { class: "card-title", text: `${port.display_name || `user_${uid}`} ${port.username ? `(@${port.username})` : ""}` }),
-          el("div", { class: "muted mono", text: `user_id=${uid} · global_epoch=${ep.global} · chat_epoch=${ep.chat}` }),
+          el("div", { class: "row", style: "gap:8px; align-items:center" },
+            el("h2", { class: "card-title", style: "margin:0", text: `${port.display_name || `user_${uid}`} ${port.username ? `(@${port.username})` : ""}` }),
+            relStageLbl ? el("span", { class: "badge ok", text: relStageLbl }) : null,
+          ),
+          el("div", { class: "muted mono", style: "margin-top:4px", text: `user_id=${uid} · global_epoch=${ep.global} · chat_epoch=${ep.chat} · events=${relEvents.length}` }),
         ),
         el("div", { class: "row" }, forgetChatBtn, forgetAllBtn),
       ),
@@ -197,9 +220,9 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   ptTa.value = port.statement || "";
   const dsInp = el("input", { class: "inp", value: port.debate_style || "" });
   const dynInp = el("input", { class: "inp", value: port.dynamic_note || "" });
-  const rInp = el("input", { class: "inp tabular", type: "number", min: "-10", max: "10", value: String(port.respect ?? 0) });
-  const tInp = el("input", { class: "inp tabular", type: "number", min: "-10", max: "10", value: String(port.trust ?? 0) });
-  const fInp = el("input", { class: "inp tabular", type: "number", min: "0", max: "10", value: String(port.friction ?? 0) });
+  const { row: rRow, input: rInp } = makeNumRow("Respect", { value: port.respect ?? 0, min: -10, max: 10, step: 1, hint: "-10..10" });
+  const { row: tRow, input: tInp } = makeNumRow("Trust", { value: port.trust ?? 0, min: -10, max: 10, step: 1, hint: "-10..10" });
+  const { row: fRow, input: fInp } = makeNumRow("Friction", { value: port.friction ?? 0, min: 0, max: 10, step: 1, hint: "0..10" });
   const savePortBtn = el("button", { class: "btn primary sm", text: "Сохранить портрет (Admin Policy T4)" });
   savePortBtn.addEventListener("click", async () => {
     try {
@@ -238,11 +261,99 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
         el("div", {}, el("label", { class: "lbl", text: "Стиль спора" }), dsInp),
         el("div", {}, el("label", { class: "lbl", text: "Динамика со Славиком" }), dynInp),
       ),
-      el("div", { class: "grid-3" },
-        el("div", {}, el("label", { class: "lbl", text: "Respect (-10..10)" }), rInp),
-        el("div", {}, el("label", { class: "lbl", text: "Trust (-10..10)" }), tInp),
-        el("div", {}, el("label", { class: "lbl", text: "Friction (0..10)" }), fInp),
+      el("div", { class: "grid-3" }, rRow, tRow, fRow),
+    ),
+  );
+
+  // Relationship Events Timeline (v10.6 shared history)
+  const evKindSel = el(
+    "select",
+    { class: "sel" },
+    ...Object.entries(REL_KIND_LABELS).map(([k, lbl]) => el("option", { value: k, text: `${lbl} (${k})` })),
+  );
+  const { row: evSalRow, input: evSalInp } = makeNumRow("Значимость", { value: 6, min: 1, max: 10, step: 1 });
+  const evSumInp = el("input", { class: "inp", placeholder: "Общий момент, шутка, спор или помощь (до 280 симв.)..." });
+  const evAddBtn = el("button", { class: "btn primary sm", text: "Добавить событие" });
+  evAddBtn.addEventListener("click", async () => {
+    const summary = evSumInp.value.trim();
+    if (!summary) return toast("Опиши событие отношений", "warn");
+    try {
+      await apiFetch(`/api/v2/chats/${cid}/people/${uid}/relationship-events`, {
+        method: "POST",
+        body: {
+          kind: evKindSel.value || "moment",
+          summary,
+          salience: Math.max(1, Math.min(10, Number(evSalInp.value || 6))),
+        },
+      });
+      toast("Событие добавлено в историю отношений", "ok");
+      reloadSelf();
+    } catch (e) {
+      toast(e.message, "danger");
+    }
+  });
+
+  const relList = el("div", { class: "item-list" });
+  if (!relEvents.length) {
+    relList.appendChild(el("div", { class: "muted", text: "Общих вех отношений (relationship_events) пока нет — они записываются автоматически или вручную выше." }));
+  } else {
+    for (const ev of relEvents) {
+      const kCls = ev.kind === "conflict" ? "danger" : ev.kind === "help" || ev.kind === "milestone" ? "ok" : "accent";
+      const evDate = ev.created_at ? new Date(Number(ev.created_at) * 1000).toLocaleDateString("ru-RU") : "—";
+      relList.appendChild(
+        el(
+          "div",
+          { class: "item-row row", style: "justify-content:space-between; align-items:flex-start" },
+          el(
+            "div",
+            { class: "col", style: "flex:1; gap:4px" },
+            el(
+              "div",
+              { class: "row" },
+              el("span", { class: `badge ${kCls}`, text: REL_KIND_LABELS[ev.kind] || ev.kind || "moment" }),
+              el("span", { class: "badge mono tabular", text: `salience:${ev.salience ?? 6}` }),
+              el("span", { class: "muted mono", style: "font-size:11.5px", text: `${evDate}${ev.msg_id ? ` · #msg:${ev.msg_id}` : ""}` }),
+            ),
+            el("div", { text: ev.summary || "" }),
+          ),
+          el("button", {
+            type: "button",
+            class: "btn danger sm",
+            text: "Удалить",
+            onclick: async () => {
+              const ok = await openModalConfirm({
+                title: "Удалить событие отношений?",
+                message: `Удалить запись «${String(ev.summary || "").slice(0, 80)}»?`,
+                confirmText: "Удалить",
+                danger: true,
+              });
+              if (!ok) return;
+              try {
+                await apiFetch(`/api/v2/chats/${cid}/people/${uid}/relationship-events/${ev.id}`, { method: "DELETE" });
+                toast("Событие удалено", "ok");
+                reloadSelf();
+              } catch (e) {
+                toast(e.message, "danger");
+              }
+            },
+          }),
+        ),
+      );
+    }
+  }
+  host.appendChild(
+    el(
+      "div",
+      { class: "card col", style: "gap:10px" },
+      el(
+        "div",
+        { class: "card-head" },
+        el("h3", { class: "card-title", style: "margin:0", text: `Общая история и вехи отношений (${relEvents.length})` }),
+        relStageLbl ? el("span", { class: "badge accent", text: `Стадия: ${relStageLbl}` }) : null,
       ),
+      el("div", { class: "grid-2" }, evKindSel, evSalRow),
+      el("div", { class: "row" }, el("div", { style: "flex:1" }, evSumInp), evAddBtn),
+      relList,
     ),
   );
 
@@ -257,8 +368,8 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       return o;
     }),
   );
-  const fPin = el("input", { type: "checkbox" });
-  const fLocal = el("input", { type: "checkbox" });
+  const { row: fPinRow, input: fPin } = makeSwitchRow("Pin", false, { compact: true });
+  const { row: fLocalRow, input: fLocal } = makeSwitchRow("Только локально", false, { compact: true });
   const addFactBtn = el("button", { class: "btn primary sm", text: "Добавить факт" });
   addFactBtn.addEventListener("click", async () => {
     if (!fStmt.value.trim()) return toast("Укажи текст факта", "warn");
@@ -316,9 +427,17 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       const supBtn = el("button", {
         class: "btn sm",
         text: "Supersede",
-        onclick: () => {
-          const next = window.prompt("Новая формулировка факта:", f.statement || "");
-          if (next && next.trim()) mutate("supersede", { statement: next.trim(), reason: "panel_edit" });
+        onclick: async () => {
+          const next = await openModalPrompt({
+            title: `Обновить факт #${f.id}`,
+            label: "Новая формулировка факта (создаст новую версию с проверкой expected_version):",
+            value: f.statement || "",
+            confirmText: "Сохранить версию",
+            multiline: true,
+          });
+          if (next && next.trim() && next.trim() !== (f.statement || "").trim()) {
+            mutate("supersede", { statement: next.trim(), reason: "panel_edit" });
+          }
         },
       });
       const arcBtn = el("button", {
@@ -353,8 +472,8 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       el("div", { class: "row" },
         el("div", { style: "flex:1" }, fCues),
         el("div", { style: "width:180px" }, fTier),
-        el("label", { class: "row muted", style: "cursor:pointer" }, fPin, "Pin"),
-        el("label", { class: "row muted", style: "cursor:pointer" }, fLocal, "Только локально"),
+        fPinRow,
+        fLocalRow,
         addFactBtn,
       ),
       factsList,

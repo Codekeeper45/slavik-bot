@@ -1,5 +1,5 @@
 /** Screen 3: Chat World (L3 Culture, L2 Situations with Eq. 3 Heat, Snapshot Publish & Visual Entities Ref Engine 2.0). */
-import { apiFetch, el, toast } from "../api.js";
+import { apiFetch, el, makeSwitchRow, toast } from "../api.js?v=109";
 
 function stageBadge(stage) {
   const s = String(stage || "active");
@@ -50,7 +50,7 @@ export async function renderWorld(root, state) {
   // --- 2. L3 Culture + L2 Situations ---
   const cultStmt = el("input", { class: "inp", placeholder: "Новая традиция / локальный мем / правило чата..." });
   const cultCues = el("input", { class: "inp", placeholder: "Ключевые слова через запятую..." });
-  const cultPin = el("input", { type: "checkbox" });
+  const { row: cultPinRow, input: cultPin } = makeSwitchRow("Pin", false, { compact: true });
   const cultBtn = el("button", { class: "btn primary sm", text: "Добавить в L3" });
   cultBtn.addEventListener("click", async () => {
     if (!cultStmt.value.trim()) return toast("Укажи текст нормы/традиции", "warn");
@@ -166,7 +166,7 @@ export async function renderWorld(root, state) {
         cultStmt,
         el("div", { class: "row" },
           el("div", { style: "flex:1" }, cultCues),
-          el("label", { class: "row muted" }, cultPin, "Pin"),
+          cultPinRow,
           cultBtn,
         ),
         cultList,

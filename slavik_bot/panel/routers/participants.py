@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from ...memory_engine import AuthorityTier, MemoryEngine, VersionConflictError
 from ...memory_engine.engine import _norm_alias
+from ...memory_engine.relationships import compute_relationship_stage
 from ..deps import PanelContext
 
 
@@ -48,6 +49,13 @@ class FactCreateReq(BaseModel):
     share_scope: str = "federated"  # federated | local
 
 
+class RelEventCreateReq(BaseModel):
+    kind: str = "moment"  # joke | debate | help | conflict | moment | milestone
+    summary: str
+    msg_id: int = 0
+    salience: int = 6
+
+
 def _get_engine(pctx: PanelContext) -> MemoryEngine:
     eng = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
     if eng is None:
@@ -66,30 +74,35 @@ def build_router(pctx: PanelContext) -> APIRouter:
         cid = int(chat_id)
         people: dict[int, dict[str, Any]] = {}
 
-        # Unified MemoryEngine participants (portraits + L1 facts + aliases — zero legacy tables!)
-        cur_p = await pctx.db.conn.execute(
+        # Unified MemoryEngine participants (portraits + L1 facts + aliases + stage — lock-free ro_conn!)
+        cur_p = await pctx.db.ro_conn.execute(
             """SELECT m.subject_user_id AS uid, m.statement, m.id AS item_id,
-                      p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note
+                      p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note, p.stage
                FROM memory_items m
                LEFT JOIN portrait_details p ON p.item_version_id = m.id
                WHERE m.scope_chat_id = ? AND m.family = 'portrait' AND m.status = 'active'""",
             (cid,),
         )
+        owner_id_i = int(getattr(pctx.settings, "owner_id", 0) or 0)
         for r in await cur_p.fetchall():
             uid = int(r["uid"] or 0)
             if uid:
+                rv, tv, fv = int(r["respect"] or 0), int(r["trust"] or 0), int(r["friction"] or 0)
+                st_code, st_lbl = compute_relationship_stage(rv, tv, fv, 0, prev_stage=str(r["stage"] or ""), is_owner=(uid == owner_id_i))
                 people[uid] = {
                     "user_id": uid,
                     "display_name": r["display_name"] or "",
                     "username": r["username"] or "",
                     "portrait": r["statement"] or "",
-                    "respect": int(r["respect"] or 0),
-                    "trust": int(r["trust"] or 0),
-                    "friction": int(r["friction"] or 0),
+                    "respect": rv,
+                    "trust": tv,
+                    "friction": fv,
+                    "stage": st_code,
+                    "stage_label": st_lbl,
                     "fact_count": 0,
                 }
 
-        cur_fc = await pctx.db.conn.execute(
+        cur_fc = await pctx.db.ro_conn.execute(
             """SELECT subject_user_id AS uid, COUNT(*) AS cnt
                FROM memory_items
                WHERE scope_chat_id = ? AND family = 'atomic' AND status IN ('active', 'cooling') AND subject_user_id > 0
@@ -98,14 +111,14 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         for r in await cur_fc.fetchall():
             uid = int(r["uid"])
-            ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "fact_count": 0})
+            ent = people.setdefault(uid, {"user_id": uid, "display_name": "", "username": "", "portrait": "", "respect": 0, "trust": 0, "friction": 0, "stage": "stranger", "stage_label": "знакомый", "fact_count": 0})
             ent["fact_count"] = int(r["cnt"] or 0)
 
         # Enrich missing display names from entity_aliases and recent chat messages
         missing_uids = [uid for uid, ent in people.items() if not ent["display_name"]]
         if missing_uids:
             ph_m = ",".join("?" for _ in missing_uids)
-            cur_al = await pctx.db.conn.execute(
+            cur_al = await pctx.db.ro_conn.execute(
                 f"SELECT user_id, display FROM entity_aliases WHERE chat_id = ? AND user_id IN ({ph_m})",
                 (cid, *missing_uids),
             )
@@ -113,7 +126,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 ent = people.get(int(r["user_id"]))
                 if ent and not ent["display_name"] and r["display"]:
                     ent["display_name"] = str(r["display"])
-            cur_nm = await pctx.db.conn.execute(
+            cur_nm = await pctx.db.ro_conn.execute(
                 f"""SELECT sender_id, sender_name, sender_username, MAX(ts) AS last_ts
                     FROM messages
                     WHERE chat_id = ? AND sender_id IN ({ph_m})
@@ -143,14 +156,14 @@ def build_router(pctx: PanelContext) -> APIRouter:
         await eng.ensure_schema()
         cid, uid = int(chat_id), int(user_id)
 
-        cur_al = await pctx.db.conn.execute(
+        cur_al = await pctx.db.ro_conn.execute(
             "SELECT id, alias_norm, display, confidence FROM entity_aliases WHERE chat_id = ? AND user_id = ?",
             (cid, uid),
         )
         aliases = [dict(r) for r in await cur_al.fetchall()]
 
-        cur_port = await pctx.db.conn.execute(
-            """SELECT m.*, p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note
+        cur_port = await pctx.db.ro_conn.execute(
+            """SELECT m.*, p.display_name, p.username, p.respect, p.trust, p.friction, p.debate_style, p.dynamic_note, p.stage
                FROM memory_items m
                LEFT JOIN portrait_details p ON p.item_version_id = m.id
                WHERE m.scope_chat_id = ? AND m.subject_user_id = ? AND m.family = 'portrait' AND m.status = 'active'
@@ -160,7 +173,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         port_row = await cur_port.fetchone()
         portrait = dict(port_row) if port_row else None
 
-        cur_facts = await pctx.db.conn.execute(
+        cur_facts = await pctx.db.ro_conn.execute(
             """SELECT * FROM memory_items
                WHERE scope_chat_id = ? AND subject_user_id = ? AND family = 'atomic'
                  AND status NOT IN ('erased', 'quarantined')
@@ -171,14 +184,14 @@ def build_router(pctx: PanelContext) -> APIRouter:
         facts = []
         for fr in await cur_facts.fetchall():
             fd = dict(fr)
-            c_ev = await pctx.db.conn.execute(
+            c_ev = await pctx.db.ro_conn.execute(
                 "SELECT msg_id, speaker_user_id, polarity, authority_tier, snippet FROM memory_evidence WHERE item_version_id = ?",
                 (int(fd["id"]),),
             )
             fd["evidence"] = [dict(e) for e in await c_ev.fetchall()]
             facts.append(fd)
 
-        cur_sits = await pctx.db.conn.execute(
+        cur_sits = await pctx.db.ro_conn.execute(
             """SELECT DISTINCT m.id, s.title, s.stage, s.heat, m.statement
                FROM memory_item_people mp
                JOIN memory_items m ON m.id = mp.item_version_id
@@ -188,6 +201,16 @@ def build_router(pctx: PanelContext) -> APIRouter:
             (uid, cid),
         )
         situations = [dict(r) for r in await cur_sits.fetchall()]
+        rel_events = await eng.get_relationship_events(cid, uid, limit=25)
+        owner_id_i = int(getattr(pctx.settings, "owner_id", 0) or 0)
+        st_code, st_lbl = compute_relationship_stage(
+            int((portrait or {}).get("respect") or 0),
+            int((portrait or {}).get("trust") or 0),
+            int((portrait or {}).get("friction") or 0),
+            len(rel_events),
+            prev_stage=str((portrait or {}).get("stage") or ""),
+            is_owner=(uid == owner_id_i),
+        )
         g_ep, c_ep = await eng.get_memory_epoch(cid, uid)
         return {
             "chat_id": cid,
@@ -195,9 +218,38 @@ def build_router(pctx: PanelContext) -> APIRouter:
             "epochs": {"global": g_ep, "chat": c_ep},
             "aliases": aliases,
             "portrait": portrait,
+            "relationship_stage": st_code,
+            "relationship_stage_label": st_lbl,
+            "relationship_events": rel_events,
             "facts": facts,
             "situations": situations,
         }
+
+    @router.post("/chats/{chat_id}/people/{user_id}/relationship-events")
+    async def create_relationship_event(chat_id: int, user_id: int, req: RelEventCreateReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        if not req.summary.strip():
+            raise HTTPException(status_code=400, detail="summary is required")
+        return await eng.add_relationship_event(
+            chat_id=int(chat_id),
+            user_id=int(user_id),
+            kind=req.kind.strip() or "moment",
+            summary=req.summary.strip()[:280],
+            msg_id=int(req.msg_id or 0),
+            salience=max(1, min(10, int(req.salience or 6))),
+        )
+
+    @router.delete("/chats/{chat_id}/people/{user_id}/relationship-events/{event_id}")
+    async def delete_relationship_event(chat_id: int, user_id: int, event_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        await eng.ensure_schema()
+        async with pctx.db._write_lock:
+            cur = await pctx.db.conn.execute(
+                "DELETE FROM relationship_events WHERE id = ? AND chat_id = ? AND user_id = ?",
+                (int(event_id), int(chat_id), int(user_id)),
+            )
+            await pctx.db.conn.commit()
+        return {"ok": True, "deleted": int(cur.rowcount or 0)}
 
     @router.patch("/chats/{chat_id}/people/{user_id}/portrait")
     async def patch_portrait(chat_id: int, user_id: int, req: PortraitPatchReq) -> dict[str, Any]:

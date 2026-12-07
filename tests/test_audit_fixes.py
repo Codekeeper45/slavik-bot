@@ -382,8 +382,9 @@ async def test_low_web_panel_sessions_and_ratelimit() -> None:
             assert ck and ck != "super_secret_master_tok", "Raw master token stored in cookie!"
             assert tc.get("/api/status").status_code == 200
 
-            # Logout revokes session server-side!
-            tc.post("/api/logout")
+            # Logout revokes session server-side (same-origin header required by fail-closed CSRF)!
+            r_out = tc.post("/api/logout", headers={"Origin": "http://testserver"})
+            assert r_out.status_code == 200
             assert tc.get("/api/status", cookies={"slavik_token": ck}).status_code == 401, "Session not revoked on logout!"
 
             # Brute-force rate limit triggers 429 after 10 failures

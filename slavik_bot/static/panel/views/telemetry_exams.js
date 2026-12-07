@@ -1,5 +1,5 @@
 /** Exams & Shadow Branch Benchmark Tab (extracted modular view for Telemetry v9.3). */
-import { apiFetch, el, toast } from "../api.js";
+import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=109";
 import {
   copyJson,
   copyText,
@@ -8,7 +8,7 @@ import {
   fmtShortTs,
   scoreStatus,
   toneClass,
-} from "./telemetry_charts.js?v=93";
+} from "./telemetry_charts.js?v=109";
 
 let _pollTimer = null;
 
@@ -337,7 +337,7 @@ export async function renderExamsTab(container, uiState) {
     tbody.appendChild(tr);
   }
   tbl.appendChild(tbody);
-  out.appendChild(el("div", { class: "mem-tbl-wrap" }, tbl));
+  out.appendChild(wrapResponsiveTable(tbl, "История прогонов экзаменов"));
   out.appendChild(detailHost);
   container.replaceChildren(out);
 
@@ -435,7 +435,7 @@ async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
           const fnLow = String(f.filename || f.artifact || "").toLowerCase();
           const itemBox = el("div", { class: "col", style: "gap:4px; max-width:260px" });
           if (/\.(png|jpe?g|webp|gif)$/.test(fnLow)) {
-            itemBox.appendChild(el("a", { href: url, target: "_blank" }, el("img", { src: url, alt: f.filename, style: "max-width:240px; max-height:170px; border-radius:6px; border:1px solid var(--mem-border)" })));
+            itemBox.appendChild(el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, el("img", { src: url, alt: f.filename, style: "max-width:240px; max-height:170px; border-radius:8px; box-shadow:var(--mem-shadow)" })));
           } else if (/\.(ogg|mp3|wav|m4a)$/.test(fnLow)) {
             itemBox.appendChild(el("audio", { src: url, controls: true, style: "max-width:240px; height:32px" }));
           }
@@ -443,6 +443,7 @@ async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
             el("a", {
               href: url,
               target: "_blank",
+              rel: "noopener noreferrer",
               class: "badge accent",
               text: `Артефакт: ${f.filename} (${fmtBytes(f.size_bytes)})`,
             }),

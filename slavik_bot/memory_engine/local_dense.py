@@ -7,6 +7,7 @@ Supports two modes under a pinned `encoder_id` (vectors with different IDs are N
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -43,6 +44,22 @@ def _token_features(tok: str) -> list[tuple[str, float]]:
     return feats
 
 
+@functools.lru_cache(maxsize=8192)
+def _encode_token_vec_cached(dim: int, tok: str) -> bytes:
+    """Thread-safe bounded LRU projection cache returning immutable float32 bytes."""
+    tv = np.zeros(dim, dtype=np.float32)
+    for feat, weight in _token_features(tok):
+        h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        h_int = int.from_bytes(h, "little")
+        b1 = h_int % dim
+        b2 = (h_int >> 17) % dim
+        s1 = 1.0 if (h_int & 1) else -1.0
+        s2 = 1.0 if (h_int & 2) else -1.0
+        tv[b1] += s1 * weight
+        tv[b2] += s2 * weight * 0.7
+    return tv.tobytes()
+
+
 class LocalStaticDenseIndex:
     """Per-chat resident float32 dense matrix for sub-millisecond local System 1 cosine scoring."""
 
@@ -61,26 +78,13 @@ class LocalStaticDenseIndex:
             self._load_model2vec(Path(model2vec_path))
         # Per-chat cache: chat_id -> (corpus_rev, item_ids_list, unit_float32_matrix)
         self._chat_mats: dict[int, tuple[int, list[int], np.ndarray]] = {}
-        # Bounded per-token projection cache (10x faster build_chat_matrix on 2500+ items on Kubik CPU)
-        self._tok_cache: dict[str, np.ndarray] = {}
 
     def _encode_token_vec(self, tok: str) -> np.ndarray:
-        cached = self._tok_cache.get(tok)
-        if cached is not None:
-            return cached
-        tv = np.zeros(self.dim, dtype=np.float32)
-        for feat, weight in _token_features(tok):
-            h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-            h_int = int.from_bytes(h, "little")
-            b1 = h_int % self.dim
-            b2 = (h_int >> 17) % self.dim
-            s1 = 1.0 if (h_int & 1) else -1.0
-            s2 = 1.0 if (h_int & 2) else -1.0
-            tv[b1] += s1 * weight
-            tv[b2] += s2 * weight * 0.7
-        if len(self._tok_cache) < 25000:
-            self._tok_cache[tok] = tv
-        return tv
+        return np.frombuffer(_encode_token_vec_cached(self.dim, tok), dtype=np.float32)
+
+    @property
+    def token_cache_size(self) -> int:
+        return int(_encode_token_vec_cached.cache_info().currsize)
 
     def _load_model2vec(self, path: Path) -> None:
         data = np.load(path, allow_pickle=False)

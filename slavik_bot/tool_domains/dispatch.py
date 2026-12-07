@@ -1681,6 +1681,7 @@ class ToolDispatchMixin:
                     aux_model=aux_mdl,
                     chat_title=str(c.chat.get("title") or ""),
                     night_timeout_sec=int(g_data.get("night_timeout_sec") or 180),
+                    thread_id=int(c.thread_id or 0),
                 )
                 if not res.get("ok"):
                     return str(res.get("message") or "Не удалось запустить игру.")
@@ -1698,18 +1699,23 @@ class ToolDispatchMixin:
                     return "Игровой движок не инициализирован."
                 act = str(args.get("action") or "").strip().lower()
                 g_data = args.get("data") if isinstance(args.get("data"), dict) else {}
-                # Cross-chat DM bridge: if Slavik calls chat_game from a player's DM, target their active group game!
-                target_cid = int(g_data.get("chat_id") or c.chat_id)
-                if c.is_dm and target_cid == c.chat_id:
+                # Security: in group chat always pin to c.chat_id; in DM always pin strictly to the sender's active group game!
+                if c.is_dm:
                     dm_g = await c.games.get_active_game_for_player(c.sender_id)
-                    if dm_g:
-                        target_cid = int(dm_g["chat_id"])
-                uid_a, uname_a, uun_a = c.sender_id, c.sender_name, c.sender_username
-                if args.get("user"):
-                    try:
-                        uid_a, uname_a, uun_a = await self._resolve_user(str(args["user"]))
-                    except Exception:
-                        uname_a = str(args["user"])
+                    if not dm_g:
+                        return "У тебя нет активной групповой игры, к которой привязан этот ЛС."
+                    target_cid = int(dm_g["chat_id"])
+                    if not c.is_owner and act not in ("night_choice", "whisper", "savant_done", "artist_done"):
+                        return f"Действие '{act}' доступно только в групповом чате игры."
+                    uid_a, uname_a, uun_a = c.sender_id, c.sender_name, c.sender_username
+                else:
+                    target_cid = int(c.chat_id)
+                    uid_a, uname_a, uun_a = c.sender_id, c.sender_name, c.sender_username
+                    if args.get("user"):
+                        try:
+                            uid_a, uname_a, uun_a = await self._resolve_user(str(args["user"]))
+                        except Exception:
+                            uname_a = str(args["user"])
                 res = await c.games.advance_action(
                     target_cid,
                     act,
@@ -1747,6 +1753,8 @@ class ToolDispatchMixin:
                     return "Активной игры сейчас нет."
                 if g["game_type"] == "clocktower":
                     from ..clocktower import build_public_board, build_storyteller_grimoire
+                    if scope == "grimoire" and c.is_dm and not c.is_owner:
+                        scope = "public"
                     view = build_storyteller_grimoire(g["state"]) if scope == "grimoire" else build_public_board(g["state"])
                     return json.dumps({"game_id": g["id"], "game_type": "clocktower", "scope": scope, "data": view}, ensure_ascii=False)
                 if g["game_type"] == "spy" and scope != "grimoire":

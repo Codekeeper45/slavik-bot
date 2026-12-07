@@ -1,11 +1,12 @@
 /** Unified Memory 3.0 Orchestrator embedded natively inside the single Astryx Admin Panel (`/`). */
-import { abortAllInFlight, apiFetch, el, toast } from "./api.js";
-import { renderWorkbench } from "./views/workbench.js";
-import { renderParticipants } from "./views/participants.js";
-import { renderWorld } from "./views/world.js";
-import { renderGraph } from "./views/graph.js";
-import { renderPolicy } from "./views/policy.js";
-import { renderTelemetry } from "./views/telemetry.js?v=93";
+import { abortAllInFlight, apiFetch, el, toast } from "./api.js?v=109";
+import { renderWorkbench } from "./views/workbench.js?v=109";
+import { renderParticipants } from "./views/participants.js?v=109";
+import { renderWorld } from "./views/world.js?v=109";
+import { renderGraph } from "./views/graph.js?v=109";
+import { renderPolicy } from "./views/policy.js?v=109";
+import { renderTelemetry } from "./views/telemetry.js?v=109";
+import { renderGames } from "./views/games.js?v=109";
 
 const VIEWS = {
   telemetry: {
@@ -35,8 +36,13 @@ const VIEWS = {
   },
   policy: {
     title: "Политика памяти, Федерация и Бэкапы",
-    sub: "Режимы lite / pro / ultra, межчатовая федерация Eq. 5, джобы обслуживания, экспорт и WAL-бэкапы",
+    sub: "Режимы lite / pro / ultra, межчатовая федерация Eq. 5, Ночной Сон, джобы обслуживания и WAL-бэкапы",
     render: renderPolicy,
+  },
+  games: {
+    title: "Игры и «Башня» (Секты и Фиалки)",
+    sub: "Активные партии во всех чатах, стоп-кран, ночной таймер AFK, секретный Гримуар Ведущего, PNG-стол и лидерборд",
+    render: renderGames,
   },
 };
 

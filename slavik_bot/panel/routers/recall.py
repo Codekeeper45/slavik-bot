@@ -152,7 +152,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def list_turns(chat_id: Optional[int] = None, limit: int = 30) -> dict[str, Any]:
         lim = max(1, min(100, int(limit)))
         if chat_id is not None:
-            cur = await pctx.db.conn.execute(
+            cur = await pctx.db.ro_conn.execute(
                 """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
                    FROM turn_traces t
                    LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
@@ -160,7 +160,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 (int(chat_id), lim),
             )
         else:
-            cur = await pctx.db.conn.execute(
+            cur = await pctx.db.ro_conn.execute(
                 """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
                    FROM turn_traces t
                    LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
@@ -190,7 +190,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
 
     @router.get("/turns/{trace_id}/recall")
     async def turn_recall_detail(trace_id: int) -> dict[str, Any]:
-        cur = await pctx.db.conn.execute(
+        cur = await pctx.db.ro_conn.execute(
             """SELECT t.*, m.sender_name AS msg_sender, m.text AS msg_text
                FROM turn_traces t
                LEFT JOIN messages m ON m.chat_id = t.chat_id AND m.msg_id = t.trigger_msg_id
