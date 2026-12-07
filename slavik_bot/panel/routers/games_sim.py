@@ -132,6 +132,9 @@ class _SimEvent:
         self.chat_id = int(chat_id)
         self._chat_entity = chat_entity
         self._sender_entity = sender_entity
+        self.chat = chat_entity
+        self.sender = sender_entity
+        self.sender_id = int(getattr(sender_entity, "id", 0) or 0)
         self.message = msg
         self.id = int(msg.id)
         self.raw_text = msg.raw_text
@@ -482,9 +485,9 @@ def build_router(pctx: PanelContext) -> APIRouter:
         cid = int(uid) if req.is_dm else int(req.chat_id)
         tid = 0 if req.is_dm else int(req.thread_id or 0)
 
-        # Snapshot DM inbox lengths & group capture
+        # Snapshot DM inbox lengths & group capture (keep group capture active on DM too for Dawn PNG / Whisper notices!)
         dm_lens_before = {k: len(v) for k, v in bot.sender._virtual_dm_inbox.items()}
-        bot.sender._sim_capture_chat_id = int(req.chat_id) if not req.is_dm else 0
+        bot.sender._sim_capture_chat_id = int(req.chat_id or 0)
         bot.sender._sim_capture_out.clear()
 
         real_msg_id = 0
