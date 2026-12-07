@@ -82,14 +82,52 @@
 - `kimo_reset()` — сбросить текущий проект Kimo перед новым монтажом.
 - **Комбинируй лучшее из двух миров:** ищи и качай треки через `search_music`/`download_audio`, лови дроп через `detect_beats`, генерируй арты через `generate_art_to_file`, а собирай эдит через **`build_beat_edit`** (мгновенный 30fps zoom-punch/shake/flash/RGB-split под бит) ИЛИ через **Kimo MCP** (многослойные частицы, сложные кейфреймы, композитинг и Engine Eyes)!
 
-## 5. Форматы и базовый монтаж `ffmpeg`
+## 5. Музыкальный sentence-mixing мешап («персонаж поёт песню» из нарезки слов!)
+Когда просят, чтобы **один персонаж спел песню** из вырванных из контекста слов из разных видео **с видимым видеорядом и переходами между моментами вырезания**:
+1. **Найди все слова песни у одного спикера за 1 вызов (`action="words"`):**
+   ```python
+   wres = toster_archive_query(
+       action="words",
+       query="всё что тебя касается всё что меня касается всё только начинается начинается",
+       speaker="Тостер",
+       limit=6,
+   )
+   print("Покрытие:", wres["coverage_pct"], "Не нашлось:", wres["missing_words"])
+   ```
+   - Если у запрошенной песни не хватает ключевых слов (покрытие < 100%) и разрешили выбрать другую песню — подбери культовую русскую песню со **100% покрытием**!
+   - Для каждого слова в строке бери **РАЗНЫЕ `video_id`** (из `wres["words"][слово]`), чтобы при каждом слове зритель видел резкий переход на другой момент другого выпуска шоу!
+2. **Скачай точные короткие фрагменты каждого слова + минусовку песни:**
+   - Инструментал/караоке-минус: `tracks = search_music("<песня> минус караоке instrumental", limit=5)` → `bg = download_audio(tracks["results"][0]["url"], filename="backing_minus")` → `beats = detect_beats(bg["path"])`.
+   - Клипы слов (с небольшим буфером `±0.08с`, `max_height=480` для скорости, `force_keyframes_at_cuts` режет точно!):
+     ```python
+     dl = download_media(f"https://youtu.be/{hit['video_id']}", filename=f"raw_w{i:02d}.mkv",
+                         start_sec=max(0, hit["start_sec"] - 0.08), end_sec=hit["end_sec"] + 0.10, max_height=480)
+     ```
+3. **Собери мешап через `build_sentence_mashup` (видео 100% видно, НЕ скрывай кадры!):**
+   ```python
+   res = build_sentence_mashup(
+       clips=[
+           {"src": "raw_w00.mkv", "word": "Всё", "line": "Всё, что тебя касается!",
+            "source_label": f"{hit['video'][:28]} · {hit['at']}", "target_dur": 0.42},
+           ...
+       ],
+       dst="toster_sings_mashup.mp4",
+       backing_audio_path=bg["path"],
+       backing_start=chorus_start_sec,  # старт припева минусовки!
+       width=1280, height=720,          # 16:9 сохраняет оригинальный кадр YouTube без обрезки персонажей!
+       backing_vol=0.28, voice_vol=1.65,
+       show_source_badge=True, show_lyric=True, cut_flash=True,
+   )
+   ```
+
+## 6. Форматы и базовый монтаж `ffmpeg`
 - **Рабочие файлы в `/workspace`:** `MKV` (`-c copy`) и `Opus` (`.ogg`).
 - **Доставка в Telegram:**
   - Инлайн-плеер / кружок / GIF / WebM-стикер: `send_video("edit.mp4", caption=...)` (`as_circle=True` / `as_gif=True` / `make_video_sticker`).
   - Точный контейнер без перекодирования (`.mkv`, `.webm`, `.mov`, `.avi`, `.mp3`, `.flac`, `.ogg`): `convert_media(...)` → `send_video(..., as_document=True)` или `send_file(...)`.
 - **Базовые кирпичики:** `probe_media`, `ffmpeg_run`, `trim_media`, `ken_burns_clip`, `concat_videos`, `stack_videos`, `overlay_caption`, `burn_subtitles`, `mix_or_replace_audio(..., mode="duck"|"mix"|"replace")`, `make_video_sticker`, `convert_media`.
 
-## 5. ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА ДО `send_video`
+## 7. ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА ДО `send_video`
 1. `qa = preflight_verify_media("/workspace/final.mp4", expect_audio=True)` — ловит чёрный кадр, нечётные размеры, потерю звука (`< 0.3 с`).
 2. **`inspect_video("/workspace/final.mp4", question="Оцени ритм, попадание кульминации в дроп, читаемость текста, сходство персонажей и визуальные артефакты")`** (+ при необходимости `extract_frames` → `inspect_image`).
 3. Нашёл косяк (плохой кадр, нечитаемый текст, слабая динамика, рассинхрон) — **пересобери и перепроверь**, только потом отправляй `send_video(...)`!

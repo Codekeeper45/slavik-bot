@@ -237,11 +237,18 @@ def test_v115_architecture_and_sdk_surface():
     api = sandbox_worker.SlavikSandboxAPI()
     for name in (
         "search_music", "download_audio", "detect_beats", "make_edit_clip", "build_beat_edit",
+        "build_sentence_mashup",
         "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
     ):
         assert callable(getattr(api, name, None)), f"Missing SDK method: {name}"
     help_txt = api.help_api()
-    assert "search_music" in help_txt and "download_audio" in help_txt and "build_beat_edit" in help_txt and "kimo_call" in help_txt
+    assert (
+        "search_music" in help_txt
+        and "download_audio" in help_txt
+        and "build_beat_edit" in help_txt
+        and "build_sentence_mashup" in help_txt
+        and "kimo_call" in help_txt
+    )
 
 
 def test_kimo_mcp_path_confinement_security(tmp_path):
@@ -317,3 +324,102 @@ async def test_kimo_mcp_stdio_bridge_roundtrip_and_inline_frame(tmp_path):
         assert (ws / saved_rel).is_file()
     finally:
         await mgr.stop_all()
+
+
+# ---------------------------------------------------------------------------
+# 3. Sentence-Mixing Musical Mashup (toster_archive action="words" + builder)
+# ---------------------------------------------------------------------------
+
+def test_toster_archive_words_distinct_videos_and_cyrillic_yo(tmp_path):
+    import sqlite3
+    from slavik_bot.tool_domains.toster_archive import TosterArchive
+
+    db_p = tmp_path / "mini_toster.db"
+    conn = sqlite3.connect(str(db_p))
+    conn.executescript("""
+        CREATE TABLE videos(video_id TEXT PRIMARY KEY, title TEXT, upload_date TEXT, duration_sec REAL, stage TEXT, fmt TEXT, roster_json TEXT, n_utterances INT);
+        CREATE TABLE utterances(id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speaker TEXT, source TEXT, confidence REAL, text TEXT);
+        CREATE VIRTUAL TABLE utterances_fts USING fts5(text, speaker UNINDEXED, video_id UNINDEXED, utt_id UNINDEXED);
+        CREATE TABLE words(video_id TEXT, idx INT, start REAL, end REAL, text TEXT, PRIMARY KEY(video_id, idx));
+    """)
+    conn.execute("INSERT INTO videos VALUES ('vid00000001','НейроМафия #1','20260101',3600,'done','bubbles','[]',2)")
+    conn.execute("INSERT INTO videos VALUES ('vid00000002','НейроМафия #2','20260102',3600,'done','bubbles','[]',2)")
+    conn.execute("INSERT INTO utterances VALUES (1,'vid00000001',10.0,12.0,'Тостер','host_no_bubble',1.0,'Всё что тебя касается')")
+    conn.execute("INSERT INTO utterances VALUES (2,'vid00000002',20.0,22.0,'Тостер','host_no_bubble',1.0,'Всё начинается сегодня')")
+    conn.execute("INSERT INTO utterances VALUES (3,'vid00000002',30.0,32.0,'Гемини','bubble',1.0,'Начинается спектакль')")
+    conn.execute("INSERT INTO utterances_fts VALUES ('Всё что тебя касается','Тостер','vid00000001',1)")
+    conn.execute("INSERT INTO utterances_fts VALUES ('Всё начинается сегодня','Тостер','vid00000002',2)")
+    conn.execute("INSERT INTO utterances_fts VALUES ('Начинается спектакль','Гемини','vid00000002',3)")
+    words_data = [
+        ("vid00000001", 0, 10.10, 10.45, "Всё"),
+        ("vid00000001", 1, 10.46, 10.75, "что"),
+        ("vid00000001", 2, 10.76, 11.15, "тебя"),
+        ("vid00000001", 3, 11.16, 11.82, "касается"),
+        ("vid00000002", 0, 20.05, 20.42, "Всё"),
+        ("vid00000002", 1, 20.45, 21.12, "начинается"),
+        ("vid00000002", 2, 21.15, 21.70, "сегодня"),
+        ("vid00000002", 3, 30.10, 30.80, "Начинается"),
+    ]
+    conn.executemany("INSERT INTO words VALUES (?,?,?,?,?)", words_data)
+    conn.commit()
+    conn.close()
+
+    arch = TosterArchive(str(db_p))
+    # Query uses 'все' without ё — must match 'Всё' across BOTH distinct videos for Тостер!
+    res = arch.words("все что тебя касается начинается ракета", speaker="Тостер", limit=5)
+    assert res["found_words"] == 5
+    assert res["missing_words"] == ["ракета"]
+    assert res["coverage_pct"] == pytest.approx(83.3, abs=0.2)
+    vse_hits = res["words"]["все"]
+    assert len(vse_hits) == 2
+    assert {h["video_id"] for h in vse_hits} == {"vid00000001", "vid00000002"}
+    assert vse_hits[0]["start_sec"] == pytest.approx(10.10, abs=0.01)
+    assert all(h["speaker"] == "Тостер" for h in res["words"]["начинается"])
+
+
+def test_build_sentence_mashup_visible_cuts_and_karaoke_backing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+
+    # Create 3 visually distinct colored source clips with audio tones (simulating 3 different YouTube streams)
+    c1 = _make_short_video(tmp_path / "src_a.mp4", duration=1.0)
+    c2 = tmp_path / "src_b.mp4"
+    c3 = tmp_path / "src_c.mp4"
+    for dst_c, color, freq in ((c2, "0x1e6091", 520), (c3, "0x9b2226", 660)):
+        subprocess.run(
+            [
+                _ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={color}:s=640x360:d=1.0:r=24",
+                "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=1.0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(dst_c),
+            ],
+            check=True,
+        )
+    backing = _make_synthetic_drop_wav(tmp_path / "minus.wav", total_sec=5.0, drop_at=1.0)
+
+    res = api.build_sentence_mashup(
+        clips=[
+            {"src": c1, "start_sec": 0.1, "end_sec": 0.55, "word": "Всё", "line": "Всё, что тебя касается!", "source_label": "НейроМафия #1 · 01:12", "target_dur": 0.45},
+            {"src": c2, "start_sec": 0.1, "end_sec": 0.55, "word": "что", "line": "Всё, что тебя касается!", "source_label": "НейроМафия #2 · 14:05", "target_dur": 0.45, "pitch_semitones": 2.0},
+            {"src": c3, "start_sec": 0.1, "end_sec": 0.65, "word": "касается", "line": "Всё, что тебя касается!", "source_label": "НейроМафия #3 · 28:40", "target_dur": 0.55},
+        ],
+        dst="toster_mashup.mp4",
+        backing_audio_path=backing,
+        backing_start=0.5,
+        width=640,
+        height=360,
+        fps=24,
+        backing_vol=0.25,
+        voice_vol=1.55,
+        cut_flash=True,
+        show_source_badge=True,
+        show_lyric=True,
+        fade_out=0.25,
+    )
+    assert res["ok"] is True, res
+    assert res["clips_count"] == 3
+    assert res["preflight"]["ok"] is True
+    assert res["info"]["width"] == 640 and res["info"]["height"] == 360
+    assert res["info"]["has_audio"] is True
+    assert 1.1 <= float(res["info"]["duration"]) <= 2.2

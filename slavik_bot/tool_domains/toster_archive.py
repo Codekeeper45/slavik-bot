@@ -35,14 +35,14 @@ TOOL_SCHEMA: dict[str, Any] = {
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
             "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order), all_words_by_speaker — все говорящие со всеми словами запроса; "
-            "videos: список видео; read: стенограмма с секунды t; "
+            "videos: список видео; read: стенограмма с секунды t; words: точные таймкоды слов у speaker для нарезки; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
             "sql: аналитический SELECT по базе, только чтение. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql"]},
+                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql", "words"]},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},
@@ -609,6 +609,157 @@ class TosterArchive:
                     "link": _link(vid, t0), "link_template": f"https://youtu.be/{vid}?t=<t реплики>",
                     "in_archive": v["stage"] == "done", "transcript": "\n".join(lines)}
 
+    @staticmethod
+    def _fts_word_variants(raw_word: str) -> list[str]:
+        """Generate exact FTS5 query variants accounting for Russian е/ё."""
+        rw = (raw_word or "").strip().lower()
+        nw = rw.replace("ё", "е")
+        cands = {rw, nw}
+        # Add single-char е->ё variants (e.g. все->всё, идет->идёт, придется->придётся)
+        e_pos = [i for i, ch in enumerate(nw) if ch == "е"]
+        for idx in e_pos[:4]:
+            cands.add(nw[:idx] + "ё" + nw[idx + 1 :])
+        return sorted(c for c in cands if c)
+
+    def words(
+        self,
+        query: str,
+        *,
+        speaker: str = "",
+        video: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Exact sub-second word-level timestamps from `words` JOIN `utterances` across DISTINCT videos.
+        Accepts a single word OR a full song chorus/sentence in `query`; ideal for sentence-mixing mashups."""
+        lim = max(1, min(12, int(limit or 5)))
+        raw_tokens = _TOKEN_RE.findall((query or "").lower())
+        ordered_norm = [_norm(t) for t in raw_tokens if t]
+        unique_pairs: list[tuple[str, str]] = []
+        seen_norm: set[str] = set()
+        for rt, nt in zip(raw_tokens, ordered_norm):
+            if nt not in seen_norm:
+                seen_norm.add(nt)
+                unique_pairs.append((rt, nt))
+                if len(unique_pairs) >= 35:
+                    break
+
+        with self._lock, closing(self._conn()) as conn:
+            vids = self._videos(conn)
+            filtered = self._filter_videos(vids, video, date_from, date_to)
+            allowed = {vid for vid in filtered if vids[vid]["stage"] == "done"}
+            base: dict[str, Any] = {
+                "applied": {"action": "words", "query": query, "speaker": speaker, "video": video,
+                            "date_from": date_from, "date_to": date_to, "limit": lim},
+                "coverage": self._coverage(vids),
+                "tokens_order": ordered_norm,
+            }
+            if not unique_pairs:
+                return {**base, "error": "пустой query: передай слово или строчку песни для поиска таймкодов"}
+            if not allowed:
+                return {**base, "unique_words": len(unique_pairs), "found_words": 0,
+                        "missing_words": [nt for _, nt in unique_pairs], "coverage_pct": 0.0, "words": {}}
+
+            al_list = sorted(allowed)
+            ph = ",".join("?" for _ in al_list)
+            hits_by_word: dict[str, list[dict[str, Any]]] = {}
+            missing: list[str] = []
+
+            for raw_w, norm_w in unique_pairs:
+                variants = self._fts_word_variants(raw_w)
+                fts_q = " OR ".join(f'"{v}"' for v in variants)
+                try:
+                    utts = conn.execute(
+                        f"SELECT u.video_id, u.start, u.end, u.speaker, u.source, u.text "
+                        f"FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id "
+                        f"WHERE utterances_fts MATCH ? AND u.video_id IN ({ph}) LIMIT 450",
+                        (fts_q, *al_list),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    utts = []
+
+                # Prefer utterances from DISTINCT videos first for diverse visual jump-cuts
+                by_vid: dict[str, list[sqlite3.Row]] = {}
+                for u in utts:
+                    if not self._speaker_match(speaker, u["speaker"]):
+                        continue
+                    # Quick pre-check token actually exists in utterance text
+                    if norm_w not in _TOKEN_RE.findall(_norm(u["text"])):
+                        continue
+                    by_vid.setdefault(str(u["video_id"]), []).append(u)
+
+                word_hits: list[dict[str, Any]] = []
+                used_vids: set[str] = set()
+                # Pass 1: at most 1 clean hit per distinct video; Pass 2: fill remainder if fewer distinct videos
+                vid_order = sorted(by_vid.keys())
+                for pass_idx in (0, 1):
+                    if len(word_hits) >= lim:
+                        break
+                    for vid in vid_order:
+                        if len(word_hits) >= lim:
+                            break
+                        if pass_idx == 0 and vid in used_vids:
+                            continue
+                        for u in by_vid[vid][: (2 if pass_idx == 0 else 4)]:
+                            u_st, u_en = float(u["start"]), float(u["end"])
+                            w_rows = conn.execute(
+                                "SELECT start, end, text FROM words "
+                                "WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY idx",
+                                (vid, max(0.0, u_st - 0.35), u_en + 0.35),
+                            ).fetchall()
+                            best_cand: Optional[tuple[float, dict[str, Any]]] = None
+                            for wr in w_rows:
+                                w_toks = _TOKEN_RE.findall(_norm(str(wr["text"] or "")))
+                                if norm_w not in w_toks:
+                                    continue
+                                ws, we = float(wr["start"]), float(wr["end"])
+                                dur = max(0.04, we - ws)
+                                # Prefer cleanly pronounced words (~0.25-0.85s) over micro-glitches or stretched subs
+                                score = abs(dur - 0.45) + (0.4 if dur < 0.12 or dur > 1.35 else 0.0)
+                                vmeta = vids.get(vid, {})
+                                cand = {
+                                    "video_id": vid,
+                                    "video": str(vmeta.get("title") or ""),
+                                    "date": _date_h(str(vmeta.get("upload_date") or "")),
+                                    "at": _clock(ws),
+                                    "start_sec": round(ws, 3),
+                                    "end_sec": round(we, 3),
+                                    "duration_sec": round(dur, 3),
+                                    "word": str(wr["text"] or "").strip(),
+                                    "speaker": str(u["speaker"] or ""),
+                                    "context": str(u["text"] or "")[:140],
+                                    "link": _link(vid, ws),
+                                }
+                                if best_cand is None or score < best_cand[0]:
+                                    best_cand = (score, cand)
+                            if best_cand is not None:
+                                # Avoid exact duplicate timestamps on pass 2
+                                dup = any(
+                                    h["video_id"] == vid and abs(h["start_sec"] - best_cand[1]["start_sec"]) < 0.2
+                                    for h in word_hits
+                                )
+                                if not dup:
+                                    word_hits.append(best_cand[1])
+                                    used_vids.add(vid)
+                                    if pass_idx == 0 or len(word_hits) >= lim:
+                                        break
+
+                if word_hits:
+                    hits_by_word[norm_w] = word_hits
+                else:
+                    missing.append(norm_w)
+
+            found_cnt = len(hits_by_word)
+            return {
+                **base,
+                "unique_words": len(unique_pairs),
+                "found_words": found_cnt,
+                "missing_words": missing,
+                "coverage_pct": round(100.0 * found_cnt / max(1, len(unique_pairs)), 1),
+                "words": hits_by_word,
+            }
+
 
     def schema(self) -> dict[str, Any]:
         with self._lock, closing(self._conn()) as conn:
@@ -739,6 +890,12 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 date_to=str(args.get("date_to") or ""), order=order or "newest", limit=_safe_int(args.get("limit"), 30))}
         if action == "read":
             out = await asyncio.to_thread(arch.read, video=str(args.get("video") or ""), t=args.get("t") or 0)
+            return {"ok": not bool(out.get("error")), **out}
+        if action == "words":
+            out = await asyncio.to_thread(
+                arch.words, str(args.get("query") or ""), speaker=str(args.get("speaker") or "").strip(),
+                video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
+                date_to=str(args.get("date_to") or ""), limit=_safe_int(args.get("limit"), 5))
             return {"ok": not bool(out.get("error")), **out}
         if action == "schema":
             return {"ok": True, **await asyncio.to_thread(arch.schema)}
