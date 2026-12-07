@@ -351,6 +351,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
             "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
             "default_style_coach_intensity": DEFAULT_STYLE_COACH_INTENSITY,
+            "default_video_director_model": getattr(settings, "default_video_director_model", "gpt-6.2-sol"),
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
@@ -386,6 +387,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "video_vision": {
                 "openrouter_configured": bool(getattr(settings, "openrouter_api_key", "")),
                 "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha")),
+                "video_director_model": await db.get_setting("video_director_model", getattr(settings, "default_video_director_model", "gpt-6.2-sol")),
             },
             "kimo_mcp": {
                 "available": bool(__import__("slavik_bot.kimo_mcp", fromlist=["get_kimo_manager"]).get_kimo_manager().available),
@@ -496,7 +498,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
-            "chat_model", "aux_model", "vision_model", "video_model", "dream_model", "image_model",
+            "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort", "dream_model", "image_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "history_keep_days", "toster_archive_chats",
             # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)

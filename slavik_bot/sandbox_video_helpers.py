@@ -1472,7 +1472,7 @@ class SandboxVideoHelpersMixin:
                 delay_ms = max(0, int(round(max(0.0, float(voiceover_start or 0.0)) * 1000)))
                 fc = (
                     f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(music_vol):.2f}[bg];"
-                    f"[2:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(voice_vol):.2f},adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asplit=2[vo][sc];"
+                    f"[2:a]asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(voice_vol):.2f},adelay={delay_ms}:all=1,asetpts=PTS-STARTPTS,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asplit=2[vo][sc];"
                     f"[bg][sc]sidechaincompress=threshold=0.025:ratio=9:attack=15:release=320[ducked];"
                     f"[ducked][vo]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95{afade_s}[aout]"
                 )

@@ -86,8 +86,8 @@ def _make_test_png(path: Path, color=(40, 120, 220)) -> Path:
 def test_v114_constitution_budgets_and_review9_rules():
     raw_tools = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 53
-    assert len(set(names)) == 53
+    assert len(names) == 54
+    assert len(set(names)) == 54
     assert "inspect_video" in names
     assert len(raw_tools) < 31100, f"TOOL_SCHEMAS too large: {len(raw_tools)}"
 

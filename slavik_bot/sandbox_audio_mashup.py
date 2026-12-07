@@ -408,20 +408,26 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         gap_sec: float = 0.22,
         normalize: bool = True,
     ) -> dict[str, Any]:
-        """Synthesize a multi-character Fish Audio (`s3-pro-free`) dialogue/narration track!
+        """Synthesize a multi-character Fish Audio (`s3-pro-free`) dialogue/narration track with
+        exact sample-accurate 48kHz stereo NumPy PCM placement (ZERO FFmpeg adelay/amix collisions!).
+
         Each item in `lines`:
           {"speaker": "Гемини", "voice_id": "Гемини" | "<fish_hex_id>", "text": "[excited] ...",
            "style": "", "pace": "", "start_sec": None (optional exact start), "pause_after": 0.22}
         Returns {ok, path, duration, lines_count, timeline: [{speaker, voice_id, text, start_sec, end_sec}, ...]}."""
+        import numpy as np
+        import wave as _wave
+
         if not lines:
             return {"ok": False, "error": "Пустой список реплик для build_multivoice_track."}
         d_p = self._ws_resolve(dst)
         t0 = time.monotonic()
         def_gap = max(0.0, min(2.0, float(gap_sec or 0.0)))
+        sr = 48000
 
         with tempfile.TemporaryDirectory(prefix="mvoice_") as td:
             td_p = Path(td)
-            placed: list[tuple[Path, float, float, dict[str, Any]]] = []
+            placed: list[tuple[Any, float, float, dict[str, Any]]] = []
             cursor = 0.0
 
             for idx, item in enumerate(lines[:24]):
@@ -445,23 +451,57 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 if not res_tts.get("ok") or not res_tts.get("path"):
                     return {"ok": False, "error": f"Сбой озвучки реплики #{idx + 1} ({spk}): {res_tts.get('error') or 'ошибка TTS'}"}
                 src_p = self._ws_resolve(res_tts["path"])
-                info_p = self.probe_media(src_p)
-                dur_p = max(0.20, float(info_p.get("duration") or 1.0))
-
-                # Copy to temp dir and clean workspace draft immediately
-                local_p = td_p / f"line_{idx:02d}{src_p.suffix or '.ogg'}"
-                local_p.write_bytes(src_p.read_bytes())
+                raw_wav = td_p / f"line_{idx:02d}.wav"
+                rr_dec = self.ffmpeg_run(
+                    ["-i", str(src_p), "-vn", "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(raw_wav)],
+                    timeout=30,
+                )
                 try:
                     src_p.unlink(missing_ok=True)
                 except OSError:
                     pass
+                if not rr_dec["ok"] or not raw_wav.is_file():
+                    return {"ok": False, "error": f"Сбой декодирования реплики #{idx + 1} ({spk})."}
 
+                with _wave.open(str(raw_wav), "rb") as wf:
+                    raw_bytes = wf.readframes(wf.getnframes())
+                pcm = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32).reshape(-1, 2) / 32768.0
+                if pcm.shape[0] < int(sr * 0.05):
+                    continue
+
+                # Trim leading/trailing dead codec silence while keeping a 25ms natural cushion
+                env = np.max(np.abs(pcm), axis=1)
+                nz = np.flatnonzero(env > 0.004)
+                if nz.size > 0:
+                    pad_n = int(sr * 0.025)
+                    i0 = max(0, int(nz[0]) - pad_n)
+                    i1 = min(pcm.shape[0], int(nz[-1]) + pad_n)
+                    pcm = pcm[i0:i1].copy()
+
+                # Clean studio RMS normalization (-16 dBFS target, capped gain so quiet lines stay natural)
+                if normalize and pcm.shape[0] > 0:
+                    rms = float(np.sqrt(np.mean(pcm * pcm)))
+                    if rms > 1e-4:
+                        gain = min(3.2, max(0.35, 0.16 / rms))
+                        pcm = pcm * gain
+                    peak = float(np.max(np.abs(pcm)))
+                    if peak > 0.90:
+                        pcm = pcm * (0.90 / peak)
+
+                # Smooth 12ms cosine fade-in/out to prevent edge clicks
+                fade_n = min(int(sr * 0.012), pcm.shape[0] // 4)
+                if fade_n > 2:
+                    ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))[:, None]
+                    pcm[:fade_n] *= ramp
+                    pcm[-fade_n:] *= ramp[::-1]
+
+                dur_p = max(0.10, pcm.shape[0] / float(sr))
                 req_st = item.get("start_sec")
                 st_t = max(cursor, float(req_st)) if req_st is not None else cursor
                 en_t = st_t + dur_p
                 pa = float(item["pause_after"]) if item.get("pause_after") is not None else def_gap
                 cursor = en_t + max(0.0, pa)
-                placed.append((local_p, st_t, en_t, {
+                placed.append((pcm, st_t, en_t, {
                     "speaker": spk,
                     "voice_id": str(res_tts.get("voice") or vid),
                     "model": str(res_tts.get("model") or ""),
@@ -474,22 +514,25 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 return {"ok": False, "error": "Нет непустых реплик для озвучки."}
 
             total_dur = max(0.5, max(e for _, _, e, _ in placed) + 0.15)
-            inp_args: list[str] = []
-            fc_parts: list[str] = []
-            for i, (lp, st_t, _, _) in enumerate(placed):
-                inp_args += ["-i", str(lp)]
-                d_ms = max(0, int(round(st_t * 1000.0)))
-                norm_s = ",dynaudnorm=f=100:g=5:p=0.90:m=10" if normalize else ""
-                fc_parts.append(
-                    f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{norm_s},"
-                    f"adelay={d_ms}|{d_ms},apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[l{i}]"
-                )
-            if len(placed) == 1:
-                mix_s = "[l0]alimiter=limit=0.95[aout]"
-            else:
-                mix_in = "".join(f"[l{i}]" for i in range(len(placed)))
-                mix_s = f"{mix_in}amix=inputs={len(placed)}:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
-            fc = ";".join(fc_parts) + ";" + mix_s
+            n_total = int(round(total_dur * sr)) + 1
+            canvas = np.zeros((n_total, 2), dtype=np.float32)
+            for pcm, st_t, _, _ in placed:
+                s_idx = max(0, int(round(st_t * sr)))
+                e_idx = min(n_total, s_idx + pcm.shape[0])
+                if e_idx > s_idx:
+                    canvas[s_idx:e_idx] += pcm[: e_idx - s_idx]
+
+            # Gentle soft limiter (zero harsh digital clipping)
+            peak_all = float(np.max(np.abs(canvas)))
+            if peak_all > 0.94:
+                canvas = np.tanh(canvas * (0.94 / peak_all) * 1.05) * 0.94
+            out_i16 = np.clip(np.round(canvas * 32767.0), -32768, 32767).astype(np.int16)
+            mix_wav = td_p / "multivoice_mix.wav"
+            with _wave.open(str(mix_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(out_i16.tobytes())
 
             ext_d = d_p.suffix.lower()
             codec_args = ["-c:a", "aac", "-b:a", "160k"] if ext_d in (".m4a", ".mp4") else (
@@ -498,11 +541,11 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 ["-c:a", "libopus", "-b:a", "64k"]
             )
             rr = self.ffmpeg_run(
-                [*inp_args, "-filter_complex", fc, "-map", "[aout]", *codec_args, "-ar", "48000", "-ac", "2", str(d_p)],
-                timeout=90,
+                ["-i", str(mix_wav), *codec_args, "-ar", str(sr), "-ac", "2", str(d_p)],
+                timeout=60,
             )
             if not rr["ok"]:
-                return {**rr, "error": f"Ошибка сборки многоголосой дорожки: {rr.get('stderr_tail', '')[:220]}"}
+                return {**rr, "error": f"Ошибка кодирования многоголосой дорожки: {rr.get('stderr_tail', '')[:220]}"}
 
         info_out = self.probe_media(d_p)
         return {

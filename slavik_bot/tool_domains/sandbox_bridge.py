@@ -245,11 +245,16 @@ class SandboxBridgeMixin:
             txt = str(args.get("text") or "").strip()
             if not txt:
                 raise ValueError("Пустой текст для tts_to_file")
-            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id
+            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id, resolve_fish_character_voice
             from ..gemini_tts import is_gemini_voice, resolve_gemini_voice
             from ..video_meme import probe_video_info
 
             explicit_v = str(args.get("voice_id") or "").strip()
+            # Resolve verified Neuroshow character names ('Гемини', 'Гемма', 'Клод', 'Тостер'...) BEFORE live Fish search!
+            if explicit_v and not is_fish_voice_id(explicit_v) and not is_gemini_voice(explicit_v):
+                _cast_id = resolve_fish_character_voice(explicit_v)
+                if _cast_id:
+                    explicit_v = _cast_id
             chat_v = str(c.chat.get("voice_override") or "").split("|", 1)[0].strip()
             p_voice = str((c.persona or {}).get("voice_id") or "").strip()
             global_prov = (await c.db.get_setting("tts_provider", c.settings.default_tts_provider) or "fish").strip().lower()

@@ -27,6 +27,10 @@ class ToolDispatchMixin:
                 )
                 return wrap_untrusted("содержимое прикреплённого файла", out_att)
 
+            if name == "video_director":
+                from ..video_director import run_video_director
+                return await run_video_director(self, c, args)
+
             if name == "style_consult":
                 from ..style_coach import (
                     DEFAULT_STYLE_COACH_INTENSITY,

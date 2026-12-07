@@ -1,0 +1,351 @@
+"""Dedicated Video Director & Montage Subagent powered by GPT 6.2 Sol (`slavik_bot/video_director.py`).
+
+Delegated to by Slavik via the `video_director` tool whenever a user asks for high-quality video
+montage, beat-synced AMV/TikTok edits, Kimo MCP kinetic/vector motion graphics, smooth musical
+sentence-mixing mashups, or incoming-video translation / multi-voice dubbing.
+
+Architecture:
+- Uses `Settings.default_video_director_model` (default `gpt-6.2-sol`, live-editable via Admin Panel
+  setting `video_director_model`) with `reasoning_effort="medium"` for director-grade planning,
+  timing, voice casting, and visual/audio QA.
+- Operates directly inside the chat's existing `ToolExecutor` + Docker `/workspace` + external Rust
+  `kimo-mcp v26.11.1` + Fish Audio `s3-pro-free` + `toster_archive`, so zero extra containers are
+  spawned and `MediaEgressGate`, quotas, SSRF guards, and `ShadowOutbox` apply seamlessly.
+- Enforces an audio+visual self-audit (`preflight_verify_media` + `inspect_video` checking BOTH
+  rendered frames and verbatim timestamped `gemini-2.5-flash` speech transcript) before final
+  delivery via `send_video`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from .telemetry import emit_event
+
+log = logging.getLogger("slavik.video_director")
+
+DEFAULT_VIDEO_DIRECTOR_MODEL = "gpt-6.2-sol"
+DEFAULT_VIDEO_DIRECTOR_EFFORT = "medium"
+DIRECTOR_MAX_ROUNDS = 18
+DIRECTOR_WALL_BUDGET_SEC = 540.0
+
+# Specialist subagent tool whitelist: full video/audio/search/Kimo studio, ZERO chat-spam tools
+DIRECTOR_ALLOWED_TOOLS: frozenset[str] = frozenset({
+    "python_repl",
+    "inspect_video",
+    "chat_inspect_image",
+    "web_search",
+    "web_image_search",
+    "voice_settings",
+    "toster_archive",
+    "find_chat_references",
+    "media_vault",
+    "read_skill",
+    "get_tool_result",
+})
+
+DIRECTOR_READONLY_TOOLS: frozenset[str] = frozenset({
+    "inspect_video",
+    "chat_inspect_image",
+    "web_search",
+    "web_image_search",
+    "voice_settings",
+    "toster_archive",
+    "find_chat_references",
+    "media_vault",
+    "read_skill",
+    "get_tool_result",
+})
+
+
+def _load_video_studio_playbook() -> str:
+    root = Path(__file__).resolve().parent.parent
+    p = root / "skills" / "video_studio.md"
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8").strip()[:9500]
+    except OSError:
+        pass
+    return ""
+
+
+def _build_director_system_prompt(
+    *,
+    chat_title: str,
+    is_toster_chat: bool,
+    kimo_available: bool,
+    fish_model: str,
+    deliver: bool,
+) -> str:
+    playbook = _load_video_studio_playbook()
+    cast_note = (
+        "ЭТОТ ЧАТ ИЗ ФАНДОМА ТОСТЕРСКРИПТ / НЕЙРОМАФИИ! Для озвучки и дубляжа ОБЯЗАТЕЛЬНО используй "
+        "реальные верифицированные голоса персонажей нейрошоу на Fish Audio (`s3-pro-free`): "
+        "`Тостер`, `Гемини`, `Гемма` (жен.), `Клод`, `Дипсик`, `Мистраль`, `ЧатГПТ`, `Грок`, "
+        "`Кодекс`, `Чат Твича`, `ГигаЧат`, `Перплексити`, `ЯндексГПТ`, `Минимакс`, `Алиса` (жен.). "
+        "Передавай прямо имя персонажа в `voice_id` внутри `build_multivoice_track` / `dub_video` / `tts_to_file` — "
+        "система автоматически резолвит точный ID! НЕ используй стандартный голос Славика для персонажей шоу."
+        if is_toster_chat
+        else "Подбирай голоса через `search_voices(...)` под тему чата и персонажей (Fish Audio `s3-pro-free`). "
+             "НЕ залипай в один стандартный голос — для сцен и дубляжа используй многоголосие (`build_multivoice_track` / `dub_video`)."
+    )
+    kimo_note = (
+        "Внешний профессиональный Rust-редактор **Kimo MCP (`kimo-mcp v26.11.1`)** ДОСТУПЕН на хосте — "
+        "используй `kimo_status`/`kimo_tools`/`kimo_describe`/`kimo_call` для кинетической типографики, "
+        "многослойной моушн-графики, частиц, кейфреймов, SVG/фигур и покадровой проверки Engine Eyes."
+        if kimo_available
+        else "Kimo MCP сейчас недоступен на хосте — работай через `build_beat_edit`, `make_edit_clip`, `build_sentence_mashup`, `dub_video` и FFmpeg."
+    )
+    delivery_rule = (
+        "В самом конце, ТОЛЬКО ПОСЛЕ прохождения визуальной и аудиальной самопроверки (`preflight_verify_media` + `inspect_video`), "
+        "отправь итоговый ролик через `send_video('/workspace/<файл>.mp4', caption=...)` и верни краткий отчёт режиссёра."
+        if deliver
+        else "НЕ вызывай `send_video`: сохрани проверенный финал в `/workspace/<файл>.mp4` и верни точный путь и отчёт режиссёра."
+    )
+    return (
+        "Ты — старший видео- и аудио-режиссёр (субагент Славика на модели GPT 6.2 Sol). "
+        "Твоя единственная задача — делать монтаж, музыкальные эдиты, моушн-графику, плавные песенные мешапы "
+        "и многоголосый дубляж на ПОРЯДОК качественнее обычного чат-агента.\n\n"
+        f"Контекст чата: «{chat_title}». Модель TTS: Fish Audio `{fish_model}`.\n"
+        f"{cast_note}\n"
+        f"{kimo_note}\n\n"
+        "ЖЕЛЕЗНЫЕ ПРАВИЛА РЕЖИССЁРА:\n"
+        "1. ПЛАНИРУЙ ДО РЕНДЕРА: сначала разбери исходник/референс глазами и ушами (`inspect_video`), проверь покрытие слов "
+        "(`toster_archive(action='words')`) или бит-дроп (`detect_beats`), распиши точный тайминг сцен и реплик, только потом рендерь.\n"
+        "2. ИДЕАЛЬНЫЙ ЗВУК БЕЗ КАШИ: следи, чтобы реплики НЕ налезали друг на друга, темп речи был естественным, "
+        "в `build_sentence_mashup` ВСЕГДА оставляй воздух (`word_gap=0.10..0.12`, `phrase_pause=0.36..0.42`, `crossfade_ms=45`, `audio_glue=True`), "
+        "в `dub_video` проверяй, что все реплики укладываются в длительность видео и оригинальная дорожка приглушена чисто.\n"
+        "3. ЧИСТАЯ КАРТИНКА: не скрывай оригинальное видео в мешапах, следи за контрастными кириллическими субтитрами, "
+        "не обрезай лица и плашки, в эдитах под бит — настоящая динамика (`shake_hit`, `zoom_punch`, `whip_pan`, `rgb_split`, вспышки) в точный `drop_sec`.\n"
+        "4. ТЕКСТЫ ПЕСЕН И ТРЕНДЫ: если нужен точный текст припева — найди его сам через `web_search`, НИКОГДА не проси пользователя прислать слова. "
+        "Тренды и исходники в TikTok и X ищи через `web_search(platform='tiktok'|'x')` → `download_media` → `inspect_video`.\n"
+        "5. ОБЯЗАТЕЛЬНАЯ ДВОЙНАЯ САМОПРОВЕРКА (ГЛАЗА + УШИ): перед финалом ОБЯЗАТЕЛЬНО вызови `preflight_verify_media(dst, expect_audio=True)` "
+        "и `inspect_video('/workspace/<dst>', question='Проверь покадрово картинку, читаемость субтитров и ДОСЛОВНО сверь распознанную речь с таймкодами: нет ли каши, наложений, тишины или обрывов!')`. "
+        "Если в расшифровке речи или кадрах виден ЛЮБОЙ брак (пропали реплики, каша, нечитаемый текст, чёрный кадр) — ИСПРАВЬ код и ПЕРЕПРОВЕРЬ!\n"
+        f"6. ДОСТАВКА: {delivery_rule}\n"
+        "7. Объединяй шаги в компактные цельные скрипты `python_repl`, без лишних пустых вызовов. "
+        "В финальном ответе верни короткий структурный отчёт: файл, длительность/разрешение, какие голоса/музыка/источники использованы, "
+        "результат проверки глазами и ушами, и статус отправки.\n\n"
+        "=== ПЛЕЙБУК СТУДИИ (video_studio.md) ===\n"
+        f"{playbook}"
+    )
+
+
+def _select_director_tools(all_schemas: list[dict[str, Any]], *, include_toster: bool) -> list[dict[str, Any]]:
+    selected = [
+        t for t in all_schemas
+        if (t.get("function") or {}).get("name") in DIRECTOR_ALLOWED_TOOLS
+    ]
+    if include_toster:
+        from .tool_domains.toster_archive import TOOL_SCHEMA as TOSTER_SCHEMA
+        if not any((t.get("function") or {}).get("name") == "toster_archive" for t in selected):
+            selected.append(TOSTER_SCHEMA)
+    return selected
+
+
+async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> str:
+    """Execute the GPT 6.2 Sol Video Director subagent inside the active chat workspace."""
+    brief = str(args.get("brief") or args.get("task") or args.get("prompt") or "").strip()
+    if not brief:
+        return "Ошибка video_director: передай подробное ТЗ в параметре `brief`."
+
+    if ctx.llm is None:
+        return "Ошибка video_director: LLMClient недоступен в текущем контексте."
+
+    mode = str(args.get("mode") or "auto").strip().lower()
+    deliver = bool(args.get("deliver", True))
+    src_mids = [int(x) for x in (args.get("source_msg_ids") or []) if str(x).strip().lstrip("-").isdigit()][:8]
+    src_urls = [str(u).strip() for u in (args.get("source_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:8]
+
+    # Resolve model & reasoning effort from live DB settings (default: gpt-6.2-sol / medium)
+    default_mdl = str(getattr(ctx.settings, "default_video_director_model", DEFAULT_VIDEO_DIRECTOR_MODEL) or DEFAULT_VIDEO_DIRECTOR_MODEL).strip()
+    director_model = default_mdl
+    director_effort = DEFAULT_VIDEO_DIRECTOR_EFFORT
+    extra_ta_chats = ""
+    if ctx.db is not None and hasattr(ctx.db, "get_setting"):
+        try:
+            m_db = str(await ctx.db.get_setting("video_director_model", default_mdl) or "").strip()
+            if m_db:
+                director_model = m_db
+            e_db = str(await ctx.db.get_setting("video_director_effort", DEFAULT_VIDEO_DIRECTOR_EFFORT) or "").strip().lower()
+            if e_db in ("none", "low", "medium", "high"):
+                director_effort = e_db
+            extra_ta_chats = str(await ctx.db.get_setting("toster_archive_chats", "") or "")
+        except Exception:
+            pass
+
+    from .tool_domains import toster_archive as _ta_mod
+    from .tool_domains.schemas import TOOL_SCHEMAS
+    from .kimo_mcp import get_kimo_manager
+
+    is_toster = _ta_mod.chat_allowed(ctx.settings, int(ctx.chat_id), extra_chats=extra_ta_chats)
+    include_toster = _ta_mod.offered(ctx.settings, int(ctx.chat_id), extra_chats=extra_ta_chats)
+    kimo_ok = bool(get_kimo_manager().available)
+    fish_model = str(getattr(ctx.settings, "fish_audio_model", "s3-pro-free") or "s3-pro-free")
+    chat_title = str((ctx.chat or {}).get("title") or ctx.chat_id)
+
+    sys_prompt = _build_director_system_prompt(
+        chat_title=chat_title,
+        is_toster_chat=is_toster,
+        kimo_available=kimo_ok,
+        fish_model=fish_model,
+        deliver=deliver,
+    )
+    sub_tools = _select_director_tools(TOOL_SCHEMAS, include_toster=include_toster)
+
+    user_parts = [
+        f"Режим: {mode} | Доставка send_video: {'ДА (после обязательного QA!)' if deliver else 'НЕТ (только сохранить в /workspace)'}",
+        f"Отправитель запроса: {ctx.sender_name} (msg_id={ctx.msg_id})",
+    ]
+    if src_mids:
+        user_parts.append(f"Исходные сообщения чата (source_msg_ids): {src_mids}")
+    if src_urls:
+        user_parts.append("Исходные ссылки (source_urls):\n" + "\n".join(f"- {u}" for u in src_urls))
+    user_parts.append(f"\nТЗ:\n{brief}")
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+    t0 = time.monotonic()
+    deadline = t0 + DIRECTOR_WALL_BUDGET_SEC
+    tools_used: list[str] = []
+    sent_media_before = bool(getattr(ctx, "sent_media", False))
+    qa_checked_after_repl = False
+    did_repl = False
+    nudged_qa = False
+    final_report = ""
+    rounds_done = 0
+
+    emit_event(
+        "video_director_start",
+        chat_id=ctx.chat_id,
+        ok=True,
+        data={"model": director_model, "effort": director_effort, "mode": mode, "deliver": deliver, "brief": brief[:220]},
+    )
+
+    for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
+        rem = deadline - time.monotonic()
+        if rem <= 12.0:
+            log.warning("video_director reached wall budget (%ds) on round %d", int(DIRECTOR_WALL_BUDGET_SEC), r_idx)
+            break
+        rounds_done = r_idx
+        try:
+            res = await ctx.llm.chat_complete(
+                messages,
+                tools=sub_tools,
+                model=director_model,
+                temperature=0.35,
+                reasoning_effort=director_effort,
+                max_tokens=4096,
+                session_key=f"vdir_{ctx.chat_id}",
+                timeout=min(150.0, rem),
+            )
+        except Exception as e:
+            log.warning("video_director LLM call failed on round %d (%s): %s", r_idx, director_model, e)
+            final_report = f"Сбой модели видео-режиссёра ({director_model}): {type(e).__name__}: {str(e)[:220]}"
+            break
+
+        raw_msg = res.get("raw_message") or {"role": "assistant", "content": res.get("content") or ""}
+        tcs = res.get("tool_calls") or []
+        content = str(res.get("content") or "").strip()
+
+        if not tcs:
+            delivered_now = bool(getattr(ctx, "sent_media", False)) and not sent_media_before
+            # Enforce one mandatory QA/delivery nudge if the Director built media in REPL but skipped QA/send_video
+            if did_repl and not nudged_qa and (not qa_checked_after_repl or (deliver and not delivered_now)):
+                nudged_qa = True
+                messages.append(raw_msg)
+                missing_steps: list[str] = []
+                if not qa_checked_after_repl:
+                    missing_steps.append("обязательно проверь готовый файл через inspect_video (глазами И по расшифровке речи!)")
+                if deliver and not delivered_now:
+                    missing_steps.append("отправь проверенный файл через send_video('/workspace/...')")
+                messages.append({
+                    "role": "user",
+                    "content": "СТОП — не завершай раньше времени: " + " и ".join(missing_steps) + ", после чего дай краткий финальный отчёт.",
+                })
+                continue
+            final_report = content
+            break
+
+        messages.append(raw_msg)
+
+        # Partition read-only tools (parallel) vs mutating tools like python_repl (sequential)
+        async def _run_one_tc(tc: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            fn_obj = tc.get("function") or {}
+            tname = str(fn_obj.get("name") or "").strip()
+            raw_arg_s = fn_obj.get("arguments") or "{}"
+            try:
+                targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) else dict(raw_arg_s or {})
+            except Exception:
+                targs = {}
+            if tname not in DIRECTOR_ALLOWED_TOOLS:
+                return tc, f"Инструмент `{tname}` недоступен внутри субагента video_director."
+            tools_used.append(tname)
+            try:
+                out_str = await executor.execute(tname, targs)
+            except Exception as exc:
+                out_str = f"Ошибка инструмента {tname}: {type(exc).__name__}: {str(exc)[:300]}"
+            return tc, str(out_str or "")
+
+        all_ro = all(str((tc.get("function") or {}).get("name") or "") in DIRECTOR_READONLY_TOOLS for tc in tcs)
+        if all_ro and len(tcs) > 1:
+            tc_results = list(await asyncio.gather(*(_run_one_tc(tc) for tc in tcs)))
+        else:
+            tc_results = []
+            for tc in tcs:
+                tc_results.append(await _run_one_tc(tc))
+
+        for tc, out_str in tc_results:
+            tname = str((tc.get("function") or {}).get("name") or "")
+            if tname == "python_repl":
+                did_repl = True
+                # If inspect_video was called directly inside python_repl output, count it as QA too
+                if "[ВИДЕО:" in out_str or "Речь/аудиодорожка:" in out_str:
+                    qa_checked_after_repl = True
+                elif "send_video" not in str((tc.get("function") or {}).get("arguments") or ""):
+                    qa_checked_after_repl = False
+            elif tname == "inspect_video":
+                qa_checked_after_repl = True
+
+            # Keep director context compact so multi-round renders stay sharp and under context limits
+            clipped = out_str if len(out_str) <= 9000 else (out_str[:6500] + "\n…[обрезано]…\n" + out_str[-1500:])
+            messages.append({
+                "role": "tool",
+                "tool_call_id": str(tc.get("id") or f"vdir_{r_idx}"),
+                "name": tname,
+                "content": clipped,
+            })
+
+    delivered_now = bool(getattr(ctx, "sent_media", False)) and not sent_media_before
+    elapsed_sec = round(time.monotonic() - t0, 1)
+
+    emit_event(
+        "video_director_done",
+        chat_id=ctx.chat_id,
+        ok=bool(delivered_now or final_report),
+        data={
+            "model": director_model,
+            "rounds": rounds_done,
+            "tools_count": len(tools_used),
+            "elapsed_sec": elapsed_sec,
+            "delivered": delivered_now,
+            "qa_checked": qa_checked_after_repl,
+        },
+    )
+
+    status_tag = "ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ (НЕ дублируй отправку — просто ответь живо от лица Славика!)" if delivered_now else (
+        "ВИДЕО НЕ ОТПРАВЛЕНО (см. путь/причину в отчёте режиссёра ниже)"
+    )
+    return (
+        f"[VIDEO_DIRECTOR ({director_model}) · {rounds_done} раундов · {len(tools_used)} тулов · {elapsed_sec}с · "
+        f"QA={'OK' if qa_checked_after_repl else 'не подтверждён'}]\n"
+        f"Статус доставки: {status_tag}\n\n"
+        f"{final_report or 'Субагент завершил работу без текстового резюме.'}"
+    )

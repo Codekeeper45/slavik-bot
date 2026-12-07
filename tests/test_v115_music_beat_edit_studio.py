@@ -537,3 +537,131 @@ def test_v116_multivoice_track_and_dub_video_pipeline(tmp_path, monkeypatch):
     assert dub["preflight"]["ok"] is True
     assert dub["info"]["has_audio"] is True
     assert 2.5 <= float(dub["info"]["duration"]) <= 3.6
+
+
+# ---------------------------------------------------------------------------
+# 5. v11.7 Sample-Accurate Multi-Voice Timing (Zero Overlap) + GPT 6.2 Sol Video Director Subagent
+# ---------------------------------------------------------------------------
+
+def test_v117_multivoice_track_zero_overlap_sample_accurate_timing(tmp_path, monkeypatch):
+    """Regression test for #2063 FFmpeg adelay bug: lines at 0.2s and 2.4s MUST sit strictly in
+    their own non-overlapping windows with silence in between (1.2s..2.1s)."""
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+
+    def _fake_tts_to_file(text="", filename="", voice_id="", **kw):
+        out_p = tmp_path / (filename or "tmp_v.ogg")
+        fq = 440 if voice_id == "Гемини" else 880
+        subprocess.run(
+            [_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency={fq}:duration=0.70", "-c:a", "libopus", str(out_p)],
+            check=True,
+        )
+        return {"ok": True, "path": str(out_p), "voice": voice_id, "model": "s3-pro-free"}
+
+    monkeypatch.setattr(api, "tts_to_file", _fake_tts_to_file)
+
+    mv = api.build_multivoice_track(
+        lines=[
+            {"speaker": "Гемини", "voice_id": "Гемини", "text": "Первая фраза", "start_sec": 0.20},
+            {"speaker": "Гемма", "voice_id": "Гемма", "text": "Вторая фраза", "start_sec": 2.40},
+        ],
+        dst="exact_timing.ogg",
+        gap_sec=0.10,
+    )
+    assert mv["ok"] is True, mv
+    assert mv["timeline"][0]["start_sec"] == pytest.approx(0.20, abs=0.05)
+    assert mv["timeline"][1]["start_sec"] == pytest.approx(2.40, abs=0.05)
+
+    # Decode output back to PCM and measure exact RMS in 3 windows: [0.3..0.8], [1.2..2.1], [2.5..3.0]
+    wav_chk = tmp_path / "chk.wav"
+    subprocess.run(
+        [_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-i", mv["path"], "-ar", "16000", "-ac", "1", str(wav_chk)],
+        check=True,
+    )
+    with wave.open(str(wav_chk), "rb") as wf:
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        sr = wf.getframerate()
+
+    rms_line1 = float(np.sqrt(np.mean(pcm[int(0.30 * sr) : int(0.80 * sr)] ** 2)))
+    rms_gap = float(np.sqrt(np.mean(pcm[int(1.20 * sr) : int(2.10 * sr)] ** 2)))
+    rms_line2 = float(np.sqrt(np.mean(pcm[int(2.50 * sr) : int(3.00 * sr)] ** 2)))
+
+    assert rms_line1 > 0.05, f"Line 1 missing at 0.3..0.8s (rms={rms_line1})"
+    assert rms_gap < 0.005, f"Overlap/leak detected in silent gap 1.2..2.1s (rms={rms_gap})"
+    assert rms_line2 > 0.05, f"Line 2 missing at 2.5..3.0s — adelay regression! (rms={rms_line2})"
+
+
+@pytest.mark.asyncio
+async def test_v117_video_director_subagent_gpt62_sol_routing_and_qa_gate():
+    import types
+    from slavik_bot.config import Settings
+    from slavik_bot.video_director import run_video_director
+
+    calls_seen: list[dict] = []
+    exec_calls: list[tuple[str, dict]] = []
+
+    class _FakeLLM:
+        async def chat_complete(self, messages, *, tools=None, model=None, reasoning_effort=None, **kw):
+            calls_seen.append({
+                "model": model,
+                "effort": reasoning_effort,
+                "tool_names": {t["function"]["name"] for t in (tools or [])},
+                "msgs_len": len(messages),
+            })
+            step = len(calls_seen)
+            if step == 1:
+                return {
+                    "content": "",
+                    "raw_message": {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "dub_video(...)"}'}}]},
+                    "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "dub_video(...)"}'}}],
+                }
+            if step == 2:
+                # Try to finish BEFORE inspect_video -> Director QA gate MUST nudge!
+                return {"content": "Готово!", "raw_message": {"role": "assistant", "content": "Готово!"}, "tool_calls": []}
+            if step == 3:
+                # After QA nudge, run inspect_video + send_video
+                return {
+                    "content": "",
+                    "raw_message": {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "tc2", "type": "function", "function": {"name": "inspect_video", "arguments": '{"file_path": "/workspace/final.mp4"}'}},
+                        {"id": "tc3", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "send_video(\\"final.mp4\\")"}'}},
+                    ]},
+                    "tool_calls": [
+                        {"id": "tc2", "type": "function", "function": {"name": "inspect_video", "arguments": '{"file_path": "/workspace/final.mp4"}'}},
+                        {"id": "tc3", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "send_video(\\"final.mp4\\")"}'}},
+                    ],
+                }
+            return {"content": "Смонтировано и проверено глазами и ушами: /workspace/final.mp4", "raw_message": {"role": "assistant", "content": "OK"}, "tool_calls": []}
+
+    ctx = types.SimpleNamespace(
+        llm=_FakeLLM(),
+        db=None,
+        settings=Settings(),
+        chat={"title": "Тостер Скрипт (Chat)"},
+        chat_id=-1001000001504,
+        msg_id=12345,
+        sender_name="Owner",
+        sent_media=False,
+    )
+
+    class _FakeExec:
+        async def execute(self, name, args):
+            exec_calls.append((name, args))
+            if name == "python_repl" and "send_video" in str(args):
+                ctx.sent_media = True
+                return "Видео отправлено."
+            if name == "inspect_video":
+                return "[ВИДЕО: /workspace/final.mp4 | 14.2с | звук=да]\nРечь/аудиодорожка: [00:00] Гемини: тест"
+            return "ok"
+
+    out = await run_video_director(_FakeExec(), ctx, {"brief": "Сделай многоголосый дубляж TikTok с Геммой и Гемини", "mode": "dub", "deliver": True})
+    assert "gpt-6.2-sol" in out
+    assert "QA=OK" in out
+    assert "ВИДЕО УЖЕ ОТПРАВЛЕНО" in out
+    assert len(calls_seen) == 4  # step 2 nudged -> step 3 QA+send -> step 4 final report!
+    assert all(c["model"] == "gpt-6.2-sol" and c["effort"] == "medium" for c in calls_seen)
+    # Chat-spam tools MUST NOT be exposed to the subagent
+    assert "chat_update" not in calls_seen[0]["tool_names"]
+    assert "send_message" not in calls_seen[0]["tool_names"]
+    assert "video_director" not in calls_seen[0]["tool_names"]
+    assert "python_repl" in calls_seen[0]["tool_names"] and "inspect_video" in calls_seen[0]["tool_names"]
