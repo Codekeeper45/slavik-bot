@@ -641,14 +641,16 @@ async def test_v117_video_director_subagent_gpt62_sol_routing_and_qa_gate():
         chat_id=-1001000001504,
         msg_id=12345,
         sender_name="Owner",
-        sent_media=False,
+        sent_media_in_turn=False,
+        media_sends_in_turn=0,
     )
 
     class _FakeExec:
         async def execute(self, name, args):
             exec_calls.append((name, args))
             if name == "python_repl" and "send_video" in str(args):
-                ctx.sent_media = True
+                ctx.sent_media_in_turn = True
+                ctx.media_sends_in_turn += 1
                 return "Видео отправлено."
             if name == "inspect_video":
                 return "[ВИДЕО: /workspace/final.mp4 | 14.2с | звук=да]\nРечь/аудиодорожка: [00:00] Гемини: тест"
@@ -665,3 +667,7 @@ async def test_v117_video_director_subagent_gpt62_sol_routing_and_qa_gate():
     assert "send_message" not in calls_seen[0]["tool_names"]
     assert "video_director" not in calls_seen[0]["tool_names"]
     assert "python_repl" in calls_seen[0]["tool_names"] and "inspect_video" in calls_seen[0]["tool_names"]
+    # tg_client must grant video_director a subagent-scale timeout (>= 540s) and hide it when sandbox is disabled
+    tg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    assert '600.0 if item["fn"] == "video_director"' in tg_src
+    assert '_hidden_tools.add("video_director")' in tg_src

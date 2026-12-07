@@ -1395,7 +1395,7 @@ class SlavikUserbot:
     # Expressive / multimodal / creative actions that are valid autonomous interjections on their own.
     CONTEXT_EXPRESSIVE_TOOLS = frozenset({
         "send_sticker", "media_vault", "send_web_image", "generate_art",
-        "send_voice", "python_repl", "telegram_poll", "chat_game",
+        "send_voice", "python_repl", "video_director", "telegram_poll", "chat_game",
     })
 
     _CONTEXT_FACT_GUESS_RE = re.compile(
@@ -1452,7 +1452,7 @@ class SlavikUserbot:
         # Ignore honest negative statements ("не смог добавить", "не вышло удалить", "не нашёл в истории")
         if re.search(r"\bне\s+(?:смог|вышл\w*|получил\w*|удал\w*|добав\w*|залил\w*|сохран\w*|наш[её]л\w*|поставил\w*|сработал\w*)", low):
             return ""
-        art_tools = {"generate_art", "generate_sticker_set", "sticker_pack", "add_to_sticker_pack", "video_to_meme", "python_repl"}
+        art_tools = {"generate_art", "generate_sticker_set", "sticker_pack", "add_to_sticker_pack", "video_to_meme", "python_repl", "video_director"}
         if not (ok_tools & art_tools):
             if re.search(
                 r"(?:залил\w*|добавил\w*|докинул\w*)\s+(?:(?:все|их|нов\w+|эт\w+|стикер\w*)\s+){0,3}в\s+(?:сво[йеё]\s+|общ\w+\s+|официальн\w+\s+)?(?:стикер)?пак\b"
@@ -1467,7 +1467,7 @@ class SlavikUserbot:
         if not (ok_tools & {"reminders", "schedule_followup", "python_repl"}):
             if re.search(r"\b(?:поставил|запланировал|создал)\s+напоминани\w*", low):
                 return "заявлена установка напоминания без вызова reminders"
-        if not (ok_tools & {"python_repl", "send_web_image", "generate_art", "video_to_meme"}):
+        if not (ok_tools & {"python_repl", "video_director", "send_web_image", "generate_art", "video_to_meme"}):
             if re.search(
                 r"\b(?:держи\s+(?:скрипт|файл|генератор|архив|документ)|"
                 r"(?:сейчас|щас|ща)\s+(?:сгенериру\w*|соберу|сдела\w*|напиш\w*)\s+(?:и\s+)?(?:скин\w*|пришл\w*|отправ\w*)\s+(?:файл|скрипт|архив|генератор)|"
@@ -4273,6 +4273,7 @@ class SlavikUserbot:
         _hidden_tools: set[str] = set()
         if not sandbox_allowed:
             _hidden_tools.add("python_repl")
+            _hidden_tools.add("video_director")
         if not _sc_enabled:
             _hidden_tools.add("style_consult")
         turn_tools = (
@@ -4516,7 +4517,7 @@ class SlavikUserbot:
                     if item["parse_err"]:
                         return item["parse_err"], item["parse_err"], 0, False
                     tc_t0 = time.monotonic()
-                    base_to = 420.0 if item["fn"] == "python_repl" else 150.0
+                    base_to = 600.0 if item["fn"] == "video_director" else (420.0 if item["fn"] == "python_repl" else 150.0)
                     rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
                     _tc_to = max(8.0, min(base_to, rem_wall + 12.0))
                     raw_val = ""
@@ -5489,7 +5490,7 @@ class SlavikUserbot:
 
     # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).
     _HEAVY_PROGRESS_TOOLS = frozenset({
-        "python_repl", "web_crawl", "web_map",
+        "python_repl", "video_director", "web_crawl", "web_map",
         "find_chat_references", "video_to_meme", "generate_sticker_set",
         "get_chat_digest", "chat_ant_search", "chat_inspect_image", "web_inspect_image",
     })

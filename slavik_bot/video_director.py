@@ -116,9 +116,10 @@ def _build_director_system_prompt(
         "ЖЕЛЕЗНЫЕ ПРАВИЛА РЕЖИССЁРА:\n"
         "1. ПЛАНИРУЙ ДО РЕНДЕРА: сначала разбери исходник/референс глазами и ушами (`inspect_video`), проверь покрытие слов "
         "(`toster_archive(action='words')`) или бит-дроп (`detect_beats`), распиши точный тайминг сцен и реплик, только потом рендерь.\n"
-        "2. ИДЕАЛЬНЫЙ ЗВУК БЕЗ КАШИ: следи, чтобы реплики НЕ налезали друг на друга, темп речи был естественным, "
-        "в `build_sentence_mashup` ВСЕГДА оставляй воздух (`word_gap=0.10..0.12`, `phrase_pause=0.36..0.42`, `crossfade_ms=45`, `audio_glue=True`), "
-        "в `dub_video` проверяй, что все реплики укладываются в длительность видео и оригинальная дорожка приглушена чисто.\n"
+        "2. ИДЕАЛЬНЫЙ ЗВУК БЕЗ КАШИ: для многоголосого дубляжа ВСЕГДА используй готовый высокоуровневый хелпер `dub_video(src, lines=[...], dst=...)` "
+        "(внутри него точный sample-accurate NumPy PCM микшер `build_multivoice_track`, автоматическое сведение громкости, мягкие фейды и чистые субтитры — "
+        "НЕ пиши ручные FFmpeg `adelay`/`amix` цепочки!). В `build_sentence_mashup` оставляй воздух (`word_gap=0.10..0.12`, `phrase_pause=0.36..0.42`, "
+        "`crossfade_ms=45`, `audio_glue=True`). Следи, чтобы реплики НЕ налезали друг на друга и укладывались в длительность видео.\n"
         "3. ЧИСТАЯ КАРТИНКА: не скрывай оригинальное видео в мешапах, следи за контрастными кириллическими субтитрами, "
         "не обрезай лица и плашки, в эдитах под бит — настоящая динамика (`shake_hit`, `zoom_punch`, `whip_pan`, `rgb_split`, вспышки) в точный `drop_sec`.\n"
         "4. ТЕКСТЫ ПЕСЕН И ТРЕНДЫ: если нужен точный текст припева — найди его сам через `web_search`, НИКОГДА не проси пользователя прислать слова. "
@@ -215,12 +216,19 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     t0 = time.monotonic()
     deadline = t0 + DIRECTOR_WALL_BUDGET_SEC
     tools_used: list[str] = []
-    sent_media_before = bool(getattr(ctx, "sent_media", False))
+    media_sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0)
+    sent_media_before = bool(getattr(ctx, "sent_media_in_turn", False) or getattr(ctx, "sent_media", False))
     qa_checked_after_repl = False
     did_repl = False
     nudged_qa = False
     final_report = ""
     rounds_done = 0
+    sub_pt = sub_cat = sub_ct = sub_rt = 0
+
+    def _delivered_now() -> bool:
+        cur_sends = int(getattr(ctx, "media_sends_in_turn", 0) or 0)
+        cur_flag = bool(getattr(ctx, "sent_media_in_turn", False) or getattr(ctx, "sent_media", False))
+        return (cur_sends > media_sends_before) or (cur_flag and not sent_media_before)
 
     emit_event(
         "video_director_start",
@@ -254,9 +262,13 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         raw_msg = res.get("raw_message") or {"role": "assistant", "content": res.get("content") or ""}
         tcs = res.get("tool_calls") or []
         content = str(res.get("content") or "").strip()
+        sub_pt += int(res.get("prompt_tokens") or 0)
+        sub_cat += int(res.get("cached_tokens") or 0)
+        sub_ct += int(res.get("completion_tokens") or 0)
+        sub_rt += int(res.get("reasoning_tokens") or 0)
 
         if not tcs:
-            delivered_now = bool(getattr(ctx, "sent_media", False)) and not sent_media_before
+            delivered_now = _delivered_now()
             # Enforce one mandatory QA/delivery nudge if the Director built media in REPL but skipped QA/send_video
             if did_repl and not nudged_qa and (not qa_checked_after_repl or (deliver and not delivered_now)):
                 nudged_qa = True
@@ -289,7 +301,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 return tc, f"Инструмент `{tname}` недоступен внутри субагента video_director."
             tools_used.append(tname)
             try:
-                out_str = await executor.execute(tname, targs)
+                tc_budget = min(240.0, max(20.0, deadline - time.monotonic()))
+                out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
+            except asyncio.TimeoutError:
+                out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."
             except Exception as exc:
                 out_str = f"Ошибка инструмента {tname}: {type(exc).__name__}: {str(exc)[:300]}"
             return tc, str(out_str or "")
@@ -323,7 +338,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 "content": clipped,
             })
 
-    delivered_now = bool(getattr(ctx, "sent_media", False)) and not sent_media_before
+    delivered_now = _delivered_now()
     elapsed_sec = round(time.monotonic() - t0, 1)
 
     emit_event(
@@ -337,6 +352,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             "elapsed_sec": elapsed_sec,
             "delivered": delivered_now,
             "qa_checked": qa_checked_after_repl,
+            "pt": sub_pt,
+            "cat": sub_cat,
+            "ct": sub_ct,
+            "rt": sub_rt,
         },
     )
 
