@@ -217,7 +217,8 @@ async def test_4_chat_complete_finish_length_retries_same_model_reasoning_none(t
         await llm.close()
 
 
-def test_5_default_audio_model_and_no_dead_gemini25_stt():
+def test_5_default_audio_model_and_no_dead_gemini20_stt():
     assert Settings().default_audio_model == "gemini-3.8-flash"
     src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "llm.py").read_text(encoding="utf-8")
-    assert '"gemini-2.5-flash"' not in src
+    assert '"gemini-2.0-flash"' not in src
+    assert '"gemini-2.5-flash"' in src

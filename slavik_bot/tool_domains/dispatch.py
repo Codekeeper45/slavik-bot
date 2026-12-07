@@ -1153,6 +1153,9 @@ class ToolDispatchMixin:
                 )
 
             if name == "fish_voice_search":
+                from ..fish_voice import search_toster_cast_voices
+                from .toster_archive import chat_allowed as _ta_chat_allowed
+
                 q_v = str(args.get("query") or "").strip()
                 lang_v = str(args.get("language") or "ru").strip()
                 prov_v = str(args.get("provider") or "").strip().lower()
@@ -1163,17 +1166,29 @@ class ToolDispatchMixin:
                     or "gemini tts" in q_low_v
                     or "резерв" in q_low_v
                 )
+                toster_chat = _ta_chat_allowed(c.settings, int(c.chat_id))
+                all_cast = search_toster_cast_voices("")
+                cast_hits = search_toster_cast_voices(q_v) if (toster_chat or q_v) else []
+                if not toster_chat and len(cast_hits) == len(all_cast) and not any(
+                    k in q_low_v for k in ("тостер", "toster", "нейрошоу", "нейромафи", "мафия", "фандом")
+                ):
+                    cast_hits = []
                 if c.fish and getattr(c.fish, "available", False) and not want_gemini:
                     f_hits = await c.fish.search(query=q_v, language=lang_v, limit=12)
-                    if f_hits:
+                    seen_vids = {h["voice_id"] for h in cast_hits}
+                    merged_hits = list(cast_hits) + [h for h in f_hits if h["voice_id"] not in seen_vids]
+                    if merged_hits:
                         q_toks_v = [t for t in re.findall(r"[a-zа-яё0-9]{3,}", q_v.lower()) if t not in ("голос", "озвучь", "voice", "tts", "на русском")]
                         exact_cnt = 0
                         tagged_lines: list[str] = []
-                        for it in f_hits:
+                        for it in merged_hits[:16]:
                             langs = ",".join(it.get("languages") or []) or "?"
                             desc = f" — {it['description'][:90]}" if it.get("description") else ""
-                            hay_v = f"{it.get('title', '')} {it.get('description', '')}".lower()
-                            if not q_toks_v:
+                            hay_v = f"{it.get('title', '')} {it.get('description', '')} {it.get('character', '')}".lower()
+                            if it.get("fandom") == "tosterscript":
+                                m_tier = "fandom_cast"
+                                exact_cnt += 1
+                            elif not q_toks_v:
                                 m_tier = "catalog"
                             elif all(tk in hay_v for tk in q_toks_v):
                                 m_tier = "exact_match"
@@ -1185,7 +1200,7 @@ class ToolDispatchMixin:
                             tagged_lines.append(
                                 f"• [{m_tier}] voice_id={it['voice_id']} | {it['title']} [{langs}] ({it.get('uses', 0):,} исп.){desc}"
                             )
-                        lines = [f"Каталог голосов Fish Audio ({c.settings.fish_audio_model}) по запросу «{q_v or 'топ RU'}» ({len(f_hits)} шт., точных совпадений: {exact_cnt}):"]
+                        lines = [f"Каталог голосов Fish Audio ({c.settings.fish_audio_model}) по запросу «{q_v or 'топ RU'}» ({len(merged_hits[:16])} шт., точных совпадений: {exact_cnt}):"]
                         if q_toks_v and exact_cnt == 0:
                             lines.append(
                                 f"⚠️ ТОЧНОГО СОВПАДЕНИЯ для «{q_v}» в каталоге Fish Audio НЕТ (ниже только похожие/общие результаты). "
@@ -1193,7 +1208,7 @@ class ToolDispatchMixin:
                                 "Если человек просил «подбери похожий» — можешь выбрать лучший из списка."
                             )
                         lines.extend(tagged_lines)
-                        lines.append("Передай нужный voice_id в send_voice(voice_id=...) или voice_settings(action='select', voice_id=...).")
+                        lines.append("Передай нужный voice_id (или имя персонажа ТостерСкрипт!) в send_voice(voice_id=...) / speakers=[...] или voice_settings(action='select', voice_id=...).")
                         return "\n".join(lines)
                     return (
                         f"В каталоге Fish Audio по запросу «{q_v}» голосов не нашлось (exact_match=0). "
@@ -1223,6 +1238,11 @@ class ToolDispatchMixin:
                     await c.db.update_chat(c.chat_id, voice_override="kk-KZ-DauletNeural")
                     c.chat["voice_override"] = "kk-KZ-DauletNeural"
                     return "Голос чата переключён на Edge TTS (kk-KZ-DauletNeural)."
+                from ..fish_voice import resolve_fish_character_voice
+                if not is_fish_voice_id(vid) and not is_gemini_voice(vid):
+                    res_cast = resolve_fish_character_voice(vid)
+                    if res_cast:
+                        vid = res_cast
                 if is_fish_voice_id(vid):
                     stored = f"{vid} | {v_style}" if v_style else vid
                     await c.db.update_chat(c.chat_id, voice_override=stored)

@@ -576,7 +576,7 @@
               <label class="ax-label" for="pTtsProv">TTS провайдер персоны</label>
               <select id="pTtsProv" class="ax-select" onchange="refreshPersonaVoiceSelect()">
                 <option value="">По умолчанию (глобал)</option>
-                <option value="fish">Fish Audio (s2.1-pro-free)</option>
+                <option value="fish">Fish Audio (s3-pro-free)</option>
                 <option value="gemini">Gemini 3.8 Flash TTS</option>
                 <option value="edge">Edge TTS (резервный)</option>
                 <option value="grok">Grok Voice TTS</option>
@@ -651,7 +651,7 @@
             <div class="ax-field">
               <label class="ax-label" for="setTtsProv">TTS провайдер</label>
               <select id="setTtsProv" class="ax-select" onchange="refreshGlobalVoiceSelect()">
-                <option value="fish">Fish Audio (s2.1-pro-free)</option>
+                <option value="fish">Fish Audio (s3-pro-free)</option>
                 <option value="gemini">Gemini 3.8 Flash TTS</option>
                 <option value="edge">Edge TTS (резервный)</option>
                 <option value="grok">Grok Voice TTS</option>
@@ -899,7 +899,7 @@
 <!-- FISH AUDIO VOICE PICKER MODAL (LIVE SEARCH + MANUAL ID) -->
 <dialog id="fishPickerDialog" class="ax-dialog" closedby="any" aria-labelledby="fishPickerTitle" style="max-width:600px;width:92vw">
   <div class="ax-dialog-body">
-    <h1 id="fishPickerTitle" class="ax-dialog-title">Поиск голоса Fish Audio (s2.1-pro-free)</h1>
+    <h1 id="fishPickerTitle" class="ax-dialog-title">Поиск голоса Fish Audio (s3-pro-free)</h1>
     <p class="ax-surface-desc" style="margin:2px 0 10px">Введи имя персонажа, артиста, диктора или описание тембра — найдём 32-hex ID в живом каталоге</p>
     <div class="ax-row" style="gap:8px;flex-wrap:nowrap">
       <input id="fishModalQ" class="ax-input" style="flex:1" placeholder="Например: Шаман, Жириновский, парень, женский..." onkeydown="if(event.key==='Enter'){event.preventDefault();runFishModalSearch();}">
@@ -1950,7 +1950,7 @@ async function loadAll(notify = false) {
   const gBadge = document.getElementById('geminiTtsBadge');
   if (gBadge) {
     const fTxt = ttsSt.fish_available
-      ? `Fish Audio активен (${ttsSt.fish_model || 's2.1-pro-free'}, поиск голосов по каталогу)`
+      ? `Fish Audio активен (${ttsSt.fish_model || 's3-pro-free'}, поиск голосов по каталогу)`
       : 'Fish Audio: ключ не задан';
     const gTxt = ttsSt.gemini_available
       ? `Gemini TTS резерв: ${ttsSt.gemini_keys} ключей`

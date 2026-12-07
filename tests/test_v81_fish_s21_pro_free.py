@@ -21,7 +21,7 @@ from slavik_bot.web_panel import create_app
 def test_1_fish_defaults_tag_prep_and_budgets():
     s = Settings(fish_audio_api_key="test-key")
     assert s.default_tts_provider == "fish"
-    assert s.fish_audio_model == "s2.1-pro-free"
+    assert s.fish_audio_model == "s3-pro-free"
     assert is_fish_voice_id(s.default_tts_voice)
 
     for p in DEFAULT_PERSONAS:
@@ -188,7 +188,7 @@ async def test_4_web_panel_fish_manual_id_and_live_search_only(tmp_path: Path):
                 'id="fishPickerDialog"',
                 "openFishPicker(",
                 "runFishModalSearch()",
-                "Fish Audio (s2.1-pro-free)",
+                "Fish Audio (s3-pro-free)",
                 "Fish Audio ID (вручную / поиск)…",
             ):
                 assert frag in html, f"Missing v8.1 Fish UI fragment: {frag}"

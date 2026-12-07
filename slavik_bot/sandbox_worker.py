@@ -26,8 +26,10 @@ from typing import Any, Optional
 
 try:
     from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient
+    from .sandbox_audio_mashup import SandboxAudioMashupMixin
 except ImportError:  # standalone container execution: python3 /app/sandbox_worker.py
     from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient  # type: ignore[no-redef]
+    from sandbox_audio_mashup import SandboxAudioMashupMixin  # type: ignore[no-redef]
 
 WORKSPACE = Path("/workspace")
 SKILLS_DIR = Path("/skills")
@@ -122,7 +124,7 @@ def _rpc_call(method: str, **kwargs: Any) -> Any:
                 return msg.get("result")
 
 
-class SlavikSandboxAPI(SandboxVideoHelpersMixin):
+class SlavikSandboxAPI(SandboxAudioMashupMixin):
     """Capability-based SDK pre-loaded inside the persistent IPython REPL."""
 
     @staticmethod
@@ -1608,7 +1610,8 @@ class SlavikSandboxAPI(SandboxVideoHelpersMixin):
             "detect_beats(audio_path, start_sec=0, end_sec=0) -> BPM, точный таймкод главного дропа drop_sec, beats, strong_beats и suggested_cuts!",
             "make_edit_clip(src, dst, duration, motion='zoom_punch'|'shake_hit'|'whip_pan_left'|'whip_pan_right'|'dramatic_push'|'slow_zoom_out'|'pulse_beat', color_grade='yandere_crimson'|'bw_crimson'|'dark_anime'|'cyber_neon'|'warm_vintage', flash_in=True, flash_color='white'|'crimson', rgb_split=True, text='...') — динамичный 30fps клип из фото ИЛИ видео!",
             "build_beat_edit(scenes, audio_path, dst, audio_start=0, voiceover_path='', voiceover_start=0) — сборщик эпичного TikTok/AMV-эдита под бит за 1 вызов!",
-            "build_sentence_mashup(clips, dst, backing_audio_path='', backing_start=0) — музыкальный sentence-mixing мешап («персонаж поёт песню» из нарезки слов с ВИДИМЫМИ переходами между исходными видео + плашкой источника + караоке-строкой)!",
+            "build_sentence_mashup(clips, dst, backing_audio_path='', backing_start=0, word_gap=0.08, phrase_pause=0.30, crossfade_ms=40, audio_glue=True) — плавный музыкальный sentence-mixing мешап с паузами, кроссфейдами, ВИДИМЫМИ переходами и караоке!",
+            "search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst, gap_sec=0.22) / dub_video(src_video, lines, dst, mode='duck'|'replace', burn_subs=True) — поиск голосов Fish Audio s3-pro-free (включая каст персонажей нейрошоу Тостера!) и многоголосая озвучка/дубляж видео!",
             "kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, **args) / kimo_reset() — внешний Rust MCP-видеоредактор Kimo (550+ команд: многослойный таймлайн, кейфреймы, частицы, цветокор, титры, рендер кадра для самопроверки)!",
             "youtube_find_windows(url, query) / toster_archive_query(action='search'|'words'|'sql'|'read'|'videos', ...) — поиск реплик и точных таймкодов отдельных слов @TosterScriptTwo с video_id/start_sec/end_sec",
             "inspect_video(target, question='', start_sec=0, end_sec=0) — нативный просмотр видео в динамике (stealth/tinsel-alpha) + речь (STT)",
@@ -1714,7 +1717,8 @@ def main() -> None:
             "chat_sql", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
             "send_file", "send_video", "download_media", "search_music", "download_audio", "detect_beats",
-            "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
+            "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "search_voices", "build_multivoice_track", "dub_video",
+            "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
             "inspect_video", "youtube_find_windows",
             "generate_art_to_file", "tts_to_file", "toster_archive_query", "probe_media",
             "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",

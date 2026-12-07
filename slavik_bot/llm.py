@@ -1500,7 +1500,7 @@ class LLMClient:
                 aud_m = audio_model or self.settings.default_audio_model
                 txt = (
                     await asyncio.wait_for(
-                        self.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_m),
+                        self.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_m, timestamps=True),
                         timeout=25.0,
                     )
                     or ""
@@ -2029,7 +2029,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
         }
-        vision_models = ("gemini-3-flash-preview", "gemini-3.8-flash", "gemini-2.0-flash")
+        vision_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
         for gm in vision_models:
             for _ in range(min(len(keys), 5)):
                 k_idx = self._stt_key_idx % len(keys)
@@ -2067,7 +2067,9 @@ class LLMClient:
                     continue
         return "", ""
 
-    async def _transcribe_gemini_direct(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+    async def _transcribe_gemini_direct(
+        self, audio_bytes: bytes, mime_type: str = "audio/ogg", *, timestamps: bool = False
+    ) -> str:
         """Native Google GenAI audio transcription fallback over rotating keys (zero 400/422 text-only failures)."""
         keys = list(self.settings.google_genai_api_keys or ())
         if not keys or not audio_bytes:
@@ -2076,16 +2078,22 @@ class LLMClient:
         m_low = (mime_type or "audio/ogg").split(";")[0].strip().lower()
         if not m_low.startswith("audio/"):
             m_low = "audio/ogg"
+        stt_prompt = (
+            "Дословно расшифруй всю речь из аудиодорожки на языке оригинала с таймкодами [MM:SS] "
+            "и пометкой спикеров (если их несколько). Если звучит музыка/песня — кратко укажи её слова/ритм."
+            if timestamps
+            else "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."
+        )
         payload = {
             "contents": [{
                 "parts": [
-                    {"text": "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."},
+                    {"text": stt_prompt},
                     {"inlineData": {"mimeType": m_low, "data": b64}},
                 ]
             }],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1536 if timestamps else 1024},
         }
-        stt_models = ("gemini-3-flash-preview", "gemini-3.8-flash", "gemini-2.0-flash")
+        stt_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
         for gm in stt_models:
             for _ in range(min(len(keys), 5)):
                 k_idx = self._stt_key_idx % len(keys)
@@ -2131,7 +2139,7 @@ class LLMClient:
         return ""
 
     async def transcribe_audio(
-        self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None
+        self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None, *, timestamps: bool = False
     ) -> str:
         if not audio_bytes:
             return ""
@@ -2145,7 +2153,11 @@ class LLMClient:
             or now < float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0)
         )
         if prefer_direct:
-            direct_txt = await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            direct_txt = (
+                await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type, timestamps=True)
+                if timestamps
+                else await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            )
             if direct_txt and not is_stt_refusal(direct_txt):
                 return direct_txt
         if now < float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
@@ -2193,7 +2205,11 @@ class LLMClient:
             else:
                 log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
         if not prefer_direct and has_direct_keys:
-            direct_txt = await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            direct_txt = (
+                await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type, timestamps=True)
+                if timestamps
+                else await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type)
+            )
             if direct_txt and not is_stt_refusal(direct_txt):
                 return direct_txt
         return ""
@@ -2514,9 +2530,30 @@ class LLMClient:
         else:
             vc = vc_raw
 
-        # Smart provider routing: explicit Fish hex ID -> fish; Edge neural ID -> edge;
-        # 2-speaker script or explicit Gemini name -> gemini; otherwise honor prov!
-        if speakers and self.gemini_tts.available:
+        # Resolve verified Fish character names (e.g. 'Гемини', 'Гемма', 'Клод', 'Тостер') directly to hex voice_id
+        from .fish_voice import resolve_fish_character_voice
+        if vc and not is_fish_voice_id(vc) and not is_gemini_voice(vc) and not vc.startswith(("ru-", "kk-", "uk-", "en-")):
+            resolved_vc = resolve_fish_character_voice(vc)
+            if resolved_vc:
+                vc = resolved_vc
+
+        # Check whether multi-speaker `speakers` uses Fish Audio voices (hex IDs or Neuroshow character names)
+        fish_speakers_map: dict[str, str] = {}
+        if speakers and self.settings.fish_audio_api_key:
+            for sp in speakers:
+                if not isinstance(sp, dict):
+                    continue
+                sp_name = str(sp.get("name") or "").strip()
+                sp_v = str(sp.get("voice") or sp.get("voice_id") or "").strip()
+                sp_vid = sp_v if is_fish_voice_id(sp_v) else resolve_fish_character_voice(sp_v or sp_name)
+                if sp_name and sp_vid:
+                    fish_speakers_map[sp_name.lower()] = sp_vid
+
+        # Smart provider routing: Fish multi-speaker OR explicit Fish hex ID -> fish;
+        # Edge neural ID -> edge; Gemini 2-speaker or explicit Gemini name -> gemini; otherwise honor prov!
+        if fish_speakers_map:
+            prov = "fish"
+        elif speakers and self.gemini_tts.available:
             prov = "gemini"
         elif explicit_voice and is_fish_voice_id(vc) and self.settings.fish_audio_api_key:
             prov = "fish"
@@ -2529,43 +2566,113 @@ class LLMClient:
         ext = "mp3"
         tried_gemini = False
 
-        # 1. Primary: Fish Audio S2.1 Pro Free (native 48kHz OGG Opus + S2.1 emotion tags + community voices!)
+        # 1. Primary: Fish Audio S3 Pro Free (native 48kHz OGG Opus + emotion tags + multi-voice + community voices!)
         if prov == "fish" and self.settings.fish_audio_api_key:
-            fish_model = (getattr(self.settings, "fish_audio_model", "") or "s2.1-pro-free").strip()
-            fish_txt, fish_speed = self._prepare_fish_s21_text(raw_txt, style=eff_style, pace=pace)
-            try:
-                body: dict[str, Any] = {
-                    "text": fish_txt,
+            fish_model = (getattr(self.settings, "fish_audio_model", "") or "s3-pro-free").strip()
+
+            async def _call_fish_once(text_seg: str, ref_vid: str, seg_style: str = "") -> tuple[bytes, str]:
+                f_txt, f_spd = self._prepare_fish_s21_text(text_seg, style=seg_style or eff_style, pace=pace)
+                body_f: dict[str, Any] = {
+                    "text": f_txt,
                     "format": "opus",
                     "opus_bitrate": 48000,
                     "latency": "balanced",
                     "normalize": True,
                 }
-                if fish_speed != 1.0:
-                    body["prosody"] = {"speed": fish_speed, "volume": 0}
-                if is_fish_voice_id(vc):
-                    body["reference_id"] = vc
-                r = await self._http.post(
-                    "https://api.fish.audio/v1/tts",
-                    headers={
-                        "Authorization": f"Bearer {self.settings.fish_audio_api_key}",
-                        "Content-Type": "application/json",
-                        "model": fish_model,
-                    },
-                    json=body,
-                    timeout=45.0,
-                )
-                r.raise_for_status()
-                if not r.content or len(r.content) < 64:
-                    raise RuntimeError(f"Fish Audio returned empty/too-short body ({len(r.content or b'')} bytes)")
-                if r.content[:4] == b"OggS":
+                if f_spd != 1.0:
+                    body_f["prosody"] = {"speed": f_spd, "volume": 0}
+                if is_fish_voice_id(ref_vid):
+                    body_f["reference_id"] = ref_vid
+                models_try = [fish_model]
+                if fish_model != "s2.1-pro-free":
+                    models_try.append("s2.1-pro-free")
+                last_exc: Optional[Exception] = None
+                for fm in models_try:
+                    try:
+                        rf = await self._http.post(
+                            "https://api.fish.audio/v1/tts",
+                            headers={
+                                "Authorization": f"Bearer {self.settings.fish_audio_api_key}",
+                                "Content-Type": "application/json",
+                                "model": fm,
+                            },
+                            json=body_f,
+                            timeout=45.0,
+                        )
+                        rf.raise_for_status()
+                        if not rf.content or len(rf.content) < 64:
+                            raise RuntimeError(f"Fish Audio returned empty body ({len(rf.content or b'')} bytes)")
+                        return rf.content, fm
+                    except Exception as ex_f:
+                        last_exc = ex_f
+                assert last_exc is not None
+                raise last_exc
+
+            # 1a. Multi-speaker Fish S3 Pro Free dialogue synthesis (splits "Speaker: text" lines & joins smoothly!)
+            if fish_speakers_map:
+                try:
+                    segs: list[tuple[str, str]] = []
+                    for raw_ln in raw_txt.splitlines():
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        m_sp = re.match(r"^([^:\n]{1,36}):\s*(.+)$", ln)
+                        if m_sp:
+                            sp_k = m_sp.group(1).strip().lower()
+                            vid_l = fish_speakers_map.get(sp_k) or resolve_fish_character_voice(sp_k) or next(iter(fish_speakers_map.values()))
+                            segs.append((vid_l, m_sp.group(2).strip()))
+                        elif segs:
+                            segs[-1] = (segs[-1][0], f"{segs[-1][1]} {ln}")
+                        else:
+                            segs.append((next(iter(fish_speakers_map.values())), ln))
+                    if segs:
+                        used_fm = fish_model
+                        with tempfile.TemporaryDirectory(prefix="fish_multi_") as td_m:
+                            td_mp = Path(td_m)
+                            part_files: list[Path] = []
+                            for si, (svid, stxt) in enumerate(segs[:14]):
+                                audio_b, used_fm = await _call_fish_once(stxt, svid)
+                                pp = td_mp / f"p{si:02d}.ogg"
+                                pp.write_bytes(audio_b)
+                                part_files.append(pp)
+                            out_m = td_mp / "multi.ogg"
+                            if len(part_files) == 1 and part_files[0].read_bytes()[:4] == b"OggS":
+                                ogg_all = part_files[0].read_bytes()
+                            else:
+                                inp_args: list[str] = []
+                                f_parts: list[str] = []
+                                for pi, pf in enumerate(part_files):
+                                    inp_args += ["-i", str(pf)]
+                                    f_parts.append(f"[{pi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,apad=pad_dur=0.20[a{pi}]")
+                                cat_in = "".join(f"[a{pi}]" for pi in range(len(part_files)))
+                                fc_m = ";".join(f_parts) + f";{cat_in}concat=n={len(part_files)}:v=0:a=1,dynaudnorm=f=100:g=5:p=0.90[out]"
+                                cmd_m = [
+                                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                                    *inp_args, "-filter_complex", fc_m, "-map", "[out]",
+                                    "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", str(out_m),
+                                ]
+                                pm = await asyncio.create_subprocess_exec(*cmd_m, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                                await asyncio.wait_for(pm.wait(), timeout=60.0)
+                                ogg_all = out_m.read_bytes() if out_m.is_file() and out_m.stat().st_size > 256 else b""
+                            if ogg_all:
+                                if isinstance(meta_out, dict):
+                                    meta_out.update({"provider": "fish", "model": used_fm, "voice": f"multi({len(fish_speakers_map)})"})
+                                log.info("Fish Audio Multi-Voice TTS OK: model=%s speakers=%d lines=%d bytes=%d", used_fm, len(fish_speakers_map), len(part_files), len(ogg_all))
+                                return ogg_all
+                except Exception as e:
+                    log.warning("Fish Audio Multi-Voice TTS (%s) failed, falling back: %s", fish_model, e)
+
+            # 1b. Single-voice Fish S3 Pro Free
+            try:
+                content_f, used_fm = await _call_fish_once(raw_txt, vc)
+                if content_f[:4] == b"OggS":
                     if isinstance(meta_out, dict):
-                        meta_out.update({"provider": "fish", "model": fish_model, "voice": vc or "default"})
-                    log.info("Fish Audio TTS OK: model=%s voice=%s bytes=%d (native opus)", fish_model, vc or "default", len(r.content))
-                    return r.content
+                        meta_out.update({"provider": "fish", "model": used_fm, "voice": vc or "default"})
+                    log.info("Fish Audio TTS OK: model=%s voice=%s bytes=%d (native opus)", used_fm, vc or "default", len(content_f))
+                    return content_f
                 if isinstance(meta_out, dict):
-                    meta_out.update({"provider": "fish", "model": fish_model, "voice": vc or "default"})
-                raw_audio = r.content
+                    meta_out.update({"provider": "fish", "model": used_fm, "voice": vc or "default"})
+                raw_audio = content_f
                 ext = "ogg"
             except Exception as e:
                 log.warning("Fish Audio TTS (%s) failed, falling back to Gemini/Edge: %s", fish_model, e)
