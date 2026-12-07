@@ -44,7 +44,7 @@ def test_shadow_catalog_170_cases_and_100pct_50_tools_coverage():
 
     meta = catalog_summary()
     assert meta["total_cases"] == 245   # +12 toster_archive exam (v11.3)
-    assert meta["tier_counts"] == {"A": 78, "B": 10, "C": 40, "D": 43, "F": 58, "G": 16}
+    assert meta["tier_counts"] == {"A": 78, "B": 10, "C": 28, "D": 43, "E": 12, "F": 58, "G": 16}
     assert len(meta["tool_groups"]) == len(TOOL_GROUPS) == 11
     for g in meta["tool_groups"]:
         assert g["count"] >= 2, f"Tool group {g['key']} should have >=2 cases, got {g['count']}"
@@ -60,13 +60,15 @@ def test_shadow_catalog_170_cases_and_100pct_50_tools_coverage():
 
     # 100% coverage of all 50 agent tools AND zero unknown tools across the living benchmark catalog!
     all_tools = {t["function"]["name"] for t in TOOL_SCHEMAS}
+    from slavik_bot.tool_domains.toster_archive import TOOL_NAME as _TA   # chat-specific tool (two fandom chats)
+    known_tools = all_tools | {_TA}
     covered: set[str] = set()
     for c in all_cases:
         ch = c.get("checks") or {}
         for item in (ch.get("expected_tools_any") or []) + (ch.get("expected_tools_all") or []) + (ch.get("forbidden_tools") or []):
             for part in str(item).split("|"):
                 tname = part.strip()
-                assert tname in all_tools, f"Unknown tool {tname!r} in case {c['case_id']}"
+                assert tname in known_tools, f"Unknown tool {tname!r} in case {c['case_id']}"
                 covered.add(tname)
     assert all_tools.issubset(covered), f"Uncovered tools: {sorted(all_tools - covered)}"
 
