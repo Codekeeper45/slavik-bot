@@ -45,7 +45,7 @@ def open_nominations(state: dict[str, Any]) -> tuple[bool, str]:
         return False, f"Сначала Растяпа ({kp['name'] if kp else 'игрок'}) обязан публично выбрать живого игрока!"
     state["nominations_open"] = True
     state.setdefault("public_log", []).append(f"⚖️ День {state['day_num']}: номинации открыты!")
-    return True, "Номинации открыты! Можно выдвигать кандидатов (`выдвигаю @имя` или `/слигра номинация <номер>`)."
+    return True, "Номинации открыты! Можно выдвигать кандидатов (`выдвигаю Имя` или `/слигра номинация номер`)."
 
 
 def record_juggler_guesses(state: dict[str, Any], juggler_uid: int, raw_text: str) -> dict[str, Any]:

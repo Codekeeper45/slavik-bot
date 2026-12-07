@@ -1714,11 +1714,40 @@ class ToolDispatchMixin:
                 else:
                     target_cid = int(c.chat_id)
                     uid_a, uname_a, uun_a = c.sender_id, c.sender_name, c.sender_username
-                    if args.get("user"):
+                    user_q = str(args.get("user") or "").strip()
+                    if not user_q and act in ("award", "award_points", "score", "points", "give_points", "assist", "set_status") and args.get("target"):
+                        user_q = str(args.get("target") or "").strip()
+                    if user_q:
+                        resolved_ok = False
                         try:
-                            uid_a, uname_a, uun_a = await self._resolve_user(str(args["user"]))
+                            uid_a, uname_a, uun_a = await self._resolve_user(user_q)
+                            resolved_ok = bool(uid_a)
                         except Exception:
-                            uname_a = str(args["user"])
+                            uname_a = user_q
+                        if not resolved_ok:
+                            # Fallback: match against active game's registered players (supports Russian declensions like "Алисе"/"Толе")
+                            try:
+                                g_act = await c.games.get_active(target_cid)
+                                pls_g = ((g_act or {}).get("state") or {}).get("players") or []
+                                q_l = user_q.lstrip("@").lower()
+                                q_tok = q_l.split()[0] if q_l else ""
+                                q_stem = q_tok[:4] if len(q_tok) >= 4 else q_tok[:3]
+                                for pl_g in pls_g:
+                                    if not isinstance(pl_g, dict):
+                                        continue
+                                    pn_l = str(pl_g.get("name") or "").strip().lower()
+                                    pu_l = str(pl_g.get("username") or "").strip().lstrip("@").lower()
+                                    p_first = pn_l.split()[0] if pn_l else ""
+                                    if (
+                                        (q_l and (q_l == pn_l or q_l == pu_l or q_l in pn_l))
+                                        or (q_stem and len(q_stem) >= 3 and p_first.startswith(q_stem))
+                                    ):
+                                        uid_a = int(pl_g.get("uid") or 0) or uid_a
+                                        uname_a = str(pl_g.get("name") or uname_a)
+                                        uun_a = str(pl_g.get("username") or "")
+                                        break
+                            except Exception:
+                                pass
                 res = await c.games.advance_action(
                     target_cid,
                     act,

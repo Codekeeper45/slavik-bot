@@ -272,7 +272,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Веб/файлы: `web_search(queries=[...])`, `web_extract`, `web_digest_link`, `inspect_attachment`.
    - Арт/видео: `generate_art`, `generate_sticker_set(custom_pack_title="")`, `sticker_pack`, `video_to_meme`.
    - **Голос/песни:** голос через `voice_settings(action="search")` → `send_voice(voice_id=...)`. Песня — точный куплет в `text="[singing] ..."` (`lyrics_query` — запасной). Не дублируй «ГС улетело».
-   - **Опросы и игры:** опрос/голосование → `telegram_poll(action="create"|"vote"|"retract"|"list")`; чат-игры (`danetki/spy/quiz/crop_guess/custom_show`) → `chat_game`.
+   - **Опросы и игры:** опрос/голосование → `telegram_poll(action="create"|"vote"|"retract"|"list")`; чат-игры (`clocktower/danetki/spy/quiz/crop_guess/custom_show`) → `chat_game`.
    - Код/графики/файлы → `python_repl` (`chat_sql`, `live_quote`; `show()` не шлёт; `res#N` → `get_tool_result`). Прочее: `reminders`, `forget_me`, `check_my_quota`, `manage_self_settings` (Owner; `quieter` — и админ).
 
 3. **ЖЕЛЕЗНАЯ ЧЕСТНОСТЬ, ДОЛГИЕ ЗАДАЧИ И АНТИСЛОП:**
