@@ -197,6 +197,11 @@ def create_nomination(
     state.setdefault("public_log", []).append(
         f"⚖️ {nom_p['name']} номинирует #{tgt_p['seat']} {tgt_p['name']} (нужно ≥{needed} голосов для плахи)."
     )
+    witch_note = (
+        f"🧙 **Проклятие Ведьмы!** #{nom_p['seat']} {nom_p['name']} упал замертво прямо в момент выдвижения номинации!\n"
+        if witch_killed
+        else ""
+    )
     return {
         "ok": True,
         "vote": vote_obj,
@@ -204,7 +209,7 @@ def create_nomination(
         "witch_hooks": witch_hooks,
         "poll_question": f"⚖️ Казнить #{tgt_p['seat']} {tgt_p['name']}? (выдвинул {nom_p['name']}, нужно ≥{needed} гол.)",
         "poll_options": [VOTE_OPT_YES, VOTE_OPT_NO],
-        "msg": f"Номинация на #{tgt_p['seat']} {tgt_p['name']} открыта (нужно ≥{needed} голосов).",
+        "msg": f"{witch_note}Номинация на #{tgt_p['seat']} {tgt_p['name']} открыта (нужно ≥{needed} голосов).",
     }
 
 

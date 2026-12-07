@@ -1582,6 +1582,8 @@ class ChatGameManager:
                             elif st_f.get("phase") in ("first_night", "other_night"):
                                 self._schedule_night_timer(g_cid)
                             return {"reply": res_n.get("reply_dm") or "Принято!"}
+                        if res_n.get("rule_reject") and res_n.get("message"):
+                            return {"handled": True, "reply": str(res_n["message"])}
             return None
 
         # ---- GROUP CHAT FAST MECHANICAL COMMANDS ----
@@ -1667,7 +1669,10 @@ class ChatGameManager:
             m_sv = re.match(r"^(?:голос|голосую(?:\s+за)?)\s+(.+)$", raw, re.I)
             if m_sv:
                 res_sv = await self.advance_action(chat_id, "vote", user_id=sender_id, user_name=sender_name, target=m_sv.group(1).strip())
-                return {"reply": f"Голос принят за {res_sv['voted_for']} ({res_sv['tally']})." if res_sv.get("ok") else res_sv.get("message")}
+                if res_sv.get("ok"):
+                    t_str = ", ".join(f"{k}: {v}" for k, v in (res_sv.get("tally") or {}).items())
+                    return {"reply": f"Голос принят за **{res_sv['voted_for']}** ({t_str})."}
+                return {"reply": res_sv.get("message")}
             m_sg = re.match(r"^(?:локация|шпион)\s*[:\-]\s*(.+)$", raw, re.I)
             if m_sg and int(sender_id) in [int(u) for u in (st.get("spy_uids") or [])]:
                 res_sg = await self.advance_action(chat_id, "spy_guess", user_id=sender_id, user_name=sender_name, target=m_sg.group(1).strip())
@@ -1816,9 +1821,13 @@ class ChatGameManager:
             pl = dos["player"]
             extra_lines = []
             if dos.get("pending_night_step"):
+                alive_seats = ", ".join(
+                    f"#{p['seat']} {p['name']}" for p in (st.get("players") or []) if p.get("alive")
+                )
                 extra_lines.append(
+                    f"• Живые за столом сейчас: {alive_seats or '—'}\n"
                     f"• СЕЙЧАС ЖДЁМ ЕГО НОЧНОЙ ВЫБОР: {json.dumps(dos['pending_night_step'], ensure_ascii=False)} — "
-                    f"если игрок выразил выбор живыми словами, зафиксируй через chat_game(action='action', move='night_choice', data={{'chat_id':{g_cid},'choice':'...'}})."
+                    f"если игрок выразил выбор живыми словами, зафиксируй через chat_game(action='action', move='night_choice', data={{'chat_id':{g_cid},'choice':'...'}}). НЕ выбирай другого игрока вместо него!"
                 )
             grim_block = ""
             if dos.get("day_consultation_guide"):
@@ -1851,6 +1860,7 @@ class ChatGameManager:
                 return (
                     f"### ТЫ — ВЕДУЩИЙ «ШПИОНА» В ЛС С ИГРОКОМ (партия #{gid}, чат {g_cid})\n"
                     f"• Этот участник — **ШПИОН**. НЕ раскрывай ему настоящую локацию! Можешь подбадривать и объяснять правила.\n"
+                    f"• Чтобы угадать локацию в чате, шпион пишет: `локация: название` или `шпион: название`.\n"
                     f"• Возможные локации стола: {', '.join(st.get('candidate_locations') or [])}"
                 )
             return (
