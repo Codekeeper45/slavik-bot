@@ -231,6 +231,7 @@ class AssociationEngine:
         sender_id: int = 0,
         already_shown_ids: Optional[set[int]] = None,
         already_shown_self_slugs: Optional[set[str]] = None,
+        include_self_lore: bool = True,
         toster_archive_path: str = "",
         max_items: int = 4,
         max_chars: int = 620,
@@ -396,7 +397,16 @@ class AssociationEngine:
 
             # --- Source 2: Relationship episodes overlapping focus (plus subtle speaker flashback) ---
             try:
-                cutoff = await memory_engine.get_erasure_cutoff(cid, int(sender_id or 0)) if int(sender_id or 0) > 0 else None
+                cutoffs_by_uid: dict[int, float] = {}
+                try:
+                    cur_cf = await memory_engine.ro_conn.execute(
+                        "SELECT user_id, MAX(cutoff_ts) AS mc FROM memory_erasure_fences WHERE chat_id IN (0, ?) GROUP BY user_id",
+                        (cid,),
+                    )
+                    for cr in await cur_cf.fetchall():
+                        cutoffs_by_uid[int(cr["user_id"])] = float(cr["mc"] or 0.0)
+                except Exception:
+                    pass
                 cur_ep = await memory_engine.ro_conn.execute(
                     """SELECT id, user_id, kind, summary, msg_id, salience, created_at
                        FROM relationship_events
@@ -410,9 +420,11 @@ class AssociationEngine:
                     k = f"rel:{ep_id}"
                     if k in cooldowns:
                         continue
-                    is_cur_sp = int(sender_id or 0) > 0 and int(ep["user_id"]) == int(sender_id or 0)
-                    if is_cur_sp and cutoff is not None and float(ep["created_at"] or 0.0) <= cutoff:
+                    ep_uid = int(ep["user_id"] or 0)
+                    ep_cut = cutoffs_by_uid.get(ep_uid)
+                    if ep_cut is not None and float(ep["created_at"] or 0.0) <= ep_cut:
                         continue
+                    is_cur_sp = int(sender_id or 0) > 0 and ep_uid == int(sender_id or 0)
                     ep_txt = _norm(str(ep["summary"] or ""))
                     ep_terms = set(extract_focus_terms(ep_txt, max_terms=16))
                     sc = 0.0
@@ -436,8 +448,8 @@ class AssociationEngine:
             except Exception as e:
                 log.debug("Association relationship scan skipped: %s", e)
 
-        # --- Source 3: Secondary associative self_* lore (strictly respecting cooldown & already_shown) ---
-        if db is not None and hasattr(db, "search_lore"):
+        # --- Source 3: Secondary associative self_* lore (only for Slavik persona; strictly respecting cooldown) ---
+        if include_self_lore and db is not None and hasattr(db, "search_lore"):
             try:
                 skip_slugs = shown_slugs | self.get_cooldown_self_slugs(cid, now=cur_ts)
                 focus_q = " ".join(focus_terms[:10])

@@ -79,7 +79,6 @@ def is_bot_generated_message(msg: Any, bot_id: int = 0) -> bool:
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
 PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-8000;
@@ -755,6 +754,39 @@ def _serialize_steps_json(steps: Sequence[dict[str, Any]], max_chars: int = 2400
     return json.dumps(comp[:2], ensure_ascii=False, default=str)[:max_chars]
 
 
+class _RollbackSafeWriteLock:
+    """Async write lock that guarantees rollback of uncommitted SQLite transactions on any exception/cancel."""
+
+    def __init__(self, db: "Database"):
+        self._db = db
+        self._lock = asyncio.Lock()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        return await self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    async def __aenter__(self) -> "_RollbackSafeWriteLock":
+        await self._lock.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is not None:
+                c = self._db.conn
+                if c is not None and getattr(c, "in_transaction", False):
+                    try:
+                        await c.rollback()
+                    except Exception:
+                        pass
+        finally:
+            self._lock.release()
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -762,7 +794,7 @@ class Database:
         self._ro_conn: Optional[aiosqlite.Connection] = None
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
-        self._write_lock = asyncio.Lock()
+        self._write_lock = _RollbackSafeWriteLock(self)
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
@@ -775,22 +807,23 @@ class Database:
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = await aiosqlite.connect(self.path)
+        self.conn = await aiosqlite.connect(self.path, timeout=30.0)
         self.conn.row_factory = aiosqlite.Row
         # SQLite's built-in lower() is ASCII-only; override with full Unicode lower() for Cyrillic queries.
         await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
-        await self.conn.execute("PRAGMA busy_timeout = 10000")
+        await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self.conn.executescript(SCHEMA_SQL)
+        await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
         await self._sync_vec_fts_rowids()
         await self.conn.commit()
         if str(self.path) != ":memory:" and self.path.exists():
             try:
-                ro = await aiosqlite.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+                ro = await aiosqlite.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
                 ro.row_factory = aiosqlite.Row
                 await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
                 await ro.execute("PRAGMA query_only = ON")
-                await ro.execute("PRAGMA busy_timeout = 5000")
+                await ro.execute("PRAGMA busy_timeout = 15000")
                 await ro.execute("PRAGMA temp_store = MEMORY")
                 await ro.execute("PRAGMA cache_size = -8000")
                 self._ro_conn = ro
@@ -1032,7 +1065,7 @@ class Database:
                         """,
                         (chat_id, chat_id, max_keep),
                     )
-            if commit and not pruned_mids:
+            if commit:
                 await self.conn.commit()
         if pruned_mids:
             async with self._vec_lock:
@@ -1044,8 +1077,7 @@ class Database:
                             f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph})",
                             [int(chat_id), *chunk],
                         )
-                    if commit:
-                        await self.conn.commit()
+                    await self.conn.commit()
 
     async def save_messages_batch(
         self,
@@ -2733,6 +2765,17 @@ class Database:
         async with self._write_lock:
             await self.conn.execute("UPDATE agenda_items SET status = ? WHERE id = ?", (status, item_id))
             await self.conn.commit()
+
+    async def recover_stuck_sending_agenda(self, older_than_sec: float = 300.0) -> int:
+        """Reset agenda items left in `status='sending'` after an unclean crash back to `pending`."""
+        cutoff = time.time() - max(60.0, float(older_than_sec))
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE agenda_items SET status = 'pending' WHERE status = 'sending' AND ping_at <= ?",
+                (cutoff,),
+            )
+            await self.conn.commit()
+            return int(cur.rowcount or 0)
 
     async def reschedule_agenda(self, item_id: int, ping_at: float) -> None:
         async with self._write_lock:

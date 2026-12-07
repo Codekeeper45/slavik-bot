@@ -45,7 +45,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         sup_sql = "" if include_suppressed else "AND suppressed_by_admin = 0"
 
         if ref > 0:
-            cur_ref = await eng.conn.execute(
+            cur_ref = await eng.ro_conn.execute(
                 """SELECT 1 FROM memory_items
                    WHERE id = ? AND scope_chat_id IN (0, ?) AND status NOT IN ('erased', 'quarantined')
                    LIMIT 1""",
@@ -61,7 +61,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                     break
                 ph = ",".join("?" for _ in frontier)
                 vals = list(frontier)
-                cur = await eng.conn.execute(
+                cur = await eng.ro_conn.execute(
                     f"""SELECT * FROM memory_edges
                         WHERE chat_id = ? AND active = 1 {sup_sql}
                           AND (src_version IN ({ph}) OR dst_version IN ({ph}))
@@ -81,7 +81,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             others = sorted(nid for nid in visited if nid != int(ref))
             node_ids = [int(ref)] + others[:44]
         else:
-            cur = await eng.conn.execute(
+            cur = await eng.ro_conn.execute(
                 f"SELECT * FROM memory_edges WHERE chat_id = ? AND active = 1 {sup_sql} ORDER BY id DESC LIMIT 60",
                 (cid,),
             )
@@ -96,7 +96,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         allowed_node_ids: set[int] = set()
         if node_ids:
             ph = ",".join("?" for _ in node_ids)
-            cur_n = await eng.conn.execute(
+            cur_n = await eng.ro_conn.execute(
                 f"""SELECT id, family, kind, status, statement, subject_user_id, pinned
                     FROM memory_items
                     WHERE id IN ({ph})
@@ -129,7 +129,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         direction = str(req.direction or "directed").strip().lower()
         if direction not in ("directed", "symmetric"):
             raise HTTPException(status_code=400, detail=f"Некорректный direction: {direction}")
-        cur_chk = await eng.conn.execute(
+        cur_chk = await eng.ro_conn.execute(
             """SELECT id FROM memory_items
                WHERE id IN (?, ?)
                  AND scope_chat_id IN (0, ?)

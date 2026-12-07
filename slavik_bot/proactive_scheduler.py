@@ -1,0 +1,479 @@
+"""Proactive agenda runner, Memory/Life Phase-5 initiative & idle-gated daily sleep/dream scheduler.
+
+Extracted cleanly from `tg_client.py` to preserve modularity and Constitution monolith budgets while
+keeping 100% behavioral parity via thin delegate methods on `SlavikTelegramBot`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError
+
+from .time_parser import TZ_LOCAL, compute_next_recurrence
+from .memory_engine.dream import run_chat_dream
+from .persona import DEFAULT_PERSONAS, SLAVIK_SELF_CORE, build_static_system_prompt
+from .memory import format_history_lines
+from .telemetry import emit_event
+from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
+
+log = logging.getLogger("slavik.proactive")
+
+TZ_LOCAL = timezone(timedelta(hours=5))
+AGENDA_STALE_SEC = 18 * 3600.0
+PROACTIVE_MIN_GAP_SEC = 4 * 3600.0
+_ECHO_PREFIX_RE = re.compile(r"^\s*\[?\s*(?:славик|slavik|ассистент|бот)\s*\]?\s*:\s*", re.I)
+
+
+def _in_active_hours(active_hours: str) -> bool:
+    s = (active_hours or "").strip()
+    if not s or "-" not in s:
+        return True
+    try:
+        a, b = s.split("-", 1)
+        h1, m1 = [int(x) for x in a.strip().split(":")]
+        h2, m2 = [int(x) for x in b.strip().split(":")]
+        now = datetime.now(TZ_LOCAL)
+        cur = now.hour * 60 + now.minute
+        s1, s2 = h1 * 60 + m1, h2 * 60 + m2
+        return (s1 <= cur <= s2) if s1 <= s2 else (cur >= s1 or cur <= s2)
+    except Exception:
+        return True
+
+
+async def run_idle_sleep_scheduler(bot: Any) -> None:
+    """v9.6 Idle-Gated Daily Sleep Cycle: runs System-2 consolidation and nightly Dream ONLY when no
+    live turns have been active for >=90s, eliminating live-turn SQLite/CliProxy contention."""
+    while True:
+        try:
+            await asyncio.sleep(45.0)
+            if bot._active_turns_count > 0:
+                continue
+            if (time.monotonic() - bot._last_turn_activity_ts) < 90.0:
+                continue
+            _last_st_ts = getattr(bot, "_last_sticker_sync_ts", None)
+            if bot.client and bot.authorized and (_last_st_ts is None or (time.monotonic() - float(_last_st_ts)) > 21600.0):
+                bot._last_sticker_sync_ts = time.monotonic()
+                try:
+                    await bot.sync_account_stickers(describe_with_vision=True)
+                except Exception as st_e:
+                    log.debug("Idle sync_account_stickers skipped: %s", st_e)
+            today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+            candidates = [0] + sorted(bot._pending_sleep_chats)
+            for _sc in candidates:
+                if bot._active_turns_count > 0:
+                    break
+                if bot._sleep_days_mem.get(_sc) == today_s:
+                    bot._pending_sleep_chats.discard(_sc)
+                    continue
+                _db_key = f"sleep_done_{_sc}"
+                _persisted = await bot.db.get_setting(_db_key, "")
+                if _persisted == today_s:
+                    bot._sleep_days_mem[_sc] = today_s
+                    bot._pending_sleep_chats.discard(_sc)
+                    continue
+                try:
+                    await bot.memory.consolidate_experiences(_sc)
+                    if _sc != 0:
+                        await bot.memory_engine.consolidate_chat_system2(_sc)
+                    else:
+                        await bot.memory_engine.recompute_chat_federation(
+                            bot_self_id=int(getattr(bot.me, "id", 0) or 0)
+                        )
+                    await bot.db.set_setting(_db_key, today_s)
+                    bot._sleep_days_mem[_sc] = today_s
+                    bot._pending_sleep_chats.discard(_sc)
+                except Exception as se:
+                    log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
+            # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
+            try:
+                all_chats = await bot.db.list_chats()
+                for ch_d in all_chats:
+                    if bot._active_turns_count > 0:
+                        break
+                    cid_d = int(ch_d["chat_id"])
+                    if not int(ch_d.get("enabled") or 0) or not int(ch_d.get("dream_enabled") or 0):
+                        continue
+                    if await bot.db.get_setting(f"dream_done_{cid_d}", "") == today_s:
+                        continue
+                    try:
+                        d_res = await run_chat_dream(bot.db, bot.memory_engine, bot.llm, cid_d)
+                        if d_res.get("ok") and not d_res.get("skipped"):
+                            log.info(
+                                "Nightly dream completed chat=%s cost=$%.5f applied=%s",
+                                cid_d, float(d_res.get("cost_usd") or 0.0), d_res.get("applied"),
+                            )
+                    except Exception as de:
+                        log.warning("Nightly dream failed chat=%s: %s", cid_d, de)
+            except Exception as d_loop_e:
+                log.debug("Nightly dream scan skipped: %s", d_loop_e)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.debug("Idle sleep scheduler error: %s", e)
+
+
+async def run_proactive_agenda_turn(
+    bot: Any,
+    chat: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    is_explicit: bool,
+) -> tuple[str, bool]:
+    """Run a full Slavik-voiced, memory-aware, tool-capable turn for reminders & proactive initiatives."""
+    cid = int(chat["chat_id"])
+    tid = int(item.get("thread_id") or 0)
+    about = str(item.get("about") or "").strip()
+    target = str(item.get("target_user") or "чат").strip()
+    is_dm = cid > 0
+    mdl = chat.get("model_override") or await bot.db.get_setting("chat_model", bot.settings.default_chat_model)
+    persona = await bot.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
+    allow_stickers = bool(chat.get("allow_stickers", 1))
+    stickers = await bot.db.list_stickers(approved_only=True) if allow_stickers else []
+    recent = await bot.db.get_recent_messages(cid, limit=18, thread_id=(tid or None))
+    summary_row = await bot.db.get_summary(cid)
+    dl = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
+    dl_hint = bot.living.format_daily_life_hint(dl) if (dl and (dl.get("blocks") or dl.get("topics"))) else ""
+    s1_dyn = ""
+    stable_world = ""
+    if getattr(bot, "memory_engine", None) is not None:
+        try:
+            s1 = await bot.memory_engine.recall_system1(
+                chat_id=cid,
+                query=about or target,
+                sender_id=0,
+                thread_id=tid,
+                owner_id=int(bot.settings.owner_id or 0),
+            )
+            s1_dyn = s1.rendered_dynamic_block or ""
+            stable_world = s1.stable_world_block or ""
+        except Exception:
+            pass
+    if str(persona.get("id") or "slavik") == "slavik":
+        stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
+    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
+    hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(bot.settings.owner_id or 0))
+    ctx_parts: list[str] = []
+    if stable_world.strip():
+        ctx_parts.append(stable_world.strip())
+    if summary_row.get("rolling_summary"):
+        ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
+    if s1_dyn.strip():
+        ctx_parts.append(s1_dyn.strip()[:1400])
+    if dl_hint.strip():
+        ctx_parts.append("### ТВОЙ НАСТРОЙ ДНЯ\n" + dl_hint.strip()[:600])
+    if hist_lines:
+        ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА\n" + "\n".join(hist_lines[-14:]))
+    if is_explicit:
+        task_note = (
+            f"Наступило время запланированного напоминания для {target}: «{about}». "
+            "Напиши живое, понятное и естественное сообщение в своём голосе Славика (можно при желании "
+            "подкрепить метким стикером или мемом, если к месту)."
+        )
+    else:
+        task_note = (
+            f"Ты сам решил проявить живую инициативу в чате (повод для {target}: «{about}»). "
+            "Выйди естественно, как свой участник чата — без ассистентских приветствий, без «кстати, хочу напомнить». "
+            "Можешь вспомнить историю, подкинуть тему/байку/острую шутку, кинуть стикер (`send_sticker`) или мем (`media_vault`), "
+            "либо вбросить дерзкий опрос (`telegram_poll`). Если видишь, что в чате сейчас это не в кассу — ответь `[SILENT]`."
+        )
+    ctx_parts.append(f"### ЗАДАЧА ВЫХОДА\n{task_note}")
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": static_sys},
+        {"role": "user", "content": "\n\n".join(ctx_parts)},
+    ]
+    # Safe proactive tool subset strictly respecting chat permissions
+    allowed_tool_names: set[str] = {"chat_search", "recall", "memory_open", "web_search", "chat_sql", "chat_analytics", "telegram_poll"}
+    if allow_stickers:
+        allowed_tool_names.update({"send_sticker", "media_vault"})
+    if not is_explicit and bool(chat.get("allow_art", 1)):
+        allowed_tool_names.add("generate_art")
+    if bool(chat.get("allow_sandbox", 1)) and not bool(chat.get("sandbox_owner_only", 0)):
+        allowed_tool_names.add("python_repl")
+    proactive_tools = [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in allowed_tool_names]
+
+    turn_id = f"ag_{uuid.uuid4().hex[:8]}"
+    tctx = ToolContext(
+        client=bot.client,
+        db=bot.db,
+        llm=bot.llm,
+        memory=bot.memory,
+        quotas=bot.quotas,
+        sender=bot.sender,
+        art=bot.art,
+        fish=bot.fish,
+        sandbox=bot.sandbox,
+        settings=bot.settings,
+        chat=chat,
+        chat_id=cid,
+        msg_id=int(tid or 0),
+        sender_id=0,
+        sender_name=target,
+        sender_username="",
+        is_dm=is_dm,
+        media_gate=bot.media_gate,
+        vec_mem=bot.vec_mem,
+        memory_engine=bot.memory_engine,
+        ref_engine=bot.ref_engine,
+        games=bot.games,
+        skills_forge=bot.skills_forge,
+        sticker_pack=bot.sticker_pack,
+        stream_moments=getattr(bot, "stream_moments", None),
+        owner_alert_fn=bot._send_owner_alert,
+        on_write_forbidden=lambda exc: bot._handle_chat_access_error(cid, str(chat.get("title") or cid), exc),
+        thread_id=tid,
+        reply_to_id=None,
+        trigger_text=about,
+        persona=persona,
+        turn_id=turn_id,
+        trigger_kind="proactive",
+        is_owner_verified=False,
+    )
+    executor = ToolExecutor(tctx)
+    final_txt = ""
+    t_start = time.monotonic()
+    try:
+        for step_p in range(4):
+            last_p = (step_p == 3) or ((time.monotonic() - t_start) > 35.0)
+            res = await asyncio.wait_for(
+                bot.llm.chat_complete(
+                    messages,
+                    model=mdl,
+                    tools=(None if last_p else proactive_tools),
+                    tool_choice="auto",
+                    temperature=float(persona.get("temperature") or 0.9),
+                    reasoning_effort="none",
+                    max_tokens=900,
+                    session_key=f"agenda_{cid}",
+                    allow_empty=bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn),
+                ),
+                timeout=25.0,
+            )
+            tcalls = res.get("tool_calls") or []
+            if not tcalls or last_p:
+                final_txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip())
+                break
+            messages.append(res.get("raw_message") or {"role": "assistant", "content": res.get("content") or "", "tool_calls": tcalls})
+            for tc in tcalls[:3]:
+                fn = (tc.get("function") or {}).get("name", "")
+                raw_a = (tc.get("function") or {}).get("arguments", "{}")
+                try:
+                    p_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
+                    if not isinstance(p_args, dict):
+                        p_args = {}
+                except Exception:
+                    p_args = {}
+                if fn not in allowed_tool_names:
+                    out_p = f"Инструмент {fn} недоступен в проактивном выходе."
+                else:
+                    try:
+                        out_p, _, _ = await asyncio.wait_for(executor.execute_detailed(fn, p_args), timeout=20.0)
+                    except Exception as te_p:
+                        out_p = f"Ошибка {fn}: {str(te_p)[:140]}"
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out_p)[:2000]})
+    finally:
+        # CRITICAL: Seal any TurnAlbum created by background `generate_art` so images actually deliver!
+        if tctx.turn_album is not None:
+            bot._spawn_bg(tctx.turn_album.seal())
+    if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_txt or "", flags=re.I):
+        final_txt = ""
+    sent_via_tools = bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn or tctx.sent_voice_in_turn or tctx.turn_album is not None)
+    return bot._clean_final_text(final_txt), sent_via_tools
+
+
+async def run_agenda_ticker(bot: Any) -> None:
+    """Periodic reminder delivery + Phase 5 Memory/Life initiative (strictly respecting chat permissions)."""
+    recovered_once = False
+    while True:
+        try:
+            await asyncio.sleep(60)
+            if not bot.client or not bot.authorized:
+                continue
+            # Recover any agenda items orphaned in `status='sending'` by an unclean crash/restart
+            if not recovered_once and hasattr(bot.db, "recover_stuck_sending_agenda"):
+                recovered_once = True
+                try:
+                    rec_cnt = await bot.db.recover_stuck_sending_agenda(older_than_sec=300.0)
+                    if rec_cnt:
+                        log.info("Recovered %d agenda item(s) stuck in 'sending'", rec_cnt)
+                except Exception:
+                    pass
+            # One-time idempotent backfill of relationship_events from existing vivid chat events/memes
+            if getattr(bot, "memory_engine", None) is not None and not getattr(bot, "_rel_backfill_checked", False):
+                bot._rel_backfill_checked = True
+                try:
+                    if await bot.db.get_setting("rel_events_backfilled_v1", "") != "1":
+                        bf_res = await bot.memory_engine.backfill_relationship_events(max_per_chat=80)
+                        await bot.db.set_setting("rel_events_backfilled_v1", "1")
+                        log.info("Relationship events backfill completed: %s", bf_res)
+                except Exception as _bfe:
+                    log.debug("Relationship events backfill skipped: %s", _bfe)
+            _, hour, _ = bot.living._today_local()
+            now = time.time()
+            due = await bot.db.list_due_agenda(now, limit=8)
+            for item in due:
+                iid = int(item["id"])
+                cid = int(item["chat_id"])
+                is_explicit = int(item.get("created_by") or 0) > 0
+                rec = str(item.get("recurrence") or "").strip()
+                tid = int(item.get("thread_id") or 0)
+                chat = await bot.db.get_chat(cid)
+                if not chat or not chat.get("enabled"):
+                    await bot.db.mark_agenda_status(iid, "skipped")
+                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+                    continue
+                if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid):
+                    await bot.db.reschedule_agenda(iid, now + 30 * 60)
+                    continue
+                if not is_explicit and (not chat.get("allow_proactive", 0) or bool(chat.get("strict_hard_limits"))):
+                    await bot.db.mark_agenda_status(iid, "skipped")
+                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+                    continue
+                if not is_explicit and 1 <= hour < 9:
+                    await bot.db.reschedule_agenda(iid, now + max(30, (9 - hour) * 60) * 60)
+                    continue
+                if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
+                    nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+                    if nxt:
+                        await bot.db.reschedule_agenda(iid, nxt)
+                    else:
+                        await bot.db.mark_agenda_status(iid, "expired")
+                        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+                    continue
+                if not is_explicit and (
+                    not _in_active_hours(chat.get("active_hours", ""))
+                    or (now - bot._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC)
+                ):
+                    await bot.db.reschedule_agenda(iid, now + 30 * 60)
+                    continue
+                await bot.db.mark_agenda_status(iid, "sending")
+                try:
+                    txt, sent_via_tools = await bot._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
+                    if not txt and not sent_via_tools and is_explicit:
+                        txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
+                    if txt:
+                        sent = await bot.sender.send_burst(
+                            bot.client, cid, txt,
+                            reply_to=(tid if tid > 0 else None),
+                            burst_enabled=False,
+                            human_typos=bool(chat.get("human_typos", 0)),
+                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                        )
+                        if sent:
+                            await bot._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
+                    if not is_explicit and (txt or sent_via_tools):
+                        bot._last_proactive[cid] = time.time()
+                    nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+                    if nxt:
+                        await bot.db.reschedule_agenda(iid, nxt)
+                        await bot.db.mark_agenda_status(iid, "pending")
+                    else:
+                        await bot.db.mark_agenda_status(iid, "sent")
+                        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+                except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
+                    await bot._handle_chat_access_error(cid, str(chat.get("title") or ""), ae)
+                    await bot.db.mark_agenda_status(iid, "skipped")
+                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+                except Exception as e:
+                    log.warning("agenda item %s failed: %s", iid, e)
+                    await bot.db.mark_agenda_status(iid, "failed")
+
+            # Phase 5: Memory- & Life-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1
+            # AND NOT strict_hard_limits! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).
+            if not (1 <= hour < 9) and (now - bot._last_initiative_check_ts) >= 600.0 and bot._active_turns_count == 0:
+                bot._last_initiative_check_ts = now
+                today_init = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+                try:
+                    dl_cur = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
+                    dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
+                    dl_itch = str(dl_cur.get("creative_itch") or "").strip()
+                    for ch_i in await bot.db.list_chats():
+                        cid_i = int(ch_i["chat_id"])
+                        if (
+                            not int(ch_i.get("enabled") or 0)
+                            or not int(ch_i.get("allow_context_ai") or 0)
+                            or not int(ch_i.get("allow_proactive") or 0)
+                            or int(ch_i.get("strict_hard_limits") or 0)
+                        ):
+                            continue
+                        if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid_i):
+                            continue
+                        if not _in_active_hours(ch_i.get("active_hours", "")):
+                            continue
+                        if (now - bot._last_proactive.get(cid_i, 0.0)) < max(PROACTIVE_MIN_GAP_SEC, 6 * 3600.0):
+                            continue
+                        if await bot.db.get_setting(f"initiative_done_{cid_i}", "") == today_init:
+                            continue
+                        recent_i = await bot.db.get_recent_messages(cid_i, limit=1)
+                        if not recent_i:
+                            continue
+                        last_ts_i = float(recent_i[-1].get("ts") or 0.0)
+                        age_i = now - last_ts_i
+                        if age_i < 3 * 3600.0 or age_i > 7 * 86400.0:
+                            continue
+                        ripe_loops = await bot.memory_engine.list_ripe_open_loops(
+                            cid_i, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=1
+                        )
+                        if ripe_loops:
+                            loop_it = ripe_loops[0]
+                            sub_u = int(loop_it.get("subject_user_id") or 0)
+                            target_lbl = "чат"
+                            if sub_u > 0:
+                                pt_u = await bot.memory_engine.get_user_portrait(cid_i, sub_u)
+                                if pt_u and pt_u.get("display_name"):
+                                    target_lbl = str(pt_u["display_name"])[:40]
+                            stmt_l = str(loop_it.get("statement") or "").strip()[:180]
+                            if not stmt_l:
+                                continue
+                            await bot.db.create_agenda_item(
+                                chat_id=cid_i,
+                                target_user=target_lbl,
+                                about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
+                                ping_at=now + 60.0,
+                                created_by=0,
+                            )
+                            await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
+                            await bot.memory_engine.cool_down_item(
+                                chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
+                            )
+                            emit_event(
+                                "memory_initiative_scheduled",
+                                chat_id=cid_i,
+                                ok=True,
+                                data={"kind": "open_loop", "loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
+                            )
+                            break
+                        spark_seed = ""
+                        if dl_topics:
+                            spark_seed = dl_topics[abs(cid_i) % len(dl_topics)][:180]
+                        elif dl_itch:
+                            spark_seed = dl_itch[:180]
+                        if not spark_seed:
+                            continue
+                        await bot.db.create_agenda_item(
+                            chat_id=cid_i,
+                            target_user="чат",
+                            about=f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
+                            ping_at=now + 60.0,
+                            created_by=0,
+                        )
+                        await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
+                        emit_event(
+                            "memory_initiative_scheduled",
+                            chat_id=cid_i,
+                            ok=True,
+                            data={"kind": "daily_spark", "seed": spark_seed},
+                        )
+                        break
+                except Exception as init_e:
+                    log.debug("Memory initiative sweep skipped: %s", init_e)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.debug("agenda_ticker error: %s", e)

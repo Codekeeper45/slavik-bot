@@ -393,7 +393,10 @@ async def compute_benchmark_payload(
     react_neg = sum(1 for f in feedback if f.get("feedback_kind") == "reaction" and f.get("sentiment") == "negative")
     react_neu = sum(1 for f in feedback if f.get("feedback_kind") == "reaction" and f.get("sentiment") == "neutral")
     replies_to_bot = fb_by_kind.get("reply_to_bot", 0)
-    self_deletes = fb_by_kind.get("bot_msg_deleted", 0)
+    self_deletes = sum(
+        1 for f in feedback
+        if f.get("feedback_kind") == "bot_msg_deleted" and f.get("sentiment", "negative") == "negative"
+    )
     n_fb = len(feedback)
     if n_fb > 0:
         pol_den = react_pos + react_neg
@@ -714,7 +717,7 @@ async def compute_benchmark_payload(
                 vb["neg"] += 1
         elif fk == "reply_to_bot":
             vb["replies"] += 1
-        elif fk == "bot_msg_deleted":
+        elif fk == "bot_msg_deleted" and fb.get("sentiment", "negative") == "negative":
             vb["deletes"] += 1
     chat_vibe = sorted(
         [

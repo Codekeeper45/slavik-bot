@@ -441,12 +441,14 @@ class WebSuiteMixin:
             }
 
         sent_ids: list[int] = []
+        sent_as_album = False
+        tid_w = int(self.ctx.thread_id or 0)
         if len(stills) == 1:
             bio = io.BytesIO(stills[0][1])
             bio.name = "web_image.jpg"
             sid1 = await self.ctx.sender.send_file_safe(
                 self.ctx.client, self.ctx.chat_id, bio, caption=cap or None,
-                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
+                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
             )
             sent_ids = [int(sid1)] if sid1 else []
         elif stills:
@@ -463,18 +465,21 @@ class WebSuiteMixin:
                 bio.name = f"web_album_{idx}.jpg"
                 files.append(bio)
             stills = valid_stills
+            if not files and not gifs:
+                return {"ok": False, "error": "Все картинки в пачке оказались невалидными для отправки.", "failed": failed}
             if len(files) == 1:
                 sid1 = await self.ctx.sender.send_file_safe(
                     self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
-                    reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
+                    reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
                 )
                 sent_ids = [int(sid1)] if sid1 else []
             elif files:
                 try:
                     sent_ids = await self.ctx.sender.send_album_safe(
                         self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
-                        reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=int(self.ctx.thread_id or 0),
+                        reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=tid_w,
                     )
+                    sent_as_album = len(sent_ids) > 1
                 except Exception:
                     # One weird image can fail the whole Telegram album — fall back cleanly per-photo inside the tool!
                     sent_ids = []
@@ -486,7 +491,7 @@ class WebSuiteMixin:
                             s_f = await self.ctx.sender.send_file_safe(
                                 self.ctx.client, self.ctx.chat_id, b_f,
                                 caption=(cap if not sent_ids else "") or None,
-                                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links,
+                                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
                             )
                             if s_f:
                                 sent_ids.append(int(s_f))
@@ -501,11 +506,13 @@ class WebSuiteMixin:
         for pos, sid in enumerate(sent_ids):
             if not sid:
                 continue
-            note = f" [часть альбома из {n_all} шт. (#{sent_ids[0]}–#{sent_ids[-1]}), это {pos + 1}-я]" if n_all > 1 else ""
+            note = f" [часть альбома из {n_all} шт. (#{sent_ids[0]}–#{sent_ids[-1]}), это {pos + 1}-я]" if (sent_as_album and n_all > 1) else ""
             u_pos = stills[pos][0] if pos < len(stills) else ""
             await self._record_bot_media(sid, "photo", f"веб-картинка ({u_pos[:100]}){note}", cap if pos == 0 else "")
         sent_ids += await self._send_web_gifs(gifs, cap if not stills else "")
-        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(stills) + len(gifs), "failed": failed}
+        if not sent_ids:
+            return {"ok": False, "error": "Не удалось отправить ни одного изображения.", "failed": failed}
+        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(sent_ids), "failed": failed}
 
     async def _send_web_gifs(self, gifs: list[tuple[str, bytes]], caption: str = "") -> list[int]:
         out: list[int] = []

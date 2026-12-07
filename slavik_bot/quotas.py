@@ -193,6 +193,12 @@ class QuotaManager:
         active_game_unlimited: bool = False,
     ) -> QuotaDecision:
         if active_game_unlimited and kind == "msg":
+            # Never bypass `strict_hard_limits` chat daily caps in group chats!
+            if not is_dm:
+                chat_g = await self.db.get_chat(chat_id)
+                if chat_g and bool(chat_g.get("strict_hard_limits")):
+                    async with self._lock:
+                        return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
             return QuotaDecision(
                 allowed=True,
                 reason="active_game_unlimited",

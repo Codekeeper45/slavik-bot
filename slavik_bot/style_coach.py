@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
@@ -286,7 +287,7 @@ async def generate_style_coach_hint(
     lvl = (intensity or "").strip().lower()
     if lvl not in VALID_STYLE_COACH_INTENSITIES:
         lvl = DEFAULT_STYLE_COACH_INTENSITY
-    sys_base = (custom_prompt or "").strip()[:1800] or DEFAULT_STYLE_COACH_PROMPT
+    sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
     sys_msg = (
@@ -383,7 +384,10 @@ def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = Fals
     norm = re.sub(r"\s+", " ", (trigger_text or "").strip().lower())
     return bool(
         re.fullmatch(r"(?:славик[,!]?\s+)?(?:ты\s+)?(?:тут|здесь|на месте|жив|живой|не спишь)\??!?", norm)
-        or re.search(r'(?:напиши|отправь|скажи)\s+(?:сообщение\s*)?[:\-]?\s*["«][^"»]{1,40}["»]', norm)
+        or (
+            len(norm) <= 100
+            and re.search(r'(?:напиши|отправь|скажи)\s+(?:сообщение\s*)?[:\-]?\s*["«][^"»]{1,40}["»]', norm)
+        )
     )
 
 

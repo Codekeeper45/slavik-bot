@@ -37,6 +37,7 @@ from .equations import (
     select_slot_winner,
 )
 from .local_dense import LocalStaticDenseIndex
+from . import maintenance as _maint
 from . import relationships as _rel
 from .relationships import compute_relationship_stage
 from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL
@@ -396,25 +397,17 @@ class MemoryEngine:
             if self._schema_ready:
                 return
             db_path = getattr(self.db, "path", None)
-            if self._own_conn is None and db_path is not None and str(db_path) != ":memory:":
-                own = await aiosqlite.connect(db_path)
-                own.row_factory = aiosqlite.Row
-                await own.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
-                await own.execute("PRAGMA journal_mode = WAL")
-                await own.execute("PRAGMA synchronous = NORMAL")
-                await own.execute("PRAGMA foreign_keys = ON")
-                await own.execute("PRAGMA busy_timeout = 10000")
-                self._own_conn = own
-                if hasattr(self.db, "register_extra_conn"):
-                    self.db.register_extra_conn(own)
+            # Single shared SQLite writer (`self.db.conn`) eliminates cross-connection WAL write-lock
+            # deadlocks, while keeping a dedicated read-only WAL connection (`_own_ro_conn`) for hot reads.
+            if self._own_ro_conn is None and db_path is not None and str(db_path) != ":memory:":
                 try:
                     p_obj = Path(db_path)
                     if p_obj.exists():
-                        ro = await aiosqlite.connect(f"{p_obj.resolve().as_uri()}?mode=ro", uri=True)
+                        ro = await aiosqlite.connect(f"{p_obj.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
                         ro.row_factory = aiosqlite.Row
                         await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
                         await ro.execute("PRAGMA query_only = ON")
-                        await ro.execute("PRAGMA busy_timeout = 5000")
+                        await ro.execute("PRAGMA busy_timeout = 15000")
                         await ro.execute("PRAGMA temp_store = MEMORY")
                         await ro.execute("PRAGMA cache_size = -8000")
                         self._own_ro_conn = ro
@@ -519,8 +512,45 @@ class MemoryEngine:
                     raise ValueError(f"Invalid memory mode: {mode} (allowed: lite, pro, ultra)")
                 cur_mode = mode
             if patch:
+                _INT_BOUNDS = {
+                    "l1_char_budget": (200, 12000),
+                    "l2_char_budget": (150, 8000),
+                    "l3_portrait_char_budget": (200, 12000),
+                    "l3_culture_char_budget": (150, 8000),
+                    "l2_index_char_budget": (150, 8000),
+                    "open_loops_char_budget": (100, 4000),
+                    "system1_deadline_ms": (15, 2000),
+                    "snapshot_interval_hours": (1, 168),
+                    "dialogue_window_size": (10, 160),
+                    "dialogue_window_stride": (1, 80),
+                    "dialogue_window_char_budget": (4000, 180000),
+                    "federation_min_shared": (1, 50),
+                    "federation_min_active_each": (1, 50),
+                    "federation_window_days": (1, 365),
+                    "federation_max_peers": (1, 25),
+                }
+                _FLOAT_BOUNDS = {
+                    "alpha": (0.0005, 0.25),
+                    "federation_min_overlap": (0.05, 1.0),
+                    "federation_min_jaccard": (0.01, 1.0),
+                }
                 for k, v in patch.items():
-                    if k in _DEFAULT_POLICY and k != "mode":
+                    if k not in _DEFAULT_POLICY or k == "mode":
+                        continue
+                    if k in _INT_BOUNDS:
+                        lo, hi = _INT_BOUNDS[k]
+                        cur_cfg[k] = max(lo, min(hi, int(v)))
+                    elif k in _FLOAT_BOUNDS:
+                        lo, hi = _FLOAT_BOUNDS[k]
+                        cur_cfg[k] = round(max(lo, min(hi, float(v))), 4)
+                    elif k in ("enable_graph", "enable_local_dense"):
+                        cur_cfg[k] = bool(v)
+                    elif k == "federation_mode":
+                        fm = str(v or "").strip().lower()
+                        if fm not in ("isolated", "manual_only", "auto_overlap"):
+                            raise ValueError(f"Invalid federation_mode: {v}")
+                        cur_cfg[k] = fm
+                    else:
                         cur_cfg[k] = v
             await self.conn.execute(
                 """INSERT INTO memory_policy(scope_chat_id, mode, config_json, policy_ver, updated_at)
@@ -532,6 +562,15 @@ class MemoryEngine:
             )
             await self.conn.commit()
         return await self.get_effective_policy(int(scope_chat_id))
+
+    async def reset_policy(self, scope_chat_id: int) -> dict[str, Any]:
+        """Clear per-chat policy overrides so `scope_chat_id` cleanly inherits global `scope=0` settings."""
+        await self.ensure_schema()
+        sc = int(scope_chat_id)
+        async with self.db._write_lock:
+            await self.conn.execute("DELETE FROM memory_policy WHERE scope_chat_id = ?", (sc,))
+            await self.conn.commit()
+        return await self.get_effective_policy(sc)
 
     # ==========================================================================
     # Core Canonical Writes, Eq. 4 Authority Lattice & Atomic Supersession
@@ -2379,7 +2418,7 @@ class MemoryEngine:
         dense_hits: list[tuple[int, float]] = []
         deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
         timed_out = False
-        use_dense = (mode == "ultra") or bool(pol.get("enable_local_dense"))
+        use_dense = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_local_dense")))
         if use_dense and eligible_ids:
             dense_merged: list[tuple[int, float]] = []
             for sc in allowed_scopes:
@@ -2639,7 +2678,7 @@ class MemoryEngine:
 
         # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' OR enable_graph, within deadline) ---
         graph_pointers: list[dict[str, Any]] = []
-        use_graph = (mode == "ultra") or bool(pol.get("enable_graph"))
+        use_graph = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_graph")))
         if use_graph and admitted_facts:
             # Soft deadline check only on live non-override runs when already far past budget
             elapsed_pre_graph = (time.monotonic() - t0) * 1000.0
@@ -3484,493 +3523,28 @@ class MemoryEngine:
         return snap_res
 
     async def forget_user(self, *, chat_id: int, user_id: int, all_chats: bool = False) -> dict[str, Any]:
-        """Full Unified Memory `forget_me` cascade (100% self-contained, zero legacy dependencies):
-        1. Atomically bumps (global_epoch, chat_epoch) pair + writes durable `memory_erasure_fences`
-        2. Immediately erases personal L1/portraits/aliases/edges/FTS & quarantines shared L2/L3 items
-        3. Purges erased items from `vec_index` (`kind='memory_item'`)
-        4. Atomically invalidates & republishes chat world snapshots + dense caches
-        5. Returns structured receipt!
-        """
-        await self.ensure_schema()
-        now = time.time()
-        uid = int(user_id)
-        cid = 0 if all_chats else int(chat_id)
-        affected_ids: list[int] = []
-        user_msg_ids_by_chat: dict[int, list[int]] = {}
-        user_vault_ids: list[int] = []
-
-        async with self.db._write_lock:
-            g_ep, c_ep = await self._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
-
-            # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
-            alias_terms: set[str] = set()
-            if all_chats:
-                cur_ua = await self.conn.execute("SELECT alias_norm, display FROM entity_aliases WHERE user_id = ?", (uid,))
-                cur_up = await self.conn.execute(
-                    "SELECT p.display_name, p.username FROM portrait_details p JOIN memory_items m ON m.id = p.item_version_id WHERE m.subject_user_id = ?",
-                    (uid,),
-                )
-            else:
-                cur_ua = await self.conn.execute("SELECT alias_norm, display FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
-                cur_up = await self.conn.execute(
-                    "SELECT p.display_name, p.username FROM portrait_details p JOIN memory_items m ON m.id = p.item_version_id WHERE m.scope_chat_id = ? AND m.subject_user_id = ?",
-                    (cid, uid),
-                )
-            for ar in await cur_ua.fetchall():
-                for val in (ar["alias_norm"], ar["display"]):
-                    nv = _norm_alias(str(val or ""))
-                    if len(nv) >= 4:
-                        alias_terms.add(nv)
-            for pr in await cur_up.fetchall():
-                for val in (pr["display_name"], pr["username"]):
-                    nv = _norm_alias(str(val or ""))
-                    if len(nv) >= 4:
-                        alias_terms.add(nv)
-
-            scope_sql = "" if all_chats else "AND m.scope_chat_id = ?"
-            params = (uid,) if all_chats else (uid, cid)
-            cur_aff = await self.conn.execute(
-                f"""SELECT DISTINCT m.id, m.scope_chat_id, m.family, m.subject_user_id
-                    FROM memory_items m
-                    LEFT JOIN memory_item_people p ON p.item_version_id = m.id
-                    WHERE (m.subject_user_id = ? OR p.user_id = ?) {scope_sql}""",
-                (uid, *params),
-            )
-            affected = [dict(r) for r in await cur_aff.fetchall()]
-            affected_id_set = {int(r["id"]) for r in affected}
-
-            # Also find unlinked (subject_user_id=0) shared items in scope mentioning the user's known aliases
-            if alias_terms:
-                if all_chats:
-                    cur_ul = await self.conn.execute(
-                        "SELECT id, scope_chat_id, family, subject_user_id, statement FROM memory_items WHERE subject_user_id = 0 AND status IN ('active', 'cooling')"
-                    )
-                else:
-                    cur_ul = await self.conn.execute(
-                        "SELECT id, scope_chat_id, family, subject_user_id, statement FROM memory_items WHERE scope_chat_id = ? AND subject_user_id = 0 AND status IN ('active', 'cooling')",
-                        (cid,),
-                    )
-                for ur in await cur_ul.fetchall():
-                    uiid = int(ur["id"])
-                    if uiid in affected_id_set:
-                        continue
-                    st_norm = _norm_alias(str(ur["statement"] or ""))
-                    if any(re.search(rf"(?<!\w){re.escape(at)}(?!\w)", st_norm) for at in alias_terms):
-                        affected.append({
-                            "id": uiid,
-                            "scope_chat_id": int(ur["scope_chat_id"]),
-                            "family": str(ur["family"]),
-                            "subject_user_id": 0,
-                        })
-                        affected_id_set.add(uiid)
-
-            erased_cnt = 0
-            quarantined_cnt = 0
-            touched_chats: set[int] = set()
-            for r in affected:
-                iid = int(r["id"])
-                affected_ids.append(iid)
-                rcid = int(r["scope_chat_id"])
-                touched_chats.add(rcid)
-                if r["family"] in ("situation", "culture") and int(r["subject_user_id"]) != uid:
-                    await self.conn.execute(
-                        "UPDATE memory_items SET status = 'quarantined', modified_at = ? WHERE id = ?",
-                        (now, iid),
-                    )
-                    quarantined_cnt += 1
-                else:
-                    # Scrub PII text on erased rows (statement, cues, portrait_details, evidence snippets)
-                    await self.conn.execute(
-                        "UPDATE memory_items SET status = 'erased', statement = '[удалено по запросу приватности]', associative_cues = '', modified_at = ? WHERE id = ?",
-                        (now, iid),
-                    )
-                    await self.conn.execute(
-                        "UPDATE portrait_details SET display_name = '', username = '', debate_style = '', dynamic_note = '' WHERE item_version_id = ?",
-                        (iid,),
-                    )
-                    erased_cnt += 1
-                await self.conn.execute(
-                    "UPDATE memory_evidence SET snippet = '' WHERE item_version_id = ?",
-                    (iid,),
-                )
-                await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (iid,))
-                await self.conn.execute(
-                    "UPDATE memory_edges SET active = 0 WHERE src_version = ? OR dst_version = ?",
-                    (iid, iid),
-                )
-
-            if all_chats:
-                await self.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
-                await self.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))
-            else:
-                await self.conn.execute("DELETE FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
-                await self.conn.execute("DELETE FROM relationship_events WHERE chat_id = ? AND user_id = ?", (cid, uid))
-
-            # Collect user's msg_ids & media_vault rows to purge from vec_index/vec_fts & auxiliary stores
-            try:
-                if all_chats:
-                    cur_um = await self.conn.execute("SELECT chat_id, msg_id FROM messages WHERE sender_id = ?", (uid,))
-                    cur_uv = await self.conn.execute("SELECT id, file_path FROM media_vault WHERE added_by = ?", (uid,))
-                    await self.conn.execute("DELETE FROM media_vault WHERE added_by = ?", (uid,))
-                    await self.conn.execute("DELETE FROM turn_traces WHERE user_id = ?", (uid,))
-                    await self.conn.execute("DELETE FROM agenda_items WHERE created_by = ?", (uid,))
-                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
-                        try:
-                            await self.conn.execute(f"DELETE FROM {tbl_p} WHERE {col_p} = ?", (uid,))
-                        except Exception:
-                            pass
-                else:
-                    cur_um = await self.conn.execute("SELECT chat_id, msg_id FROM messages WHERE chat_id = ? AND sender_id = ?", (cid, uid))
-                    cur_uv = await self.conn.execute("SELECT id, file_path FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
-                    await self.conn.execute("DELETE FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
-                    await self.conn.execute("DELETE FROM turn_traces WHERE chat_id = ? AND user_id = ?", (cid, uid))
-                    await self.conn.execute("DELETE FROM agenda_items WHERE chat_id = ? AND created_by = ?", (cid, uid))
-                    for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
-                        try:
-                            await self.conn.execute(f"DELETE FROM {tbl_p} WHERE chat_id = ? AND {col_p} = ?", (cid, uid))
-                        except Exception:
-                            pass
-                for mr in await cur_um.fetchall():
-                    user_msg_ids_by_chat.setdefault(int(mr["chat_id"]), []).append(int(mr["msg_id"]))
-                for vr in await cur_uv.fetchall():
-                    user_vault_ids.append(int(vr["id"]))
-                    fp = str(vr["file_path"] or "").strip()
-                    if fp:
-                        try:
-                            Path(fp).unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                # Also scrub media_ocr_index/media_ocr_fts rows pointing to the user's messages/vault
-                for mc_id, mids in user_msg_ids_by_chat.items():
-                    if mids:
-                        sc_tok = _scope_token(mc_id)
-                        for i in range(0, len(mids), 400):
-                            chunk = [str(x) for x in mids[i : i + 400]]
-                            ph_m = ",".join("?" for _ in chunk)
-                            await self.conn.execute(
-                                f"DELETE FROM media_ocr_fts WHERE scope = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
-                                (sc_tok, *chunk),
-                            )
-                            await self.conn.execute(
-                                f"DELETE FROM media_ocr_index WHERE chat_id = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
-                                (mc_id, *chunk),
-                            )
-                if user_vault_ids:
-                    for i in range(0, len(user_vault_ids), 400):
-                        chunk = [str(x) for x in user_vault_ids[i : i + 400]]
-                        ph_v = ",".join("?" for _ in chunk)
-                        await self.conn.execute(
-                            f"DELETE FROM media_ocr_fts WHERE source_kind = 'vault' AND source_ref IN ({ph_v})",
-                            chunk,
-                        )
-                        await self.conn.execute(
-                            f"DELETE FROM media_ocr_index WHERE source_kind = 'vault' AND source_ref IN ({ph_v})",
-                            chunk,
-                        )
-            except Exception as e_aux:
-                log.debug("forget_user auxiliary cleanup note: %s", e_aux)
-
-            receipt = {
-                "user_id": uid,
-                "scope_chat_id": cid,
-                "all_chats": all_chats,
-                "cutoff_ts": now,
-                "epochs": {"global": g_ep, "chat": c_ep},
-                "erased_items": erased_cnt,
-                "quarantined_shared_items": quarantined_cnt,
-            }
-            await self.conn.execute(
-                """INSERT INTO memory_erasure_fences(chat_id, user_id, global_epoch, chat_epoch, cutoff_ts, receipt_json, created_at)
-                   VALUES(?, ?, ?, ?, ?, ?, ?)""",
-                (cid, uid, g_ep, c_ep, now, json.dumps(receipt, ensure_ascii=False), now),
-            )
-            # Atomically invalidate cached world snapshots & rolling summaries INSIDE the erasure transaction!
-            global_invalidated = bool(all_chats or (0 in touched_chats))
-            inv_chats: list[int] = []
-            if global_invalidated:
-                cur_sn_all = await self.conn.execute("SELECT chat_id FROM memory_snapshots")
-                inv_chats = sorted({int(r["chat_id"]) for r in await cur_sn_all.fetchall()} | touched_chats | set(user_msg_ids_by_chat.keys()))
-                await self.conn.execute("DELETE FROM memory_snapshots")
-                try:
-                    await self.conn.execute("UPDATE chat_summaries SET rolling_summary = '', daily_pulse = ''")
-                except Exception:
-                    pass
-            else:
-                inv_chats = sorted(touched_chats | {int(chat_id)})
-                if inv_chats:
-                    ph_inv = ",".join("?" for _ in inv_chats)
-                    await self.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
-                    try:
-                        await self.conn.execute(
-                            f"UPDATE chat_summaries SET rolling_summary = '', daily_pulse = '' WHERE chat_id IN ({ph_inv})",
-                            inv_chats,
-                        )
-                    except Exception:
-                        pass
-            await self.conn.commit()
-
-        if affected_ids:
-            await self._delete_vec_items(affected_ids)
-        # Purge user's msg & vault rows from vec_index/vec_fts
-        if hasattr(self.db, "_delete_vec_by_query"):
-            try:
-                for mc_id, mids in user_msg_ids_by_chat.items():
-                    for i in range(0, len(mids), 400):
-                        chunk = mids[i : i + 400]
-                        ph_m = ",".join("?" for _ in chunk)
-                        await self.db._delete_vec_by_query(
-                            f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph_m})",
-                            [mc_id, *chunk],
-                            commit=True,
-                        )
-                if user_vault_ids:
-                    for i in range(0, len(user_vault_ids), 400):
-                        chunk = user_vault_ids[i : i + 400]
-                        ph_v = ",".join("?" for _ in chunk)
-                        await self.db._delete_vec_by_query(
-                            f"kind = 'vault' AND ref_id IN ({ph_v})",
-                            chunk,
-                            commit=True,
-                        )
-            except Exception as e_vdel:
-                log.debug("forget_user vec_index msg/vault purge note: %s", e_vdel)
-        self._fence_rev += 1
-        self._eligible_cache.clear()
-        self._null_cache.clear()
-        for tc in inv_chats:
-            self._bump_corpus_rev(tc)
-            await self.publish_world_snapshot(tc, force=True)
-        emit_event(
-            "memory_forget",
-            chat_id=cid,
-            user_id=uid,
-            ok=True,
-            echo_info=True,
-            data={
-                **receipt,
-                "invalidated_chats": inv_chats[:12],
-                "purged_vault_count": len(user_vault_ids),
-                "purged_msg_chats": len(user_msg_ids_by_chat),
-            },
+        return await _maint.forget_user(
+            self, chat_id=chat_id, user_id=user_id, all_chats=all_chats,
+            norm_alias_fn=_norm_alias, scope_token_fn=_scope_token,
         )
-        return receipt
 
     async def purge_legacy_and_reset_chatter_memory(self, *, wipe_memory_items: bool = False) -> dict[str, Any]:
-        """Drop deprecated v1 chatter-memory tables & stale vec_index rows; optionally reset chatter memory cleanly."""
-        await self.ensure_schema()
-        dropped: list[str] = []
-        async with self.db._write_lock:
-            for tbl in LEGACY_MEMORY_TABLES:
-                cur_t = await self.conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
-                )
-                if await cur_t.fetchone():
-                    await self.conn.execute(f"DROP TABLE IF EXISTS {tbl}")
-                    dropped.append(tbl)
-            if wipe_memory_items:
-                for t_clear in (
-                    "memory_items", "memory_evidence", "memory_derivations", "memory_item_people",
-                    "entity_aliases", "situation_details", "portrait_details", "memory_edges",
-                    "memory_snapshots", "memory_verified_uses", "memory_null_calibrations",
-                    "relationship_events", "dream_logs",
-                ):
-                    await self.conn.execute(f"DELETE FROM {t_clear}")
-                await self.conn.execute("DELETE FROM memory_fts_v3")
-            await self.conn.commit()
-        stale_vec_deleted = 0
-        if hasattr(self.db, "_delete_vec_by_query"):
-            if wipe_memory_items:
-                stale_vec_deleted = await self.db._delete_vec_by_query(
-                    "kind IN ('palace', 'experience', 'lore', 'memory_item')", [], commit=True
-                )
-            else:
-                stale_vec_deleted = await self.db._delete_vec_by_query(
-                    "kind IN ('palace', 'experience', 'lore')", [], commit=True
-                )
-        self._corpus_revs.clear()
-        self._null_cache.clear()
-        self._eligible_cache.clear()
-        self._fence_rev += 1
-        self.local_dense = LocalStaticDenseIndex()
-        return {"ok": True, "dropped_legacy_tables": dropped, "wiped_memory_items": wipe_memory_items, "stale_vec_deleted": stale_vec_deleted}
+        return await _maint.purge_legacy_and_reset_chatter_memory(self, wipe_memory_items=wipe_memory_items)
 
     async def deduplicate_active_items(self, chat_id: Optional[int] = None) -> dict[str, Any]:
-        """Archive near-duplicate active/cooling memory items across one chat or all chats."""
-        await self.ensure_schema()
-        now = time.time()
-        archived_ids: list[int] = []
-        touched_chats: set[int] = set()
-        async with self.db._write_lock:
-            if chat_id is not None:
-                cur = await self.conn.execute(
-                    """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
-                       FROM memory_items
-                       WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
-                         AND family IN ('atomic', 'situation', 'experience', 'culture')
-                       ORDER BY pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC""",
-                    (int(chat_id),),
-                )
-            else:
-                cur = await self.conn.execute(
-                    """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
-                       FROM memory_items
-                       WHERE status IN ('active', 'cooling') AND superseded_by_id IS NULL
-                         AND family IN ('atomic', 'situation', 'experience', 'culture')
-                       ORDER BY scope_chat_id ASC, pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC"""
-                )
-            rows = [dict(r) for r in await cur.fetchall()]
-            kept_by_bucket: dict[tuple[int, str, str, int], list[dict[str, Any]]] = {}
-            for r in rows:
-                cid_r = int(r["scope_chat_id"])
-                bkey = (cid_r, str(r["family"]), str(r.get("kind") or ""), int(r["subject_user_id"] or 0))
-                prev_list = kept_by_bucket.setdefault(bkey, [])
-                if not int(r.get("pinned") or 0) and any(
-                    _statements_near_duplicate(pr["statement"], r["statement"]) for pr in prev_list
-                ):
-                    dup_id = int(r["id"])
-                    await self.conn.execute(
-                        "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), modified_at = ? WHERE id = ?",
-                        (now, now, dup_id),
-                    )
-                    await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (dup_id,))
-                    archived_ids.append(dup_id)
-                    touched_chats.add(cid_r)
-                else:
-                    prev_list.append(r)
-            if archived_ids:
-                await self.conn.commit()
-        if archived_ids:
-            await self._delete_vec_items(archived_ids)
-            for tc in touched_chats:
-                self._bump_corpus_rev(tc)
-                if tc != 0:
-                    try:
-                        await self.publish_world_snapshot(tc, force=True)
-                    except Exception:
-                        pass
-        return {
-            "ok": True,
-            "archived_count": len(archived_ids),
-            "chats_touched": sorted(touched_chats),
-            "archived_ids": archived_ids[:100],
-        }
+        return await _maint.deduplicate_active_items(self, chat_id, near_dup_fn=_statements_near_duplicate)
 
     async def build_defrag_plan(self, chat_id: int) -> dict[str, Any]:
-        """Dry-run memory-defrag analyzer: finds duplicate statements (within same family & subject), cooling/archivable situations & stale items."""
-        await self.ensure_schema()
-        cid = int(chat_id)
-        cur = await self.conn.execute(
-            """SELECT id, family, subject_user_id, statement, status, authored_at
-               FROM memory_items
-               WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
-               ORDER BY id ASC""",
-            (cid,),
-        )
-        rows = [dict(r) for r in await cur.fetchall()]
-        seen_norm: dict[tuple[str, int, str], int] = {}
-        duplicates: list[dict[str, Any]] = []
-        for r in rows:
-            norm = re.sub(r"\W+", " ", str(r["statement"] or "").lower()).strip()
-            k_dup = (str(r["family"]), int(r["subject_user_id"] or 0), norm)
-            if norm and k_dup in seen_norm:
-                duplicates.append({"keep_id": seen_norm[k_dup], "duplicate_id": r["id"], "statement": r["statement"][:100]})
-            elif norm:
-                seen_norm[k_dup] = int(r["id"])
-        return {
-            "chat_id": cid,
-            "total_active": len(rows),
-            "duplicates": duplicates[:30],
-        }
-
-    # ==========================================================================
-    # Jobs, Exports & Verified Online Backups (Admin Panel 2.0 Screen 5)
-    # ==========================================================================
+        return await _maint.build_defrag_plan(self, chat_id)
 
     async def create_and_run_job(self, *, chat_id: int, job_type: str) -> dict[str, Any]:
-        await self.ensure_schema()
-        jid = f"job_{uuid.uuid4().hex[:10]}"
-        now = time.time()
-        async with self.db._write_lock:
-            await self.conn.execute(
-                "INSERT INTO memory_jobs(id, chat_id, job_type, status, progress_pct, detail, result_json, created_at, updated_at) VALUES(?, ?, ?, 'running', 10, ?, '{}', ?, ?)",
-                (jid, int(chat_id), str(job_type), f"Started {job_type}", now, now),
-            )
-            await self.conn.commit()
-        try:
-            res: dict[str, Any] = {}
-            if job_type == "publish_snapshot":
-                res = await self.publish_world_snapshot(int(chat_id), force=True)
-            elif job_type == "defrag_plan":
-                res = await self.build_defrag_plan(int(chat_id))
-            elif job_type == "recompute_federation":
-                res = await self.recompute_chat_federation()
-            elif job_type in ("consolidate_system2", "migrate_chat"):
-                res = await self.consolidate_chat_system2(int(chat_id))
-            elif job_type == "reindex_fts":
-                cur = await self.conn.execute("SELECT id FROM memory_items WHERE scope_chat_id = ?", (int(chat_id),))
-                ids = [int(r["id"]) for r in await cur.fetchall()]
-                async with self.db._write_lock:
-                    for iid in ids:
-                        await self._sync_fts_row(iid)
-                    await self.conn.commit()
-                self._bump_corpus_rev(int(chat_id))
-                res = {"reindexed": len(ids)}
-            else:
-                res = {"note": f"No-op job type: {job_type}"}
-            async with self.db._write_lock:
-                await self.conn.execute(
-                    "UPDATE memory_jobs SET status='completed', progress_pct=100, detail='Done', result_json=?, updated_at=? WHERE id=?",
-                    (json.dumps(res, ensure_ascii=False), time.time(), jid),
-                )
-                await self.conn.commit()
-            return {"ok": True, "id": jid, "status": "completed", "result": res}
-        except Exception as e:
-            async with self.db._write_lock:
-                await self.conn.execute(
-                    "UPDATE memory_jobs SET status='failed', detail=?, updated_at=? WHERE id=?",
-                    (str(e)[:300], time.time(), jid),
-                )
-                await self.conn.commit()
-            return {"ok": False, "id": jid, "status": "failed", "error": str(e)}
+        return await _maint.create_and_run_job(self, chat_id=chat_id, job_type=job_type)
 
     async def export_chat_memory(self, chat_id: int, *, fmt: str = "json") -> dict[str, Any]:
-        await self.ensure_schema()
-        cid = int(chat_id)
-        cur_i = await self.conn.execute(
-            "SELECT * FROM memory_items WHERE scope_chat_id = ? AND status NOT IN ('erased', 'quarantined') ORDER BY family, id ASC",
-            (cid,),
-        )
-        items = [dict(r) for r in await cur_i.fetchall()]
-        cur_e = await self.conn.execute(
-            "SELECT * FROM memory_edges WHERE chat_id = ? AND active = 1 ORDER BY id ASC",
-            (cid,),
-        )
-        edges = [dict(r) for r in await cur_e.fetchall()]
-        if fmt == "markdown":
-            lines = [f"# Slavik Memory Export — chat `{cid}`", f"Items: {len(items)} · Edges: {len(edges)}", ""]
-            for it in items:
-                lines.append(f"- **[#{it['id']} {it['family']}/{it['status']} tier={it['authority_tier']}]** {it['statement']}")
-            return {"format": "markdown", "content": "\n".join(lines)}
-        return {"format": "json", "chat_id": cid, "items": items, "edges": edges}
+        return await _maint.export_chat_memory(self, chat_id, fmt=fmt)
 
     def verified_online_backup(self, dest_dir: Path) -> dict[str, Any]:
-        """WAL-safe online SQLite backup + integrity_check verification."""
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        bak_path = dest_dir / f"slavik_backup_{int(time.time())}.db"
-        src = sqlite3.connect(f"file:{self.db.path}?mode=ro", uri=True)
-        dst = sqlite3.connect(str(bak_path))
-        try:
-            src.backup(dst)
-            integrity = dst.execute("PRAGMA integrity_check").fetchone()[0]
-        finally:
-            dst.close()
-            src.close()
-        return {
-            "ok": integrity == "ok",
-            "path": str(bak_path),
-            "size_bytes": bak_path.stat().st_size,
-            "integrity_check": integrity,
-        }
+        return _maint.verified_online_backup(self, dest_dir)
 
     async def add_relationship_event(self, **kw: Any) -> dict[str, Any]:
         return await _rel.add_relationship_event(self, **kw)

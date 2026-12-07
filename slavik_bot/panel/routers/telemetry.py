@@ -135,9 +135,9 @@ def build_router(pctx: PanelContext) -> APIRouter:
         )
         tids = [str(t.get("turn_id") or "") for t in turns if t.get("turn_id")]
         fb_by_tid: dict[str, list[dict[str, Any]]] = {}
-        if tids and pctx.db.conn is not None:
+        if tids and pctx.db.ro_conn is not None:
             ph = ",".join("?" for _ in tids)
-            cur = await pctx.db.conn.execute(
+            cur = await pctx.db.ro_conn.execute(
                 f"""SELECT id, ts, chat_id, turn_id, trigger_kind, bot_msg_id, actor_user_id, actor_name,
                            feedback_kind, emoji, sentiment, delay_sec, preview
                     FROM chat_feedback
@@ -164,8 +164,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
             raise HTTPException(status_code=400, detail="Empty turn_id")
 
         trace = await pctx.db.get_turn_trace_by_turn_id(ref_clean)
-        if trace is None and ref_clean.isdigit() and pctx.db.conn is not None:
-            cur = await pctx.db.conn.execute("SELECT * FROM turn_traces WHERE id = ?", (int(ref_clean),))
+        if trace is None and ref_clean.isdigit() and pctx.db.ro_conn is not None:
+            cur = await pctx.db.ro_conn.execute("SELECT * FROM turn_traces WHERE id = ?", (int(ref_clean),))
             row = await cur.fetchone()
             if row is not None:
                 trace = pctx.db._hydrate_turn_trace_row(row)
@@ -174,16 +174,16 @@ def build_router(pctx: PanelContext) -> APIRouter:
         decisions: list[dict[str, Any]] = []
         feedback: list[dict[str, Any]] = []
         usage_rows: list[dict[str, Any]] = []
-        if pctx.db.conn is not None:
+        if pctx.db.ro_conn is not None:
             if trace is not None and trace.get("chat_id") and trace.get("trigger_msg_id"):
-                cur_d = await pctx.db.conn.execute(
+                cur_d = await pctx.db.ro_conn.execute(
                     """SELECT * FROM decision_log
                        WHERE turn_id = ? OR (chat_id = ? AND msg_id = ?)
                        ORDER BY ts ASC LIMIT 30""",
                     (tid, int(trace["chat_id"]), int(trace["trigger_msg_id"])),
                 )
             else:
-                cur_d = await pctx.db.conn.execute(
+                cur_d = await pctx.db.ro_conn.execute(
                     "SELECT * FROM decision_log WHERE turn_id = ? ORDER BY ts ASC LIMIT 30",
                     (tid,),
                 )
@@ -195,7 +195,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                     d["meta"] = {}
                 decisions.append(d)
             feedback = await pctx.db.list_chat_feedback(turn_id=tid, limit=100)
-            cur_u = await pctx.db.conn.execute(
+            cur_u = await pctx.db.ro_conn.execute(
                 "SELECT * FROM model_usage_log WHERE turn_id = ? ORDER BY ts ASC LIMIT 40",
                 (tid,),
             )
@@ -313,7 +313,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     ) -> dict[str, Any]:
         return await pctx.db.get_model_usage_analytics(chat_id=chat_id, hours=hours)
 
-    @router.post("/pricing", dependencies=[Depends(verify_same_origin)])
+    @router.post("/pricing")
     async def telemetry_update_pricing(req: PricingUpdateReq) -> dict[str, Any]:
         cur = await pctx.db.get_pricing_config()
         patch: dict[str, Any] = {
@@ -355,7 +355,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         meta["latest_run"] = poly_eval
         return meta
 
-    @router.post("/polygon/verdict", dependencies=[Depends(verify_same_origin)])
+    @router.post("/polygon/verdict")
     async def telemetry_polygon_verdict(req: PolygonVerdictReq) -> dict[str, Any]:
         run = await record_polygon_verdict(
             pctx.db,
@@ -412,7 +412,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             ],
         }
 
-    @router.post("/snapshots", dependencies=[Depends(verify_same_origin)])
+    @router.post("/snapshots")
     async def telemetry_create_snapshot(req: SnapshotCreateReq) -> dict[str, Any]:
         res = await take_benchmark_snapshot(
             pctx.db,
@@ -454,7 +454,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
             raise HTTPException(status_code=404, detail="Eval run not found")
         return run
 
-    @router.post("/evals/run", dependencies=[Depends(verify_same_origin)])
+    @router.post("/evals/run")
     async def telemetry_eval_run(req: EvalRunReq) -> dict[str, Any]:
         mode = "live" if (req.mode or "").strip().lower() == "live" else "deterministic"
         res = await run_slavik_exam(
@@ -472,7 +472,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def telemetry_shadow_catalog() -> dict[str, Any]:
         return catalog_summary()
 
-    @router.post("/shadow/run", dependencies=[Depends(verify_same_origin)])
+    @router.post("/shadow/run")
     async def telemetry_shadow_run(req: ShadowBenchRunReq) -> dict[str, Any]:
         try:
             job = await shadow_jobs.start_job(
@@ -493,7 +493,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         jobs = shadow_jobs.list_jobs()
         return {"active": shadow_jobs.has_active_job(), "count": len(jobs), "jobs": jobs}
 
-    @router.post("/shadow/jobs/{job_id}/cancel", dependencies=[Depends(verify_same_origin)])
+    @router.post("/shadow/jobs/{job_id}/cancel")
     async def telemetry_shadow_job_cancel(job_id: str) -> dict[str, Any]:
         res = await shadow_jobs.cancel_job(job_id)
         if not res.get("ok"):
@@ -505,14 +505,14 @@ def build_router(pctx: PanelContext) -> APIRouter:
         items = await asyncio.to_thread(list_shadow_branches, data_dir)
         return {"count": len(items), "branches": items}
 
-    @router.delete("/shadow/branches/{branch_id}", dependencies=[Depends(verify_same_origin)])
+    @router.delete("/shadow/branches/{branch_id}")
     async def telemetry_shadow_branch_delete(branch_id: str) -> dict[str, Any]:
         res = await asyncio.to_thread(delete_shadow_branch, data_dir, branch_id)
         if not res.get("ok"):
             raise HTTPException(status_code=404, detail=res.get("error") or "Branch not found")
         return res
 
-    @router.post("/shadow/branches/gc", dependencies=[Depends(verify_same_origin)])
+    @router.post("/shadow/branches/gc")
     async def telemetry_shadow_branches_gc(force_all: bool = False) -> dict[str, Any]:
         res = await asyncio.to_thread(gc_expired_shadow_branches, data_dir, force_all=bool(force_all))
         return {"ok": True, **res}
@@ -540,7 +540,9 @@ def build_router(pctx: PanelContext) -> APIRouter:
         target = (art_dir / filename).resolve()
         if root not in art_dir.parents or art_dir not in target.parents or not target.is_file():
             raise HTTPException(status_code=404, detail="Artifact not found")
-        return FileResponse(str(target), filename=target.name)
+        resp = FileResponse(str(target), filename=target.name)
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; sandbox"
+        return resp
 
     @router.get("/shadow/matrix/{run_id}")
     async def telemetry_shadow_matrix(run_id: int, baseline_id: Optional[int] = None) -> dict[str, Any]:
@@ -569,7 +571,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 base = await pctx.db.get_eval_run(int(cand["id"]))
         return compute_regression_matrix(cur, base)
 
-    @router.post("/shadow/runs/{run_id}/examiner", dependencies=[Depends(verify_same_origin)])
+    @router.post("/shadow/runs/{run_id}/examiner")
     async def telemetry_shadow_examiner_overlay(run_id: int, req: ShadowExaminerOverlayReq) -> dict[str, Any]:
         updated = await pctx.db.update_eval_run_examiner_overlay(
             int(run_id),
@@ -588,7 +590,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def telemetry_reviewer_status(chat_id: Optional[int] = None) -> dict[str, Any]:
         return await pctx.db.get_ai_reviewer_status(chat_id=chat_id)
 
-    @router.post("/reviews/config", dependencies=[Depends(verify_same_origin)])
+    @router.post("/reviews/config")
     async def telemetry_reviewer_config(req: ReviewerConfigReq) -> dict[str, Any]:
         if req.threshold_turns is not None:
             v = max(5, min(500, int(req.threshold_turns)))
@@ -628,7 +630,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         status = await pctx.db.get_ai_reviewer_status(chat_id=chat_id)
         return {"count": len(items), "reviews": items, "status": status}
 
-    @router.post("/reviews", dependencies=[Depends(verify_same_origin)])
+    @router.post("/reviews")
     async def telemetry_reviews_submit(req: AIReviewSubmitReq) -> dict[str, Any]:
         st = await pctx.db.get_ai_reviewer_status(chat_id=req.chat_id or None)
         bench = await compute_benchmark_payload(pctx.db, chat_id=req.chat_id or None, hours=24.0)
@@ -666,8 +668,9 @@ def build_router(pctx: PanelContext) -> APIRouter:
 
     @router.get("/runtime-health")
     async def telemetry_runtime_health() -> dict[str, Any]:
-        """v9.6 Live health of SandboxWarmPool, disk free space, and Shadow Branches storage."""
+        """Live health of SandboxWarmPool, disk, SQLite WAL/locks, active games, and Toster Archive."""
         import shutil as _shutil
+        from contextlib import closing
         sbx_stats: dict[str, Any] = {}
         sbx_obj = getattr(getattr(pctx, "bot", None), "sandbox", None)
         if sbx_obj is not None and hasattr(sbx_obj, "stats"):
@@ -685,17 +688,70 @@ def build_router(pctx: PanelContext) -> APIRouter:
             }
         except Exception:
             pass
-        branches = list_shadow_branches(data_dir)
+        branches = await asyncio.to_thread(list_shadow_branches, data_dir)
         sb_mb = round(sum(float(b.get("size_mb") or 0.0) for b in branches), 1)
+
+        # SQLite & live runtime telemetry
+        db_p = Path(pctx.settings.db_path)
+        wal_p = Path(f"{db_p}-wal")
+        sqlite_info = {
+            "db_mb": round(db_p.stat().st_size / (1024 * 1024), 2) if db_p.is_file() else 0.0,
+            "wal_mb": round(wal_p.stat().st_size / (1024 * 1024), 2) if wal_p.is_file() else 0.0,
+            "write_lock_locked": bool(getattr(pctx.db, "_write_lock", None) and pctx.db._write_lock.locked()),
+            "ro_conn_active": bool(getattr(pctx.db, "_ro_conn", None) is not None),
+        }
+        bot_obj = getattr(pctx, "bot", None)
+        active_games = await pctx.db.list_active_games() if hasattr(pctx.db, "list_active_games") else []
+        timers_map = getattr(getattr(bot_obj, "games", None), "_night_timers", {}) or {}
+        runtime_info = {
+            "active_turns_count": int(getattr(bot_obj, "_active_turns_count", 0) or 0),
+            "bg_tasks_count": len(getattr(bot_obj, "_bg_tasks", set()) or ()),
+            "active_games_count": len(active_games),
+            "active_night_timers": sum(1 for t in timers_map.values() if not t.done()),
+        }
+
+        def _probe_toster_archive() -> dict[str, Any]:
+            ta_path = str(getattr(pctx.settings, "toster_archive_db", "") or "").strip()
+            allowed_raw = str(getattr(pctx.settings, "toster_archive_chats", "") or "").strip()
+            out_ta: dict[str, Any] = {
+                "configured": bool(ta_path),
+                "available": False,
+                "allowed_chats": allowed_raw,
+                "videos_in_archive": 0,
+                "videos_known": 0,
+                "vectors_loaded": 0,
+            }
+            if not ta_path:
+                return out_ta
+            try:
+                from ...tool_domains.toster_archive import TosterArchive
+                arch = TosterArchive.get(ta_path)
+                if not arch.available():
+                    return out_ta
+                out_ta["available"] = True
+                out_ta["vectors_loaded"] = int(len(getattr(arch, "_p_ids", ())))
+                with closing(arch._conn()) as conn_ta:
+                    vids = arch._videos(conn_ta)
+                    cov = arch._coverage(vids)
+                    out_ta["videos_in_archive"] = int(cov.get("videos_in_archive") or 0)
+                    out_ta["videos_known"] = int(cov.get("videos_known") or 0)
+            except Exception as e_ta:
+                out_ta["error"] = str(e_ta)[:120]
+            return out_ta
+
+        toster_info = await asyncio.to_thread(_probe_toster_archive)
         return {
             "ok": True,
             "sandbox": sbx_stats,
             "disk": disk_info,
+            "sqlite": sqlite_info,
+            "runtime": runtime_info,
+            "toster_archive": toster_info,
             "shadow_branches_count": len(branches),
             "shadow_branches_mb": sb_mb,
         }
 
-    @router.post("/traces/{turn_id}/promote-case", dependencies=[Depends(verify_same_origin)])
+    @router.post("/traces/{turn_id}/promote-case")
     async def telemetry_promote_trace_to_case(turn_id: str) -> dict[str, Any]:
         """v9.6 1-Click Promote Trace -> Shadow Bench Case draft JSON."""
         tr = await pctx.db.get_turn_trace_by_turn_id(turn_id)
@@ -732,7 +788,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         }
         return {"ok": True, "case_draft": draft}
 
-    @router.patch("/reviews/{review_id}/action/{item_id}", dependencies=[Depends(verify_same_origin)])
+    @router.patch("/reviews/{review_id}/action/{item_id}")
     async def telemetry_review_action_update(
         review_id: int,
         item_id: str,

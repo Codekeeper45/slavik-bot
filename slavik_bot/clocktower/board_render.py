@@ -32,7 +32,18 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | Ima
                 return ImageFont.truetype(p, size)
             except Exception:
                 pass
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _safe_text(dr: ImageDraw.ImageDraw, xy: tuple[float, float], text: str, *, fill: Any, font: Any, anchor: str = "la") -> None:
+    """Draw text with anchor when FreeType font is loaded, falling back safely for bitmap default font."""
+    try:
+        dr.text(xy, text, fill=fill, font=font, anchor=anchor)
+    except ValueError:
+        dr.text(xy, text, fill=fill, font=font)
 
 
 def _short(text: str, max_len: int = 15) -> str:
@@ -68,8 +79,8 @@ def render_town_square(state: dict[str, Any]) -> bytes:
     }
     title_s = f"БАШНЯ: СЕКТЫ И ФИАЛКИ"
     sub_s = phase_map.get(phase, phase.upper())
-    dr.text((cx, 32), title_s, fill=(238, 212, 162), font=f_title, anchor="mm")
-    dr.text((cx, 66), sub_s, fill=(176, 158, 214), font=f_sub, anchor="mm")
+    _safe_text(dr, (cx, 32), title_s, fill=(238, 212, 162), font=f_title, anchor="mm")
+    _safe_text(dr, (cx, 66), sub_s, fill=(176, 158, 214), font=f_sub, anchor="mm")
 
     players = state.get("players") or []
     n = max(1, len(players))
@@ -80,16 +91,16 @@ def render_town_square(state: dict[str, Any]) -> bytes:
 
     # Center medallion info
     dr.ellipse((cx - 135, cy - 135, cx + 135, cy + 135), fill=(26, 22, 40), outline=(146, 114, 186), width=3)
-    dr.text((cx, cy - 52), f"Живых: {alive_all} / {len(players)}", fill=(235, 232, 245), font=f_sub, anchor="mm")
-    dr.text((cx, cy - 20), f"Порог казни: {thr} гол.", fill=(214, 186, 128), font=f_small, anchor="mm")
+    _safe_text(dr, (cx, cy - 52), f"Живых: {alive_all} / {len(players)}", fill=(235, 232, 245), font=f_sub, anchor="mm")
+    _safe_text(dr, (cx, cy - 20), f"Порог казни: {thr} гол.", fill=(214, 186, 128), font=f_small, anchor="mm")
     if isinstance(block, dict) and block.get("name"):
-        dr.text((cx, cy + 18), "НА ПЛАХЕ:", fill=(235, 92, 92), font=f_small, anchor="mm")
-        dr.text((cx, cy + 44), f"{_short(str(block['name']), 16)} ({block.get('votes', 0)})", fill=(255, 198, 198), font=f_name, anchor="mm")
+        _safe_text(dr, (cx, cy + 18), "НА ПЛАХЕ:", fill=(235, 92, 92), font=f_small, anchor="mm")
+        _safe_text(dr, (cx, cy + 44), f"{_short(str(block['name']), 16)} ({block.get('votes', 0)})", fill=(255, 198, 198), font=f_name, anchor="mm")
     elif state.get("executed_today_uid"):
-        dr.text((cx, cy + 28), "Казнь дня прошла", fill=(180, 120, 130), font=f_small, anchor="mm")
+        _safe_text(dr, (cx, cy + 28), "Казнь дня прошла", fill=(180, 120, 130), font=f_small, anchor="mm")
     else:
         nom_s = "Номинации открыты" if state.get("nominations_open") else "Обсуждение и шептания"
-        dr.text((cx, cy + 28), nom_s, fill=(160, 188, 220), font=f_small, anchor="mm")
+        _safe_text(dr, (cx, cy + 28), nom_s, fill=(160, 188, 220), font=f_small, anchor="mm")
 
     # Circular seat nodes
     radius = 305
@@ -114,8 +125,8 @@ def render_town_square(state: dict[str, Any]) -> bytes:
 
         dr.ellipse((px - node_r, py - node_r, px + node_r, py + node_r), fill=fill_c, outline=out_c, width=4)
         seat_txt = f"#{p['seat']}" if alive else f"X {p['seat']}"
-        dr.text((px, py - 10), seat_txt, fill=(246, 236, 206) if alive else (154, 156, 174), font=f_seat, anchor="mm")
-        dr.text((px, py + 15), _short(str(p.get("name") or ""), 11), fill=(236, 238, 248) if alive else (142, 146, 162), font=f_small, anchor="mm")
+        _safe_text(dr, (px, py - 10), seat_txt, fill=(246, 236, 206) if alive else (154, 156, 174), font=f_seat, anchor="mm")
+        _safe_text(dr, (px, py + 15), _short(str(p.get("name") or ""), 11), fill=(236, 238, 248) if alive else (142, 146, 162), font=f_small, anchor="mm")
 
         # Ghost vote luminous violet orb for dead players who still hold their 1 ghost vote!
         if not alive:
@@ -127,10 +138,11 @@ def render_town_square(state: dict[str, Any]) -> bytes:
 
         # Traveller public role subtitle
         if is_trav and p.get("role_id") in ROLES_BY_ID:
-            dr.text((px, py + node_r + 14), ROLES_BY_ID[p["role_id"]].name_ru, fill=(208, 164, 248), font=f_small, anchor="mm")
+            _safe_text(dr, (px, py + node_r + 14), ROLES_BY_ID[p["role_id"]].name_ru, fill=(208, 164, 248), font=f_small, anchor="mm")
 
     # Legend at bottom
-    dr.text(
+    _safe_text(
+        dr,
         (cx, H - 28),
         "Золотой круг = жив  |  Серый X = мёртв  |  Фиолетовая сфера = есть призрачный жетон голоса",
         fill=(152, 148, 176),
@@ -162,8 +174,8 @@ def render_grimoire_reveal(state: dict[str, Any]) -> bytes:
     banner_col = (44, 108, 186) if win_team == "good" else (164, 34, 46)
     banner_txt = "ПОБЕДА ДОБРА!" if win_team == "good" else ("ПОБЕДА ЗЛА!" if win_team == "evil" else "ИТОГИ ГРИМУАРА")
     dr.rectangle((0, 0, W, 118), fill=banner_col)
-    dr.text((W // 2, 40), f"РАСКРЫТИЕ ГРИМУАРА — {banner_txt}", fill=(252, 244, 224), font=f_title, anchor="mm")
-    dr.text((W // 2, 82), _short(str(win.get("reason") or "Секты и Фиалки"), 82), fill=(242, 236, 248), font=f_sub, anchor="mm")
+    _safe_text(dr, (W // 2, 40), f"РАСКРЫТИЕ ГРИМУАРА — {banner_txt}", fill=(252, 244, 224), font=f_title, anchor="mm")
+    _safe_text(dr, (W // 2, 82), _short(str(win.get("reason") or "Секты и Фиалки"), 82), fill=(242, 236, 248), font=f_sub, anchor="mm")
 
     team_colors = {
         "townsfolk": (98, 174, 252),
@@ -185,20 +197,20 @@ def render_grimoire_reveal(state: dict[str, Any]) -> bytes:
         st_txt = "ЖИВ" if p.get("alive") else f"МЁРТВ ({p.get('death_cause') or 'погиб'})"
 
         dr.rounded_rectangle((36, y - 20, W - 36, y + 24), radius=10, fill=(28, 25, 42), outline=(56, 50, 78), width=2)
-        dr.text((56, y + 2), f"#{p['seat']} {_short(str(p.get('name') or ''), 18)}", fill=(240, 240, 248), font=f_row_b, anchor="lm")
+        _safe_text(dr, (56, y + 2), f"#{p['seat']} {_short(str(p.get('name') or ''), 18)}", fill=(240, 240, 248), font=f_row_b, anchor="lm")
         role_txt = spec.name_ru if spec else rid
         if s_rid != rid and s_spec:
             role_txt += f" (начинал: {s_spec.name_ru})"
         if p.get("philosopher_role_id") in ROLES_BY_ID:
             role_txt += f" [Философ→{ROLES_BY_ID[p['philosopher_role_id']].name_ru}]"
-        dr.text((310, y + 2), _short(role_txt, 34), fill=col, font=f_row_b, anchor="lm")
-        dr.text((700, y + 2), align_badge, fill=al_col, font=f_row_b, anchor="lm")
-        dr.text((800, y + 2), _short(st_txt, 18), fill=(176, 176, 198), font=f_row, anchor="lm")
+        _safe_text(dr, (310, y + 2), _short(role_txt, 34), fill=col, font=f_row_b, anchor="lm")
+        _safe_text(dr, (700, y + 2), align_badge, fill=al_col, font=f_row_b, anchor="lm")
+        _safe_text(dr, (800, y + 2), _short(st_txt, 18), fill=(176, 176, 198), font=f_row, anchor="lm")
         y += 54
 
     bluffs = [ROLES_BY_ID[b].name_ru for b in (state.get("bluffs") or []) if b in ROLES_BY_ID]
     if bluffs:
-        dr.text((W // 2, H - 24), f"Блефы Демона: {', '.join(bluffs)}", fill=(198, 172, 134), font=f_row, anchor="mm")
+        _safe_text(dr, (W // 2, H - 24), f"Блефы Демона: {', '.join(bluffs)}", fill=(198, 172, 134), font=f_row, anchor="mm")
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)

@@ -573,72 +573,8 @@ class SlavikUserbot:
             log.debug("Channel pts prime skipped: %s", e)
 
     async def _idle_sleep_scheduler(self) -> None:
-        """v9.6 Idle-Gated Daily Sleep Cycle: runs System-2 consolidation ONLY when no live turns have
-        been active for >=90s, eliminating live-turn SQLite/CliProxy contention."""
-        while True:
-            try:
-                await asyncio.sleep(45.0)
-                if self._active_turns_count > 0:
-                    continue
-                if (time.monotonic() - self._last_turn_activity_ts) < 90.0:
-                    continue
-                _last_st_ts = getattr(self, "_last_sticker_sync_ts", None)
-                if self.client and self.authorized and (_last_st_ts is None or (time.monotonic() - float(_last_st_ts)) > 21600.0):
-                    self._last_sticker_sync_ts = time.monotonic()
-                    try:
-                        await self.sync_account_stickers(describe_with_vision=True)
-                    except Exception as st_e:
-                        log.debug("Idle sync_account_stickers skipped: %s", st_e)
-                today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
-                candidates = [0] + sorted(self._pending_sleep_chats)
-                for _sc in candidates:
-                    if self._active_turns_count > 0:
-                        break
-                    if self._sleep_days_mem.get(_sc) == today_s:
-                        self._pending_sleep_chats.discard(_sc)
-                        continue
-                    _db_key = f"sleep_done_{_sc}"
-                    _persisted = await self.db.get_setting(_db_key, "")
-                    if _persisted == today_s:
-                        self._sleep_days_mem[_sc] = today_s
-                        self._pending_sleep_chats.discard(_sc)
-                        continue
-                    try:
-                        await self.memory.consolidate_experiences(_sc)
-                        if _sc != 0:
-                            await self.memory_engine.consolidate_chat_system2(_sc)
-                        else:
-                            await self.memory_engine.recompute_chat_federation(
-                                bot_self_id=int(getattr(self.me, "id", 0) or 0)
-                            )
-                        await self.db.set_setting(_db_key, today_s)
-                        self._sleep_days_mem[_sc] = today_s
-                        self._pending_sleep_chats.discard(_sc)
-                    except Exception as se:
-                        log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
-                # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
-                try:
-                    all_chats = await self.db.list_chats()
-                    for ch_d in all_chats:
-                        if self._active_turns_count > 0:
-                            break
-                        cid_d = int(ch_d["chat_id"])
-                        if not int(ch_d.get("enabled") or 0) or not int(ch_d.get("dream_enabled") or 0):
-                            continue
-                        if await self.db.get_setting(f"dream_done_{cid_d}", "") == today_s:
-                            continue
-                        try:
-                            d_res = await run_chat_dream(self.db, self.memory_engine, self.llm, cid_d)
-                            if d_res.get("ok") and not d_res.get("skipped"):
-                                log.info("Nightly dream completed chat=%s cost=$%.5f applied=%s", cid_d, float(d_res.get("cost_usd") or 0.0), d_res.get("applied"))
-                        except Exception as de:
-                            log.warning("Nightly dream failed chat=%s: %s", cid_d, de)
-                except Exception as d_loop_e:
-                    log.debug("Nightly dream scan skipped: %s", d_loop_e)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                log.debug("Idle sleep scheduler error: %s", e)
+        from .proactive_scheduler import run_idle_sleep_scheduler
+        await run_idle_sleep_scheduler(self)
 
     async def _channel_pts_keepalive(self) -> None:
         """Keep active supergroup update streams warm so Telegram never stalls updates into 60-90s Got difference gaps."""
@@ -733,17 +669,25 @@ class SlavikUserbot:
         try:
             lim = max(10, min(500, int(limit or 150)))
             msgs = list(await self.client.get_messages(chat_id, limit=lim) or [])
+            batch_rows: list[tuple[int, int, int, str, str, Optional[int], str, str, str, int, float, int]] = []
             for m in reversed(msgs):
-                if not m:
-                    continue
-                if getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media:
+                if not m or (getattr(m, "action", None) is not None and not (m.raw_text or "").strip() and not m.media):
                     continue
                 if await self.db.get_message_by_id(chat_id, int(m.id)):
                     continue
-                await self._cache_single_message(m, chat_id, {"chat_id": chat_id}, describe_media=False, commit=False)
-                saved += 1
-            if saved:
-                await self.db.conn.commit()
+                rt, rd = self._media_label(m) if m.media else ("", "")
+                r_sender = await m.get_sender()
+                rn = (f"{getattr(r_sender, 'first_name', '') or ''} {getattr(r_sender, 'last_name', '') or ''}".strip()
+                      or getattr(r_sender, "title", "") or str(m.sender_id or 0))
+                batch_rows.append((
+                    chat_id, int(m.id), int(m.sender_id or 0), rn, getattr(r_sender, "username", "") or "",
+                    (m.reply_to.reply_to_msg_id if m.reply_to else None),
+                    self._format_forwarded_text(m, m.raw_text or ""), rt, rd,
+                    1 if (self.me and m.sender_id == self.me.id) else 0,
+                    m.date.timestamp() if m.date else time.time(), self._extract_thread_id(m),
+                ))
+            if batch_rows:
+                saved = await self.db.save_messages_batch(batch_rows)
                 self._spawn_bg(self.vec_mem.sync_chat_index(chat_id))
             log.info("Backfilled %d recent messages for chat=%s", saved, chat_id)
         except Exception as e:
@@ -2149,7 +2093,13 @@ class SlavikUserbot:
                 return "context_ai"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
-        g_trig, g_rsn = await classify_group_game_trigger(self.games, chat, cid, snd_id, low)
+        _g_tid = self._extract_thread_id(event.message)
+        _is_rep_other_human = bool(event.is_reply) and not (
+            getattr(event.reply_to, "forum_topic", False) and not getattr(event.reply_to, "reply_to_top_id", None)
+        )
+        g_trig, g_rsn = await classify_group_game_trigger(
+            self.games, chat, cid, snd_id, low, thread_id=_g_tid, is_reply_to_other_human=_is_rep_other_human,
+        )
         if g_trig:
             self._record_trigger_meta(cid, mid, reason=g_rsn)
             return g_trig
@@ -2821,345 +2771,14 @@ class SlavikUserbot:
         )
 
     async def _run_proactive_agenda_turn(
-        self,
-        chat: dict[str, Any],
-        item: dict[str, Any],
-        *,
-        is_explicit: bool,
+        self, chat: dict[str, Any], item: dict[str, Any], *, is_explicit: bool,
     ) -> tuple[str, bool]:
-        """Run a full Slavik-voiced, memory-aware, tool-capable turn for reminders & proactive initiatives
-        (instead of a bare 1-line LLM call without persona, chat history, memory, or tools)."""
-        cid = int(chat["chat_id"])
-        tid = int(item.get("thread_id") or 0)
-        about = str(item.get("about") or "").strip()
-        target = str(item.get("target_user") or "чат").strip()
-        is_dm = cid > 0
-        mdl = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
-        persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        allow_stickers = bool(chat.get("allow_stickers", 1))
-        stickers = await self.db.list_stickers(approved_only=True) if allow_stickers else []
-        recent = await self.db.get_recent_messages(cid, limit=18, thread_id=(tid or None))
-        summary_row = await self.db.get_summary(cid)
-        dl = self.living.get_cached_daily_life() if hasattr(self, "living") else {}
-        dl_hint = self.living.format_daily_life_hint(dl) if (dl and (dl.get("blocks") or dl.get("topics"))) else ""
-        s1_dyn = ""
-        stable_world = ""
-        if getattr(self, "memory_engine", None) is not None:
-            try:
-                s1 = await self.memory_engine.recall_system1(
-                    chat_id=cid,
-                    query=about or target,
-                    sender_id=0,
-                    thread_id=tid,
-                    owner_id=int(self.settings.owner_id or 0),
-                )
-                s1_dyn = s1.rendered_dynamic_block or ""
-                stable_world = s1.stable_world_block or ""
-            except Exception:
-                pass
-        if str(persona.get("id") or "slavik") == "slavik":
-            stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
-        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
-        hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(self.settings.owner_id or 0))
-        ctx_parts: list[str] = []
-        if stable_world.strip():
-            ctx_parts.append(stable_world.strip())
-        if summary_row.get("rolling_summary"):
-            ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
-        if s1_dyn.strip():
-            ctx_parts.append(s1_dyn.strip()[:1400])
-        if dl_hint.strip():
-            ctx_parts.append("### ТВОЙ НАСТРОЙ ДНЯ\n" + dl_hint.strip()[:600])
-        if hist_lines:
-            ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА\n" + "\n".join(hist_lines[-14:]))
-        if is_explicit:
-            task_note = (
-                f"Наступило время запланированного напоминания для {target}: «{about}». "
-                "Напиши живое, понятное и естественное сообщение в своём голосе Славика (можно при желании "
-                "подкрепить метким стикером или мемом, если к месту)."
-            )
-        else:
-            task_note = (
-                f"Ты сам решил проявить живую инициативу в чате (повод для {target}: «{about}»). "
-                "Выйди естественно, как свой участник чата — без ассистентских приветствий, без «кстати, хочу напомнить». "
-                "Можешь вспомнить историю, подкинуть тему/байку/острую шутку, кинуть стикер (`send_sticker`) или мем (`media_vault`), "
-                "либо вбросить дерзкий опрос (`telegram_poll`). Если видишь, что в чате сейчас это не в кассу — ответь `[SILENT]`."
-            )
-        ctx_parts.append(f"### ЗАДАЧА ВЫХОДА\n{task_note}")
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": static_sys},
-            {"role": "user", "content": "\n\n".join(ctx_parts)},
-        ]
-        # Safe proactive tool subset strictly respecting chat permissions
-        allowed_tool_names: set[str] = {"chat_search", "recall", "memory_open", "web_search", "chat_sql", "chat_analytics", "telegram_poll"}
-        if allow_stickers:
-            allowed_tool_names.update({"send_sticker", "media_vault"})
-        if not is_explicit and bool(chat.get("allow_art", 1)):
-            allowed_tool_names.add("generate_art")
-        if bool(chat.get("allow_sandbox", 1)) and not bool(chat.get("sandbox_owner_only", 0)):
-            allowed_tool_names.add("python_repl")
-        proactive_tools = [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in allowed_tool_names]
-
-        turn_id = f"ag_{uuid.uuid4().hex[:8]}"
-        tctx = ToolContext(
-            client=self.client,
-            db=self.db,
-            llm=self.llm,
-            memory=self.memory,
-            quotas=self.quotas,
-            sender=self.sender,
-            art=self.art,
-            fish=self.fish,
-            sandbox=self.sandbox,
-            settings=self.settings,
-            chat=chat,
-            chat_id=cid,
-            msg_id=int(tid or 0),
-            sender_id=0,
-            sender_name=target,
-            sender_username="",
-            is_dm=is_dm,
-            media_gate=self.media_gate,
-            vec_mem=self.vec_mem,
-            memory_engine=self.memory_engine,
-            ref_engine=self.ref_engine,
-            games=self.games,
-            skills_forge=self.skills_forge,
-            sticker_pack=self.sticker_pack,
-            stream_moments=getattr(self, "stream_moments", None),
-            owner_alert_fn=self._send_owner_alert,
-            on_write_forbidden=lambda exc: self._handle_chat_access_error(cid, str(chat.get("title") or cid), exc),
-            thread_id=tid,
-            reply_to_id=None,
-            trigger_text=about,
-            persona=persona,
-            turn_id=turn_id,
-            trigger_kind="proactive",
-            is_owner_verified=False,
-        )
-        executor = ToolExecutor(tctx)
-        final_txt = ""
-        t_start = time.monotonic()
-        for step_p in range(4):
-            last_p = (step_p == 3) or ((time.monotonic() - t_start) > 35.0)
-            res = await asyncio.wait_for(
-                self.llm.chat_complete(
-                    messages,
-                    model=mdl,
-                    tools=(None if last_p else proactive_tools),
-                    tool_choice="auto",
-                    temperature=float(persona.get("temperature") or 0.9),
-                    reasoning_effort="none",
-                    max_tokens=900,
-                    session_key=f"agenda_{cid}",
-                    allow_empty=bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn),
-                ),
-                timeout=25.0,
-            )
-            tcalls = res.get("tool_calls") or []
-            if not tcalls or last_p:
-                final_txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip())
-                break
-            messages.append(res.get("raw_message") or {"role": "assistant", "content": res.get("content") or "", "tool_calls": tcalls})
-            for tc in tcalls[:3]:
-                fn = (tc.get("function") or {}).get("name", "")
-                raw_a = (tc.get("function") or {}).get("arguments", "{}")
-                try:
-                    p_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
-                    if not isinstance(p_args, dict):
-                        p_args = {}
-                except Exception:
-                    p_args = {}
-                if fn not in allowed_tool_names:
-                    out_p = f"Инструмент {fn} недоступен в проактивном выходе."
-                else:
-                    try:
-                        out_p, _, _ = await asyncio.wait_for(executor.execute_detailed(fn, p_args), timeout=20.0)
-                    except Exception as te_p:
-                        out_p = f"Ошибка {fn}: {str(te_p)[:140]}"
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out_p)[:2000]})
-        if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_txt or "", flags=re.I):
-            final_txt = ""
-        sent_via_tools = bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn or tctx.sent_voice_in_turn)
-        return self._clean_final_text(final_txt), sent_via_tools
+        from .proactive_scheduler import run_proactive_agenda_turn
+        return await run_proactive_agenda_turn(self, chat, item, is_explicit=is_explicit)
 
     async def _agenda_ticker(self) -> None:
-        while True:
-            try:
-                await asyncio.sleep(60)
-                if not self.client or not self.authorized:
-                    continue
-                # One-time idempotent backfill of relationship_events from existing vivid chat events/memes
-                if getattr(self, "memory_engine", None) is not None and not getattr(self, "_rel_backfill_checked", False):
-                    self._rel_backfill_checked = True
-                    try:
-                        if await self.db.get_setting("rel_events_backfilled_v1", "") != "1":
-                            bf_res = await self.memory_engine.backfill_relationship_events(max_per_chat=80)
-                            await self.db.set_setting("rel_events_backfilled_v1", "1")
-                            log.info("Relationship events backfill completed: %s", bf_res)
-                    except Exception as _bfe:
-                        log.debug("Relationship events backfill skipped: %s", _bfe)
-                _, hour, _ = self.living._today_local()
-                now = time.time()
-                due = await self.db.list_due_agenda(now, limit=8)
-                for item in due:
-                    iid = int(item["id"])
-                    cid = int(item["chat_id"])
-                    is_explicit = int(item.get("created_by") or 0) > 0
-                    rec = str(item.get("recurrence") or "").strip()
-                    tid = int(item.get("thread_id") or 0)
-                    chat = await self.db.get_chat(cid)
-                    if not chat or not chat.get("enabled"):
-                        await self.db.mark_agenda_status(iid, "skipped")
-                        await self.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                        continue
-                    if not is_explicit and not chat.get("allow_proactive", 0):
-                        await self.db.mark_agenda_status(iid, "skipped")
-                        await self.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                        continue
-                    if not is_explicit and 1 <= hour < 9:
-                        # Defer night proactive items to 09:00 so they never starve explicit reminders in LIMIT 8!
-                        await self.db.reschedule_agenda(iid, now + max(30, (9 - hour) * 60) * 60)
-                        continue
-                    if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
-                        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
-                        if nxt:
-                            await self.db.reschedule_agenda(iid, nxt)
-                        else:
-                            await self.db.mark_agenda_status(iid, "expired")
-                            await self.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                        continue
-                    if not is_explicit and (
-                        not _in_active_hours(chat.get("active_hours", ""))
-                        or (now - self._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC)
-                    ):
-                        # Outside the chat's hours or pinged recently: postpone instead of spamming
-                        await self.db.reschedule_agenda(iid, now + 30 * 60)
-                        continue
-                    await self.db.mark_agenda_status(iid, "sending")
-                    try:
-                        txt, sent_via_tools = await self._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
-                        if not txt and not sent_via_tools and is_explicit:
-                            txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
-                        if txt:
-                            sent = await self.sender.send_burst(
-                                self.client, cid, txt,
-                                reply_to=(tid if tid > 0 else None),
-                                burst_enabled=False,
-                                human_typos=bool(chat.get("human_typos", 0)),
-                                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                            )
-                            if sent:
-                                await self._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
-                        if not is_explicit and (txt or sent_via_tools):
-                            self._last_proactive[cid] = time.time()
-                        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
-                        if nxt:
-                            await self.db.reschedule_agenda(iid, nxt)
-                            await self.db.mark_agenda_status(iid, "pending")
-                        else:
-                            await self.db.mark_agenda_status(iid, "sent")
-                            await self.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                    except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-                        await self._handle_chat_access_error(cid, str(chat.get("title") or ""), ae)
-                        await self.db.mark_agenda_status(iid, "skipped")
-                        await self.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                    except Exception as e:
-                        log.warning("agenda item %s failed: %s", iid, e)
-                        await self.db.mark_agenda_status(iid, "failed")
-
-                # Phase 5: Memory- & Life-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1;
-                # NEVER touches spontaneous! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).
-                if not (1 <= hour < 9) and (now - self._last_initiative_check_ts) >= 600.0 and self._active_turns_count == 0:
-                    self._last_initiative_check_ts = now
-                    today_init = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
-                    try:
-                        dl_cur = self.living.get_cached_daily_life() if hasattr(self, "living") else {}
-                        dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
-                        dl_itch = str(dl_cur.get("creative_itch") or "").strip()
-                        for ch_i in await self.db.list_chats():
-                            cid_i = int(ch_i["chat_id"])
-                            if (
-                                not int(ch_i.get("enabled") or 0)
-                                or not int(ch_i.get("allow_context_ai") or 0)
-                                or not int(ch_i.get("allow_proactive") or 0)
-                            ):
-                                continue
-                            if not _in_active_hours(ch_i.get("active_hours", "")):
-                                continue
-                            if (now - self._last_proactive.get(cid_i, 0.0)) < max(PROACTIVE_MIN_GAP_SEC, 6 * 3600.0):
-                                continue
-                            if await self.db.get_setting(f"initiative_done_{cid_i}", "") == today_init:
-                                continue
-                            recent_i = await self.db.get_recent_messages(cid_i, limit=1)
-                            if not recent_i:
-                                continue
-                            last_ts_i = float(recent_i[-1].get("ts") or 0.0)
-                            age_i = now - last_ts_i
-                            # Only gently nudge chats that were active recently (within 7d) and quiet for >= 3h
-                            if age_i < 3 * 3600.0 or age_i > 7 * 86400.0:
-                                continue
-                            ripe_loops = await self.memory_engine.list_ripe_open_loops(
-                                cid_i, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=1
-                            )
-                            if ripe_loops:
-                                loop_it = ripe_loops[0]
-                                sub_u = int(loop_it.get("subject_user_id") or 0)
-                                target_lbl = "чат"
-                                if sub_u > 0:
-                                    pt_u = await self.memory_engine.get_user_portrait(cid_i, sub_u)
-                                    if pt_u and pt_u.get("display_name"):
-                                        target_lbl = str(pt_u["display_name"])[:40]
-                                stmt_l = str(loop_it.get("statement") or "").strip()[:180]
-                                if not stmt_l:
-                                    continue
-                                await self.db.create_agenda_item(
-                                    chat_id=cid_i,
-                                    target_user=target_lbl,
-                                    about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
-                                    ping_at=now + 60.0,
-                                    created_by=0,
-                                )
-                                await self.db.set_setting(f"initiative_done_{cid_i}", today_init)
-                                await self.memory_engine.cool_down_item(
-                                    chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
-                                )
-                                emit_event(
-                                    "memory_initiative_scheduled",
-                                    chat_id=cid_i,
-                                    ok=True,
-                                    data={"kind": "open_loop", "loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
-                                )
-                                break
-                            # No ripe open_loop -> allow organic daily topic / creative itch / local meme spark!
-                            spark_seed = ""
-                            if dl_topics:
-                                spark_seed = dl_topics[abs(cid_i) % len(dl_topics)][:180]
-                            elif dl_itch:
-                                spark_seed = dl_itch[:180]
-                            if not spark_seed:
-                                continue
-                            await self.db.create_agenda_item(
-                                chat_id=cid_i,
-                                target_user="чат",
-                                about=f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
-                                ping_at=now + 60.0,
-                                created_by=0,
-                            )
-                            await self.db.set_setting(f"initiative_done_{cid_i}", today_init)
-                            emit_event(
-                                "memory_initiative_scheduled",
-                                chat_id=cid_i,
-                                ok=True,
-                                data={"kind": "daily_spark", "seed": spark_seed},
-                            )
-                            break  # At most 1 initiative scheduled per 10-minute sweep
-                    except Exception as init_e:
-                        log.debug("Memory initiative sweep skipped: %s", init_e)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                log.debug("agenda_ticker error: %s", e)
+        from .proactive_scheduler import run_agenda_ticker
+        await run_agenda_ticker(self)
 
     def _format_forwarded_text(self, message, raw_text: str) -> str:
         fwd = getattr(message, "fwd_from", None)
@@ -3306,7 +2925,11 @@ class SlavikUserbot:
                 await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
 
-        if not chat.get("enabled") and not (is_dm and is_owner):
+        from .clocktower.tg_bridge import is_active_game_dm_player
+        is_scoped_game_dm = bool(
+            is_dm and not is_owner and not chat.get("enabled") and await is_active_game_dm_player(self.games, sender_id)
+        )
+        if not chat.get("enabled") and not (is_dm and is_owner) and not is_scoped_game_dm:
             return
 
         # Telemetry strictly AFTER chat-enabled privacy gate so disabled/private chats are NEVER logged!
@@ -3365,22 +2988,23 @@ class SlavikUserbot:
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
         )
-        if stored_text and hasattr(self, "associations"):
+        if stored_text and hasattr(self, "associations") and not is_scoped_game_dm:
             try:
                 self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)
             except Exception:
                 pass
-        if sender_id > 0 and not is_self_chat_admin and not is_peer_chan:
+        if sender_id > 0 and not is_self_chat_admin and not is_peer_chan and not is_scoped_game_dm:
             if not is_dm and hasattr(self.db, "touch_chat_member_activity"):
                 self._spawn_bg(self.db.touch_chat_member_activity(chat_id, sender_id, seen_ts=time.time()))
-            self.enrichment.schedule_user_enrichment(
-                self.client,
-                user_id=sender_id,
-                sender_entity=sender,
-                display_name=sender_name,
-                username=sender_username,
-                chat_allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-            )
+            if sender_id not in getattr(self.sender, "_virtual_dm_inbox", {}):
+                self.enrichment.schedule_user_enrichment(
+                    self.client,
+                    user_id=sender_id,
+                    sender_entity=sender,
+                    display_name=sender_name,
+                    username=sender_username,
+                    chat_allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                )
         # Correlate human replies to Slavik and post-autonomous follow-ups back to turn_id (skip ignored users!)
         if not is_ignored_sender:
             try:
@@ -3411,14 +3035,14 @@ class SlavikUserbot:
         decision_score = tmeta.get("decision_score")
         decision_log_id = tmeta.get("decision_log_id")
         # Skip premature pre-vision indexing when a triggered media message will be described & indexed right below
-        if (stored_text.strip() or m_cheap.strip()) and not (triggered and getattr(event, "media", None)):
+        if not is_scoped_game_dm and (stored_text.strip() or m_cheap.strip()) and not (triggered and getattr(event, "media", None)):
             self._spawn_bg(
                 self.vec_mem.index_single_message(
                     chat_id=chat_id, msg_id=event.id, author=sender_name,
                     text=stored_text, media_desc=m_cheap, thread_id=thread_id,
                 )
             )
-        if sender_id > 0:
+        if sender_id > 0 and not is_scoped_game_dm:
             msg_cnt, p_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
             if msg_cnt == 1 or msg_cnt >= 15:
                 self._spawn_bg(self.memory.maybe_update_user_facts(chat_id, sender_id, sender_name, sender_username))
@@ -3428,12 +3052,13 @@ class SlavikUserbot:
                         chat_id, sender_id, sender_name, sender_username, owner_id=self.settings.owner_id
                     )
                 )
-        _cc = self._msg_since_compress.get(chat_id, 0) + 1
-        if _cc >= 15:
-            self._msg_since_compress[chat_id] = 0
-            self._spawn_bg(self.memory.maybe_compress_history(chat_id))
-        else:
-            self._msg_since_compress[chat_id] = _cc
+        if not is_scoped_game_dm:
+            _cc = self._msg_since_compress.get(chat_id, 0) + 1
+            if _cc >= 15:
+                self._msg_since_compress[chat_id] = 0
+                self._spawn_bg(self.memory.maybe_compress_history(chat_id))
+            else:
+                self._msg_since_compress[chat_id] = _cc
         emit_event(
             "trigger_eval",
             chat_id=chat_id,
@@ -4286,6 +3911,7 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         already_shown_ids=_shown_ids,
                         already_shown_self_slugs=_shown_self_slugs,
+                        include_self_lore=_is_slavik_persona,
                         toster_archive_path=_ta_assoc_path,
                         max_items=4,
                     )
@@ -4298,8 +3924,14 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
-            from .style_coach import should_skip_style_coach_trivial
-            if _sc_enabled and not should_skip_style_coach_trivial(trigger_text, has_media=has_media) and hasattr(self.llm, "chat_complete"):
+            _skip_sc = False
+            if _sc_enabled and hasattr(self.llm, "chat_complete"):
+                try:
+                    from .style_coach import should_skip_style_coach_trivial
+                    _skip_sc = should_skip_style_coach_trivial(trigger_text, has_media=has_media)
+                except Exception:
+                    _skip_sc = False
+            if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
                     _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY

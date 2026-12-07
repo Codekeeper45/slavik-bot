@@ -42,9 +42,11 @@ async def test_1_memory_dedicated_conn_verified_use_vec_tombstone_and_open_loop(
     try:
         eng = MemoryEngine(db)
         await eng.ensure_schema()
-        # Dedicated WAL connection isolated from db.conn commits
-        assert eng.conn is not db.conn
-        assert eng.conn in db._extra_conns
+        # v10.9: Single shared SQLite writer (`db.conn`) eliminates WAL cross-connection write-lock deadlocks,
+        # while dedicated read-only WAL connection (`ro_conn`) isolates hot System-1 reads cleanly.
+        assert eng.conn is db.conn
+        assert eng.ro_conn is not db.conn
+        assert eng.ro_conn in db._extra_conns
 
         cid = -1007501
         r = await eng.upsert_memory_item(

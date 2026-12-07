@@ -595,9 +595,10 @@ def resolve_role_id(query: str) -> Optional[str]:
     if q in _ALIAS_MAP:
         return _ALIAS_MAP[q]
     # Prefix / stem match for Russian declensions ("часовщиком", "фан гу", "цереновусом", "каргой")
-    for k, rid in _ALIAS_MAP.items():
-        if len(k) >= 4 and (q.startswith(k[: max(4, len(k) - 2)]) or k.startswith(q[: max(4, len(q) - 2)])):
-            return rid
+    if len(q) >= 4:
+        for k, rid in _ALIAS_MAP.items():
+            if len(k) >= 4 and (q.startswith(k[: max(4, len(k) - 2)]) or k.startswith(q[: max(4, len(q) - 2)])):
+                return rid
     return None
 
 

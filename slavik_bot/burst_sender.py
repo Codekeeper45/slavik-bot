@@ -697,6 +697,11 @@ class AntiBanSender:
         self._flood_until: float = 0.0
         # Bounded registry of our own outgoing message ids (reaction attribution, deletion awareness)
         self._own_msgs: "OrderedDict[tuple[int, int], float]" = OrderedDict()
+        # Operator-authenticated virtual DM inbox sink (strictly empty in normal production)
+        self._virtual_dm_inbox: dict[int, list[dict[str, Any]]] = {}
+        self._virtual_msg_seq: int = 800_000_000
+        self._sim_capture_chat_id: int = 0
+        self._sim_capture_out: list[dict[str, Any]] = []
 
     def _chat_lock(self, chat_id: int) -> asyncio.Lock:
         cid = int(chat_id)
@@ -862,6 +867,28 @@ class AntiBanSender:
             return []
         sent_ids: list[int] = []
         receipts: list[dict] = []
+        if int(chat_id) in self._virtual_dm_inbox:
+            for idx, raw_chunk in enumerate(parts):
+                self._virtual_msg_seq += 1
+                mid = self._virtual_msg_seq
+                plain_chunk = strip_html_tags(raw_chunk)
+                self._virtual_dm_inbox[int(chat_id)].append({
+                    "msg_id": mid,
+                    "ts": time.time(),
+                    "text": plain_chunk,
+                    "reply_to": reply_to,
+                    "thread_id": int(thread_id or 0),
+                })
+                sent_ids.append(mid)
+                receipts.append({
+                    "msg_id": mid,
+                    "text": plain_chunk,
+                    "clean_text": plain_chunk,
+                    "reply_to": reply_to,
+                    "chunk_idx": idx,
+                })
+                self._remember_own(chat_id, mid)
+            return receipts if return_receipts else sent_ids
         async with self._chat_lock(chat_id):
             for idx, raw_chunk in enumerate(parts):
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
@@ -989,6 +1016,14 @@ class AntiBanSender:
                         "chunk_idx": idx,
                     })
                 self._mark_sent(chat_id, mid)
+                if self._sim_capture_chat_id and int(chat_id) == self._sim_capture_chat_id:
+                    self._sim_capture_out.append({
+                        "kind": "text",
+                        "msg_id": int(mid or 0),
+                        "text": plain_chunk,
+                        "thread_id": int(thread_id or 0),
+                        "reply_to": actual_rt,
+                    })
                 emit_event(
                     "outbound_send",
                     chat_id=chat_id,
@@ -1052,6 +1087,18 @@ class AntiBanSender:
                 return await client.send_file(chat_id, file_obj, **kw)
             return _do
 
+        if int(chat_id) in self._virtual_dm_inbox:
+            self._virtual_msg_seq += 1
+            mid_v = self._virtual_msg_seq
+            self._virtual_dm_inbox[int(chat_id)].append({
+                "msg_id": mid_v,
+                "ts": time.time(),
+                "text": f"[file:{action}] {strip_html_tags(caption or '')}".strip(),
+                "reply_to": reply_to,
+                "thread_id": int(thread_id or 0),
+            })
+            self._remember_own(chat_id, mid_v)
+            return mid_v
         fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
         eff_rt = reply_to if reply_to is not None else fallback_rt
         async with self._lock:

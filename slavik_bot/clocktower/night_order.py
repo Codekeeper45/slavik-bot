@@ -14,7 +14,7 @@ from __future__ import annotations
 import random
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from .grimoire import (
     apply_barber_swap,
@@ -494,6 +494,64 @@ def _execute_passive_step(state: dict[str, Any], step: dict[str, Any]) -> list[d
     return dms
 
 
+_NON_ROLE_STEPS = frozenset({"minion_info", "demon_info", "evil_twin", "barber", "sweetheart", "sage"})
+_ON_DEATH_ROLES = frozenset({"barber", "sweetheart", "sage"})
+
+
+def _slot_order_for_kind(kind: str, is_first_night: bool) -> int:
+    slots = FIRST_NIGHT_SLOTS if is_first_night else OTHER_NIGHT_SLOTS
+    for num, k in slots:
+        if k == kind:
+            return num
+    return 45  # sensible mid-night default (e.g., Philosopher->Clockmaker on Night 2+)
+
+
+def _insert_ordered_night_step(state: dict[str, Any], cur_idx: int, step: dict[str, Any]) -> None:
+    """Insert a dynamically gained night step at its canonical night-order slot among remaining steps."""
+    nq = state.setdefault("night_queue", [])
+    is_fn = state.get("phase") == "first_night"
+    target_slot = _slot_order_for_kind(str(step.get("kind") or ""), is_fn)
+    # Prevent duplicate identical (kind, actor_uid) ahead in queue
+    for ex in nq[cur_idx + 1 :]:
+        if ex.get("kind") == step.get("kind") and int(ex.get("actor_uid") or 0) == int(step.get("actor_uid") or 0):
+            return
+    insert_at = len(nq)
+    for pos in range(cur_idx + 1, len(nq)):
+        if _slot_order_for_kind(str(nq[pos].get("kind") or ""), is_fn) > target_slot:
+            insert_at = pos
+            break
+    nq.insert(insert_at, step)
+
+
+def _sync_role_change_in_night_queue(state: dict[str, Any], cur_idx: int, changed_uids: Sequence[int]) -> None:
+    """After a mid-night role swap/mutation (Snake Charmer / Pit-Hag / Barber), ensure remaining
+    night steps wake the player who NOW holds that role if its canonical slot is still ahead."""
+    is_fn = state.get("phase") == "first_night"
+    nq = state.get("night_queue") or []
+    cur_kind = str(nq[cur_idx].get("kind") or "") if 0 <= cur_idx < len(nq) else ""
+    cur_slot = _slot_order_for_kind(cur_kind, is_fn)
+    for uid in changed_uids:
+        p = get_player(state, int(uid))
+        if not p or not has_active_ability(state, p):
+            continue
+        rid = effective_role_id(p)
+        if rid in _ON_DEATH_ROLES:
+            continue
+        spec = ROLES_BY_ID.get(rid)
+        if not spec:
+            continue
+        acts = (spec.first_night > 0) if is_fn else (spec.other_night > 0)
+        if not acts:
+            continue
+        if _slot_order_for_kind(rid, is_fn) <= cur_slot:
+            continue
+        _insert_ordered_night_step(
+            state,
+            cur_idx,
+            {"kind": rid, "actor_uid": int(uid), "interactive": bool(spec.needs_night_choice), "substage": "choose"},
+        )
+
+
 def advance_night_queue(state: dict[str, Any]) -> list[dict[str, Any]]:
     """Process all consecutive passive steps and prompt the next interactive player (or finish Night -> Dawn)."""
     dms: list[dict[str, Any]] = []
@@ -501,14 +559,20 @@ def advance_night_queue(state: dict[str, Any]) -> list[dict[str, Any]]:
     while int(state.get("night_idx") or 0) < len(nq):
         idx = int(state["night_idx"])
         step = nq[idx]
+        kind = str(step.get("kind") or "")
+        uid = int(step.get("actor_uid") or 0)
+        # Validate actor still exists, is active, and still holds this role (guards mid-night swaps!)
+        if kind not in _NON_ROLE_STEPS and uid > 0:
+            p = get_player(state, uid)
+            if not p or not has_active_ability(state, p) or effective_role_id(p) != kind:
+                state["night_idx"] = idx + 1
+                continue
         if not step.get("interactive"):
             dms.extend(_execute_passive_step(state, step))
             state["night_idx"] = idx + 1
             continue
-        # Validate actor still exists / active (except Barber which uses Demon)
-        uid = int(step.get("actor_uid") or 0)
         p = get_player(state, uid)
-        if not p or (step.get("kind") != "barber" and not has_active_ability(state, p)):
+        if not p or (kind != "barber" and not has_active_ability(state, p)):
             state["night_idx"] = idx + 1
             continue
         # Prompt active player and pause queue for their DM reply
@@ -537,6 +601,7 @@ def finish_night_to_dawn(state: dict[str, Any]) -> None:
     state["executed_today_uid"] = 0
     state["executed_today_reason"] = ""
     state["on_the_block"] = None
+    state["highest_tie_votes"] = 0
     state["active_vote"] = None
     state["nominations_open"] = False
     state["abnormal_events"] = []  # Mathematician counts since dawn!
@@ -631,24 +696,42 @@ def submit_night_choice(
     # 1. Harlot consent substage
     if kind == "harlot" and step.get("substage") == "consent":
         low = txt.lower()
-        consented = (low in ("да", "yes", "ага", "+", "ок", "согласен", "согласна")) if not is_autopilot else False
+        yes_set = ("да", "yes", "ага", "+", "ок", "согласен", "согласна")
+        no_set = ("нет", "no", "не", "-", "отказ", "отказываюсь", "не согласен", "не согласна", "пас")
+        if not is_autopilot and low not in yes_set and low not in no_set:
+            return {"ok": False, "handled": False, "message": "Ответь «да» или «нет», согласен(на) ли открыть свою роль Куртизанке."}
+        consented = (low in yes_set) if not is_autopilot else False
         hp = get_player(state, int(step["actor_uid"]))
         tp = get_player(state, int(step["consent_uid"]))
         if consented and hp and tp:
-            tr_spec = ROLES_BY_ID.get(str(tp.get("role_id") or ""))
+            hp_sober = is_sober_and_healthy(state, int(hp["uid"]))
+            if hp_sober:
+                tr_spec = ROLES_BY_ID.get(str(tp.get("role_id") or ""))
+                shown_name = tr_spec.name_ru if tr_spec else tp["role_id"]
+            else:
+                fake_rid = random.choice([r for r in ALL_NON_TRAVELLER_IDS if r != tp.get("role_id")] or list(ALL_NON_TRAVELLER_IDS))
+                shown_name = ROLES_BY_ID[fake_rid].name_ru
             extra_dms.append({
                 "uid": int(hp["uid"]),
-                "text": f"💋 **Куртизанка:** {tp['name']} согласился открыть свою роль — это **{tr_spec.name_ru if tr_spec else tp['role_id']}**!",
+                "text": f"💋 **Куртизанка:** {tp['name']} согласился открыть свою роль — это **{shown_name}**!",
             })
-            # Storyteller chance/decision: default 35% risk both die if target is evil, 15% if good
-            die_prob = 0.45 if tp.get("alignment") == "evil" else 0.15
-            if random.random() < die_prob:
+            die_prob = (0.45 if tp.get("alignment") == "evil" else 0.15) if hp_sober else 0.0
+            if die_prob > 0 and random.random() < die_prob:
                 apply_death(state, int(hp["uid"]), cause="harlot")
                 apply_death(state, int(tp["uid"]), cause="harlot")
                 state.setdefault("night_pending_deaths", []).extend([
                     {"uid": int(hp["uid"]), "name": hp["name"], "cause": "harlot"},
                     {"uid": int(tp["uid"]), "name": tp["name"], "cause": "harlot"},
                 ])
+                dyn_h: list[dict[str, Any]] = []
+                if state.get("barber_died_pending"):
+                    dem_p = next((x for x in (state.get("players") or []) if x.get("alive") and ROLES_BY_ID.get(str(x.get("role_id") or ""), ROLES_BY_ID["clockmaker"]).team == "demon"), None)
+                    if dem_p:
+                        dyn_h.append({"kind": "barber", "actor_uid": int(dem_p["uid"]), "interactive": True})
+                if state.get("sweetheart_pending_pick"):
+                    dyn_h.append({"kind": "sweetheart", "actor_uid": 0, "interactive": False})
+                for ds in dyn_h:
+                    _insert_ordered_night_step(state, idx, ds)
             reply_dm = "Принято — ты открыл(а) свою роль Куртизанке."
         else:
             if hp:
@@ -656,7 +739,7 @@ def submit_night_choice(
             reply_dm = "Принято — ты отказался открывать свою роль."
         state["night_idx"] = idx + 1
         extra_dms.extend(advance_night_queue(state))
-        return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") != "first_night" and state.get("phase") != "other_night"}
+        return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") not in ("first_night", "other_night")}
 
     # 2. Philosopher (once per game, optional pass)
     if kind == "philosopher":
@@ -670,11 +753,14 @@ def submit_night_choice(
             if not ok_p:
                 return {"ok": False, "handled": False, "message": msg_p}
             reply_dm = f"Принято! Ты перенял способность роли **{ROLES_BY_ID[rid].name_ru}**."
-            # Dynamically insert the copied role's night step if it acts tonight!
-            spec_c = ROLES_BY_ID[rid]
-            is_fn = state.get("phase") == "first_night"
-            if (is_fn and spec_c.first_night > 0) or ((not is_fn) and spec_c.other_night > 0):
-                _insert_dynamic_steps_after(state, idx, [{"kind": rid, "actor_uid": expected_uid, "interactive": bool(spec_c.needs_night_choice), "substage": "choose"}])
+            # Dynamically insert the copied role at its canonical night-order slot (NEVER trigger on-death roles immediately!)
+            if rid not in _ON_DEATH_ROLES:
+                spec_c = ROLES_BY_ID[rid]
+                is_fn = state.get("phase") == "first_night"
+                if (is_fn and spec_c.first_night > 0) or ((not is_fn) and (spec_c.other_night > 0 or rid == "clockmaker")):
+                    _insert_ordered_night_step(
+                        state, idx, {"kind": rid, "actor_uid": expected_uid, "interactive": bool(spec_c.needs_night_choice), "substage": "choose"}
+                    )
         state["night_idx"] = idx + 1
         extra_dms.extend(advance_night_queue(state))
         return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
@@ -684,6 +770,10 @@ def submit_night_choice(
         if is_autopilot:
             cands = [p for p in (state.get("players") or []) if p.get("alive") and int(p["uid"]) != expected_uid]
             tp = random.choice(cands) if cands else None
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет доступных целей.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
         if not tp or not tp.get("alive"):
@@ -696,6 +786,7 @@ def submit_night_choice(
                 "uid": int(res["ex_demon_uid"]),
                 "text": "🐍 **Заклинатель Змей выбрал тебя!** Ты больше НЕ Демон — ты стал добрым **Заклинателем Змей** (и навсегда отравлен).",
             })
+            _sync_role_change_in_night_queue(state, idx, [expected_uid, int(res["ex_demon_uid"])])
         else:
             reply_dm = f"🐍 {tp['name']} — не Демон. Засыпай."
         state["night_idx"] = idx + 1
@@ -704,7 +795,15 @@ def submit_night_choice(
 
     # 4. Witch
     if kind == "witch":
-        tp = random.choice([p for p in (state.get("players") or []) if p.get("alive")]) if is_autopilot else find_player_by_query(state, txt)
+        if is_autopilot:
+            w_cands = [p for p in (state.get("players") or []) if p.get("alive")]
+            tp = random.choice(w_cands) if w_cands else None
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет живых целей для Ведьмы.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
+        else:
+            tp = find_player_by_query(state, txt)
         if not tp:
             return {"ok": False, "handled": False, "message": "Не понял цель Ведьмы — укажи номер места или имя игрока."}
         apply_witch(state, expected_uid, int(tp["uid"]))
@@ -719,6 +818,10 @@ def submit_night_choice(
             cands = [p for p in (state.get("players") or []) if p.get("alive") and p.get("alignment") == "good"]
             tp = random.choice(cands) if cands else (state.get("players") or [None])[0]
             rid = random.choice(GOOD_ROLES_IDS)
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет целей для Цереновуса.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp, rid = _extract_player_and_role(state, txt)
         if not tp or not rid or rid not in GOOD_ROLES_IDS:
@@ -754,7 +857,6 @@ def submit_night_choice(
                     "text": f"🧪 **Карга изменила тебя!** Твоя новая роль — **{ROLES_BY_ID[rid].name_ru}** (твоя команда осталась прежней!).",
                 })
                 if res_ph.get("created_demon"):
-                    # Storyteller autopilot kills the old Demon so there isn't a 2-Demon softlock (Storyteller can also override)
                     old_demons = [
                         p for p in (state.get("players") or [])
                         if p.get("alive") and int(p["uid"]) != int(tp["uid"])
@@ -763,6 +865,7 @@ def submit_night_choice(
                     for od in old_demons:
                         apply_death(state, int(od["uid"]), cause="pit_hag_demon_replace")
                         state.setdefault("night_pending_deaths", []).append({"uid": int(od["uid"]), "name": od["name"], "cause": "pit_hag"})
+                _sync_role_change_in_night_queue(state, idx, [int(tp["uid"])])
         state["night_idx"] = idx + 1
         extra_dms.extend(advance_night_queue(state))
         return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
@@ -774,6 +877,10 @@ def submit_night_choice(
             if not cands:
                 cands = [p for p in (state.get("players") or []) if p.get("alive") and int(p["uid"]) != expected_uid]
             tp = random.choice(cands) if cands else None
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет доступной цели для Демона.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
         if not tp:
@@ -818,6 +925,7 @@ def submit_night_choice(
             reply_dm = f"💈 Обмен состоялся: {p1['name']} и {p2['name']} поменялись ролями!"
             extra_dms.append({"uid": int(p1["uid"]), "text": f"💈 **Цирюльник сработал!** Твоя новая роль — **{ROLES_BY_ID[res_b['r1']].name_ru}** (команда прежняя!)."})
             extra_dms.append({"uid": int(p2["uid"]), "text": f"💈 **Цирюльник сработал!** Твоя новая роль — **{ROLES_BY_ID[res_b['r2']].name_ru}** (команда прежняя!)."})
+            _sync_role_change_in_night_queue(state, idx, [int(p1["uid"]), int(p2["uid"])])
         state["night_idx"] = idx + 1
         extra_dms.extend(advance_night_queue(state))
         return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
@@ -827,6 +935,10 @@ def submit_night_choice(
         if is_autopilot:
             cands = [p for p in (state.get("players") or []) if int(p["uid"]) != expected_uid and not p.get("is_traveller")]
             tp = random.choice(cands) if cands else None
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет целей для Сновидца.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
         if not tp or int(tp["uid"]) == expected_uid or tp.get("is_traveller"):
@@ -862,6 +974,10 @@ def submit_night_choice(
         if is_autopilot:
             cands = [p for p in (state.get("players") or []) if int(p["uid"]) != expected_uid and p.get("alive")]
             tp = random.choice(cands) if cands else None
+            if not tp:
+                state["night_idx"] = idx + 1
+                extra_dms.extend(advance_night_queue(state))
+                return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет целей для Вора.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
         if not tp or int(tp["uid"]) == expected_uid:

@@ -184,16 +184,19 @@ async def test_2_editable_persistent_tiers_and_panel_v70_contract(tmp_path: Path
         transport = httpx.ASGITransport(app=app)
 
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8790") as client:
-            # 1. Verify v7.0 Minimalist UI contract on `/`
+            # 1. Verify v7.0 Minimalist UI contract on `/` + extracted `base.css`
             r_ui = await client.get("/")
             assert r_ui.status_code == 200
             html = r_ui.text
-            assert "Slavik Minimalist Control Surface (v7.0)" in html
+            r_css = await client.get("/static/panel/base.css")
+            assert r_css.status_code == 200
+            bundle = html + "\n" + r_css.text
+            assert "Slavik Minimalist Control Surface (v7.0)" in bundle
             assert "FINISH:" not in html
-            assert "chats-grid" in html
-            assert "folder-tab" in html
-            assert "num-sq" in html
-            assert "field-sizing: content" in html
+            assert "chats-grid" in bundle
+            assert "folder-tab" in bundle
+            assert "num-sq" in bundle
+            assert "field-sizing: content" in bundle
             assert "Decision-1" in html
             assert "tiersEditorGrid" in html
             assert '<select id="setTtsVoice"' in html

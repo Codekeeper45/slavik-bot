@@ -78,7 +78,7 @@ def test_review6_local_dense_token_cache_and_speed():
     t0 = time.monotonic()
     idx.build_chat_matrix(-1001, 1, rows)
     build_ms = (time.monotonic() - t0) * 1000
-    assert len(idx._tok_cache) > 0
+    assert idx.token_cache_size > 0
     assert build_ms < 2500.0
     t1 = time.monotonic()
     hits = idx.score_chat(-1001, "очередь активации Gemini", top_k=10)
@@ -499,7 +499,7 @@ async def test_chat_game_manager_all_6_modes_and_dm_bridge(tmp_path):
         r_q = await gm.start_game(cid, "викторина")
         assert r_q["ok"]
         for i in range(5):
-            r_qa = await gm.advance_action(cid, "award", user_id=401 if i < 3 else 402, user_name="Знаток" if i < 3 else "Второй")
+            r_qa = await gm.advance_action(cid, "award", user_id=401 if i < 4 else 402, user_name="Знаток" if i < 4 else "Второй")
             assert r_qa["ok"]
         assert r_qa.get("finished") is True and "🥇" in (r_qa.get("podium") or "") and r_qa.get("mvp") == "Знаток"
 
