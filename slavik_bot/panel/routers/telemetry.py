@@ -77,6 +77,13 @@ class ActionItemStatusReq(BaseModel):
     status: str = "done"  # open | done | ignored
 
 
+class ShadowArtifactForwardReq(BaseModel):
+    filename: str
+    chat_id: int
+    caption: str = ""
+    as_document: bool = False
+
+
 class PolygonVerdictReq(BaseModel):
     cases: list[dict[str, Any]] = Field(default_factory=list)
     summary: str = ""
@@ -543,6 +550,54 @@ def build_router(pctx: PanelContext) -> APIRouter:
         resp = FileResponse(str(target), filename=target.name)
         resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; sandbox"
         return resp
+
+    @router.post("/shadow/branches/{branch_id}/forward")
+    async def telemetry_shadow_branch_forward(branch_id: str, req: ShadowArtifactForwardReq) -> dict[str, Any]:
+        """Forward a rendered shadow artifact (video/image/file) to a Telegram chat via the active bot session."""
+        import io as _io
+        from telethon.tl.types import DocumentAttributeVideo
+        from ...video_studio import VIDEO_EXTS, prepare_telegram_video
+
+        bot = pctx.bot
+        if not bot or not getattr(bot, "client", None) or not getattr(bot, "authorized", False):
+            raise HTTPException(status_code=503, detail="Telegram client is not connected")
+        root = shadow_branches_root(data_dir).resolve()
+        art_dir = (root / branch_id / "artifacts").resolve()
+        target = (art_dir / req.filename).resolve()
+        if root not in art_dir.parents or art_dir not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact not found")
+
+        cap = str(req.caption or "").strip()[:1000] or None
+        send_kw: dict[str, Any] = {"caption": cap, "allow_tg_links": True}
+        if target.suffix.lower() in VIDEO_EXTS:
+            prep = await prepare_telegram_video(target, as_document=bool(req.as_document), filename=target.name)
+            if not prep.get("ok"):
+                raise HTTPException(status_code=500, detail=prep.get("error") or "Video preparation failed")
+            bio = _io.BytesIO(prep["data"])
+            bio.name = str(prep.get("filename") or target.name)
+            send_kw["thumb"] = prep.get("thumb") or None
+            if req.as_document:
+                send_kw["force_document"] = True
+                send_kw["action"] = "document"
+            else:
+                send_kw["supports_streaming"] = True
+                send_kw["action"] = "video"
+                send_kw["attributes"] = [
+                    DocumentAttributeVideo(
+                        duration=int(prep.get("duration") or 1),
+                        w=int(prep.get("width") or 640),
+                        h=int(prep.get("height") or 360),
+                        supports_streaming=True,
+                    )
+                ]
+        else:
+            bio = _io.BytesIO(await asyncio.to_thread(target.read_bytes))
+            bio.name = target.name
+            send_kw["force_document"] = bool(req.as_document)
+            send_kw["action"] = "document" if req.as_document else "photo"
+
+        sent_id = await bot.sender.send_file_safe(bot.client, int(req.chat_id), bio, **send_kw)
+        return {"ok": bool(sent_id), "msg_id": int(sent_id or 0), "chat_id": int(req.chat_id), "filename": bio.name}
 
     @router.get("/shadow/matrix/{run_id}")
     async def telemetry_shadow_matrix(run_id: int, baseline_id: Optional[int] = None) -> dict[str, Any]:
