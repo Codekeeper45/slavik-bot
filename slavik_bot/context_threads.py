@@ -155,10 +155,11 @@ async def build_decision1_thread_state(
         else ""
     )
     all_ctx_lines = older_chain_lines + lines
+    mid_hdr = f" | msg_id=#{int(cur_mid)}" if int(cur_mid or 0) > 0 else ""
     state_str = (
-        f"Чат: {chat_title or chat_id}{topic_hdr}{parallel_warn}\n"
+        f"Чат: {chat_title or chat_id}{topic_hdr}{mid_hdr}{parallel_warn}\n"
         f"Последние реплики:\n" + ("\n".join(all_ctx_lines) if all_ctx_lines else "(тихо)") + "\n\n"
-        f"[НОВОЕ СООБЩЕНИЕ #{int(cur_mid or 0)}] {sender_name}{reply_note}: {latest_body}"
+        f"[НОВОЕ СООБЩЕНИЕ] {sender_name}{reply_note}: {latest_body}"
         + (f"\n\n{feedback_note}" if feedback_note else "")
     )
     return state_str, recent_mids

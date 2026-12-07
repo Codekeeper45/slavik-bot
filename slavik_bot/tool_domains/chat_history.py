@@ -1492,6 +1492,8 @@ class ChatHistoryMixin:
                 "если человек сменил ник на том же аккаунте — ищи по его текущему @username или имени)"
             )
 
+        if c.client is None:
+            return [], label
         collected_map: dict[int, Any] = {}
         first_service_note = ""
 
