@@ -295,20 +295,35 @@ async def run_chat_ant_search(
                     mid = int(sh["msg_id"])
                     if not _in_period(float(sh.get("ts") or 0)):
                         continue
+                    sh_tid = int(sh.get("topic_id") or sh.get("thread_id") or 0)
+                    if eff_tids and sh_tid == 0 and mid > 0 and executor.ctx.db is not None:
+                        try:
+                            m_sh = await executor.ctx.db.get_message_by_id(executor.ctx.chat_id, mid)
+                            if m_sh:
+                                sh_tid = int(m_sh.get("thread_id") or 0)
+                        except Exception:
+                            pass
+                    if not _topic_ok(sh_tid):
+                        continue
+                    cand_s = {
+                        "msg_id": mid,
+                        "ts": float(sh.get("ts") or 0),
+                        "date_local": sh.get("date_local") or "",
+                        "sender_id": int(sh.get("sender_id") or 0),
+                        "sender_name": sh.get("sender") or "",
+                        "sender_username": sh.get("username") or "",
+                        "text": sh.get("text") or "",
+                        "media_type": sh.get("media_type") or "",
+                        "media_desc": sh.get("media_desc") or "",
+                        "is_bot": False,
+                        "topic_id": sh_tid,
+                        "topic_title": sh.get("topic_title") or topic_title_map.get(sh_tid, ""),
+                    }
+                    if sender.strip() and not _sender_matches(cand_s):
+                        continue
                     if mid not in existing_ids:
                         existing_ids.add(mid)
-                        extra_rows.append({
-                            "msg_id": mid,
-                            "ts": float(sh.get("ts") or 0),
-                            "date_local": sh.get("date_local") or "",
-                            "sender_id": int(sh.get("sender_id") or 0),
-                            "sender_name": sh.get("sender") or "",
-                            "sender_username": sh.get("username") or "",
-                            "text": sh.get("text") or "",
-                            "media_type": sh.get("media_type") or "",
-                            "media_desc": sh.get("media_desc") or "",
-                            "is_bot": False,
-                        })
+                        extra_rows.append(cand_s)
             except Exception as e:
                 log.debug("ant_search all-time server blend skipped: %s", e)
             # Also search local SQLite messages directly so freshly synced rows (not yet in vec_index) are found.
