@@ -211,9 +211,10 @@ async def test_spy_natural_voting_guess_and_clean_dm_placeholders(tmp_path: Path
         for _, txt in dms:
             assert "<название>" not in txt
 
-        # Natural Russian "голосую за Толя" works
+        # Natural Russian "голосую за Толя" works & formats tally cleanly without raw Python dict
         r_vote = await gm.try_handle_fast_input(-100555, 1, "Алиса", "", "голосую за Толя", is_dm=False, thread_id=4)
-        assert r_vote and "Голос принят за Толя" in (r_vote.get("reply") or "")
+        assert r_vote and "Голос принят за **Толя** (Толя: 1)." == (r_vote.get("reply") or "")
+        assert "{" not in (r_vote.get("reply") or "")
 
         # Spy "шпион: <location>" works
         g = await gm.get_active(-100555)
@@ -223,5 +224,69 @@ async def test_spy_natural_voting_guess_and_clean_dm_placeholders(tmp_path: Path
         r_guess = await gm.try_handle_fast_input(-100555, spy_uid, "Шпион", "", f"шпион: {loc}", is_dm=False, thread_id=4)
         assert r_guess and "угадал локацию" in (r_guess.get("reply") or "")
         assert await gm.get_active(-100555) is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_clocktower_witch_curse_public_msg_and_dead_snake_charmer_rule_reject(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "ct_witch_sc.db"))
+    await db.connect()
+    try:
+        async def _fake_dm(uid: int, text: str):
+            return True, ""
+
+        async def _noop(*a, **kw):
+            return 1
+
+        async def _noop_poll(*a, **kw):
+            return {"poll_id": "p2", "msg_id": 2}
+
+        gm = ChatGameManager(db, llm=None)  # type: ignore[arg-type]
+        gm.bind_runtime(send_dm_fn=_fake_dm, send_group_text_fn=_noop, send_group_photo_fn=_noop, send_group_poll_fn=_noop_poll)
+
+        await gm.start_game(-100666, "clocktower", starter_id=1, starter_name="Алиса", thread_id=3)
+        for uid, nm in [(2, "Толя"), (3, "Лика"), (4, "Глеб"), (5, "Дима")]:
+            await gm.advance_action(-100666, "join", user_id=uid, user_name=nm)
+
+        await gm.advance_action(
+            -100666, "deal", user_id=1, user_name="Алиса",
+            data={"demon": "no_dashii", "roles": ["snake_charmer", "clockmaker", "flowergirl", "witch", "no_dashii"]},
+        )
+        g = await gm.get_active(-100666)
+        assert g is not None
+        st = g["state"]
+        sc_p = next(p for p in st["players"] if p["role_id"] == "snake_charmer")
+        witch_p = next(p for p in st["players"] if p["role_id"] == "witch")
+        cm_p = next(p for p in st["players"] if p["role_id"] == "clockmaker")
+        fg_p = next(p for p in st["players"] if p["role_id"] == "flowergirl")
+
+        # Complete Night 1: Snake Charmer picks cm_p, Witch curses cm_p!
+        for _ in range(4):
+            g_n = await gm.get_active(-100666)
+            if not g_n or g_n["state"]["phase"] == "day":
+                break
+            auid = int(g_n["state"]["night_queue"][g_n["state"]["night_idx"]]["actor_uid"])
+            await gm.try_handle_fast_input(auid, auid, "P", "", cm_p["name"], is_dm=True)
+
+        g_d = await gm.get_active(-100666)
+        assert g_d and g_d["state"]["phase"] == "day"
+
+        # Cursed player (cm_p) nominates fg_p -> Witch curse MUST announce death publicly in reply!
+        r_nom = await gm.try_handle_fast_input(-100666, int(cm_p["uid"]), cm_p["name"], "", f"номинирую {fg_p['name']}", is_dm=False, thread_id=3)
+        assert r_nom and "Проклятие Ведьмы" in (r_nom.get("reply") or "")
+        assert cm_p["name"] in (r_nom.get("reply") or "")
+
+        # Close vote (0 votes -> no exec) and go to Night 2 so Snake Charmer wakes while cm_p is DEAD
+        await gm.advance_action(-100666, "close_vote")
+        await gm.advance_action(-100666, "dusk")
+
+        # Snake Charmer tries to pick dead cm_p in DM -> instant rule_reject re-prompt!
+        r_rej = await gm.try_handle_fast_input(int(sc_p["uid"]), int(sc_p["uid"]), sc_p["name"], "", cm_p["name"], is_dm=True)
+        assert r_rej and r_rej.get("handled") is True
+        assert "уже мёртв" in (r_rej.get("reply") or "")
+        # Still awaiting Snake Charmer's living target!
+        g_n2 = await gm.get_active(-100666)
+        assert g_n2 and g_n2["state"]["phase"] == "other_night"
     finally:
         await db.close()

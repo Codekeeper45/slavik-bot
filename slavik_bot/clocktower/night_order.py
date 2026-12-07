@@ -776,8 +776,13 @@ def submit_night_choice(
                 return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет доступных целей.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
-        if not tp or not tp.get("alive"):
+        if not tp:
             return {"ok": False, "handled": False, "message": "Нужно выбрать живого игрока (номер места или имя)."}
+        if not tp.get("alive"):
+            return {
+                "ok": False, "handled": False, "rule_reject": True,
+                "message": f"💀 #{tp['seat']} {tp['name']} уже мёртв — Заклинатель Змей выбирает только ЖИВОГО игрока (назови другое имя или номер).",
+            }
         res = apply_snake_charmer(state, expected_uid, int(tp["uid"]))
         if res.get("swapped"):
             nd_role = ROLES_BY_ID[res["new_demon_role"]].name_ru
@@ -941,8 +946,13 @@ def submit_night_choice(
                 return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет целей для Сновидца.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
-        if not tp or int(tp["uid"]) == expected_uid or tp.get("is_traveller"):
+        if not tp:
             return {"ok": False, "handled": False, "message": "Сновидец выбирает другого игрока (не себя и не Странника)."}
+        if int(tp["uid"]) == expected_uid or tp.get("is_traveller"):
+            return {
+                "ok": False, "handled": False, "rule_reject": True,
+                "message": "Сновидец не может выбирать себя или Странника — назови другого игрока (номер или имя).",
+            }
         (g_rid, e_rid), _abn = calc_dreamer_pair(state, expected_uid, int(tp["uid"]))
         reply_dm = (
             f"💤 **Сновидец:** во сне вокруг **#{tp['seat']} {tp['name']}** витают две роли — "
@@ -980,8 +990,13 @@ def submit_night_choice(
                 return {"ok": True, "handled": True, "reply_dm": "Автопилот: нет целей для Вора.", "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         else:
             tp = find_player_by_query(state, txt)
-        if not tp or int(tp["uid"]) == expected_uid:
+        if not tp:
             return {"ok": False, "handled": False, "message": "Вор выбирает любого игрока кроме себя."}
+        if int(tp["uid"]) == expected_uid:
+            return {
+                "ok": False, "handled": False, "rule_reject": True,
+                "message": "Вор не может выбрать сам себя — назови другого игрока (номер или имя).",
+            }
         apply_thief(state, expected_uid, int(tp["uid"]))
         reply_dm = f"💎 Принято: завтра голос **#{tp['seat']} {tp['name']}** весит `-1`."
         state["night_idx"] = idx + 1
@@ -996,8 +1011,13 @@ def submit_night_choice(
             extra_dms.extend(advance_night_queue(state))
             return {"ok": True, "handled": True, "reply_dm": reply_dm, "extra_dms": extra_dms, "night_finished": state.get("phase") in ("day", "finished")}
         tp = find_player_by_query(state, txt)
-        if not tp or not tp.get("alive") or int(tp["uid"]) == expected_uid:
+        if not tp:
             return {"ok": False, "handled": False, "message": "Выбери живого игрока (не себя) или «пас»."}
+        if not tp.get("alive") or int(tp["uid"]) == expected_uid:
+            return {
+                "ok": False, "handled": False, "rule_reject": True,
+                "message": f"Куртизанка выбирает только ЖИВОГО другого игрока (не #{tp['seat']} {tp['name']}) или напиши «пас».",
+            }
         step["substage"] = "consent"
         step["consent_uid"] = int(tp["uid"])
         state["night_step_started_at"] = time.time()
