@@ -230,6 +230,66 @@ class SandboxVideoHelpersMixin:
             filename=str(filename or ""),
         )
 
+    def search_music(
+        self,
+        query: str,
+        limit: int = 6,
+        source: str = "youtube",
+        max_duration_sec: int = 900,
+    ) -> dict[str, Any]:
+        """Search music tracks, edit audios, slowed/reverb remixes, phonk, or SFX on YouTube or SoundCloud (~2s).
+        Returns [{title, url, duration, channel, platform, id}] ready for download_audio()."""
+        return self._rpc_invoke(
+            "search_music",
+            query=str(query or ""),
+            limit=int(limit or 6),
+            source=str(source or "youtube"),
+            max_duration_sec=int(max_duration_sec or 900),
+        )
+
+    def download_audio(
+        self,
+        query_or_url: str,
+        filename: str = "",
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        platform: str = "youtube",
+    ) -> dict[str, Any]:
+        """Download ANY song, edit audio, or SFX straight into /workspace by direct URL (YouTube, SoundCloud,
+        TikTok, Instagram, X, Reddit, .mp3/.ogg/.wav) OR by plain search query (e.g. 'Paparazzi Alximo slowed edit audio')."""
+        return self._rpc_invoke(
+            "download_audio",
+            query_or_url=str(query_or_url or ""),
+            filename=str(filename or ""),
+            start_sec=float(start_sec or 0.0),
+            end_sec=float(end_sec or 0.0),
+            platform=str(platform or "youtube"),
+        )
+
+    def kimo_status(self) -> dict[str, Any]:
+        """Check availability and version of external headless Kimo Rust MCP video editor on the host."""
+        return self._rpc_invoke("kimo_status")
+
+    def kimo_tools(self, query: str = "", limit: int = 15) -> dict[str, Any]:
+        """List Kimo MCP grouped entry points (query='') OR search all 550+ Kimo commands, effects & transitions."""
+        return self._rpc_invoke("kimo_tools", query=str(query or ""), limit=int(limit or 15))
+
+    def kimo_describe(self, name: str) -> dict[str, Any]:
+        """Get exact argument schema & description of any Kimo MCP tool or group before calling it."""
+        return self._rpc_invoke("kimo_describe", name=str(name or ""))
+
+    def kimo_call(self, tool: str, arguments: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
+        """Invoke ANY external headless Kimo MCP command (multi-layer timeline, keyframes, easing, particles,
+        color grading, VFX, titles, captions, audio mixing, frame rendering -> saved to /workspace/tmp_kimo_frame_*.png,
+        and final export). All file paths stay strictly inside /workspace."""
+        merged = dict(arguments or {})
+        merged.update(kwargs)
+        return self._rpc_invoke("kimo_call", tool=str(tool or ""), arguments=merged)
+
+    def kimo_reset(self) -> dict[str, Any]:
+        """Restart this chat's external headless Kimo MCP session cleanly (fresh empty project)."""
+        return self._rpc_invoke("kimo_reset")
+
     # ------------------------------------------------------------------
     # Local FFmpeg Studio Helpers (run offline inside Docker container)
     # ------------------------------------------------------------------
@@ -849,6 +909,597 @@ class SandboxVideoHelpersMixin:
                     "-c:a", "libopus", "-b:a", "96k", "-threads", "2", str(d_p),
                 ])
         return {**rr, "path": str(d_p), "info": self.probe_media(d_p) if rr["ok"] else {}}
+
+    # ------------------------------------------------------------------
+    # v11.5 Beat-Synced Music & Epic VFX Edit Engine (NumPy/OpenCV + FFmpeg)
+    # ------------------------------------------------------------------
+
+    def detect_beats(
+        self,
+        audio_path: Any,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        min_gap: float = 0.34,
+        sensitivity: float = 1.35,
+    ) -> dict[str, Any]:
+        """Analyze a music track locally via ffmpeg PCM + NumPy spectral flux & bass envelope.
+        Returns estimated BPM, exact `drop_sec` (biggest bass-drop/energy surge), `beats`,
+        `strong_beats`, and ready-to-use `suggested_cuts` [(t0, t1), ...] for beat-synced edits."""
+        import numpy as np
+
+        p = self._ws_resolve(audio_path)
+        if not p.is_file():
+            return {"ok": False, "error": f"Аудиофайл не найден: {p}"}
+        sr = 22050
+        s0 = max(0.0, float(start_sec or 0.0))
+        e0 = max(0.0, float(end_sec or 0.0))
+        ff = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        cmd = [ff, "-nostdin", "-hide_banner", "-loglevel", "error"]
+        if s0 > 0.01:
+            cmd += ["-ss", f"{s0:.3f}"]
+        cmd += ["-i", str(p)]
+        if e0 > s0 + 0.1:
+            cmd += ["-t", f"{min(180.0, e0 - s0):.3f}"]
+        else:
+            cmd += ["-t", "180.0"]
+        cmd += ["-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"]
+        r = subprocess.run(cmd, capture_output=True, timeout=45)
+        if r.returncode != 0 or len(r.stdout) < 4096:
+            return {"ok": False, "error": f"Не удалось декодировать аудио для detect_beats: {(r.stderr or b'').decode('utf-8', 'ignore')[-200:]}"}
+
+        wav = np.frombuffer(r.stdout, dtype=np.float32)
+        dur = round(len(wav) / float(sr), 2)
+        win, hop = 1024, 512
+        if len(wav) < win * 4:
+            return {"ok": False, "error": "Слишком короткий аудиофайл (<0.2с)."}
+
+        n_frames = 1 + (len(wav) - win) // hop
+        idx = np.arange(win)[None, :] + (np.arange(n_frames) * hop)[:, None]
+        frames = wav[idx] * np.hanning(win)[None, :]
+        spec = np.abs(np.fft.rfft(frames, axis=1))
+        freqs = np.fft.rfftfreq(win, d=1.0 / sr)
+        bass_mask = (freqs >= 30.0) & (freqs <= 210.0)
+
+        # Weighted onset strength (emphasize bass + low-mid punch for TikTok/dubstep/phonk edits)
+        diff = np.maximum(0.0, spec[1:] - spec[:-1])
+        flux = np.concatenate(([0.0], diff.mean(axis=1) + 1.8 * diff[:, bass_mask].mean(axis=1)))
+        bass_env = spec[:, bass_mask].mean(axis=1)
+        rms_env = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
+        times = (np.arange(n_frames) * hop) / float(sr) + s0
+
+        # Smooth local baseline for adaptive peak picking
+        k_rad = max(3, int(round(0.35 * sr / hop)))
+        kernel = np.ones(2 * k_rad + 1, dtype=np.float32) / float(2 * k_rad + 1)
+        local_mean = np.convolve(flux, kernel, mode="same")
+        sens = max(1.05, min(3.0, float(sensitivity or 1.35)))
+        gap_frames = max(2, int(round(max(0.15, float(min_gap or 0.34)) * sr / hop)))
+
+        peaks: list[tuple[float, float]] = []
+        last_i = -gap_frames
+        glob_floor = float(np.percentile(flux, 55))
+        for i in range(1, n_frames - 1):
+            if i - last_i < gap_frames:
+                continue
+            v = float(flux[i])
+            if v >= float(flux[i - 1]) and v >= float(flux[i + 1]) and v > max(glob_floor, float(local_mean[i]) * sens):
+                peaks.append((round(float(times[i]), 3), round(v, 4)))
+                last_i = i
+
+        # Detect biggest bass-drop surge (1.0s post energy vs 1.5s pre energy)
+        pre_n = max(4, int(round(1.5 * sr / hop)))
+        post_n = max(4, int(round(0.9 * sr / hop)))
+        energy = 0.65 * (bass_env / (float(np.max(bass_env)) + 1e-6)) + 0.35 * (rms_env / (float(np.max(rms_env)) + 1e-6))
+        best_drop_i = 0
+        best_drop_score = -1.0
+        for i in range(pre_n, max(pre_n + 1, n_frames - post_n)):
+            pre_e = float(energy[i - pre_n : i].mean())
+            post_e = float(energy[i : i + post_n].mean())
+            surge = (post_e - pre_e) * (post_e / (pre_e + 0.08))
+            if surge > best_drop_score:
+                best_drop_score = surge
+                best_drop_i = i
+        drop_sec = round(float(times[best_drop_i]), 2) if best_drop_i > 0 else round(s0 + dur * 0.35, 2)
+
+        beat_ts = [t for t, _ in peaks]
+        strong_sorted = sorted(peaks, key=lambda x: -x[1])[: min(16, max(6, len(peaks) // 2))]
+        strong_ts = sorted(t for t, _ in strong_sorted)
+
+        # Estimate BPM from median inter-beat interval
+        bpm = 120.0
+        if len(beat_ts) >= 3:
+            iois = np.diff(np.array(beat_ts, dtype=np.float64))
+            iois = iois[(iois >= 0.22) & (iois <= 1.8)]
+            if len(iois) >= 2:
+                est = 60.0 / float(np.median(iois))
+                while est < 72.0:
+                    est *= 2.0
+                while est > 175.0:
+                    est /= 2.0
+                bpm = round(est, 1)
+
+        # Build clean suggested beat-synced cut windows (0.6s..2.8s each)
+        cuts: list[tuple[float, float]] = []
+        anchor = s0
+        end_lim = s0 + dur
+        for bt in strong_ts:
+            if bt - anchor >= 0.55:
+                cuts.append((round(anchor, 2), round(bt, 2)))
+                anchor = bt
+            if len(cuts) >= 12:
+                break
+        if end_lim - anchor >= 0.4 and len(cuts) < 12:
+            cuts.append((round(anchor, 2), round(end_lim, 2)))
+
+        return {
+            "ok": True,
+            "path": str(p),
+            "duration": dur,
+            "bpm": bpm,
+            "drop_sec": drop_sec,
+            "beats": beat_ts[:80],
+            "strong_beats": strong_ts[:24],
+            "suggested_cuts": cuts,
+        }
+
+    @staticmethod
+    def _apply_edit_color_grade(frame_rgb: Any, grade: str) -> Any:
+        """Fast vectorized NumPy cinematic color grading on uint8 RGB frame."""
+        import numpy as np
+
+        g = str(grade or "none").strip().lower()
+        if not g or g == "none":
+            return frame_rgb
+        arr = frame_rgb.astype(np.float32) / 255.0
+        if g == "yandere_crimson":
+            # Deep crushed blacks, desaturated mids, blood-crimson glow
+            arr = np.clip((arr - 0.5) * 1.28 + 0.46, 0.0, 1.0)
+            lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            arr = arr * 0.62 + lum[:, :, None] * 0.38
+            arr[:, :, 0] = np.clip(arr[:, :, 0] * 1.26 + 0.04, 0.0, 1.0)
+            arr[:, :, 1] = np.clip(arr[:, :, 1] * 0.72, 0.0, 1.0)
+            arr[:, :, 2] = np.clip(arr[:, :, 2] * 0.78, 0.0, 1.0)
+        elif g == "bw_crimson":
+            # High-contrast B&W noir preserving/popping crimson reds (Sin City / yandere manga style)
+            lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            lum_c = np.clip((lum - 0.5) * 1.45 + 0.48, 0.0, 1.0)
+            redness = np.clip((arr[:, :, 0] - np.maximum(arr[:, :, 1], arr[:, :, 2])) * 3.2, 0.0, 1.0)
+            out = np.stack([lum_c, lum_c, lum_c], axis=-1)
+            out[:, :, 0] = np.clip(out[:, :, 0] * (1.0 - redness) + np.minimum(1.0, arr[:, :, 0] * 1.35) * redness, 0.0, 1.0)
+            out[:, :, 1] = np.clip(out[:, :, 1] * (1.0 - redness * 0.85), 0.0, 1.0)
+            out[:, :, 2] = np.clip(out[:, :, 2] * (1.0 - redness * 0.85), 0.0, 1.0)
+            arr = out
+        elif g == "dark_anime":
+            arr = np.clip((arr - 0.5) * 1.25 + 0.47, 0.0, 1.0)
+            arr[:, :, 2] = np.clip(arr[:, :, 2] * 1.07 + 0.015, 0.0, 1.0)
+        elif g == "cyber_neon":
+            arr = np.clip((arr - 0.5) * 1.30 + 0.48, 0.0, 1.0)
+            arr[:, :, 0] = np.clip(arr[:, :, 0] * 1.12, 0.0, 1.0)
+            arr[:, :, 1] = np.clip(arr[:, :, 1] * 0.90, 0.0, 1.0)
+            arr[:, :, 2] = np.clip(arr[:, :, 2] * 1.22 + 0.04, 0.0, 1.0)
+        elif g == "warm_vintage":
+            arr = np.clip((arr - 0.5) * 1.12 + 0.50, 0.0, 1.0)
+            arr[:, :, 0] = np.clip(arr[:, :, 0] * 1.12 + 0.03, 0.0, 1.0)
+            arr[:, :, 1] = np.clip(arr[:, :, 1] * 1.03 + 0.01, 0.0, 1.0)
+            arr[:, :, 2] = np.clip(arr[:, :, 2] * 0.84, 0.0, 1.0)
+        return (arr * 255.0).astype(np.uint8)
+
+    def _render_kinetic_text_rgba(
+        self, width: int, height: int, text: str, *, pos: str = "center", color: str = "white", font_size: int = 0
+    ) -> Any:
+        from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
+
+        canvas = _PILImage.new("RGBA", (width, height), (0, 0, 0, 0))
+        txt = str(text or "").strip()
+        if not txt:
+            return canvas
+        draw = _PILDraw.Draw(canvas)
+        fp_font = self._find_bold_font()
+        fs = int(font_size) if int(font_size or 0) > 0 else max(38, min(86, int(width / 9.5)))
+        font = _PILFont.truetype(fp_font, fs) if fp_font else _PILFont.load_default()
+        sw = max(4, fs // 7)
+        max_w = int(width * 0.88)
+
+        lines: list[str] = []
+        for raw_ln in txt.splitlines():
+            words = raw_ln.strip().split()
+            if not words:
+                continue
+            cur = words[0]
+            for wd in words[1:]:
+                cand = f"{cur} {wd}"
+                bb = draw.textbbox((0, 0), cand, font=font, stroke_width=sw)
+                if (bb[2] - bb[0]) <= max_w:
+                    cur = cand
+                else:
+                    lines.append(cur)
+                    cur = wd
+            lines.append(cur)
+        if not lines:
+            return canvas
+
+        c_low = str(color or "white").strip().lower()
+        fill_rgba = (235, 28, 52, 255) if c_low in ("crimson", "red") else ((255, 224, 90, 255) if c_low == "gold" else (255, 255, 255, 255))
+        stroke_rgba = (8, 0, 4, 250)
+        line_h = int(fs * 1.15)
+        total_h = line_h * len(lines)
+        p_low = str(pos or "center").strip().lower()
+        if p_low == "top":
+            y = int(height * 0.11)
+        elif p_low == "bottom":
+            y = max(int(height * 0.12), int(height * 0.82) - total_h)
+        else:
+            y = (height - total_h) // 2
+
+        for ln in lines:
+            bb = draw.textbbox((0, 0), ln, font=font, stroke_width=sw)
+            x = (width - (bb[2] - bb[0])) // 2
+            # Soft shadow offset for punchy TikTok readability
+            draw.text((x + 4, y + 6), ln, font=font, fill=(0, 0, 0, 175), stroke_width=sw, stroke_fill=(0, 0, 0, 175))
+            draw.text((x, y), ln, font=font, fill=fill_rgba, stroke_width=sw, stroke_fill=stroke_rgba)
+            y += line_h
+        return canvas
+
+    def make_edit_clip(
+        self,
+        src: Any,
+        dst: Any,
+        duration: float = 2.0,
+        width: int = 720,
+        height: int = 1280,
+        fps: int = 30,
+        motion: str = "zoom_punch",
+        color_grade: str = "none",
+        flash_in: bool = True,
+        flash_color: str = "white",
+        rgb_split: bool = True,
+        vignette: bool = True,
+        letterbox: bool = False,
+        start_sec: float = 0.0,
+        text: str = "",
+        text_pos: str = "center",
+        text_color: str = "white",
+        font_size: int = 0,
+    ) -> dict[str, Any]:
+        """Render a dynamic beat-synced TikTok/AMV clip (from EITHER still image OR video!) with
+        smooth 30fps velocity motion (`zoom_punch`|`shake_hit`|`whip_pan_left`|`whip_pan_right`|
+        `dramatic_push`|`slow_zoom_out`|`pulse_beat`), cinematic color grade (`yandere_crimson`|
+        `bw_crimson`|`dark_anime`|`cyber_neon`|`warm_vintage`), white/crimson flash-in, RGB chromatic
+        aberration impact, vignette, and kinetic bold text slam."""
+        import math
+        import numpy as np
+        from PIL import Image as _PILImage
+
+        try:
+            import cv2 as _cv2
+        except ImportError:
+            _cv2 = None
+
+        s_p, d_p = self._ws_resolve(src), self._ws_resolve(dst)
+        if not s_p.is_file():
+            return {"ok": False, "error": f"Исходник не найден: {s_p}"}
+
+        dur = max(0.25, min(20.0, float(duration or 2.0)))
+        w = max(128, int(width or 720) // 2 * 2)
+        h = max(128, int(height or 1280) // 2 * 2)
+        f = max(15, min(60, int(fps or 30)))
+        n_frames = max(6, int(round(dur * f)))
+        mot = str(motion or "zoom_punch").strip().lower()
+        fc_low = str(flash_color or "white").strip().lower()
+        is_video_src = s_p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".gif")
+
+        # Prepare overscanned RGB source frame(s)
+        ow, oh = int(round(w * 1.40)) // 2 * 2, int(round(h * 1.40)) // 2 * 2
+
+        def _cover_resize_rgb(rgb_arr: Any) -> Any:
+            ih, iw = rgb_arr.shape[:2]
+            scale = max(ow / float(max(1, iw)), oh / float(max(1, ih)))
+            nw, nh = max(ow, int(round(iw * scale))), max(oh, int(round(ih * scale)))
+            if _cv2 is not None:
+                res = _cv2.resize(rgb_arr, (nw, nh), interpolation=_cv2.INTER_AREA if scale < 1.0 else _cv2.INTER_LINEAR)
+            else:
+                res = np.asarray(_PILImage.fromarray(rgb_arr).resize((nw, nh), _PILImage.Resampling.LANCZOS))
+            x0, y0 = max(0, (nw - ow) // 2), max(0, (nh - oh) // 2)
+            return np.ascontiguousarray(res[y0 : y0 + oh, x0 : x0 + ow])
+
+        base_still = None
+        vid_frames: list[Any] = []
+        if is_video_src:
+            if _cv2 is not None:
+                cap = _cv2.VideoCapture(str(s_p))
+                if float(start_sec or 0.0) > 0.02:
+                    cap.set(_cv2.CAP_PROP_POS_MSEC, float(start_sec) * 1000.0)
+                src_fps = float(cap.get(_cv2.CAP_PROP_FPS) or f)
+                if src_fps <= 1.0 or src_fps > 120.0:
+                    src_fps = float(f)
+                max_read = min(max(n_frames + 10, int(dur * src_fps) + 5), 450)
+                for _ in range(max_read):
+                    ok_r, fr_bgr = cap.read()
+                    if not ok_r or fr_bgr is None:
+                        break
+                    vid_frames.append(_cover_resize_rgb(_cv2.cvtColor(fr_bgr, _cv2.COLOR_BGR2RGB)))
+                cap.release()
+            if not vid_frames:
+                # Fallback: decode via ffmpeg rawvideo
+                ff_b = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+                dc = [ff_b, "-nostdin", "-hide_banner", "-loglevel", "error"]
+                if float(start_sec or 0.0) > 0.02:
+                    dc += ["-ss", f"{float(start_sec):.3f}"]
+                dc += [
+                    "-i", str(s_p), "-t", f"{dur:.3f}",
+                    "-vf", f"scale={ow}:{oh}:force_original_aspect_ratio=increase,crop={ow}:{oh},fps={f}",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ]
+                rr_d = subprocess.run(dc, capture_output=True, timeout=45)
+                fb_sz = ow * oh * 3
+                if rr_d.returncode == 0 and len(rr_d.stdout) >= fb_sz:
+                    cnt = len(rr_d.stdout) // fb_sz
+                    arr_all = np.frombuffer(rr_d.stdout[: cnt * fb_sz], dtype=np.uint8).reshape((cnt, oh, ow, 3))
+                    vid_frames = [arr_all[k] for k in range(cnt)]
+            if not vid_frames:
+                return {"ok": False, "error": f"Не удалось прочитать кадры видео: {s_p.name}"}
+        else:
+            with _PILImage.open(s_p) as im:
+                base_still = _cover_resize_rgb(np.asarray(im.convert("RGB")))
+                if color_grade and str(color_grade).lower() != "none":
+                    base_still = self._apply_edit_color_grade(base_still, color_grade)
+
+        # Precompute vignette mask once (float32 0.35..1.0)
+        vig_mask = None
+        if vignette:
+            yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+            xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+            rad = np.sqrt(xx * xx + yy * yy)
+            vig_mask = np.clip(1.0 - 0.58 * np.maximum(0.0, rad - 0.42) ** 1.6, 0.28, 1.0)[:, :, None]
+
+        # Pre-render kinetic bold text overlay once
+        txt_rgba = None
+        if str(text or "").strip():
+            txt_rgba = np.asarray(
+                self._render_kinetic_text_rgba(w, h, str(text), pos=text_pos, color=text_color, font_size=font_size)
+            )
+
+        ff = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        cmd = [
+            "nice", "-n", "10", ff, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(f), "-i", "pipe:0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+            "-threads", "2", str(d_p),
+        ]
+        t0 = time.monotonic()
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        bar_h = int(h * 0.075) if letterbox else 0
+
+        try:
+            for i in range(n_frames):
+                t = i / float(max(1, n_frames - 1))
+                age = i / float(f)
+                if base_still is not None:
+                    src_rgb = base_still
+                else:
+                    fi = int(round(t * max(0, len(vid_frames) - 1))) % len(vid_frames)
+                    src_rgb = vid_frames[fi]
+                    if color_grade and str(color_grade).lower() != "none":
+                        src_rgb = self._apply_edit_color_grade(src_rgb, color_grade)
+
+                # Smooth velocity motion curves (zoom, dx, dy, angle)
+                zoom, dx, dy, angle = 1.06, 0.0, 0.0, 0.0
+                if mot == "zoom_punch":
+                    zoom = 1.04 + 0.30 * math.exp(-7.5 * age)
+                    dx = 11.0 * math.exp(-10.0 * age) * math.sin(42.0 * age)
+                    dy = 7.0 * math.exp(-10.0 * age) * math.cos(37.0 * age)
+                elif mot == "shake_hit":
+                    zoom = 1.12 + 0.16 * math.exp(-5.5 * age)
+                    dx = 24.0 * math.exp(-6.5 * age) * math.sin(54.0 * age)
+                    dy = 16.0 * math.exp(-6.5 * age) * math.cos(47.0 * age)
+                    angle = 2.8 * math.exp(-7.0 * age) * math.sin(44.0 * age)
+                elif mot in ("whip_pan_left", "whip_pan_right"):
+                    sgn = -1.0 if mot == "whip_pan_left" else 1.0
+                    u = max(0.0, 1.0 - min(1.0, age / 0.24))
+                    dx = sgn * (0.24 * w) * (u ** 3)
+                    zoom = 1.06 + 0.08 * t
+                elif mot == "dramatic_push":
+                    zoom = 1.00 + 0.24 * (t ** 1.35)
+                elif mot == "slow_zoom_out":
+                    zoom = 1.26 - 0.24 * (1.0 - (1.0 - t) ** 2)
+                elif mot == "pulse_beat":
+                    zoom = 1.05 + 0.11 * (max(0.0, math.sin(2.0 * math.pi * age * 2.0)) ** 4)
+
+                # Warp from overscanned (ow, oh) into target (w, h)
+                if _cv2 is not None:
+                    M = _cv2.getRotationMatrix2D((ow / 2.0, oh / 2.0), angle, zoom)
+                    M[0, 2] += (w / 2.0 - ow / 2.0) + dx
+                    M[1, 2] += (h / 2.0 - oh / 2.0) + dy
+                    frame = _cv2.warpAffine(
+                        src_rgb, M, (w, h), flags=_cv2.INTER_LINEAR, borderMode=_cv2.BORDER_REFLECT_101
+                    )
+                    if mot in ("whip_pan_left", "whip_pan_right") and age < 0.14:
+                        k_blur = max(3, int(round(19 * (1.0 - age / 0.14))) | 1)
+                        frame = _cv2.blur(frame, (k_blur, 1))
+                else:
+                    cw, ch = max(32, int(round(w / zoom))), max(32, int(round(h / zoom)))
+                    cx, cy = int(round(ow / 2.0 - dx)), int(round(oh / 2.0 - dy))
+                    x0 = max(0, min(ow - cw, cx - cw // 2))
+                    y0 = max(0, min(oh - ch, cy - ch // 2))
+                    crop = _PILImage.fromarray(src_rgb[y0 : y0 + ch, x0 : x0 + cw])
+                    frame = np.asarray(crop.resize((w, h), _PILImage.Resampling.BILINEAR)).copy()
+
+                # RGB chromatic aberration pulse on beat impact (first ~0.18s)
+                if rgb_split and age < 0.18:
+                    sh = int(round(14.0 * math.exp(-13.0 * age)))
+                    if sh >= 2:
+                        fr_c = frame.copy()
+                        fr_c[:, sh:, 0] = frame[:, :-sh, 0]
+                        fr_c[:, :-sh, 2] = frame[:, sh:, 2]
+                        frame = fr_c
+
+                # Vignette
+                if vig_mask is not None:
+                    frame = (frame.astype(np.float32) * vig_mask).astype(np.uint8)
+
+                # Flash-in (white / crimson / black fade)
+                if flash_in and age < 0.20:
+                    alpha = math.exp(-15.0 * age) * 0.88
+                    if fc_low in ("crimson", "red"):
+                        fc_vec = np.array([235.0, 18.0, 42.0], dtype=np.float32)
+                    elif fc_low == "black":
+                        fc_vec = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+                    else:
+                        fc_vec = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+                    frame = np.clip(frame.astype(np.float32) * (1.0 - alpha) + fc_vec * alpha, 0.0, 255.0).astype(np.uint8)
+
+                # Letterbox cinema bars
+                if bar_h > 0:
+                    frame[:bar_h, :] = 0
+                    frame[-bar_h:, :] = 0
+
+                # Kinetic text slam (1.20x -> 1.00x snap on first 4 frames)
+                if txt_rgba is not None:
+                    ov = txt_rgba
+                    if i < 4 and _cv2 is not None:
+                        sc = 1.0 + 0.22 * ((4 - i) / 4.0) ** 2
+                        Mt = _cv2.getRotationMatrix2D((w / 2.0, h / 2.0), 0.0, sc)
+                        ov = _cv2.warpAffine(txt_rgba, Mt, (w, h), flags=_cv2.INTER_LINEAR, borderMode=_cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                    a_ch = ov[:, :, 3:4].astype(np.float32) / 255.0
+                    frame = (frame.astype(np.float32) * (1.0 - a_ch) + ov[:, :, :3].astype(np.float32) * a_ch).astype(np.uint8)
+
+                proc.stdin.write(frame.tobytes())
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        err_b = proc.stderr.read() if proc.stderr else b""
+        rc = proc.wait(timeout=120)
+        return {
+            "ok": rc == 0 and d_p.is_file() and d_p.stat().st_size > 256,
+            "returncode": int(rc),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "path": str(d_p),
+            "stderr_tail": err_b.decode("utf-8", "ignore")[-800:],
+            "info": self.probe_media(d_p) if rc == 0 and d_p.is_file() else {},
+        }
+
+    def build_beat_edit(
+        self,
+        scenes: list[dict[str, Any]],
+        audio_path: Any,
+        dst: Any,
+        width: int = 720,
+        height: int = 1280,
+        fps: int = 30,
+        audio_start: float = 0.0,
+        voiceover_path: Any = "",
+        voiceover_start: float = 0.0,
+        music_vol: float = 0.95,
+        voice_vol: float = 1.35,
+        fade_out: float = 0.6,
+    ) -> dict[str, Any]:
+        """One-call Epic Beat-Synced Edit Assembler.
+        Each item in `scenes` is a dict: {src, duration, motion='zoom_punch'|'shake_hit'|'whip_pan_left'|
+        'whip_pan_right'|'dramatic_push'|'slow_zoom_out'|'pulse_beat', color_grade='none'|'yandere_crimson'|
+        'bw_crimson'|'dark_anime'|'cyber_neon'|'warm_vintage', flash_in=True, flash_color='white'|'crimson'|'black',
+        rgb_split=True, vignette=True, letterbox=False, start_sec=0.0, text='', text_pos='center', text_color='white'}.
+        Renders every scene smoothly at 30fps, concatenates losslessly (-c:v copy), overlays the music track
+        from `audio_start` (with optional auto-ducked voiceover/quote at `voiceover_start`), adds smooth fade-out,
+        and runs preflight_verify_media()."""
+        if not scenes:
+            return {"ok": False, "error": "Пустой список сцен для build_beat_edit."}
+        aud_p = self._ws_resolve(audio_path)
+        if not aud_p.is_file():
+            return {"ok": False, "error": f"Музыкальный трек не найден: {aud_p}"}
+        d_p = self._ws_resolve(dst)
+        vo_p = self._ws_resolve(voiceover_path) if str(voiceover_path or "").strip() else None
+        if vo_p is not None and not vo_p.is_file():
+            vo_p = None
+
+        w = max(128, int(width or 720) // 2 * 2)
+        h = max(128, int(height or 1280) // 2 * 2)
+        f = max(15, min(60, int(fps or 30)))
+
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="beat_edit_") as td:
+            td_p = Path(td)
+            seg_paths: list[Path] = []
+            for idx, sc in enumerate(scenes[:24]):
+                if not isinstance(sc, dict) or not sc.get("src"):
+                    return {"ok": False, "error": f"Сцена #{idx + 1} без поля 'src'."}
+                seg_p = td_p / f"seg_{idx:02d}.mkv"
+                rr = self.make_edit_clip(
+                    src=sc["src"],
+                    dst=seg_p,
+                    duration=float(sc.get("duration") or 1.6),
+                    width=w,
+                    height=h,
+                    fps=f,
+                    motion=str(sc.get("motion") or "zoom_punch"),
+                    color_grade=str(sc.get("color_grade") or "none"),
+                    flash_in=bool(sc.get("flash_in", True)),
+                    flash_color=str(sc.get("flash_color") or "white"),
+                    rgb_split=bool(sc.get("rgb_split", True)),
+                    vignette=bool(sc.get("vignette", True)),
+                    letterbox=bool(sc.get("letterbox", False)),
+                    start_sec=float(sc.get("start_sec") or 0.0),
+                    text=str(sc.get("text") or ""),
+                    text_pos=str(sc.get("text_pos") or "center"),
+                    text_color=str(sc.get("text_color") or "white"),
+                    font_size=int(sc.get("font_size") or 0),
+                )
+                if not rr.get("ok"):
+                    return {"ok": False, "error": f"Сбой рендера сцены #{idx + 1}: {rr.get('error') or rr.get('stderr_tail', '')[:200]}"}
+                seg_paths.append(seg_p)
+
+            list_p = td_p / "concat.txt"
+            list_p.write_text("\n".join(f"file '{sp}'" for sp in seg_paths), encoding="utf-8")
+            vid_only = td_p / "video_all.mkv"
+            rc_cat = self.ffmpeg_run(["-f", "concat", "-safe", "0", "-i", str(list_p), "-c:v", "copy", str(vid_only)], timeout=90)
+            if not rc_cat["ok"]:
+                return {**rc_cat, "error": f"Ошибка склейки сцен: {rc_cat.get('stderr_tail', '')[:200]}"}
+
+            v_info = self.probe_media(vid_only)
+            total_dur = max(0.5, float(v_info.get("duration") or sum(float(sc.get("duration") or 1.6) for sc in scenes)))
+            fo = max(0.0, min(total_dur * 0.3, float(fade_out or 0.0)))
+            fo_start = max(0.0, total_dur - fo)
+            afade_s = f",afade=t=out:st={fo_start:.3f}:d={fo:.3f}" if fo >= 0.1 else ""
+            a_st = max(0.0, float(audio_start or 0.0))
+
+            args: list[str] = ["-i", str(vid_only)]
+            if a_st > 0.02:
+                args += ["-ss", f"{a_st:.3f}"]
+            args += ["-stream_loop", "-1", "-i", str(aud_p)]
+            if vo_p is not None:
+                args += ["-i", str(vo_p)]
+                delay_ms = max(0, int(round(max(0.0, float(voiceover_start or 0.0)) * 1000)))
+                fc = (
+                    f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(music_vol):.2f}[bg];"
+                    f"[2:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(voice_vol):.2f},adelay={delay_ms}|{delay_ms},apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asplit=2[vo][sc];"
+                    f"[bg][sc]sidechaincompress=threshold=0.025:ratio=9:attack=15:release=320[ducked];"
+                    f"[ducked][vo]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95{afade_s}[aout]"
+                )
+            else:
+                fc = (
+                    f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,aresample=44100,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo,volume={float(music_vol):.2f},alimiter=limit=0.95{afade_s}[aout]"
+                )
+            args += [
+                "-filter_complex", fc,
+                "-map", "0:v:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                "-movflags", "+faststart", "-shortest", "-threads", "2", str(d_p),
+            ]
+            rr_mix = self.ffmpeg_run(args, timeout=180)
+            if not rr_mix["ok"]:
+                return {**rr_mix, "error": f"Ошибка сведения музыки: {rr_mix.get('stderr_tail', '')[:250]}"}
+
+        qa = self.preflight_verify_media(d_p, expect_audio=True)
+        return {
+            "ok": True,
+            "path": str(d_p),
+            "scenes_count": len(scenes),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "preflight": qa,
+            "info": qa.get("info") or self.probe_media(d_p),
+        }
 
 
 class TavilySandboxClient:

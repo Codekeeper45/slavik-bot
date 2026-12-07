@@ -1,52 +1,96 @@
-# Плейбук Видео- и Аудио-студии Славика (`video_studio`)
+# Плейбук Видео- и Музыкальной Студии Славика (`video_studio`)
 
-Используй этот конвейер для любого видео/аудио-монтажа, TikTok-эдитов, переозвучек, нарезки моментов из YouTube/TikTok/X/Instagram и проверки видео.
+Используй этот конвейер для эпичных музыкальных TikTok/AMV-эдитов под бит, динамичного видео/аудио-монтажа, переозвучек, нарезки моментов из YouTube/TikTok/X/Instagram и визуальной самопроверки.
 
-## 1. Как СМОТРЕТЬ видео
-- **Понять сюжет, движение и речь целиком:** прямой инструмент `inspect_video(message_id=..., url=..., file_path=..., start_sec=..., end_sec=..., question=...)` (работает через `stealth/tinsel-alpha` + параллельную расшифровку речи STT; доступен и внутри `python_repl`!).
-- **Разглядеть мелкий текст, тайминг склейки или косяк монтажа покадрово:** внутри `python_repl` вызови `extract_frames("/workspace/edit.mkv", count=6, contact_sheet=True)` → посмотри `res["contact_sheet"]` через `inspect_image(res["contact_sheet"], question=...)` или прогони кадр через `ocr_boxes(frame)`.
+## 1. Как СМОТРЕТЬ видео и референсы
+- **Понять сюжет, ритм, динамику и речь целиком:** прямой инструмент `inspect_video(message_id=..., url=..., file_path=..., start_sec=..., end_sec=..., question=...)` (нативный `stealth/tinsel-alpha` + параллельный STT; доступен и внутри `python_repl`!).
+- **Разобрать конкретный тренд/эдит перед повтором:** скачай 1 короткий референс (`download_media(url, filename="raw_ref.mkv", max_height=480)`) и прогони через `inspect_video("raw_ref.mkv", question="Разбери по секундам сцены, позы, ракурсы, бит-дроп, вспышки, тряску, цветокор и типографику")`.
+- **Разглядеть мелкий текст, тайминг или артефакты покадрово:** `extract_frames("/workspace/edit.mp4", count=6, contact_sheet=True)` → `inspect_image(res["contact_sheet"], question=...)`.
 
-## 2. Сбор всех источников в `/workspace` (без спама черновыми файлами в чат!)
-Объединяй подготовку источников в **1–2 цельных скрипта** `python_repl` (НЕ дроби на 10 мелких шагов!):
+## 2. Поиск и скачивание ЛЮБОЙ музыки, треков и источников в одном `/workspace`
+Объединяй подготовку источников в **1–2 цельных скрипта** `python_repl`:
+- **Музыка, треки, slowed+reverb / phonk / edit audio (YouTube, SoundCloud, TikTok, IG, X, прямые `.mp3`/`.ogg`/`.wav`):**
+  ```python
+  tracks = search_music("Lady Gaga Paparazzi Alximo slowed dubstep edit audio", limit=5, source="youtube")
+  # Можно передать URL из tracks ИЛИ сразу поисковый запрос:
+  aud = download_audio(tracks["results"][0]["url"], filename="music_track")
+  beats = detect_beats(aud["path"])
+  print("BPM:", beats["bpm"], "DROP:", beats["drop_sec"], "STRONG BEATS:", beats["strong_beats"][:12])
+  ```
 - **База видео Тостера (`@TosterScriptTwo`, 162 видео, 57k подписанных реплик):**
   ```python
-  hits = toster_archive_query(action="search", query="мафия", speaker="Гемини", limit=5)
-  for i, h in enumerate(hits["results"][:3]):
-      vid = h["video_id"]
-      s = max(0, h["start_sec"] - 1.5)
-      e = h["end_sec"] + 2.0
-      download_media(f"https://youtu.be/{vid}", filename=f"raw_toster_{i}.mkv", start_sec=s, end_sec=e, max_height=720)
+  hits = toster_archive_query(action="search", query="...", speaker="...", limit=5)
+  h = hits["results"][0]
+  download_media(f"https://youtu.be/{h['video_id']}", filename="raw_toster.mkv",
+                 start_sec=max(0, h["start_sec"] - 0.5), end_sec=h["end_sec"] + 1.0, max_height=720)
   ```
-- **Длинные ролики YouTube (снайпер таймкодов):** сначала `youtube_find_windows(url, "ключевые слова")` (0.5с без скачивания) → скачай 30с окно в `360p` и уточни секунды через `inspect_video(..., question="назови точные секунды начала и конца момента")` → вырежи чистый `720p` кусок через `download_media(url, start_sec=..., end_sec=...)`.
-- **Трендовые видео/мемы и посты соцсетей:** `web_search(query=..., platform="tiktok"|"x"|"instagram"|"youtube")` и `web_image_search(query=..., prefer_canon=True)` / `pinterest_search(...)` → качай нужные ролики и фрагменты через `download_media(url, filename="raw_meme.mkv", start_sec=..., end_sec=...)`, картинки — через `fetch_file(url, "ref.jpg")` или `download_media(msg_id)` (из чата/сейфа `vault:ID`).
-- **Генерация артов прямо в `/workspace` (без спама в чат!):**
+- **Трендовые видео/мемы и рефы соцсетей:** `web_search(query=..., platform="tiktok"|"x"|"instagram"|"youtube")` и `find_chat_references(...)` / `media_vault` → качай в `/workspace` через `download_media(source, filename=...)` (`#msg_id`, `vault:ID`, URL).
+- **Генерация серии 9:16 keyframe-артов прямо в `/workspace` (с канон-рефами и БЕЗ спама в чат!):**
   ```python
-  art = generate_art_to_file("Эпичный постер персонажа ...", filename="art_01.png", ref_urls=[...], ref_notes="...")
-  ken_burns_clip(art["path"], "clip_art_01.mkv", duration=3.0, width=720, height=1280, zoom_start=1.0, zoom_end=1.15)
+  art = generate_art_to_file(
+      "Vertical 9:16 dramatic anime frame: ...",
+      filename="scene_03_pin.png",
+      ref_msg_ids=[...], ref_media_ids=[...], ref_urls=[...],
+      ref_notes="Точно сохранить внешность, причёску и цвета персонажей с рефов; 9:16 вертикальный кадр без текста."
+  )
   ```
-- **Озвучка голосом Славика прямо в `/workspace` (без спама войсами!):**
+- **Озвучка прямо в `/workspace` (подводка до дропа или диалог):**
   ```python
-  vo = tts_to_file("[excited] Когда Гемини клянётся, что она мирная...", filename="vo_01.ogg")
-  print("Длительность озвучки:", vo["duration"])
+  vo = tts_to_file("[whisper] Я же обещала, что буду доброй...", filename="vo_intro.ogg")
   ```
 
-## 3. Умный выбор формата (MP4 НЕ обязателен везде!)
-- **Рабочие файлы и кэш в `/workspace`:** используй **`MKV`** (быстрый `-c copy` для любых кодеков VP9/AV1/H.264+Opus без потери качества) и **`Opus` (`.ogg`)** для аудио.
-- **Инлайн-видео в ленте Telegram (iOS/Android/Desktop/Web) и кружки:** `send_video("/workspace/final.mkv", caption=...)` или `send_video(..., as_circle=True)` — хост сам проверит `ffprobe`, сделает стриминг `H.264/HEVC yuv420p + AAC + faststart` и прикрепит JPEG-обложку `thumb`!
-- **Видео-стикеры с прозрачностью:** `make_video_sticker(src, "st.webm", duration=2.9, text="...")` → `send_video("st.webm")`.
-- **Луп-GIF без звука:** `send_video("loop.mp4", as_gif=True)`.
-- **Любой другой формат без перекодирования (`.webm`, `.mkv`, `.mov`, `.avi`, `.gif`, `.mp3`, `.ogg`, `.flac`):** `convert_media(src, "out.webm", container="webm")` → `send_video("out.webm", as_document=True)` или `send_file("track.mp3", title="...", performer="...")`.
+## 3. Сборка ЭПИЧНОГО динамичного эдита под бит (`build_beat_edit` + `make_edit_clip`)
+**НИКОГДА не делай музыкальный эдит скучным статичным слайдшоу с медленным `ken_burns_clip`!** Для эпичных TikTok/AMV-эдитов используй **`detect_beats` + `build_beat_edit`**:
+1. **Найди главный бит-дроп (`beats["drop_sec"]`)** и выбери окно трека `audio_start = max(0, drop_sec - 5.5)` так, чтобы **первые 5–6с шла напряжённая подводка (buildup)**, а **на точном `drop_sec` взрывался главный кадр кульминации**!
+2. **Подбери 5–9 выразительных сцен** (смесь 4–6 кастомных 9:16 артов с канон-рефами + при желании резкий видео-клип из `@TosterScriptTwo`!), где длительность КАЖДОЙ сцены строго попадает в бит (`0.6–1.8с` на дропе — динамично, НЕ держи один кадр по 5 секунд!):
+   - `motion`:
+     - на подводке: `"dramatic_push"` (нарастающий наезд) или `"slow_zoom_out"`, `flash_in=False`, `rgb_split=False`;
+     - на бит-дропе и сильных ударах баса: **`"shake_hit"`** (ударная тряска + наклон камеры), **`"zoom_punch"`** (резкий зум-удар с отскоком), **`"whip_pan_left"` / `"whip_pan_right"`** (резкий смазанный переброс камеры), **`"pulse_beat"`** (пульсация в ритм)!
+   - `color_grade`: `"yandere_crimson"` (глубокий чёрно-алый для яндере/драмы), `"bw_crimson"` (ч/б нуар с горящим алым — как Sin City), `"dark_anime"`, `"cyber_neon"`, `"warm_vintage"`, `"none"`.
+   - `flash_in=True` + `flash_color="white"|"crimson"` + `rgb_split=True` (хроматическая аберрация на ударе бита!) + `vignette=True`.
+   - `text`: короткие ударные слова/строчки песни или фразы в бит (`1–4` слова, `text_pos="center"|"bottom"|"top"`, `text_color="white"|"crimson"|"gold"` — сами «впечатываются» с анимацией удара!).
+3. **Пример сборки за 1 вызов `build_beat_edit`:**
+   ```python
+   res = build_beat_edit(
+       scenes=[
+           {"src": "scene_01_shadow.png", "duration": 2.2, "motion": "dramatic_push", "color_grade": "bw_crimson", "flash_in": True, "flash_color": "black", "rgb_split": False, "text": "I'M YOUR BIGGEST FAN", "text_pos": "bottom"},
+           {"src": "scene_02_eyes.png",   "duration": 2.0, "motion": "dramatic_push", "color_grade": "yandere_crimson", "flash_in": True, "flash_color": "crimson", "rgb_split": True, "text": "UNTIL YOU'RE MINE", "text_pos": "bottom", "text_color": "crimson"},
+           # <-- ТОЧНО НА БИТ-ДРОПЕ: КУЛЬМИНАЦИЯ!
+           {"src": "scene_03_pin.png",    "duration": 1.4, "motion": "shake_hit",     "color_grade": "yandere_crimson", "flash_in": True, "flash_color": "white", "rgb_split": True, "text": "PA-PA-PAPARAZZI", "text_pos": "top", "text_color": "crimson"},
+           {"src": "scene_04_close.png",  "duration": 1.1, "motion": "zoom_punch",    "color_grade": "bw_crimson",      "flash_in": True, "flash_color": "crimson", "rgb_split": True},
+           {"src": "scene_05_pin2.png",   "duration": 1.3, "motion": "whip_pan_left", "color_grade": "yandere_crimson", "flash_in": True, "flash_color": "white", "rgb_split": True, "text": "BABY", "text_pos": "center", "text_color": "crimson"},
+           {"src": "raw_toster.mkv",      "duration": 1.6, "motion": "zoom_punch",    "color_grade": "dark_anime",      "flash_in": True, "flash_color": "white", "rgb_split": True, "start_sec": 0.5},
+           {"src": "scene_06_outro.png",  "duration": 2.0, "motion": "slow_zoom_out", "color_grade": "yandere_crimson", "flash_in": True, "flash_color": "crimson", "rgb_split": True, "text": "PAPARAZZI", "text_pos": "center", "text_color": "crimson"},
+       ],
+       audio_path=aud["path"],
+       dst="paparazzi_edit.mp4",
+       audio_start=audio_start,
+       voiceover_path="vo_intro.ogg",   # опционально: короткая реплика в подводке ДО дропа!
+       voiceover_start=0.2,
+       music_vol=0.95,
+       voice_vol=1.30,
+       fade_out=0.7,
+   )
+   ```
 
-## 4. Монтаж `ffmpeg` и обязательная самопроверка перед отправкой
-1. **Монтажные кирпичики** (плюс полная свобода сырого `ffmpeg_run([...])`, всегда держи `-threads 2 -preset veryfast`):
-   - `trim_media(src, dst, start_sec, end_sec, speed=1.0, mute=False)`
-   - `ken_burns_clip(img, dst, duration=3.0, width=720, height=1280)` — оживляет арты под 9:16 TikTok!
-   - `concat_videos(paths, dst, width=720, height=1280, fps=30, xfade_sec=0.25, normalize_audio=True)` — сводит разное разрешение/FPS, добавляет тишину клипам без звука и выравнивает громкость `loudnorm`!
-   - `stack_videos(top_or_left, bottom_or_right, dst, layout="vstack"|"hstack")` — split-screen / реакция.
-   - `overlay_caption(src, dst, top_text="", bottom_text="")` и `burn_subtitles(src, dst, [(0.2, 2.4, "Первая фраза"), ...])` — чёткие кириллические титры без багов `drawtext`.
-   - `mix_or_replace_audio(vid, aud, dst, mode="duck"|"mix"|"replace")` — `mode="duck"` автоматически приглушает фон под голос Славика (`sidechaincompress`)!
-2. **ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА ДО `send_video`:**
-   - Прогони `qa = preflight_verify_media("/workspace/final.mkv", expect_audio=True)` — ловит чёрный кадр, нечётные размеры, нулевую длину и потерю звука за `< 0.3 с`.
-   - Для эдитов и сложного монтажа вызови **`inspect_video("/workspace/final.mkv", question="Проверь стыки, читаемость титров, ритм, звук и нет ли визуальных багов")`** (и при сомнении в деталях текста — `extract_frames` + `inspect_image`).
-   - Нашёл косяк (обрезан текст, рассинхрон, пустой кадр, плохой баланс звука) — **исправь сразу в следующем шаге**, перепроверь и только потом отправляй `send_video(...)`!
-   - Черновики называй с префиксом `raw_` / `tmp_` / `frames_` — система сама почистит их через 45 мин, а готовый финал подержит 2–3 часа для правок вдогонку.
+## 4. Внешний профессиональный Rust-видеоредактор Kimo (`kimo_*` через MCP)
+На хосте подключён внешний headless-редактор **Kimo (`kimo-mcp`, 550+ команд)** — без утяжеления контейнера! Используй его, когда нужен настоящий многослойный таймлайн, точные кейфреймы с кривыми easing, частицы, сложные VFX/шейдеры, композитинг или рендер отдельного кадра на лету:
+- `kimo_status()` — проверить, доступен ли `kimo-mcp` и какие группы команд активны.
+- `kimo_tools(query="particle")` / `kimo_tools(query="keyframe")` / `kimo_tools(query="color")` — мгновенный поиск среди 550+ команд, эффектов и переходов Kimo.
+- `kimo_describe("имя_команды")` — точная сигнатура параметров перед вызовом.
+- `kimo_call("команда", **args)` — выполнить команду Kimo (все пути `/workspace/...` автоматически мапятся в твой рабочий каталог; отрендеренные кадры самопроверки сохраняются в `res["saved_frames"]` → сразу осматривай их через `inspect_image()`!).
+- `kimo_reset()` — сбросить текущий проект Kimo перед новым монтажом.
+- **Комбинируй лучшее из двух миров:** ищи и качай треки через `search_music`/`download_audio`, лови дроп через `detect_beats`, генерируй арты через `generate_art_to_file`, а собирай эдит через **`build_beat_edit`** (мгновенный 30fps zoom-punch/shake/flash/RGB-split под бит) ИЛИ через **Kimo MCP** (многослойные частицы, сложные кейфреймы, композитинг и Engine Eyes)!
+
+## 5. Форматы и базовый монтаж `ffmpeg`
+- **Рабочие файлы в `/workspace`:** `MKV` (`-c copy`) и `Opus` (`.ogg`).
+- **Доставка в Telegram:**
+  - Инлайн-плеер / кружок / GIF / WebM-стикер: `send_video("edit.mp4", caption=...)` (`as_circle=True` / `as_gif=True` / `make_video_sticker`).
+  - Точный контейнер без перекодирования (`.mkv`, `.webm`, `.mov`, `.avi`, `.mp3`, `.flac`, `.ogg`): `convert_media(...)` → `send_video(..., as_document=True)` или `send_file(...)`.
+- **Базовые кирпичики:** `probe_media`, `ffmpeg_run`, `trim_media`, `ken_burns_clip`, `concat_videos`, `stack_videos`, `overlay_caption`, `burn_subtitles`, `mix_or_replace_audio(..., mode="duck"|"mix"|"replace")`, `make_video_sticker`, `convert_media`.
+
+## 5. ОБЯЗАТЕЛЬНАЯ САМОПРОВЕРКА ДО `send_video`
+1. `qa = preflight_verify_media("/workspace/final.mp4", expect_audio=True)` — ловит чёрный кадр, нечётные размеры, потерю звука (`< 0.3 с`).
+2. **`inspect_video("/workspace/final.mp4", question="Оцени ритм, попадание кульминации в дроп, читаемость текста, сходство персонажей и визуальные артефакты")`** (+ при необходимости `extract_frames` → `inspect_image`).
+3. Нашёл косяк (плохой кадр, нечитаемый текст, слабая динамика, рассинхрон) — **пересобери и перепроверь**, только потом отправляй `send_video(...)`!
+4. Черновики называй с префиксом `raw_` / `tmp_` / `frames_` (автоочистка через 45 мин).

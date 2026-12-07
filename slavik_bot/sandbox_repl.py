@@ -993,6 +993,11 @@ class SandboxManager:
             await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=active_cids)
         except Exception as e:
             log.debug("Media lifecycle sweep error: %s", e)
+        try:
+            from .kimo_mcp import get_kimo_manager
+            await get_kimo_manager().reap_idle()
+        except Exception:
+            pass
         return reaped
 
     async def run_media_lifecycle_sweep(self) -> dict[str, Any]:
@@ -1013,3 +1018,8 @@ class SandboxManager:
             self._warm_pool.clear()
         for cid, role in list(self._sessions.keys()):
             await self.reset_session(cid, wipe_files=False, is_owner=role)
+        try:
+            from .kimo_mcp import get_kimo_manager
+            await get_kimo_manager().stop_all()
+        except Exception:
+            pass

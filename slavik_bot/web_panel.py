@@ -387,6 +387,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "openrouter_configured": bool(getattr(settings, "openrouter_api_key", "")),
                 "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha")),
             },
+            "kimo_mcp": {
+                "available": bool(__import__("slavik_bot.kimo_mcp", fromlist=["get_kimo_manager"]).get_kimo_manager().available),
+            },
             "tts_status": {
                 "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
                 "fish_model": settings.fish_audio_model,
