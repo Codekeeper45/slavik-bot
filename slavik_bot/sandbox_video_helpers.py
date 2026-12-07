@@ -1527,14 +1527,24 @@ class SandboxVideoHelpersMixin:
         # 1. Top-left compact translucent source badge so viewers SEE every video jump & timestamp
         lbl = str(source_label or "").strip()
         if show_source_badge and lbl:
-            fs_b = max(18, min(30, int(height * 0.032)))
+            fs_b = max(14, min(26, int(height * 0.030)))
             f_b = _PILFont.truetype(fp_bold, fs_b) if fp_bold else _PILFont.load_default()
             prefix = f"#{clip_num:02d}/{total_clips:02d}  " if clip_num > 0 and total_clips > 0 else "▶  "
-            badge_txt = (prefix + lbl)[:58]
+            max_badge_w = int(width * 0.56)
+            # Keep trailing "· MM:SS" timestamp intact while trimming long video titles cleanly
+            if "·" in lbl:
+                head_t, tail_t = lbl.rsplit("·", 1)
+                head_t, tail_t = head_t.strip(), " · " + tail_t.strip()
+            else:
+                head_t, tail_t = lbl, ""
+            badge_txt = prefix + head_t + tail_t
+            while len(head_t) > 6 and draw.textbbox((0, 0), badge_txt, font=f_b)[2] > max_badge_w:
+                head_t = head_t[:-2].rstrip()
+                badge_txt = prefix + head_t + "…" + tail_t
             bb = draw.textbbox((0, 0), badge_txt, font=f_b)
             tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            pad_x, pad_y = max(14, fs_b // 2), max(8, fs_b // 3)
-            x0, y0 = int(width * 0.025), int(height * 0.028)
+            pad_x, pad_y = max(12, fs_b // 2), max(6, fs_b // 3)
+            x0, y0 = int(width * 0.022), int(height * 0.024)
             x1, y1 = min(width - x0, x0 + tw + pad_x * 2 + 10), y0 + th + pad_y * 2
             draw.rounded_rectangle([x0, y0, x1, y1], radius=10, fill=(10, 12, 20, 190), outline=(255, 196, 54, 210), width=2)
             # Accent left bar showing a fresh cut jump
