@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T07:21:35.354Z
+    at: 2026-12-07T10:36:22.628Z
 sources:
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
@@ -37,7 +37,7 @@ sources:
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-07T07:21:35.354Z" }
+generated: { by: "antigravity", at: "2026-12-07T10:36:22.628Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -114,13 +114,16 @@ flowchart TB
 
 ### System 1: `recall_system1()` (цель `p95 ≤ 50 мс`, 0 сетевых вызовов) и RAM-кэширование
 Работает по трём независимым каналам + опциональному графу:
-1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + локальный NumPy dense (`LocalStaticDenseIndex` в `local_dense.py`: **включён по умолчанию** в `_DEFAULT_POLICY` при `mode="pro"` и `ultra`, ускорен кэшем токен-векторов `_tok_cache` до 25 000 уникальных токенов, быстрым `np.argpartition` top-k и фоновым прогревом на старте через `warm_startup_caches_for_bot`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
+1. **Канал 1 — Факты, ситуации, культура и уроки:** индексированный по скоупу поиск `memory_fts_v3` с весами BM25F (`aliases: 6.0, body: 3.0, cues: 1.0`, нормализация `ё → е` и лёгкий русский стемминг падежей) + локальный NumPy dense (`LocalStaticDenseIndex` в `local_dense.py`: **включён по умолчанию** в `_DEFAULT_POLICY` при `mode="pro"` и `ultra`, ускорен LRU-кэшем токен-векторов `_encode_token_vec_cached` до 8 192 токенов, быстрым `np.argpartition` top-k, векторизованной пакетной калибровкой `score_chat_batch_max()` через `mat @ Q_null.T` с кэшированием матрицы 180 зондов и фоновым прогревом на старте через `warm_active_chats()`) + фильтр Eq. 1. Технические уроки `family='experience'` про Python/matplotlib/DataFrame отфильтровываются на непрофильных бытовых запросах (`code_experience_off_topic`). Локальные факты чата всегда имеют приоритет при тай-брейке над федеративными.
 2. **Канал 2 — Портреты, стадии и история отношений:** по отправителю, участникам в фокусе и совпадениям `entity_aliases` загружаются карточки из `portrait_details` + до 5 лучших фактов по каждому, а также батчем подтягиваются последние эпизоды из `relationship_events` и рассчитывается стадия отношений с гистерезисом (`compute_relationship_stage`). Бюджет `l3_portrait_char_budget = 2 200` символов (полный портрет + 2 эпизода на основного собеседника и компактные карточки на остальных 4–5 участников ветки), чтобы Славик видел контекст всех людей в диалоге. Локальный портрет строго побеждает федеративный.
 3. **Канал 3 — Open Loops (незакрытые обещания/темы):** строго локальные (`scope_chat_id == cid`, до 4 штук, `open_loops_char_budget = 400`).
 4. **Граф Eq. 2 (`enable_graph=True` по умолчанию в `pro`/`ultra`, выключен в `lite`):** расширяет топ-8 допущенных фактов по активным, не подавленным админом рёбрам `memory_edges`.
-5. **RAM-кэш для SLA ≤ 50 мс на больших чатах (`1 400+` записей):**
-   - `_load_eligible_items_map()` (`engine.py`) кэширует карту допустимых записей в `_eligible_cache` по `(chat_id, peers)` с инвалидацией по `_corpus_revs` и `_fence_rev`.
-   - `_get_or_build_null_maxima()` и `_ensure_local_dense_built()` (`engine.py#L2194-L2220`) используют **stale-while-revalidate** для крупных корпусов (`≥ 60` записей): переиспользуют калибровку Eq. 1 и плотную NumPy-матрицу в RAM до 25 инкрементов ревизии / 10 минут (обновляя асинхронно в фоне без GIL-блокировки горячего хода и с немедленным сбросом на `forget_user`), удерживая `recall_system1` ниже 50 мс даже при активных dense + графе.
+5. **RAM-кэш и оптимизации `v11.2` для SLA ≤ 50 мс на больших чатах (`2 000+` записей на ARM64):**
+   - `_load_eligible_bundle()` (`engine.py#L2323-L2436`) кэширует в `_eligible_cache` не только карту допустимых записей по `(chat_id, peers)`, но и прединдексированные словари `by_subject_idx` (портреты и факты участников) и `local_open_loop_ids`, исключая повторные проходы по тысячам словарей на каждом тёплом ходе; при пустой таблице `memory_erasure_fences` (`SELECT 1 ... LIMIT 1`) срабатывает fast-path без коррелированного подзапроса `NOT EXISTS` (при появлении хотя бы одного барьера фильтрация `forget_user` применяется строго).
+   - `_compute_null_maxima("dense")` использует векторизованный `LocalStaticDenseIndex.score_chat_batch_max()` (`local_dense.py#L179-L206`, одно матричное умножение `mat @ Q_null.T` с кэшируемой матрицей зондов `_probe_mat_cache`), сокращая калибровку 180 нулевых зондов на ARM64 с `~350 мс` до нескольких миллисекунд.
+   - `_get_or_build_null_maxima()` и `_ensure_local_dense_built()` (`engine.py#L2131-L2287`) применяют **stale-while-revalidate** для всех живых корпусов `≥ 10` записей (переиспользуют калибровку Eq. 1 и dense-матрицу до 25 инкрементов ревизии / 10 минут, обновляя в фоне без блокировки горячего хода).
+   - На старте бота `SlavikUserbot.start()` включает `_prefer_bg_cold_dense = True` и запускает фоновый прогрев `warm_active_chats(limit=8)` (`engine.py#L2289-L2321`): даже если сообщение приходит до завершения прогрева, живой холодный ход не блокируется на `~1 с` ради сборки dense-матрицы, а переводит сборку dense + dense-калибровки в `_schedule_bg_dense_rebuild()` и отрабатывает по быстрому FTS5.
+   - Все запросы чтения внутри `recall_system1()` (включая `memory_edges` и `memory_snapshots`, `engine.py#L2807-L2852`) направлены строго на `self.ro_conn`, исключая блокировки от фоновых записей System 2.
 6. **Активная субъектность агента (1-шаговое управление памятью):**
    - В `rendered_dynamic_block` каждая запись выводится с компактным якорем `[M-id vN]`, `[O-id vN]`, `[P-id vN]`, а список `System1Result.shown_refs` автоматически регистрируется в `TurnLedger.prompt_shown_refs`.
    - Это позволяет Славику за 1 шаг вызывать `memory_change` (`supersede`, `archive`, `resolve_loop`, `merge` + `merge_refs`, `pin`/`unpin`) и `remember(kind='portrait_note', target_user=...)` (модуль `slavik_bot/tool_domains/memory_agency.py`) без лишнего раунда `memory_open`, при этом `verified_use_count` по-прежнему не накручивается от одного показа в промпте.
@@ -192,7 +195,7 @@ flowchart TB
 - Все фоновые записи `MemoryManager` защищены проверкой `memory_epochs`, чтобы `forget_user` не мог быть перезаписан параллельно выполнявшимся LLM-анализом.
 
 ### Наблюдения и техдолг
-- `memory_engine/engine.py` (`3 596` строк) уверенно удерживается ниже порога `4 000` строк за счёт выноса таймлайна отношений в `relationships.py`, сна в `dream.py`, обслуживания в `maintenance.py` и ассоциаций в `associations.py`.
+- `memory_engine/engine.py` (`3 687` строк) уверенно удерживается ниже порога `4 000` строк за счёт выноса таймлайна отношений в `relationships.py`, сна в `dream.py`, обслуживания в `maintenance.py` и ассоциаций в `associations.py`.
 - При росте чата выше `MAX_VEC_CANDIDATES_SCAN = 15000` записей в `vec_index` плотный косинусный поиск в `HybridVectorMemory` сканирует только последние 15 000 записей (более старые остаются доступны через FTS5 и Telegram-поиск).
 
 ### Рекомендации
