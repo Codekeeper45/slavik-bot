@@ -11,8 +11,11 @@ Extracted from sandbox_video_helpers.py to keep every module cleanly under 2,000
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -277,8 +280,17 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                         eff_tempo /= 2.0
                     if abs(eff_tempo - 1.0) >= 0.015:
                         a_steps.append(f"atempo={eff_tempo:.4f}")
+                    # one gain per word to a common speech level (07.12: dynaudnorm on a 0.3 s clip pumps)
+                    try:
+                        import numpy as _np
+                        _x = self._decode_f32(s_p, 16000, 1, s0, raw_dur)
+                        _act = _x[_np.abs(_x) > 0.02] if getattr(_x, "size", 0) else _x
+                        _rms = float(_np.sqrt(_np.mean(_act ** 2))) if getattr(_act, "size", 0) else 0.0
+                        _gain_db = max(-12.0, min(18.0, -16.0 - 20.0 * _np.log10(_rms))) if _rms > 0 else 0.0
+                    except Exception:
+                        _gain_db = 0.0
                     a_steps += [
-                        "dynaudnorm=f=80:g=5:p=0.88:m=10",
+                        f"volume={_gain_db:.2f}dB",
                         f"afade=t=in:st=0:d={ed_fade:.3f}:curve=qsin",
                         f"afade=t=out:st={fade_out_st:.3f}:d={ed_fade:.3f}:curve=qsin",
                         f"apad=whole_dur={total_seg_a:.3f}",
@@ -324,14 +336,34 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             if len(a_segs) == 1:
                 a_fc = "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[vbus]"
             elif xf_sec >= 0.008:
-                fc_parts: list[str] = []
-                prev_lbl = "[0:a]"
-                for ai in range(1, len(a_segs)):
+                # Overlap-add in numpy: a chain of ffmpeg acrossfade over short word segments drops most of them
+                # (07.12, ffmpeg 7.0/7.1: 9 segments of 4.6 s came out 1.2-1.9 s — the «каша» in word mashups).
+                import numpy as _np
+                import wave as _wave
+                bus = _np.zeros((0, 2), dtype=_np.float32)
+                for ai, ap in enumerate(a_segs):
+                    seg = self._decode_f32(ap, 44100, 2)
+                    if getattr(seg, "size", 0) == 0:
+                        continue
+                    if bus.shape[0] == 0:
+                        bus = seg.astype(_np.float32)
+                        continue
                     eff_xf = min(xf_sec, max(0.008, min(seg_durs[ai - 1], seg_durs[ai]) * 0.25))
-                    out_lbl = "[vbus]" if ai == len(a_segs) - 1 else f"[ax{ai}]"
-                    fc_parts.append(f"{prev_lbl}[{ai}:a]acrossfade=d={eff_xf:.3f}:c1=qsin:c2=qsin{out_lbl}")
-                    prev_lbl = out_lbl
-                a_fc = ";".join(fc_parts)
+                    k = min(int(eff_xf * 44100), bus.shape[0], seg.shape[0])
+                    if k > 1:
+                        ramp = _np.sin(_np.linspace(0, _np.pi / 2, k, dtype=_np.float32))[:, None]
+                        bus[-k:] = bus[-k:] * ramp[::-1] + seg[:k] * ramp
+                        bus = _np.concatenate([bus, seg[k:]])
+                    else:
+                        bus = _np.concatenate([bus, seg])
+                joined_raw = td_p / "mashup_joined_raw.wav"
+                with _wave.open(str(joined_raw), "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(44100)
+                    wf.writeframes((_np.clip(bus, -1, 1) * 32767).astype("<i2").tobytes())
+                a_inputs = ["-i", str(joined_raw)]
+                a_fc = "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[vbus]"
             else:
                 cat_in = "".join(f"[{ai}:a]" for ai in range(len(a_segs)))
                 a_fc = f"{cat_in}concat=n={len(a_segs)}:v=0:a=1[vbus]"
@@ -649,3 +681,366 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             "preflight": qa,
             "info": qa.get("info") or self.probe_media(d_p),
         }
+
+    # ------------------------------------------------------------------
+    # Word mashups from the TosterScript archive (07.12): exact words, ear check, TTS for the gaps, songs on beat
+    # ------------------------------------------------------------------
+
+    def fetch_archive_words(
+        self,
+        text: str = "",
+        speaker: str = "",
+        lines: Optional[list[dict[str, str]]] = None,
+        tts_fill: bool = True,
+        verify: bool = True,
+    ) -> dict[str, Any]:
+        """ONE call for a whole phrase or dialogue from the TosterScript archive: every word as its own MP4 clip in
+        /workspace, in order, cut on exact word boundaries, HEARD by STT (a clip with a piece of a neighbour word is
+        trimmed or replaced by another occurrence), words the character never said voiced by TTS in that
+        character's Fish voice over their still frame. ~30-60 s for a phrase.
+        text+speaker for one character, or lines=[{"speaker": "Мистраль", "text": "..."}, {"speaker": "Тостер", ...}].
+        Result: {"clips": [{src, word, line, speaker, kind: 'archive'|'tts', link, heard, check, source_label}],
+        "voiced_by_tts", "not_made", "ear_check"} — pass clips straight to build_sentence_mashup / build_song_mashup."""
+        return self._rpc_invoke(
+            "fetch_archive_words",
+            text=str(text or ""),
+            speaker=str(speaker or ""),
+            lines=[{"speaker": str(x.get("speaker") or ""), "text": str(x.get("text") or "")}
+                   for x in (lines or []) if isinstance(x, dict)],
+            tts_fill=bool(tts_fill),
+            verify=bool(verify),
+        )
+
+    def fetch_synced_lyrics(self, title: str, artist: str = "") -> dict[str, Any]:
+        """Line-timed lyrics (LRC) of a song from LRCLIB: {"lines": [{"t": sec, "text": ...}], "duration": sec}.
+        Times are for the original release: check them against your downloaded track (durations should match)."""
+        return self._rpc_invoke("fetch_synced_lyrics", title=str(title or ""), artist=str(artist or ""))
+
+    @staticmethod
+    def _decode_f32(path: Any, sr: int = 48000, ch: int = 1, start: float = 0.0, dur: float = 0.0) -> Any:
+        import numpy as np
+        ff = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        cmd = [ff, "-nostdin", "-v", "error"]
+        if start > 0.001:
+            cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", str(path)]
+        if dur > 0.001:
+            cmd += ["-t", f"{dur:.3f}"]
+        cmd += ["-vn", "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"]
+        r = subprocess.run(cmd, capture_output=True, timeout=120)
+        x = np.frombuffer(r.stdout, dtype=np.float32)
+        return x.reshape(-1, ch) if ch > 1 else x
+
+    @staticmethod
+    def _f0_median(x: Any, sr: int) -> float:
+        """Median pitch (Hz) of voiced 40 ms frames by a plain YIN; 0 when nothing is clearly voiced."""
+        import numpy as np
+        w, hop = int(0.04 * sr), int(0.01 * sr)
+        tmin, tmax = int(sr / 900), int(sr / 70)
+        f0s = []
+        for i in range(0, max(0, len(x) - w - tmax), hop):
+            fr = x[i:i + w + tmax].astype(np.float64)
+            if float(np.sqrt(np.mean(fr[:w] ** 2))) < 0.01:
+                continue
+            d = np.array([np.sum((fr[:w] - fr[t:t + w]) ** 2) for t in range(1, tmax)])
+            cmnd = d * np.arange(1, tmax) / (np.cumsum(d) + 1e-12)
+            cand = np.flatnonzero(cmnd[tmin:] < 0.15)
+            if cand.size:
+                f0s.append(sr / float(tmin + cand[0] + 1))
+        return float(np.median(f0s)) if len(f0s) >= 3 else 0.0
+
+    def build_song_mashup(
+        self,
+        clips: list[dict[str, Any]],
+        song_path: Any,
+        dst: Any,
+        lyrics: Optional[list[dict[str, Any]]] = None,
+        song_start: float = 0.0,
+        song_end: float = 0.0,
+        minus_path: Any = "",
+        karaoke_fallback: bool = True,
+        melody: bool = False,
+        grid: float = 0.5,
+        voice_db: float = -14.0,
+        music_db: float = -20.0,
+        width: int = 1280,
+        height: int = 720,
+        show_lyric: bool = True,
+        show_source_badge: bool = False,
+    ) -> dict[str, Any]:
+        """A character SINGS: archive word clips (fetch_archive_words) placed ON THE SONG'S RHYTHM.
+
+        - Timing: each lyric line [{"t": sec in song_path, "text": ...}] (fetch_synced_lyrics, shifted to your
+          track) spans until the next line; its words get slots by syllables, slot starts snapped to the beat grid
+          (detect_beats BPM + phase, `grid`=0.5 → half beats). Without lyrics: one word per grid step from
+          song_start, a new line every 4 beats.
+        - Each word's ONSET (first loud 10 ms) lands exactly on its slot; it is stretched to the slot by rubberband
+          (tempo 0.8-1.3, timbre kept), never cut mid-word.
+        - melody=True: each word is pitch-shifted to the median pitch of the song's vocal in its slot (±7
+          semitones, nearest octave): the character sings the tune instead of talking over it. Needs the original
+          (with vocal) as song_path; give minus_path for the backing.
+        - Backing: minus_path if given (offset found by cross-correlation with song_path), else the song with the
+          centre (lead vocal) removed when karaoke_fallback, else the song as is under the voice.
+        - Video: each word's own clip during its slot, last frame held until the next word, karaoke line below.
+        Returns {"ok", "path", "slots": [{word, t, len, stretch, semitones}], ...}."""
+        import numpy as np
+        from PIL import Image as _Im
+
+        if not clips:
+            return {"ok": False, "error": "Пустой список клипов"}
+        sp = self._ws_resolve(song_path)
+        if not sp.is_file():
+            return {"ok": False, "error": f"Песня не найдена: {sp}"}
+        d_p = self._ws_resolve(dst)
+        sr = 48000
+        t0 = time.monotonic()
+        clips = [c for c in clips if isinstance(c, dict) and c.get("src")][:64]
+        n = len(clips)
+        song_info = self.probe_media(sp)
+        song_dur = float(song_info.get("duration") or 0.0)
+
+        # -- beat grid
+        bt = self.detect_beats(sp, start_sec=max(0.0, song_start - 4.0),
+                               end_sec=(song_end + 2.0) if song_end > song_start else 0.0)
+        bpm = float(bt.get("bpm") or 120.0) if bt.get("ok", True) else 120.0
+        bpm = bpm * 2 if bpm < 70 else (bpm / 2 if bpm > 190 else bpm)
+        period = 60.0 / bpm
+        step = period * max(0.25, min(1.0, float(grid or 0.5)))
+        onsets = np.array(bt.get("beats") or [], dtype=np.float64)
+        phase = 0.0
+        if onsets.size >= 4:
+            cands = np.linspace(0, period, 48, endpoint=False)
+            cost = [np.mean(np.abs(((onsets - c + period / 2) % period) - period / 2)) for c in cands]
+            phase = float(cands[int(np.argmin(cost))])
+            # refine period and phase by a least-squares line through the onsets near the grid (a median-IOI BPM is
+            # a few % off and the grid drifts by a word over a chorus)
+            for _ in range(3):
+                k = np.round((onsets - phase) / period)
+                near = np.abs(onsets - (phase + k * period)) < period * 0.2
+                if near.sum() < 4 or np.ptp(k[near]) < 3:
+                    break
+                b, a = np.polyfit(k[near], onsets[near], 1)
+                if not (0.8 * period < b < 1.25 * period):
+                    break
+                period, phase = float(b), float(a) % float(b)
+            bpm = 60.0 / period
+            step = period * max(0.25, min(1.0, float(grid or 0.5)))
+
+        def snap(t: float) -> float:
+            return phase + round((t - phase) / step) * step
+
+        def syl(w: str) -> int:
+            return max(1, sum(ch in "аеёиоуыэюяaeiouy" for ch in w.lower()))
+
+        # -- slots
+        slots: list[tuple[float, float]] = []
+        lines_used: list[str] = []
+        if lyrics:
+            lines = sorted(({"t": float(x.get("t") or 0.0), "text": str(x.get("text") or "")} for x in lyrics
+                            if isinstance(x, dict)), key=lambda x: x["t"])
+            # assign clips to lines in order by word count
+            line_words: list[list[int]] = [[] for _ in lines]
+            ci = 0
+            for li, ln in enumerate(lines):
+                k = len([w for w in ln["text"].split() if any(ch.isalnum() for ch in w)])
+                for _ in range(k):
+                    if ci < n:
+                        line_words[li].append(ci)
+                        ci += 1
+            if ci < n and lines:
+                line_words[-1] += list(range(ci, n))
+            for li, ids in enumerate(line_words):
+                if not ids:
+                    continue
+                a = lines[li]["t"]
+                b = lines[li + 1]["t"] if li + 1 < len(lines) else a + max(2.0, 0.42 * len(ids))
+                span = max(0.3 * len(ids), (b - a) * 0.88)
+                weights = [syl(str(clips[i].get("word") or "")) for i in ids]
+                acc = a
+                for i, wgt in zip(ids, weights):
+                    slots.append((snap(acc), 0.0))
+                    acc += span * wgt / sum(weights)
+                lines_used += [lines[li]["text"]] * len(ids)
+        else:
+            t = snap(song_start or (bt.get("drop_sec") or 0.0))
+            for i in range(n):
+                slots.append((t, 0.0))
+                t += step * (2 if syl(str(clips[i].get("word") or "")) >= 3 else 1)
+                if i % 4 == 3:
+                    t += step
+                lines_used.append(str(clips[i].get("line") or ""))
+        # monotonic starts, lengths to the next start
+        starts = []
+        for s, _ in slots:
+            starts.append(max(s, starts[-1] + 0.16) if starts else s)
+        tail = starts[-1] + max(step * 2, 0.6)
+        lens = [(starts[i + 1] if i + 1 < n else tail) - starts[i] for i in range(n)]
+        tl0 = max(0.0, starts[0] - 0.6)                 # timeline starts a little before the first word
+        tl_end = tail + 0.8
+        total = tl_end - tl0
+
+        with tempfile.TemporaryDirectory(prefix="song_") as td:
+            tdp = Path(td)
+            vox = np.zeros(int(total * sr) + sr, dtype=np.float32)
+            report = []
+            for i, cl in enumerate(clips):
+                src = self._ws_resolve(cl["src"])
+                x = self._decode_f32(src, sr)
+                if x.size < 400:
+                    continue
+                # onset = first 10 ms frame within 18 dB of the clip's peak frame
+                fr = x[: len(x) // 480 * 480].reshape(-1, 480)
+                e = 10 * np.log10((fr ** 2).mean(axis=1) + 1e-10)
+                on_i = int(np.flatnonzero(e > e.max() - 18)[0]) if e.size else 0
+                onset = on_i * 0.01
+                body = len(x) / sr - onset
+                slot_len = max(0.12, lens[i] - 0.04)
+                stretch = max(0.8, min(1.3, slot_len / max(0.08, body))) if body > slot_len or body < slot_len * 0.7 else 1.0
+                semis = 0.0
+                if melody:
+                    seg = self._decode_f32(sp, 16000, 1, starts[i], min(lens[i], 1.2))
+                    f_song = self._f0_median(seg, 16000) if seg.size else 0.0
+                    f_word = self._f0_median(self._decode_f32(src, 16000), 16000)
+                    if f_song > 0 and f_word > 0:
+                        semis = 12 * float(np.log2(f_song / f_word))
+                        semis -= 12 * round(semis / 12) if abs(semis) > 7 else 0
+                        semis = max(-7.0, min(7.0, semis))
+                af = []
+                if abs(stretch - 1.0) > 0.02 or abs(semis) > 0.3:
+                    af.append(f"rubberband=tempo={1.0 / stretch:.4f}:pitch={2 ** (semis / 12):.4f}:transients=crisp:formant=preserved")
+                proc = tdp / f"w{i:02d}.f32"
+                rr = self.ffmpeg_run(["-ss", f"{max(0.0, onset - 0.015):.3f}", "-i", str(src), "-vn",
+                                      *(["-af", ",".join(af)] if af else []),
+                                      "-ac", "1", "-ar", str(sr), "-f", "f32le", str(proc)], timeout=60)
+                if not rr["ok"] or not proc.is_file():
+                    continue
+                y = np.fromfile(proc, dtype=np.float32)
+                act = y[np.abs(y) > 0.02]
+                rms = float(np.sqrt(np.mean(act ** 2))) if act.size else 0.0
+                if rms > 0:
+                    y = y * (10 ** (voice_db / 20) / rms)
+                maxlen = int((lens[i] + 0.05) * sr)
+                y = y[:maxlen]
+                fade = min(len(y), int(0.012 * sr))
+                if fade:
+                    y[-fade:] *= np.linspace(1, 0, fade)
+                pos = int((starts[i] - 0.015 - tl0) * sr)
+                pos = max(0, pos)
+                vox[pos:pos + len(y)] += y[: max(0, len(vox) - pos)]
+                report.append({"word": cl.get("word"), "t": round(starts[i], 3), "len": round(lens[i], 3),
+                               "stretch": round(stretch, 3), "semitones": round(semis, 2),
+                               "kind": cl.get("kind", "archive")})
+
+            # backing
+            mus = None
+            if str(minus_path or "").strip() and self._ws_resolve(minus_path).is_file():
+                mp = self._ws_resolve(minus_path)
+                ref = self._decode_f32(sp, 2000, 1, 0, min(song_dur, 240) or 240)
+                mm = self._decode_f32(mp, 2000, 1, 0, min(song_dur, 240) or 240)
+                off = 0.0
+                if ref.size > 4000 and mm.size > 4000:
+                    env = lambda z: np.convolve(np.abs(z), np.ones(40) / 40, mode="same")[::20]  # noqa: E731
+                    ra, ma = env(ref), env(mm)
+                    ra, ma = ra - ra.mean(), ma - ma.mean()
+                    k = min(len(ra), len(ma))
+                    cc = np.correlate(ra[:k], ma[:k], mode="full")
+                    lag = int(np.argmax(cc)) - (k - 1)
+                    if abs(lag) <= 2000:               # ±20 s at 100 Hz envelope
+                        off = lag / 100.0
+                mus = self._decode_f32(mp, sr, 2, max(0.0, tl0 - off), total)
+            else:
+                mus = self._decode_f32(sp, sr, 2, tl0, total)
+                if karaoke_fallback and mus.ndim == 2 and mus.shape[0] > 0:
+                    mid = mus.mean(axis=1)
+                    side = (mus[:, 0] - mus[:, 1]) / 2
+                    # keep the bass of the mid (kick, bass line), drop the rest of the centre (lead vocal)
+                    k = 96
+                    bass = np.convolve(mid, np.ones(k) / k, mode="same")
+                    mus = np.stack([side + bass, -side + bass], axis=1).astype(np.float32)
+            if mus is None or mus.size == 0:
+                mus = np.zeros((len(vox), 2), dtype=np.float32)
+            m_rms = float(np.sqrt(np.mean(mus ** 2))) or 1.0
+            mus = mus * (10 ** (music_db / 20) / m_rms)
+            L = max(len(vox), mus.shape[0])
+            mix = np.zeros((L, 2), dtype=np.float32)
+            mix[: mus.shape[0]] += mus
+            # duck the music a little under the voice
+            env = np.convolve(np.abs(vox), np.ones(2400) / 2400, mode="same")
+            duck = 1.0 - 0.45 * np.clip(env / (env.max() + 1e-9) * 3, 0, 1)
+            mix[: len(duck)] *= duck[:, None]
+            mix[: len(vox)] += vox[:, None]
+            mix = np.tanh(mix * 1.1) / np.tanh(1.1)
+            fo = int(min(0.8, total * 0.2) * sr)
+            mix[-fo:] *= np.linspace(1, 0, fo)[:, None]
+            wav_p = tdp / "mix.wav"
+            import wave as _wave
+            pcm16 = (np.clip(mix[: int(total * sr)], -1.0, 1.0) * 32767).astype("<i2")
+            with _wave.open(str(wav_p), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm16.tobytes())
+
+            # video: each clip through its slot, last frame held
+            w = max(320, int(width or 1280) // 2 * 2)
+            h = max(240, int(height or 720) // 2 * 2)
+            segs = []
+            for i, cl in enumerate(clips):
+                seg_start = tl0 if i == 0 else starts[i]
+                seg_len = (starts[i + 1] if i + 1 < n else tl_end) - seg_start
+                src = self._ws_resolve(cl["src"])
+                ov = tdp / f"ov{i:02d}.png"
+                has_ov = bool(show_lyric or show_source_badge)
+                if has_ov:
+                    img = self._render_mashup_overlay_rgba(w, h, word=str(cl.get("word") or ""),
+                                                           line=lines_used[i] if i < len(lines_used) else "",
+                                                           source_label=str(cl.get("source_label") or ""),
+                                                           clip_num=i + 1, total_clips=n,
+                                                           show_source_badge=show_source_badge, show_lyric=show_lyric)
+                    if isinstance(img, _Im.Image):
+                        img.save(ov)
+                    else:
+                        has_ov = False
+                vf = (f"[0:v]fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,"
+                      f"tpad=stop_mode=clone:stop_duration={seg_len + 1:.3f}")
+                vf += (f"[b];[b][1:v]overlay=0:0,trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]" if has_ov
+                       else f",trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]")
+                out = tdp / f"v{i:02d}.mp4"
+                rr = self.ffmpeg_run(["-i", str(src), *(["-i", str(ov)] if has_ov else []), "-filter_complex", vf,
+                                      "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                                      "-r", "30", str(out)], timeout=90)
+                if rr["ok"]:
+                    segs.append(out)
+            if not segs:
+                return {"ok": False, "error": "не удалось отрисовать видео ни одного слова"}
+            lst = tdp / "list.txt"
+            lst.write_text("".join(f"file '{p}'\n" for p in segs), encoding="utf-8")
+            rr = self.ffmpeg_run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(wav_p), "-map", "0:v:0",
+                                  "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                                  "-movflags", "+faststart", str(d_p)], timeout=180)
+            if not rr["ok"]:
+                return {"ok": False, "error": f"сведение: {rr.get('stderr_tail', '')[-300:]}"}
+        qa = self.preflight_verify_media(d_p, expect_audio=True)
+        return {"ok": True, "path": str(d_p), "bpm": round(bpm, 1), "grid_step": round(step, 3),
+                "slots": report, "duration": round(total, 2), "elapsed_sec": round(time.monotonic() - t0, 1),
+                "preflight": qa}
+
+    def verify_mashup(self, path: Any, expected_text: str) -> dict[str, Any]:
+        """Ear check of a finished mashup: STT of its audio vs the words it should say ({"heard", "matched",
+        "missing", "extra", "score"}) and leftover speech inside the pauses between words. score >= 0.8 is good;
+        fix what `missing`/`extra` name (another occurrence, trim) and build again."""
+        import difflib as _dl
+        import re as _re
+        p = self._ws_resolve(path)
+        aud = self._ws_resolve(f"tmp_verify_{uuid.uuid4().hex[:6]}.ogg")
+        rr = self.ffmpeg_run(["-i", str(p), "-vn", "-ac", "1", "-ar", "24000", "-c:a", "libopus", "-b:a", "48k", str(aud)],
+                             timeout=60)
+        heard = str(self._rpc_invoke("transcribe_audio", target=str(aud)) or "") if rr["ok"] else ""
+        tok = lambda s: _re.findall(r"[0-9a-zа-яё]+", s.lower().replace("ё", "е"))  # noqa: E731
+        exp, got = tok(expected_text), tok(heard)
+        sm = _dl.SequenceMatcher(None, exp, got)
+        matched = sum(b.size for b in sm.get_matching_blocks())
+        missing = [w for tag, i1, i2, _j1, _j2 in sm.get_opcodes() if tag in ("delete", "replace") for w in exp[i1:i2]]
+        extra = [w for tag, _i1, _i2, j1, j2 in sm.get_opcodes() if tag in ("insert", "replace") for w in got[j1:j2]]
+        return {"heard": heard, "matched": matched, "expected": len(exp), "missing": missing, "extra": extra,
+                "score": round(matched / max(1, len(exp)), 2)}

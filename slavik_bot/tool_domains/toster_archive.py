@@ -559,6 +559,22 @@ class TosterArchive:
                     bl = best_line.get(pid)
                     at = float(bl["start"]) if bl is not None else float(p["start"])
                     end_at = float(bl["end"]) if bl is not None else float(p["end"])
+                    if bl is not None and end_at - at > 12 and toks:
+                        # a long line: point the link at the first query word inside it, not at its start
+                        # (07.12: Фэйбл's «чай от тебя» sat 30 s into a line linked at its start)
+                        stems_q = [_stem(t) for t in dict.fromkeys(toks) if len(t) >= 3]
+                        hits_w: list[tuple[float, str]] = []
+                        for wr in conn.execute("SELECT start, text FROM words WHERE video_id = ? AND start >= ? "
+                                               "AND start <= ? ORDER BY idx", (p["video_id"], at, end_at)):
+                            for w in _TOKEN_RE.findall(_norm(str(wr[1]))):
+                                st_hit = next((st for st in stems_q if w.startswith(st)), None)
+                                if st_hit:
+                                    hits_w.append((float(wr[0]), st_hit))
+                        if hits_w:
+                            # where the most different query words meet within 8 s
+                            best_t = max(hits_w, key=lambda h: (len({x[1] for x in hits_w if 0 <= x[0] - h[0] <= 8}),
+                                                                -h[0]))[0]
+                            at = max(at, best_t - 1.0)
                     item: dict[str, Any] = {
                         "video_id": str(p["video_id"]),
                         "video": v.get("title", ""),
@@ -658,6 +674,20 @@ class TosterArchive:
             cands.add(nw[:idx] + "ё" + nw[idx + 1 :])
         return sorted(c for c in cands if c)
 
+    def _speaker_names(self, conn: sqlite3.Connection, speaker: str) -> list[str]:
+        """Archive speaker labels that answer to `speaker` («Клод» also covers «Клод Опус»: old plates said «Клод»)."""
+        if not speaker:
+            return []
+        names = [str(r[0]) for r in conn.execute("SELECT DISTINCT speaker FROM utterances WHERE speaker IS NOT NULL")]
+        out = [n for n in names if self._speaker_match(speaker, n)]
+        if _speaker_key(speaker) == "клод":
+            out += [n for n in names if _speaker_key(n) == "клодопус" and n not in out]
+        return out
+
+    @staticmethod
+    def _has_cuts(conn: sqlite3.Connection) -> bool:
+        return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'word_cuts'").fetchone())
+
     def words(
         self,
         query: str,
@@ -668,18 +698,25 @@ class TosterArchive:
         date_to: str = "",
         limit: int = 5,
     ) -> dict[str, Any]:
-        """Exact sub-second word-level timestamps from `words` JOIN `utterances` across DISTINCT videos.
-        Accepts a single word OR a full song chorus/sentence in `query`; ideal for sentence-mixing mashups."""
+        """Every query word as clips of `speaker` saying it, best first, for word mashups.
+
+        A clip is the word's own audio: cut points from forced alignment (`word_cuts`, tools/word_align.py in the
+        archive) when the video has them, else the caption start and a length guessed from the letters. Ranking
+        prefers aligned words with a pause on both sides, said in a bubble line (not at a speaker change) and
+        without music under them, spread over different videos. A word the speaker never said in that form gets
+        `near_forms` (the same stem in other forms) so the caller can pick one or voice the word by TTS.
+        07.12: the speaker filter now runs inside SQL, before any limit (it ran after a 450-row cap, so rare
+        speakers «had no» common words: Девстраль «в» 37 times in the archive, reported missing)."""
         lim = max(1, min(12, int(limit or 5)))
         raw_tokens = _TOKEN_RE.findall((query or "").lower())
-        ordered_norm = [_norm(t) for t in raw_tokens if t]
         unique_pairs: list[tuple[str, str]] = []
         seen_norm: set[str] = set()
-        for rt, nt in zip(raw_tokens, ordered_norm):
-            if nt not in seen_norm:
+        for rt in raw_tokens:
+            nt = _norm(rt)
+            if nt and nt not in seen_norm:
                 seen_norm.add(nt)
                 unique_pairs.append((rt, nt))
-                if len(unique_pairs) >= 35:
+                if len(unique_pairs) >= 40:
                     break
 
         with self._lock, closing(self._conn()) as conn:
@@ -690,113 +727,131 @@ class TosterArchive:
                 "applied": {"action": "words", "query": query, "speaker": speaker, "video": video,
                             "date_from": date_from, "date_to": date_to, "limit": lim},
                 "coverage": self._coverage(vids),
-                "tokens_order": ordered_norm,
+                "tokens_order": [_norm(t) for t in raw_tokens],
             }
             if not unique_pairs:
                 return {**base, "error": "пустой query: передай слово или строчку песни для поиска таймкодов"}
+            spk_names = self._speaker_names(conn, speaker)
+            if speaker and not spk_names:
+                return {**base, "error": f"говорящего «{speaker}» нет в архиве (точный список: action=schema)"}
             if not allowed:
                 return {**base, "unique_words": len(unique_pairs), "found_words": 0,
                         "missing_words": [nt for _, nt in unique_pairs], "coverage_pct": 0.0, "words": {}}
-
+            has_cuts = self._has_cuts(conn)
             al_list = sorted(allowed)
-            ph = ",".join("?" for _ in al_list)
+            vph = ",".join("?" for _ in al_list)
+            sph = ",".join("?" for _ in spk_names)
+            spk_sql = f" AND u.speaker IN ({sph})" if spk_names else ""
             hits_by_word: dict[str, list[dict[str, Any]]] = {}
+            near: dict[str, list[dict[str, Any]]] = {}
             missing: list[str] = []
 
-            for raw_w, norm_w in unique_pairs:
-                variants = self._fts_word_variants(raw_w)
-                fts_q = " OR ".join(f'"{v}"' for v in variants)
+            def utts_for(fts_q: str) -> list[sqlite3.Row]:
                 try:
-                    utts = conn.execute(
-                        f"SELECT u.video_id, u.start, u.end, u.speaker, u.source, u.text "
-                        f"FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id "
-                        f"WHERE utterances_fts MATCH ? AND u.video_id IN ({ph}) LIMIT 450",
-                        (fts_q, *al_list),
-                    ).fetchall()
+                    return conn.execute(
+                        "SELECT u.id, u.video_id, u.start, u.end, u.speaker, u.source, u.text "
+                        "FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id "
+                        f"WHERE utterances_fts MATCH ? AND u.video_id IN ({vph}){spk_sql} LIMIT 3000",
+                        (fts_q, *al_list, *spk_names)).fetchall()
                 except sqlite3.OperationalError:
-                    utts = []
+                    return []
 
-                # Prefer utterances from DISTINCT videos first for diverse visual jump-cuts
-                by_vid: dict[str, list[sqlite3.Row]] = {}
+            for raw_w, norm_w in unique_pairs:
+                utts = utts_for(" OR ".join(f'"{v}"' for v in self._fts_word_variants(raw_w)))
+                cands: list[tuple[float, dict[str, Any]]] = []
                 for u in utts:
-                    if not self._speaker_match(speaker, u["speaker"]):
-                        continue
-                    # Quick pre-check token actually exists in utterance text
                     if norm_w not in _TOKEN_RE.findall(_norm(u["text"])):
                         continue
-                    by_vid.setdefault(str(u["video_id"]), []).append(u)
-
-                word_hits: list[dict[str, Any]] = []
-                used_vids: set[str] = set()
-                # Pass 1: at most 1 clean hit per distinct video; Pass 2: fill remainder if fewer distinct videos
-                vid_order = sorted(by_vid.keys())
-                for pass_idx in (0, 1):
-                    if len(word_hits) >= lim:
-                        break
-                    for vid in vid_order:
-                        if len(word_hits) >= lim:
-                            break
-                        if pass_idx == 0 and vid in used_vids:
+                    vid = str(u["video_id"])
+                    u_st, u_en = float(u["start"]), float(u["end"])
+                    cut_cols = ", c.cut_start, c.cut_end, c.clean_before, c.clean_after, c.score" if has_cuts else ""
+                    cut_join = " LEFT JOIN word_cuts c USING(video_id, idx)" if has_cuts else ""
+                    w_rows = conn.execute(
+                        f"SELECT w.idx, w.start, w.end, w.text{cut_cols} FROM words w{cut_join} "
+                        "WHERE w.video_id = ? AND w.start >= ? AND w.start <= ? ORDER BY w.idx",
+                        (vid, u_st - 0.35, u_en + 0.05)).fetchall()
+                    music = "[музыка]" in _norm(u["text"]) or "[music]" in _norm(u["text"])
+                    for k, wr in enumerate(w_rows):
+                        if norm_w not in _TOKEN_RE.findall(_norm(str(wr["text"] or ""))):
                             continue
-                        for u in by_vid[vid][: (2 if pass_idx == 0 else 4)]:
-                            u_st, u_en = float(u["start"]), float(u["end"])
-                            w_rows = conn.execute(
-                                "SELECT start, end, text FROM words "
-                                "WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY idx",
-                                (vid, max(0.0, u_st - 0.35), u_en + 0.35),
-                            ).fetchall()
-                            best_cand: Optional[tuple[float, dict[str, Any]]] = None
-                            for wr in w_rows:
-                                w_toks = _TOKEN_RE.findall(_norm(str(wr["text"] or "")))
-                                if norm_w not in w_toks:
-                                    continue
-                                ws, we = float(wr["start"]), float(wr["end"])
-                                dur = max(0.04, we - ws)
-                                # Prefer cleanly pronounced words (~0.25-0.85s) over micro-glitches or stretched subs
-                                score = abs(dur - 0.45) + (0.4 if dur < 0.12 or dur > 1.35 else 0.0)
-                                vmeta = vids.get(vid, {})
-                                cand = {
-                                    "video_id": vid,
-                                    "video": str(vmeta.get("title") or ""),
-                                    "date": _date_h(str(vmeta.get("upload_date") or "")),
-                                    "at": _clock(ws),
-                                    "start_sec": round(ws, 3),
-                                    "end_sec": round(we, 3),
-                                    "duration_sec": round(dur, 3),
-                                    "word": str(wr["text"] or "").strip(),
-                                    "speaker": str(u["speaker"] or ""),
-                                    "context": str(u["text"] or "")[:140],
-                                    "link": _link(vid, ws),
-                                }
-                                if best_cand is None or score < best_cand[0]:
-                                    best_cand = (score, cand)
-                            if best_cand is not None:
-                                # Avoid exact duplicate timestamps on pass 2
-                                dup = any(
-                                    h["video_id"] == vid and abs(h["start_sec"] - best_cand[1]["start_sec"]) < 0.2
-                                    for h in word_hits
-                                )
-                                if not dup:
-                                    word_hits.append(best_cand[1])
-                                    used_vids.add(vid)
-                                    if pass_idx == 0 or len(word_hits) >= lim:
-                                        break
-
-                if word_hits:
-                    hits_by_word[norm_w] = word_hits
-                else:
-                    missing.append(norm_w)
+                        ws, we = float(wr["start"]), float(wr["end"])
+                        letters = len(norm_w)
+                        guess = 0.10 + 0.065 * letters
+                        aligned = has_cuts and wr["cut_start"] is not None and wr["score"] is not None   # v2 = aligned
+                        if aligned:
+                            st, en = float(wr["cut_start"]), float(wr["cut_end"])
+                            clean_b, clean_a = bool(wr["clean_before"]), bool(wr["clean_after"])
+                            al_score = float(wr["score"] or 0.0)
+                        else:
+                            st, en = ws, min(we, ws + guess + 0.08)   # the ear check widens a clipped head
+                            clean_b = clean_a = False
+                            al_score = 0.0
+                        dur = en - st
+                        punct_after = bool(re.search(r"[.,!?;:…]$", str(wr["text"] or "").strip()))
+                        score = 0.0
+                        score += 2.0 * al_score if aligned else -0.6
+                        score += 0.5 * clean_b + 0.7 * clean_a + 0.3 * punct_after
+                        score -= 0.8 * music
+                        score -= 0.5 * (str(u["source"] or "") not in ("bubble", "voice"))
+                        score -= 0.3 * (k == 0 or k == len(w_rows) - 1)
+                        score -= 1.5 * max(0.0, abs(dur - guess) - 0.25)
+                        cands.append((score, {
+                            "video_id": vid,
+                            "video": str(vids.get(vid, {}).get("title") or ""),
+                            "date": _date_h(str(vids.get(vid, {}).get("upload_date") or "")),
+                            "at": _clock(st),
+                            "start_sec": round(st, 3),
+                            "end_sec": round(en, 3),
+                            "duration_sec": round(dur, 3),
+                            "word": str(wr["text"] or "").strip(),
+                            "speaker": str(u["speaker"] or ""),
+                            "aligned": bool(aligned),
+                            "clean": bool(clean_b and clean_a),
+                            "music_under": music,
+                            "quality": round(score, 2),
+                            "context": str(u["text"] or "")[:140],
+                            "link": _link(vid, st),
+                        }))
+                cands.sort(key=lambda x: -x[0])
+                picked: list[dict[str, Any]] = []
+                used_vids: set[str] = set()
+                for pass_i in (0, 1):                       # distinct videos first, then the rest
+                    for _sc, cd in cands:
+                        if len(picked) >= lim:
+                            break
+                        if cd in picked or (pass_i == 0 and cd["video_id"] in used_vids):
+                            continue
+                        picked.append(cd)
+                        used_vids.add(cd["video_id"])
+                if picked:
+                    hits_by_word[norm_w] = picked
+                    continue
+                missing.append(norm_w)
+                st_w = _stem(norm_w)
+                forms: dict[str, list[sqlite3.Row]] = {}
+                for u in utts_for(f'"{st_w}"*') if len(st_w) >= 3 else []:
+                    for tk in _TOKEN_RE.findall(_norm(u["text"])):
+                        if tk.startswith(st_w) and tk != norm_w:
+                            forms.setdefault(tk, []).append(u)
+                near[norm_w] = [
+                    {"form": f, "count": len(us), "example": _link(str(us[0]["video_id"]), float(us[0]["start"]) - 1)}
+                    for f, us in sorted(forms.items(), key=lambda kv: -len(kv[1]))[:4]]
 
             found_cnt = len(hits_by_word)
-            return {
+            out = {
                 **base,
                 "unique_words": len(unique_pairs),
                 "found_words": found_cnt,
                 "missing_words": missing,
                 "coverage_pct": round(100.0 * found_cnt / max(1, len(unique_pairs)), 1),
+                "aligned_archive": has_cuts,
                 "words": hits_by_word,
             }
-
+            if near:
+                out["near_forms"] = {k: v for k, v in near.items() if v}
+                out["missing_hint"] = ("нет у этого говорящего в такой форме: возьми близкую форму из near_forms или "
+                                       "озвучь слово его голосом (fetch_archive_words делает это сам, tts_fill=True)")
+            return out
 
     def schema(self) -> dict[str, Any]:
         with self._lock, closing(self._conn()) as conn:

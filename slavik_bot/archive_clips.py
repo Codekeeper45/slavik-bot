@@ -1,0 +1,512 @@
+"""Word clips from the TosterScript archive for mashups: pick, cut exactly, check by ear, voice the gaps.
+
+One call (`prepare_word_clips`, sandbox `fetch_archive_words`) turns a phrase or a dialogue into ready MP4 clips,
+one per word, in the right order:
+
+1. Candidates per word come from `TosterArchive.words` (forced-alignment cut points when the video has them,
+   ranked by clean sides, bubble attribution, no music under the word, different videos).
+2. For each candidate only the word's audio is fetched straight from the YouTube stream (the stream URL is
+   resolved once per video and kept for hours, the cut is an ffmpeg range read: ~2 s instead of ~20 s per
+   yt-dlp fragment), and heard by Gemini STT. A clip that carries a piece of the next or previous word is
+   trimmed and heard again; one that cuts the word short is widened. The first clean one wins, else the best.
+3. The video of the winners is cut the same way, all words in parallel.
+4. Words the speaker never said are voiced by TTS in the character's own Fish voice (whole runs of missing
+   words at once, so they sound like speech), over a still frame of that character from the archive.
+Nothing here labels the result as a montage: it is a meme format and everyone knows it (Owner 07.12).
+
+07.12 measurements behind it: caption-time cuts were heard as exactly the word in 5 of 30 words, aligned cuts in
+12 of 30 and in 22 of 30 with the word whole; the ear check takes care of the rest.
+"""
+from __future__ import annotations
+
+import asyncio
+import difflib
+import io
+import logging
+import re
+import shutil
+import tempfile
+import time
+import uuid
+import wave
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+log = logging.getLogger("slavik.archive_clips")
+
+STREAM_TTL = 3 * 3600.0
+RESOLVE_PARALLEL = 6
+CUT_PARALLEL = 4        # video cuts: libx264 on Kubik's ARM cores
+HEAR_PARALLEL = 10      # audio cuts + STT: network-bound
+CANDIDATES = 3
+CLIP_HEIGHT = 480
+CACHE_MAX_BYTES = 1_500_000_000      # Kubik's disk is 90% full (07.12): keep word clips under 1.5 GB
+CHECK_PROMPT = ("Это короткий кусок русской речи. Запиши дословно всё, что слышно, включая обрывки слогов в начале "
+                "и конце (обрывок пиши с дефисом, например «-ка» или «мн-»). Только текст, без пояснений. "
+                "Если речи нет, верни пустую строку.")
+_TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
+_streams: dict[str, tuple[float, dict[str, Any]]] = {}
+_resolve_locks: dict[str, asyncio.Lock] = {}
+
+
+def _norm(s: str) -> str:
+    return (s or "").lower().replace("ё", "е")
+
+
+def _close(a: str, b: str) -> bool:
+    return a == b or (len(a) >= 3 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.8)
+
+
+def heard_verdict(target: str, heard: str) -> str:
+    """How a word clip sounds: exact | tail (a piece of the next word after it) | head (of the previous one
+    before it) | both | cut_head / cut_tail (the word itself is clipped) | silent | miss."""
+    t = _norm(target)
+    raw = [x for x in re.split(r"[^0-9a-zа-яё-]+", _norm(heard)) if x.strip("-")]
+    if not raw:
+        return "silent"
+    toks = [x.strip("-") for x in raw]
+    hit = [i for i, x in enumerate(toks) if _close(x, t)]
+    if hit:
+        i = hit[0]
+        before, after = i > 0, i < len(toks) - 1
+        if not before and not after:
+            if raw[i].startswith("-"):
+                return "cut_head"
+            if raw[i].endswith("-"):
+                return "cut_tail"
+            x = toks[i]
+            if len(x) >= len(t) + 2 and x.endswith(t):
+                return "head"        # «задонат» for «донат»: the previous word's end glued on
+            if len(x) >= len(t) + 2 and x.startswith(t):
+                return "tail"
+            return "exact"
+        return "both" if before and after else ("head" if before else "tail")
+    if len(t) <= 2 and toks[0].startswith(t) and len(toks[0]) > len(t):
+        return "tail"        # «в» + «од…» heard as one word «вод»/«вас»: the next word glued on
+    for i, x in enumerate(raw):
+        core = x.strip("-")
+        if len(core) >= 2 and x.startswith("-") and (t.endswith(core) or _close(core, t[-len(core):])):
+            return "cut_head"
+        if len(core) >= 2 and x.endswith("-") and (t.startswith(core) or _close(core, t[:len(core)])):
+            return "cut_tail"
+    return "miss"
+
+
+_RANK = {"exact": 0, "tail": 1, "head": 1, "both": 2, "cut_tail": 3, "cut_head": 3, "unchecked": 4, "miss": 5,
+         "silent": 6}
+
+
+def _hdr(fmt: dict[str, Any]) -> str:
+    return "".join(f"{k}: {v}\r\n" for k, v in (fmt.get("http_headers") or {}).items())
+
+
+async def _run(cmd: list[str], timeout: float = 60.0) -> bool:
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
+                                                stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return False
+    if proc.returncode != 0:
+        log.debug("ffmpeg failed: %s", (err or b"")[-300:])
+    return proc.returncode == 0
+
+
+async def resolve_streams(video_id: str) -> dict[str, Any]:
+    """Direct ≤480p H.264 video and m4a audio stream URLs of a YouTube video, cached for hours."""
+    now = time.monotonic()
+    hit = _streams.get(video_id)
+    if hit and hit[0] > now:
+        return hit[1]
+    lock = _resolve_locks.setdefault(video_id, asyncio.Lock())
+    async with lock:
+        hit = _streams.get(video_id)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        import yt_dlp
+
+        from .video_studio import _ytdlp_studio_opts
+
+        def _sync(clients: Optional[list[str]]) -> dict[str, Any]:
+            opts = _ytdlp_studio_opts("/tmp/unused.%(ext)s", max_height=CLIP_HEIGHT, yt_clients=clients)
+            opts.pop("max_filesize", None)
+            opts["format"] = (f"bv*[height<={CLIP_HEIGHT}][vcodec^=avc1]+ba[ext=m4a]/"
+                              f"bv*[height<={CLIP_HEIGHT}]+ba/b[height<={CLIP_HEIGHT}]")
+            with yt_dlp.YoutubeDL(opts) as y:
+                info = y.extract_info(f"https://youtu.be/{video_id}", download=False) or {}
+            rf = info.get("requested_formats") or [info]
+            v = next((f for f in rf if (f.get("vcodec") or "none") != "none"), rf[0])
+            a = next((f for f in rf if (f.get("acodec") or "none") != "none"), rf[-1])
+            if v.get("url") == a.get("url"):
+                # a progressive file (itag 18 from android/ios): seeking 2 h into it hangs for minutes (07.12)
+                raise RuntimeError("only a progressive format")
+            return {"video": {"url": v["url"], "http_headers": v.get("http_headers") or {}},
+                    "audio": {"url": a["url"], "http_headers": a.get("http_headers") or {}}}
+
+        last: Exception | None = None
+        # (android/ios give only progressive itag 18, which is rejected above: no point asking them)
+        for clients in (None, None, ["web"]):
+            try:
+                got = await asyncio.wait_for(asyncio.to_thread(_sync, clients), timeout=20.0)
+                _streams[video_id] = (time.monotonic() + STREAM_TTL, got)
+                return got
+            except Exception as e:  # noqa: BLE001 - next client profile
+                last = e
+        raise RuntimeError(f"YouTube {video_id}: {type(last).__name__}: {str(last)[:160]}")
+
+
+async def cut_audio_wav(video_id: str, start: float, end: float) -> bytes:
+    """16 kHz mono WAV of [start, end] with 0.3 s of silence around it (STT hears short clips better so)."""
+    s = await resolve_streams(video_id)
+    a = s["audio"]
+    with tempfile.TemporaryDirectory(prefix="aw_") as td:
+        raw = Path(td) / "a.raw"
+        ok = await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-headers", _hdr(a), "-ss", f"{start:.3f}",
+                         "-i", a["url"], "-t", f"{max(0.05, end - start):.3f}", "-ac", "1", "-ar", "16000",
+                         "-f", "s16le", str(raw)], timeout=20)
+        if not ok or not raw.is_file():
+            return b""
+        pcm = raw.read_bytes()
+    pad = b"\x00\x00" * 4800
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pad + pcm + pad)
+    return bio.getvalue()
+
+
+async def cut_video(video_id: str, start: float, end: float, dst: Path) -> bool:
+    s = await resolve_streams(video_id)
+    v, a = s["video"], s["audio"]
+    dur = max(0.08, end - start)
+    return await _run(["ffmpeg", "-nostdin", "-v", "error", "-y",
+                       # -t on each INPUT: areverse (the fade-out) waits for its input's end, and with an output -t
+                       # it read the whole 3-hour audio stream (07.12: every cut timed out on Kubik)
+                       "-headers", _hdr(v), "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", v["url"],
+                       "-headers", _hdr(a), "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", a["url"],
+                       "-t", f"{dur:.3f}", "-map", "0:v:0", "-map", "1:a:0",
+                       "-vf", f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1",
+                       "-af", "afade=t=in:d=0.008,areverse,afade=t=in:d=0.012,areverse",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                       "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
+                       str(dst)], timeout=45)
+
+
+async def still_frame(video_id: str, at: float, dst: Path) -> bool:
+    s = await resolve_streams(video_id)
+    v = s["video"]
+    return await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-headers", _hdr(v), "-ss", f"{at:.3f}",
+                       "-i", v["url"], "-frames:v", "1", "-vf", f"scale=-2:{CLIP_HEIGHT}", str(dst)], timeout=40)
+
+
+def _trim_cache(cache: Path) -> None:
+    files = sorted((p for p in cache.glob("*.mp4") if p.is_file()), key=lambda p: p.stat().st_atime)
+    total = sum(p.stat().st_size for p in files)
+    for p in files:
+        if total <= CACHE_MAX_BYTES:
+            break
+        total -= p.stat().st_size
+        p.unlink(missing_ok=True)
+
+
+async def pick_clip(word: str, cands: list[dict[str, Any]], stt: Optional[Callable[[bytes], Awaitable[str]]],
+                    sem: asyncio.Semaphore) -> Optional[dict[str, Any]]:
+    """Hear up to CANDIDATES occurrences of `word`, trimming or widening once on a near miss; best one wins."""
+    best: Optional[dict[str, Any]] = None
+    for cd in cands[:CANDIDATES]:
+        st, en = float(cd["start_sec"]), float(cd["end_sec"])
+        if stt is None:
+            return {**cd, "cut": [st, en], "heard": "", "check": "unchecked"}
+        verdict, heard = "miss", ""
+        tried: list[tuple[str, str, float, float]] = []
+        for attempt in range(2):
+            async with sem:
+                try:
+                    wav = await cut_audio_wav(cd["video_id"], st, en)
+                    heard = (await stt(wav)) if wav else ""
+                except Exception as e:  # noqa: BLE001 - stream gone or STT down: try the next occurrence
+                    log.info("word check %s %s: %s", word, cd["video_id"], e)
+                    heard = ""
+                    wav = b""
+            if not wav:
+                verdict = "miss"
+                break
+            verdict = heard_verdict(word, heard)
+            tried.append((verdict, heard, st, en))
+            if verdict == "exact" or attempt == 1:
+                break
+            if verdict in ("tail", "both"):
+                en -= 0.07
+            if verdict in ("head", "both"):
+                st += 0.05
+            if verdict == "cut_tail":
+                en += 0.07
+            if verdict == "cut_head":
+                st -= 0.05
+            if verdict in ("miss", "silent") or en - st < 0.08:
+                break
+        if tried:            # a trim that made it worse is undone
+            verdict, heard, st, en = min(tried, key=lambda x: _RANK[x[0]])
+        got = {**cd, "cut": [round(st, 3), round(en, 3)], "heard": heard, "check": verdict}
+        if best is None or _RANK[verdict] < _RANK[best["check"]]:
+            best = got
+        if verdict == "exact":
+            break
+    return best
+
+
+def _plan_tokens(lines: list[dict[str, str]]) -> list[dict[str, Any]]:
+    out = []
+    for li, ln in enumerate(lines):
+        for raw in _TOKEN_RE.findall(str(ln.get("text") or "")):
+            out.append({"line": li, "speaker": str(ln.get("speaker") or "").strip(), "word": raw,
+                        "norm": _norm(raw), "line_text": str(ln.get("text") or "").strip()})
+    return out
+
+
+async def prepare_word_clips(
+    arch: Any,
+    lines: list[dict[str, str]],
+    *,
+    write: Callable[[str, bytes], str],
+    stt: Optional[Callable[[bytes], Awaitable[str]]],
+    tts: Optional[Callable[[str, str], Awaitable[bytes]]],
+    cache_dir: Path,
+    tts_fill: bool = True,
+    deadline_s: float = 150.0,
+) -> dict[str, Any]:
+    """lines: [{"speaker": "Мистраль", "text": "Хризоблеск крутая?"}, ...] -> ordered clips in /workspace.
+
+    write(name, data) puts a file into the chat's workspace and returns its /workspace path; stt(wav) -> text;
+    tts(text, speaker) -> audio bytes in the character's voice (None: no TTS)."""
+    t0 = time.monotonic()
+    toks = _plan_tokens(lines)
+    if not toks:
+        return {"ok": False, "error": "пустой текст: передай lines=[{speaker, text}] или text + speaker"}
+    cache = Path(cache_dir) / "archive_words"
+    cache.mkdir(parents=True, exist_ok=True)
+    sem = asyncio.Semaphore(CUT_PARALLEL)
+    hear_sem = asyncio.Semaphore(HEAR_PARALLEL)
+    res_sem = asyncio.Semaphore(RESOLVE_PARALLEL)
+
+    # 1. candidates for every word of every speaker (one archive call per line)
+    by_line: dict[int, dict[str, Any]] = {}
+    for li, ln in enumerate(lines):
+        if not str(ln.get("text") or "").strip():
+            continue
+        by_line[li] = await asyncio.to_thread(arch.words, str(ln.get("text")), speaker=str(ln.get("speaker") or ""),
+                                              limit=CANDIDATES + 2)
+    for tk in toks:
+        r = by_line.get(tk["line"]) or {}
+        tk["cands"] = list((r.get("words") or {}).get(tk["norm"]) or [])
+        tk["near"] = [f.get("form") for f in ((r.get("near_forms") or {}).get(tk["norm"]) or [])]
+
+    # fewer distinct videos = fewer 6 s stream lookups: among near-equal occurrences prefer a video other words of
+    # the phrase also come from
+    vid_words: dict[str, set[int]] = {}
+    for i, tk in enumerate(toks):
+        for c in tk["cands"]:
+            vid_words.setdefault(c["video_id"], set()).add(i)
+    for i, tk in enumerate(toks):
+        tk["cands"].sort(key=lambda c: -(float(c.get("quality") or 0.0)
+                                         + 0.35 * min(3, len(vid_words.get(c["video_id"], set()) - {i}))))
+    # warm the stream URLs of the first choices only; later candidates resolve on demand
+    vids = list(dict.fromkeys(tk["cands"][0]["video_id"] for tk in toks if tk["cands"]))
+
+    async def _warm(v: str) -> None:
+        async with res_sem:
+            try:
+                await resolve_streams(v)
+            except Exception as e:  # noqa: BLE001
+                log.info("resolve %s: %s", v, e)
+    await asyncio.gather(*(_warm(v) for v in vids))
+
+    # 2. hear and choose
+    async def _choose(tk: dict[str, Any]) -> None:
+        tk["pick"] = await pick_clip(tk["word"], tk["cands"], stt, hear_sem) if tk["cands"] else None
+    await asyncio.gather(*(_choose(tk) for tk in toks))
+
+    # 3. cut the winners' video
+    async def _cut(i: int, tk: dict[str, Any]) -> None:
+        p = tk.get("pick")
+        # «miss» on every occurrence: the character's voice via TTS. An empty hearing («silent») is far more often the
+        # STT giving up on a 0.3 s clip than a silent aligned cut: keep the archive clip then.
+        if not p or p["check"] == "miss":
+            tk["pick"] = None
+            return
+        st, en = p["cut"]
+        key = f"{p['video_id']}_{int(st * 1000)}_{int(en * 1000)}.mp4"
+        cp = cache / key
+        if not cp.is_file():
+            async with sem:
+                ok = await cut_video(p["video_id"], st, en, cp)
+            if not ok or not cp.is_file() or cp.stat().st_size < 1000:
+                cp.unlink(missing_ok=True)
+                tk["pick"] = None
+                return
+        try:
+            cp.touch()
+        except OSError:
+            pass
+        tk["file"] = write(f"aw_{i:02d}_{uuid.uuid4().hex[:4]}.mp4", cp.read_bytes())
+    await asyncio.gather(*(_cut(i, tk) for i, tk in enumerate(toks)))
+
+    # 4. voice the gaps: each run of consecutive missing words of one speaker is one TTS phrase
+    runs: list[list[int]] = []
+    for i, tk in enumerate(toks):
+        if tk.get("file"):
+            continue
+        if runs and runs[-1][-1] == i - 1 and toks[runs[-1][-1]]["line"] == tk["line"]:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    tts_used: list[str] = []
+    for run in runs:
+        tk0 = toks[run[0]]
+        phrase = " ".join(toks[i]["word"] for i in run)
+        if not (tts_fill and tts):       # no deadline here: a voiced word beats a hole (always a result, 07.12)
+            continue
+        try:
+            audio = await tts(phrase, tk0["speaker"])
+        except Exception as e:  # noqa: BLE001
+            log.info("tts %s: %s", phrase, e)
+            audio = b""
+        if not audio:
+            continue
+        # a still of the same speaker: their nearest word clip in this montage, else any line of theirs
+        same = [toks[j] for j in range(len(toks)) if toks[j].get("file") and toks[j]["speaker"] == tk0["speaker"]]
+        frame_src = same[0]["pick"] if same else None
+        with tempfile.TemporaryDirectory(prefix="awt_") as td:
+            tdp = Path(td)
+            img = tdp / "f.jpg"
+            got = False
+            if frame_src:
+                got = await still_frame(frame_src["video_id"], float(frame_src["cut"][0]) + 0.05, img)
+            if not got:
+                spot = await asyncio.to_thread(_speaker_spot, arch, tk0["speaker"])
+                if spot:
+                    got = await still_frame(spot[0], spot[1], img)
+            aud = tdp / "t.bin"
+            aud.write_bytes(audio)
+            out = tdp / "o.mp4"
+            vin = ["-loop", "1", "-i", str(img)] if got else ["-f", "lavfi", "-i", f"color=c=black:s=854x{CLIP_HEIGHT}"]
+            ok = await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", *vin, "-i", str(aud),
+                             "-af", "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:"
+                                    "stop_threshold=-45dB:stop_duration=0.15,afade=t=in:d=0.01",
+                             "-vf", f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1,format=yuv420p", "-shortest",
+                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-ar", "48000",
+                             "-ac", "2", "-b:a", "160k", "-movflags", "+faststart", str(out)], timeout=60)
+            if not ok:
+                continue
+            path = write(f"aw_{run[0]:02d}_tts_{uuid.uuid4().hex[:4]}.mp4", out.read_bytes())
+        toks[run[0]]["file"] = path
+        toks[run[0]]["tts_phrase"] = phrase
+        for i in run[1:]:
+            toks[i]["merged_into"] = run[0]
+        tts_used.append(phrase)
+
+    await asyncio.to_thread(_trim_cache, cache)
+
+    clips: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for tk in toks:
+        if tk.get("merged_into") is not None:
+            continue
+        if not tk.get("file"):
+            missing.append(tk["word"])
+            continue
+        p = tk.get("pick") or {}
+        if tk.get("tts_phrase"):
+            clips.append({"src": tk["file"], "word": tk["tts_phrase"], "line": tk["line_text"], "speaker": tk["speaker"],
+                          "kind": "tts", "source_label": f"{tk['speaker']}"})
+            continue
+        clips.append({
+            "src": tk["file"], "word": tk["word"], "line": tk["line_text"], "speaker": tk["speaker"], "kind": "archive",
+            "video_id": p["video_id"], "video": p.get("video", ""), "at": p.get("at", ""), "link": p.get("link", ""),
+            "heard": p.get("heard", ""), "check": p.get("check", ""),
+            "source_label": f"{str(p.get('video') or '')[:26]} · {p.get('at', '')}",
+        })
+    checks: dict[str, int] = {}
+    for c in clips:
+        if c["kind"] == "archive":
+            checks[c["check"]] = checks.get(c["check"], 0) + 1
+    return {
+        "ok": bool(clips),
+        "clips": clips,
+        "words_total": len(toks),
+        "from_archive": sum(1 for c in clips if c["kind"] == "archive"),
+        "voiced_by_tts": tts_used,
+        "not_made": missing,
+        "ear_check": checks,
+        "elapsed_sec": round(time.monotonic() - t0, 1),
+        "next": ("собери: build_sentence_mashup(clips=res['clips'], dst=...) — word/line/source_label уже есть; "
+                 "для песни: build_song_mashup(clips=res['clips'], song_path=..., lyrics=...)"),
+    }
+
+
+def _speaker_spot(arch: Any, speaker: str) -> Optional[tuple[str, float]]:
+    """(video_id, second) inside some bubble line of `speaker`, for a still frame."""
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(f"file:{arch.path}?mode=ro", uri=True, timeout=10)) as conn:
+        names = arch._speaker_names(conn, speaker)
+        if not names:
+            return None
+        ph = ",".join("?" for _ in names)
+        r = conn.execute(f"SELECT video_id, start, end FROM utterances WHERE speaker IN ({ph}) AND source = 'bubble' "
+                         "AND end - start > 3 ORDER BY random() LIMIT 1", names).fetchone()
+    return (str(r[0]), float(r[1]) + 1.5) if r else None
+
+
+_LRC_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)")
+
+
+async def fetch_synced_lyrics(title: str, artist: str = "") -> dict[str, Any]:
+    """Line-timed lyrics from LRCLIB (free, no key): {"lines": [{"t", "text"}], "duration", "track", "artist"}."""
+    import httpx
+    q = " ".join(x for x in (artist.strip(), title.strip()) if x)
+    if not q:
+        return {"ok": False, "error": "нужно название песни"}
+    # people name songs by their chorus («Счастье моё» is «Счастье»): try shorter titles too
+    words_t = title.strip().split()
+    queries = list(dict.fromkeys([q, *(" ".join(x for x in (artist.strip(), " ".join(words_t[:k])) if x)
+                                      for k in range(len(words_t) - 1, 0, -1)), title.strip()]))
+    items: list[Any] = []
+    try:
+        async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": "slavik-bot (lyrics for mashups)"}) as cl:
+            for qq in queries[:4]:
+                r = await cl.get("https://lrclib.net/api/search", params={"q": qq})
+                got = r.json() if r.status_code == 200 else []
+                if isinstance(got, list) and any(it.get("syncedLyrics") for it in got):
+                    items = got
+                    break
+                items = items or (got if isinstance(got, list) else [])
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"LRCLIB: {type(e).__name__}"}
+    a_low = _norm(artist)
+    if a_low and isinstance(items, list):
+        items.sort(key=lambda it: 0 if a_low in _norm(str(it.get("artistName") or "")) else 1)
+    for it in items if isinstance(items, list) else []:
+        lrc = str(it.get("syncedLyrics") or "")
+        lines = []
+        for ln in lrc.splitlines():
+            m = _LRC_RE.match(ln.strip())
+            if m and m.group(3).strip():
+                lines.append({"t": round(int(m.group(1)) * 60 + float(m.group(2)), 2), "text": m.group(3).strip()})
+        if lines:
+            return {"ok": True, "track": it.get("trackName"), "artist": it.get("artistName"),
+                    "duration": it.get("duration"), "lines": lines[:200],
+                    "note": "время строк — для оригинального релиза; сверь длительность со своим треком и сдвинь"}
+    plain = next((str(it.get("plainLyrics") or "") for it in items if isinstance(it, dict) and it.get("plainLyrics")), "")
+    return {"ok": bool(plain), "lines": [], "plain": plain[:4000],
+            "note": "нет текста с таймкодами: build_song_mashup без lyrics ставит слова по сетке долей"}
+
+
+def have_tools() -> bool:
+    return bool(shutil.which("ffmpeg"))

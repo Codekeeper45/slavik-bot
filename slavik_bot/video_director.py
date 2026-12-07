@@ -32,6 +32,43 @@ DEFAULT_VIDEO_DIRECTOR_MODEL = "gpt-6.2-sol"
 DEFAULT_VIDEO_DIRECTOR_EFFORT = "medium"
 DIRECTOR_MAX_ROUNDS = 18
 DIRECTOR_WALL_BUDGET_SEC = 540.0
+# The director's own loop stops this early; the rest is for the fallback assembly (07.12, #28566: three AI images at
+# ~2 min each ate all 540 s, nothing was rendered and the chat got «без объяснения причины»).
+DIRECTOR_FALLBACK_RESERVE_SEC = 75.0
+DIRECTOR_RENDER_NUDGE_SEC = 120.0
+
+# Runs in the chat sandbox when the director ends without sending: the newest video made in this run, else a beat
+# edit from the pictures and the track it already prepared. A result is always better than «не получилось».
+_FALLBACK_CODE = """
+import glob as _g, os as _os
+_t0 = {t0!r}
+_fs = [f for f in _g.glob('/workspace/*') if _os.path.isfile(f) and _os.path.getmtime(f) >= _t0
+       and not _os.path.basename(f).startswith(('tmp_', '.', 'aw_'))]
+_vid = sorted([f for f in _fs if f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(f) > 60000],
+              key=_os.path.getmtime)
+_img = sorted([f for f in _fs if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and _os.path.getsize(f) > 30000],
+              key=_os.path.getmtime)
+_aud = sorted([f for f in _fs if f.lower().endswith(('.m4a', '.mp3', '.ogg', '.opus', '.wav', '.aac', '.flac'))],
+              key=_os.path.getsize)
+_out = ''
+if _vid:
+    _out = _vid[-1]
+elif _img and _aud:
+    _bt = detect_beats(_aud[-1])
+    _start = max(0.0, float((_bt or {{}}).get('drop_sec') or 0.0) - 0.4)
+    _per = 60.0 / max(70.0, min(180.0, float((_bt or {{}}).get('bpm') or 120.0)))
+    _n = max(4, min(10, len(_img) * 3))
+    _mot = ['zoom_punch', 'dramatic_push', 'whip_pan_left', 'shake_hit', 'pulse_beat', 'whip_pan_right', 'slow_zoom_out']
+    _sc = [{{'src': _img[i % len(_img)], 'duration': round(_per * 4, 3), 'motion': _mot[i % len(_mot)],
+             'flash_in': True, 'rgb_split': i % 2 == 0, 'vignette': True}} for i in range(_n)]
+    _r = build_beat_edit(scenes=_sc, audio_path=_aud[-1], dst='director_fallback.mp4', audio_start=_start)
+    if _r.get('ok'):
+        _out = _r.get('path') or '/workspace/director_fallback.mp4'
+if _out:
+    print('FALLBACK_SENT', _out, send_video(_out))
+else:
+    print('FALLBACK_NOTHING', len(_fs), 'files')
+"""
 
 # Specialist subagent tool whitelist: full video/audio/search/Kimo studio, ZERO chat-spam tools
 DIRECTOR_ALLOWED_TOOLS: frozenset[str] = frozenset({
@@ -106,6 +143,15 @@ def _build_director_system_prompt(
         if deliver
         else "НЕ вызывай `send_video`: сохрани проверенный финал в `/workspace/<файл>.mp4` и верни точный путь и отчёт режиссёра."
     )
+    archive_rule = (
+        "6б. МЕШАП ИЗ АРХИВА ТОСТЕРА (персонаж «говорит/поёт» фразу, диалог персонажей): НЕ качай слова по одному через "
+        "toster_archive + download_media. Один вызов в python_repl: `res = fetch_archive_words(lines=[{'speaker': 'Мистраль', "
+        "'text': '...'}, {'speaker': 'Тостер', 'text': '...'}])` (~30-60 с): точные границы слов, каждое слово прослушано, "
+        "недостающие озвучены голосом персонажа. Речь/диалог → `build_sentence_mashup(clips=res['clips'], dst=..., "
+        "word_gap=0.06, phrase_pause=0.30, crossfade_ms=25)`; песня → `fetch_synced_lyrics(title, artist)` + "
+        "`download_audio(...)` оригинала (и минусовки, если есть) → `build_song_mashup(clips=res['clips'], song_path=..., "
+        "lyrics=..., minus_path=..., melody=True)`. Затем `verify_mashup(dst, текст)` и отправка. Цель — уложиться в 90 с.\n"
+    )
     return (
         "Ты — старший видео- и аудио-режиссёр (субагент Славика на модели GPT 6.2 Sol). "
         "Твоя единственная задача — делать монтаж, музыкальные эдиты, моушн-графику, плавные песенные мешапы "
@@ -125,9 +171,16 @@ def _build_director_system_prompt(
         "4. ТЕКСТЫ ПЕСЕН И ТРЕНДЫ: если нужен точный текст припева — найди его сам через `web_search`, НИКОГДА не проси пользователя прислать слова. "
         "Тренды и исходники в TikTok и X ищи через `web_search(platform='tiktok'|'x')` → `download_media` → `inspect_video`.\n"
         "5. ОБЯЗАТЕЛЬНАЯ ДВОЙНАЯ САМОПРОВЕРКА (ГЛАЗА + УШИ): перед финалом ОБЯЗАТЕЛЬНО вызови `preflight_verify_media(dst, expect_audio=True)` "
-        "и `inspect_video('/workspace/<dst>', question='Проверь покадрово картинку, читаемость субтитров и ДОСЛОВНО сверь распознанную речь с таймкодами: нет ли каши, наложений, тишины или обрывов!')`. "
-        "Если в расшифровке речи или кадрах виден ЛЮБОЙ брак (пропали реплики, каша, нечитаемый текст, чёрный кадр) — ИСПРАВЬ код и ПЕРЕПРОВЕРЬ!\n"
-        f"6. ДОСТАВКА: {delivery_rule}\n"
+        "и `inspect_video('/workspace/<dst>', question='Проверь покадрово картинку, читаемость субтитров и ДОСЛОВНО сверь распознанную речь с таймкодами: нет ли каши, наложений, тишины или обрывов!')`; "
+        "для мешапа по словам — `verify_mashup(dst, expected_text)`. "
+        "Если виден брак (пропали реплики, каша, нечитаемый текст, чёрный кадр) — исправь и пересобери ОДИН раз, дальше отправляй лучшее, что есть.\n"
+        f"6. ДОСТАВКА: {delivery_rule} РЕЗУЛЬТАТ ЕСТЬ ВСЕГДА: неидеальный ролик лучше отказа. Не нашлись слова — их уже озвучил TTS "
+        "голосом персонажа; не прошла проверка — отправь лучший вариант. Без видео заканчивай только если собрать нечего совсем.\n"
+        "ВРЕМЯ: у тебя ~7 минут. Генерация картинки ИИ ≈ 2 мин — не больше двух; первую версию ролика отрендери к 4-й минуте, "
+        "потом улучшай. Каждый шаг python_repl — до 4 мин, иначе песочница перезапускается.\n"
+        "6а. НИКАКИХ ДИСКЛЕЙМЕРОВ: не пиши ни в ролике, ни в подписи, ни в отчёте «монтаж», «не настоящая цитата», «фан-монтаж», "
+        "«из отдельных реплик», «озвучено синтезом» — это мем-формат, всем и так понятно, а пометки ломают шутку (Owner 07.12).\n"
+        + (archive_rule if is_toster_chat else "") +
         "7. Объединяй шаги в компактные цельные скрипты `python_repl`, без лишних пустых вызовов. "
         "В финальном ответе верни короткий структурный отчёт: файл, длительность/разрешение, какие голоса/музыка/источники использованы, "
         "результат проверки глазами и ушами, и статус отправки.\n\n"
@@ -214,7 +267,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     ]
 
     t0 = time.monotonic()
-    deadline = t0 + DIRECTOR_WALL_BUDGET_SEC
+    wall_t0 = time.time()
+    deadline = t0 + DIRECTOR_WALL_BUDGET_SEC - DIRECTOR_FALLBACK_RESERVE_SEC
+    nudged_render = False
+    stop_reason = ""
     tools_used: list[str] = []
     media_sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0)
     sent_media_before = bool(getattr(ctx, "sent_media_in_turn", False) or getattr(ctx, "sent_media", False))
@@ -241,7 +297,16 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         rem = deadline - time.monotonic()
         if rem <= 12.0:
             log.warning("video_director reached wall budget (%ds) on round %d", int(DIRECTOR_WALL_BUDGET_SEC), r_idx)
+            stop_reason = f"кончилось время ({int(time.monotonic() - t0)} с, раунд {r_idx})"
             break
+        if rem <= DIRECTOR_RENDER_NUDGE_SEC and not nudged_render and not _delivered_now() and r_idx > 1:
+            nudged_render = True
+            messages.append({
+                "role": "user",
+                "content": f"ВРЕМЯ: осталось ~{int(rem)} с. Больше ничего не ищи и не генерируй. ПРЯМО СЕЙЧАС одним "
+                           "python_repl собери ролик из того, что уже лежит в /workspace (build_beat_edit / "
+                           "build_sentence_mashup), и отправь send_video. Неидеальный ролик лучше никакого.",
+            })
         rounds_done = r_idx
         try:
             res = await ctx.llm.chat_complete(
@@ -257,6 +322,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         except Exception as e:
             log.warning("video_director LLM call failed on round %d (%s): %s", r_idx, director_model, e)
             final_report = f"Сбой модели видео-режиссёра ({director_model}): {type(e).__name__}: {str(e)[:220]}"
+            stop_reason = f"сбой модели {type(e).__name__}"
             break
 
         raw_msg = res.get("raw_message") or {"role": "assistant", "content": res.get("content") or ""}
@@ -277,7 +343,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 if not qa_checked_after_repl:
                     missing_steps.append("обязательно проверь готовый файл через inspect_video (глазами И по расшифровке речи!)")
                 if deliver and not delivered_now:
-                    missing_steps.append("отправь проверенный файл через send_video('/workspace/...')")
+                    missing_steps.append("отправь лучший готовый файл через send_video('/workspace/...') — даже неидеальный, "
+                                         "результат нужен всегда")
                 messages.append({
                     "role": "user",
                     "content": "СТОП — не завершай раньше времени: " + " и ".join(missing_steps) + ", после чего дай краткий финальный отчёт.",
@@ -339,6 +406,21 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             })
 
     delivered_now = _delivered_now()
+    fallback_note = ""
+    if deliver and not delivered_now and did_repl:
+        # always a result: send what was rendered, or cut the prepared pictures + track to the beat
+        try:
+            fb = await asyncio.wait_for(
+                executor.execute("python_repl", {"code": _FALLBACK_CODE.format(t0=wall_t0 - 5.0)}),
+                timeout=max(30.0, t0 + DIRECTOR_WALL_BUDGET_SEC + 40.0 - time.monotonic()),
+            )
+            fb_s = str(fb or "")
+            delivered_now = _delivered_now() or "FALLBACK_SENT" in fb_s
+            fallback_note = ("собран и отправлен запасной ролик из подготовленных материалов" if delivered_now
+                             else "запасная сборка: " + fb_s[-300:])
+        except Exception as e:  # noqa: BLE001
+            fallback_note = f"запасная сборка не удалась: {type(e).__name__}"
+        log.info("video_director fallback: %s", fallback_note[:200])
     elapsed_sec = round(time.monotonic() - t0, 1)
 
     emit_event(
@@ -366,5 +448,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         f"[VIDEO_DIRECTOR ({director_model}) · {rounds_done} раундов · {len(tools_used)} тулов · {elapsed_sec}с · "
         f"QA={'OK' if qa_checked_after_repl else 'не подтверждён'}]\n"
         f"Статус доставки: {status_tag}\n\n"
-        f"{final_report or 'Субагент завершил работу без текстового резюме.'}"
+        + (f"{final_report}\n" if final_report else "")
+        + (f"Причина остановки: {stop_reason}.\n" if stop_reason else "")
+        + (f"{fallback_note}.\n" if fallback_note else "")
+        + ("" if (final_report or stop_reason or fallback_note) else "Субагент завершил работу без текстового резюме.")
     )

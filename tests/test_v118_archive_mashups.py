@@ -1,0 +1,279 @@
+"""Word mashups from the TosterScript archive (07.12): word search per speaker, exact cuts, ear check, TTS gaps,
+songs on the beat, links into long lines."""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from slavik_bot import archive_clips as ac
+from slavik_bot import sandbox_worker
+from slavik_bot.tool_domains.toster_archive import TosterArchive
+
+
+def _db(path: Path, *, cuts: bool = True) -> TosterArchive:
+    c = sqlite3.connect(path)
+    c.executescript("""
+        CREATE TABLE videos(video_id TEXT PRIMARY KEY, title TEXT, upload_date TEXT, duration_sec REAL, stage TEXT,
+            fmt TEXT, roster_json TEXT, n_utterances INT);
+        CREATE TABLE utterances(id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speaker TEXT, source TEXT,
+            confidence REAL, text TEXT);
+        CREATE VIRTUAL TABLE utterances_fts USING fts5(text, speaker UNINDEXED, video_id UNINDEXED, utt_id UNINDEXED);
+        CREATE TABLE words(video_id TEXT, idx INT, start REAL, end REAL, text TEXT, PRIMARY KEY(video_id, idx));
+    """)
+    if cuts:
+        c.executescript("""CREATE TABLE word_cuts(video_id TEXT, idx INT, cut_start REAL, cut_end REAL,
+            clean_before INT, clean_after INT, level_db REAL, snr_db REAL, score REAL, PRIMARY KEY(video_id, idx));""")
+    c.execute("INSERT INTO videos VALUES ('AAAAAAAAAAA','Мафия 1','20260101',9000,'done','bubbles','[]',0)")
+    c.execute("INSERT INTO videos VALUES ('BBBBBBBBBBB','Мафия 2','20260102',9000,'done','bubbles','[]',0)")
+    uid, widx = 1, 0
+    # 3100 lines of a talkative speaker with «в»: a cap before the speaker filter would starve Девстраль
+    for i in range(3100):
+        t = 10.0 + i * 2
+        c.execute("INSERT INTO utterances VALUES (?,?,?,?,?,?,?,?)", (uid, "AAAAAAAAAAA", t, t + 1.5, "Тостер",
+                                                                       "host_no_bubble", None, "я в игре"))
+        c.execute("INSERT INTO utterances_fts VALUES (?,?,?,?)", ("я в игре", "Тостер", "AAAAAAAAAAA", uid))
+        uid += 1
+    for vid, t, text in (("BBBBBBBBBBB", 100.0, "Я в спальне, а сестру не видела."),
+                         ("BBBBBBBBBBB", 200.0, "В городе ночь [музыка] в тишине")):
+        c.execute("INSERT INTO utterances VALUES (?,?,?,?,?,?,?,?)", (uid, vid, t, t + 4.0, "Девстраль", "bubble",
+                                                                       0.99, text))
+        c.execute("INSERT INTO utterances_fts VALUES (?,?,?,?)", (text, "Девстраль", vid, uid))
+        for k, w in enumerate(text.split()):
+            c.execute("INSERT INTO words VALUES (?,?,?,?,?)", (vid, widx, t + 0.4 * k, t + 0.4 * (k + 1), w))
+            if cuts and vid == "BBBBBBBBBBB" and t == 100.0:
+                c.execute("INSERT INTO word_cuts VALUES (?,?,?,?,?,?,?,?,?)",
+                          (vid, widx, t + 0.4 * k + 0.02, t + 0.4 * k + 0.33, 1, 1, -20.0, None, 0.95))
+            widx += 1
+        uid += 1
+    c.commit()
+    c.close()
+    return TosterArchive(str(path))
+
+
+def test_words_rare_speaker_aligned_cuts_and_near_forms(tmp_path):
+    a = _db(tmp_path / "t.db")
+    r = a.words("в спальне сестрой", speaker="Девстраль", limit=3)
+    assert r["missing_words"] == ["сестрой"]
+    hit = r["words"]["в"][0]
+    assert hit["speaker"] == "Девстраль" and hit["aligned"] and hit["clean"]
+    assert hit["start_sec"] == pytest.approx(100.42, abs=0.005)        # the aligned cut, not the caption start
+    assert not hit["music_under"]
+    # the line with [музыка] under it ranks below the clean aligned one
+    assert [h["start_sec"] < 150 for h in r["words"]["в"]][0]
+    assert r["near_forms"]["сестрой"][0]["form"] == "сестру"
+    assert "озвучь" in r["missing_hint"]
+
+
+def test_words_unknown_speaker_is_an_error(tmp_path):
+    a = _db(tmp_path / "t.db", cuts=False)
+    assert "нет в архиве" in a.words("в", speaker="Пупкин")["error"]
+    r = a.words("в", speaker="Девстраль")
+    assert r["words"]["в"][0]["aligned"] is False and r["aligned_archive"] is False
+
+
+@pytest.mark.parametrize("word,heard,verdict", [
+    ("ответ", "ответ", "exact"), ("Кастонный", "кастомный", "exact"), ("жанр", "Жанр к-", "tail"),
+    ("тебя", "-ря тебя", "head"), ("муж", "твой муж как", "both"), ("сказал", "-казал", "cut_head"),
+    ("генерации", "генерат-", "cut_tail"), ("слово", "", "silent"), ("слово", "корова", "miss"),
+    ("в", "вас", "tail"), ("в", "в од", "tail"), ("я", "мы", "miss"), ("донат", "задонат", "head"),
+    ("вы", "вые", "exact"),
+])
+def test_heard_verdict(word, heard, verdict):
+    assert ac.heard_verdict(word, heard) == verdict
+
+
+def test_prepare_word_clips_trims_on_ear_check_and_voices_the_gaps(tmp_path, monkeypatch):
+    a = _db(tmp_path / "t.db")
+    cuts_heard: list[tuple[str, float, float]] = []
+
+    async def fake_resolve(vid):
+        return {"video": {"url": "v", "http_headers": {}}, "audio": {"url": "a", "http_headers": {}}}
+
+    async def fake_wav(vid, st, en):
+        cuts_heard.append((vid, round(st, 3), round(en, 3)))
+        return f"{vid}|{st:.3f}|{en:.3f}".encode()
+
+    async def fake_cut_video(vid, st, en, dst):
+        Path(dst).write_bytes(b"m" * 4000)
+        return True
+
+    async def fake_run(cmd, timeout=60.0):
+        Path(cmd[-1]).write_bytes(b"mp4")
+        return True
+
+    async def fake_still(vid, at, dst):
+        return False
+
+    first = {"done": False}
+
+    async def stt(wav: bytes) -> str:
+        st = float(wav.decode().split("|")[1])
+        if st > 100.6:
+            return "спальне"
+        if not first["done"]:            # first hearing of «в» carries the next word's head
+            first["done"] = True
+            return "в сп-"
+        return "в"
+
+    async def tts(text: str, speaker: str) -> bytes:
+        assert speaker == "Девстраль"
+        return b"ogg:" + text.encode()
+
+    monkeypatch.setattr(ac, "resolve_streams", fake_resolve)
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    monkeypatch.setattr(ac, "cut_video", fake_cut_video)
+    monkeypatch.setattr(ac, "_run", fake_run)
+    monkeypatch.setattr(ac, "still_frame", fake_still)
+    written: dict[str, bytes] = {}
+
+    def write(name, data):
+        written[name] = data
+        return f"/workspace/{name}"
+
+    res = asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "в моей спальне"}], write=write,
+                                            stt=stt, tts=tts, cache_dir=tmp_path / "cache"))
+    kinds = [(c["word"], c["kind"]) for c in res["clips"]]
+    assert kinds == [("в", "archive"), ("моей", "tts"), ("спальне", "archive")]
+    assert res["voiced_by_tts"] == ["моей"] and res["not_made"] == []
+    # «в» was heard with a tail, trimmed by 70 ms and heard again
+    v_cuts = [x for x in cuts_heard if x[1] == pytest.approx(100.42, abs=0.005)]
+    assert len(v_cuts) == 2 and v_cuts[1][2] == pytest.approx(v_cuts[0][2] - 0.07, abs=0.002)
+    assert res["clips"][0]["check"] == "exact"
+    assert not any("монтаж" in str(c).lower() for c in res["clips"])
+
+
+def test_search_links_into_long_lines(tmp_path):
+    c = sqlite3.connect(tmp_path / "s.db")
+    c.executescript("""
+        CREATE TABLE videos(video_id TEXT PRIMARY KEY, title TEXT, upload_date TEXT, duration_sec REAL, stage TEXT,
+            fmt TEXT, roster_json TEXT, n_utterances INT);
+        CREATE TABLE utterances(id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speaker TEXT, source TEXT,
+            confidence REAL, text TEXT);
+        CREATE VIRTUAL TABLE utterances_fts USING fts5(text, speaker UNINDEXED, video_id UNINDEXED, utt_id UNINDEXED);
+        CREATE TABLE passages(id INTEGER PRIMARY KEY, video_id TEXT, start REAL, end REAL, speakers TEXT, text TEXT,
+            vec BLOB, vec_model TEXT);
+        CREATE TABLE words(video_id TEXT, idx INT, start REAL, end REAL, text TEXT, PRIMARY KEY(video_id, idx));
+    """)
+    text = " ".join(["бла"] * 60 + ["а", "вот", "чай", "я", "жду", "от", "тебя"])
+    c.execute("INSERT INTO videos VALUES ('CCCCCCCCCCC','Шоу','20260101',600,'done','bubbles','[]',1)")
+    c.execute("INSERT INTO utterances VALUES (1,'CCCCCCCCCCC',100,140,'Фэйбл','bubble',0.9,?)", (text,))
+    c.execute("INSERT INTO utterances_fts VALUES (?,?,?,?)", (text, "Фэйбл", "CCCCCCCCCCC", 1))
+    c.execute("INSERT INTO passages VALUES (1,'CCCCCCCCCCC',100,140,'Фэйбл',?,NULL,'')", (text,))
+    for k, w in enumerate(text.split()):
+        c.execute("INSERT INTO words VALUES ('CCCCCCCCCCC',?,?,?,?)", (k, 100 + k * 0.55, 100 + (k + 1) * 0.55, w))
+    c.commit()
+    c.close()
+    r = TosterArchive(str(tmp_path / "s.db")).search("чай жду от тебя", None, speaker="Фэйбл")
+    hit = r["results"][0]
+    assert hit["start_sec"] > 130            # the words, 34 s into the line, not its start at 100 s
+
+
+def _ff() -> str:
+    return shutil.which("ffmpeg") or ""
+
+
+@pytest.mark.skipif(not _ff() or "rubberband" not in subprocess.run([_ff() or "true", "-hide_banner", "-filters"],
+                                                                   capture_output=True, text=True).stdout,
+                    reason="ffmpeg with rubberband")
+def test_build_song_mashup_puts_words_on_the_beat(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+    ff = _ff()
+    # a 120 BPM click track (a click every 0.5 s) as the song
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "aevalsrc='if(lt(mod(t,0.5),0.03),sin(2*PI*900*t),0)':s=48000:d=8", "-ac", "2",
+                    str(tmp_path / "song.wav")], check=True)
+    clips = []
+    for i, (word, f) in enumerate((("я", 300), ("пою", 400), ("песню", 500))):
+        p = tmp_path / f"w{i}.mp4"
+        subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=320x240:d=0.6:r=30",
+                        "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d=0.1", "-f", "lavfi", "-i",
+                        f"sine=frequency={f}:duration=0.4:sample_rate=48000",
+                        "-filter_complex", "[1:a][2:a]concat=n=2:v=0:a=1[a]", "-map", "0:v", "-map", "[a]",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                        str(p)], check=True)
+        clips.append({"src": str(p), "word": word, "line": "я пою песню"})
+    res = api.build_song_mashup(clips, "song.wav", "out.mp4", lyrics=[{"t": 2.0, "text": "я пою песню"}],
+                                width=320, height=240, karaoke_fallback=False)
+    assert res["ok"], res
+    assert (tmp_path / "out.mp4").is_file()
+    assert 100 <= res["bpm"] <= 140
+    for s in res["slots"]:                     # every word starts on a click of the track (half-beat grid)
+        k = s["t"] / 0.25
+        assert abs(k - round(k)) * 0.25 < 0.035, res["slots"]
+    assert [s["word"] for s in res["slots"]] == ["я", "пою", "песню"]
+
+
+@pytest.mark.asyncio
+async def test_video_director_always_delivers_when_time_runs_out(monkeypatch):
+    """#28566 (07.12): three AI pictures ate the whole budget, nothing was rendered, the chat got «не получилось»."""
+    import types
+    from slavik_bot import video_director as vd
+    from slavik_bot.config import Settings
+
+    monkeypatch.setattr(vd, "DIRECTOR_WALL_BUDGET_SEC", vd.DIRECTOR_FALLBACK_RESERVE_SEC + 13.5)
+    monkeypatch.setattr(vd, "DIRECTOR_RENDER_NUDGE_SEC", 13.0)
+    seen: list[list[dict]] = []
+    repl = {"name": "python_repl", "arguments": '{"code": "generate_image(...)"}'}
+
+    class _LLM:
+        async def chat_complete(self, messages, **kw):
+            seen.append(list(messages))
+            tc = [{"id": f"t{len(seen)}", "type": "function", "function": repl}]
+            return {"content": "", "raw_message": {"role": "assistant", "content": "", "tool_calls": tc}, "tool_calls": tc}
+
+    ctx = types.SimpleNamespace(llm=_LLM(), db=None, settings=Settings(), chat={"title": "Сборище"},
+                                chat_id=-1001000001516, msg_id=28551, sender_name="Owner",
+                                sent_media_in_turn=False, media_sends_in_turn=0)
+    codes: list[str] = []
+
+    class _Exec:
+        async def execute(self, name, args):
+            codes.append(str(args.get("code")))
+            if "FALLBACK_SENT" in str(args.get("code")):
+                ctx.media_sends_in_turn += 1
+                return "FALLBACK_SENT /workspace/director_fallback.mp4 {'ok': True}"
+            await asyncio.sleep(0.6)
+            return "pp_hero.png сохранён"
+
+    out = await vd.run_video_director(_Exec(), ctx, {"brief": "эдит под Paparazzi", "mode": "beat_edit"})
+    assert "ВИДЕО УЖЕ ОТПРАВЛЕНО" in out
+    assert "кончилось время" in out and "запасной ролик" in out
+    assert "без текстового резюме" not in out
+    assert any("ВРЕМЯ: осталось" in str(m.get("content")) for m in seen[-1])     # the render-now nudge came first
+    fb = codes[-1]
+    compile(fb, "fallback", "exec")
+    assert "build_beat_edit" in fb and "send_video" in fb
+
+
+def test_director_fallback_code_picks_video_else_pictures_and_track(tmp_path):
+    import os
+    import time as _t
+    from slavik_bot import video_director as vd
+    t0 = _t.time() - 1
+    code = vd._FALLBACK_CODE.format(t0=t0).replace("/workspace", str(tmp_path))
+    for n, size in (("pp_hero.png", 40000), ("pp_press.png", 40000), ("pp_track.m4a", 500000), ("tmp_x.png", 40000)):
+        (tmp_path / n).write_bytes(b"x" * size)
+    calls: dict = {}
+
+    def build_beat_edit(**kw):
+        calls["scenes"] = kw["scenes"]
+        calls["audio"] = kw["audio_path"]
+        return {"ok": True, "path": str(tmp_path / "director_fallback.mp4")}
+
+    env = {"detect_beats": lambda p: {"bpm": 120, "drop_sec": 10.0}, "build_beat_edit": build_beat_edit,
+           "send_video": lambda p: calls.setdefault("sent", p) and {"ok": True}}
+    exec(code, env)
+    assert calls["sent"].endswith("director_fallback.mp4")
+    assert {os.path.basename(s["src"]) for s in calls["scenes"]} == {"pp_hero.png", "pp_press.png"}
+    assert calls["audio"].endswith("pp_track.m4a")
+    # a rendered video wins over pictures
+    calls.clear()
+    (tmp_path / "edit.mp4").write_bytes(b"v" * 70000)
+    exec(code, env)
+    assert calls["sent"].endswith("edit.mp4") and "scenes" not in calls
