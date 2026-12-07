@@ -335,15 +335,39 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
-                # Anti-duplicate active background art guard (prevents spawning 3 duplicate jobs on "ну и где?")
+                # Anti-duplicate & mid-flight clarification guard (#2112: prevents double render & double quota spend!)
                 active_jobs = c.art.get_active_jobs(c.chat_id)
                 # Jobs of THIS turn are a planned batch (several pictures in one album), not duplicates.
                 if active_jobs and c.art_jobs_spawned_in_turn == 0:
                     aj = active_jobs[-1]
                     age_s = int(aj.get("age_sec") or 0)
+                    same_user = bool(c.sender_id and int(aj.get("user_id") or 0) == int(c.sender_id))
                     p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
                     aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
                     overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
+                    is_clarification_like = bool(
+                        same_user
+                        and age_s < 120
+                        and (
+                            bool(args.get("edit_mode", False))
+                            or overlap >= 0.30
+                            or len(prompt) <= 140
+                            or re.search(r"\b(добав\w*|убер\w*|поменя\w*|измен\w*|сделай|ещ[её]|фон|очки|шляп|улыб|текст|надпис)\b", prompt.lower())
+                        )
+                    )
+                    if is_clarification_like and hasattr(c.art, "attach_clarification_to_active_job"):
+                        fold_res = c.art.attach_clarification_to_active_job(c.chat_id, prompt, user_id=c.sender_id)
+                        if fold_res and fold_res.get("folded"):
+                            return (
+                                f"Уточнение вшито прямо в уже идущую генерацию #{fold_res['job_id']} (идёт {fold_res['age_sec']}с) — "
+                                "лишний дубль не запускаю и дополнительную квоту не трачу! Коротко скажи в чате, что учёл правку."
+                            )
+                        if fold_res and not fold_res.get("folded") and age_s < 90:
+                            return (
+                                f"Арт #{fold_res['job_id']} уже на финальной стадии рендера ({fold_res['age_sec']}с) — "
+                                "параллельный дубль НЕ запускаю, чтобы не сжечь вторую квоту и не прислать две конфликтующие картинки. "
+                                "Коротко предупреди, что текущий кадр вот-вот долетит, и если уточнение всё ещё понадобится — сразу подправишь его по факту."
+                            )
                     is_explicit_redo = bool(re.search(r"\b(ещ[её]\s+раз|перегенер\w*|передел\w*|разукрас\w*|измен\w*|заново|друг\w+)\b", prompt.lower()))
                     if (not c.is_owner and age_s < 210) or (age_s < 200 and overlap >= 0.45 and not is_explicit_redo):
                         return (

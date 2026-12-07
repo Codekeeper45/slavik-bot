@@ -329,6 +329,8 @@ class ArtJob:
     qa_verdict: str = ""
     error: str = ""
     delivered: bool = False
+    stage_generation_started: bool = False
+    pending_clarifications: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -345,6 +347,8 @@ class ArtJob:
             "refs_planned": list(self.refs_planned[:10]),
             "qa_verdict": self.qa_verdict,
             "error": self.error[:200],
+            "stage_generation_started": bool(self.stage_generation_started),
+            "pending_clarifications": list(self.pending_clarifications[-4:]),
             "created_at": self.created_at,
             "finished_at": self.finished_at,
         }
@@ -1313,13 +1317,26 @@ class ArtPipeline:
         ref_images: Optional[list[tuple[bytes, str]]] = None,
         ref_labels: Optional[list[str]] = None,
         edit_mode: bool = False,
+        expected_people: Optional[list[str]] = None,
+        unverified_people: Optional[list[str]] = None,
     ) -> tuple[bool, str]:
-        """Visual self-check of a generated image against the request, the Prompt Master checklist and EVERY reference
-        the generator was given. Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
+        """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
+        and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
+        Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
         Fail-open on transport errors: ("qa_skipped")."""
         checks = [str(c).strip() for c in (checklist or []) if str(c).strip()][:20]
         refs = list(ref_images or [])[:6]
         labels = list(ref_labels or [])
+        exp_p = [str(p).strip() for p in (expected_people or []) if str(p).strip()][:16]
+        unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()][:16]
+        people_clause = ""
+        if exp_p:
+            people_clause = (
+                f"ОЖИДАЕМЫЕ УЧАСТНИКИ НА КАРТИНКЕ ({len(exp_p)} чел.): {', '.join(exp_p)}.\n"
+                "5) полнота группового портрета: посчитай людей/персонажей в кадре и сверь каждого со списком ожидаемых участников; "
+                "если кого-то из списка забыли, склеили двух людей в одного или подменили другим — ставь ok=false и укажи, кто именно потерялся! "
+                "Если по рефам сходство конкретного человека нельзя достоверно установить — честно запиши его в unverified_resemblance.\n"
+            )
         task = (
             "Ты — строгий проверщик сгенерированной картинки. Первое изображение — РЕЗУЛЬТАТ. "
             + (f"Дальше {len(refs)} референс(ов), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
@@ -1333,8 +1350,11 @@ class ArtPipeline:
             "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
+            + people_clause
             + "Мелкие стилистические расхождения проблемой не считай. Ответь СТРОГО JSON: "
-            '{"ok": true/false, "problems": ["что именно и где не так"], "repair_hint": "точные указания генератору на английском, что исправить, сохранив всё остальное"}'
+            '{"ok": true/false, "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
+            '"unverified_resemblance": ["чьё сходство нельзя установить"], '
+            '"repair_hint": "точные указания генератору на английском, что исправить, сохранив всё остальное"}'
         )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": task},
@@ -1366,11 +1386,27 @@ class ArtPipeline:
                 else:
                     ok = bool(raw_ok)
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
+                unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
+                for up in unv_p:
+                    if up not in unv_res:
+                        unv_res.append(up)
+                if missing_p:
+                    ok = False
+                    problems.append("пропущены участники: " + ", ".join(missing_p))
+                unv_note = (f"сходство не подтверждено для: {', '.join(unv_res[:6])}" if unv_res else "")
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
-                if ok and not problems:
+                if missing_p and "missing" not in fix.lower():
+                    fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if ok and not problems and not unv_note:
                     return True, ""
                 if ok:
-                    return True, "; ".join(problems)[:600]
+                    notes = list(problems)
+                    if unv_note:
+                        notes.append(unv_note)
+                    return True, "; ".join(notes)[:600]
+                if unv_note:
+                    problems.append(unv_note)
                 findings = "; ".join(problems)[:900]
                 return False, (f"{findings} || FIX: {fix}" if findings and fix else (findings or fix))[:1400]
         except Exception as e:
@@ -1389,6 +1425,55 @@ class ArtPipeline:
                 d["age_sec"] = max(0, int(now - float(j.created_at or now)))
                 out.append(d)
         return out
+
+    def attach_clarification_to_active_job(
+        self,
+        chat_id: int,
+        clarification: str,
+        *,
+        user_id: int = 0,
+        max_age_sec: float = 150.0,
+    ) -> Optional[dict[str, Any]]:
+        """Fold a mid-generation user clarification into the active in-flight ArtJob (#2112) to prevent double-spend.
+
+        - If the active job hasn't called `generate_image()` yet (`stage_generation_started=False`), folds the
+          clarification straight into `job.raw_request` (`folded=True`) — zero extra render, zero extra quota!
+        - If pixel rendering already started (`stage_generation_started=True`), records the note and returns
+          `folded=False` so dispatch avoids spawning a conflicting parallel duplicate mid-flight.
+        """
+        clar = re.sub(r"\s+", " ", str(clarification or "")).strip()[:280]
+        if not clar:
+            return None
+        now = time.time()
+        cands = [
+            j for j in self.jobs
+            if int(j.chat_id) == int(chat_id)
+            and j.status in ("queued", "running", "qa_repair")
+            and (now - float(j.created_at or 0.0)) <= max_age_sec
+        ]
+        if not cands:
+            return None
+        # Prefer the active job started by the same user, otherwise the latest in-flight job in this chat
+        job = next((j for j in reversed(cands) if user_id and int(j.user_id) == int(user_id)), cands[-1])
+        if clar not in job.pending_clarifications:
+            job.pending_clarifications.append(clar)
+        age_sec = max(0, int(now - float(job.created_at or now)))
+        if not job.stage_generation_started:
+            job.raw_request = f"{job.raw_request}\nУточнение по ходу: {clar}"
+            return {
+                "job_id": job.job_id,
+                "folded": True,
+                "status": job.status,
+                "age_sec": age_sec,
+                "raw_request": job.raw_request[:140],
+            }
+        return {
+            "job_id": job.job_id,
+            "folded": False,
+            "status": job.status,
+            "age_sec": age_sec,
+            "raw_request": job.raw_request[:140],
+        }
 
     def spawn_background_art(
         self,
@@ -1701,6 +1786,7 @@ class ArtPipeline:
                         _sender_un = ""
                     pending_avs.append((job.user_name, _sender_un, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
                     seen_uids.add(job.user_id)
+            unresolved_people: list[str] = []
             for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
@@ -1710,6 +1796,10 @@ class ArtPipeline:
                         un_s = str(uname_r or "")
                         pending_avs.append((name_r, un_s, f"{name_r} (@{un_s})" if un_s else name_r, av))
                         seen_uids.add(uid_r)
+                    else:
+                        unresolved_people.append(name_r or str(pname))
+                elif not resolved:
+                    unresolved_people.append(str(pname))
             # Index avatars by unique slot key so two members sharing display_name never overwrite each other
             av_keys = [str(i) for i in range(len(pending_avs))]
             _, av_single_k, av_sheet_k, av_dropped_k = layout_ref_slots(["x"] * len(ref_images), av_keys)
@@ -1739,8 +1829,10 @@ class ArtPipeline:
             for sk in av_dropped_k:
                 nm = pending_avs[int(sk)][0]
                 ref_sources.append(f"НЕ влез: аватар {nm}")
+                unresolved_people.append(nm)
             dropped_set = set(av_dropped_k)
             job_avatar_people = [pending_avs[int(sk)][0] for sk in av_keys if sk not in dropped_set]
+            expected_people_all: list[str] = list(dict.fromkeys(job_avatar_people + unresolved_people))
 
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
             # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
@@ -1816,6 +1908,9 @@ class ArtPipeline:
             job.model = img_model
             _nsfw_kw = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
 
+            if job.pending_clarifications:
+                prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(job.pending_clarifications[-4:])
+            job.stage_generation_started = True
             img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
 
             # 5. Optional Visual QA + 1 auto-repair
@@ -1829,6 +1924,7 @@ class ArtPipeline:
                 _qa_kw = {
                     "raw_request": job.raw_request, "checklist": plan_checklist,
                     "ref_images": ref_images, "ref_labels": ref_labels, "edit_mode": bool(edit_mode),
+                    "expected_people": expected_people_all, "unverified_people": unresolved_people,
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
                 if ok and hint == "qa_skipped":

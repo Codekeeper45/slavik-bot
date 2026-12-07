@@ -3952,6 +3952,19 @@ class SlavikUserbot:
                     if sandbox_allowed:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
+                    _recent_own_replies: list[str] = []
+                    for _bt in (recent_bot_turns or ())[:8]:
+                        _bt_t = str(_bt.get("text") or "").strip()
+                        if _bt_t:
+                            _recent_own_replies.append(_bt_t)
+                    if len(_recent_own_replies) < 8:
+                        for _rm_b in reversed(recent or ()):
+                            if _rm_b.get("is_bot") and str(_rm_b.get("text") or "").strip():
+                                _rm_t = str(_rm_b.get("text") or "").strip()
+                                if _rm_t not in _recent_own_replies:
+                                    _recent_own_replies.append(_rm_t)
+                                if len(_recent_own_replies) >= 8:
+                                    break
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         self_profile=self_prof,
@@ -3960,6 +3973,7 @@ class SlavikUserbot:
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
+                        recent_bot_replies=list(reversed(_recent_own_replies[-8:])),
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
