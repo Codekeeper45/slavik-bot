@@ -515,6 +515,8 @@ class SandboxBridgeMixin:
             return await prepare_word_clips(
                 arch, lines, write=_write, stt=_stt if args.get("verify", True) else None,
                 tts=_tts if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
+                locate=[(lambda w: c.llm.word_times(w, model="fish-audio/transcribe-2-pro:free"), 0.04, 0.04),
+                        (lambda w: c.llm.word_times(w, model="elevenlabs/scribe-v2"), 0.02, 0.02)],
             )
 
         if method == "toster_archive_query":
