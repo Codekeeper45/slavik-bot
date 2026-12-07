@@ -17,6 +17,7 @@ from typing import Any
 from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError
 
 from .time_parser import TZ_LOCAL, compute_next_recurrence
+from .memory_engine.associations import extract_focus_terms
 from .memory_engine.dream import run_chat_dream
 from .persona import DEFAULT_PERSONAS, SLAVIK_SELF_CORE, build_static_system_prompt
 from .memory import format_history_lines
@@ -168,6 +169,47 @@ async def run_proactive_agenda_turn(
         ctx_parts.append(s1_dyn.strip()[:1400])
     if dl_hint.strip():
         ctx_parts.append("### ТВОЙ НАСТРОЙ ДНЯ\n" + dl_hint.strip()[:600])
+
+    # v11.1 P1-3: Give the model the FULL original episode/loop (author, action, reaction, unresolved_note)
+    # alongside subsequent chat messages so it accurately judges whether the topic/promise is truly closed!
+    src_ev_id = int(item.get("source_event_id") or 0)
+    src_lp_id = int(item.get("source_loop_id") or 0)
+    src_evidence_lines: list[str] = []
+    if src_ev_id > 0 and getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "get_relationship_event"):
+        try:
+            ev_row = await bot.memory_engine.get_relationship_event(cid, src_ev_id)
+            if ev_row:
+                ev_mid = int(ev_row.get("msg_id") or 0)
+                mid_s = f" #{ev_mid}" if ev_mid > 0 else ""
+                src_evidence_lines.append(f"• Автор / адресат: {target} (user_id={int(ev_row.get('user_id') or 0)}){mid_s}")
+                if ev_row.get("summary"):
+                    src_evidence_lines.append(f"• Исходный эпизод: {str(ev_row['summary'])[:240]}")
+                if ev_row.get("slavik_action"):
+                    src_evidence_lines.append(f"• Действие Славика: {str(ev_row['slavik_action'])[:200]}")
+                if ev_row.get("human_reaction"):
+                    src_evidence_lines.append(f"• Реакция собеседника: {str(ev_row['human_reaction'])[:200]}")
+                if ev_row.get("unresolved_note"):
+                    src_evidence_lines.append(f"• Незакрытое обещание: {str(ev_row['unresolved_note'])[:220]}")
+        except Exception:
+            pass
+    elif src_lp_id > 0 and getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "ro_conn"):
+        try:
+            cur_lp = await bot.memory_engine.ro_conn.execute(
+                "SELECT id, statement, subject_user_id, source_msg_id FROM memory_items WHERE chat_id = ? AND id = ? LIMIT 1",
+                (cid, src_lp_id),
+            )
+            lp_row = await cur_lp.fetchone()
+            if lp_row:
+                lp_d = dict(lp_row)
+                lp_mid = int(lp_d.get("source_msg_id") or 0)
+                mid_s = f" #{lp_mid}" if lp_mid > 0 else ""
+                src_evidence_lines.append(f"• Автор / адресат: {target} (user_id={int(lp_d.get('subject_user_id') or 0)}){mid_s}")
+                src_evidence_lines.append(f"• Открытая тема (open_loop M-{src_lp_id}): {str(lp_d.get('statement') or '')[:240]}")
+        except Exception:
+            pass
+    if src_evidence_lines:
+        ctx_parts.append("### ИСХОДНЫЙ ЭПИЗОД И АВТОР\n" + "\n".join(src_evidence_lines))
+
     if hist_lines:
         ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА\n" + "\n".join(hist_lines[-14:]))
     if is_explicit:
@@ -179,10 +221,11 @@ async def run_proactive_agenda_turn(
     else:
         task_note = (
             f"Ты сам решил проявить живую инициативу в чате (повод для {target}: «{about}»). "
-            "СНАЧАЛА проверь по последним сообщениям выше: если повод уже закрыт, тема исчерпана, "
-            "или собеседник уже сам получил результат/закрыл вопрос — ответь строго `[SILENT]` (не дёргай мёртвую ветку!). "
-            "Если повод ещё живой (ты обещал вернуться с результатом или человек ждал важное событие) — выйди естественно, "
-            "как свой участник чата, без ассистентских приветствий и без «кстати, хочу напомнить». "
+            "СНАЧАЛА сравни блок `ИСХОДНЫЙ ЭПИЗОД И АВТОР` с последующими сообщениями в чате выше: "
+            "если повод ТОЧНО закрыт, тема исчерпана или собеседник уже получил результат — ответь строго `[SILENT]`. "
+            "ВНИМАНИЕ на отрицания: если человек написал «ещё не разобрался», «пока не получилось», «вопрос не закрыт» — "
+            "тема НЕ закрыта, помощь/возврат всё ещё актуальны! "
+            "Если повод живой — выйди естественно, как свой участник чата, без ассистентских приветствий и без «кстати, хочу напомнить». "
             "Можешь принести обещанный результат, спросить про событие, вспомнить историю, кинуть стикер (`send_sticker`) или мем (`media_vault`)."
         )
     ctx_parts.append(f"### ЗАДАЧА ВЫХОДА\n{task_note}")
@@ -289,25 +332,55 @@ async def run_proactive_agenda_turn(
     return bot._clean_final_text(final_txt), sent_via_tools
 
 
-_TOPIC_EXHAUSTED_RE = re.compile(
-    r"(?:вопрос\s+закрыт|тема\s+закрыта|вс[её]\s+решил[иа]?|разобрал(?:ся|ась|ись)|уже\s+не\s+актуально|забей|проехали|отбой|починил[иа]?\s+уже)",
+_GENERAL_CLOSURE_RE = re.compile(
+    r"(?:вопрос\s+закрыт|тема\s+закрыта|уже\s+не\s+актуально|проехали|отбой)",
     re.I,
 )
+_TOPIC_RESOLVED_RE = re.compile(
+    r"(?:вс[её]\s+решил[иа]?|разобрал(?:ся|ась|ись)|забей|починил[иа]?\s+уже|уже\s+починил[иа]?|уже\s+решил[иа]?|сам(?:а|и)?\s+сделал[иа]?)",
+    re.I,
+)
+_NEGATION_IN_PREFIX_RE = re.compile(
+    r"(?:^|[\s,;:.!?—-])(?:не|ни|без|вряд\s+ли|едва\s+ли)\b",
+    re.I,
+)
+_CONTRASTIVE_SPLIT_RE = re.compile(r"(?:,\s*|\s+—\s+)(?:но|зато|однако|а\s+потом)\b", re.I)
 
 
 def _is_topic_already_exhausted(recent_msgs: list[dict[str, Any]], candidate_text: str) -> bool:
-    """Return True if the latest chat tail explicitly closed/resolved the topic matching `candidate_text`."""
+    """Return True ONLY when recent messages contain an unambiguous, NON-NEGATED, non-question closure.
+
+    Negations like «Я ещё не разобрался с переводом», «ещё не до конца разобрался», «вопрос пока не закрыт»,
+    and questions like «ты уже разобрался с переводом?» MUST return False!
+    """
     if not recent_msgs:
         return False
-    tail_txt = " ".join(str(m.get("text") or "") for m in recent_msgs[-5:]).strip()
-    if not tail_txt:
-        return False
-    if _TOPIC_EXHAUSTED_RE.search(tail_txt):
-        # If there's a specific candidate_text, check whether the exhaustion refers to the same thread or is general
-        cand_toks = {w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", candidate_text or "")}
-        tail_toks = {w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", tail_txt)}
-        if not cand_toks or (cand_toks & tail_toks):
-            return True
+    cand_stems = set(extract_focus_terms(candidate_text or "", max_terms=16))
+    tail_msgs = list(recent_msgs[-5:])
+    for m in reversed(tail_msgs):
+        txt = str(m.get("text") or "").strip()
+        if not txt:
+            continue
+        tail_stems = set(extract_focus_terms(txt, max_terms=24))
+        topic_overlaps = (not cand_stems) or bool(cand_stems & tail_stems)
+        # Split sentences while retaining trailing punctuation so questions ("...?") are skipped
+        for sent in re.findall(r"[^.!?\n;]+[.!?\n;]?", txt):
+            s_clean = sent.strip()
+            if not s_clean or s_clean.endswith("?"):
+                continue
+            # Split contrastive subclauses ("сначала не получалось, но потом разобрался")
+            for sub in _CONTRASTIVE_SPLIT_RE.split(s_clean):
+                sub_c = sub.strip()
+                if not sub_c:
+                    continue
+                for is_general, rx in ((True, _GENERAL_CLOSURE_RE), (False, _TOPIC_RESOLVED_RE)):
+                    for match in rx.finditer(sub_c):
+                        prefix = sub_c[max(0, match.start() - 48) : match.start()]
+                        if _NEGATION_IN_PREFIX_RE.search(prefix):
+                            # Explicitly negated (e.g. «ещё не разобрался», «не до конца разобрался», «пока не закрыт») -> OPEN!
+                            continue
+                        if is_general or topic_overlaps:
+                            return True
     return False
 
 
@@ -355,6 +428,9 @@ async def evaluate_proactive_candidate(
         except Exception:
             unres = []
         for ev in unres:
+            ev_id = int(ev["id"])
+            if hasattr(bot.db, "has_active_agenda_for_source") and await bot.db.has_active_agenda_for_source(cid, source_event_id=ev_id):
+                continue
             note_u = str(ev.get("unresolved_note") or "").strip()[:180]
             if not note_u:
                 continue
@@ -368,7 +444,7 @@ async def evaluate_proactive_candidate(
                     target_lbl = str(pt_u["display_name"])[:40]
             return {
                 "kind": "promised_return",
-                "event_id": int(ev["id"]),
+                "event_id": ev_id,
                 "target_user": target_lbl,
                 "about": f"Вернуться с обещанным результатом: {note_u}",
                 "source_text": note_u,
@@ -380,6 +456,9 @@ async def evaluate_proactive_candidate(
             cid, min_age_sec=float(min_loop_age_sec), max_age_sec=7 * 86400.0, limit=3
         )
         for loop_it in ripe_loops:
+            lp_id = int(loop_it["id"])
+            if hasattr(bot.db, "has_active_agenda_for_source") and await bot.db.has_active_agenda_for_source(cid, source_loop_id=lp_id):
+                continue
             stmt_l = str(loop_it.get("statement") or "").strip()[:180]
             if not stmt_l:
                 continue
@@ -393,7 +472,7 @@ async def evaluate_proactive_candidate(
                     target_lbl = str(pt_u["display_name"])[:40]
             return {
                 "kind": "open_loop",
-                "loop_id": int(loop_it["id"]),
+                "loop_id": lp_id,
                 "target_user": target_lbl,
                 "about": f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
                 "source_text": stmt_l,
@@ -447,32 +526,154 @@ async def run_proactive_sweep_once(
         )
         if not cand:
             continue
+        src_ev_id = int(cand.get("event_id") or 0) if cand["kind"] == "promised_return" else 0
+        src_lp_id = int(cand.get("loop_id") or 0) if cand["kind"] == "open_loop" else 0
         aid = await bot.db.create_agenda_item(
             chat_id=cid_i,
             target_user=str(cand["target_user"]),
             about=str(cand["about"]),
             ping_at=cur_ts + 60.0,
             created_by=0,
+            source_event_id=src_ev_id,
+            source_loop_id=src_lp_id,
         )
         await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
-        if cand["kind"] == "promised_return" and cand.get("event_id"):
-            await bot.memory_engine.resolve_relationship_unresolved_note(
-                chat_id=cid_i, event_id=int(cand["event_id"])
-            )
-        elif cand["kind"] == "open_loop" and cand.get("loop_id"):
-            await bot.memory_engine.cool_down_item(
-                chat_id=cid_i, item_id=int(cand["loop_id"]), reason="initiative_followup_scheduled"
-            )
+        # IMPORTANT (v11.1): Do NOT close `unresolved_note` or cool down `open_loop` at scheduling time!
+        # They stay linked to agenda item `aid` (`source_event_id` / `source_loop_id`) and are closed ONLY
+        # after confirmed delivery (or deliberate model [SILENT] opt-out) in `deliver_due_agenda_item()`.
         emit_event(
             "memory_initiative_scheduled",
             chat_id=cid_i,
             ok=True,
-            data={"kind": cand["kind"], "agenda_id": aid, "target": cand["target_user"], "about": cand["about"][:180]},
+            data={
+                "kind": cand["kind"],
+                "agenda_id": aid,
+                "source_event_id": src_ev_id,
+                "source_loop_id": src_lp_id,
+                "target": cand["target_user"],
+                "about": cand["about"][:180],
+            },
         )
-        scheduled.append({"chat_id": cid_i, "agenda_id": aid, **cand})
+        scheduled.append({"chat_id": cid_i, "agenda_id": aid, "source_event_id": src_ev_id, "source_loop_id": src_lp_id, **cand})
         if not bypass_time_gates:
             break
     return scheduled
+
+
+async def deliver_due_agenda_item(
+    bot: Any,
+    item: dict[str, Any],
+    *,
+    now: Optional[float] = None,
+    hour: Optional[int] = None,
+    bypass_time_gates: bool = False,
+) -> dict[str, Any]:
+    """Deliver one due agenda item and close linked `source_event_id` / `source_loop_id` ONLY on confirmed outcome.
+
+    If delivery fails (exception / Telegram error), the linked promise (`unresolved_note`) or `open_loop`
+    remains OPEN so it is NEVER lost silently.
+    """
+    cur_ts = float(now if now is not None else time.time())
+    cur_hour = int(hour if hour is not None else datetime.fromtimestamp(cur_ts, TZ_LOCAL).hour)
+    iid = int(item["id"])
+    cid = int(item["chat_id"])
+    is_explicit = int(item.get("created_by") or 0) > 0
+    rec = str(item.get("recurrence") or "").strip()
+    tid = int(item.get("thread_id") or 0)
+    src_ev_id = int(item.get("source_event_id") or 0)
+    src_lp_id = int(item.get("source_loop_id") or 0)
+
+    chat = await bot.db.get_chat(cid)
+    if not chat or not chat.get("enabled"):
+        await bot.db.mark_agenda_status(iid, "skipped")
+        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+        return {"ok": False, "status": "skipped", "reason": "chat_disabled"}
+    if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid):
+        await bot.db.reschedule_agenda(iid, cur_ts + 30 * 60)
+        return {"ok": False, "status": "rescheduled", "reason": "write_blocked"}
+    if not is_explicit and (not chat.get("allow_proactive", 0) or bool(chat.get("strict_hard_limits"))):
+        await bot.db.mark_agenda_status(iid, "skipped")
+        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+        return {"ok": False, "status": "skipped", "reason": "proactive_disabled"}
+    if not bypass_time_gates and not is_explicit and 1 <= cur_hour < 9:
+        await bot.db.reschedule_agenda(iid, cur_ts + max(30, (9 - cur_hour) * 60) * 60)
+        return {"ok": False, "status": "rescheduled", "reason": "night_quiet"}
+    if cur_ts - float(item["ping_at"]) > AGENDA_STALE_SEC:
+        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+        if nxt:
+            await bot.db.reschedule_agenda(iid, nxt)
+        else:
+            await bot.db.mark_agenda_status(iid, "expired")
+            await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+        return {"ok": False, "status": "expired", "reason": "stale"}
+    if not bypass_time_gates and not is_explicit and (
+        not _in_active_hours(chat.get("active_hours", ""))
+        or (cur_ts - bot._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC)
+    ):
+        await bot.db.reschedule_agenda(iid, cur_ts + 30 * 60)
+        return {"ok": False, "status": "rescheduled", "reason": "active_hours_or_gap"}
+
+    await bot.db.mark_agenda_status(iid, "sending")
+    try:
+        txt, sent_via_tools = await bot._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
+        if not txt and not sent_via_tools and is_explicit:
+            txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
+        sent_ids: list[int] = []
+        if txt:
+            sent_ids = list(
+                await bot.sender.send_burst(
+                    bot.client, cid, txt,
+                    reply_to=(tid if tid > 0 else None),
+                    burst_enabled=False,
+                    human_typos=bool(chat.get("human_typos", 0)),
+                    allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                )
+                or []
+            )
+            if sent_ids:
+                await bot._save_bot_message(cid, sent_ids[-1], txt, tid if tid > 0 else None, thread_id=tid)
+            else:
+                # Non-empty text was generated, but send_burst returned NO sent message IDs -> unconfirmed delivery!
+                raise RuntimeError("proactive send_burst returned empty sent_ids (delivery unconfirmed)")
+        confirmed_sent = bool(sent_ids or sent_via_tools)
+        deliberate_silent = (not txt and not sent_via_tools and not is_explicit)
+        if not is_explicit and confirmed_sent:
+            bot._last_proactive[cid] = time.time()
+
+        # Close linked promise / open_loop ONLY on confirmed delivery or deliberate [SILENT] opt-out!
+        if confirmed_sent or deliberate_silent:
+            if src_ev_id > 0 and getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "resolve_relationship_unresolved_note"):
+                await bot.memory_engine.resolve_relationship_unresolved_note(chat_id=cid, event_id=src_ev_id)
+            if src_lp_id > 0 and getattr(bot, "memory_engine", None) is not None:
+                await bot.memory_engine.cool_down_item(
+                    chat_id=cid,
+                    item_id=src_lp_id,
+                    reason=("initiative_delivered" if confirmed_sent else "initiative_silent_resolved"),
+                )
+
+        nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
+        if nxt:
+            await bot.db.reschedule_agenda(iid, nxt)
+            await bot.db.mark_agenda_status(iid, "pending")
+        else:
+            await bot.db.mark_agenda_status(iid, "sent" if confirmed_sent else "silent")
+            await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+        return {
+            "ok": True,
+            "status": "sent" if confirmed_sent else "silent",
+            "sent_ids": sent_ids,
+            "sent_via_tools": bool(sent_via_tools),
+            "closed_source": bool(src_ev_id or src_lp_id),
+        }
+    except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
+        await bot._handle_chat_access_error(cid, str(chat.get("title") or ""), ae)
+        await bot.db.mark_agenda_status(iid, "skipped")
+        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
+        return {"ok": False, "status": "skipped", "error": str(ae)[:140]}
+    except Exception as e:
+        log.warning("agenda item %s failed (linked promise/loop preserved): %s", iid, e)
+        await bot.db.mark_agenda_status(iid, "failed")
+        return {"ok": False, "status": "failed", "error": str(e)[:180], "closed_source": False}
 
 
 async def run_agenda_ticker(bot: Any) -> None:
@@ -506,71 +707,7 @@ async def run_agenda_ticker(bot: Any) -> None:
             now = time.time()
             due = await bot.db.list_due_agenda(now, limit=8)
             for item in due:
-                iid = int(item["id"])
-                cid = int(item["chat_id"])
-                is_explicit = int(item.get("created_by") or 0) > 0
-                rec = str(item.get("recurrence") or "").strip()
-                tid = int(item.get("thread_id") or 0)
-                chat = await bot.db.get_chat(cid)
-                if not chat or not chat.get("enabled"):
-                    await bot.db.mark_agenda_status(iid, "skipped")
-                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                    continue
-                if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid):
-                    await bot.db.reschedule_agenda(iid, now + 30 * 60)
-                    continue
-                if not is_explicit and (not chat.get("allow_proactive", 0) or bool(chat.get("strict_hard_limits"))):
-                    await bot.db.mark_agenda_status(iid, "skipped")
-                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                    continue
-                if not is_explicit and 1 <= hour < 9:
-                    await bot.db.reschedule_agenda(iid, now + max(30, (9 - hour) * 60) * 60)
-                    continue
-                if now - float(item["ping_at"]) > AGENDA_STALE_SEC:
-                    nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
-                    if nxt:
-                        await bot.db.reschedule_agenda(iid, nxt)
-                    else:
-                        await bot.db.mark_agenda_status(iid, "expired")
-                        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                    continue
-                if not is_explicit and (
-                    not _in_active_hours(chat.get("active_hours", ""))
-                    or (now - bot._last_proactive.get(cid, 0.0) < PROACTIVE_MIN_GAP_SEC)
-                ):
-                    await bot.db.reschedule_agenda(iid, now + 30 * 60)
-                    continue
-                await bot.db.mark_agenda_status(iid, "sending")
-                try:
-                    txt, sent_via_tools = await bot._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
-                    if not txt and not sent_via_tools and is_explicit:
-                        txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
-                    if txt:
-                        sent = await bot.sender.send_burst(
-                            bot.client, cid, txt,
-                            reply_to=(tid if tid > 0 else None),
-                            burst_enabled=False,
-                            human_typos=bool(chat.get("human_typos", 0)),
-                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                        )
-                        if sent:
-                            await bot._save_bot_message(cid, sent[-1], txt, tid if tid > 0 else None, thread_id=tid)
-                    if not is_explicit and (txt or sent_via_tools):
-                        bot._last_proactive[cid] = time.time()
-                    nxt = compute_next_recurrence(float(item["ping_at"]), rec) if rec else None
-                    if nxt:
-                        await bot.db.reschedule_agenda(iid, nxt)
-                        await bot.db.mark_agenda_status(iid, "pending")
-                    else:
-                        await bot.db.mark_agenda_status(iid, "sent")
-                        await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-                    await bot._handle_chat_access_error(cid, str(chat.get("title") or ""), ae)
-                    await bot.db.mark_agenda_status(iid, "skipped")
-                    await bot.memory_engine.archive_slot(cid, f"agenda_{iid}")
-                except Exception as e:
-                    log.warning("agenda item %s failed: %s", iid, e)
-                    await bot.db.mark_agenda_status(iid, "failed")
+                await deliver_due_agenda_item(bot, item, now=now, hour=hour)
 
             # Phase 5: Memory- & Life-driven initiative (STRICTLY Decision-1 allow_context_ai=1 AND allow_proactive=1
             # AND NOT strict_hard_limits! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).

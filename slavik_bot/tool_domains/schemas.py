@@ -579,6 +579,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "msg_id": {"type": "integer"},
                     "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "my_trace", "artifact_history"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },

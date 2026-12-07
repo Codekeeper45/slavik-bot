@@ -4967,7 +4967,23 @@ class SlavikUserbot:
 
             cand_link_ids = extract_candidate_msg_ids(final_text, chat_id=chat_id, chat_username=chat_un)
             valid_link_ids: set[int] = set(turn_verified_ids)
+            # v11.1 P2-7: Track each cited message's true forum topic ID so cross-topic links never get current reply's thread_id
+            msg_thread_map: dict[int, int] = {}
             if cand_link_ids:
+                for _rm in recent:
+                    _rmid = int(_rm.get("msg_id") or 0)
+                    if _rmid > 0:
+                        msg_thread_map[_rmid] = int(_rm.get("thread_id") or 0)
+                if msg_id > 0:
+                    msg_thread_map[int(msg_id)] = int(thread_id or 0)
+                _missing_tids = [int(m_i) for m_i in cand_link_ids if int(m_i) not in msg_thread_map and int(m_i) > 0]
+                if _missing_tids:
+                    try:
+                        _tid_rows = await self.db.get_messages_by_ids(chat_id, _missing_tids[:40])
+                        for _mid_k, _row_v in _tid_rows.items():
+                            msg_thread_map[int(_mid_k)] = int(_row_v.get("thread_id") or 0)
+                    except Exception:
+                        pass
                 future_bad = [cid_m for cid_m in sorted(cand_link_ids) if cid_m <= 0 or (max_known_id > 0 and cid_m > max_known_id)]
                 suspect_ids = [
                     cid_m for cid_m in sorted(cand_link_ids)
@@ -4987,6 +5003,7 @@ class SlavikUserbot:
                                 if m_obj is not None and getattr(m_obj, "id", None):
                                     found_here.add(int(m_obj.id))
                                     valid_link_ids.add(int(m_obj.id))
+                                    msg_thread_map[int(m_obj.id)] = self._extract_thread_id(m_obj)
                                 else:
                                     deleted_or_missing.append(int(sid_chk))
                             # If telethon returned fewer items than requested, mark unreturned ones missing
@@ -5063,6 +5080,7 @@ class SlavikUserbot:
                     auto_collapse=True,
                     allow_tg_links=allow_links,
                     thread_id=thread_id,
+                    msg_thread_map=(msg_thread_map if cand_link_ids else None),
                     return_receipts=True,
                     valid_msg_ids=(valid_link_ids if cand_link_ids else None),
                     already_typed_ms=_already_typed_ms,

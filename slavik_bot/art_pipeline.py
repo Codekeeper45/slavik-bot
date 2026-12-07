@@ -329,8 +329,11 @@ class ArtJob:
     qa_verdict: str = ""
     error: str = ""
     delivered: bool = False
+    reply_to_msg_id: int = 0
     stage_generation_started: bool = False
     pending_clarifications: list[str] = field(default_factory=list)
+    applied_clarifications_count: int = 0
+    late_edit_applied: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -347,8 +350,11 @@ class ArtJob:
             "refs_planned": list(self.refs_planned[:10]),
             "qa_verdict": self.qa_verdict,
             "error": self.error[:200],
+            "reply_to_msg_id": int(self.reply_to_msg_id or 0),
             "stage_generation_started": bool(self.stage_generation_started),
             "pending_clarifications": list(self.pending_clarifications[-4:]),
+            "applied_clarifications_count": int(self.applied_clarifications_count or 0),
+            "late_edit_applied": bool(self.late_edit_applied),
             "created_at": self.created_at,
             "finished_at": self.finished_at,
         }
@@ -1420,7 +1426,7 @@ class ArtPipeline:
         for j in self.jobs:
             if int(j.chat_id) != int(chat_id):
                 continue
-            if j.status in ("queued", "running", "qa_repair") and (now - float(j.created_at or 0.0)) <= max_age_sec:
+            if j.status in ("queued", "running", "qa_repair", "clarification_edit") and (now - float(j.created_at or 0.0)) <= max_age_sec:
                 d = j.to_dict()
                 d["age_sec"] = max(0, int(now - float(j.created_at or now)))
                 out.append(d)
@@ -1432,14 +1438,16 @@ class ArtPipeline:
         clarification: str,
         *,
         user_id: int = 0,
+        target_job_id: str = "",
+        reply_to_msg_id: int = 0,
         max_age_sec: float = 150.0,
     ) -> Optional[dict[str, Any]]:
-        """Fold a mid-generation user clarification into the active in-flight ArtJob (#2112) to prevent double-spend.
+        """Attach a mid-generation user clarification to a specific active in-flight ArtJob (#2112).
 
-        - If the active job hasn't called `generate_image()` yet (`stage_generation_started=False`), folds the
-          clarification straight into `job.raw_request` (`folded=True`) — zero extra render, zero extra quota!
-        - If pixel rendering already started (`stage_generation_started=True`), records the note and returns
-          `folded=False` so dispatch avoids spawning a conflicting parallel duplicate mid-flight.
+        - Pre-render (`stage_generation_started=False`): folds straight into `job.raw_request` (`folded=True`).
+        - Post-render-start (`stage_generation_started=True`): queues a real follow-up `clarification_edit`
+          pass executed automatically right after the first render finishes (`queued_late_edit=True`), so
+          clarifications are NEVER accepted and silently lost!
         """
         clar = re.sub(r"\s+", " ", str(clarification or "")).strip()[:280]
         if not clar:
@@ -1448,13 +1456,20 @@ class ArtPipeline:
         cands = [
             j for j in self.jobs
             if int(j.chat_id) == int(chat_id)
-            and j.status in ("queued", "running", "qa_repair")
+            and j.status in ("queued", "running", "qa_repair", "clarification_edit")
             and (now - float(j.created_at or 0.0)) <= max_age_sec
         ]
         if not cands:
             return None
-        # Prefer the active job started by the same user, otherwise the latest in-flight job in this chat
-        job = next((j for j in reversed(cands) if user_id and int(j.user_id) == int(user_id)), cands[-1])
+        job = None
+        if target_job_id:
+            job = next((j for j in reversed(cands) if j.job_id == target_job_id), None)
+        if job is None and reply_to_msg_id:
+            job = next((j for j in reversed(cands) if int(j.reply_to_msg_id or 0) == int(reply_to_msg_id)), None)
+        if job is None and user_id:
+            job = next((j for j in reversed(cands) if int(j.user_id) == int(user_id)), None)
+        if job is None:
+            job = cands[-1]
         if clar not in job.pending_clarifications:
             job.pending_clarifications.append(clar)
         age_sec = max(0, int(now - float(job.created_at or now)))
@@ -1463,6 +1478,7 @@ class ArtPipeline:
             return {
                 "job_id": job.job_id,
                 "folded": True,
+                "queued_late_edit": False,
                 "status": job.status,
                 "age_sec": age_sec,
                 "raw_request": job.raw_request[:140],
@@ -1470,6 +1486,7 @@ class ArtPipeline:
         return {
             "job_id": job.job_id,
             "folded": False,
+            "queued_late_edit": True,
             "status": job.status,
             "age_sec": age_sec,
             "raw_request": job.raw_request[:140],
@@ -1510,6 +1527,7 @@ class ArtPipeline:
             user_name=user_name,
             raw_request=raw_request,
             refs_planned=list(refs_planned or [])[:16],
+            reply_to_msg_id=int(reply_to_msg_id or 0),
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -1909,9 +1927,39 @@ class ArtPipeline:
             _nsfw_kw = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
 
             if job.pending_clarifications:
-                prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(job.pending_clarifications[-4:])
+                _pre_clars = list(job.pending_clarifications)
+                prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars[-4:])
+                job.applied_clarifications_count = len(_pre_clars)
             job.stage_generation_started = True
             img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
+
+            # 4b. Helper to execute any LATE clarifications that arrived AFTER `generate_image()` started (#2112)
+            # so mid-render (and mid-QA) edits are genuinely applied before delivery and preserved across QA repair!
+            async def _drain_late_clarifications() -> None:
+                nonlocal img_bytes, mime, prompt, scene_prompt, plan_checklist
+                if len(job.pending_clarifications) <= job.applied_clarifications_count:
+                    return
+                _late_clars = list(job.pending_clarifications[job.applied_clarifications_count:])
+                job.applied_clarifications_count = len(job.pending_clarifications)
+                job.status = "clarification_edit"
+                _late_text = " | ".join(_late_clars[-4:])
+                job.raw_request = f"{job.raw_request}\nПозднее уточнение: {_late_text}"
+                prompt = f"{prompt}\n\nLATE USER CLARIFICATIONS (must be present): {_late_text}"
+                scene_prompt = f"{scene_prompt}\nLate clarification applied: {_late_text}"
+                plan_checklist = list(plan_checklist) + [f"Учтено позднее уточнение: {c_i[:160]}" for c_i in _late_clars[:3]]
+                _late_edit_prompt = (
+                    "EDIT MODE — Reference image #1 is the freshly rendered base image. Preserve its characters, composition, "
+                    "and details, and apply ONLY these late user clarifications cleanly:\n"
+                    f"{_late_text}\n\nOriginal scene context: {scene_prompt[:900]}"
+                )
+                try:
+                    _late_refs = [(img_bytes, mime)] + list(ref_images[:5])
+                    img_bytes, mime = await self.llm.generate_image(_late_edit_prompt, ref_images=_late_refs, model=img_model, **_nsfw_kw)
+                    job.late_edit_applied = True
+                except Exception as le_err:
+                    log.warning("Late clarification edit pass failed for job %s (keeping base render): %s", job.job_id, le_err)
+
+            await _drain_late_clarifications()
 
             # 5. Optional Visual QA + 1 auto-repair
             qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
@@ -1954,6 +2002,9 @@ class ArtPipeline:
                     except Exception as re_err:
                         log.warning("Visual QA repair failed, using original: %s", re_err)
                         job.qa_verdict = f"НАЙДЕНО, перегенерация не удалась: {hint[:300]}"
+
+            # Catch any clarification that arrived during Visual QA / repair right before final delivery
+            await _drain_late_clarifications()
 
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)

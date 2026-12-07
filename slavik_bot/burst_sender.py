@@ -461,6 +461,7 @@ def render_telegram_html(
     chat_id: Optional[int] = None,
     chat_username: str = "",
     thread_id: int = 0,
+    msg_thread_map: Optional[dict[int, int]] = None,
     auto_collapse: bool = False,
     collapse_min_chars: int = 520,
     collapse_min_lines: int = 8,
@@ -474,6 +475,14 @@ def render_telegram_html(
     raw = text or ""
     if not raw.strip():
         return raw, None
+
+    def _target_thread_id(mid: int) -> int:
+        """Resolve topic ID for a specific cited #msg_id.
+        When `msg_thread_map` is supplied, strictly use that target message's own topic ID (or 0 if unknown)
+        so cross-topic links NEVER receive the current reply's foreign `thread_id`."""
+        if msg_thread_map is not None:
+            return int(msg_thread_map.get(int(mid), 0) or 0)
+        return int(thread_id or 0)
 
     placeholders: list[tuple[str, str]] = []
 
@@ -532,7 +541,7 @@ def render_telegram_html(
             if f"#{mid}" in lbl:
                 return _stash(lbl)
             return _stash(f"{lbl} (<code>#{mid}</code>)")
-        url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=thread_id)
+        url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=_target_thread_id(mid))
         if url:
             return _stash(f'<a href="{_html.escape(url, quote=True)}">{lbl}</a>')
         return _stash(f"{lbl} (#{mid})")
@@ -582,7 +591,7 @@ def render_telegram_html(
             mid = int(m.group(1))
             if valid_msg_ids is not None and mid not in valid_msg_ids:
                 return m.group(0)
-            url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=thread_id)
+            url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=_target_thread_id(mid))
             if url:
                 return _stash(f'<a href="{_html.escape(url, quote=True)}">#{mid}</a>')
             return m.group(0)
@@ -865,6 +874,7 @@ class AntiBanSender:
         auto_collapse: bool = False,
         allow_tg_links: bool = True,
         thread_id: int = 0,
+        msg_thread_map: Optional[dict[int, int]] = None,
         return_receipts: bool = False,
         valid_msg_ids: Optional[set[int]] = None,
         already_typed_ms: int = 0,
@@ -918,6 +928,7 @@ class AntiBanSender:
                         chat_id=chat_id,
                         chat_username=chat_username,
                         thread_id=int(thread_id or 0),
+                        msg_thread_map=msg_thread_map,
                         auto_collapse=auto_collapse,
                         allow_tg_links=allow_tg_links,
                         valid_msg_ids=valid_msg_ids,
@@ -928,6 +939,7 @@ class AntiBanSender:
                             chat_id=chat_id,
                             chat_username=chat_username,
                             thread_id=int(thread_id or 0),
+                            msg_thread_map=msg_thread_map,
                             auto_collapse=auto_collapse,
                             allow_tg_links=allow_tg_links,
                             valid_msg_ids=valid_msg_ids,

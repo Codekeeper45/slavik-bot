@@ -151,7 +151,8 @@ async def test_w1_ant_search_and_digest_topic_sender_isolation(tmp_path: Path):
         out_dig = await ex.execute("get_chat_digest", {"period": "today"})
         assert "#200" in out_dig
         assert "#202" not in out_dig  # topic #20 excluded from topic #10 digest!
-        assert "уникальных сообщ." in out_dig.lower()
+        assert "извлечено уникальных=" in out_dig.lower()
+        assert "реально обработано=" in out_dig.lower()
     finally:
         await db.close()
 
@@ -316,13 +317,14 @@ async def test_w2_three_stage_association_usage_only_cools_actually_used(tmp_pat
         assert f"mem:{id1}" in res.surfaced_keys
         assert f"mem:{id2}" in res.surfaced_keys
 
-        # Slavik opened item 2 via memory_open, ONLY actually mentioned item 1 (сухпаёк) in his delivered reply!
+        # Slavik opened item 2 via memory_open, ONLY actually mentioned item 1 (армейский сухпаёк -> likely_used) in his delivered reply!
         outcome = assoc.mark_used(
             cid, res,
-            delivered_text="Опять этот сухпаёк вспоминаете, хватит уже",
+            delivered_text="Опять этот армейский сухпаёк вспоминаете, хватит уже",
             opened_refs=[f"M-{id2}"],
         )
         assert f"mem:{id1}" in outcome["actually_used"]
+        assert f"mem:{id1}" in outcome["likely_used"]
         assert f"mem:{id2}" in outcome["opened"]
         assert f"mem:{id2}" not in outcome["actually_used"]
 
@@ -522,9 +524,10 @@ async def test_w2_proactive_scheduler_three_codex_scenarios(tmp_path: Path):
         sched = await run_proactive_sweep_once(fake_bot, now=now, bypass_time_gates=True, allow_daily_spark=False)
         sched_cids = {s["chat_id"] for s in sched}
         assert cid_a in sched_cids and cid_b in sched_cids and cid_c not in sched_cids
-        # Verify unresolved_note on A was cleared after scheduling
+        # v11.1 P1-3: unresolved_note MUST stay OPEN at scheduling time (closed ONLY after confirmed delivery!)
         rem_unres = await mem.list_unresolved_relationship_notes(cid_a)
-        assert rem_unres == []
+        assert len(rem_unres) == 1
+        assert any(int(s.get("source_event_id") or 0) == int(rem_unres[0]["id"]) for s in sched if s["chat_id"] == cid_a)
     finally:
         await db.close()
 
@@ -648,15 +651,15 @@ async def test_w3_multi_person_portrait_qa_completeness_and_inflight_art_folding
         assert "солнцезащитные очки" in job.raw_request
         assert quota_calls == 0
 
-        # Once rendering started (`stage_generation_started=True`) -> blocks parallel duplicate clarification, 0 extra quota!
+        # Once rendering started (`stage_generation_started=True`) -> queues automatic post-render clarification edit, 0 extra quota!
         job.stage_generation_started = True
         res_wait = await ex.execute("generate_art", {"prompt": "И поменяй фон на тёмный"})
-        assert "не запускаю" in res_wait.lower() or "финальной стадии" in res_wait.lower()
+        assert "автоматическую доправку" in res_wait.lower()
         assert quota_calls == 0
 
         # A distinct brand-new scene (no overlap, not an edit/clarification) MUST NOT be swallowed as a clarification!
         res_new = await ex.execute("generate_art", {"prompt": "Нарисуй пингвина на Луне в скафандре"})
         assert "вшито" not in res_new.lower()
-        assert "финальной стадии" not in res_new.lower()
+        assert "автоматическую доправку" not in res_new.lower()
     finally:
         await db.close()

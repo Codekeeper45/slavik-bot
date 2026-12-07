@@ -65,7 +65,7 @@ async def run_chat_digest(
             )
             return f"За период «{label}»{scope_s} в локальном кэше (до 250 последних) и Telegram сообщений не найдено."
 
-    formatted: list[str] = []
+    formatted_items: list[tuple[dict[str, Any], str]] = []
     for r in rows:
         tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
         who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
@@ -78,39 +78,61 @@ async def run_chat_digest(
         else:
             m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
         if txt or m_tag:
-            formatted.append(f"[#{r['msg_id']} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip())
+            formatted_items.append((r, f"[#{r['msg_id']} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip()))
 
-    if not formatted:
+    if not formatted_items:
         return f"За период «{label}» нет текстовых сообщений."
 
+    formatted = [ln for _, ln in formatted_items]
     joined_all = "\n".join(formatted)
-    first_tm = rows[0].get("date_local") or datetime.fromtimestamp(float(rows[0].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
-    last_tm = rows[-1].get("date_local") or datetime.fromtimestamp(float(rows[-1].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+
+    def _row_tm(row_d: dict[str, Any]) -> str:
+        return str(row_d.get("date_local") or datetime.fromtimestamp(float(row_d.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M"))
+
+    fetched_unique_rows: list[dict[str, Any]] = []
+    _seen_fetch: set[int] = set()
+    for r in rows:
+        rmid = int(r.get("msg_id") or 0)
+        if rmid > 0 and rmid not in _seen_fetch:
+            _seen_fetch.add(rmid)
+            fetched_unique_rows.append(r)
+    fetched_n = len(fetched_unique_rows) or len(rows)
+    first_tm = _row_tm(rows[0])
+    last_tm = _row_tm(rows[-1])
     cov_src = "локальный кэш (до 250 последних)" if used_local_fallback else "Telegram + локальный архив"
-    cov_line = (
-        f"[Охват: источник={cov_src}; уникальных сообщ.={len(rows)}; период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']})"
-        + (f"; разделы={','.join(topic_title_map.get(t, f'#{t}') for t in sorted(eff_tids))}" if eff_tids else "; область=весь чат")
-        + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if len(rows) >= int(limit or 120) else "")
-        + "]"
+    scope_desc = (
+        f"разделы={','.join(topic_title_map.get(t, f'#{t}') for t in sorted(eff_tids))}"
+        if eff_tids
+        else "область=весь чат"
     )
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
+        cov_line = (
+            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={fetched_n} (100%); "
+            f"период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']}); {scope_desc}"
+            + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if fetched_n >= int(limit or 120) else "")
+            + "]"
+        )
         return f"Реальная история чата ({label}, всего {len(formatted)} сообщ.):\n{cov_line}\n" + joined_all
 
-    chunks: list[str] = []
+    chunk_entries: list[tuple[list[dict[str, Any]], str]] = []
+    cur_rows: list[dict[str, Any]] = []
     cur_buf: list[str] = []
     cur_len = 0
     chunk_char_cap = 8000 if focus.strip() else 16000
-    for line in formatted:
+    for row_item, line in formatted_items:
         if cur_len + len(line) > chunk_char_cap and cur_buf:
-            chunks.append("\n".join(cur_buf))
+            chunk_entries.append((cur_rows, "\n".join(cur_buf)))
+            cur_rows = []
             cur_buf = []
             cur_len = 0
+        cur_rows.append(row_item)
         cur_buf.append(line)
         cur_len += len(line) + 1
     if cur_buf:
-        chunks.append("\n".join(cur_buf))
+        chunk_entries.append((cur_rows, "\n".join(cur_buf)))
 
-    use_chunks = chunks[:6]
+    chunks = [txt for _, txt in chunk_entries]
+    use_entries = chunk_entries[:6]
     scout_note = ""
     if focus.strip() and len(chunks) > 3:
         try:
@@ -119,10 +141,22 @@ async def run_chat_digest(
             )
             picked = [idx for idx, prob in scored if prob >= 0.25][:5] or [idx for idx, _ in scored[:3]]
             picked.sort()
-            use_chunks = [chunks[i] for i in picked]
-            scout_note = f" (отбор по фокусу «{focus.strip()}» через {smeta['model']}: {len(use_chunks)}/{len(chunks)} кусков)"
+            use_entries = [chunk_entries[i] for i in picked]
+            scout_note = f" (отбор по фокусу «{focus.strip()}» через {smeta['model']}: {len(use_entries)}/{len(chunks)} кусков)"
         except Exception as e:
             log.warning("Digest focus scout fallback: %s", e)
+
+    use_chunks = [txt for _, txt in use_entries]
+    processed_rows: list[dict[str, Any]] = []
+    processed_ids: set[int] = set()
+    for cr, _ in use_entries:
+        for r in cr:
+            rmid = int(r.get("msg_id") or 0)
+            if rmid > 0 and rmid not in processed_ids:
+                processed_ids.add(rmid)
+                processed_rows.append(r)
+    uncovered_rows = [r for r in fetched_unique_rows if int(r.get("msg_id") or 0) not in processed_ids]
+    processed_n = len(processed_ids)
 
     aux_mdl = executor.ctx.chat.get("aux_model_override") or await executor.ctx.db.get_setting(
         "aux_model", executor.ctx.settings.default_aux_model
@@ -168,10 +202,36 @@ async def run_chat_digest(
         return f"--- Часть {idx_c}/{n_ch} (фрагмент) ---\n" + snippet
 
     partials = list(await asyncio.gather(*(_summarize_chunk(i, ch) for i, ch in enumerate(use_chunks, 1))))
+
+    if uncovered_rows:
+        proc_first = processed_rows[0] if processed_rows else rows[0]
+        proc_last = processed_rows[-1] if processed_rows else rows[-1]
+        first_uncov = uncovered_rows[0]
+        last_uncov = uncovered_rows[-1]
+        cont_after = max(0, int(first_uncov["msg_id"]) - 1)
+        cov_line = (
+            f"[Охват: ЧАСТИЧНЫЙ — источник={cov_src}; извлечено уникальных={fetched_n} (#{rows[0]['msg_id']}..#{rows[-1]['msg_id']}); "
+            f"реально обработано суммаризатором={processed_n} ({_row_tm(proc_first)} #{proc_first['msg_id']} … {_row_tm(proc_last)} #{proc_last['msg_id']}); "
+            f"НЕ вошло в сводку={len(uncovered_rows)} сообщ. (#{first_uncov['msg_id']}..#{last_uncov['msg_id']}); {scope_desc}; "
+            f"продолжить с первой необработанной части: chat_read_history(mode='range', after_id={cont_after}) — начинается с #{first_uncov['msg_id']} ({_row_tm(first_uncov)})]"
+        )
+        title_line = (
+            f"Частичная сводка реальной истории чата за «{label}» "
+            f"(обработано {processed_n} из {fetched_n} извлечённых сообщ.){scout_note}"
+        )
+    else:
+        cov_line = (
+            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={processed_n} (100% извлечённого среза); "
+            f"период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']}); {scope_desc}"
+            + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if fetched_n >= int(limit or 120) else "")
+            + "]"
+        )
+        title_line = f"Сводка реальной истории чата за «{label}»{scout_note}"
+
     return (
-        f"Полная сводка реальной истории чата за «{label}»{scout_note}\n{cov_line}\n\n"
+        f"{title_line}\n{cov_line}\n\n"
         + "\n\n".join(partials)
-        + _cited_authors_footer("\n".join(partials), rows)
+        + _cited_authors_footer("\n".join(partials), processed_rows or rows)
     )
 
 
