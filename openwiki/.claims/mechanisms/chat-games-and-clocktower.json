@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:1a8b850beaccd998475a2bf19ac91c8b21c606be444b107cb5f1ef7ffcc0f029",
+  "pageVersion": "sha256:fe7a97793467af43858d854fb3f30b269d8a21e15f7fa7425f7c46ab85fadcf4",
   "claims": [
     {
       "id": "claim_958d2dde29c34c008250d51ea63f4b35",
@@ -8,49 +8,71 @@
       "evidence": [
         {
           "resource": "repo://slavik_bot/clocktower/roles_snv.py",
-          "version": "repo-file-v1:sha256:b0f483f156c574a805839c8b30559fbcf243fce777acf624aef0403de195839a"
+          "version": "repo-file-v1:sha256:cc67b04b0df4d738fe0e80877f0bf1811ec059c422339e7187629964d5ec7641"
         }
       ]
     },
     {
       "id": "claim_a7b8c0e91eea465e8213324b63197baf",
-      "statement": "grimoire.py, night_order.py, and day_voting.py implement full deterministic Sects & Violets rules including No Dashii dead-Townsfolk neighbor poison retention, Vortox forced falsification even when drunk/poisoned, Mathematician malfunction tracking, Fang Gu jump, Evil Twin lock, hybrid Telegram Poll + text voting with Ghost Vote Tokens, Thief -1, Beggar, Judge, whispers, and 180s default AFK night timeouts.",
+      "statement": "grimoire.py, night_order.py, and day_voting.py implement full deterministic Sects & Violets rules including No Dashii dead-Townsfolk neighbor poison retention, Vortox forced falsification even when drunk/poisoned, Mathematician malfunction tracking, Fang Gu jump, Evil Twin lock, public Witch-curse death announcements on nomination, deterministic Night DM rule_reject for invalid targets, hybrid Telegram Poll + text voting with Ghost Vote Tokens, Thief -1, Beggar, Judge, whispers, and 180s default AFK night timeouts.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/clocktower/day_voting.py",
-          "version": "repo-file-v1:sha256:75c4be3750dda5a050ea54bff607076f9121591810800756389c515334bb130f"
+          "resource": "repo://slavik_bot/clocktower/day_voting.py#L157-L214",
+          "version": "repo-lines-v1:sha256:84e358c9ab65e920c63d7630e661aac92a6c48aca8d8fefe50022c5427484427:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJkNDFhMTVkMTU1ZTFiNDIzYWViOTA3MjRkMTEzNzQ1MWI1MDQ4NmM0NTM2YjhjYTVjNTRhYTBiMDlhZTQzNDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM1NzY3NjlkM2UwYmQ2MjExZWYzZTQwM2M0YzI0YTk0YzI2NmVjNGQxZTVjODI4M2E2MGY2ZGIyOTgyOGFlODQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVlZWU0ZTczZGRiYTllZjI5Mzg1MDA0NzliNTlhNThmOTE3NWExNmEwMTY5ZTJlYTUwNzI5NDFkNDMwY2NlOWEifQ"
         },
         {
           "resource": "repo://slavik_bot/clocktower/grimoire.py",
-          "version": "repo-file-v1:sha256:ad8ae7b96793d1995cc889b3ca3bf2fb0564034e89e995416f36c9a6dcaf015a"
+          "version": "repo-file-v1:sha256:9492904fe1a4fb4bc6d7daa122bb4a2b3e7951aba4f3d68637b18f1af56222a2"
         },
         {
-          "resource": "repo://slavik_bot/clocktower/night_order.py",
-          "version": "repo-file-v1:sha256:8cd552a734ca8d5eb2f0da7a1a78f483c138c26a13b28baa45d464a09cff262f"
+          "resource": "repo://slavik_bot/clocktower/night_order.py#L770-L1030",
+          "version": "repo-lines-v1:sha256:a74e5425c7d0d199f1e2350103ddde16e1e32d8b1b7c5dcd448679e8bd9dd752:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJjNWIxMjRmNzY2ZDVkYTA0ODU1NzdlZjI3MGJmMjVkMmViMzY4MDFiY2E0YTk0MmFiOTJiMzY5YmM3OWNhMjE5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NTQ1OTI0ZDg2NmIzODRmYzllMGNkMWJiNWJlNGIwOWJhYmM0NzU3YWE2ODRkNWVkMDVjYjMxMzEwNGUzMGUyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0NjIyMDZiYjk4MTZlY2I5NjFkZTQzMTZiOWQwNGIwZmJkNGJlOWU2ODY0ODc1Y2RkZjRjNDI5ZTdjYmUzOTkxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MSwiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5NjQ5YzQ1ODg1ODVmN2I5YjdiNGVkMWRiODg5MzZhOWQyOTI2YzNiOTczNWExYzg0ZTc1NjE5MjFhOWRkYWU3In0"
         }
       ]
     },
     {
       "id": "claim_04d2c6ae06924fe4995cf7f392b1eb6f",
-      "statement": "ChatGameManager and tg_bridge.py provide Host Runtime v2 for all 6 modes (clocktower, spy, danetki, quiz, crop_guess, custom_show) with anti-spoiler public context, scoped private Storyteller DM dossiers, live non-anonymous poll vote synchronization, and Pillow Town Square / Grimoire reveal renders.",
+      "statement": "ChatGameManager, commands.py, and tg_bridge.py provide Host Runtime v2 for all 6 modes (clocktower, spy, danetki, quiz, crop_guess, custom_show) with strict forum thread_id isolation, per-chat crop_guess vault isolation, custom_show deal_cards/aliases, anti-spoiler public context, scoped private Storyteller DM dossiers, live non-anonymous poll vote synchronization, and Pillow Town Square / Grimoire reveal renders.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/clocktower/board_render.py",
-          "version": "repo-file-v1:sha256:f46c1739355c66a20a56fd11fda743ccb37473ccdd4481e1daf600e12c8f2404"
+          "version": "repo-file-v1:sha256:c76f7362a5ffae2861898edcb4f1bb76522066d11967e071e51c715f180104d5"
         },
         {
           "resource": "repo://slavik_bot/clocktower/tg_bridge.py",
-          "version": "repo-file-v1:sha256:b3be80662abc2e9ccd447a7f921d70d5fe9e94468568214267666b1c54d3c5ac"
+          "version": "repo-file-v1:sha256:e8a797a4c4d7a5377b1118daef213417c426bc415940a8110753982ac2f69680"
+        },
+        {
+          "resource": "repo://slavik_bot/commands.py#L1680-L1875",
+          "version": "repo-lines-v1:sha256:41a6893ecb92475e1b27d1c2693d84379c393f271c365b9d71dbf50617fec693:eyJzZWxlY3RlZExpbmVDb3VudCI6MTk2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxNGJmM2E2NWFlMmI1YTNjNGU2MTQxZDBiZjkyYzYyNDE2MzlkYjlhNDExYjA4ZDk1ODgwNjE2YTk3NzI5NjMxIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI5MzRhZGU0OWMxZGYwOWNhMWViYWU1YzJhYmQ1NzFkYjdhMjgwNzVhOGJmNmQ5YzM0YTkzZmFhZjFkNjU2ZTg2IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIxNzYzOWE5Yzg2ZjhlYWY1YmYyM2QxODdlMDU0Mjk2NTM1YmY2ZGQ1NzI1MWY2ZTZjY2M5ZDRjNzcyZjkxMWU5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIwNTUzNDUxZTg2OGU0ZDI3NWU3MDI1MjkwNjk5Nzg2NmQyMWQ0YTc5ZTE5OGRlMzdiNjU1Y2U3OGI4MzAxNzkyIn0"
         },
         {
           "resource": "repo://slavik_bot/games.py",
-          "version": "repo-file-v1:sha256:85b5bf120c74e799419f2e28aeffe9086203a28ff2065f4ae7427bd3a1c9909a"
+          "version": "repo-file-v1:sha256:a18fd843b477a2c4748212625692bac1f4b864eef98c2ee850430dbe0c9cbcd2"
+        }
+      ]
+    },
+    {
+      "id": "claim_0c00b1e700a0433785607ad55ecdc2e3",
+      "statement": "Admin Panel exposes /api/v2/games/* live Grimoire/PNG/timeout/stop/leaderboard controls and an authenticated /api/v2/games/sim/* multi-player test harness restricted to virtual UIDs 999000000..999000999, while dispatch.py game_action resolves Russian declension player names against active game players.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/panel/routers/games.py",
+          "version": "repo-file-v1:sha256:3f6af767e87ee49a8008530e91f660cc91cc210665ee12c09b3ba06ccff99396"
+        },
+        {
+          "resource": "repo://slavik_bot/panel/routers/games_sim.py",
+          "version": "repo-file-v1:sha256:30d9c917da3f7740f3b684ef9a91743050ee79bd340bb6fef352e63cc11327e0"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/dispatch.py#L1700-L1765",
+          "version": "repo-lines-v1:sha256:2e873f62579e707742ab826abb376e1d66a533df43581c8510e81fba7fbb866c:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVjN2Y4MWVmYmNkM2FhN2NjYWNmMTJhZGY2NDZhY2U4MzBmZTU4YmJjYzQ5MTc3ZmFlMjc5MzdiNDMwMjAwNGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxNTdkNjNlMmJiNjNhNTQxYTZiMDQ1ZGQ0NWM2MGE5NDczYjAzZmM0M2FhZDRkODU4N2E2OTRlZGE2OGFmM2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVkYmRhZTBiODA1ZTM5NWViZjQ3YWNiNzkzMDNjZWVjYTY4M2Q3YWU4ZGE2ZGZhYWNmYzg5OTYwZTY1YzhlMTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZkYzRiNDk4MDY0ZWQ3YzhjNzIxODM5ZGI2MjU1MzhiOTlhZjZlZmU3N2MxMWJmOWUzZmQ3NTA5MWFhZGYyMmYifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T18:56:04.367Z"
+    "at": "2026-12-07T04:04:00.416Z"
   }
 }

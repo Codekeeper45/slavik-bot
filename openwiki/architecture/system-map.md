@@ -1,14 +1,14 @@
 ---
 type: "Справочник"
 title: "Глобальная архитектура и карта подсистем Slavik Bot"
-description: "Уровень 2: общая карта 9 подсистем Slavik Bot v10.3 внутри единого процесса Python, 52 агентных инструмента, StreamMoments, history_sync, TurnAlbum, связи, хранилища и последствия изменений."
+description: "Уровень 2: общая карта 9 подсистем Slavik Bot v10.9 внутри единого процесса Python, 52 агентных инструмента, 6 чат-игр с «Башней», 8 модульных роутеров /api/v2, связи, хранилища и последствия изменений."
 tags:
   - architecture
   - system-map
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T18:56:04.367Z
+    at: 2026-12-07T04:04:00.416Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -38,7 +38,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
+generated: { by: "antigravity", at: "2026-12-07T04:04:00.416Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -124,7 +124,7 @@ flowchart TB
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы персонажей, генерирует арты (до 6 за ход с Visual QA) и склеивает арты + веб-картинки хода в единый Telegram-альбом (`TurnAlbum`), а `MediaEgressGate` проверяет исходящие медиа (включая `send_album` песочницы). | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели-генератора (без локальных NSFW-цензоров); см. [Визуальный контур](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход токенов и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` по просьбе админов и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот либо заблокирует чат, либо откроет неограниченный расход API; см. [Квоты, тарифные планы, управление активностью и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Shadow Bench (229) и ИИ-Экзаменатор** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, честный 5-столповый скоринг, гоняет 20/20 детерминированных экзаменов и 229-кейсовый изолированный Shadow Bench со 100% покрытием всех 52 тулов. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
-| 9 | **Веб-панель управления** | `web_panel.py`, `panel/*`, `web_ui.html`, `static/panel/*` (вкл. `views/telemetry_charts.js`, `views/telemetry_exams.js`, `views/telemetry_reviewer.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, автобэкап при сбросе контекста, синхронизация истории, инспектор Памяти 3.0 и дашборд телеметрии/экзаменов. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient` и `MemoryEngine` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
+| 9 | **Веб-панель управления** | `web_panel.py`, `panel/*` (8 роутеров, включая `games.py` и `games_sim.py`), `web_ui.html`, `static/panel/*` (`base.css`, `panel.css`, `views/games.js`, `views/telemetry_*.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, консоль «Игры и Башня» с живым Гримуаром, инспектор Памяти 3.0, Runtime/SQLite Health и дашборд телеметрии/экзаменов. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient` и `MemoryEngine` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
 
 ---
 
@@ -163,7 +163,7 @@ sequenceDiagram
 - `MediaEgressGate`, `ContextEnrichmentEngine`, `ChatGameManager`, `SkillsForge`, `SlavikStickerPackManager`, `StreamMoments`, `DiagnosticsMonitor`, `QuotaManager` и `AntiBanSender` связываются с `ArtPipeline`, `CommandHandler`, `SandboxManager`, `LivingEngine` и прокидываются в `ToolContext` каждого хода.
 - При завершении работы `SlavikUserbot.stop()` корректно отменяет фоновые задачи `stream_moments`, арт-пайплайна и песочницы.
 
-При создании веб-приложения `create_app()` (`slavik_bot/web_panel.py`) эти же живые инстансы передаются в `PanelContext` (`slavik_bot/panel/deps.py`) и монтируются на `/api/v2/*` через `register_panel_v2()` (`slavik_bot/panel/__init__.py`) — шесть роутеров (`recall`, `participants`, `world`, `graph`, `engine`, `telemetry`).
+При создании веб-приложения `create_app()` (`slavik_bot/web_panel.py`) эти же живые инстансы передаются в `PanelContext` (`slavik_bot/panel/deps.py`) и монтируются на `/api/v2/*` через `register_panel_v2()` (`slavik_bot/panel/__init__.py`) — восемь модульных роутеров (`recall`, `participants`, `world`, `graph`, `engine`, `telemetry`, `games`, `games_sim`).
 
 ---
 
@@ -171,8 +171,8 @@ sequenceDiagram
 
 ### Подтверждённые архитектурные решения (обоснованы кодом и `PRODUCT.md`)
 1. **Единый процесс + локальный SQLite (`data/slavik.db`):** в `main.py` и `db.py` бот, панель, полнотекстовый поиск FTS5, векторный индекс, индекс `StreamMoments` и вся телеметрия работают на одном локальном файле SQLite без Redis, Postgres и внешних очередей. Запись сериализуется через `asyncio.Lock` (`_write_lock`, `_vec_lock`).
-2. **Zero-bundler фронтенд для ARM64 (`Kubik`):** согласно `PRODUCT.md`, веб-панель состоит из одного HTML (`web_ui.html`) и нативных ES-модулей в `slavik_bot/static/panel/`, чтобы не требовать Node/Webpack-сборки на сервере.
-3. **Fail-closed защита веб-панели:** в `web_panel.py` пустой `WEB_PANEL_TOKEN` полностью блокирует API (`401`), а браузерная сессия хранит серверный отзываемый токен вместо сырого мастер-ключа, плюс `verify_same_origin()` в `panel/deps.py` и `require_auth` защищает все мутирующие cookie-запросы (`/api/*`, `/api/v2/*`, `/api/login`, `/api/logout`) от CSRF.
+2. **Zero-bundler фронтенд для ARM64 (`Kubik`):** согласно `PRODUCT.md`, веб-панель состоит из `web_ui.html`, вынесенного дизайн-слоя `slavik_bot/static/panel/base.css` + `panel.css` и нативных ES-модулей в `slavik_bot/static/panel/`, чтобы не требовать Node/Webpack-сборки на сервере.
+3. **Fail-closed защита веб-панели:** в `web_panel.py` пустой `WEB_PANEL_TOKEN` полностью блокирует API (`401`), браузерная сессия хранит серверный отзываемый токен вместо сырого мастер-ключа, `security_headers` выставляет `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` и `Cache-Control: no-store`, а `verify_same_origin()` в `panel/deps.py` fail-closed отклоняет мутирующие cookie-запросы без валидного `Origin`/`Referer` (`/api/*`, `/api/v2/*`, `/api/login`, `/api/logout`).
 4. **Независимая живучесть при остановке:** блок `finally` в `main.py` последовательно останавливает `maintenance_loop`, `bot.stop()` (с отменой задач `StreamMoments`), `llm.close()` и `db.close()`, перехватывая ошибки каждого шага отдельно.
 5. **Очистка и авто-снапшоты по расписанию:** `maintenance_loop` в `slavik_bot/main.py` снимает глобальный начальный снапшот индекса (`chat_id=None`) при старте или смене `bot_version`, каждые 15 минут запускает сжатие истории активных чатов, а каждый час записывает глобальный снапшот в `benchmark_snapshots` и вызывает `db.prune_old_records()`.
 6. **Конституция разработки (`AGENTS.md`):** в корневом `AGENTS.md` закреплены 10 статей Конституции Славика (включая Ст. 6 о передаче фильтрации генерации фото самой модели, Ст. 7 об ИИ-осознанности параметров, Ст. 8–10 о реальных контрактах тестов, безопасности промптов и чистой диагностике) и 6 правил операционного регламента.
