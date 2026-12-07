@@ -335,20 +335,29 @@ _MD_HR_RE = re.compile(r"^\s*([-\*_])\1{2,}\s*$")
 _MD_BULLET_RE = re.compile(r"^(\s*)[\*\-]\s+(.+)$")
 
 
-def build_tg_msg_url(chat_id: Optional[int], msg_id: int, chat_username: str = "") -> str:
-    """Build a native clickable Telegram message deep-link for public (@username) or private supergroups (-100...)."""
+def build_tg_msg_url(chat_id: Optional[int], msg_id: int, chat_username: str = "", thread_id: int = 0) -> str:
+    """Build a native clickable Telegram message deep-link for public (@username) or private supergroups (-100...),
+    including forum topic path segment when `thread_id > 0` so links open directly inside the right topic."""
     try:
         mid = int(msg_id)
     except (TypeError, ValueError):
         return ""
     if mid <= 0:
         return ""
+    try:
+        tid = int(thread_id or 0)
+    except (TypeError, ValueError):
+        tid = 0
     uname = (chat_username or "").strip().lstrip("@")
     if uname and re.match(r"^[A-Za-z0-9_]{4,64}$", uname):
+        if tid > 0 and tid != mid:
+            return f"https://t.me/{uname}/{tid}/{mid}"
         return f"https://t.me/{uname}/{mid}"
     if chat_id is not None:
         s = str(int(chat_id))
         if s.startswith("-100") and len(s) > 4:
+            if tid > 0 and tid != mid:
+                return f"https://t.me/c/{s[4:]}/{tid}/{mid}"
             return f"https://t.me/c/{s[4:]}/{mid}"
     return ""
 
@@ -451,6 +460,7 @@ def render_telegram_html(
     *,
     chat_id: Optional[int] = None,
     chat_username: str = "",
+    thread_id: int = 0,
     auto_collapse: bool = False,
     collapse_min_chars: int = 520,
     collapse_min_lines: int = 8,
@@ -522,7 +532,7 @@ def render_telegram_html(
             if f"#{mid}" in lbl:
                 return _stash(lbl)
             return _stash(f"{lbl} (<code>#{mid}</code>)")
-        url = build_tg_msg_url(chat_id, mid, chat_username)
+        url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=thread_id)
         if url:
             return _stash(f'<a href="{_html.escape(url, quote=True)}">{lbl}</a>')
         return _stash(f"{lbl} (#{mid})")
@@ -572,7 +582,7 @@ def render_telegram_html(
             mid = int(m.group(1))
             if valid_msg_ids is not None and mid not in valid_msg_ids:
                 return m.group(0)
-            url = build_tg_msg_url(chat_id, mid, chat_username)
+            url = build_tg_msg_url(chat_id, mid, chat_username, thread_id=thread_id)
             if url:
                 return _stash(f'<a href="{_html.escape(url, quote=True)}">#{mid}</a>')
             return m.group(0)
@@ -907,6 +917,7 @@ class AntiBanSender:
                         chunk,
                         chat_id=chat_id,
                         chat_username=chat_username,
+                        thread_id=int(thread_id or 0),
                         auto_collapse=auto_collapse,
                         allow_tg_links=allow_tg_links,
                         valid_msg_ids=valid_msg_ids,
@@ -916,6 +927,7 @@ class AntiBanSender:
                             pre_typo_chunk,
                             chat_id=chat_id,
                             chat_username=chat_username,
+                            thread_id=int(thread_id or 0),
                             auto_collapse=auto_collapse,
                             allow_tg_links=allow_tg_links,
                             valid_msg_ids=valid_msg_ids,

@@ -444,9 +444,15 @@ class TosterArchive:
                         "text": str(p["text"])[:650],
                     }
                     if bl is not None:
+                        src_b = str(bl["source"] or "")
                         item["line"] = f"{bl['speaker'] or 'Неизвестно'}: {str(bl['text'])[:240]}"
-                        if bl["source"] == "host_no_bubble":
-                            item["line_note"] = "без облака: приписано ведущему"
+                        if src_b == "host_no_bubble":
+                            item["attribution_basis"] = "host_no_bubble"
+                            item["attribution_confidence"] = "inferred"
+                            item["line_note"] = "без облака: приписано ведущему (проверяй контекст)"
+                        else:
+                            item["attribution_basis"] = src_b or "speech_bubble"
+                            item["attribution_confidence"] = "observed"
                     out.append(item)
                 res["results"] = out
                 if not out:
@@ -500,7 +506,8 @@ class TosterArchive:
             ).fetchall()
             lines, used = [], 0
             for r in rows:
-                ln = f"[{_clock(r['start'])}] {r['speaker'] or 'Неизвестно'}: {r['text']}"
+                src_tag = " [без облака→ведущий]" if str(r["source"] or "") == "host_no_bubble" else ""
+                ln = f"[{_clock(r['start'])}] {r['speaker'] or 'Неизвестно'}{src_tag}: {r['text']}"
                 if used + len(ln) > 3800:
                     lines.append("… (дальше: read с t=" + _clock(r["start"]) + ")")
                     break

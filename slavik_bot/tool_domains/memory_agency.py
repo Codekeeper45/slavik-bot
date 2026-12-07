@@ -41,28 +41,267 @@ async def handle_memory_tool(
         lane = str(args.get("lane") or args.get("kind") or "all").strip().lower()
         mode_ov = str(args.get("mode") or "").strip().lower() or None
         if lane == "my_trace":
-            traces = await c.db.list_turn_traces(limit=15, chat_id=c.chat_id)
-            lines_t: list[str] = []
-            for tr in traces:
+            traces = await c.db.list_turn_traces(limit=120, chat_id=c.chat_id)
+            q_toks = [t.lower() for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{3,}", q_m)][:8]
+            mid_q_m = re.search(r"#?(\d{2,10})", q_m)
+            mid_q = int(mid_q_m.group(1)) if mid_q_m else 0
+
+            # Resolve optional participant mentioned in query for targeted matching
+            q_uid = 0
+            if q_m and hasattr(executor, "_resolve_user"):
+                for tk in q_toks[:4]:
+                    try:
+                        ru, _, _ = await executor._resolve_user(tk)
+                        if ru:
+                            q_uid = int(ru)
+                            break
+                    except Exception:
+                        pass
+
+            # Batch-fetch immediate human follow-up replies to Slavik's delivered msg_ids!
+            all_sent_mids: list[int] = []
+            for tr in traces[:80]:
+                for smid in (tr.get("sent_msg_ids") or []):
+                    try:
+                        mi = int(smid)
+                        if mi > 0:
+                            all_sent_mids.append(mi)
+                    except Exception:
+                        pass
+            followups_by_parent: dict[int, list[dict[str, Any]]] = {}
+            if all_sent_mids and getattr(c.db, "ro_conn", None) is not None:
+                try:
+                    uniq_mids = list(dict.fromkeys(all_sent_mids))[:150]
+                    ph = ",".join("?" for _ in uniq_mids)
+                    cur_fu = await c.db.ro_conn.execute(
+                        f"""SELECT msg_id, reply_to_msg_id, sender_name, text, ts
+                            FROM messages WHERE chat_id=? AND is_bot=0 AND reply_to_msg_id IN ({ph})
+                            ORDER BY msg_id ASC LIMIT 80""",
+                        [int(c.chat_id), *uniq_mids],
+                    )
+                    for fr in await cur_fu.fetchall():
+                        p_id = int(fr["reply_to_msg_id"] or 0)
+                        followups_by_parent.setdefault(p_id, []).append({
+                            "msg_id": int(fr["msg_id"]),
+                            "sender": str(fr["sender_name"] or ""),
+                            "text": str(fr["text"] or "")[:180],
+                        })
+                except Exception:
+                    pass
+
+            scored_traces: list[tuple[float, dict[str, Any]]] = []
+            for idx_tr, tr in enumerate(traces):
                 t_steps = [s for s in (tr.get("steps") or []) if s.get("tool") not in ("final_answer", "")]
-                if not t_steps:
+                final_txt = str(tr.get("final_text") or "").strip()
+                trig_txt = str(tr.get("trigger_text") or "").strip()
+                sent_ids = [int(x) for x in (tr.get("sent_msg_ids") or []) if str(x).isdigit()]
+                if not t_steps and not final_txt and not sent_ids:
                     continue
-                dt_s = datetime.fromtimestamp(float(tr.get("ts") or 0), TZ_LOCAL).strftime("%H:%M")
+                fu_list: list[dict[str, Any]] = []
+                for smid in sent_ids:
+                    fu_list.extend(followups_by_parent.get(smid, []))
+                step_blob = " ".join(f"{s.get('tool','')} {s.get('args','')} {s.get('out','')}" for s in t_steps[:6])
+                fu_blob = " ".join(f"{f['sender']} {f['text']}" for f in fu_list[:3])
+                hay = f"{trig_txt} {final_txt} {step_blob} {fu_blob}".lower()
+
+                score = 0.0
+                if mid_q > 0 and (int(tr.get("trigger_msg_id") or 0) == mid_q or mid_q in sent_ids):
+                    score += 10.0
+                if q_uid > 0 and int(tr.get("user_id") or 0) == q_uid:
+                    score += 2.5
+                if q_toks:
+                    hits_k = sum(1 for tk in q_toks if tk in hay)
+                    if hits_k == 0 and score == 0.0:
+                        continue
+                    score += hits_k * 2.0 + (0.5 if hits_k == len(q_toks) else 0.0)
+                else:
+                    score = 1.0 - idx_tr * 0.005
+                scored_traces.append((score, {"tr": tr, "steps": t_steps, "followups": fu_list}))
+
+            scored_traces.sort(key=lambda x: (-x[0], -int(x[1]["tr"].get("id") or 0)))
+            picked = scored_traces[:12]
+            if not picked:
+                return (
+                    f"По запросу «{q_m}» среди последних {len(traces)} ходов Славика в этом чате совпадений не найдено."
+                    if q_m
+                    else "В этом чате пока нет записанных ходов Славика."
+                )
+            lines_t: list[str] = []
+            for _, item in picked:
+                tr = item["tr"]
+                dt_s = datetime.fromtimestamp(float(tr.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+                trig_id = int(tr.get("trigger_msg_id") or 0)
+                uid_t = int(tr.get("user_id") or 0)
+                who_t = ""
+                if uid_t > 0 and hasattr(c.db, "resolve_known_user_name"):
+                    try:
+                        who_t = await c.db.resolve_known_user_name(c.chat_id, uid_t)
+                    except Exception:
+                        who_t = ""
+                req_s = str(tr.get("trigger_text") or "").replace("\n", " ").strip()[:160]
+                fin_s = str(tr.get("final_text") or "").replace("\n", " ").strip()[:200]
+                sent_ids = [int(x) for x in (tr.get("sent_msg_ids") or []) if str(x).isdigit()]
                 step_txts = [
-                    f"{s.get('tool','')}({str(s.get('args','')).replace(chr(10),' ')[:160]})"
-                    + (f" → {str(s.get('out','')).replace(chr(10),' ')[:140]}" if s.get("out") else "")
-                    for s in t_steps[:6]
+                    f"{s.get('tool','')}({str(s.get('args','')).replace(chr(10),' ')[:110]})"
+                    + (f"→{str(s.get('out','')).replace(chr(10),' ')[:90]}" if s.get("out") else "")
+                    for s in item["steps"][:4]
                 ]
-                lines_t.append(f"[{dt_s} на #{tr.get('trigger_msg_id', 0)}] " + " ; ".join(step_txts))
-                if len(lines_t) >= 10:
-                    break
-            if not lines_t:
-                return "В этом чате пока нет записанных цепочек действий."
+                err_s = str(tr.get("error") or "").strip()
+                sup_s = str(tr.get("suppressed_reason") or "").strip()
+                status_lbl = f"ошибка: {err_s[:80]}" if err_s else (f"пропущено: {sup_s}" if sup_s else ("доставлено " + ",".join(f"#{i}" for i in sent_ids) if sent_ids else "выполнено"))
+                parts_l = [f"[{dt_s} запрос #{trig_id}{(' от ' + who_t) if who_t else ''}] «{req_s}»"]
+                if step_txts:
+                    parts_l.append("действия: " + "; ".join(step_txts))
+                if fin_s:
+                    parts_l.append(f"ответ Славика: «{fin_s}»")
+                parts_l.append(f"исход: {status_lbl}")
+                if item["followups"]:
+                    fu_s = "; ".join(f"#{f['msg_id']} {f['sender']}: «{f['text'][:100]}»" for f in item["followups"][:2])
+                    parts_l.append(f"реакция человека: {fu_s}")
+                lines_t.append(" | ".join(parts_l))
+            hdr_t = f"Поиск по собственному опыту Славика (проверено последних ходов: {len(traces)}, совпадений: {len(picked)}" + (f", запрос: «{q_m}»" if q_m else "") + "):\n"
             return wrap_untrusted(
-                "история твоих прошлых шагов",
-                "Твои последние цепочки действий в этом чате (пересказывай людям простыми словами без тех-названий!):\n"
-                + "\n".join(lines_t),
+                "история твоих прошлых слов и действий",
+                hdr_t + "\n".join(lines_t) + "\n(Пересказывай людям простыми словами без тех-названий инструментов!)",
             )
+
+        if lane == "artifact_history":
+            # Reconstruct complete provenance of a delivered artifact (image/comic/collage/voice/file)
+            # from art_generations + media_vault + turn_traces + human follow-up critiques!
+            mid_m = re.search(r"#?(\d{2,10})", q_m)
+            target_mid = int(mid_m.group(1)) if mid_m else int(getattr(c, "reply_to_msg_id", 0) or 0)
+            gaps: list[str] = []
+            versions: list[dict[str, Any]] = []
+            art_rows: list[dict[str, Any]] = []
+            if hasattr(c.db, "get_art_generation") and target_mid > 0:
+                ag_direct = await c.db.get_art_generation(c.chat_id, target_mid)
+                if ag_direct:
+                    art_rows.append(ag_direct)
+            if hasattr(c.db, "list_recent_art_generations"):
+                recent_ags = await c.db.list_recent_art_generations(c.chat_id, limit=12)
+                seen_ag = {int(a.get("msg_id") or 0) for a in art_rows}
+                for ag in recent_ags:
+                    amid = int(ag.get("msg_id") or 0)
+                    if amid in seen_ag:
+                        continue
+                    # Include same job/thread chain or keyword-matching recent generations
+                    if not art_rows and not target_mid:
+                        art_rows.append(ag)
+                        seen_ag.add(amid)
+                    elif q_m and not mid_m:
+                        hay_a = f"{ag.get('raw_request','')} {ag.get('scene_prompt','')} {ag.get('ref_notes','')}".lower()
+                        if any(tk in hay_a for tk in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", q_m.lower())[:5]):
+                            art_rows.append(ag)
+                            seen_ag.add(amid)
+                    elif art_rows:
+                        # Pull earlier/later edits within 20 minutes or referencing the same msg_id in refs_json
+                        ref_blob = json.dumps(ag.get("refs") or [], ensure_ascii=False)
+                        base_ts = float(art_rows[0].get("created_at") or 0)
+                        if (str(target_mid) in ref_blob) or (base_ts > 0 and abs(float(ag.get("created_at") or 0) - base_ts) <= 1800.0):
+                            art_rows.append(ag)
+                            seen_ag.add(amid)
+
+            art_rows.sort(key=lambda x: int(x.get("msg_id") or 0))
+            if not art_rows and hasattr(c.db, "list_recent_art_generations"):
+                art_rows = await c.db.list_recent_art_generations(c.chat_id, limit=5)
+
+            delivered_mids: list[int] = []
+            for ag in art_rows[-6:]:
+                amid = int(ag.get("msg_id") or 0)
+                if amid > 0:
+                    delivered_mids.append(amid)
+                dt_a = datetime.fromtimestamp(float(ag.get("created_at") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ag.get("created_at") else ""
+                versions.append({
+                    "msg_id": amid,
+                    "date": dt_a,
+                    "kind": ag.get("kind") or "photo",
+                    "model": ag.get("model") or "",
+                    "edit_mode": bool(ag.get("edit_mode")),
+                    "raw_request": str(ag.get("raw_request") or "")[:360],
+                    "scene_prompt": str(ag.get("scene_prompt") or "")[:400],
+                    "ref_notes": str(ag.get("ref_notes") or "")[:260],
+                    "refs": ag.get("refs") or [],
+                    "participants": ag.get("participants") or [],
+                    "qa_verdict": str(ag.get("qa_verdict") or "")[:240],
+                })
+
+            # Check target message itself in messages + media_vault (covers non-art files/voices/originals too)
+            target_msg_info: Optional[dict[str, Any]] = None
+            if target_mid > 0:
+                m_row = await c.db.get_message_by_id(c.chat_id, target_mid)
+                if m_row:
+                    target_msg_info = {
+                        "msg_id": target_mid,
+                        "sender": str(m_row.get("sender_name") or ""),
+                        "is_bot": bool(m_row.get("is_bot")),
+                        "reply_to_msg_id": m_row.get("reply_to_msg_id"),
+                        "media_type": str(m_row.get("media_type") or ""),
+                        "text": str(m_row.get("text") or "")[:300],
+                        "media_desc": str(m_row.get("media_desc") or "")[:300],
+                    }
+                    if target_mid not in delivered_mids:
+                        delivered_mids.append(target_mid)
+                else:
+                    gaps.append(f"сообщение #{target_mid} отсутствует в локальной таблице messages")
+
+            # Gather human critiques / follow-up replies targeting any version in the chain
+            critiques: list[dict[str, Any]] = []
+            if delivered_mids and getattr(c.db, "ro_conn", None) is not None:
+                try:
+                    ph = ",".join("?" for _ in delivered_mids)
+                    cur_cr = await c.db.ro_conn.execute(
+                        f"""SELECT msg_id, reply_to_msg_id, sender_name, text, ts
+                            FROM messages WHERE chat_id=? AND is_bot=0 AND reply_to_msg_id IN ({ph})
+                            ORDER BY msg_id ASC LIMIT 20""",
+                        [int(c.chat_id), *delivered_mids],
+                    )
+                    for cr in await cur_cr.fetchall():
+                        critiques.append({
+                            "msg_id": int(cr["msg_id"]),
+                            "reply_to": int(cr["reply_to_msg_id"] or 0),
+                            "sender": str(cr["sender_name"] or ""),
+                            "text": str(cr["text"] or "")[:260],
+                            "date": datetime.fromtimestamp(float(cr["ts"] or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if cr["ts"] else "",
+                        })
+                except Exception:
+                    pass
+
+            # Match vault items linked to target_mid or query
+            vault_links: list[dict[str, Any]] = []
+            try:
+                v_items = await c.db.list_chat_media_only(c.chat_id, limit=40)
+                for vi in v_items:
+                    smid_v = int(vi.get("source_msg_id") or 0)
+                    if (target_mid > 0 and smid_v == target_mid) or (smid_v in delivered_mids) or (q_m and str(vi.get("id")) == q_m.lstrip("V-v#")):
+                        vault_links.append({
+                            "media_id": int(vi["id"]),
+                            "source_msg_id": smid_v,
+                            "source_kind": str(vi.get("source_kind") or "manual"),
+                            "is_bot_generated": is_bot_generated_media_item(vi, bot_name=c.settings.bot_name),
+                            "sender_name": str(vi.get("sender_name") or ""),
+                            "title": str(vi.get("title") or "")[:120],
+                            "vision_desc": str(vi.get("vision_desc") or "")[:200],
+                        })
+            except Exception:
+                pass
+
+            if not versions:
+                gaps.append("записей в art_generations для этого артефакта не найдено (возможно, это чужое фото/файл или старая генерация до включения журнала)")
+            if not critiques:
+                gaps.append("прямых реплаев-замечаний на доставленные версии в локальной БД пока нет")
+
+            payload_ah = {
+                "ok": True,
+                "lane": "artifact_history",
+                "target_msg_id": target_mid,
+                "target_message": target_msg_info,
+                "versions_count": len(versions),
+                "versions": versions,
+                "vault_links": vault_links,
+                "human_critiques": critiques,
+                "provenance_gaps": gaps,
+            }
+            return wrap_untrusted("история артефакта и правок", json.dumps(payload_ah, ensure_ascii=False, default=str))
         if lane == "lessons":
             lessons = await c.memory_engine.list_active_lessons(c.chat_id, include_global=True, limit=12)
             return wrap_untrusted("уроки памяти", json.dumps({"ok": True, "lane": "lessons", "lessons": lessons}, ensure_ascii=False))

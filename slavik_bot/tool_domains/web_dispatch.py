@@ -158,10 +158,10 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         lines.append(f"  - {gi['name']}{dims}: {gi['url']}")
             if imgs:
                 if lines:
-                    lines.append("\n=== ОБЫЧНЫЕ КАРТИНКИ ИЗ СЕТИ (проверяй на фанарт/мем через web_inspect_image(urls=[...])!) ===")
+                    lines.append("\n=== ОБЫЧНЫЕ КАРТИНКИ ИЗ СЕТИ (status=candidate_uninspected — проверь глазами через web_inspect_image(urls=[...]) до отправки!) ===")
                 for i, im in enumerate(imgs, 1):
                     lines.append(
-                        f"{i}. URL: {im['url']}\n   Название: {im['title'] or '—'}\n   Описание: {im['description'] or '—'}"
+                        f"{i}. [candidate_uninspected] URL: {im['url']}\n   Название: {im['title'] or '—'}\n   Описание: {im['description'] or '—'}"
                     )
         return wrap_untrusted("найденные картинки и каноны Fandom/Wiki в интернете", "\n".join(lines))
 
@@ -184,11 +184,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             return data["error"]
         if not pins:
             return "По этому запросу в Pinterest ничего безопасного не нашлось."
-        lines = []
+        lines = ["=== КАНДИДАТЫ ИЗ PINTEREST (status=candidate_uninspected — перед отправкой сверь глазами через web_inspect_image!) ==="]
         for i, p in enumerate(pins, 1):
             sz = f" ({p['width']}x{p['height']})" if p.get("width") and p.get("height") else ""
             lines.append(
-                f"{i}. image_url: {p['image_url']}{sz}\n"
+                f"{i}. [candidate_uninspected] image_url: {p['image_url']}{sz}\n"
                 f"   Заголовок: {p.get('title') or '—'}\n"
                 f"   Описание: {p.get('description') or '—'}"
             )
@@ -203,9 +203,9 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             pins = data.get("pins") or []
             if not pins:
                 return f"На публичной доске {data.get('board')} не нашлось доступных пинов."
-            lines = [f"Доска Pinterest: {data.get('board_title')} ({data.get('board_url')})"]
+            lines = [f"Доска Pinterest: {data.get('board_title')} ({data.get('board_url')}) [status=candidate_uninspected]"]
             for i, p in enumerate(pins, 1):
-                lines.append(f"{i}. image_url: {p['image_url']} | {p.get('title') or p.get('description') or '—'}")
+                lines.append(f"{i}. [candidate_uninspected] image_url: {p['image_url']} | {p.get('title') or p.get('description') or '—'}")
             return wrap_untrusted("публичная доска Pinterest", "\n".join(lines))
         data = await get_pinterest_client().fetch_pin(raw_b)
         if data.get("error"):

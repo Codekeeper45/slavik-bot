@@ -25,17 +25,45 @@ async def run_chat_digest(
     topic_ids: Any = None,
 ) -> str:
     start_dt, end_dt, _ = executor._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+    sel_topics, topic_title_map = await executor._resolve_topic_ids(topic_ids)
+    # Effective topic allowlist: None -> current c.thread_id if set; [] -> all topics; [t1..] -> explicit topics
+    if sel_topics is None:
+        eff_tids = {int(executor.ctx.thread_id)} if int(getattr(executor.ctx, "thread_id", 0) or 0) > 0 else set()
+    elif len(sel_topics) == 0:
+        eff_tids = set()
+    else:
+        eff_tids = {int(t) for t in sel_topics if int(t or 0) > 0}
+
+    def _topic_allowed(row_tid: int) -> bool:
+        return (not eff_tids) or (int(row_tid or 0) in eff_tids)
+
     rows, label = await executor._fetch_tg_history(period=period, date_from=date_from, date_to=date_to, limit=limit, topic_ids=topic_ids)
+    used_local_fallback = False
     if not rows:
-        db_rows = await executor.ctx.db.get_recent_messages(executor.ctx.chat_id, limit=min(250, int(limit or 120)))
-        if start_dt is not None or end_dt is not None:
-            s_ts = start_dt.timestamp() if start_dt else 0.0
-            e_ts = end_dt.timestamp() if end_dt else float("inf")
-            rows = [r for r in db_rows if s_ts <= float(r.get("ts") or 0) < e_ts]
-        else:
-            rows = db_rows
+        used_local_fallback = True
+        db_rows = await executor.ctx.db.get_recent_messages(executor.ctx.chat_id, limit=min(250, max(int(limit or 120), 250)))
+        filtered_db: list[dict[str, Any]] = []
+        s_ts = start_dt.timestamp() if start_dt else 0.0
+        e_ts = end_dt.timestamp() if end_dt else float("inf")
+        for r in db_rows:
+            r_tid = int(r.get("thread_id") or r.get("topic_id") or 0)
+            if not _topic_allowed(r_tid):
+                continue
+            if start_dt is not None or end_dt is not None:
+                if not (s_ts <= float(r.get("ts") or 0) < e_ts):
+                    continue
+            r_copy = dict(r)
+            r_copy["topic_id"] = r_tid
+            r_copy["topic_title"] = topic_title_map.get(r_tid, "")
+            filtered_db.append(r_copy)
+        rows = filtered_db[: int(limit or 120)]
         if not rows:
-            return f"За период «{label}» в этом чате сообщений не найдено."
+            scope_s = (
+                f", разделы: {', '.join(topic_title_map.get(t, f'#{t}') for t in sorted(eff_tids))}"
+                if eff_tids
+                else ""
+            )
+            return f"За период «{label}»{scope_s} в локальном кэше (до 250 последних) и Telegram сообщений не найдено."
 
     formatted: list[str] = []
     for r in rows:
@@ -56,8 +84,17 @@ async def run_chat_digest(
         return f"За период «{label}» нет текстовых сообщений."
 
     joined_all = "\n".join(formatted)
+    first_tm = rows[0].get("date_local") or datetime.fromtimestamp(float(rows[0].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+    last_tm = rows[-1].get("date_local") or datetime.fromtimestamp(float(rows[-1].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+    cov_src = "локальный кэш (до 250 последних)" if used_local_fallback else "Telegram + локальный архив"
+    cov_line = (
+        f"[Охват: источник={cov_src}; уникальных сообщ.={len(rows)}; период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']})"
+        + (f"; разделы={','.join(topic_title_map.get(t, f'#{t}') for t in sorted(eff_tids))}" if eff_tids else "; область=весь чат")
+        + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if len(rows) >= int(limit or 120) else "")
+        + "]"
+    )
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
-        return f"Реальная история чата из Telegram ({label}, всего {len(formatted)} сообщ.):\n" + joined_all
+        return f"Реальная история чата ({label}, всего {len(formatted)} сообщ.):\n{cov_line}\n" + joined_all
 
     chunks: list[str] = []
     cur_buf: list[str] = []
@@ -131,11 +168,8 @@ async def run_chat_digest(
         return f"--- Часть {idx_c}/{n_ch} (фрагмент) ---\n" + snippet
 
     partials = list(await asyncio.gather(*(_summarize_chunk(i, ch) for i, ch in enumerate(use_chunks, 1))))
-    first_tm = rows[0].get("date_local") or ""
-    last_tm = rows[-1].get("date_local") or ""
     return (
-        f"Полная сводка реальной истории чата из Telegram за «{label}»{scout_note} "
-        f"(прочитано {len(formatted)} сообщений, с {first_tm} по {last_tm}):\n\n"
+        f"Полная сводка реальной истории чата за «{label}»{scout_note}\n{cov_line}\n\n"
         + "\n\n".join(partials)
         + _cited_authors_footer("\n".join(partials), rows)
     )
@@ -176,6 +210,31 @@ async def run_chat_ant_search(
     """Gemini Decision 1 Scout + deep extractor over up to 1500 real Telegram messages + all-time server & vector candidates!"""
     lim = max(50, min(6000, int(limit or 600)))
     start_dt, end_dt, _ = executor._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+    sel_topics, topic_title_map = await executor._resolve_topic_ids(topic_ids)
+    if sel_topics is None:
+        eff_tids = {int(executor.ctx.thread_id)} if int(getattr(executor.ctx, "thread_id", 0) or 0) > 0 else set()
+    elif len(sel_topics) == 0:
+        eff_tids = set()
+    else:
+        eff_tids = {int(t) for t in sel_topics if int(t or 0) > 0}
+
+    def _topic_ok(row_tid: int) -> bool:
+        return (not eff_tids) or (int(row_tid or 0) in eff_tids)
+
+    uid_f: Optional[int] = None
+    if sender.strip():
+        try:
+            uid_f, _, _ = await executor._resolve_user(sender.strip())
+        except Exception:
+            uid_f = None
+
+    def _sender_matches(r: dict[str, Any]) -> bool:
+        if not sender.strip():
+            return True
+        if uid_f and int(r.get("sender_id") or 0) == int(uid_f):
+            return True
+        return name_match_score(sender.strip(), r.get("sender_name") or "", r.get("sender_username") or "") >= 0.72
+
     if start_dt is not None and hasattr(executor, "_ensure_period_coverage"):
         # Long periods: make sure the local archive holds them so vector/FTS candidates + neighbours exist.
         try:
@@ -185,14 +244,25 @@ async def run_chat_ant_search(
     rows, label = await executor._fetch_tg_history(
         period=period, date_from=date_from, date_to=date_to, limit=lim, sender=sender, parallel=True, topic_ids=topic_ids
     )
+    used_local_fallback = False
     if not rows:
+        used_local_fallback = True
         db_rows = await executor.ctx.db.get_recent_messages(executor.ctx.chat_id, limit=min(250, lim))
-        if start_dt is not None or end_dt is not None:
-            s_ts = start_dt.timestamp() if start_dt else 0.0
-            e_ts = end_dt.timestamp() if end_dt else float("inf")
-            rows = [r for r in db_rows if s_ts <= float(r.get("ts") or 0) < e_ts]
-        else:
-            rows = db_rows
+        s_ts = start_dt.timestamp() if start_dt else 0.0
+        e_ts = end_dt.timestamp() if end_dt else float("inf")
+        rows = []
+        for r in db_rows:
+            r_tid = int(r.get("thread_id") or r.get("topic_id") or 0)
+            if not _topic_ok(r_tid):
+                continue
+            if (start_dt is not None or end_dt is not None) and not (s_ts <= float(r.get("ts") or 0) < e_ts):
+                continue
+            if sender.strip() and not _sender_matches(r):
+                continue
+            r_c = dict(r)
+            r_c["topic_id"] = r_tid
+            r_c["topic_title"] = topic_title_map.get(r_tid, "")
+            rows.append(r_c)
 
     s_lim = start_dt.timestamp() if start_dt is not None else None
     e_lim = end_dt.timestamp() if end_dt is not None else None
@@ -247,7 +317,10 @@ async def run_chat_ant_search(
                     db_hits = await executor.ctx.db.search_messages(executor.ctx.chat_id, tok, limit=15)
                     for dh in db_hits:
                         mid = int(dh.get("msg_id") or 0)
-                        if not mid or mid in existing_ids or not _in_period(float(dh.get("ts") or 0)):
+                        dh_tid = int(dh.get("thread_id") or 0)
+                        if not mid or mid in existing_ids or not _in_period(float(dh.get("ts") or 0)) or not _topic_ok(dh_tid):
+                            continue
+                        if sender.strip() and not _sender_matches(dh):
                             continue
                         existing_ids.add(mid)
                         extra_rows.append({
@@ -261,6 +334,8 @@ async def run_chat_ant_search(
                             "media_type": dh.get("media_type") or "",
                             "media_desc": dh.get("media_desc") or "",
                             "is_bot": bool(dh.get("is_bot")),
+                            "topic_id": dh_tid,
+                            "topic_title": topic_title_map.get(dh_tid, ""),
                         })
             except Exception as e:
                 log.debug("ant_search local sql blend skipped: %s", e)
@@ -271,45 +346,72 @@ async def run_chat_ant_search(
                     mid = int(vh.get("ref_id") or 0)
                     if not _in_period(float(vh.get("ts") or 0)):
                         continue
+                    vh_tid = int(vh.get("thread_id") or 0)
+                    # When scoped to specific topic(s), verify real thread_id from messages table if vec metadata omitted it
+                    if eff_tids and vh_tid == 0 and mid > 0 and executor.ctx.db is not None:
+                        try:
+                            m_chk = await executor.ctx.db.get_message_by_id(executor.ctx.chat_id, mid)
+                            if m_chk:
+                                vh_tid = int(m_chk.get("thread_id") or 0)
+                        except Exception:
+                            pass
+                    if not _topic_ok(vh_tid):
+                        continue
+                    cand_v = {
+                        "msg_id": mid,
+                        "ts": float(vh.get("ts") or 0),
+                        "date_local": vh.get("date_local") or "",
+                        "sender_id": 0,
+                        "sender_name": vh.get("author") or "",
+                        "sender_username": "",
+                        "text": vh.get("text") or "",
+                        "media_type": "",
+                        "media_desc": "",
+                        "is_bot": False,
+                        "topic_id": vh_tid,
+                        "topic_title": topic_title_map.get(vh_tid, ""),
+                    }
+                    if sender.strip() and not _sender_matches(cand_v):
+                        continue
                     if mid and mid not in existing_ids:
                         existing_ids.add(mid)
-                        extra_rows.append({
-                            "msg_id": mid,
-                            "ts": float(vh.get("ts") or 0),
-                            "date_local": vh.get("date_local") or "",
-                            "sender_id": 0,
-                            "sender_name": vh.get("author") or "",
-                            "sender_username": "",
-                            "text": vh.get("text") or "",
-                            "media_type": "",
-                            "media_desc": "",
-                            "is_bot": False,
-                        })
+                        extra_rows.append(cand_v)
             except Exception as e:
                 log.debug("ant_search vector blend skipped: %s", e)
-        # Each far candidate is useless alone ("Ты про что?"): bring its local neighbours so Decision-1 and the
-        # extractor see the exchange around it.
+        # Each far candidate is useless alone ("Ты про что?"): bring its SAME-TOPIC local neighbours so Decision-1 and
+        # the extractor see the exchange around it without bleeding across forum topics!
         if extra_rows and executor.ctx.db is not None and getattr(executor.ctx.db, "conn", None) is not None:
             try:
                 nb_rows: list[dict[str, Any]] = []
                 for cand in sorted(extra_rows, key=lambda x: int(x["msg_id"]))[:30]:
                     cmid = int(cand["msg_id"])
+                    cand_tid = int(cand.get("topic_id") or 0)
                     cur_nb = await executor.ctx.db.conn.execute(
-                        """SELECT msg_id, ts, sender_id, sender_name, sender_username, text, media_type, media_desc, is_bot
+                        """SELECT msg_id, ts, sender_id, sender_name, sender_username, text, media_type, media_desc, is_bot, thread_id
                            FROM messages WHERE chat_id = ? AND msg_id BETWEEN ? AND ? ORDER BY msg_id""",
                         (int(executor.ctx.chat_id), cmid - 5, cmid + 5),
                     )
                     for nb in await cur_nb.fetchall():
                         nmid = int(nb[0])
+                        ntid = int(nb[9] or 0)
                         if nmid in existing_ids:
                             continue
-                        existing_ids.add(nmid)
-                        nb_rows.append({
+                        if not _topic_ok(ntid):
+                            continue
+                        if cand_tid > 0 and ntid > 0 and ntid != cand_tid:
+                            continue
+                        nb_obj = {
                             "msg_id": nmid, "ts": float(nb[1] or 0),
                             "date_local": datetime.fromtimestamp(float(nb[1] or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M"),
                             "sender_id": int(nb[2] or 0), "sender_name": nb[3] or "", "sender_username": nb[4] or "",
                             "text": nb[5] or "", "media_type": nb[6] or "", "media_desc": nb[7] or "", "is_bot": bool(nb[8]),
-                        })
+                            "topic_id": ntid, "topic_title": topic_title_map.get(ntid, ""),
+                        }
+                        if sender.strip() and not _sender_matches(nb_obj):
+                            # Preserve neighbour from another speaker strictly labeled as surrounding context (never attributed to sender!)
+                            nb_obj["_is_context_neighbor"] = True
+                        existing_ids.add(nmid)
+                        nb_rows.append(nb_obj)
                 extra_rows.extend(nb_rows)
             except Exception as e:
                 log.debug("ant_search neighbour expansion skipped: %s", e)
@@ -318,24 +420,28 @@ async def run_chat_ant_search(
             label = f"{label} + {len(extra_rows)} давних кандидатов из всей истории"
 
     if sender.strip() and rows:
-        uid_f: Optional[int] = None
-        try:
-            uid_f, _, _ = await executor._resolve_user(sender.strip())
-        except Exception:
-            uid_f = None
-        rows = [
-            r for r in rows
-            if (uid_f and int(r.get("sender_id") or 0) == uid_f)
-            or name_match_score(sender.strip(), r.get("sender_name") or "", r.get("sender_username") or "") >= 0.72
-        ]
+        rows = [r for r in rows if _sender_matches(r) or r.get("_is_context_neighbor")]
 
+    scope_desc = (
+        f"разделы: {', '.join(topic_title_map.get(t, f'#{t}') for t in sorted(eff_tids))}"
+        if eff_tids
+        else "весь чат"
+    )
+    if sender.strip():
+        scope_desc += f"; автор: {sender.strip()}"
     if not rows:
-        return f"За период «{label}»{f' от {sender}' if sender.strip() else ''} доступных сообщений не найдено."
+        src_lbl = "локальный кэш (до 250 последних)" if used_local_fallback else "Telegram + локальный архив"
+        return (
+            f"За период «{label}» (область: {scope_desc}; источник: {src_lbl}) доступных сообщений не найдено. "
+            "Это не означает, что тема никогда не обсуждалась за пределами проверенного окна."
+        )
 
     formatted: list[str] = []
     for r in rows:
         tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
         who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
+        ctx_tag = " [контекст рядом]" if r.get("_is_context_neighbor") else ""
+        tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
         txt = (r.get("text") or "").replace("\n", " ").strip()
         mk = r.get("media_kind") or r.get("media_type") or ""
         md = (r.get("media_desc") or "").replace("\n", " ").strip()[:220]
@@ -344,7 +450,17 @@ async def run_chat_ant_search(
         else:
             m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
         if txt or m_tag:
-            formatted.append(f"[#{r['msg_id']} {tm}] {who}:{m_tag} {txt[:280]}".strip())
+            formatted.append(f"[#{r['msg_id']} {tm}]{tt}{ctx_tag} {who}:{m_tag} {txt[:280]}".strip())
+
+    first_tm_a = rows[0].get("date_local") or datetime.fromtimestamp(float(rows[0].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+    last_tm_a = rows[-1].get("date_local") or datetime.fromtimestamp(float(rows[-1].get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+    cov_src_a = "локальный кэш (до 250 последних)" if used_local_fallback else "Telegram + локальный архив"
+    ant_cov_line = (
+        f"[Охват поиска: область={scope_desc}; источник={cov_src_a}; уникальных сообщ.={len(rows)}; "
+        f"период={first_tm_a} (#{rows[0]['msg_id']}) … {last_tm_a} (#{rows[-1]['msg_id']})"
+        + (f"; продолжить раньше: chat_search(..., before_id={rows[0]['msg_id']})" if len(rows) >= lim else "")
+        + "]"
+    )
 
     if not formatted:
         return f"За период «{label}» текстовых сообщений не найдено."
@@ -396,6 +512,7 @@ async def run_chat_ant_search(
 
         if not picked_indices:
             return (
+                f"{ant_cov_line}\n"
                 f"Разведчик {smeta['model']} просканировал {len(formatted)} сообщений за «{label}» "
                 f"({len(chunks)} окон, макс. релевантность {smeta['top_prob']:.2f}) — по запросу «{query}» ничего не найдено."
             )
@@ -405,6 +522,7 @@ async def run_chat_ant_search(
         for ci in picked_indices:
             selected_blocks.append(f"=== Релевантный фрагмент #{ci+1} (вероятность {prob_by_idx.get(ci, 0.0):.2f}) ===\n{chunks[ci]}")
         scout_header = (
+            f"{ant_cov_line}\n"
             f"Разведчик {smeta['model']} проверил {len(formatted)} сообщений ({len(chunks)} окон за {smeta['latency_ms']} мс) "
             f"за «{label}» и отобрал {len(picked_indices)} лучших фрагментов (макс. p={smeta['top_prob']:.2f}):\n\n"
         )
@@ -412,7 +530,7 @@ async def run_chat_ant_search(
         log.warning("Gemini Decision 1 scout fallback to aux_model: %s", e)
         buf_lines = formatted[-180:]
         selected_blocks = ["\n".join(buf_lines)]
-        scout_header = f"Поиск по {len(buf_lines)} сообщениям за «{label}»:\n\n"
+        scout_header = f"{ant_cov_line}\nПоиск по {len(buf_lines)} сообщениям за «{label}»:\n\n"
 
     aux_mdl = executor.ctx.chat.get("aux_model_override") or await executor.ctx.db.get_setting(
         "aux_model", executor.ctx.settings.default_aux_model
