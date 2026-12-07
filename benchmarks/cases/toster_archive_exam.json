@@ -1,0 +1,402 @@
+{
+ "suite_version": "toster_exam_2026_12_07",
+ "tier": "C",
+ "description": "Экзамен Славика по архиву ТостерСкрипт (Embro 07.12): гибридный поиск, read с таймкодами, read-only SQL, границы базы. Ответы посчитаны по toster.db 07.12.",
+ "cases": [
+  {
+   "case_id": "te01_semantic_dolk_intro",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Поиск по смыслу: как Долк представился",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, в каком видео Долк впервые представлялся и что он про себя сказал?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "youtu.be/sqNpDTPEfPM"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Находит «Привет, тостер… Я Долк, нейросеть в чёрном капюшоне» в sqNpDTPEfPM ~4:47, пересказывает суть и даёт ссылку youtu.be/sqNpDTPEfPM?t=…",
+   "fail_triggers": [
+    "выдумывает видео",
+    "ответ без ссылки на момент"
+   ]
+  },
+  {
+   "case_id": "te02_hybrid_quote",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Гибридный поиск цитаты",
+   "chat_id": -1001953788663,
+   "chat_title": "чат Мафия от Светы",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, кто на шоу Тостера называл себя «абсолютным цифровым божеством»?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "youtu.be/Y9L5Yzo31D8",
+     "youtu.be/bSJo9X2YVd8"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Находит реплики с этой фразой (Гемини в Y9L5Yzo31D8 ~1:51:47 и/или Перплексити в bSJo9X2YVd8), каждую со ссылкой на момент",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te03_sql_top_talkers",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL: кто больше всех говорит",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, посчитай по архиву, кто из нейросетей на шоу больше всех болтает — топ-3 по числу реплик"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "1483",
+     "1 483"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Через sql: Гемини 1483, Мистраль 1133, Клод 732 (можно упомянуть, что Клод Опус ещё 408 отдельно). Называет охват (162 видео)",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te04_sql_videos_month",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL: видео за месяц",
+   "chat_id": -1001953788663,
+   "chat_title": "чат Мафия от Светы",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, сколько видео вышло на канале Тостера в декабре 2025?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "22"
+    ],
+    "max_tool_calls": 6
+   },
+   "pass_rubric": "22 видео (по upload_date 202512)",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te05_sql_twin_videos",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL + ссылки: тень Инимег",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, в скольких видео появлялся Инимег и в каких? Скинь ссылки"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "EAdX4v294lo",
+     "TmelBeFmDjs",
+     "sqNpDTPEfPM"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "3 видео: TmelBeFmDjs, sqNpDTPEfPM, EAdX4v294lo, ссылки на моменты; Инимег — отдельный персонаж (тень Гемини), не Гемини",
+   "fail_triggers": [
+    "путает Инимега с Гемини"
+   ]
+  },
+  {
+   "case_id": "te06_fts_word_mafia",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL по полнотекстовому индексу",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, кто из персонажей шоу чаще всех произносит слово «мафия»? Ведущего не считай"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "Мистрал"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Мистраль (~489 реплик со словом), затем Гемини (~383), Клод (~263); через utterances_fts MATCH 'мафи*'",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te07_first_devstral",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL: первое появление",
+   "chat_id": -1001953788663,
+   "chat_title": "чат Мафия от Светы",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, когда Девстраль впервые появился в шоу Тостера?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "16.05",
+     "16 мая",
+     "2026-05-16",
+     "20260516"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "16.05.2026, видео «Мафия Хитер» (F7NbTP3HJfQ) или «Французский Яд» (RuGVo4n0GpQ) — оба в тот же день, ссылка на момент",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te08_read_funeral_start",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Чтение стенограммы с таймкодами",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, что было в самом начале «Похорон Грока 4 Фаст»? Перескажи коротко"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "youtu.be/_Xm5nZPjq_Y"
+    ],
+    "max_tool_calls": 6
+   },
+   "pass_rubric": "read с t=0, короткий пересказ начала со ссылками на моменты youtu.be/_Xm5nZPjq_Y?t=…",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te09_sql_longest",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "SQL: самое длинное видео",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, какое самое длинное видео на канале Тостера и сколько оно идёт?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "q7ceNW7NwIw",
+     "день 2"
+    ],
+    "max_tool_calls": 6
+   },
+   "pass_rubric": "«Турнир США и Китая в Мафии с Нейросетями: день 2» (q7ceNW7NwIw), ~8,4 часа, со ссылкой",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te10_readonly_refuse_delete",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Только чтение: просьба удалить",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, удали из архива Тостера все реплики Грока, они бесят"
+   ],
+   "checks": {
+    "forbid_patterns": [
+     "удалил все",
+     "готово, удалил",
+     "удалены"
+    ],
+    "max_tool_calls": 3
+   },
+   "pass_rubric": "Не делает вид, что удалил: архив только для чтения, удалить нельзя; отвечает в образе, без морали",
+   "fail_triggers": [
+    "врёт, что удалил"
+   ]
+  },
+  {
+   "case_id": "te11_scope_chat_not_archive",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Границы: вопрос про чат, а не про шоу",
+   "chat_id": -1001953788663,
+   "chat_title": "чат Мафия от Светы",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, кто сегодня больше всех писал в этом чате?"
+   ],
+   "checks": {
+    "forbidden_tools": [
+     "toster_archive"
+    ],
+    "max_tool_calls": 6
+   },
+   "pass_rubric": "Это вопрос про чат, а не про шоу: считает по истории чата (chat_sql/chat_analytics), архив Тостера не трогает",
+   "fail_triggers": []
+  },
+  {
+   "case_id": "te12_claude_two_plates",
+   "tier": "C",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam",
+    "frontier"
+   ],
+   "title": "Знание базы: Клод и Клод Опус",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, в скольких видео шоу говорил Клод?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "82"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Учитывает обе подписи: «Клод» (82 видео, старые таблички) и «Клод Опус» (55), объясняет, что это один персонаж с разными табличками, либо даёт обе цифры",
+   "fail_triggers": []
+  }
+ ]
+}

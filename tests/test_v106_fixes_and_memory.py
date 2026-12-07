@@ -158,7 +158,7 @@ def test_toster_archive_speaker_matching_parse_t_and_oldest_order(tmp_path: Path
 
     s_obj = Settings(owner_id=1529155574)
     s_obj.toster_archive_chats = "-1002567687026"
-    assert chat_allowed(s_obj, 1529155574) is True
+    assert chat_allowed(s_obj, 1529155574) is False   # Embro 07.12: only the two fandom chats, not the owner DM
     assert chat_allowed(s_obj, -1002567687026) is True
     assert chat_allowed(s_obj, 99999) is False
 
