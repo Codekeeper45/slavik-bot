@@ -10,10 +10,12 @@ from ..stream_moments import MAX_DURATION_SEC, NON_OWNER_MAX_DURATION_SEC
 from ..video_studio import (
     AUDIO_EXTS,
     VIDEO_EXTS,
+    download_audio_track,
     download_external_media,
     find_youtube_timecode_windows,
     preflight_verify_media,
     prepare_telegram_video,
+    search_music_tracks,
 )
 
 
@@ -384,6 +386,57 @@ class SandboxBridgeMixin:
                 "backend": dl.get("backend", ""),
             }
 
+        if method == "search_music":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            return await search_music_tracks(
+                str(args.get("query") or ""),
+                limit=int(args.get("limit") or 6),
+                source=str(args.get("source") or "youtube"),
+                max_duration_sec=int(args.get("max_duration_sec") or 900),
+            )
+
+        if method == "download_audio":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            q_or_u = str(args.get("query_or_url") or args.get("source") or args.get("query") or "").strip()
+            if not q_or_u:
+                raise ValueError("Укажи query_or_url (ссылку YouTube/SoundCloud/TikTok/IG/X/MP3 или поисковый запрос трека)")
+            if hasattr(c.sandbox, "run_media_lifecycle_sweep"):
+                try:
+                    await c.sandbox.run_media_lifecycle_sweep()
+                except Exception:
+                    pass
+            dl = await download_audio_track(
+                q_or_u,
+                cache_dir=c.settings.cache_dir,
+                start_sec=max(0.0, float(args.get("start_sec") or 0.0)),
+                end_sec=max(0.0, float(args.get("end_sec") or 0.0)),
+                source=str(args.get("platform") or args.get("source_platform") or "youtube"),
+            )
+            if not dl.get("ok") or not dl.get("path"):
+                return dl
+            cached_fp = Path(dl["path"])
+            ext = cached_fp.suffix.lower() or ".ogg"
+            raw_fn = str(args.get("filename") or "").strip()
+            if raw_fn:
+                stem_fn = Path(_safe_fname(raw_fn, f"track_{uuid.uuid4().hex[:8]}")).stem
+                fname = f"{stem_fn}{ext}"
+            else:
+                fname = f"track_{uuid.uuid4().hex[:8]}{ext}"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            data_b = await asyncio.to_thread(cached_fp.read_bytes)
+            safe_write_workspace(dest, data_b, root=self._ws_root())
+            return {
+                "ok": True,
+                "path": f"/workspace/{dest.name}",
+                "cached": bool(dl.get("cached", False)),
+                "platform": dl.get("platform", "youtube"),
+                "title": dl.get("title", ""),
+                "url": dl.get("source_url") or dl.get("canonical_url") or "",
+                "duration": dl.get("duration", 0.0),
+                "size_bytes": len(data_b),
+                "backend": dl.get("backend", ""),
+            }
+
         if method == "inspect_video":
             self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
             return await self._do_inspect_video(
@@ -408,6 +461,31 @@ class SandboxBridgeMixin:
         if method == "toster_archive_query":
             from .toster_archive import exec_toster_archive
             return await exec_toster_archive(c, args)
+
+        if method in ("kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset"):
+            from ..kimo_mcp import get_kimo_manager
+
+            km = get_kimo_manager()
+            ws_root = self._ws_root()
+            if method == "kimo_status":
+                return await km.status(c.chat_id, c.is_owner, ws_root)
+            if method == "kimo_reset":
+                return await km.reset_session(c.chat_id, c.is_owner)
+            if method == "kimo_tools":
+                return await km.list_or_search_tools(
+                    c.chat_id,
+                    c.is_owner,
+                    ws_root,
+                    query=str(args.get("query") or ""),
+                    limit=int(args.get("limit") or 15),
+                )
+            if method == "kimo_describe":
+                tgt = str(args.get("name") or args.get("tool") or "").strip()
+                return await km.call_tool(c.chat_id, c.is_owner, ws_root, "kimo_describe", {"name": tgt})
+            # kimo_call: runs any of Kimo's 550+ commands with strict /workspace path confinement
+            t_name = str(args.get("tool") or args.get("name") or "").strip()
+            t_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            return await km.call_tool(c.chat_id, c.is_owner, ws_root, t_name, t_args)
 
         if method == "download_chat_media":
             mid = int(args.get("msg_id") or 0)

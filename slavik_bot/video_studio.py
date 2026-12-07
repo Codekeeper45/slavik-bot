@@ -101,6 +101,8 @@ def _detect_media_platform(url: str) -> str:
         return "web"
     if host in ("youtube.com", "youtu.be", "music.youtube.com"):
         return "youtube"
+    if "soundcloud.com" in host or "snd.sc" in host:
+        return "soundcloud"
     if "reddit.com" in host or "redd.it" in host:
         return "reddit"
     if "twitch.tv" in host:
@@ -477,6 +479,123 @@ async def download_external_media(
             }
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def search_music_tracks(
+    query: str,
+    *,
+    limit: int = 6,
+    source: str = "youtube",
+    max_duration_sec: int = 900,
+) -> dict[str, Any]:
+    """Fast (~2s) host-side music / edit-audio / SFX search via yt-dlp search extractors
+    (YouTube / SoundCloud). Returns direct URLs ready for download_audio_track()."""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "error": "Пустой поисковый запрос для search_music."}
+    src = str(source or "youtube").strip().lower()
+    if src not in ("youtube", "soundcloud"):
+        src = "youtube"
+    lim = max(1, min(12, int(limit or 6)))
+    fetch_n = min(15, lim + 4)
+    prefix = "scsearch" if src == "soundcloud" else "ytsearch"
+    search_spec = f"{prefix}{fetch_n}:{q}"
+
+    try:
+        import yt_dlp
+    except ImportError:
+        return {"ok": False, "error": "yt-dlp не установлен на хосте."}
+
+    def _search_sync() -> list[dict[str, Any]]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "noplaylist": True,
+            "socket_timeout": 15,
+            "allowed_extractors": [r"(?i)^(youtube|youtube:search|soundcloud|soundcloud:search)$"],
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(search_spec, download=False) or {}
+        out: list[dict[str, Any]] = []
+        for e in (info.get("entries") or []):
+            if not isinstance(e, dict):
+                continue
+            if e.get("is_live") or str(e.get("live_status") or "").lower() in ("is_live", "is_upcoming"):
+                continue
+            dur = float(e.get("duration") or 0.0)
+            if max_duration_sec > 0 and dur > max_duration_sec:
+                continue
+            eid = str(e.get("id") or "").strip()
+            eurl = str(e.get("webpage_url") or e.get("url") or "").strip()
+            if src == "youtube" and eid and not eurl.startswith("http"):
+                eurl = f"https://www.youtube.com/watch?v={eid}"
+            if not eurl.startswith(("http://", "https://")):
+                continue
+            out.append({
+                "title": str(e.get("title") or "")[:140],
+                "url": eurl,
+                "duration": round(dur, 1),
+                "channel": str(e.get("channel") or e.get("uploader") or "")[:60],
+                "platform": src,
+                "id": eid,
+            })
+            if len(out) >= lim:
+                break
+        return out
+
+    try:
+        rows = await asyncio.wait_for(asyncio.to_thread(_search_sync), timeout=30.0)
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": f"Таймаут поиска треков ({src}, 30с)."}
+    except Exception as e:
+        return {"ok": False, "error": f"Ошибка поиска треков ({src}): {str(e)[:180]}"}
+    return {"ok": bool(rows), "source": src, "query": q, "count": len(rows), "results": rows}
+
+
+async def download_audio_track(
+    query_or_url: str,
+    *,
+    cache_dir: Path,
+    start_sec: float = 0.0,
+    end_sec: float = 0.0,
+    source: str = "youtube",
+) -> dict[str, Any]:
+    """Download ANY music track, TikTok edit audio, or SFX by direct URL (YouTube, SoundCloud,
+    TikTok, Instagram, X, Reddit, direct .mp3/.ogg/.wav) OR by plain search query into dedup cache."""
+    raw = str(query_or_url or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Укажи URL трека/видео или поисковый запрос (например 'Paparazzi Alximo slowed edit audio')."}
+
+    if raw.startswith(("http://", "https://")):
+        return await download_external_media(
+            raw, cache_dir=cache_dir, start_sec=start_sec, end_sec=end_sec, audio_only=True
+        )
+
+    # Search by query and try top candidates (preferring 12s..420s track lengths)
+    found = await search_music_tracks(raw, limit=5, source=source, max_duration_sec=900)
+    if not found.get("ok") or not found.get("results"):
+        if source != "soundcloud":
+            found = await search_music_tracks(raw, limit=5, source="soundcloud", max_duration_sec=900)
+    cands = list(found.get("results") or [])
+    if not cands:
+        return {"ok": False, "error": found.get("error") or f"Не найдено треков по запросу: {raw}"}
+
+    # Prioritize ideal edit/song durations (15s..360s) first while preserving search rank
+    cands.sort(key=lambda r: (0 if 12.0 <= float(r.get("duration") or 0.0) <= 360.0 else 1))
+    last_err = ""
+    for cand in cands[:3]:
+        dl = await download_external_media(
+            cand["url"], cache_dir=cache_dir, start_sec=start_sec, end_sec=end_sec, audio_only=True
+        )
+        if dl.get("ok"):
+            if not dl.get("title"):
+                dl["title"] = cand.get("title") or raw
+            dl["search_query"] = raw
+            dl["source_url"] = cand["url"]
+            return dl
+        last_err = str(dl.get("error") or "ошибка загрузки")
+    return {"ok": False, "error": f"Найдено {len(cands)} треков, но не удалось скачать аудио: {last_err}"}
 
 
 async def find_youtube_timecode_windows(
