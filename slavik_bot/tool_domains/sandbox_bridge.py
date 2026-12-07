@@ -481,7 +481,12 @@ class SandboxBridgeMixin:
                 )
             if method == "kimo_describe":
                 tgt = str(args.get("name") or args.get("tool") or "").strip()
-                return await km.call_tool(c.chat_id, c.is_owner, ws_root, "kimo_describe", {"name": tgt})
+                _kimo_groups = {
+                    "project", "timeline", "animate", "effects", "masks", "text", "graphics",
+                    "vfx3d", "tracking", "color_grade", "color_science", "scopes", "audio", "output",
+                }
+                desc_arg = {"group": tgt} if tgt in _kimo_groups else {"action": tgt}
+                return await km.call_tool(c.chat_id, c.is_owner, ws_root, "kimo_describe", desc_arg)
             # kimo_call: runs any of Kimo's 550+ commands with strict /workspace path confinement
             t_name = str(args.get("tool") or args.get("name") or "").strip()
             t_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}

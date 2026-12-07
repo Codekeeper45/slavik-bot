@@ -338,7 +338,7 @@ class KimoMCPManager:
     ) -> dict[str, Any]:
         q = str(query or "").strip()
         if q:
-            return await self.call_tool(chat_id, is_owner, ws_root, "kimo_search", {"query": q, "limit": max(1, min(30, int(limit or 15)))})
+            return await self.call_tool(chat_id, is_owner, ws_root, "search_tools", {"query": q, "limit": max(1, min(30, int(limit or 15)))})
         sess = await self._get_session(chat_id, is_owner, ws_root)
         async with sess.lock:
             res = await self._rpc_raw(sess, "tools/list", {}, timeout=15.0)
