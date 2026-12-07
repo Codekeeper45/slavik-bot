@@ -3571,6 +3571,9 @@ class MemoryEngine:
             self, chat_id, min_age_sec=min_age_sec, max_age_sec=max_age_sec, limit=limit
         )
 
+    async def get_relationship_event(self, chat_id: int, event_id: int) -> Optional[dict[str, Any]]:
+        return await _rel.get_relationship_event(self, chat_id, event_id)
+
     async def resolve_relationship_unresolved_note(self, *, chat_id: int, event_id: int) -> bool:
         return await _rel.resolve_relationship_unresolved_note(self, chat_id=chat_id, event_id=event_id)
 

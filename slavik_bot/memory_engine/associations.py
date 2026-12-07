@@ -198,39 +198,84 @@ class AssociationEngine:
         return {k[5:] for k in alive if k.startswith("self:")}
 
     def get_usage_stats(self, chat_id: int) -> dict[str, int]:
-        """Return cumulative 3-stage usage counters (surfaced / opened / actually_used) for a chat."""
+        """Return cumulative usage counters (surfaced / opened / actually_used + cited / likely_used / lexical_only)."""
         st = self._usage_stats.get(int(chat_id)) or {}
         return {
             "surfaced": int(st.get("surfaced") or 0),
             "opened": int(st.get("opened") or 0),
             "actually_used": int(st.get("actually_used") or 0),
+            "cited": int(st.get("cited") or 0),
+            "likely_used": int(st.get("likely_used") or 0),
+            "lexical_only": int(st.get("lexical_only") or 0),
         }
 
-    @staticmethod
-    def _is_text_actually_used(candidate_text: str, delivered_text: str, *, key: str = "") -> bool:
-        """Return True only when a surfaced memory/lore actually appears in Slavik's delivered reply."""
+    @classmethod
+    def _classify_usage_match(
+        cls,
+        candidate_text: str,
+        delivered_text: str,
+        *,
+        key: str = "",
+        opened: bool = False,
+    ) -> str:
+        """Classify how a surfaced memory/lore relates to Slavik's delivered reply:
+
+        - `cited`: explicit M-id / #msg_id citation, or opened via `memory_open` AND referenced in reply.
+        - `likely_used`: >= 2 distinct overlapping stems, or an exact multi-word quoted phrase match.
+        - `lexical_only`: single common word overlap (1 stem, not cited, not opened) — NEVER puts memory on cooldown!
+        - `unused`: no meaningful overlap.
+        """
         deliv = str(delivered_text or "").strip()
         cand = str(candidate_text or "").strip()
         if not deliv or not cand:
-            return False
-        # Direct M-id / #msg_id citation match
+            return "unused"
+        # 1. Explicit M-id / S-id / L-id / O-id / P-id citation match
         if key.startswith("mem:"):
             iid = key[4:]
             if iid.isdigit() and re.search(rf"\b[MSLOP]-{iid}\b", deliv):
-                return True
+                return "cited"
+        # 1b. Explicit #msg_id citation shared between candidate and delivered reply
+        cand_mids = set(re.findall(r"#(\d{2,10})\b", cand))
+        if cand_mids:
+            deliv_mids = set(re.findall(r"#(\d{2,10})\b", deliv))
+            if cand_mids & deliv_mids:
+                return "cited"
+
         deliv_stems = set(extract_focus_terms(deliv, max_terms=48))
         cand_stems = set(extract_focus_terms(cand, max_terms=32))
-        if not deliv_stems or not cand_stems:
-            return False
         overlap = deliv_stems & cand_stems
+
+        # 1c. Explicitly opened via `memory_open` AND echoed by at least 1 content stem in reply
+        if opened and len(overlap) >= 1:
+            return "cited"
+
+        # 2. Likely used: >= 2 distinct non-stopword concept stems overlap
         if len(overlap) >= 2:
-            return True
-        # A single distinctive/rare stem (len >= 6) counts only if it is verbatim or stemmed match in delivered reply
+            return "likely_used"
+
+        # 2b. Multi-word quoted phrase from candidate reproduced verbatim in delivered reply
+        norm_deliv = re.sub(r"\s+", " ", _norm(deliv))
+        for qm in _QUOTE_RE.finditer(cand):
+            phrase = re.sub(r"\s+", " ", _norm(qm.group(1))).strip()
+            if len(phrase) >= 6 and " " in phrase and phrase in norm_deliv:
+                return "likely_used"
+
+        # 3. Single-word overlap -> strictly lexical_only (NO cooldown!)
         if len(overlap) == 1:
-            only = next(iter(overlap))
-            if len(only) >= 6:
-                return True
-        return False
+            return "lexical_only"
+        return "unused"
+
+    @classmethod
+    def _is_text_actually_used(
+        cls,
+        candidate_text: str,
+        delivered_text: str,
+        *,
+        key: str = "",
+        opened: bool = False,
+    ) -> bool:
+        """Return True ONLY for `cited` or `likely_used` matches (NEVER single-word `lexical_only`)."""
+        return cls._classify_usage_match(candidate_text, delivered_text, key=key, opened=opened) in ("cited", "likely_used")
 
     def mark_used(
         self,
@@ -242,11 +287,11 @@ class AssociationEngine:
         opened_refs: Optional[Sequence[Any]] = None,
         now: Optional[float] = None,
     ) -> dict[str, list[str]]:
-        """v11.0 3-stage memory usage tracking (`surfaced` vs `opened` vs `actually_used`).
+        """v11.1 3-stage + 3-tier memory usage tracking (`surfaced` / `opened` / `actually_used`,
+        separating `cited`, `likely_used`, and `lexical_only`).
 
-        When `delivered_text` or `opened_refs` is supplied, ONLY memories/lore that were
-        `actually_used` in Slavik's delivered reply are placed on reuse cooldown — preventing
-        unused surfaced context from being hidden while cooling down overused running gags.
+        When `delivered_text` or `opened_refs` is supplied, ONLY `cited` and `likely_used` memories/lore
+        are placed on reuse cooldown — single common-word `lexical_only` coincidences NEVER trigger cooldown!
         (When both are None, preserves legacy cooldown-all behavior for older callers.)
         """
         cid = int(chat_id)
@@ -256,7 +301,9 @@ class AssociationEngine:
         while len(self._cooldowns) > self.max_chats:
             self._cooldowns.popitem(last=False)
 
-        stats = self._usage_stats.setdefault(cid, {"surfaced": 0, "opened": 0, "actually_used": 0})
+        stats = self._usage_stats.setdefault(
+            cid, {"surfaced": 0, "opened": 0, "actually_used": 0, "cited": 0, "likely_used": 0, "lexical_only": 0}
+        )
         self._usage_stats.move_to_end(cid)
         while len(self._usage_stats) > self.max_chats:
             self._usage_stats.popitem(last=False)
@@ -288,17 +335,29 @@ class AssociationEngine:
         for k in surfaced_keys:
             if k.startswith("mem:") and k[4:].isdigit() and int(k[4:]) in opened_ids:
                 opened_keys.append(k)
+        opened_key_set = set(opened_keys)
 
         selective = (delivered_text is not None) or (opened_refs is not None)
+        cited_keys: list[str] = []
+        likely_keys: list[str] = []
+        lexical_only_keys: list[str] = []
         used_keys: list[str] = []
         if not selective:
             # Legacy compatibility mode when caller didn't pass delivered_text/opened_refs
             used_keys = list(surfaced_keys)
+            likely_keys = list(surfaced_keys)
         else:
             deliv = str(delivered_text or "").strip()
             for k, cand_txt in surfaced_map.items():
-                if self._is_text_actually_used(cand_txt, deliv, key=k):
+                tier = self._classify_usage_match(cand_txt, deliv, key=k, opened=(k in opened_key_set))
+                if tier == "cited":
+                    cited_keys.append(k)
                     used_keys.append(k)
+                elif tier == "likely_used":
+                    likely_keys.append(k)
+                    used_keys.append(k)
+                elif tier == "lexical_only":
+                    lexical_only_keys.append(k)
 
         for k in used_keys:
             ttl = self.self_lore_cooldown_sec if k.startswith("self:") else self.assoc_cooldown_sec
@@ -307,10 +366,16 @@ class AssociationEngine:
         stats["surfaced"] += len(surfaced_keys)
         stats["opened"] += len(opened_keys)
         stats["actually_used"] += len(used_keys)
+        stats["cited"] = int(stats.get("cited") or 0) + len(cited_keys)
+        stats["likely_used"] = int(stats.get("likely_used") or 0) + len(likely_keys)
+        stats["lexical_only"] = int(stats.get("lexical_only") or 0) + len(lexical_only_keys)
         return {
             "surfaced": surfaced_keys,
             "opened": opened_keys,
             "actually_used": used_keys,
+            "cited": cited_keys,
+            "likely_used": likely_keys,
+            "lexical_only": lexical_only_keys,
         }
 
     async def surface_associations(

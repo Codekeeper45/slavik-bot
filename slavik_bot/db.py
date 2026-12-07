@@ -717,6 +717,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
     ("messages", "reactions_json", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -2718,15 +2720,48 @@ class Database:
         recurrence: str = "",
         created_by: int = 0,
         thread_id: int = 0,
+        source_event_id: int = 0,
+        source_loop_id: int = 0,
     ) -> int:
         async with self._write_lock:
             cur = await self.conn.execute(
-                "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id) "
-                "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-                (chat_id, target_user[:80], about[:280], ping_at, time.time(), (recurrence or "")[:20], int(created_by or 0), int(thread_id or 0)),
+                "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id, source_event_id, source_loop_id) "
+                "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+                (
+                    chat_id,
+                    target_user[:80],
+                    about[:280],
+                    ping_at,
+                    time.time(),
+                    (recurrence or "")[:20],
+                    int(created_by or 0),
+                    int(thread_id or 0),
+                    int(source_event_id or 0),
+                    int(source_loop_id or 0),
+                ),
             )
             await self.conn.commit()
             return int(cur.lastrowid or 0)
+
+    async def has_active_agenda_for_source(
+        self, chat_id: int, *, source_event_id: int = 0, source_loop_id: int = 0
+    ) -> bool:
+        """Check whether an open promise/open_loop already has a pending/sending agenda item."""
+        if int(source_event_id or 0) > 0:
+            cur = await self.conn.execute(
+                "SELECT 1 FROM agenda_items WHERE chat_id = ? AND source_event_id = ? AND status IN ('pending', 'sending') LIMIT 1",
+                (int(chat_id), int(source_event_id)),
+            )
+            if await cur.fetchone():
+                return True
+        if int(source_loop_id or 0) > 0:
+            cur = await self.conn.execute(
+                "SELECT 1 FROM agenda_items WHERE chat_id = ? AND source_loop_id = ? AND status IN ('pending', 'sending') LIMIT 1",
+                (int(chat_id), int(source_loop_id)),
+            )
+            if await cur.fetchone():
+                return True
+        return False
 
     async def list_chat_agenda(self, chat_id: int, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
         cur = await self.conn.execute(

@@ -207,6 +207,28 @@ async def list_unresolved_relationship_notes(
     return [dict(r) for r in await cur.fetchall()]
 
 
+async def get_relationship_event(
+    engine: Any,
+    chat_id: int,
+    event_id: int,
+) -> Optional[dict[str, Any]]:
+    """Fetch a single grounded relationship episode by ID (used when executing linked proactive promises)."""
+    await engine.ensure_schema()
+    cid = int(chat_id)
+    eid = int(event_id or 0)
+    if eid <= 0:
+        return None
+    cur = await engine.ro_conn.execute(
+        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
+                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
+           FROM relationship_events
+           WHERE chat_id = ? AND id = ? LIMIT 1""",
+        (cid, eid),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
 async def resolve_relationship_unresolved_note(engine: Any, *, chat_id: int, event_id: int) -> bool:
     """Clear `unresolved_note` once a promised follow-up has been handled."""
     await engine.ensure_schema()

@@ -337,43 +337,70 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
-                # Anti-duplicate & mid-flight clarification guard (#2112: prevents double render & double quota spend!)
+                # Anti-duplicate & mid-flight clarification guard (#2112: links strictly to explicit job/reply/amendment!)
                 active_jobs = c.art.get_active_jobs(c.chat_id)
                 # Jobs of THIS turn are a planned batch (several pictures in one album), not duplicates.
                 if active_jobs and c.art_jobs_spawned_in_turn == 0:
-                    aj = active_jobs[-1]
+                    # Prefer a job matching the user's reply_to_id, otherwise the user's own active job
+                    aj = (
+                        next((j for j in reversed(active_jobs) if c.reply_to_id and int(j.get("reply_to_msg_id") or 0) == int(c.reply_to_id)), None)
+                        or next((j for j in reversed(active_jobs) if c.sender_id and int(j.get("user_id") or 0) == int(c.sender_id)), None)
+                        or active_jobs[-1]
+                    )
                     age_s = int(aj.get("age_sec") or 0)
                     same_user = bool(c.sender_id and int(aj.get("user_id") or 0) == int(c.sender_id))
+                    replied_to_job = bool(c.reply_to_id and int(aj.get("reply_to_msg_id") or 0) == int(c.reply_to_id))
                     p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
                     aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
                     overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
+                    # A brand-new standalone order starting with «нарисуй/сгенерируй/создай...» with low overlap is NEVER hijacked as an amendment!
+                    is_fresh_standalone_order = bool(
+                        not bool(args.get("edit_mode", False))
+                        and not replied_to_job
+                        and overlap < 0.45
+                        and re.match(
+                            r"^\s*(?:нарисуй|сгенерир\w*|создай|изобраз\w*|сделай\s+(?:арт|картин\w*|рисун\w*|портрет|стикер|комикс|мем))\b",
+                            prompt.lower(),
+                        )
+                    )
+                    is_amendment_phrase = bool(
+                        re.search(
+                            r"^\s*(?:и\s+|а\s+|ещ[её]\s+|только\s+)?(?:добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|сделай\s+(?:его|её|ее|их|фон|цвет|глаза|руки)|вместо|без\s+)",
+                            prompt.lower(),
+                        )
+                    )
                     is_clarification_like = bool(
                         same_user
                         and age_s < 120
+                        and not is_fresh_standalone_order
                         and (
                             bool(args.get("edit_mode", False))
-                            or overlap >= 0.30
-                            or re.search(
-                                r"\b(добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|вместо|только\s+без|ещ[её]\s+(?:туда|ему|ей|им|на|добав)|фон\w*|очки|шляп\w*|улыб\w*|надпис\w*)\b",
-                                prompt.lower(),
-                            )
+                            or replied_to_job
+                            or overlap >= 0.45
+                            or is_amendment_phrase
                         )
                     )
                     if is_clarification_like and hasattr(c.art, "attach_clarification_to_active_job"):
-                        fold_res = c.art.attach_clarification_to_active_job(c.chat_id, prompt, user_id=c.sender_id)
+                        fold_res = c.art.attach_clarification_to_active_job(
+                            c.chat_id,
+                            prompt,
+                            user_id=c.sender_id,
+                            target_job_id=str(aj.get("job_id") or ""),
+                            reply_to_msg_id=int(c.reply_to_id or 0),
+                        )
                         if fold_res and fold_res.get("folded"):
                             return (
                                 f"Уточнение вшито прямо в уже идущую генерацию #{fold_res['job_id']} (идёт {fold_res['age_sec']}с) — "
                                 "лишний дубль не запускаю и дополнительную квоту не трачу! Коротко скажи в чате, что учёл правку."
                             )
-                        if fold_res and not fold_res.get("folded") and age_s < 90:
+                        if fold_res and fold_res.get("queued_late_edit"):
                             return (
-                                f"Арт #{fold_res['job_id']} уже на финальной стадии рендера ({fold_res['age_sec']}с) — "
-                                "параллельный дубль НЕ запускаю, чтобы не сжечь вторую квоту и не прислать две конфликтующие картинки. "
-                                "Коротко предупреди, что текущий кадр вот-вот долетит, и если уточнение всё ещё понадобится — сразу подправишь его по факту."
+                                f"Уточнение поставлено в автоматическую доправку сразу после текущего рендера #{fold_res['job_id']} "
+                                f"(идёт {fold_res['age_sec']}с) — пайплайн сам применит правку к готовому кадру перед доставкой, "
+                                "параллельный дубль и вторую квоту не трачу! Коротко скажи в чате, что правка подхватится в этой же выдаче."
                             )
                     is_explicit_redo = bool(re.search(r"\b(ещ[её]\s+раз|перегенер\w*|передел\w*|разукрас\w*|измен\w*|заново|друг\w+)\b", prompt.lower()))
-                    if (not c.is_owner and age_s < 210) or (age_s < 200 and overlap >= 0.45 and not is_explicit_redo):
+                    if (not c.is_owner and age_s < 210 and not is_fresh_standalone_order) or (age_s < 200 and overlap >= 0.45 and not is_explicit_redo):
                         return (
                             f"В этом чате прямо сейчас уже рисуется арт #{aj['job_id']} («{str(aj.get('raw_request') or '')[:80]}», идёт {age_s}с). "
                             "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."

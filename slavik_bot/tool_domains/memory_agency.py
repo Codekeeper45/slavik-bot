@@ -41,10 +41,11 @@ async def handle_memory_tool(
         lane = str(args.get("lane") or args.get("kind") or "all").strip().lower()
         mode_ov = str(args.get("mode") or "").strip().lower() or None
         if lane == "my_trace":
-            traces = await c.db.list_turn_traces(limit=120, chat_id=c.chat_id)
+            traces = await c.db.list_turn_traces(limit=400, chat_id=c.chat_id) if hasattr(c.db, "list_turn_traces") else []
+            has_older_traces = len(traces) >= 400
             q_toks = [t.lower() for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{3,}", q_m)][:8]
             mid_q_m = re.search(r"#?(\d{2,10})", q_m)
-            mid_q = int(mid_q_m.group(1)) if mid_q_m else 0
+            mid_q = int(args.get("msg_id") or args.get("message_id") or 0) or (int(mid_q_m.group(1)) if mid_q_m else 0)
 
             # Resolve optional participant mentioned in query for targeted matching
             q_uid = 0
@@ -148,7 +149,21 @@ async def handle_memory_tool(
                 ]
                 err_s = str(tr.get("error") or "").strip()
                 sup_s = str(tr.get("suppressed_reason") or "").strip()
-                status_lbl = f"ошибка: {err_s[:80]}" if err_s else (f"пропущено: {sup_s}" if sup_s else ("доставлено " + ",".join(f"#{i}" for i in sent_ids) if sent_ids else "выполнено"))
+                _delivery_tools = {
+                    "send_voice", "send_sticker", "send_web_image", "generate_art",
+                    "reply_to_message", "media_vault", "send_fandom_image", "video_to_meme",
+                }
+                _has_delivery_tool = any(str(s.get("tool") or "") in _delivery_tools for s in item["steps"])
+                if err_s:
+                    status_lbl = f"ошибка: {err_s[:80]}"
+                elif sup_s:
+                    status_lbl = f"пропущено: {sup_s}"
+                elif sent_ids:
+                    status_lbl = "доставлено " + ",".join(f"#{i}" for i in sent_ids)
+                elif _has_delivery_tool:
+                    status_lbl = "выполнено через медиа-инструмент (проверь доставку по шагам)"
+                else:
+                    status_lbl = "доставка не подтверждена (нет подтверждённых #msg_id отправки)"
                 parts_l = [f"[{dt_s} запрос #{trig_id}{(' от ' + who_t) if who_t else ''}] «{req_s}»"]
                 if step_txts:
                     parts_l.append("действия: " + "; ".join(step_txts))
@@ -159,51 +174,152 @@ async def handle_memory_tool(
                     fu_s = "; ".join(f"#{f['msg_id']} {f['sender']}: «{f['text'][:100]}»" for f in item["followups"][:2])
                     parts_l.append(f"реакция человека: {fu_s}")
                 lines_t.append(" | ".join(parts_l))
-            hdr_t = f"Поиск по собственному опыту Славика (проверено последних ходов: {len(traces)}, совпадений: {len(picked)}" + (f", запрос: «{q_m}»" if q_m else "") + "):\n"
+            older_note = " (в истории могут быть более ранние ходы)" if has_older_traces else ""
+            hdr_t = (
+                f"Поиск по собственному опыту Славика (проверено последних ходов: {len(traces)}{older_note}, "
+                f"совпадений: {len(picked)}" + (f", запрос: «{q_m}»" if q_m else "") + "):\n"
+            )
             return wrap_untrusted(
                 "история твоих прошлых слов и действий",
                 hdr_t + "\n".join(lines_t) + "\n(Пересказывай людям простыми словами без тех-названий инструментов!)",
             )
 
         if lane == "artifact_history":
-            # Reconstruct complete provenance of a delivered artifact (image/comic/collage/voice/file)
-            # from art_generations + media_vault + turn_traces + human follow-up critiques!
+            # Reconstruct strict lineage of a specific delivered artifact (NO time-proximity merging & NO unrelated fallback!).
+            raw_mid_arg = args.get("msg_id") or args.get("message_id") or 0
+            try:
+                explicit_mid = int(raw_mid_arg or 0)
+            except (TypeError, ValueError):
+                explicit_mid = 0
             mid_m = re.search(r"#?(\d{2,10})", q_m)
-            target_mid = int(mid_m.group(1)) if mid_m else int(getattr(c, "reply_to_msg_id", 0) or 0)
+            reply_mid = int(getattr(c, "reply_to_id", 0) or getattr(c, "reply_to_msg_id", 0) or 0)
+            target_mid = explicit_mid or (int(mid_m.group(1)) if mid_m else 0) or reply_mid
             gaps: list[str] = []
             versions: list[dict[str, Any]] = []
             art_rows: list[dict[str, Any]] = []
-            if hasattr(c.db, "get_art_generation") and target_mid > 0:
-                ag_direct = await c.db.get_art_generation(c.chat_id, target_mid)
+            mode_ah = "targeted" if (target_mid > 0 or bool(q_m)) else "recent_index"
+
+            def _extract_ref_keys(ag_row: dict[str, Any]) -> tuple[set[int], set[int]]:
+                mids_r: set[int] = set()
+                vids_r: set[int] = set()
+                refs_l = ag_row.get("refs")
+                if isinstance(refs_l, str):
+                    try:
+                        refs_l = json.loads(refs_l)
+                    except Exception:
+                        refs_l = []
+                for ro in (refs_l if isinstance(refs_l, list) else ()):
+                    if isinstance(ro, dict):
+                        if ro.get("msg_id") and str(ro.get("msg_id")).isdigit():
+                            mids_r.add(int(ro["msg_id"]))
+                        if ro.get("vault_id") and str(ro.get("vault_id")).isdigit():
+                            vids_r.add(int(ro["vault_id"]))
+                return mids_r, vids_r
+
+            recent_ags: list[dict[str, Any]] = []
+            if hasattr(c.db, "list_recent_art_generations"):
+                recent_ags = await c.db.list_recent_art_generations(c.chat_id, limit=40)
+            ag_by_mid: dict[int, dict[str, Any]] = {
+                int(ag["msg_id"]): ag for ag in recent_ags if int(ag.get("msg_id") or 0) > 0
+            }
+
+            if target_mid > 0:
+                ag_direct = ag_by_mid.get(target_mid)
+                if ag_direct is None and hasattr(c.db, "get_art_generation"):
+                    ag_direct = await c.db.get_art_generation(c.chat_id, target_mid)
                 if ag_direct:
                     art_rows.append(ag_direct)
-            if hasattr(c.db, "list_recent_art_generations"):
-                recent_ags = await c.db.list_recent_art_generations(c.chat_id, limit=12)
-                seen_ag = {int(a.get("msg_id") or 0) for a in art_rows}
+                    ag_by_mid[int(ag_direct["msg_id"])] = ag_direct
+                else:
+                    # Check if target_mid is a reply to an art generation (up to 3 ancestor hops) or a source ref cited by one
+                    walk_mid = target_mid
+                    visited_w: set[int] = set()
+                    for _ in range(3):
+                        if walk_mid <= 0 or walk_mid in visited_w:
+                            break
+                        visited_w.add(walk_mid)
+                        mrow_w = await c.db.get_message_by_id(c.chat_id, walk_mid)
+                        if not mrow_w:
+                            break
+                        p_mid = int(mrow_w.get("reply_to_msg_id") or 0)
+                        if p_mid > 0:
+                            ag_p = ag_by_mid.get(p_mid) or (
+                                await c.db.get_art_generation(c.chat_id, p_mid)
+                                if hasattr(c.db, "get_art_generation")
+                                else None
+                            )
+                            if ag_p:
+                                art_rows.append(ag_p)
+                                ag_by_mid[int(ag_p["msg_id"])] = ag_p
+                                break
+                        walk_mid = p_mid
+                    if not art_rows:
+                        for ag in recent_ags:
+                            r_mids, _ = _extract_ref_keys(ag)
+                            if target_mid in r_mids:
+                                art_rows.append(ag)
+
+                # Expand strictly via EXPLICIT lineage links (ref msg_id, shared edit source ref, same job_id, direct reply chain).
+                # NEVER merge unrelated drawings merely because their timestamps are close!
+                if art_rows:
+                    reply_parent_cache: dict[int, int] = {}
+                    for mid_k in ag_by_mid:
+                        try:
+                            mr_k = await c.db.get_message_by_id(c.chat_id, mid_k)
+                            reply_parent_cache[mid_k] = int((mr_k or {}).get("reply_to_msg_id") or 0)
+                        except Exception:
+                            reply_parent_cache[mid_k] = 0
+
+                    linked_ids: set[int] = {int(a["msg_id"]) for a in art_rows if int(a.get("msg_id") or 0) > 0}
+                    changed = True
+                    while changed:
+                        changed = False
+                        cur_nodes = [ag_by_mid[m] for m in list(linked_ids) if m in ag_by_mid]
+                        cur_jobs = {str(a.get("job_id") or "").strip() for a in cur_nodes if str(a.get("job_id") or "").strip()}
+                        cur_edit_src_mids: set[int] = set()
+                        cur_edit_src_vids: set[int] = set()
+                        for a in cur_nodes:
+                            rm, rv = _extract_ref_keys(a)
+                            if a.get("edit_mode"):
+                                cur_edit_src_mids |= rm
+                                cur_edit_src_vids |= rv
+                        for cand_mid, cand_ag in ag_by_mid.items():
+                            if cand_mid in linked_ids:
+                                continue
+                            c_mids, c_vids = _extract_ref_keys(cand_ag)
+                            c_job = str(cand_ag.get("job_id") or "").strip()
+                            cites_us = bool(c_mids & linked_ids)
+                            we_cite_it = any(cand_mid in _extract_ref_keys(a)[0] for a in cur_nodes)
+                            same_job = bool(c_job and c_job in cur_jobs)
+                            reply_linked = (
+                                reply_parent_cache.get(cand_mid, 0) in linked_ids
+                                or any(reply_parent_cache.get(m, 0) == cand_mid for m in linked_ids)
+                            )
+                            shared_edit_src = bool(
+                                cand_ag.get("edit_mode")
+                                and ((c_mids & cur_edit_src_mids) or (c_vids & cur_edit_src_vids))
+                            )
+                            if cites_us or we_cite_it or same_job or reply_linked or shared_edit_src:
+                                linked_ids.add(cand_mid)
+                                art_rows.append(cand_ag)
+                                changed = True
+                else:
+                    gaps.append(
+                        f"артефакт #{target_mid} не найден в журнале art_generations и не связан с недавними правками — "
+                        "посторонние генерации чата намеренно НЕ подставлены"
+                    )
+            elif q_m:
+                q_tks = re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", q_m.lower())[:6]
                 for ag in recent_ags:
-                    amid = int(ag.get("msg_id") or 0)
-                    if amid in seen_ag:
-                        continue
-                    # Include same job/thread chain or keyword-matching recent generations
-                    if not art_rows and not target_mid:
+                    hay_a = f"{ag.get('raw_request','')} {ag.get('scene_prompt','')} {ag.get('ref_notes','')}".lower()
+                    if q_tks and any(tk in hay_a for tk in q_tks):
                         art_rows.append(ag)
-                        seen_ag.add(amid)
-                    elif q_m and not mid_m:
-                        hay_a = f"{ag.get('raw_request','')} {ag.get('scene_prompt','')} {ag.get('ref_notes','')}".lower()
-                        if any(tk in hay_a for tk in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", q_m.lower())[:5]):
-                            art_rows.append(ag)
-                            seen_ag.add(amid)
-                    elif art_rows:
-                        # Pull earlier/later edits within 20 minutes or referencing the same msg_id in refs_json
-                        ref_blob = json.dumps(ag.get("refs") or [], ensure_ascii=False)
-                        base_ts = float(art_rows[0].get("created_at") or 0)
-                        if (str(target_mid) in ref_blob) or (base_ts > 0 and abs(float(ag.get("created_at") or 0) - base_ts) <= 1800.0):
-                            art_rows.append(ag)
-                            seen_ag.add(amid)
+                if not art_rows:
+                    gaps.append(f"по запросу «{q_m}» в журнале art_generations совпадений не найдено (посторонние арты не подставлены)")
+            else:
+                art_rows = recent_ags[:5]
 
             art_rows.sort(key=lambda x: int(x.get("msg_id") or 0))
-            if not art_rows and hasattr(c.db, "list_recent_art_generations"):
-                art_rows = await c.db.list_recent_art_generations(c.chat_id, limit=5)
 
             delivered_mids: list[int] = []
             for ag in art_rows[-6:]:
@@ -293,6 +409,7 @@ async def handle_memory_tool(
             payload_ah = {
                 "ok": True,
                 "lane": "artifact_history",
+                "mode": mode_ah,
                 "target_msg_id": target_mid,
                 "target_message": target_msg_info,
                 "versions_count": len(versions),
