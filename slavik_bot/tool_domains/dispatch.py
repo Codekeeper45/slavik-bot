@@ -485,7 +485,8 @@ class ToolDispatchMixin:
                     skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
                 )
                 if not q.allowed:
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
+                    from ..quotas import format_quota_denial_reason
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
                 resolved_names: list[str] = []
                 unresolved_names: list[str] = []
                 for pn in p_raw:
@@ -502,7 +503,9 @@ class ToolDispatchMixin:
                 from .batch_helpers import layout_ref_slots
                 _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
                              + [f"веб-реф ({ru[:45]})" for ru in ref_urls])
-                _avs = ([c.sender_name] if include_sender_av_arg else []) + [rn for rn in resolved_names if rn != c.sender_name]
+                _avs = ([c.sender_name] if include_sender_av_arg else []) + [
+                    rn for rn in resolved_names if not (include_sender_av_arg and rn == c.sender_name)
+                ]
                 _ex_used, _av_single, _av_sheet, _dropped = layout_ref_slots(_explicit, _avs)
                 refs_planned: list[str] = list(_ex_used) + [f"аватар {rn}" for rn in _av_single]
                 if _av_sheet:
@@ -606,7 +609,8 @@ class ToolDispatchMixin:
                     )
                 q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
                 if not q.allowed:
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {q.warning_text}"
+                    from ..quotas import format_quota_denial_reason
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
                 cnt = 6 if int(args.get("count") or 4) >= 5 else 4
                 job = c.art.spawn_sticker_pack_sheet(
                     client=c.client,

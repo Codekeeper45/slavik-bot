@@ -104,7 +104,9 @@ def exec_read_skill(
             help_lines: list[str] = ["═══ SANDBOX SDK SIGNATURES ═══"]
             for topic in help_topics[:8]:
                 ql = topic.lower()
-                found_m: list[str] = []
+                exact_m: list[str] = []
+                name_m: list[str] = []
+                doc_m: list[str] = []
                 for mname in sorted(dir(api_cls)):
                     if mname.startswith("_"):
                         continue
@@ -112,12 +114,20 @@ def exec_read_skill(
                     if not callable(fn):
                         continue
                     doc = (inspect.getdoc(fn) or "").strip()
-                    if ql == mname.lower() or ql in mname.lower() or ql in doc.lower():
+                    ml = mname.lower()
+                    if ql == ml or ql in ml or ql in doc.lower():
                         try:
                             sig = str(inspect.signature(fn)).replace("(self, ", "(").replace("(self)", "()")
                         except Exception:
                             sig = "(...)"
-                        found_m.append(f"{mname}{sig}\n  {doc[:260]}")
+                        entry = f"{mname}{sig}\n  {doc[:260]}"
+                        if ql == ml:
+                            exact_m.append(entry)
+                        elif ql in ml:
+                            name_m.append(entry)
+                        else:
+                            doc_m.append(entry)
+                found_m = exact_m + name_m + doc_m
                 if found_m:
                     help_lines.append("\n".join(found_m[:6]))
                 else:
@@ -436,6 +446,16 @@ def _build_isolated_chat_memdb(db_path: Path, chat_id: int) -> tuple[sqlite3.Con
     mem.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
     mem.create_function("word_count", 1, lambda s: len(str(s or "").split()))
     mem.create_function("char_len", 1, lambda s: len(str(s or "")))
+
+    def _sql_regexp(pattern: Any, value: Any) -> int:
+        if pattern is None or value is None:
+            return 0
+        try:
+            return 1 if re.search(str(pattern), str(value), flags=re.IGNORECASE | re.UNICODE) else 0
+        except re.error:
+            return 0
+
+    mem.create_function("regexp", 2, _sql_regexp)
     mem.execute(
         """CREATE TABLE chat_messages (
             msg_id INTEGER PRIMARY KEY,
@@ -498,6 +518,7 @@ def run_chat_sql_sync(
     *,
     params: Optional[Sequence[Any]] = None,
     limit: int = 200,
+    max_limit: int = 500,
     timeout_ms: int = 180,
 ) -> dict[str, Any]:
     """Execute a strictly isolated read-only SQL SELECT on `chat_messages` of `chat_id`."""
@@ -561,7 +582,8 @@ def run_chat_sql_sync(
             except Exception:
                 pass
 
-    lim = max(1, min(500, int(limit or 200)))
+    lim_cap = max(1, min(2000, int(max_limit or 500)))
+    lim = max(1, min(lim_cap, int(limit or 200)))
     with entry_lock:
         deadline = time.monotonic() + max(0.05, float(timeout_ms) / 1000.0)
         aborted = {"flag": False}
@@ -596,7 +618,15 @@ def run_chat_sql_sync(
         except sqlite3.OperationalError as oe:
             if aborted["flag"] or "interrupted" in str(oe).lower():
                 return {"ok": False, "error": f"SQL-запрос прерван по таймауту ({timeout_ms}мс) — упрости запрос."}
-            return {"ok": False, "error": f"SQL ошибка: {oe}"}
+            err_s = str(oe)
+            hint = ""
+            if "no such column" in err_s.lower():
+                hint = (
+                    " | Доступные колонки chat_messages: msg_id, ts, date_local, hour_local, sender_id, "
+                    "sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id "
+                    "(функции: lower(text), text REGEXP '...', word_count(text), char_len(text))."
+                )
+            return {"ok": False, "error": f"SQL ошибка: {err_s}{hint}"}
         except sqlite3.DatabaseError as de:
             return {"ok": False, "error": f"SQL отклонён защитой: {de}"}
         finally:
@@ -613,8 +643,11 @@ async def exec_chat_sql(
     *,
     params: Optional[Sequence[Any]] = None,
     limit: int = 200,
+    max_limit: int = 500,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(run_chat_sql_sync, Path(db_path), int(chat_id), sql, params=params, limit=limit)
+    return await asyncio.to_thread(
+        run_chat_sql_sync, Path(db_path), int(chat_id), sql, params=params, limit=limit, max_limit=max_limit
+    )
 
 
 # ==============================================================================
