@@ -1496,7 +1496,13 @@ class LLMClient:
                 if not ogg or len(ogg) < 300:
                     return ""
                 aud_m = audio_model or self.settings.default_audio_model
-                txt = (await self.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_m) or "").strip()
+                txt = (
+                    await asyncio.wait_for(
+                        self.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_m),
+                        timeout=25.0,
+                    )
+                    or ""
+                ).strip()
                 return txt
             except Exception as e:
                 log.debug("video_describe parallel STT skipped: %s", e)

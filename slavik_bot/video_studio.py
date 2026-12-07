@@ -388,6 +388,7 @@ async def download_external_media(
                 except ImportError:
                     return {"ok": False, "error": "yt-dlp не установлен на хосте."}
 
+                use_remote_ranges = platform in ("youtube", "twitch")
                 profiles: list[Optional[list[str]]] = [None, ["android", "ios"], ["web"]] if platform == "youtube" else [None]
                 last_err = ""
                 for idx_p, clients in enumerate(profiles):
@@ -398,7 +399,12 @@ async def download_external_media(
                             pass
                     outtmpl = str(work_dir / "yt_clip.%(ext)s")
                     ydl_opts = _ytdlp_studio_opts(
-                        outtmpl, start_sec=s0, end_sec=e0, max_height=h, audio_only=audio_only, yt_clients=clients
+                        outtmpl,
+                        start_sec=(s0 if use_remote_ranges else 0.0),
+                        end_sec=(e0 if use_remote_ranges else 0.0),
+                        max_height=h,
+                        audio_only=audio_only,
+                        yt_clients=clients,
                     )
 
                     def _dl_sync(opts: dict[str, Any]) -> tuple[str, Optional[Path]]:
@@ -417,6 +423,11 @@ async def download_external_media(
                         if t_got:
                             title = t_got
                         if p_got is not None:
+                            if not use_remote_ranges and (s0 > 0.05 or e0 > 0.05):
+                                ext_t = ".ogg" if audio_only else (p_got.suffix.lower() or ".mkv")
+                                sliced_p = work_dir / f"yt_local_cut{ext_t}"
+                                if await _ffmpeg_slice_file(p_got, sliced_p, start_sec=s0, end_sec=e0, audio_only=audio_only):
+                                    p_got = sliced_p
                             got_file = p_got
                             backend = f"yt-dlp({','.join(clients) if clients else 'default'})"
                             break
