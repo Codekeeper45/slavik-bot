@@ -1690,7 +1690,10 @@ class ToolDispatchMixin:
                     self._consume_media_send()
                     bio = io.BytesIO(crop_b)
                     bio.name = "crop_stage1.jpg"
-                    await c.sender.send_file_safe(c.client, c.chat_id, bio, caption=res.get("public_prompt") or "", reply_to=c.msg_id, action="photo")
+                    await c.sender.send_file_safe(
+                        c.client, c.chat_id, bio, caption=res.get("public_prompt") or "",
+                        reply_to=c.msg_id, action="photo", thread_id=int(c.thread_id or 0),
+                    )
                     c.sent_media_in_turn = True
                 return json.dumps(res, ensure_ascii=False)
 
@@ -1737,7 +1740,11 @@ class ToolDispatchMixin:
                         if res.get("winner")
                         else (f"Этап {res.get('stage')}/4 ({res.get('points')} очков)!" if not res.get("revealed") else f"Полная картинка! Ответ: {res.get('answer')}")
                     )
-                    await c.sender.send_file_safe(c.client, target_cid, bio, caption=cap, reply_to=(c.msg_id if target_cid == c.chat_id else None), action="photo")
+                    await c.sender.send_file_safe(
+                        c.client, target_cid, bio, caption=cap,
+                        reply_to=(c.msg_id if target_cid == c.chat_id else None),
+                        action="photo", thread_id=int(c.thread_id or 0),
+                    )
                     c.sent_media_in_turn = True
                 return json.dumps(res, ensure_ascii=False, default=str)
 

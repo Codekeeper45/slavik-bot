@@ -110,14 +110,6 @@ def bind_bot_game_runtime(bot: Any) -> None:
                     )
                 except Exception:
                     pass
-            if mid_i and getattr(bot.sender, "_sim_capture_chat_id", 0) == int(chat_id):
-                bot.sender._sim_capture_out.append({
-                    "kind": "photo",
-                    "msg_id": mid_i,
-                    "filename": filename or "board.png",
-                    "text": (caption or "")[:950],
-                    "thread_id": tid_i,
-                })
             return mid_i
         except Exception:
             return 0

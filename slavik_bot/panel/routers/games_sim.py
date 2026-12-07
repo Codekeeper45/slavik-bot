@@ -337,8 +337,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
             strict_hard_limits=0,
             daily_msg_limit=0,
             daily_art_limit=0,
-            user_daily_msg_limit=0,
-            user_daily_art_limit=0,
+            user_daily_msg_limit=200,
+            user_daily_art_limit=30,
             active_hours="",
         )
         return {
