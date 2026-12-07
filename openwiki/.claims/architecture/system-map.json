@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:357f602a10951a745a7927dc0e8715277f0f8a99983d7cd4d81ad49d0d12325b",
+  "pageVersion": "sha256:037e26b83b290a218e6df4049556966a9aaf153064f7b7df6d707785735aa2c1",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
@@ -34,25 +34,25 @@
     },
     {
       "id": "claim_576c96ee5eca4329902e4d16e7a5cb3e",
-      "statement": "Admin Panel 2.0 mounts six modular /api/v2 FastAPI routers (recall, participants, world, graph, engine, telemetry) over a shared PanelContext protected by require_auth and same-origin CSRF verification (verify_same_origin) across both /api/* and /api/v2/* mutating cookie requests.",
+      "statement": "Admin Panel 2.0 mounts eight modular /api/v2 FastAPI routers (recall, participants, world, graph, engine, telemetry, games, games_sim) over a shared PanelContext protected by require_auth and fail-closed same-origin CSRF verification (verify_same_origin) across both /api/* and /api/v2/* mutating cookie requests.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/panel/__init__.py#L17-L22",
-          "version": "repo-lines-v1:sha256:4793fee27e679ba8c1db7a1a2b77fcc23171a655011a1565beada024f3d5673e:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjU3M2NiM2Y1OGMyZThkODliNmZlMGZjZTBhMDJhMzEzYTFhMGVjZjg3MjNiYTU0MWFmZTZlZGI5NDhlM2IyYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGU1NzNhNGY5ZDA2ZWQ5NjgzZDdkODE4NWViMjU0NWFkNGMzNWNhNzI4NjI1MGRlMDRhMDZhNTU4YzAwNzljYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjk0Yjk2ODc5NjNlMDBmZjBhNDFlNzU5YTYxYjJiZjQ5MGRmZjZkNzY5ZTYwZTVhZmQ3NzliYWI3NTZiNzUzMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+          "resource": "repo://slavik_bot/panel/__init__.py#L19-L24",
+          "version": "repo-lines-v1:sha256:f604abc91d4365fc0f74b9aaa43c249959070fe5792fe8782b35abedb6c07655:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjU3M2NiM2Y1OGMyZThkODliNmZlMGZjZTBhMDJhMzEzYTFhMGVjZjg3MjNiYTU0MWFmZTZlZGI5NDhlM2IyYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGU1NzNhNGY5ZDA2ZWQ5NjgzZDdkODE4NWViMjU0NWFkNGMzNWNhNzI4NjI1MGRlMDRhMDZhNTU4YzAwNzljYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjk0Yjk2ODc5NjNlMDBmZjBhNDFlNzU5YTYxYjJiZjQ5MGRmZjZkNzY5ZTYwZTVhZmQ3NzliYWI3NTZiNzUzMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
         },
         {
-          "resource": "repo://slavik_bot/panel/deps.py#L11-L36",
-          "version": "repo-lines-v1:sha256:915f79ff21e7d9a2a5bae5032d42d9a818dbda28f720e7be4c84d01cc4cf532c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNjZGU0NmFlMzRkMzVlYTkxNzQ5YzE1OWFlOWVmMDZkNzZlNzcyYmU0MGI4NWQwNzMwMDg5NWM1Y2FhNjkxMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY1MDBkYjQ5NWUzMGVhODA2NzhlMzNlNWM5MmZkYjIxZTRiYmIwMjEzNmE1YWI1ODQ1ZGVlZmIzZDM4OGNiNWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/panel/deps.py#L11-L42",
+          "version": "repo-lines-v1:sha256:0e1530a51259dc42ba195c5d84f83d79523ff0d551502adfc282797acfa53a0b:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZiNjVmZDM0MDQ1YjJkMGYwZGUwYzE0M2M3ZTVjNjFlZjkwYjc3MjEwMmJkNDcxZTU0YzFkYTAwNzU1ZmQzNDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY1MDBkYjQ5NWUzMGVhODA2NzhlMzNlNWM5MmZkYjIxZTRiYmIwMjEzNmE1YWI1ODQ1ZGVlZmIzZDM4OGNiNWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
     {
       "id": "claim_2f8d081db3884844a38cbd12b10e8ce8",
-      "statement": "The web panel fails closed with HTTP 401 when WEB_PANEL_TOKEN is unset, issues revocable server-side session cookies instead of storing the master token in cookies, enforces verify_same_origin CSRF checks in require_auth as well as /api/login and /api/logout, applies rate limiting to failed auth attempts, and serves the unified UI on / with /panel redirecting to /#mem_workbench.",
+      "statement": "The web panel fails closed with HTTP 401 when WEB_PANEL_TOKEN is unset, issues revocable server-side session cookies instead of storing the master token in cookies, adds security headers (X-Frame-Options, nosniff, Referrer-Policy, Cache-Control), enforces verify_same_origin CSRF checks in require_auth as well as /api/login and /api/logout, applies rate limiting to failed auth attempts, and serves the unified UI on / with /panel redirecting to /#mem_workbench.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/web_panel.py#L183-L284",
-          "version": "repo-lines-v1:sha256:704f2a5a180afeb626f03ad62938fe1a71d02450c714db9ea07cf791c8290922:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJhZTllN2Y0YjE0NGZmYmEyOGE4ZTg0YTlmZDk1NmQ1ZWY2NDc4MGUyOTM3ZTA4ZmE4ZWUyZTg2Njg2YmMyMDE3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlNjNmZjUzNDVkODcyZDUwMzBjMzg2ODk2MmRmMWRhNWI0ZGViNWVhZmRkNmM3M2RlNjZkZmM3NTc4ZGVjNDY5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI2MmQ2NTdjZDNkODk3NzNjYmM4ZDhiZGIxMTI5NzNhYzBiMWE3ZTAzNzY4MTM4ODZmZTY0Y2YxOWY0ZGUyMTdmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjZDhhYWQ1MjVkMjNhMDQ1YjFkNTRkMDNiMGQ5NDcwNjZjZTAwYjMwNmNjZWE2Zjg4MGFhMGUxZGUwOWMwYzI3In0"
+          "resource": "repo://slavik_bot/web_panel.py#L183-L320",
+          "version": "repo-lines-v1:sha256:7508328d1bf0658c2e7badef071c980ff399ea3b6c74e104d60a446d9756a5b8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJhZTllN2Y0YjE0NGZmYmEyOGE4ZTg0YTlmZDk1NmQ1ZWY2NDc4MGUyOTM3ZTA4ZmE4ZWUyZTg2Njg2YmMyMDE3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjNDg4YTIwNjJkZDc2ZDcwMzY2MGMwNDBhNTc5YTk3NmQ3NmEwM2M3ZWVjOGZlZThkYWVjYzQwYTA5MDg3MmE0IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI2MmQ2NTdjZDNkODk3NzNjYmM4ZDhiZGIxMTI5NzNhYzBiMWE3ZTAzNzY4MTM4ODZmZTY0Y2YxOWY0ZGUyMTdmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJiMTI4YzMyMTMxZmRmNGZhN2QyMWVhNjBmMTk2MWJlODQ1Mzg5NmVhYWNhZDQyMDdiMGEzMDgxYTMwNzgzMGU4In0"
         }
       ]
     },
@@ -112,13 +112,13 @@
         },
         {
           "resource": "repo://slavik_bot/games.py",
-          "version": "repo-file-v1:sha256:85b5bf120c74e799419f2e28aeffe9086203a28ff2065f4ae7427bd3a1c9909a"
+          "version": "repo-file-v1:sha256:a18fd843b477a2c4748212625692bac1f4b864eef98c2ee850430dbe0c9cbcd2"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T18:56:04.367Z"
+    "at": "2026-12-07T04:04:00.416Z"
   }
 }
