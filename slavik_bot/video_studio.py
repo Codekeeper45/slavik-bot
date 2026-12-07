@@ -108,6 +108,25 @@ def _detect_media_platform(url: str) -> str:
     return "web"
 
 
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Find available JS runtime(s) for yt-dlp EJS (YouTube challenge solver): deno -> node -> bun."""
+    import sys
+
+    runtimes: dict[str, dict[str, str]] = {}
+    home = Path.home()
+    venv_bin = Path(sys.executable).parent
+    candidates: list[tuple[str, list[Path]]] = [
+        ("deno", [venv_bin / "deno", home / ".deno" / "bin" / "deno", home / ".local" / "bin" / "deno"]),
+        ("node", [venv_bin / "node", home / ".local" / "bin" / "node", home / ".botuser" / "node" / "bin" / "node"]),
+        ("bun", [venv_bin / "bun", home / ".bun" / "bin" / "bun", home / ".local" / "bin" / "bun"]),
+    ]
+    for name, paths in candidates:
+        found = next((str(p) for p in paths if p.is_file()), None) or shutil.which(name)
+        if found:
+            runtimes[name] = {"path": str(found)}
+    return runtimes
+
+
 def _ytdlp_studio_opts(
     outtmpl: str,
     *,
@@ -117,11 +136,15 @@ def _ytdlp_studio_opts(
     audio_only: bool = False,
     yt_clients: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    import sys
-
     h = max(240, min(1080, int(max_height or 720)))
+    s0 = max(0.0, float(start_sec or 0.0))
+    e0 = max(0.0, float(end_sec or 0.0))
+    is_sliced = e0 > s0 + 0.2
     if audio_only:
         fmt = "bestaudio[ext=opus]/bestaudio[ext=m4a]/bestaudio/best"
+    elif is_sliced:
+        # When slicing a short segment from a multi-hour stream, never filter out formats by full-video filesize_approx
+        fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
     else:
         fmt = (
             f"bestvideo[height<={h}][filesize_approx<75M]+bestaudio[filesize_approx<20M]/"
@@ -134,25 +157,26 @@ def _ytdlp_studio_opts(
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
-        "socket_timeout": 25,
+        "socket_timeout": 20,
         "max_downloads": 1,
         "playlist_items": "1",
-        "max_filesize": MAX_STUDIO_DOWNLOAD_BYTES,
         "allowed_extractors": list(ALLOWED_STUDIO_EXTRACTORS),
         "retries": 2,
         "fragment_retries": 2,
     }
+    if not is_sliced:
+        # Post-download MAX_STUDIO_DOWNLOAD_BYTES check still enforces the hard ceiling for sliced downloads
+        opts["max_filesize"] = MAX_STUDIO_DOWNLOAD_BYTES
     if not audio_only:
         # MKV accepts VP9/AV1/H.264 + Opus/AAC via stream copy without re-encoding
         opts["merge_output_format"] = "mkv"
-    deno = Path(sys.executable).parent / "deno"
-    if deno.is_file():
-        opts["js_runtimes"] = {"deno": {"path": str(deno)}}
+    js_rt = _detect_js_runtimes()
+    if js_rt:
+        opts["js_runtimes"] = js_rt
+        opts["remote_components"] = ["ejs:github"]
     if yt_clients:
         opts["extractor_args"] = {"youtube": {"player_client": list(yt_clients)}}
-    s0 = max(0.0, float(start_sec or 0.0))
-    e0 = max(0.0, float(end_sec or 0.0))
-    if e0 > s0 + 0.2:
+    if is_sliced:
         try:
             from yt_dlp.utils import download_range_func
             opts["download_ranges"] = download_range_func(None, [(s0, min(e0, s0 + MAX_CLIP_SLICE_SEC))])
@@ -389,7 +413,8 @@ async def download_external_media(
                             return t_str, (cands[0] if cands else None)
 
                     try:
-                        t_got, p_got = await asyncio.wait_for(asyncio.to_thread(_dl_sync, ydl_opts), timeout=150.0)
+                        dl_to = 120.0 if platform == "youtube" else 45.0
+                        t_got, p_got = await asyncio.wait_for(asyncio.to_thread(_dl_sync, ydl_opts), timeout=dl_to)
                         if t_got:
                             title = t_got
                         if p_got is not None:
@@ -398,7 +423,7 @@ async def download_external_media(
                             break
                         last_err = "yt-dlp завершился без выходного файла"
                     except asyncio.TimeoutError:
-                        last_err = "таймаут скачивания yt-dlp (150 с)"
+                        last_err = f"таймаут скачивания yt-dlp ({int(dl_to)} с)"
                     except Exception as ye:
                         last_err = str(ye)[:220]
                         if idx_p < len(profiles) - 1:
