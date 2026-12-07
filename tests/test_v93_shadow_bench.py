@@ -43,14 +43,14 @@ def test_shadow_catalog_170_cases_and_100pct_50_tools_coverage():
     from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
 
     meta = catalog_summary()
-    assert meta["total_cases"] == 233
-    assert meta["tier_counts"] == {"A": 78, "B": 10, "C": 28, "D": 43, "F": 58, "G": 16}
+    assert meta["total_cases"] == 245   # +12 toster_archive exam (v11.3)
+    assert meta["tier_counts"] == {"A": 78, "B": 10, "C": 40, "D": 43, "F": 58, "G": 16}
     assert len(meta["tool_groups"]) == len(TOOL_GROUPS) == 11
     for g in meta["tool_groups"]:
         assert g["count"] >= 2, f"Tool group {g['key']} should have >=2 cases, got {g['count']}"
 
     all_cases = load_benchmark_cases(suite="full")
-    assert len({c["case_id"] for c in all_cases}) == 233
+    assert len({c["case_id"] for c in all_cases}) == 245   # +12 toster_archive exam (v11.3)
     assert len(load_benchmark_cases(suite="smoke")) >= 15
     assert len(load_benchmark_cases(suite="regressions")) == 78
     assert len(load_benchmark_cases(suite="field")) == 58
@@ -353,7 +353,7 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
             headers = {"Authorization": "Bearer tok_shadow_test"}
             with TestClient(app) as client:
                 cat = client.get("/api/v2/telemetry/shadow/catalog", headers=headers)
-                assert cat.status_code == 200 and cat.json()["total_cases"] == 233
+                assert cat.status_code == 200 and cat.json()["total_cases"] == 245   # +12 toster_archive exam (v11.3)
 
                 mat_r = client.get(f"/api/v2/telemetry/shadow/matrix/{r2}", headers=headers)
                 assert mat_r.status_code == 200
