@@ -43,7 +43,8 @@ def test_v78_raised_timeouts_and_config_defaults():
     # Verify tg_client raised outer python_repl timeout and ro_sem concurrency
     tg_src = inspect.getsource(SlavikUserbot._generate_and_send_reply)
     assert "ro_sem = asyncio.Semaphore(6)" in tg_src
-    assert 'base_to = 420.0 if item["fn"] == "python_repl" else 150.0' in tg_src
+    assert '420.0 if item["fn"] == "python_repl" else 150.0' in tg_src
+    assert '600.0 if item["fn"] == "video_director"' in tg_src
 
     # v8.6 Agent Freedom: hardcoded regex _match_skill_hint router removed; custom skills come from SkillsForge
     assert not hasattr(SlavikUserbot, "_match_skill_hint")
