@@ -104,10 +104,45 @@ async def test_videos_read_and_gating(tmp_path):
     assert [v["id"] for v in r["videos"]] == ["CCCCCCCCCCC", "BBBBBBBBBBB", "AAAAAAAAAAA"]
     assert r["videos"][0]["in_archive"] is False
     r = await ta.exec_toster_archive(ctx, {"action": "read", "video": "нейромафия", "t": "0:12"})
-    assert "[0:10] Гемини: Я мирный" in r["transcript"] and "[5:00] Клод" not in r["transcript"]
+    assert "[0:10 t=10] Гемини: Я мирный" in r["transcript"] and "[5:00" not in r["transcript"]
     r = await ta.exec_toster_archive(ctx, {"action": "read", "video": "https://youtu.be/AAAAAAAAAAA", "t": "4:58"})
-    assert "[5:00] Клод: Голосую" in r["transcript"]
+    assert "[5:00 t=300] Клод: Голосую" in r["transcript"]
     r = await ta.exec_toster_archive(ctx, {"query": "мафия"})            # no llm: words only, says so
     assert r["ok"] and r["matched_by"] == ["words"]
     denied = await ta.exec_toster_archive(SimpleNamespace(settings=st, chat_id=OTHER, llm=None), {"query": "мафия"})
     assert denied["ok"] is False
+
+
+async def test_schema_and_readonly_sql(tmp_path):
+    """v11.3 (Owner 07.12): schema explains the base, sql runs one read-only SELECT; writes are refused by SQLite."""
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    ctx = SimpleNamespace(settings=SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=str(TOSTER)),
+                          chat_id=TOSTER, llm=None)
+    r = await ta.exec_toster_archive(ctx, {"action": "schema"})
+    assert r["ok"] and "utterances_fts" in r["guide"] and r["archive"]["videos"] == 2
+    r = await ta.exec_toster_archive(ctx, {"action": "sql", "sql": (
+        "SELECT speaker, COUNT(*) AS n FROM utterances WHERE speaker != 'Тостер' GROUP BY speaker ORDER BY n DESC")})
+    assert r["ok"] and r["rows"][0] == {"speaker": "Клод", "n": 2} and r["columns"] == ["speaker", "n"]
+    r = await ta.exec_toster_archive(ctx, {"action": "sql", "sql": (
+        "SELECT u.speaker FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id WHERE utterances_fts MATCH ?"),
+        "params": ["эль"]})
+    assert r["ok"] and r["rows"] == [{"speaker": "Клод"}]
+    r = await ta.exec_toster_archive(ctx, {"action": "sql", "sql": "SELECT vec FROM passages LIMIT 1"})
+    assert r["rows"][0]["vec"].startswith("<blob")
+    for bad in ("DELETE FROM videos", "UPDATE videos SET title = 'x'", "ATTACH DATABASE ':memory:' AS x",
+                "PRAGMA query_only = 0", "SELECT 1; DROP TABLE videos", "CREATE TEMP TABLE t(x)"):
+        r = await ta.exec_toster_archive(ctx, {"action": "sql", "sql": bad})
+        assert r["ok"] is False and r["error"], bad
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM videos").fetchone()[0] == 3
+    r = await ta.exec_toster_archive(ctx, {"action": "sql", "sql": (
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT COUNT(*) FROM c")})
+    assert r["ok"] is False and "таймаут" in r["error"]
+
+
+def test_archive_is_only_for_the_two_fandom_chats(tmp_path):
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    st = SimpleNamespace(toster_archive_db=str(db), toster_archive_chats=f"{TOSTER},{SVETA}", owner_id=12345)
+    assert ta.offered(st, TOSTER) and ta.offered(st, SVETA)
+    assert not ta.offered(st, 12345) and not ta.offered(st, OTHER)   # not even the owner's DM (Owner 07.12)

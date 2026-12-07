@@ -4,8 +4,10 @@ The archive holds YouTube auto-subtitles of every show video, split into utteran
 character (read from the speech bubble over the speaker; lines without a bubble belong to the host Toster).
 Search is hybrid: SQLite FTS5 over utterances (words, Russian prefixes) + cosine over gemini-embedding-2 vectors of
 ~45 s passages, fused with reciprocal rank. Filters: speaker, video (title words or id), upload date range; results
-can be ordered by relevance or chronologically ("когда впервые…"). The tool is offered only in the chats listed in
-`Settings.toster_archive_chats` and only when the archive file exists.
+can be ordered by relevance or chronologically ("когда впервые…"). `schema` explains the base and `sql` runs read-only
+analytic SELECTs over it (SQLite authorizer: only SELECT/READ/FUNCTION, ro URI, query_only, timeout, row cap).
+The archive is the fan base of the TosterScript show and is offered only in the chats listed in
+`Settings.toster_archive_chats` (Тостер Скрипт chat and Светомафия, Owner 07.12) and only when the archive file exists.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,15 +31,18 @@ TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": TOOL_NAME,
         "description": (
-            "КОГДА: вопросы про шоу Тостера (Нейромафия, таверна и др.): кто что сказал, в каком видео, когда. "
-            "Архив субтитров всех видео канала с подписью говорящего. "
-            "search: по смыслу и словам (+speaker, video, date_from/date_to, order); "
-            "videos: список видео; read: стенограмма видео с секунды t. Ссылки ведут на момент."
+            "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
+            "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
+            "персонажа; не память чата и не сведения о людях из чата. "
+            "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order); "
+            "videos: список видео; read: стенограмма с секунды t; "
+            "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
+            "sql: аналитический SELECT по базе, только чтение. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "videos", "read"]},
+                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql"]},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},
@@ -44,6 +50,8 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "date_to": {"type": "string"},
                 "order": {"type": "string", "enum": ["relevance", "oldest", "newest"]},
                 "t": {"type": "string", "description": "для read: секунда или мм:сс"},
+                "sql": {"type": "string", "description": "для sql: один SELECT или WITH … SELECT (SQLite)"},
+                "params": {"type": "array", "items": {"type": "string"}, "description": "для sql: значения для ?"},
                 "limit": {"type": "integer"},
             },
         },
@@ -51,6 +59,9 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 RRF_K = 60.0
+SQL_MAX_ROWS = 200
+SQL_MAX_CELL = 600
+SQL_MAX_CHARS = 14000
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 
 
@@ -131,6 +142,66 @@ def _link(video_id: str, sec: float) -> str:
 
 def _date_h(d: str) -> str:
     return f"{d[6:8]}.{d[4:6]}.{d[:4]}" if len(d) == 8 else d
+
+
+SCHEMA_GUIDE = """\
+БАЗА ФАНДОМА ТОСТЕРСКРИПТ (SQLite, только чтение). Канал @TosterScriptTwo: субтитры YouTube всех видео шоу, разрезанные
+на реплики и подписанные говорящим персонажем. Говорящего видно по облаку с репликой: хвост облака указывает на
+персонажа, имя читается с таблички под ним; без облака говорит ведущий Тостер. Стыки реплик сверены по голосу.
+Точность подписи по сверке с эталоном ~99% слов; ошибки бывают на стыках и в сценах без табличек.
+
+ТАБЛИЦЫ (время везде в секундах от начала видео):
+• videos(video_id, title, upload_date 'YYYYMMDD', duration_sec, channel_pos, stage, fmt, roster_json, n_utterances)
+  stage='done' — видео в архиве; fmt='bubbles' — шоу с облаками, 'no_bubbles' — говорит только ведущий;
+  channel_pos 0 = самое новое; roster_json — JSON-список персонажей, говоривших облаками.
+• utterances(id, video_id, start, end, speaker, source, confidence, text) — реплика одного говорящего.
+  speaker: имя персонажа как на табличке; 'Тостер' — ведущий; 'Письмо доната' — текст доната, который зачитывает
+  ведущий; 'Неизвестный' — облако есть, имя не прочитано.
+  source — на чём держится подпись: 'bubble' — облако над говорящим (надёжно); 'bubble_turn' — край реплики у облака;
+  'voice_edge' — стык уточнён по голосу; 'voice' — живой гость без облака, найден по голосу (Аки);
+  'host_no_bubble' — облака нет, приписано ведущему (вывод, а не наблюдение); 'unknown' — не прочитано.
+• utterances_fts — полнотекстовый индекс FTS5 по utterances(text; speaker, video_id, utt_id без индекса).
+  Поиск слов: WHERE utterances_fts MATCH 'мафи*' (звёздочка — все формы слова; фразы в "кавычках"; OR, NOT, NEAR).
+  Связь с репликой: JOIN utterances u ON u.id = utterances_fts.utt_id.
+• passages(id, video_id, start, end, speakers, text, vec) — куски ~45 с для поиска по смыслу. vec — вектор, в SQL
+  не читается: поиск по смыслу делай через action=search.
+• bubbles(id, video_id, start, end, speaker, source, tail_x, tail_y) — каждое найденное облако. source: 'vision' —
+  имя прочитано, 'vision3'/'vision_seat' — со второго взгляда, 'vision_nobubble' — не облако, 'vision_unread' — не
+  прочитано. Считать «сколько раз персонаж говорил облаком» удобно здесь (speaker не пустой).
+• characters(name, status, first_video, videos, bubbles) — учёт персонажей: videos — в скольких видео говорил,
+  bubbles — облаков, first_video — id самого раннего видео. first_seen — время пересчёта учёта, НЕ дата шоу.
+• words(video_id, idx, start, end, text) — отдельные слова субтитров (1,5 млн строк, фильтруй по video_id).
+• Служебные (для анализа не нужны): voice_turns, voice_edges, voice_done, names, roster_frames, budget, meta.
+
+ПЕРСОНАЖИ. Нейросети: Гемини, Гемма, Флэш, Клод Опус, Хайку, Фэйбл, ЧатГПТ, Кодекс, Астра, ЯндексГПТ, Алиса, Мистраль,
+Девстраль, Пикстраль, Гигачат, Грок, Дипсик, Квен, Минимакс, Зая, Перплексити, Кими, Мимо, Солар; Анон (на своём шоу
+подписан «Маска»); Чат Твича; ТостерГПТ; гости Аки, Йоха. На старых табличках Клод Опус подписан просто «Клод» —
+спрашивают про Клода, учитывай обе подписи. Тени — ОТДЕЛЬНЫЕ персонажи в капюшонах, имя оригинала задом наперёд:
+Долк, Инимег, Корг, Невк, Ьлартсим, Ьлартсведа, Итискелпреп, ТачаГиг, ТпгскеДНЯ, ТпгТАЧ, Тач Ачивта, Глэм.
+Списка в базе нет — нет и персонажа; точный список: SELECT name, videos, bubbles FROM characters.
+
+КАК ОТВЕЧАТЬ:
+• «кто что сказал / где было / найди момент» — action=search (гибрид смысла и слов), потом read для контекста.
+• «сколько / кто чаще / в скольких видео / когда впервые / по месяцам» — action=sql, называй период и охват.
+• Цитаты ведущего с source='host_no_bubble' — вывод; если важно, кто именно сказал, проверь read.
+• ИСТОЧНИК В ОТВЕТЕ: каждый факт из архива подкрепляй ссылкой на YouTube с таймкодом момента, откуда он взят
+  (search даёт link у каждого результата; read — t= у каждой строки и link_template; в sql выбери video_id и start —
+  к строке добавится link). Для подсчётов дай ссылку хотя бы на пару характерных моментов и назови период и охват.
+
+ПРИМЕРЫ SQL:
+-- кто из персонажей говорит больше всего (реплики и минуты)
+SELECT speaker, COUNT(*) AS lines, ROUND(SUM(end-start)/60.0,1) AS minutes FROM utterances
+ WHERE speaker NOT IN ('Тостер','Письмо доната','Неизвестный') GROUP BY speaker ORDER BY lines DESC LIMIT 15;
+-- в скольких видео и когда впервые появился каждый персонаж
+SELECT u.speaker, COUNT(DISTINCT u.video_id) AS videos, MIN(v.upload_date) AS first_date FROM utterances u
+ JOIN videos v USING(video_id) WHERE u.source IN ('bubble','voice') GROUP BY u.speaker ORDER BY videos DESC;
+-- кто чаще всех говорит слово «мафия»
+SELECT u.speaker, COUNT(*) AS n FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id
+ WHERE utterances_fts MATCH 'мафи*' GROUP BY u.speaker ORDER BY n DESC LIMIT 10;
+-- видео по месяцам
+SELECT substr(upload_date,1,6) AS month, COUNT(*) AS videos, ROUND(SUM(duration_sec)/3600.0,1) AS hours
+ FROM videos GROUP BY month ORDER BY month;
+"""
 
 
 class TosterArchive:
@@ -507,7 +578,8 @@ class TosterArchive:
             lines, used = [], 0
             for r in rows:
                 src_tag = " [без облака→ведущий]" if str(r["source"] or "") == "host_no_bubble" else ""
-                ln = f"[{_clock(r['start'])}] {r['speaker'] or 'Неизвестно'}{src_tag}: {r['text']}"
+                ln = (f"[{_clock(r['start'])} t={int(r['start'])}] {r['speaker'] or 'Неизвестно'}{src_tag}: "
+                      f"{r['text']}")
                 if used + len(ln) > 3800:
                     lines.append("… (дальше: read с t=" + _clock(r["start"]) + ")")
                     break
@@ -515,15 +587,101 @@ class TosterArchive:
                 used += len(ln) + 1
             v = vids[vid]
             return {**base, "video": v["title"], "date": _date_h(str(v["upload_date"] or "")),
-                    "link": _link(vid, t0), "in_archive": v["stage"] == "done", "transcript": "\n".join(lines)}
+                    "link": _link(vid, t0), "link_template": f"https://youtu.be/{vid}?t=<t реплики>",
+                    "in_archive": v["stage"] == "done", "transcript": "\n".join(lines)}
+
+
+    def schema(self) -> dict[str, Any]:
+        with self._lock, closing(self._conn()) as conn:
+            vids = self._videos(conn)
+            span = conn.execute("SELECT MIN(upload_date), MAX(upload_date), ROUND(SUM(duration_sec)/3600.0, 1) "
+                                "FROM videos WHERE stage = 'done'").fetchone()
+            n_utt = conn.execute("SELECT COUNT(*) FROM utterances").fetchone()[0]
+            try:
+                chars = [r[0] for r in conn.execute("SELECT name FROM characters ORDER BY bubbles DESC")]
+            except sqlite3.Error:
+                chars = []
+            return {"applied": {"action": "schema"}, "coverage": self._coverage(vids),
+                    "archive": {"videos": sum(1 for v in vids.values() if v["stage"] == "done"),
+                                "dates": f"{_date_h(str(span[0] or ''))} — {_date_h(str(span[1] or ''))}",
+                                "hours": span[2], "utterances": n_utt, "characters": chars},
+                    "guide": SCHEMA_GUIDE}
+
+    def sql(self, query: str, params: Optional[list[Any]] = None, limit: int = 50,
+            timeout_s: float = 6.0) -> dict[str, Any]:
+        """One read-only SELECT. Safety is SQLite's own: ro URI + query_only + an authorizer that allows only
+        SELECT/READ/FUNCTION/RECURSIVE (no ATTACH, PRAGMA, writes), a progress-handler timeout and a row cap."""
+        q = (query or "").strip().rstrip(";").strip()
+        base: dict[str, Any] = {"applied": {"action": "sql", "sql": q[:500]}}
+        if not q:
+            return {**base, "error": "пустой sql: нужен один SELECT (action=schema покажет таблицы и примеры)"}
+        if ";" in q.replace("';'", ""):
+            return {**base, "error": "только один запрос за вызов"}
+        lim = max(1, min(SQL_MAX_ROWS, _safe_int(limit, 50)))
+        allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+                   getattr(sqlite3, "SQLITE_RECURSIVE", 33)}
+
+        def _auth(action: int, arg1: Any, *_a: Any) -> int:
+            if action in allowed:
+                return sqlite3.SQLITE_OK
+            # FTS5 reads its own state with this read-only pragma (no argument = no change)
+            if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" and not _a[0]:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        with self._lock, closing(self._conn()) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_authorizer(_auth)
+            deadline = time.monotonic() + timeout_s
+            conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
+            t0 = time.monotonic()
+            try:
+                cur = conn.execute(q, [str(p) for p in (params or [])])
+                cols = [d[0] for d in (cur.description or ())]
+                fetched = cur.fetchmany(lim + 1)
+            except sqlite3.DatabaseError as e:
+                msg = str(e)
+                if "interrupted" in msg.lower():
+                    msg = f"запрос прерван по таймауту {timeout_s:.0f} с: сузь выборку (video_id, LIMIT) или используй FTS"
+                elif "not authorized" in msg.lower():
+                    msg = "запрещено: база только для чтения, разрешён один SELECT"
+                elif "no such" in msg.lower():
+                    msg += " (action=schema покажет таблицы и поля)"
+                return {**base, "error": f"SQL: {msg}"[:400]}
+            finally:
+                conn.set_progress_handler(None, 0)
+                conn.set_authorizer(None)
+            rows_out: list[dict[str, Any]] = []
+            size = 0
+            cut = len(fetched) > lim
+            for r in fetched[:lim]:
+                row: dict[str, Any] = {}
+                for c, v in zip(cols, tuple(r)):
+                    if isinstance(v, (bytes, bytearray, memoryview)):
+                        v = f"<blob {len(bytes(v))} байт>"
+                    elif isinstance(v, str) and len(v) > SQL_MAX_CELL:
+                        v = v[:SQL_MAX_CELL] + "…"
+                    row[c] = v
+                vid_v = row.get("video_id")
+                t_v = next((row[k] for k in ("start", "t", "at", "sec") if isinstance(row.get(k), (int, float))), None)
+                if isinstance(vid_v, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid_v) and "link" not in row:
+                    row["link"] = _link(vid_v, (t_v or 0) - 2 if t_v else 0)
+                size += len(json.dumps(row, ensure_ascii=False))
+                if size > SQL_MAX_CHARS:
+                    cut = True
+                    break
+                rows_out.append(row)
+            out = {**base, "columns": cols, "row_count": len(rows_out), "truncated": cut,
+                   "elapsed_ms": int((time.monotonic() - t0) * 1000), "rows": rows_out}
+            if cut:
+                out["note"] = "показана часть строк: агрегируй (GROUP BY, COUNT) или добавь LIMIT/фильтр"
+            return out
 
 
 def chat_allowed(settings: Any, chat_id: int) -> bool:
     raw = str(getattr(settings, "toster_archive_chats", "") or "")
     ids = {int(x) for x in re.findall(r"-?\d+", raw)}
-    owner_id = int(getattr(settings, "owner_id", 0) or 0)
-    if owner_id and int(chat_id) == owner_id:
-        return True
+    # Only the two fandom chats (Owner 07.12: the archive is the TosterScript fan base for these chats only)
     return int(chat_id) in ids
 
 
@@ -554,6 +712,14 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 date_to=str(args.get("date_to") or ""), order=order or "newest", limit=_safe_int(args.get("limit"), 30))}
         if action == "read":
             out = await asyncio.to_thread(arch.read, video=str(args.get("video") or ""), t=args.get("t") or 0)
+            return {"ok": not bool(out.get("error")), **out}
+        if action == "schema":
+            return {"ok": True, **await asyncio.to_thread(arch.schema)}
+        if action == "sql":
+            raw_params = args.get("params")
+            out = await asyncio.to_thread(
+                arch.sql, str(args.get("sql") or args.get("query") or ""),
+                list(raw_params) if isinstance(raw_params, (list, tuple)) else [], _safe_int(args.get("limit"), 50))
             return {"ok": not bool(out.get("error")), **out}
         query = str(args.get("query") or "").strip()[:300]
         qvec: Optional[list[float]] = None
