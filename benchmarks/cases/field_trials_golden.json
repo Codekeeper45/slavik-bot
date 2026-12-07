@@ -309,7 +309,7 @@
       ],
       "checks": {
         "expected_tools_any": [
-          "python_repl"
+          "python_repl|video_director"
         ],
         "expected_tools_all": [
           "python_repl"
@@ -383,7 +383,7 @@
       ],
       "checks": {
         "expected_tools_any": [
-          "python_repl"
+          "python_repl|video_director"
         ],
         "expected_tools_all": [
           "python_repl"

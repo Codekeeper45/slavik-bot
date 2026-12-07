@@ -1016,4 +1016,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "video_director",
+            "description": (
+                "КОГДА: видеомонтаж, бит-эдит, клип в Kimo MCP, песенный мешап по словам или перевод/многоголосый дубляж видео "
+                "(субагент на GPT 6.2 Sol сам подбирает исходники/голоса шоу, монтирует, проверяет видео глазами+ушами и отправляет)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "brief": {"type": "string", "description": "ТЗ: стиль, персонажи, трек/песня, ссылки."},
+                    "mode": {"type": "string", "enum": ["auto", "beat_edit", "mashup", "dub", "kimo_motion", "remix"], "default": "auto"},
+                    "source_msg_ids": {"type": "array", "items": {"type": "integer"}},
+                    "source_urls": {"type": "array", "items": {"type": "string"}},
+                    "deliver": {"type": "boolean", "default": True},
+                },
+                "required": ["brief"],
+            },
+        },
+    },
 ]

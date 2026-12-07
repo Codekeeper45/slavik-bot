@@ -624,6 +624,9 @@
           <div class="ax-grid-3" style="margin-top:14px">
             <div class="ax-field"><label class="ax-label" for="setVisionModel">Зрение / Vision (глобал)</label><select id="setVisionModel" class="ax-select"></select></div>
             <div class="ax-field"><label class="ax-label" for="setDreamModel">Ночной Сон (dream_model)</label><select id="setDreamModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setVideoDirectorModel">Видео-режиссёр (субагент)</label><select id="setVideoDirectorModel" class="ax-select"></select></div>
+          </div>
+          <div class="ax-grid-3" style="margin-top:14px">
             <div class="num-row" style="align-self:end">
               <label class="num-row-lbl" for="setHistoryKeepDays">Хранить историю чата<span class="num-row-hint">дней в локальном кэше (1..60)</span></label>
               <span class="num-sq">
@@ -1930,6 +1933,8 @@ async function loadAll(notify = false) {
   if (visEl) visEl.innerHTML = modelOptionsHtml(cfg.vision_model || '', { kind: 'vision', emptyLabel: '(по умолчанию / aux)' });
   const drmEl = document.getElementById('setDreamModel');
   if (drmEl) drmEl.innerHTML = modelOptionsHtml(cfg.dream_model || '', { kind: 'chat', emptyLabel: '(по умолчанию / aux)' });
+  const vdEl = document.getElementById('setVideoDirectorModel');
+  if (vdEl) vdEl.innerHTML = modelOptionsHtml(cfg.video_director_model || st.default_video_director_model || 'gpt-6.2-sol', { kind: 'chat' });
   const hkdEl = document.getElementById('setHistoryKeepDays');
   if (hkdEl) hkdEl.value = String(cfg.history_keep_days || '7');
   document.getElementById('sbModel').innerHTML = modelOptionsHtml('', { kind: 'chat', emptyLabel: '(по умолчанию)' });
@@ -2723,6 +2728,7 @@ async function saveSettings() {
           aux_model: document.getElementById('setAuxModel').value,
           vision_model: document.getElementById('setVisionModel')?.value || '',
           dream_model: document.getElementById('setDreamModel')?.value || '',
+          video_director_model: document.getElementById('setVideoDirectorModel')?.value || 'gpt-6.2-sol',
           image_model: document.getElementById('setImgModel').value,
           history_keep_days: String(document.getElementById('setHistoryKeepDays')?.value || '7'),
           reasoning_effort: document.getElementById('setEffort').value,

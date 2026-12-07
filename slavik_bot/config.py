@@ -61,6 +61,7 @@ class Settings:
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
     default_audio_model: str = "gemini-3.8-flash"
     default_video_model: str = os.getenv("DEFAULT_VIDEO_MODEL", "openrouter/stealth/tinsel-alpha")
+    default_video_director_model: str = os.getenv("DEFAULT_VIDEO_DIRECTOR_MODEL", "gpt-6.2-sol")
     default_image_model: str = "gpt-image-2.6"
     default_tts_provider: str = "fish"  # fish | gemini | edge | grok
     default_tts_voice: str = "6ada82e315e648b6a30a2e2210844cbf"  # Fish Audio: Дерзкий Парень
