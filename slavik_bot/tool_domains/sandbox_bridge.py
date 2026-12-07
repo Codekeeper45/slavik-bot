@@ -463,6 +463,60 @@ class SandboxBridgeMixin:
                 max_hits=int(args.get("max_hits") or 5),
             )
 
+        if method == "fetch_synced_lyrics":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            from ..archive_clips import fetch_synced_lyrics
+            return await fetch_synced_lyrics(str(args.get("title") or ""), str(args.get("artist") or ""))
+
+        if method == "fetch_archive_words":
+            # One RPC for a whole phrase/dialogue (not one download_media per word: those cap at 8 a turn)
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            from .toster_archive import TosterArchive, chat_allowed as _ta_ok
+            from ..archive_clips import CHECK_PROMPT, prepare_word_clips
+            from ..fish_voice import resolve_fish_character_voice
+
+            extra = ""
+            try:
+                extra = str(await c.db.get_setting("toster_archive_chats", "") or "")
+            except Exception:
+                extra = ""
+            if not _ta_ok(c.settings, int(c.chat_id), extra_chats=extra):
+                return {"ok": False, "error": "архив Тостера доступен только в фандомных чатах"}
+            arch = TosterArchive.get(str(getattr(c.settings, "toster_archive_db", "")))
+            if not arch.available():
+                return {"ok": False, "error": "архив Тостера сейчас недоступен"}
+            lines_in = args.get("lines")
+            if not isinstance(lines_in, list) or not lines_in:
+                lines_in = [{"speaker": str(args.get("speaker") or ""), "text": str(args.get("text") or "")}]
+            lines = [{"speaker": str((x or {}).get("speaker") or ""), "text": str((x or {}).get("text") or "")}
+                     for x in lines_in[:12] if isinstance(x, dict)]
+            ws_root = self._ws_root()
+
+            def _write(name: str, data: bytes) -> str:
+                dest = c.sandbox.resolve_workspace_path(c.chat_id, name, is_owner=c.is_owner, for_write=True)
+                safe_write_workspace(dest, data, root=ws_root)
+                return f"/workspace/{dest.name}"
+
+            async def _stt(wav: bytes) -> str:
+                return await c.llm.hear_clip(wav, CHECK_PROMPT)
+
+            fish_ok = bool(c.fish and getattr(c.fish, "available", False))
+
+            async def _tts(text: str, speaker: str) -> bytes:
+                vid_f = resolve_fish_character_voice(speaker)
+                if not vid_f and fish_ok:
+                    hits = await c.fish.search(query=speaker, language="ru", limit=1)
+                    vid_f = hits[0]["voice_id"] if hits else ""
+                if not vid_f or not fish_ok:
+                    return b""
+                return await c.llm.synthesize_voice_ogg(text, provider="fish", voice=vid_f)
+
+            allow_tts = bool(args.get("tts_fill", True)) and bool(c.chat.get("allow_voice", 1))
+            return await prepare_word_clips(
+                arch, lines, write=_write, stt=_stt if args.get("verify", True) else None,
+                tts=_tts if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
+            )
+
         if method == "toster_archive_query":
             from .toster_archive import exec_toster_archive
             return await exec_toster_archive(c, args)

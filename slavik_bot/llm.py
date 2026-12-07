@@ -2076,7 +2076,7 @@ class LLMClient:
         return "", ""
 
     async def _transcribe_gemini_direct(
-        self, audio_bytes: bytes, mime_type: str = "audio/ogg", *, timestamps: bool = False
+        self, audio_bytes: bytes, mime_type: str = "audio/ogg", *, timestamps: bool = False, prompt: str = ""
     ) -> str:
         """Native Google GenAI audio transcription fallback over rotating keys (zero 400/422 text-only failures)."""
         keys = list(self.settings.google_genai_api_keys or ())
@@ -2092,6 +2092,8 @@ class LLMClient:
             if timestamps
             else "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."
         )
+        if prompt:
+            stt_prompt = prompt
         payload = {
             "contents": [{
                 "parts": [
@@ -2154,6 +2156,10 @@ class LLMClient:
                     log.warning("Gemini STT %s key#%d error: %s", gm, k_idx + 1, type(e).__name__)
                     continue
         return ""
+
+    async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
+        """Short-clip transcription with a caller's prompt (word mashup ear check); '' when STT is unavailable."""
+        return await self._transcribe_gemini_direct(wav_bytes, mime_type="audio/wav", prompt=prompt)
 
     async def transcribe_audio(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None, *, timestamps: bool = False
