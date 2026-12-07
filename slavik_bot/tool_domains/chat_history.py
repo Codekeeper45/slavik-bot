@@ -712,11 +712,15 @@ class ChatHistoryMixin:
         matches.sort(key=lambda x: x["msg_id"])
         sender_counts: dict[str, int] = {}
         topic_counts: dict[str, int] = {}
+        total_occurrences = 0
+        term_pats = [re.compile(re.escape(t), re.I) for t in terms if t]
         for m in matches:
             sk = m["sender"] + (f" (@{m['username']})" if m.get("username") else "")
             sender_counts[sk] = sender_counts.get(sk, 0) + 1
             tk = m.get("topic_title") or (f"Топик #{m['topic_id']}" if m.get("topic_id") else "Общий")
             topic_counts[tk] = topic_counts.get(tk, 0) + 1
+            occ_here = sum(len(p.findall(m.get("text") or "")) for p in term_pats)
+            total_occurrences += max(1, occ_here)
 
         top_senders = sorted(sender_counts.items(), key=lambda kv: kv[1], reverse=True)[:15]
         top_topics = sorted(topic_counts.items(), key=lambda kv: kv[1], reverse=True)[:15]
@@ -731,7 +735,9 @@ class ChatHistoryMixin:
 
         return {
             "terms": terms,
+            "total_occurrences": total_occurrences,
             "unique_matched_messages": len(matches),
+            "unique_senders": len(sender_counts),
             "server_totals": server_totals,
             "hit_cap": len(matches) >= cap,
             "oldest": ({"msg_id": matches[0]["msg_id"], "date": matches[0]["date_local"], "sender": matches[0]["sender"]} if matches else None),
@@ -759,116 +765,244 @@ class ChatHistoryMixin:
                 pass
         return await c.quotas.format_user_status_plain(c.chat_id, uid, display_name=dname, include_chat_budget=True)
 
-    async def _do_chat_read_context(self, msg_id: int, before: int = 8, after: int = 8) -> list[dict[str, Any]]:
-        """Pocket_bitik-style gap-safe context reader: uses offset_id / min_id+reverse (survives deleted msg gaps!)
-        AND fetches the replied-to parent message even if it sits far earlier in history."""
+    async def _do_chat_read_context(
+        self, msg_id: int, before: int = 8, after: int = 8, *, mode: str = "window"
+    ) -> list[dict[str, Any]]:
+        """Gap-safe context & thread reader:
+        - `mode='window'`: reads chronological window around `msg_id` + parent chain, labeling every item's relation.
+        - `mode='thread'`: walks the reply-parent chain UP (up to 10 hops) AND direct replies DOWN (from SQLite + live),
+          keeping bounded same-topic chronological neighbors explicitly tagged as `neighbor` so parallel chats never blur!"""
         mid = int(msg_id or 0)
         if not mid:
             return []
-        b = max(1, min(30, int(before or 8)))
-        a = max(1, min(30, int(after or 8)))
-        out: list[dict[str, Any]] = []
+        eff_mode = str(mode or "window").strip().lower()
+        is_thread = (eff_mode == "thread")
+        b = max(1, min(30, int(before or (4 if is_thread else 8))))
+        a = max(1, min(30, int(after or (4 if is_thread else 8))))
+        if is_thread:
+            b = min(b, 6)
+            a = min(a, 6)
+        by_id: dict[int, dict[str, Any]] = {}
         sender_cache: dict[int, tuple[str, str]] = {}
-        try:
-            before_msgs: list[Any] = []
-            async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=b):
-                if m:
-                    before_msgs.append(m)
-            target_msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
-            after_msgs: list[Any] = []
-            async for m in self.ctx.client.iter_messages(self.ctx.chat_id, min_id=mid, reverse=True, limit=a):
-                if m:
-                    after_msgs.append(m)
 
-            all_msgs = list(reversed(before_msgs)) + ([target_msg] if target_msg else []) + after_msgs
-            seen_ids = {int(m.id) for m in all_msgs if m}
+        async def _fmt_tg_msg(m: Any) -> dict[str, Any]:
+            self.ctx.verified_msg_ids.add(int(m.id))
+            sid = int(getattr(m, "sender_id", None) or 0)
+            if sid and sid in sender_cache:
+                sname, suname = sender_cache[sid]
+            else:
+                s = getattr(m, "sender", None)
+                if s is None:
+                    try:
+                        s = await m.get_sender()
+                    except Exception:
+                        s = None
+                sname = (
+                    f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
+                    or getattr(s, "title", "")
+                    or (str(sid) if sid else "Чат")
+                )[:64]
+                suname = (getattr(s, "username", "") or "")[:40]
+                if sid:
+                    sender_cache[sid] = (sname, suname)
+            m_dt = m.date
+            if m_dt is not None and m_dt.tzinfo is None:
+                m_dt = m_dt.replace(tzinfo=timezone.utc)
+            dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
+            rt_obj = getattr(m, "reply_to", None)
+            rep_id = getattr(m, "reply_to_msg_id", None) or getattr(rt_obj, "reply_to_msg_id", None)
+            mtid = self._msg_topic_id(m)
+            # In forum topics, a top-level message has reply_to_msg_id == topic_id (not a human reply)
+            if mtid > 0 and rep_id and int(rep_id) == mtid:
+                rep_id = None
+            return {
+                "msg_id": int(m.id),
+                "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                "sender": sname,
+                "username": suname,
+                "reply_to": int(rep_id) if rep_id else None,
+                "topic_id": mtid,
+                "text": (m.raw_text or "")[:420],
+                "has_media": bool(m.media),
+                "media_type": type(m.media).__name__ if m.media else "",
+                "is_target": (int(m.id) == mid),
+            }
 
-            # Pull parent message if target replies to something outside the immediate window
-            parent_id = getattr(target_msg, "reply_to_msg_id", None) if target_msg else None
-            if parent_id and int(parent_id) not in seen_ids:
-                try:
-                    pm = await self.ctx.client.get_messages(self.ctx.chat_id, ids=int(parent_id))
-                    if pm:
-                        all_msgs.insert(0, pm)
-                        seen_ids.add(int(pm.id))
-                except Exception:
-                    pass
+        def _fmt_db_row(r: Any) -> dict[str, Any]:
+            # Supports both sqlite Row/dict and tuple (msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id)
+            if isinstance(r, dict) or hasattr(r, "keys"):
+                rid = int(r["msg_id"])
+                sn = str(r["sender_name"] or "")
+                su = str(r["sender_username"] or "")
+                rep = r["reply_to_msg_id"]
+                txt = str(r["text"] or "")[:420]
+                mt = str(r["media_type"] or "")
+                ts_v = float(r["ts"] or 0)
+                tid_v = int(r["thread_id"] or 0) if "thread_id" in r.keys() else 0
+            else:
+                rid, sn, su, rep, txt, mt, ts_v = int(r[0]), str(r[1] or ""), str(r[2] or ""), r[3], str(r[4] or "")[:420], str(r[5] or ""), float(r[6] or 0)
+                tid_v = int(r[7] or 0) if len(r) > 7 else 0
+            if tid_v > 0 and rep and int(rep) == tid_v:
+                rep = None
+            dt_loc = datetime.fromtimestamp(ts_v, TZ_LOCAL) if ts_v else None
+            return {
+                "msg_id": rid,
+                "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                "sender": sn,
+                "username": su,
+                "reply_to": int(rep) if rep else None,
+                "topic_id": tid_v,
+                "text": txt,
+                "has_media": bool(mt),
+                "media_type": mt,
+                "is_target": (rid == mid),
+            }
 
-            all_msgs.sort(key=lambda x: int(x.id))
-            for m in all_msgs:
-                if not m:
-                    continue
-                self.ctx.verified_msg_ids.add(int(m.id))
-                sid = int(getattr(m, "sender_id", None) or 0)
-                if sid and sid in sender_cache:
-                    sname, suname = sender_cache[sid]
-                else:
-                    s = getattr(m, "sender", None)
-                    if s is None:
-                        try:
-                            s = await m.get_sender()
-                        except Exception:
-                            s = None
-                    sname = (
-                        f"{getattr(s, 'first_name', '') or ''} {getattr(s, 'last_name', '') or ''}".strip()
-                        or getattr(s, "title", "")
-                        or (str(sid) if sid else "Чат")
-                    )[:64]
-                    suname = (getattr(s, "username", "") or "")[:40]
-                    if sid:
-                        sender_cache[sid] = (sname, suname)
-                m_dt = m.date
-                if m_dt is not None and m_dt.tzinfo is None:
-                    m_dt = m_dt.replace(tzinfo=timezone.utc)
-                dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
-                out.append(
-                    {
-                        "msg_id": m.id,
-                        "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
-                        "sender": sname,
-                        "username": suname,
-                        "reply_to": getattr(m, "reply_to_msg_id", None) or getattr(getattr(m, "reply_to", None), "reply_to_msg_id", None),
-                        "text": (m.raw_text or "")[:420],
-                        "has_media": bool(m.media),
-                        "media_type": type(m.media).__name__ if m.media else "",
-                        "is_target": (int(m.id) == mid),
-                    }
-                )
-        except Exception as e:
-            log.debug("chat_read_context live error: %s", e)
-        if not out:
+        # 1. Live Telethon window fetch (when client available)
+        if self.ctx.client is not None:
+            try:
+                before_msgs: list[Any] = []
+                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=b):
+                    if m:
+                        before_msgs.append(m)
+                target_msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+                after_msgs: list[Any] = []
+                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, min_id=mid, reverse=True, limit=a):
+                    if m:
+                        after_msgs.append(m)
+                for m in list(reversed(before_msgs)) + ([target_msg] if target_msg else []) + after_msgs:
+                    if m:
+                        by_id[int(m.id)] = await _fmt_tg_msg(m)
+            except Exception as e:
+                log.debug("chat_read_context live error: %s", e)
+
+        # 2. Local SQLite fallback if live fetch returned empty
+        if not by_id and self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
             try:
                 async with self.ctx.db.conn.execute(
-                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
                        FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
                          FROM messages WHERE chat_id=? AND msg_id <= ? ORDER BY msg_id DESC LIMIT ?
                        )
                        UNION
-                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
                        FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
                          FROM messages WHERE chat_id=? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?
                        )
                        ORDER BY msg_id ASC""",
                     (self.ctx.chat_id, mid, b + 1, self.ctx.chat_id, mid, a),
                 ) as cur:
-                    db_rows = await cur.fetchall()
-                for r in db_rows:
-                    dt_loc = datetime.fromtimestamp(float(r[6] or 0), TZ_LOCAL) if r[6] else None
-                    out.append({
-                        "msg_id": int(r[0]),
-                        "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
-                        "sender": str(r[1] or ""),
-                        "username": str(r[2] or ""),
-                        "reply_to": r[3],
-                        "text": str(r[4] or "")[:420],
-                        "has_media": bool(r[5]),
-                        "media_type": str(r[5] or ""),
-                        "is_target": (int(r[0]) == mid),
-                    })
+                    for r in await cur.fetchall():
+                        d_r = _fmt_db_row(r)
+                        by_id[d_r["msg_id"]] = d_r
             except Exception as dbe:
                 log.debug("chat_read_context DB fallback error: %s", dbe)
+
+        if not by_id:
+            return []
+
+        target_row = by_id.get(mid)
+        target_tid = int((target_row or {}).get("topic_id") or 0)
+
+        # 3. Walk reply-parent chain UP (1 hop in window mode, up to 10 hops in thread mode!)
+        ancestor_ids: set[int] = set()
+        direct_parent_id: Optional[int] = None
+        cur_parent = (target_row or {}).get("reply_to")
+        if cur_parent:
+            direct_parent_id = int(cur_parent)
+        max_hops = 10 if is_thread else 2
+        hop = 0
+        while cur_parent and hop < max_hops:
+            pid = int(cur_parent)
+            if pid in ancestor_ids or pid == mid:
+                break
+            ancestor_ids.add(pid)
+            if pid not in by_id:
+                loaded_p: Optional[dict[str, Any]] = None
+                if self.ctx.db is not None:
+                    try:
+                        db_p = await self.ctx.db.get_message_by_id(self.ctx.chat_id, pid)
+                        if db_p:
+                            loaded_p = _fmt_db_row(db_p)
+                    except Exception:
+                        loaded_p = None
+                if loaded_p is None and self.ctx.client is not None:
+                    try:
+                        pm = await self.ctx.client.get_messages(self.ctx.chat_id, ids=pid)
+                        if pm:
+                            loaded_p = await _fmt_tg_msg(pm)
+                    except Exception:
+                        loaded_p = None
+                if loaded_p:
+                    by_id[pid] = loaded_p
+                else:
+                    break
+            cur_parent = by_id[pid].get("reply_to")
+            hop += 1
+
+        # 4. In thread mode, also pull direct child replies DOWN from SQLite (even if later in busy chat!)
+        thread_set: set[int] = {mid} | ancestor_ids
+        reply_ids: set[int] = set()
+        if is_thread and self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
+            try:
+                frontier = list(thread_set)
+                for _depth in range(2):
+                    if not frontier:
+                        break
+                    ph = ",".join("?" for _ in frontier)
+                    cur_ch = await self.ctx.db.conn.execute(
+                        f"""SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
+                            FROM messages WHERE chat_id=? AND reply_to_msg_id IN ({ph})
+                            ORDER BY msg_id ASC LIMIT 30""",
+                        [int(self.ctx.chat_id), *frontier],
+                    )
+                    next_f: list[int] = []
+                    for cr in await cur_ch.fetchall():
+                        d_c = _fmt_db_row(cr)
+                        cid_m = d_c["msg_id"]
+                        by_id.setdefault(cid_m, d_c)
+                        if cid_m not in thread_set:
+                            thread_set.add(cid_m)
+                            reply_ids.add(cid_m)
+                            next_f.append(cid_m)
+                    frontier = next_f
+            except Exception as e_th:
+                log.debug("chat_read_context thread children lookup skipped: %s", e_th)
+
+        # Also catch replies already present in chronological after_msgs
+        for rid_m, row_m in list(by_id.items()):
+            rt_m = row_m.get("reply_to")
+            if rt_m and int(rt_m) in thread_set and rid_m not in thread_set:
+                thread_set.add(rid_m)
+                reply_ids.add(rid_m)
+
+        # 5. In thread mode, drop neighbors from DIFFERENT forum topics; tag every item's relation & reply_to_sender!
+        out: list[dict[str, Any]] = []
+        for rid_m in sorted(by_id.keys()):
+            row_m = dict(by_id[rid_m])
+            if is_thread and target_tid > 0 and rid_m not in thread_set:
+                rtid_m = int(row_m.get("topic_id") or 0)
+                if rtid_m > 0 and rtid_m != target_tid:
+                    continue
+            if rid_m == mid:
+                rel = "target"
+            elif direct_parent_id and rid_m == direct_parent_id:
+                rel = "parent"
+            elif rid_m in ancestor_ids:
+                rel = "ancestor"
+            elif rid_m in reply_ids:
+                rel = "reply"
+            else:
+                rel = "neighbor"
+            row_m["relation"] = rel
+            rt_id = row_m.get("reply_to")
+            if rt_id and int(rt_id) in by_id:
+                row_m["reply_to_sender"] = by_id[int(rt_id)].get("sender") or ""
+            else:
+                row_m["reply_to_sender"] = ""
+            out.append(row_m)
         return out
 
     async def _do_batch_inspect_chat_images(

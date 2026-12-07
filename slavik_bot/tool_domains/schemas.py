@@ -34,13 +34,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_tool_result",
-            "description": "КОГДА: в истории виден сжатый хэндл 'res#N' и нужно дочитать полный вывод по offset/limit.",
+            "description": "КОГДА: в истории виден сжатый хэндл 'res#N' и нужно дочитать полный вывод по offset/limit или найти строку по query.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "handle": {"type": "string"},
                     "offset": {"type": "integer", "default": 0},
                     "limit": {"type": "integer", "default": 4500},
+                    "query": {"type": "string"},
                 },
                 "required": ["handle"],
             },
@@ -457,12 +458,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "КОГДА: прочитать переписку ДО и ПОСЛЕ одного или сразу нескольких (message_ids до 6) найденных #message_id + родителей реплаев за 1 вызов.",
+            "description": "КОГДА: прочитать переписку вокруг 1–6 #msg_id или всю цепочку ветки реплаев (mode='thread').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
                     "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id батчем."},
+                    "mode": {"type": "string", "enum": ["window", "thread"], "default": "window"},
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
                 },
@@ -572,12 +574,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: вспомнить факты, ситуации, портреты, мемы/лор, обещания ИЛИ свои прошлые шаги (lane='my_trace'). Проверяй до «не помню».",
+            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои прошлые слова/шаги (lane='my_trace') или историю арта/правки (lane='artifact_history').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "my_trace"]},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "my_trace", "artifact_history"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },
             },

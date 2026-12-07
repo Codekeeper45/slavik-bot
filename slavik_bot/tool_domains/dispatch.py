@@ -153,6 +153,14 @@ class ToolDispatchMixin:
                     avail = ", ".join(sorted(c.tool_results.keys())) or "пусто"
                     return f"Ошибка: хэндл '{rk}' не найден в этом ходе (доступны: {avail})."
                 full_val = c.tool_results[rk]
+                q_jump = str(args.get("query") or args.get("match_id") or "").strip()
+                if q_jump:
+                    q_low_j = q_jump.lower()
+                    matched_lines = [ln for ln in full_val.splitlines() if q_low_j in ln.lower()]
+                    if matched_lines:
+                        body_j = "\n".join(matched_lines[:40])[:4500]
+                        return f"[{rk}: поиск по «{q_jump}» — найдено строк: {len(matched_lines)}]\n{body_j}"
+                    return f"[{rk}: по запросу «{q_jump}» совпадений в полном выводе ({len(full_val)} симв.) не найдено.]"
                 off = max(0, int(args.get("offset") or 0))
                 lim = max(200, min(10000, int(args.get("limit") or 4500)))
                 reads = c.get_tool_result_reads.setdefault(rk, [])
@@ -172,7 +180,7 @@ class ToolDispatchMixin:
                 reads.append(off)
                 chunk = full_val[off : off + lim]
                 hdr = f"[{rk}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
-                more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}))" if (off + lim) < len(full_val) else ""
+                more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}) или query='...')" if (off + lim) < len(full_val) else ""
                 return hdr + chunk + more
 
             if name == "voice_settings":
@@ -682,12 +690,17 @@ class ToolDispatchMixin:
                                 elif int(h.get("msg_id") or 0) > 0:
                                     c.verified_msg_ids.add(int(h["msg_id"]))
                                 _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
+                                _prov_kind = (
+                                    "self_generated"
+                                    if (h.get("is_self_generated") or "СГЕНЕРИРОВАН" in str(h.get("label") or "").upper())
+                                    else str(h.get("source") or "chat_msg")
+                                )
                                 id_tag = (
                                     f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
                                     if h["source"] == "vault"
                                     else f"ref_msg_ids=[{h['msg_id']}]"
                                 )
-                                sec.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
+                                sec.append(f"• p={h['prob']:.2f} | [src={_prov_kind}] | {id_tag} | {h['label']}")
                         else:
                             sec.append("  (Рефов в чате не найдено — попробуй chat_search или web_image_search/pinterest!)")
                         sections.append("\n".join(sec))
@@ -839,12 +852,17 @@ class ToolDispatchMixin:
                     elif int(h.get("msg_id") or 0) > 0:
                         c.verified_msg_ids.add(int(h["msg_id"]))
                     _src_mid_s = f" | исходное сообщ. чата: #{int(h['msg_id'])}" if int(h.get("msg_id") or 0) > 0 else ""
+                    _prov_kind = (
+                        "self_generated"
+                        if (h.get("is_self_generated") or "СГЕНЕРИРОВАН" in str(h.get("label") or "").upper())
+                        else str(h.get("source") or "chat_msg")
+                    )
                     id_tag = (
                         f"ref_media_ids=[{h['vault_id']}] (ID медиа-сейфа, НЕ #msg_id и НЕ ссылка t.me!{_src_mid_s})"
                         if h["source"] == "vault"
                         else f"ref_msg_ids=[{h['msg_id']}]"
                     )
-                    lines.append(f"• p={h['prob']:.2f} | {id_tag} | {h['label']}")
+                    lines.append(f"• p={h['prob']:.2f} | [src={_prov_kind}] | {id_tag} | {h['label']}")
                 lines.append(
                     "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» с задачей (если описание пустое/сомнительное — осмотри chat_inspect_image; для сейфа передавай media_id). "
                     "В generate_art обязательно укажи в ref_notes, что именно брать с рефа, а какой старый фон/сюжет игнорировать."
@@ -1065,18 +1083,39 @@ class ToolDispatchMixin:
                 if c.fish and getattr(c.fish, "available", False) and not want_gemini:
                     f_hits = await c.fish.search(query=q_v, language=lang_v, limit=12)
                     if f_hits:
-                        lines = [f"Каталог голосов Fish Audio ({c.settings.fish_audio_model}) по запросу «{q_v or 'топ RU'}» ({len(f_hits)} шт.):"]
+                        q_toks_v = [t for t in re.findall(r"[a-zа-яё0-9]{3,}", q_v.lower()) if t not in ("голос", "озвучь", "voice", "tts", "на русском")]
+                        exact_cnt = 0
+                        tagged_lines: list[str] = []
                         for it in f_hits:
                             langs = ",".join(it.get("languages") or []) or "?"
                             desc = f" — {it['description'][:90]}" if it.get("description") else ""
-                            lines.append(
-                                f"• voice_id={it['voice_id']} | {it['title']} [{langs}] ({it.get('uses', 0):,} исп.){desc}"
+                            hay_v = f"{it.get('title', '')} {it.get('description', '')}".lower()
+                            if not q_toks_v:
+                                m_tier = "catalog"
+                            elif all(tk in hay_v for tk in q_toks_v):
+                                m_tier = "exact_match"
+                                exact_cnt += 1
+                            elif any(tk in hay_v for tk in q_toks_v):
+                                m_tier = "similar_match"
+                            else:
+                                m_tier = "search_result"
+                            tagged_lines.append(
+                                f"• [{m_tier}] voice_id={it['voice_id']} | {it['title']} [{langs}] ({it.get('uses', 0):,} исп.){desc}"
                             )
+                        lines = [f"Каталог голосов Fish Audio ({c.settings.fish_audio_model}) по запросу «{q_v or 'топ RU'}» ({len(f_hits)} шт., точных совпадений: {exact_cnt}):"]
+                        if q_toks_v and exact_cnt == 0:
+                            lines.append(
+                                f"⚠️ ТОЧНОГО СОВПАДЕНИЯ для «{q_v}» в каталоге Fish Audio НЕТ (ниже только похожие/общие результаты). "
+                                "Если человек просил ИМЕННО этот конкретный голос — сначала честно сообщи, что его не удалось найти (и не отправляй тихую замену своим/чужим голосом без согласия). "
+                                "Если человек просил «подбери похожий» — можешь выбрать лучший из списка."
+                            )
+                        lines.extend(tagged_lines)
                         lines.append("Передай нужный voice_id в send_voice(voice_id=...) или voice_settings(action='select', voice_id=...).")
                         return "\n".join(lines)
                     return (
-                        f"В каталоге Fish Audio по запросу «{q_v}» голосов не нашлось. "
-                        "Попробуй другой запрос (напр. по-английски, language='all' или описание тембра) либо озвучь стандартным голосом чата."
+                        f"В каталоге Fish Audio по запросу «{q_v}» голосов не нашлось (exact_match=0). "
+                        "Попробуй другой запрос (напр. по-английски / латиницей, language='all'). "
+                        "Если человек просил именно конкретный голос — честно сообщи, что его нет в каталоге, ДО отправки замены!"
                     )
                 g_q = re.sub(r"\b(?:gemini(?:\s+tts)?|резерв\w*)\b", "", q_v, flags=re.I).strip()
                 g_hits = search_gemini_voices(g_q, limit=15)
@@ -1159,250 +1198,11 @@ class ToolDispatchMixin:
                 )
                 return wrap_untrusted("данные о чатах и участниках из Telegram", out_ci)
 
-            if name == "chat_read_history":
-                mode = str(args.get("mode") or "oldest").strip().lower()
-                if mode == "message":
-                    mid = int(args.get("message_id") or 0)
-                    if not mid:
-                        return "Укажи message_id для mode='message'."
-                    m = await c.client.get_messages(c.chat_id, ids=mid)
-                    if not m:
-                        return f"Сообщение #{mid} в этом чате не найдено (возможно, удалено)."
-                    _, sname, suname = await self._extract_tg_sender(m)
-                    m_dt = m.date
-                    if m_dt is not None and m_dt.tzinfo is None:
-                        m_dt = m_dt.replace(tzinfo=timezone.utc)
-                    dt_s = m_dt.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if m_dt else ""
-                    med = type(m.media).__name__ if m.media else ""
-                    rep = f" ->#{m.reply_to_msg_id}" if m.reply_to_msg_id else ""
-                    allow_links = bool(c.chat.get("allow_tg_links", 1))
-                    link = build_tg_msg_url(c.chat_id, m.id, str(c.chat.get("username") or "")) if allow_links else ""
-                    body = f"[#{m.id} {dt_s}]{rep} {sname}{(' @'+suname) if suname else ''}{(' ['+med+']') if med else ''}: {(m.raw_text or '').strip()}"
-                    if link:
-                        body += f"\nСсылка: {link}"
-                    return wrap_untrusted("сообщение из истории чата", body)
-
-                lim = max(1, min(150, int(args.get("limit") or 30)))
-                df = str(args.get("date_from") or "").strip()
-                dt_ = str(args.get("date_to") or "").strip()
-                per = str(args.get("period") or "").strip()
-                after_id = int(args.get("after_id") or 0)
-                before_id = int(args.get("before_id") or 0)
-                snd_f = str(args.get("sender") or "").strip()
-                inc_srv = bool(args.get("include_service", False))
-                order = str(args.get("order") or "").strip().lower()
-                if mode == "oldest":
-                    rev = True
-                elif mode == "latest":
-                    rev = False
-                else:
-                    rev = (order == "oldest") or (bool(df) and not dt_ and order != "newest")
-                rows, lbl = await self._fetch_tg_history(
-                    period=(per or ("recent" if not df and not dt_ else "")),
-                    date_from=df,
-                    date_to=dt_,
-                    limit=lim,
-                    offset_id=before_id,
-                    min_id=after_id,
-                    reverse=rev,
-                    sender=snd_f,
-                    parallel=(not rev and lim >= 400),
-                    include_service=inc_srv,
-                    topic_ids=args.get("topic_ids"),
-                )
-                if not rows:
-                    if "не найден среди текущих участников" in lbl:
-                        return f"Не найдено: {lbl}."
-                    return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
-                allow_links = bool(c.chat.get("allow_tg_links", 1))
-                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
-                link_hdr = f"(Ссылки на сообщения: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
-                snip = 150 if len(rows) > 50 else 280
-                from .batch_helpers import format_reactions_inline
-                lines = []
-                for r in rows:
-                    who = "Славик (ты)" if r.get("is_bot") else r["sender_name"]
-                    un = f" @{r['sender_username']}" if r.get("sender_username") else ""
-                    tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
-                    mk = f" [{r['media_kind']}]" if r.get("media_kind") else ""
-                    rep = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
-                    txt = (r.get("text") or "").replace("\n", " ")[:snip]
-                    md = f" ({r['media_desc'][:120]})" if r.get("media_desc") else ""
-                    rx = format_reactions_inline(r.get("reactions"), owner_id=int(c.settings.owner_id or 0))
-                    rx_s = f" [реакции: {rx}]" if rx else ""
-                    lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}{rx_s}".strip())
-                footer = (
-                    f"\n— Показано {len(rows)} сообщ. ({lbl}), диапазон: "
-                    f"{rows[0]['date_local']} (#{rows[0]['msg_id']}) … {rows[-1]['date_local']} (#{rows[-1]['msg_id']})."
-                )
-                if mode == "oldest" and not after_id and not df and not snd_f:
-                    footer += f" Это самые ранние доступные сообщения чата! Чтобы читать дальше вперёд — передай after_id={rows[-1]['msg_id']}."
-                elif not rev and len(rows) >= lim:
-                    footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
-                if len(rows) >= lim and (df or dt_ or per):
-                    est_total = await self._estimate_period_size(per, df, dt_)
-                    if est_total > len(rows):
-                        footer += (
-                            f" ВНИМАНИЕ: в Telegram за этот период примерно {est_total} сообщ., показаны только {len(rows)}. "
-                            "Это не граница истории. Для статистики по всему периоду вызови chat_analytics или chat_sql с date_from "
-                            "(дозагрузят период сами), для поиска по смыслу — chat_ant_search, для пересказа — get_chat_digest."
-                        )
-                return wrap_untrusted("реальная история чата из Telegram", link_hdr + "\n".join(lines) + footer)
-
-            if name == "count_mentions":
-                res_cm = await self._do_count_mentions(
-                    query=str(args.get("query") or ""),
-                    queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
-                    topic_ids=args.get("topic_ids", "all"),
-                    sender=str(args.get("sender") or ""),
-                    max_scan=int(args.get("max_scan") or 3000),
-                )
-                allow_links = bool(c.chat.get("allow_tg_links", 1))
-                tot_m = res_cm["unique_matched_messages"]
-                if tot_m == 0:
-                    return f"По запросу {res_cm['terms']} во всей истории чата совпадений не найдено (0)."
-                lines_cm = [
-                    f"📊 ТОЧНЫЙ ПОДСЧЁТ УПОМИНАНИЙ ({', '.join(res_cm['terms'])}):",
-                    f"• Уникальных сообщений найдено: {tot_m}" + (" (достигнут потолок скана)" if res_cm.get("hit_cap") else ""),
-                ]
-                if res_cm.get("server_totals"):
-                    st_str = ", ".join(f"{k}: {v}" for k, v in res_cm["server_totals"].items())
-                    lines_cm.append(f"• Серверные счётчики Telegram: {st_str}")
-                if res_cm.get("oldest") and res_cm.get("newest"):
-                    o_m, n_m = res_cm["oldest"], res_cm["newest"]
-                    lines_cm.append(f"• Диапазон: {o_m['date']} (#{o_m['msg_id']}) … {n_m['date']} (#{n_m['msg_id']})")
-                if res_cm.get("top_senders"):
-                    ts_s = ", ".join(f"{x['sender']}: {x['count']}" for x in res_cm["top_senders"][:12])
-                    lines_cm.append(f"• Топ авторов: {ts_s}")
-                if res_cm.get("top_topics") and len(res_cm["top_topics"]) > 1:
-                    tt_s = ", ".join(f"{x['topic']}: {x['count']}" for x in res_cm["top_topics"][:10])
-                    lines_cm.append(f"• По разделам: {tt_s}")
-                if res_cm.get("samples"):
-                    lines_cm.append("• Примеры (первые и последние):")
-                    for sm in res_cm["samples"]:
-                        tp = f" [{sm['topic_title']}]" if sm.get("topic_title") else ""
-                        lines_cm.append(f"  [#{sm['msg_id']} {sm['date_local']}]{tp} {sm['sender']}: {sm['text'][:140]}")
-                if allow_links:
-                    sample_url = build_tg_msg_url(c.chat_id, res_cm["samples"][0]["msg_id"], str(c.chat.get("username") or ""))
-                    lines_cm.insert(0, f"(Ссылки на сообщения: [текст](#msg_id) — напр. {sample_url})")
-                return wrap_untrusted("точный подсчёт упоминаний в истории чата", "\n".join(lines_cm))
-
-            if name == "chat_search":
-                is_deep = bool(args.get("deep", False))
-                is_rev = bool(args.get("reverse", False))
-                is_exact = bool(args.get("exact", False))
-                q_arg = str(args.get("query") or "").strip()
-                qs_arg = [str(x).strip() for x in (args.get("queries") or []) if str(x).strip()] if isinstance(args.get("queries"), list) else []
-                snd_arg = str(args.get("sender") or "").strip()
-                mf_arg = str(args.get("media_filter") or "all").strip().lower()
-                has_filter = bool(q_arg or qs_arg or snd_arg or mf_arg != "all" or args.get("date_from") or args.get("date_to") or args.get("period"))
-                if not has_filter and (is_deep or is_exact):
-                    return (
-                        "Ошибка: chat_search вызван с deep=true/exact=true БЕЗ поискового запроса (query/queries пустые)! "
-                        "Передай конкретные слова в query='...' или queries=['...'] (или используй count_mentions(query='...', topic_ids=['all']) для подсчёта упоминаний, "
-                        "а chat_read_history — для чтения ленты без фильтра)."
-                    )
-                req_lim = max(1, min(150, int(args.get("limit") or (60 if is_deep else 40))))
-                hits, stats = await self._do_chat_search(
-                    query=str(args.get("query") or ""),
-                    queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
-                    before_id=int(args.get("before_id") or 0),
-                    min_id=int(args.get("min_id") or 0),
-                    reverse=is_rev,
-                    deep=is_deep,
-                    max_return=req_lim,
-                    sender=str(args.get("sender") or ""),
-                    media_filter=str(args.get("media_filter") or "all"),
-                    limit=req_lim,
-                    date_from=str(args.get("date_from") or ""),
-                    date_to=str(args.get("date_to") or ""),
-                    period=str(args.get("period") or ""),
-                    exact=bool(args.get("exact", False)),
-                    case_sensitive=bool(args.get("case_sensitive", False)),
-                    regex=bool(args.get("regex", False)),
-                    topic_ids=args.get("topic_ids"),
-                    _return_stats=True,
-                )
-                if not hits:
-                    return (
-                        "По этому запросу в ленте чата точных совпадений не найдено. "
-                        "Если искал по смыслу, локальный мем, лор или медиа-сейф — проверь через `hybrid_search(query=...)` "
-                        "(либо повтори `chat_search` с синонимами в `queries=[...]`, а если термин внешний — проверь через `web_search`)."
-                    )
-                allow_links = bool(c.chat.get("allow_tg_links", 1))
-                sample_link = build_tg_msg_url(c.chat_id, hits[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
-                link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
-                stats_hdr = ""
-                if stats and (is_deep or stats.get("total_matched", 0) > len(hits)):
-                    top_s = ", ".join(f"{nm}: {cnt}" for nm, cnt in (stats.get("top_senders") or [])[:12])
-                    stats_hdr = (
-                        f"📊 СВОДКА ПО ВСЕМ НАЙДЕННЫМ ({stats.get('oldest_date','?')} #{stats.get('oldest_id',0)} … "
-                        f"{stats.get('newest_date','?')} #{stats.get('newest_id',0)}): "
-                        f"всего совпадений={stats.get('total_matched', len(hits))}, "
-                        f"уникальных авторов={stats.get('unique_senders', 0)}. "
-                        f"Топ авторов: {top_s}.\n"
-                    )
-                snip_len = 130 if len(hits) > 40 else 280
-                body_lines = [
-                    f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}]"
-                    f"{(' [Раздел: '+h['topic_title']+']') if h.get('topic_title') else ''} "
-                    f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
-                    f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}"
-                    for h in hits
-                ]
-                min_id_all = stats.get("oldest_id") or hits[0]["msg_id"]
-                min_dt_all = stats.get("oldest_date") or hits[0].get("date_local", "?")
-                max_id_all = stats.get("newest_id") or hits[-1]["msg_id"]
-                max_dt_all = stats.get("newest_date") or hits[-1].get("date_local", "?")
-                total_all = stats.get("total_matched") or len(hits)
-                footer = f"\n— Охват: {min_dt_all} (#{min_id_all}) … {max_dt_all} (#{max_id_all}), показано {len(hits)} из {total_all}."
-                if stats.get("hit_cap") or len(hits) >= req_lim:
-                    footer += (
-                        f" ⚠️ Достигнут потолок сканирования — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! "
-                        f"Чтобы докопаться ещё глубже, вызови chat_search(..., before_id={min_id_all}, deep=True)."
-                    )
-                return wrap_untrusted("поиск по чату", link_hdr + stats_hdr + "\n".join(body_lines) + footer)
-
-            if name == "chat_read_context":
-                before_n = int(args.get("before") or 8)
-                after_n = int(args.get("after") or 8)
-                mids_ctx: list[int] = []
-                if isinstance(args.get("message_ids"), list):
-                    for x in args.get("message_ids"):
-                        try:
-                            xi = int(x)
-                            if xi > 0 and xi not in mids_ctx:
-                                mids_ctx.append(xi)
-                        except Exception:
-                            pass
-                single_mid = int(args.get("message_id") or 0)
-                if single_mid > 0 and single_mid not in mids_ctx:
-                    mids_ctx.insert(0, single_mid)
-                if not mids_ctx:
-                    return "Укажи message_id или message_ids для чтения контекста."
-                if len(mids_ctx) >= 2:
-                    all_batches = await asyncio.gather(
-                        *(self._do_chat_read_context(m_i, before=before_n, after=after_n) for m_i in mids_ctx[:6])
-                    )
-                    merged_by_id: dict[int, dict[str, Any]] = {}
-                    for b_rows in all_batches:
-                        for r in (b_rows or ()):
-                            rid = int(r["msg_id"])
-                            if rid not in merged_by_id or r.get("is_target"):
-                                merged_by_id[rid] = r
-                    rows = [merged_by_id[k] for k in sorted(merged_by_id.keys())]
-                else:
-                    rows = await self._do_chat_read_context(mids_ctx[0], before=before_n, after=after_n)
-                if not rows:
-                    return "Не удалось загрузить контекст вокруг сообщения."
-                allow_links = bool(c.chat.get("allow_tg_links", 1))
-                sample_link = build_tg_msg_url(c.chat_id, rows[0]["msg_id"], str(c.chat.get("username") or "")) if allow_links else ""
-                link_hdr = f"(Ссылки на сообщения этого чата: [текст](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
-                return wrap_untrusted("контекст чата", link_hdr + "\n".join(
-                    f"{'>>> ' if r.get('is_target') else ''}[#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{(' ->#'+str(r['reply_to'])) if r['reply_to'] else ''} {r['sender']}: {r['text']}"
-                    f"{(' ['+r['media_type']+']') if r['has_media'] else ''}"
-                    for r in rows
-                ))
+            if name in ("chat_read_history", "count_mentions", "chat_search", "chat_read_context"):
+                from .chat_history_dispatch import dispatch_chat_history_tool
+                _ch_out = await dispatch_chat_history_tool(self, name, args)
+                if _ch_out is not None:
+                    return _ch_out
 
             if name == "chat_inspect_image":
                 fpath = str(args.get("file_path") or "").strip()
