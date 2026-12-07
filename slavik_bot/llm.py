@@ -1272,6 +1272,8 @@ class LLMClient:
             info = await probe_video_info(inp)
             dur = float(info.get("duration") or 0.0)
             vcodec = str(info.get("vcodec") or "").lower()
+            if not vcodec:
+                return b"", "video/mp4", info
             s_sec = max(0.0, float(start_sec or 0.0))
             e_sec = max(0.0, float(end_sec or 0.0))
             need_slice = (s_sec > 0.05) or (e_sec > 0.05 and (dur <= 0 or e_sec < dur - 0.5))
