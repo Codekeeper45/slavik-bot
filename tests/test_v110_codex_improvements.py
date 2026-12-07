@@ -559,6 +559,35 @@ async def test_w3_style_coach_anti_gag_and_persona_budgets():
     assert len(static_nsfw) <= 18500
     assert "artifact_history" in static_sfw
     assert "чужой" in static_sfw.lower()
+    assert "style_consult" in static_sfw
+
+
+@pytest.mark.asyncio
+async def test_w3_style_consult_accepts_goal_only_to_ask_glm_what_to_do(tmp_path: Path):
+    db, settings, _ = await _make_db_env(tmp_path)
+    cid = -1005551100
+    try:
+        await db.set_setting("style_coach_enabled", "1")
+        captured: dict[str, Any] = {}
+
+        class _FakeGLM:
+            async def chat_complete(self, *, messages, model, **kw):
+                captured["model"] = model
+                captured["user"] = messages[-1]["content"]
+                return {"content": "Ход: нарисуй киберпанк-карикатуру без лишних вопросов.\n1) Поехали", "model": model}
+
+        chat = await db.get_chat(cid)
+        ctx = ToolContext(
+            client=None, db=db, llm=_FakeGLM(), memory=SimpleNamespace(),
+            quotas=SimpleNamespace(), sender=SimpleNamespace(), art=SimpleNamespace(), fish=SimpleNamespace(),
+            sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
+            msg_id=10, sender_id=10, sender_name="Алиса", trigger_text="накидай чё-нить похлеще",
+        )
+        out = await ToolExecutor(ctx).execute("style_consult", {"goal": "Что смелого лучше сделать по этой размытой просьбе?"})
+        assert "киберпанк-карикатуру" in out
+        assert "ЧТО СДЕЛАТЬ" in captured["user"]
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio
