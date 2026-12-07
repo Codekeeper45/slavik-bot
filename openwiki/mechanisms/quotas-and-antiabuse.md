@@ -11,7 +11,7 @@ tags:
   - quieter
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T18:56:04.367Z
+    at: 2026-12-07T10:36:22.628Z
 sources:
   - id: openwiki-source-512de4c01c3489ab83e91663
     resource: repo://slavik_bot/quotas.py
@@ -21,7 +21,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
-generated: { by: "antigravity", at: "2026-12-06T18:56:04.367Z" }
+generated: { by: "antigravity", at: "2026-12-07T10:36:22.628Z" }
 ---
 
 # Квоты, тарифные планы, управление активностью и защита от флуда
@@ -112,14 +112,15 @@ flowchart TD
   - промежуточные реплики `chat_update` дополнительно ограничены максимум **`1` за ход** (вместо 3 в обычных чатах, `tool_domains/dispatch.py#L931-L945`), чтобы не тратить бюджет сообщений на лишние статусы;
   - в компактной подсказке `format_compact_quota_hint()` (`quotas.py:458`) модели явно показывается остаток суточного бюджета чата и предупреждение беречь сообщения.
 - **`limit_owner = 1`:** позволяет при желании применить обычные лимиты участника даже к самому Owner (в личке с владельцем `is_dm=True` безлимит остаётся всегда).
-- **`silent_on_limit = 1`:** подавляет все текстовые уведомления о достижении лимитов и анти-флуда (включая `limit_stub_text`), чтобы бот не флудил предупреждениями.
+- **`silent_on_limit = 1`:** подавляет все текстовые уведомления о достижении лимитов и анти-флуда (включая `limit_stub_text`), чтобы бот не флудил предупреждениями. При этом в `v11.2` отказы инструментов (`generate_art`, `generate_sticker_set`) используют `QuotaDecision.detail` и хелпер `format_quota_denial_reason(q)` (`quotas.py#L68-L102`, `tool_domains/dispatch.py#L487-L490`, `#L611-L614`), поэтому модель всегда получает точную причину (`ОТКАЗ_ПО_ЛИМИТУ: личный дневной лимит картинок участника исчерпан (1/1)` / общий лимит чата / секунды кулдауна), а не пустую строку.
 
 ### 3. Кулдаун, мульти-арт батчинг (`skip_cooldown`) и pre-flight `peek_art_remaining`
 - Атомарно под тем же `QuotaManager._lock` проверяются по порядку (`quotas.py#L185-L355`):
   1. **`art_cooldown_sec`:** общий интервал между генерациями в чате (по умолчанию 30с; в ЛС не действует). В `v10.3` добавлен флаг `skip_cooldown=(c.art_jobs_spawned_in_turn > 0)` (`tool_domains/dispatch.py#L416`): если модель в **одном ходе** рисует серию 2–6 панелей комикса, последующие арты этого же хода не режутся межходовым кулдауном, но **строго** упираются в `chat_daily_art_limit` и `user_daily_art_limit`; следующий ход снова проходит проверку кулдауна.
   2. **`chat_daily_art_limit`:** общий дневной потолок артов по чату (`daily_art_limit + extra_art`).
   3. **`user_daily_art_limit`:** личный суточный лимит пользователя.
-- **Read-only pre-flight `peek_art_remaining()` (`quotas.py#L425`):** перед тяжёлым подбором референсов `find_chat_references` (`tool_domains/dispatch.py#L699`, `#L847`) проверяет остаток арт-квоты без списания и при исчерпанном лимите сразу добавляет предупреждающий баннер.
+- **Read-only pre-flight `peek_art_remaining()` (`quotas.py#L470`):** перед тяжёлым подбором референсов `find_chat_references` (`tool_domains/dispatch.py#L780`, `#L930`) проверяет остаток арт-квоты без списания и при исчерпанном лимите сразу добавляет предупреждающий баннер.
+- **Непустая причина отказа для LLM (`v11.2`):** `QuotaDecision.detail` заполняется для каждого арт-отказа (`chat_art_cooldown`, `chat_daily_art_limit`, `user_daily_art_limit`), включая режим `silent_on_limit=1` и строгий лимит владельца, а `format_quota_denial_reason(q)` гарантирует человекочитаемый текст после `ОТКАЗ_ПО_ЛИМИТУ:` (`dispatch.py#L487-L490`, `#L611-L614`).
 
 ### 4. Защита от флуда «скорострел» и сохранение заглушек (`tg_client.py#L3342-L3430`)
 - Слот захватывается **синхронно до первого `await`** по ключу `(chat_id, sender_id)` — два одновременных сообщения физически не могут проскочить оба.

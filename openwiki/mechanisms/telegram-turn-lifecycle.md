@@ -12,7 +12,7 @@ tags:
   - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T07:21:35.354Z
+    at: 2026-12-07T10:36:22.628Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -38,11 +38,13 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-2634c28d2e6587b408b02aaa
+    resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-8a5a386f99608b5444bca4d8
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-07T07:21:35.354Z" }
+generated: { by: "antigravity", at: "2026-12-07T10:36:22.628Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -94,7 +96,7 @@ sequenceDiagram
    - `build_reply_thread_and_artifact_block()` (`context_threads.py#L173-L258`) разворачивает до 3 уровней предков в `reply_block` и автоматически прикрепляет блок `### ИСТОРИЯ ТВОЕГО АРТЕФАКТА (#mid)` (исходный запрос, `edit_mode`, модель, рефы, `qa_verdict`), когда пользователь отвечает на собственный сгенерированный арт Славика (`art_generations`), и **не срабатывает** на чужие картинки (контрольный кейс `#2098–2109`).
 2. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
 2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py#L108-L165`, `#L935-L968`):** `choose_adaptive_reasoning_effort()` при `reasoning_effort="auto"` направляет короткие разговорные реплики на `none`/`low`, а сложные и кодовые шаги — на `medium`; для CliProxy передаётся `prompt_cache_key` с безопасным 400-retry.
-3. **Предпрогрев `SandboxWarmPool` (`tg_client.py#L465-L475`), Idle-Gated Sleep Cycle и ночной «Сон» (`tg_client.py#L587-L660`):** при авторизации запускается standby-контейнер песочницы, а планировщик `_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет системную консолидацию памяти и затем запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
+3. **Предпрогрев `SandboxWarmPool` и System 1 (`tg_client.py#L473-L485`), Idle-Gated Sleep Cycle и ночной «Сон» (`tg_client.py#L587-L660`):** при старте `SlavikUserbot.start()` включает `_prefer_bg_cold_dense = True` и запускает фоновый прогрев `memory_engine.warm_active_chats(limit=8)` (убирая холодные всплески `recall_ms` после рестарта), при авторизации поднимает standby-контейнер песочницы, а планировщик `_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет системную консолидацию памяти и затем запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
 5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Owner с аккаунта Славика, помечаются как `Owner (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Owner`.
 6. **Последовательный контекстный пайплайн, Zero-Wait Overlap Typing, 6-фазная телеметрия и фазы живой памяти (`v10.7`):**
@@ -115,9 +117,11 @@ sequenceDiagram
 2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L410`):**
    - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы. В `v11.0` (`prompt_assembler.py#L145-L165`) при реплае через ≥2 промежуточных сообщения параллельной беседы автоматически встраивается сниппет цели `[ответ на #rid от Автор: «...»]`, чтобы основная модель не путала ветки.
    - Инструмент `style_consult` автоматически скрывается из `turn_tools`, когда глобальная настройка `style_coach_enabled` выключена.
-3. **Агентный цикл и Runtime Harness (`tg_client.py#L4045-L4400`, `harness.py`):**
+3. **Агентный цикл, Runtime Harness и протокол вклинивания `v11.2` (`tg_client.py#L1396-L1446`, `#L4256-L4500`, `harness.py`):**
    - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 600.0`**, `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), таймаут `420.0` для `python_repl` и `150.0` для остальных.
    - `TurnLedger`, `BeforeToolRegistry`, неразрушающее сжатие `res#N` и grounding retry (`_detect_ungrounded_claim`).
+   - **Протокол вклинивания Decision-1 (`_context_ai_check_missing`, `tg_client.py#L1401-L1446`, `v11.2`):** помимо `[SILENT]`, инлайн-реакций и выразительных тулов (`CONTEXT_EXPRESSIVE_TOOLS` + `CONTEXT_RECON_TOOLS`), самодостаточные пересланные посты каналов (`[переслано из канала ...`) и живые шутки/реплики на реальных ходах (`trigger_text != ""`) без непроверенных фактических догадок (`_CONTEXT_FACT_GUESS_RE`) проходят сразу с **1-го раунда** (устраняя 2× расход токенов и ложное сворачивание удачных шуток в `[SILENT]`); при срабатывании на фактической догадке подсказка просит перепроверить факт, не подталкивая к `[SILENT]`.
+   - **Точность статусов запуска арта (`tool_domains/dispatch.py#L504-L508`, `v11.2`):** при планировании списка референсов `refs_planned` в `generate_art` отправитель исключается из `resolved_names` только если уже добавлен через `include_sender_avatar=True` — благодаря этому просьба «нарисуй меня» с `participant_names=[sender_name]` корректно отражает `[аватар <имя>]` вместо ложного «Рефов нет».
 4. **Пост-обработка, `[SILENT]`, целостность текста, `#msg_id` и нативный HTML (`tg_client.py#L4612-L4860`, `burst_sender.py#L415-L545`):**
    - `[SILENT]` opt-out (`_is_silent_opt_out`, `_silent_twice`) проверяет `ToolExecutor.is_read_only_call` по записям `TurnLedger`: не подавляет отчёт после мутирующих тулов, корректно исполняет инлайн-реакции `[react:]` из `res_fix` и пропускает фоновую рефлексию `maybe_reflect_episode` при двойном `[SILENT]`.
    - `_text_integrity_issue()` (`tg_client.py#L1322-L1375`) отлавливает CJK/не-русскую кириллическую порчу токенов, но допускает осознанный перевод/ответ на казахском, японском, китайском или корейском, когда об этом просил собеседник.

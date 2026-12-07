@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:41216c62743e625dc43b484945edf429d985d13408312410415e8ee97228228b",
+  "pageVersion": "sha256:213f28504bfaa2571cf22a9dc4d2aafef2be7afbcff12ccb8668739f03d50da2",
   "claims": [
     {
       "id": "claim_7e515ebcd8964786b794f09706802aa8",
@@ -26,19 +26,23 @@
     },
     {
       "id": "claim_40192d2de4b14c2687401af3333d305f",
-      "statement": "MemoryEngine.recall_system1 runs local-only zero-RTT recall (<=50ms SLA via _eligible_cache, stale-while-revalidate caching, LocalStaticDenseIndex _tok_cache up to 25k tokens, np.argpartition top-k, and startup pre-warming via warm_startup_caches_for_bot) with enable_graph=True, enable_local_dense=True, and l3_portrait_char_budget=2200 enabled by default in pro mode.",
+      "statement": "MemoryEngine.recall_system1 runs local-only zero-RTT recall (<=50ms SLA) via pre-indexed _eligible_cache with empty erasure-fence fast-path, stale-while-revalidate caching for corpora >=10 items, vectorized LocalStaticDenseIndex.score_chat_batch_max with cached probe matrices, startup warm_active_chats with non-blocking cold dense fallback on live turns, and ro_conn reads for memory_edges and memory_snapshots, with enable_graph=True, enable_local_dense=True, and l3_portrait_char_budget=2200 enabled by default in pro mode.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L2194-L2460",
-          "version": "repo-lines-v1:sha256:d6dc46830a89d640c402024a901cfff23742731796388551707e9c2f473ea907:eyJzZWxlY3RlZExpbmVDb3VudCI6MjY3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIyOGJkNTQ1NDVmMDNmNjYxOTE0MWZhMDEzZGUyNzMzNDY2NmVjN2E4ODZlYTM1MzhkMmFkOTk2MGY1ZjUwNzdkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjOGE4OGRkNTFjYjE3MWY1MjIxNmQ5MDlmMDBhZThhOTkzMThmYmM4YThhMWIwODRkNTFmZDk0OWFiYmMwZDhlIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0ZGE0OWE4OGY0M2FhOGQ0MDFmMjQzZGUwMDdlMWRmNGQ1YTM5MWFjNzlmMGIzYjQ2MjUyMzA5YjcwZDU2YTE4IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjMDY3ZDQxOWYzOGQ5NWQ5NjU3MjRmMGFiOGFhZmQ4OWExMjZhYjYzMzFjMjQxYjRiMmUzNDVjYWQ4ZjkyZTM0In0"
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L2131-L2436",
+          "version": "repo-lines-v1:sha256:823b6c5434f837e5c396d0d7af33b139ea5295c3a015c8235a49169c9cc59007:eyJzZWxlY3RlZExpbmVDb3VudCI6MzA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIzMWQ2Y2QxNTM2NDI4ODZjZTNmZTk4ZTgzMTNmOTk0MDZjMWU5OWU0YzM4OGRmODU4ZDAzOGRjYzdiNjRlMmE5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0OGE4MmM4ZjU5OTBiMmQzZDczZGZkZjE0ZTkxNjIxNGE3ZTc2OTk1OWY4YWNjZmU4OWZjYzlkZjJkZjAxZWM5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI0NWI2ZDVlOWJjZWZmYjhkMDMzNzUyMTRlYTBkZmQxZmIxZTI2OTVmZDNiYTA3NWJhNzdiYmYzOWUzMzBmZTllIn0"
         },
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L48-L73",
-          "version": "repo-lines-v1:sha256:aaf2811c9aca8d7b54d5993172981cf26bde15a635048111d0508f3c1f794784:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg5MTllMzRmYzg3NWUwNGU2OTkzYjc5MjIxMzY4MTkxNjVjZjhiNDQyODQ5NDljZjg0NTQyYjBiMmM3MDRmNGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc5MjZjYTgyNTA2NzdmZDVlOTE4NDdjNzFiODRjMGZjNjRhMTY3YTFiNDE0NzlkMWQ0OTUyMDA3Y2ZlMGQzMGIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFjZGRmNzlhZjk1NmM3NmRkNzUzMDA3MjE5NmE4NmJhNDQ5MmQ2NjMwMWIxMzY2MjcyM2FhNjViNWQ1NzUzYzIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRkNmJjY2VkY2QzNTk4NDQ5ZjBkMjExODEzZWNiMjI0ZDYzYWRiN2Y5ZTBhNWRjYjU1NWU3ZDc1NmI5ZmQwYjkifQ"
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L2807-L2852",
+          "version": "repo-lines-v1:sha256:daf92e71551b08e045c7923454702c8f94dd1a6eff905107366077d1d1bdbd0d:eyJzZWxlY3RlZExpbmVDb3VudCI6NDYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBkZTE0ODE0MGNjYTU4ZTA0NDk1ZDUxNTE3NzY2MjcxYTBkYmIxZDUxM2NjM2Y2Mjg3Zjk2YWYwYTdiMjdjZGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFjNjNhY2UyMWI5YjRhNDYxMmQyYjYwMjJiMGJkZWVjMDUzOGY4NDZmMWVmODkwY2Y0MGUxODdiZWI5OGNlNjYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlkOWZkYmJiNjdjYTdmM2I0MTQwYWM5YjBjNTg3ZWNiYzBlYWRhOTI2ODgwNjJhNTFmZWNiZWZmM2FlODMyNDkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1MjRmYjBlYTc5MmQwOTYwNGJlMjkxNWExOTlhNzZhN2I0NzNmYzgwMDcwZTY5MjNmOTliYzQyOTljZjUyMzgifQ"
         },
         {
-          "resource": "repo://slavik_bot/memory_engine/local_dense.py#L46-L170",
-          "version": "repo-lines-v1:sha256:def3c97904a679240aa21fbda5ebfd269c454f299d1ced53a6163b5daa540bd2:eyJzZWxlY3RlZExpbmVDb3VudCI6MTI1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI1NDllOTA5Zjg0OWQ0ZjMzMjI3MTY2ZjdlNDI0NjU5MjIyZTNiYmFlY2QzYTIzMjkzYmEzOGJhOGFkOTAzODQwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0ZmQ3MzA0YzExZDRjNmYyNGVkNTU3NGU3YmRlOGI2YjAyYjA1YTgyMTVjZWNhNTI5MjNmNDg1OWNlNTc2ZjA0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjN2Y1NzhmNGVkZDlhZTVjZTJiZjc4MDE3NmNiYjY4OTRjZjNkNjExZjc3ODBiZWYxNDJhYjI2ZmVhMjUwMGY4In0"
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L48-L74",
+          "version": "repo-lines-v1:sha256:5d20d86ff536fa348be521523375d88c5e087a3fa78025d24bcf727e3025df1e:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg5MTllMzRmYzg3NWUwNGU2OTkzYjc5MjIxMzY4MTkxNjVjZjhiNDQyODQ5NDljZjg0NTQyYjBiMmM3MDRmNGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFjZGRmNzlhZjk1NmM3NmRkNzUzMDA3MjE5NmE4NmJhNDQ5MmQ2NjMwMWIxMzY2MjcyM2FhNjViNWQ1NzUzYzIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlMjBhOWU0ZDNiZTA1MDU1ZTBiYjc1ZDU2OWIxNjc5YTc1NWI4N2Y4YmRmOGVmNjYwZmNhNzkzMTkwZmJhMmIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/memory_engine/local_dense.py#L47-L206",
+          "version": "repo-lines-v1:sha256:4294751657bae69ac8b907d96af47b99e571ab652e560b3901bbc702098f1230:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5YTA2OTYxYzc4YjgwYzFiMTdiODg0ZjMxZDNiMjUzZGExYmYxZjA3ZmE1M2EwYTFlYjZjNjVjYzA1MDU3ZjNiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI2ZWU2NWFiZjAwNDQ2NDljYzg4ODM1OTM3YTEwMzUyMzYwZWI1NGE3NWU0NGY1NDQ4ZDhiNzU2MWRmN2QzNmVhIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiNDRlYzExNDMxZGM0MDdlODg1MGIyMjI4OGRiM2MzZGY5MDQzNWRmYWFiZjVkMDhhMzNlMDkwZTEzYWUzZmZlIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MiwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJmMGVmZjYxNjNjZDE1Y2M2NmZkYzdlYTk4NTU5YTc5Y2M2YWQ0Yjc5ZmE4ZjdkYzk1NjI4YjQ2MTc4MzRlYmMxIn0"
         }
       ]
     },
@@ -47,11 +51,11 @@
       "statement": "MemoryEngine supports near-duplicate prevention on slotless writes, batch deduplicate_active_items(), agentic change_item ops (pin/unpin/supersede/archive/resolve_loop/merge), zero-LLM System 2 consolidation (consolidate_chat_system2 honoring suppressed_by_admin=1), and byte-stable world snapshots/sliding windows for KV-cache reuse.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L1319-L1548",
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L1323-L1552",
           "version": "repo-lines-v1:sha256:41d86af7bf2d1235f7df45a1a08784e0fdd30c5adef8fac891014940b939c703:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMwLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI3NWQ5OTNiZDQ2M2NhMjk0NmQ0ZDZiNDZjYWJkN2ExNzFlZjkwZjI2MTAzMmNiNTBkZTNjNDY4OWVkOTU2NzFiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJkNDU4MDQwNGFkMTRjNWY0ZjY5NjRiZTkxNzM2NWJiZGViYjU1ZjRlMzFiZjQ4NTQ5M2ExNWQ3OGM3M2I1MWYyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0MGYyY2M4OGJiNTQ0M2Y2MDJiNzZmNGZlZDhhZGJkMWM2OWM1NmUzYTQ5MzRhZTAwOTkzMjU0NzgwZDQ0NzJiIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI3YTNjMWQxODI4ZmM4NjlmMWE2YTZlZTcxZjUyOTAzN2Y3NWMwNzBmYzdmZmE1MjIxZjdiNjMzOTliOWMzNWM2In0"
         },
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L3225-L3430",
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L3332-L3537",
           "version": "repo-lines-v1:sha256:765b8da33d5079a179a9c764d3c262dd3762941dcc4d882822bfc4e3449d36e7:eyJzZWxlY3RlZExpbmVDb3VudCI6MjA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNjAyMmI3ODk0ZjY5NjRhZGE2ZDMxZjc3MzQ2ZWU5MTdhOWI5OWY4MWE4OTkxYjMxNDg1OGMyNzY2ZTlhNjI3IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4ODhhNzZhOTQ3YTVmNTdmNjEyZWQ0NzE5NWFlNmNhYzhkMTc5NjgyNDA3ZjM3OTRmNTY5OWRlNDRiMzMxMWJkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0ZDBjZTNlNTU0OWM4MTFjODg4ZWU0NjgwZGQzMTU2ODAwNjk5ODZmZjdmMWZmNzY0YzE1ZWYxNDlkNGRlNTJkIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2YzdkNDVjMDFkNWM0YzgyNDRhMmIwZjRjMDhhODkzNWZiZTU0YjJiMzdkYmI4ZWEyOTM0ZWIzZDI2YjQwYWY4In0"
         }
       ]
@@ -105,7 +109,7 @@
           "version": "repo-lines-v1:sha256:e7094baffe27df338a581cf7681f166763ba546f6fbdbdc93daa6f7683809ca6:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI0Nzg1MDg2MjgwODlhZTE5MTVlZTk3Njk5YTcwMjBiOGM1NzRjZTQ3MzNlZjlkZDY2NjBjM2M4OGE0NGRhNWVkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJmMDNhOWNmOGJmNDI5N2RjNTRkNmEyZmFmNTgwM2Q3NmI2ZTM4ZDY5Yjc5MjljNWUwZmUxMDE3NWNlZjYwZjk0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4ZDAzNzM5MzQ4MDI4MGEyYmU3MDgyMTE5NzM2ZTYwYzIyNzA3NzhiOGU3N2E4YmZmMmI4N2JkY2M5NTg3MzI0In0"
         },
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L3537-L3556",
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L3644-L3663",
           "version": "repo-lines-v1:sha256:f4da68e6d01be47e73503d1220ac149c23212dd079b768284677b4df864cd585:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU1NjljNGEzMmQ4YWFkMTIyNGE1MzI1ODRhNDMxMmNmZDgxODk4YjQ0YzUwMGNlYzhkZDBlMzA3NWU5YWU1ZTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjliNGU5YWRkZGZiNTg5ZDZjNTc3Yjk0ODM0NDcwYWQyODBmZjc1MWJjNzdlMjBmN2U2NmNkNmYwMWFhM2Q5YTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRiM2IwNmIyMTVlZTUzZTI1ODY1YzQxMjIwMTNiMGM3ZTcyMDdjMjliMmQwZjQ5NzgzNWExYzJkOGU2Y2E5NTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk0MjUwMDliMDllZmI5OTRiMTBhNDUxMDYxMzkxNjFkNjdjNThhMjIyZmRjNjYwMjcwNmIxNGE1MzRjNzY2ZWMifQ"
         },
         {
@@ -119,11 +123,11 @@
       "statement": "Phase 2 relationship memory stores grounded per-user episodes in relationship_events (slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind), exposes get_relationship_event for linked proactive turns, computes hysteresis stages via compute_relationship_stage, and scrubs episodes on forget_user.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L3561-L3585",
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L3668-L3692",
           "version": "repo-lines-v1:sha256:549d0db6e18ee8879265b7df2d1d9a1a705afa4c3359132f6b1458da1596759f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMjQ4OTJjYTVhOWIwOTVlM2Q3YzE2NzUxZjM5NWY4ZDBjZTE4M2M2YjkwNDg1YWQ4ZDIwY2Q1MTg4ZDdiMDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk3YzIyNjU2ZjE2ODM0YjAzOTU3NTAwNWEwYzM5YjM5NjA0MmFhODUzNzdmYjIyZWUxYmFkYWI4ZWEzOGEyM2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkzMjUxMjBjOGM4NjFiMTJiOWI4MmIyZDI1NWI2ZWU5MmQ2M2RiYTc5NWFkNTRjYTk5NzRjZmJkNDg2YmIzYzEifQ"
         },
         {
-          "resource": "repo://slavik_bot/memory_engine/engine.py#L444-L455",
+          "resource": "repo://slavik_bot/memory_engine/engine.py#L448-L459",
           "version": "repo-lines-v1:sha256:0574d976f793112e619be1e5c9a7c9f6e5996ef6ced349df3bcf85cfa6730e60:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM2ZjE5MDA1MzlkMjYzYWM5MzY5NWExZTJjM2RjYmJiNDliYWQxM2EyNmE5NDllYWVjMzBjMGUzMWE5MTBiOWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNiMzRmMTg3ZTY2N2M2NGU5ZDhhODZhZmFjZGU2ZmRiYjQ3MjNjMTExNjYxOGUzNjA4ZjFiODUzZDZiYjQ2NDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI5ZDdkZDNlNWU4YmEzZjNiMWRmODkyMjE4N2MwY2M0OTlkODBlZjc4NmZmMDk4ZWJlNjVlOGUyMDllNzhjYzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQwZTVlYmM3NGQ4YTlkOGU2MTQ3ZGI5MmRiMzg4OTdkNTkxYWQ1N2ZhN2Q2OTAxOTgzNGQxMGFlNTQ4ZTk4NjMifQ"
         },
         {
@@ -177,6 +181,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-07T07:21:35.354Z"
+    "at": "2026-12-07T10:36:22.628Z"
   }
 }
