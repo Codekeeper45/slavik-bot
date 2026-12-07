@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "LLM-шлюз, персона, StyleCoach и голос"
-description: "Уровень 3: маршрутизация LLMClient (вкл. per-call timeout), Decision-1, Vision, STT/TTS, обновлённый 6-регистровый StyleCoach на GLM 5.3 Flash и трёхслойная сборка промптов persona.py (static_sys + стабильный SLAVIK_SELF_CORE в stable_world_block + dyn_ctx)."
+title: "LLM-шлюз, видео-зрение, голос и персона Славика"
+description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy, OpenRouter), Decision-1, Vision, нативное видео-зрение stealth/tinsel-alpha + параллельный STT, STT/TTS, 6-регистровый StyleCoach и трёхслойная сборка промптов persona.py (v11.4)."
 tags:
   - llm
   - decision-1
@@ -13,8 +13,10 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T07:21:35.354Z
+    at: 2026-12-07T14:51:22.444Z
 sources:
+  - id: openwiki-source-0d397c96fd7841323d21bfac
+    resource: repo://slavik_bot/config.py
   - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
     resource: repo://slavik_bot/fish_voice.py
   - id: openwiki-source-f37d3e1735d871ff717d80f8
@@ -25,7 +27,7 @@ sources:
     resource: repo://slavik_bot/persona.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
-generated: { by: "antigravity", at: "2026-12-07T07:21:35.354Z" }
+generated: { by: "antigravity", at: "2026-12-07T14:51:22.444Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -49,6 +51,7 @@ flowchart LR
     CALLER["Модули бота (tg_client, tools, memory, art_pipeline, style_coach)"] --> CLIENT["LLMClient (slavik_bot/llm.py)"]
 
     CLIENT -->|"prefix opencode-go/*"| OG["OpenCode Go (zen/go/v1)"]
+    CLIENT -->|"prefix openrouter/* (video_describe)"| OR["OpenRouter (stealth/tinsel-alpha, max_tokens=64000)"]
     CLIENT -->|"прочие модели (gpt-*, gemini-*)"| CP["Local CliProxy (127.0.0.1:8317/v1)"]
     CLIENT -->|"decision_evaluate / score_chat_chunks / image safety"| S1["OpenCode Go SystemOne (/systemone)"]
     CLIENT -->|"embed_texts (768d)"| EMB["OpenCode Go Embeddings (/openai/v1/embeddings)"]
@@ -72,6 +75,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | Основной чат и тул-луп | `LLMClient.chat_complete()` (`llm.py#L905`) | `opencode-go/deepseek-v4.1-flash` (живой override на Kubik: `gpt-6.1-terra`) | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
 | Вспомогательные задачи и Vision | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy | Для Vision: `vision_model → default_aux_model → default_chat_model → FALLBACK_VISION_MODELS` |
+| Нативное видео-зрение (`v11.4`) | `video_describe()` (`llm.py#L1423-L1635`) | `openrouter/stealth/tinsel-alpha` (`$0/$0` в `pricing.py`) | OpenRouter (`OPENROUTER_BASE_URL`, `video_url` base64 MP4/MOV, `max_tokens=64000`) + параллельный STT (`timeout=25s`) | Авто-конвертация WebM/MKV/крупных клипов в компактный MP4 (`<=12 МБ`) через `_prepare_video_for_tinsel()`; при недоступности OpenRouter или встроенной HTTP-200 `{"error": ...}` — автоматический fallback на 8-кадровый контакт-лист с таймкодами + `vision_describe()` |
 | Режиссёр стиля (`StyleCoach`) | `generate_style_coach_hint()` (`style_coach.py#L255`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`, не подменяется) | OpenCode Go / CliProxy (fail-open, транспортный `timeout=12s` в `llm.chat_complete`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; управляется глобальным тумблером Owner |
 | Быстрый классификатор и скоринг чанков | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L585`, `#L755`) | `gemini-decision-1` | OpenCode Go SystemOne | `gpt-6-luna-decision` (для текста); в `score_chat_chunks` — fallback на LLM JSON-ранжировщик `_score_batch_llm_fallback` |
 | Модерация веб/песочница-медиа (fail-closed) | `check_image_safety()` (`llm.py#L1255`) | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra` и резервы) → прямой Google GenAI Vision → при полном отказе `safe=False` (`fail_closed`) |
@@ -84,9 +88,15 @@ flowchart LR
 
 ## Ключевые механизмы `llm.py` и `style_coach.py`
 
-### 1. Разрешение эндпоинта и KV-кэш OpenCode Go
-- `_resolve_endpoint(model_spec, session_key)` (`slavik_bot/llm.py#L526-L537`) направляет модели с префиксом `opencode-go/` в OpenCode Go с детерминированным заголовком `x-opencode-session: ses_slavik_<sha256[:16]>` (`#L515-L524`), а остальные — в локальный `CliProxy`.
+### 1. Разрешение эндпоинта (OpenRouter / OpenCode Go / CliProxy) и KV-кэш
+- `_resolve_endpoint(model_spec, session_key)` (`slavik_bot/llm.py#L539-L556`) направляет модели `openrouter/*` в OpenRouter (`_openrouter_headers()`, `X-Title: slavik-bot`), `opencode-go/*` — в OpenCode Go с детерминированным заголовком `x-opencode-session: ses_slavik_<sha256[:16]>` (`#L518-L528`), а остальные — в локальный `CliProxy`.
 - Вместе со стабильным префиксом `build_static_system_prompt()` это обеспечивает высокий prompt cache hit.
+
+### 1.5. Нативное мультимодальное видео-зрение (`v11.4`, `llm.py#L1260-L1635`, `link_digest.py`)
+- Основная модель чата не декодирует видеопотоки, поэтому для понимания видео в динамике в `v11.4` подключён OpenRouter `openrouter/stealth/tinsel-alpha` (`Settings.default_video_model` в `config.py`, настраивается через админ-панель `video_model` и тарифицируется `$0/$0` в `pricing.py`).
+- `_prepare_video_for_tinsel()` проверяет контейнер и размер: MP4/MOV `<=12 МБ` идут напрямую без перекодирования, а WebM/MKV, нарезки `[start_sec, end_sec]` и тяжёлые клипы транскодируются в компактный MP4 (H.264, `480p`, `<=12 МБ`), так как провайдер Stealth возвращает HTTP 400 на WebM/MKV.
+- Поскольку `video_url` в `stealth/tinsel-alpha` не декодирует встроенную аудиодорожку, `video_describe()` запускает параллельно `extract_clip_audio_ogg()` + `transcribe_audio()` с жёстким таймаутом `25s` (чтобы ретраи STT не задерживали видео-описание) и объединяет оба потока (`visual` + `transcript`). При отсутствии ключа OpenRouter или ошибке API (включая встроенный HTTP 200 `{"error": ...}`) срабатывает автоматический fallback на 8-кадровый контакт-лист с таймкодами (`_build_timestamped_contact_sheet()`) через `vision_describe()`.
+- В `link_digest.py` для YouTube Shorts, TikTok, Instagram Reels и X-видео без субтитров подключён лёгкий авто-fallback через `download_external_media(max_height=480)` + `llm.video_describe()`.
 
 ### 2. Каскад `chat_complete()` и защита от сбоев
 - Бюджет `CHAT_FALLBACK_BUDGET_SEC = 150.0` (`llm.py#L94`) ограничивает суммарное время перебора резервных моделей; опциональный параметр `timeout: Optional[float] = None` в `chat_complete()` (`llm.py#L905-L920`) пробрасывается напрямую в транспорт `httpx.AsyncClient.post(..., timeout=rem_budget)`, чтобы короткие вызовы вроде `StyleCoach` не зависали на 59+ секунд.
@@ -120,7 +130,7 @@ flowchart LR
 
 ## Персоны, канон и трёхслойная сборка промпта (`slavik_bot/persona.py`)
 
-1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L290-L340`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 52 инструментов `AUTONOMOUS_SKILLS_RULES`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `v11.1` в `SLAVIK_DEEP_PROMPT` (`persona.py#L23-L37`) разведены регистры: в спорах и на провокациях — переворот предпосылки ярким живым образом без сухой лекции и без «сам такой / зеркало», на благодарность/усталость/прощание — короткое «Пасиба», трезвая поддержка или `[SILENT]`, на каждый ход — свежий поворот без повторения старого гэга после смены темы, плюс автономное исправление **своего** дефектного результата (`recall(lane='artifact_history', msg_id=...)` + `chat_inspect_image`) при запрете самовольно перерисовывать **чужие** рисунки. Жёсткий бюджет `≤ 18 500` символов соблюдается и для SFW, и для NSFW с 12 стикерами.
+1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L290-L340`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 53 инструментов `AUTONOMOUS_SKILLS_RULES`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `v11.4` (по итогам Review #9) усилено правило #6 (`persona.py#L39`: сверка собственных прошлых реплик через `chat_search` и историю выше перед любой уступкой оппоненту — анти-поддакивание) и заменена строка #55 на контекстно-адаптивное поведение при раскрытии модели/стека в истории чата, а также обновлён блок самопознания под `inspect_video` и FFmpeg-студию. Жёсткий бюджет `≤ 18 500` символов соблюдается с запасом (`16 978` SFW / `17 314` NSFW с 12 стикерами).
 2. **`SLAVIK_SELF_CORE` (`persona.py#L180-L185`, `1 120 < 1 400` симв.):** байт-стабильное ядро канона (живой парень по характеру, естественное объяснение сохранённой Owner аватарки с аниме-девочкой, прежний жилец Рейнхард, вкусы и ремесло). В боевых ходах `tg_client.py` кладёт его в префикс-кэшируемый `stable_world_block` **только** для персоны `slavik` (передавая `include_self_core=False` в `build_dynamic_context_block`), чтобы не раздувать `static_sys` и не смешивать канон с альтернативными персонами.
 3. **`build_dynamic_context_block(...)` (`persona.py#L388-L720`):** изменчивый per-turn блок (время `UTC+5`, метаданные чата/собеседника, квоты, память, разделённые блоки `БАЗА ЛОРА СООБЩЕСТВА`, `### О СЕБЕ`, `### ВСПЛЫЛО В ГОЛОВЕ`, `living_engine`, медиа-сейф, топики, активные арты, `[СРЕДА КОНТЕЙНЕРА]`, последние действия, а также анти-спойлерное публичное состояние активной игры или приватное ЛС-досье Рассказчика `active_game_dm_brief`).
 
