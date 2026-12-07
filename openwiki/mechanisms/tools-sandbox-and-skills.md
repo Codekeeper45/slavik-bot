@@ -1,10 +1,11 @@
 ---
 type: "Механизм"
-title: "Инструменты, Docker-песочница, видео-студия, Kimo MCP и навыки"
-description: "Уровень 3: арсенал из 53 глобальных инструментов + чат-скоуп toster_archive (с пословным action='words'), Видео- и Музыкальная студия FFmpeg (video_studio.py, sandbox_video_helpers.py, sandbox_audio_mashup.py), внешний Rust-редактор Kimo MCP v26.11.1 (kimo_mcp.py), многоголосый дубляж Fish S3 Pro Free, StreamMoments и SandboxWarmPool (v11.6)."
+title: "Инструменты, видео-режиссёр (GPT 6.2 Sol), Docker-песочница и навыки"
+description: "Уровень 3: арсенал из 54 глобальных инструментов + чат-скоуп toster_archive (с пословным action='words'), выделенный субагент-режиссёр video_director на GPT 6.2 Sol (video_director.py), Видео- и Музыкальная студия FFmpeg с sample-accurate NumPy PCM микшированием (sandbox_audio_mashup.py), внешний Rust Kimo MCP v26.11.1 (kimo_mcp.py), StreamMoments и SandboxWarmPool (v11.7.1)."
 tags:
   - tools
   - tool-domains
+  - video-director
   - primitives
   - chat-info
   - toster-archive
@@ -15,7 +16,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T16:49:07.165Z
+    at: 2026-12-07T17:30:42.010Z
 sources:
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
@@ -43,6 +44,8 @@ sources:
     resource: repo://slavik_bot/social_media.py
   - id: openwiki-source-dfd9270c3c67733eef9cdb15
     resource: repo://slavik_bot/stream_moments.py
+  - id: openwiki-source-6073f7d77755812a5dc07983
+    resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-8c544461a81ca9bd1807198a
     resource: repo://slavik_bot/tool_domains/analytics.py
   - id: openwiki-source-df37e768100836f89312588f
@@ -67,45 +70,46 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-da826c48c486675b27848930
     resource: repo://slavik_bot/tool_domains/toster_archive.py
-  - id: openwiki-source-21e924afdb4ce93b78737c36
-    resource: repo://slavik_bot/tool_domains/video_inspect.py
   - id: openwiki-source-91dfd3ab435dca4d3713e40c
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
+  - id: openwiki-source-d0f29927376f194a06f778a4
+    resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
   - id: openwiki-source-5f615f9b95ab5bcce7ec2c86
     resource: repo://slavik_bot/video_studio.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-07T16:49:07.165Z" }
+generated: { by: "antigravity", at: "2026-12-07T17:30:42.010Z" }
 ---
 
-# Агентные инструменты (53), Видео-студия, Kimo MCP, StreamMoments и песочница
+# Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
 
-> **Аналогия:** инструменты Славика разложены по 14 компактным доменным секциям `slavik_bot/tool_domains/*` вокруг фасада `ToolExecutor`. Быстрые операции (чтение скиллов, парсинг документов, SQL-срезы по чату, котировки, опросы, списки участников `chat_info`, батч-осмотр картинок) идут напрямую на хосте без Docker; рядом дежурит прогретый `SandboxWarmPool`, а для сложного многослойного видеомонтажа к хосту внешне подключён headless Rust-редактор **Kimo MCP (`kimo-mcp v26.11.1`)**, не утяжеляющий образ контейнера `slavik-sandbox:v5`.
+> **Аналогия:** инструменты Славика разложены по 14 компактным доменным секциям `slavik_bot/tool_domains/*` вокруг фасада `ToolExecutor`. Быстрые операции (чтение скиллов, парсинг документов, SQL-срезы по чату, котировки, опросы, списки участников `chat_info`, батч-осмотр картинок) идут напрямую на хосте без Docker; рядом дежурит прогретый `SandboxWarmPool`, для тяжёлого монтажа вызывается выделенный субагент-режиссёр **`video_director`** на базе **`gpt-6.2-sol`**, а для многослойной моушн-графики к хосту внешне подключён headless Rust-редактор **Kimo MCP (`kimo-mcp v26.11.1`)**, не утяжеляющий образ контейнера `slavik-sandbox:v5`.
 
 ---
 
-## 1. Модульная архитектура `ToolExecutor` (`tools.py`, `tool_domains/*`, видео-студия и Kimo MCP)
+## 1. Модульная архитектура `ToolExecutor` (`tools.py`, `tool_domains/*`, видео-режиссёр и Kimo MCP)
 
 Все ключевые модули инструментов и студии удерживаются строго ниже порога `2 000` строк:
 
 | Модуль | Строк | Ответственность |
 |---|---:|---|
-| `slavik_bot/tools.py` | 1 741 | Фасад `ToolExecutor`, `ToolContext`, `_do_chat_members`, `_do_react`, `_do_be_quieter`, реэкспорты |
-| `tool_domains/schemas.py` | 1 019 | Байт-стабильные OpenAI-схемы всех **53 глобальных инструментов** (`30 247` симв. < лимита `31 100`) |
+| `slavik_bot/tools.py` | 1 750 | Фасад `ToolExecutor`, `ToolContext`, `_do_chat_members`, `_do_react`, `_do_be_quieter`, реэкспорты |
+| `tool_domains/schemas.py` | 1 040 | Байт-стабильные OpenAI-схемы всех **54 глобальных инструментов** (включая `video_director`, `31 014` симв. < лимита `31 100`) |
+| `slavik_bot/video_director.py` | 370 | Выделенный субагент-режиссёр видеомонтажа **`video_director`** на базе **`gpt-6.2-sol`** (`reasoning_effort="medium"`, до 18 раундов, `540s` внутренний / `600s` внешний бюджет в `tg_client.py`): белый список студийных тулов без чат-спама, авто-инъекция `skills/video_studio.md` + фандомного каста, обязательный QA-гейт глазами+ушами (`inspect_video`) и точный трекинг доставки через `sent_media_in_turn` / `media_sends_in_turn` |
 | `tool_domains/video_inspect.py` | 133 | `VideoInspectMixin`: `_do_inspect_video()` — просмотр видео/кружков/GIF/URL/`/workspace` через `llm.video_describe()` (`stealth/tinsel-alpha` + параллельный `gemini-2.5-flash` STT с таймкодами `[MM:SS]`) |
 | `slavik_bot/video_studio.py` | 1 135 | Хостовый движок видео- и музыкальной студии: `download_external_media()`, `search_music_tracks()` / `download_audio_track()` (YouTube, SoundCloud, TikTok, IG, X, прямые аудио URL), `find_youtube_timecode_windows()`, `preflight_verify_media()`, мультиформатный `prepare_telegram_video()`, 4-уровневый `MediaLifecycleManager` |
 | `slavik_bot/kimo_mcp.py` | 463 | Внешний хостовый headless MCP JSON-RPC 2.0 stdio-мост к Rust-видеоредактору **`kimo-mcp v26.11.1`** (`~/.local/bin/kimo-mcp`, 550+ команд, 14 доменов): строгая изоляция путей внутри `/workspace` (`sanitize_kimo_args`), маскирование хостовых путей, `KIMO_SPECTATOR=off`, `KIMO_MEM_MB=1024`, авто-сохранение inline PNG-кадров Engine Eyes в `/workspace/tmp_kimo_frame_*.png`, LRU-пул (макс. 2 сессии, TTL 20 мин) |
 | `slavik_bot/sandbox_video_helpers.py` | 1 597 | `SandboxVideoHelpersMixin` + `TavilySandboxClient` (монтируется `:ro` в `/app/sandbox_video_helpers.py`): RPC видео-студии, музыки и Kimo (`download_media`, `search_music`, `download_audio`, `kimo_status`/`kimo_tools`/`kimo_describe`/`kimo_call`/`kimo_reset`, `inspect_video`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `send_video`), детектор битов `detect_beats()`, динамичный 30fps `make_edit_clip()` и одношаговый сборщик бит-эдитов `build_beat_edit()` |
-| `slavik_bot/sandbox_audio_mashup.py` | 608 | `SandboxAudioMashupMixin` (наследует `SandboxVideoHelpersMixin`, монтируется `:ro` в `/app/sandbox_audio_mashup.py`): `search_voices()` (Fish `s3-pro-free` + каст ТостерСкрипт), плавный видимый sentence-mixing мешап `build_sentence_mashup()` (естественные паузы `word_gap`/`phrase_pause`, аудио-кроссфейды `acrossfade`, студийная склейка вокальной шины `audio_glue`, не обрезаемая плашка источника + золотое караоке), многоголосый `build_multivoice_track()` и одношаговый переводчик/дублёр `dub_video()` |
-| `tool_domains/toster_archive.py` | 927 | Чат-скоуп read-only инструмент `toster_archive` (`search`/`read`/`videos`/`schema`/`sql`/`words`) поверх `TOSTER_ARCHIVE_DB`; в `v11.5.1` добавлен мгновенный пословный `action="words"` (FTS5 с вариантами `е/ё` → точные долесекундные таймкоды в `words` с приоритетом разных `video_id` для мешапов) |
-| `tool_domains/dispatch.py` | 1 860 | Диспетчер `execute()`, `get_tool_result(query=...)`, `fish_voice_search` с приоритетом `fandom_cast` (`TOSTERSCRIPT_FISH_VOICES`) и различением `exact_match`/`similar_match`, `fish_voice_select` с авто-резолвом имён персонажей нейрошоу |
-| `tool_domains/sandbox_bridge.py` | 1 753 | Мост `python_repl`, RPC хоста (`download_media`, `search_music`, `download_audio`, `search_voices`, `kimo_*`, `inspect_video`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `send_video`, `chat_sql`, `live_quote`, `media_*` StreamMoments, защищённый `send_album`) |
+| `slavik_bot/sandbox_audio_mashup.py` | 651 | `SandboxAudioMashupMixin` (наследует `SandboxVideoHelpersMixin`, монтируется `:ro` в `/app/sandbox_audio_mashup.py`): `search_voices()` (Fish `s3-pro-free` + каст ТостерСкрипт), плавный видимый sentence-mixing мешап `build_sentence_mashup()` (естественные паузы `word_gap`/`phrase_pause`, аудио-кроссфейды `acrossfade`, студийная склейка вокальной шины `audio_glue`, не обрезаемая плашка источника + золотое караоке), sample-accurate 48kHz stereo NumPy float32 PCM микшер `build_multivoice_track()` (полностью устранивший баг FFmpeg `adelay`+`amix` с наложением реплик) и одношаговый переводчик/дублёр `dub_video()` |
+| `tool_domains/toster_archive.py` | 965 | Чат-скоуп read-only инструмент `toster_archive` (`search`/`read`/`videos`/`schema`/`sql`/`words`) поверх `TOSTER_ARCHIVE_DB`; поддерживает Unicode `lower`/`upper`/`LIKE` в read-only SQL и мгновенный пословный `action="words"` (FTS5 с вариантами `е/ё` → точные долесекундные таймкоды в `words` с приоритетом разных `video_id` для мешапов) |
+| `tool_domains/dispatch.py` | 1 864 | Диспетчер `execute()` (включая маршрутизацию `video_director` в `run_video_director`), `get_tool_result(query=...)`, `fish_voice_search` с приоритетом `fandom_cast` (`TOSTERSCRIPT_FISH_VOICES`) и различением `exact_match`/`similar_match`, `fish_voice_select` с авто-резолвом имён персонажей нейрошоу |
+| `tool_domains/sandbox_bridge.py` | 1 760 | Мост `python_repl`, RPC хоста (`download_media`, `search_music`, `download_audio`, `search_voices`, `kimo_*`, `inspect_video`, `generate_art_to_file`, `tts_to_file` с приоритетным `resolve_fish_character_voice()` до поиска в каталоге Fish, `toster_archive_query`, `send_video`, `chat_sql`, `live_quote`, `media_*` StreamMoments, защищённый `send_album`) |
 | `tool_domains/memory_agency.py` | 686 | `recall` (`memory`/`lore`/`my_trace`/`artifact_history`), батч `memory_open(refs=[...])`, `remember`, `memory_change`, `forget_me` |
 | `tool_domains/chat_history_dispatch.py` | 296 | Диспетчер `chat_read_history`, `count_mentions`, `chat_search`, `chat_read_context` |
 | `tool_domains/web_dispatch.py` | 382 | Маршрутизация веб- и соцсетевых инструментов (`web_search(platform=...)`, `web_image_search(source=...)`), упорный поиск (до 10 поисков/ход) |
@@ -122,25 +126,30 @@ generated: { by: "antigravity", at: "2026-12-07T16:49:07.165Z" }
 
 ---
 
-## 2. Видео- и музыкальная студия (`v11.4–v11.6`), внешний Rust Kimo MCP и дубляж
+## 2. Видео- и музыкальная студия (`v11.4–v11.7.1`), субагент `video_director` (`GPT 6.2 Sol`) и Kimo MCP
 
 ```mermaid
 flowchart LR
-    SRC["Источники: входящее видео / TikTok / X / YouTube / SoundCloud / @TosterScriptTwo / арты"] --> PREP["Подготовка в /workspace: inspect_video + download_media + search_music/download_audio + detect_beats"]
+    SLAVIK["Основной Славик (gpt-6.1-terra)"] -->|"video_director(brief, mode, deliver)"| DIR["Субагент-режиссёр video_director (gpt-6.2-sol, effort=medium, до 18 раундов / 540s)"]
+    DIR --> PREP["Подготовка в /workspace: inspect_video + download_media + search_music/download_audio + detect_beats"]
     PREP --> EDIT1["Бит-эдиты: make_edit_clip + build_beat_edit (30fps VFX под дроп)"]
     PREP --> EDIT2["Плавный мешап: toster_archive(action='words') + build_sentence_mashup (word_gap, phrase_pause, acrossfade, audio_glue)"]
-    PREP --> EDIT3["Многоголосый дубляж: search_voices (Fish s3-pro-free + каст шоу) + build_multivoice_track + dub_video"]
+    PREP --> EDIT3["Многоголосый дубляж: Fish s3-pro-free + sample-accurate NumPy PCM build_multivoice_track + dub_video"]
     PREP --> KIMO["Внешний Rust Kimo MCP (хост: ~/.local/bin/kimo-mcp, 550+ команд, Engine Eyes, /workspace confinement)"]
-    EDIT1 & EDIT2 & EDIT3 & KIMO --> QA["Самопроверка: preflight_verify_media + inspect_video (tinsel-alpha + gemini-2.5-flash STT)"]
+    EDIT1 & EDIT2 & EDIT3 & KIMO --> QA["Обязательный QA-гейт: preflight_verify_media + inspect_video (tinsel-alpha + gemini-2.5-flash STT)"]
     QA --> EGRESS["MediaEgressGate (fail-closed) → send_video (MP4/кружок/GIF/WebM/MKV)"]
 ```
+
+### Выделенный субагент-режиссёр монтажа `video_director` (`slavik_bot/video_director.py`, `v11.7–v11.7.1`)
+- **Зачем нужен:** выносит сложный многошаговый монтаж (эдиты под музыку, Kimo MCP моушн-графику, плавные песенные мешапы и многоголосый дубляж) из разговорного контекста чата в специализированного режиссёра на более сильной модели **`gpt-6.2-sol`** (`Settings.default_video_director_model`, `reasoning_effort="medium"`, live-настройка `video_director_model` в веб-панели `web_panel.py#L390,L501` и `#setVideoDirectorModel` в `web_ui.html#L1937,L2731`).
+- **Архитектура и границы безопасности:** работает внутри уже существующего `ToolExecutor` и песочницы чата (без лишних контейнеров, сохраняя `MediaEgressGate`, квоты и `ShadowOutbox`); скрывается вместе с `python_repl` при `sandbox_allowed=False` (`tg_client.py#L4274-L4276`); получает только студийный белый список `DIRECTOR_ALLOWED_TOOLS` (без `chat_update`, `send_message` и рекурсивного `video_director`), таймаут `600s` в `tg_client.py#L4520` (`540s` внутренний бюджет и до `240s` на отдельный инструмент), авто-инъекцию `skills/video_studio.md` + фандомного каста ТостерСкрипт, обязательный nudge QA-гейт (глазами + дословной расшифровкой речи через `inspect_video`) и точный контроль доставки через `sent_media_in_turn` / `media_sends_in_turn`, а также телеметрию `video_director_start` / `video_director_done` (включая токены).
 
 ### Ключевые возможности студии (`skills/video_studio.md`)
 1. **Внешний профессиональный Rust-редактор Kimo (`slavik_bot/kimo_mcp.py`, `v11.5–v11.5.3`):**
    - Запускается на хосте (`~/.local/bin/kimo-mcp`, скомпилированный релиз `v26.11.1`, вне Docker-образа `slavik-sandbox:v5`) поверх MCP JSON-RPC 2.0 stdio с `KIMO_SPECTATOR=off` и `KIMO_MEM_MB=1024`.
    - Экспонирует в `python_repl` 5 обёрток: `kimo_status()`, `kimo_tools(query)` (через `search_tools` по всем 550+ командам и эффектам), `kimo_describe(name)` (автоматически различает 14 доменов `group` и отдельные действия `action`), `kimo_call(tool, **args)` и `kimo_reset()`.
    - Строгое удержание путей (`sanitize_kimo_args`): любой аргумент `/workspace/...` транслируется в каталог конкретного чата; попытки выхода (`/etc/passwd`, `../`, пути хоста) блокируются `ValueError`, а в ответах хостовый префикс маскируется обратно в `/workspace`. Inline PNG-кадры самопроверки Engine Eyes автоматически сохраняются в `/workspace/tmp_kimo_frame_*.png`.
-   - Статус доступности выводится в `/api/health` (`kimo_mcp.available`).
+   - Статус доступности выводится в `/api/health` (`kimo_mcp.available`, `web_panel.py#L392-L396`).
 2. **Музыка, тренды X/TikTok и бит-эдиты (`video_studio.py`, `sandbox_video_helpers.py`):**
    - `search_music(query, source="youtube"|"soundcloud")` + `download_audio(query_or_url, start_sec, end_sec)` качают треки/минусовки/звуки соцсетей прямо в `/workspace`.
    - `detect_beats(audio_path)` через FFmpeg PCM + NumPy спектральный флюкс находит `bpm`, точный `drop_sec`, `beats`, `strong_beats` и `suggested_cuts`.
@@ -149,9 +158,9 @@ flowchart LR
 3. **Плавные музыкальные sentence-mixing мешапы (`toster_archive.py` + `sandbox_audio_mashup.py`, `v11.5.1–v11.6`):**
    - `toster_archive(action="words", query="...", speaker="...")` за один вызов пробивает `utterances_fts` (с вариантами `е/ё`) → точные подсекундные интервалы в таблице `words` с приоритетом **разных `video_id`**, возвращая процент покрытия и список отсутствующих слов.
    - `build_sentence_mashup()` держит оригинальный видеоряд полностью видимым, выводит компактную верхнюю плашку источника с необрезаемым таймкодом (`· MM:SS`) и нижнюю караоке-строку с золотой подсветкой активного слова, а в `v11.6` добавлены естественные паузы (`word_gap=0.08..0.12`, автоматическая межстрочная пауза `phrase_pause=0.30..0.40` с удержанием кадра `tpad`), плавные аудио-кроссфейды (`acrossfade`, `crossfade_ms=40..45`) и студийная склейка вокальной шины (`audio_glue=True`: EQ + мягкая комната + `dynaudnorm`) перед дакингом минусовки.
-4. **Многоголосая озвучка и перевод/дубляж присланных видео (`sandbox_audio_mashup.py`, `v11.6`):**
-   - `search_voices()` в песочнице и `fish_voice_search` в `dispatch.py` поднимают верифицированные голоса персонажей нейрошоу ТостерСкрипт (`TOSTERSCRIPT_FISH_VOICES`, `s3-pro-free`) наверх выдачи в фандомных чатах и по имени персонажа.
-   - `build_multivoice_track(lines, dst)` синтезирует многоголосые диалоги на Fish Audio `s3-pro-free` с возвратом точного `timeline` (`start_sec`/`end_sec` каждой реплики).
+4. **Многоголосая озвучка и перевод/дубляж присланных видео (`sandbox_audio_mashup.py`, `v11.6–v11.7`):**
+   - `search_voices()` в песочнице и `fish_voice_search` в `dispatch.py` поднимают верифицированные голоса персонажей нейрошоу ТостерСкрипт (`TOSTERSCRIPT_FISH_VOICES`, `s3-pro-free`) наверх выдачи в фандомных чатах и по имени персонажа; в `sandbox_bridge.py` `tts_to_file` резолвит каст через `resolve_fish_character_voice()` строго ДО обращения к общему каталогу Fish Audio.
+   - `build_multivoice_track(lines, dst)` в `v11.7` переписан на **точный sample-accurate 48 kHz stereo NumPy float32 PCM микшер** (обрезка тишины, нормализация RMS `-16 dBFS`, косинусные 12 мс фейды, точная укладка по сэмплу и мягкий лимитер), что полностью устранило наложение реплик из-за бага FFmpeg 7 `adelay`+`dynaudnorm`+`amix` и гарантирует чистый `timeline` (`start_sec`/`end_sec` каждой реплики).
    - `dub_video(src_video, lines, dst, mode="duck"|"replace", burn_subs=True)` в один вызов озвучивает/переводит присланное пользователем видео несколькими голосами персонажей, приглушает или заменяет оригинальный звук, вжигает синхронные кириллические субтитры через `burn_subtitles()` и проверяет результат через `preflight_verify_media()`.
 5. **Дисковое управление `MediaLifecycleManager` (`video_studio.py`):** 4-уровневая очистка (`tmp_*`/`frames_*` через 45 мин, рабочие через 2.5 ч, максимум 6 ч, глобальный LRU-потолок 1.2 ГБ, аварийная 15-мин зачистка при `<2.0 ГБ` свободного места), защита активных сессий и `umask 0000` для беспроблемной уборки хостом.
 
@@ -162,7 +171,7 @@ flowchart LR
 1. **`chat_info` (`tool_domains/chat_info.py#L42-L498`):** `info` / `members` / `admins` / `user` / `my_chats` с приватным барьером по ЛС (открыты только для Owner) и SQLite-fallback при `ChatAdminRequiredError`.
 2. **`read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll` (`primitives.py`):** хостовые примитивы без Docker; в `chat_sql` поддерживается Unicode `REGEXP` и лимит `2000` строк для RPC песочницы.
 3. **Социальный поиск (`social_media.py`, `web_suite.py`, `web_dispatch.py`):** `web_search(platform="x"|"instagram"|"tiktok"|"youtube"|"reddit"|"github")` и `web_image_search(source=...)` с авто-обогащением постов и лимитом до 10 веб-поисков за ход.
-4. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py`):** подключается в `Тостер Скрипт` (`-1001000001504`), `Светомафия` (`-1001000001410`), `Чат нейромафии` (`-1001000001573`), ЛС с Owner и чатах из DB-настройки `toster_archive_chats`. Поддерживает `search`, `read`, `videos`, `schema`, read-only `sql` (SQLite authorizer) и пословный `words`, возвращая `video_id`, `start_sec`, `end_sec`, `attribution_basis` и `attribution_confidence`.
+4. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py`):** подключается в `Тостер Скрипт` (`-1001000001504`), `Светомафия` (`-1001000001410`), `Чат нейромафии` (`-1001000001573`), ЛС с Owner и чатах из DB-настройки `toster_archive_chats`. Поддерживает `search`, `read`, `videos`, `schema`, read-only `sql` (SQLite authorizer + Unicode `lower`/`upper`/`LIKE`) и пословный `words`, возвращая `video_id`, `start_sec`, `end_sec`, `attribution_basis` и `attribution_confidence`.
 5. **Батч-инструменты, `memory_agency` и чат-игры (`chat_game`):** 8 батч-инструментов (вкл. `chat_inspect_image`/`web_inspect_image` до 6 фото), строгий граф `artifact_history`, честный охват `get_chat_digest` и 6 режимов `chat_game` (см. [Чат-игры, ведущий и движок «Башня»](./chat-games-and-clocktower.md)).
 
 ---
@@ -191,7 +200,7 @@ flowchart LR
 ---
 
 ## Связанные страницы
-- [LLM-шлюз, модели, видео-зрение и голос (Fish Audio S3 Pro Free & Gemini)](./llm-models-and-voice.md)
+- [LLM-шлюз, роутинг моделей, Decision-1 и голос](./llm-models-and-voice.md)
 - [Чат-игры, ведущий и движок «Башня» (Секты и Фиалки)](./chat-games-and-clocktower.md)
 - [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./telegram-turn-lifecycle.md)
 - [Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа](./visual-refs-art-and-safety.md)

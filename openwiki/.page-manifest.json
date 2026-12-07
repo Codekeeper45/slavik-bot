@@ -23,11 +23,11 @@
       "completedRunId": "74c4b6f8-c28e-4dbe-aa91-48a1f3a399cc"
     },
     "/openwiki/mechanisms/llm-models-and-voice.md": {
-      "pageVersion": "sha256:f2988e6c79be037c86aaf75f28b5fdd1d878feba67f20019b8fc9ec41191a817",
+      "pageVersion": "sha256:af8cfd247117515138fbdd652a79d4bb7dc3bd4619dd3773177c42bc16cad28b",
       "completedBy": "antigravity",
-      "completedRunId": "58d98ab5-bea9-4809-9b7c-50c14740dcc2",
-      "gitHead": "5be78591dc8b0af7fdce225727f886f329603bf6",
-      "sourceFingerprint": "sha256:16b48f50349e5ca809e5c65133901fca0713ceeb90012d5e0bb00edb81740b3c"
+      "completedRunId": "7f9ad8e3-2336-4f84-8be7-9ce56cb39edc",
+      "gitHead": "f118ab41769cbcb6b90a66e4c5bc3d9142c0e79a",
+      "sourceFingerprint": "sha256:abc948674a0d3e99a2e0b64f75806f47c2e96de0f28c32652badf1f7adb1498d"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
       "gitHead": "e649683aa1817c353d254aab4a12280bfa1596c3",
@@ -58,11 +58,11 @@
       "completedRunId": "940c0821-f6b3-464a-a3de-ad499cc5e92b"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "pageVersion": "sha256:f8cdc65ed99f3b5a56852b62660974a0b660ae024224232f18e43d7f619f996c",
+      "pageVersion": "sha256:b57293dee9bcbaa0fe75bebad2e4e00a46971312f8e5e146f27e846f989c3957",
       "completedBy": "antigravity",
-      "completedRunId": "58d98ab5-bea9-4809-9b7c-50c14740dcc2",
-      "gitHead": "5be78591dc8b0af7fdce225727f886f329603bf6",
-      "sourceFingerprint": "sha256:16b48f50349e5ca809e5c65133901fca0713ceeb90012d5e0bb00edb81740b3c"
+      "completedRunId": "7f9ad8e3-2336-4f84-8be7-9ce56cb39edc",
+      "gitHead": "f118ab41769cbcb6b90a66e4c5bc3d9142c0e79a",
+      "sourceFingerprint": "sha256:abc948674a0d3e99a2e0b64f75806f47c2e96de0f28c32652badf1f7adb1498d"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
       "gitHead": "8e69fae32069ce988125b8451b3004e0f67d48b3",
