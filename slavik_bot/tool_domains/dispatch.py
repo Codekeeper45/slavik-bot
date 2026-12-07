@@ -351,8 +351,10 @@ class ToolDispatchMixin:
                         and (
                             bool(args.get("edit_mode", False))
                             or overlap >= 0.30
-                            or len(prompt) <= 140
-                            or re.search(r"\b(добав\w*|убер\w*|поменя\w*|измен\w*|сделай|ещ[её]|фон|очки|шляп|улыб|текст|надпис)\b", prompt.lower())
+                            or re.search(
+                                r"\b(добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|вместо|только\s+без|ещ[её]\s+(?:туда|ему|ей|им|на|добав)|фон\w*|очки|шляп\w*|улыб\w*|надпис\w*)\b",
+                                prompt.lower(),
+                            )
                         )
                     )
                     if is_clarification_like and hasattr(c.art, "attach_clarification_to_active_job"):

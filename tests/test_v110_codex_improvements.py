@@ -619,10 +619,15 @@ async def test_w3_multi_person_portrait_qa_completeness_and_inflight_art_folding
         assert "солнцезащитные очки" in job.raw_request
         assert quota_calls == 0
 
-        # Once rendering started (`stage_generation_started=True`) -> blocks parallel duplicate, 0 extra quota!
+        # Once rendering started (`stage_generation_started=True`) -> blocks parallel duplicate clarification, 0 extra quota!
         job.stage_generation_started = True
-        res_wait = await ex.execute("generate_art", {"prompt": "И сделай фон тёмным"})
+        res_wait = await ex.execute("generate_art", {"prompt": "И поменяй фон на тёмный"})
         assert "не запускаю" in res_wait.lower() or "финальной стадии" in res_wait.lower()
         assert quota_calls == 0
+
+        # A distinct brand-new scene (no overlap, not an edit/clarification) MUST NOT be swallowed as a clarification!
+        res_new = await ex.execute("generate_art", {"prompt": "Нарисуй пингвина на Луне в скафандре"})
+        assert "вшито" not in res_new.lower()
+        assert "финальной стадии" not in res_new.lower()
     finally:
         await db.close()
