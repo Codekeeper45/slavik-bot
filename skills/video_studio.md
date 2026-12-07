@@ -74,13 +74,28 @@
    ```
 
 ## 4. Внешний профессиональный Rust-видеоредактор Kimo (`kimo_*` через MCP)
-На хосте подключён внешний headless-редактор **Kimo (`kimo-mcp`, 550+ команд)** — без утяжеления контейнера! Используй его, когда нужен настоящий многослойный таймлайн, точные кейфреймы с кривыми easing, частицы, сложные VFX/шейдеры, композитинг или рендер отдельного кадра на лету:
-- `kimo_status()` — проверить, доступен ли `kimo-mcp` и какие группы команд активны.
-- `kimo_tools(query="particle")` / `kimo_tools(query="keyframe")` / `kimo_tools(query="color")` — мгновенный поиск среди 550+ команд, эффектов и переходов Kimo.
-- `kimo_describe("имя_команды")` — точная сигнатура параметров перед вызовом.
-- `kimo_call("команда", **args)` — выполнить команду Kimo (все пути `/workspace/...` автоматически мапятся в твой рабочий каталог; отрендеренные кадры самопроверки сохраняются в `res["saved_frames"]` → сразу осматривай их через `inspect_image()`!).
+На хосте подключён внешний headless-редактор **Kimo (`kimo-mcp v26.11.1`, 550+ команд, 14 доменов)** — без утяжеления контейнера! Идеален для **кинетической типографики, векторной моушн-графики (как в клипах про `p(doom)`), многослойных композиций, кейфреймов, частиц, SVG/фигур, аудио-микса и Engine Eyes**:
+- `kimo_status()` — проверить статус и 14 доменов (`project`, `timeline`, `animate`, `effects`, `masks`, `text`, `graphics`, `vfx3d`, `tracking`, `color_grade`, `color_science`, `scopes`, `audio`, `output`).
+- `kimo_tools(query="keyframe")` / `kimo_tools(query="particle")` / `kimo_tools(query="shape")` — поиск среди 550+ команд и эффектов с точными аргументами.
+- `kimo_describe("add_shape")` или `kimo_describe("graphics")` — точная сигнатура действия или список всех действий домена.
+- `kimo_call("<домен>", action="<действие>", ...)` — вызов Kimo (все пути `/workspace/...` мапятся автоматически; Engine Eyes-кадры сохраняются в `res["saved_frames"]` → осматривай их через `inspect_image()`!).
 - `kimo_reset()` — сбросить текущий проект Kimo перед новым монтажом.
-- **Комбинируй лучшее из двух миров:** ищи и качай треки через `search_music`/`download_audio`, лови дроп через `detect_beats`, генерируй арты через `generate_art_to_file`, а собирай эдит через **`build_beat_edit`** (мгновенный 30fps zoom-punch/shake/flash/RGB-split под бит) ИЛИ через **Kimo MCP** (многослойные частицы, сложные кейфреймы, композитинг и Engine Eyes)!
+- **Рабочий каркас в Kimo MCP:**
+  ```python
+  kimo_reset()
+  kimo_call("project", action="project_set", width=854, height=480, fps=24)
+  v1 = kimo_call("timeline", action="add_track", name="BG")["data"]["track_id"]
+  v2 = kimo_call("timeline", action="add_track", name="FX")["data"]["track_id"]
+  v3 = kimo_call("timeline", action="add_track", name="TEXT")["data"]["track_id"]
+  # Импорт медиа/аудио или добавление фигур, текста, SVG, эффектов, кейфреймов:
+  kimo_call("project", action="import_media", path="/workspace/music.m4a")
+  kimo_call("text", action="add_text", track_id=v3, text="P(DOOM) = 1.00", start=0.0, duration=2.5, size=64, color=[255, 110, 20, 255])
+  # Визуальная самопроверка отдельного кадра (Engine Eyes):
+  rf = kimo_call("output", action="render_frame", time=1.0, path="/workspace/tmp_kimo_f1.png", inline="always")
+  # Финальный рендер в H.264 MP4 прямо в /workspace:
+  kimo_call("output", action="export", path="/workspace/kimo_final.mp4", audio=True, low_memory=True)
+  ```
+- **Комбинируй лучшее:** для кинетической графики/слоёв/кейфреймов/частиц используй **Kimo MCP** (и при желании импортируй в Kimo заранее отрисованные Python/SVG/PNG-ассеты или музыку из `download_audio`), а для быстрых AMV-эдитов под бит — `build_beat_edit`!
 
 ## 5. Музыкальный sentence-mixing мешап («персонаж поёт песню» из нарезки слов!)
 Когда просят, чтобы **один персонаж спел песню** из вырванных из контекста слов из разных видео **с видимым видеорядом и переходами между моментами вырезания**:
