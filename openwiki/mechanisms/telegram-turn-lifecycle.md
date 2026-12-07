@@ -12,7 +12,7 @@ tags:
   - harness
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T04:53:46.790Z
+    at: 2026-12-07T07:21:35.354Z
 sources:
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
@@ -42,7 +42,7 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-07T04:53:46.790Z" }
+generated: { by: "antigravity", at: "2026-12-07T07:21:35.354Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -101,8 +101,8 @@ sequenceDiagram
    - Каждое входящее текстовое сообщение обновляет затухающий фокус внимания `self.associations.observe_message()` (zero LLM).
    - На этапе пре-хода **Stage 1 (~10–25 мс локально)** сначала выполняются `recall_system1()` (с `enable_graph=True`, `enable_local_dense=True`, бюджетом портретов `2 200` симв.) и `self.associations.surface_associations()` (семантический dense + 2-хоповый граф + `relationship_events` + вторичный `self_*` + опциональный локальный FTS5-подхват `toster_archive` в чатах шоу), а для персоны `slavik` байт-стабильный `SLAVIK_SELF_CORE` кладётся в префикс-кэшируемый `stable_world_block`.
    - **Stage 2 (`tg_client.py#L3934-L4040`):** только после этого вызывается `StyleCoach` (с транспортным таймаутом `12s`, пропуская тривиальные 1–2-словные пинги и буквальные эхо-команды через `should_skip_style_coach_trivial()`), получая в `build_style_coach_context()` уже найденные воспоминания (`recalled_memory`), всплывшие ассоциации (`associations_text`), последние ~8 реплик самого Славика в чате (`recent_bot_replies` для анти-повтора гэгов), подборку стикеров (`matched_stickers`), локальные мемы, `relationship_brief`, топ «золотых» реплик и `capabilities_hint`.
-   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used(..., delivered_text=..., opened_refs=...)`, `tg_client.py#L5104-L5120`) ставится **только после реальной доставки ответа** и охлаждает исключительно действительно использованные (`actually_used`) воспоминания.
-   - Проактивные напоминания и инициатива делегируются из `tg_client.py` в `proactive_scheduler.py` (`run_agenda_ticker`, `run_proactive_sweep_once`, `evaluate_proactive_candidate`, `run_proactive_agenda_turn`).
+   - Кулдаун ассоциаций и использованного `self_*` лора (`self.associations.mark_used(..., delivered_text=..., opened_refs=...)`, `tg_client.py#L5104-L5120`) ставится **только после реальной доставки ответа** и охлаждает исключительно `cited` / `likely_used` воспоминания (одиночное общее слово `lexical_only` не охлаждается).
+   - Проактивные напоминания и инициатива делегируются из `tg_client.py` в `proactive_scheduler.py` (`run_agenda_ticker`, `run_proactive_sweep_once`, `evaluate_proactive_candidate`, `run_proactive_agenda_turn`, `deliver_due_agenda_item`): в `v11.1` при наличии `source_event_id` / `source_loop_id` в промпт хода вставляется блок `### ИСХОДНЫЙ ЭПИЗОД И АВТОР` рядом с последними сообщениями чата, а закрытие обещания происходит в `deliver_due_agenda_item()` только после подтверждённой доставки (`sent_ids` / `sent_via_tools`) или `[SILENT]`.
    - `AntiBanSender` пропускает искусственный сон «печатает...», если генерация уже шла ≥800мс, а `turn_traces.phases_json` фиксирует все 6 фаз тайминга.
 
 ---
@@ -121,8 +121,8 @@ sequenceDiagram
 4. **Пост-обработка, `[SILENT]`, целостность текста, `#msg_id` и нативный HTML (`tg_client.py#L4612-L4860`, `burst_sender.py#L415-L545`):**
    - `[SILENT]` opt-out (`_is_silent_opt_out`, `_silent_twice`) проверяет `ToolExecutor.is_read_only_call` по записям `TurnLedger`: не подавляет отчёт после мутирующих тулов, корректно исполняет инлайн-реакции `[react:]` из `res_fix` и пропускает фоновую рефлексию `maybe_reflect_episode` при двойном `[SILENT]`.
    - `_text_integrity_issue()` (`tg_client.py#L1322-L1375`) отлавливает CJK/не-русскую кириллическую порчу токенов, но допускает осознанный перевод/ответ на казахском, японском, китайском или корейском, когда об этом просил собеседник.
-   - 4-слойная проверка `#msg_id` (`extract_candidate_msg_ids`): несуществующие/удалённые ID вычищаются из БД и рендерятся обычным текстом.
-   - **Нативные упоминания `tg://user?id=` и форумные диплинки (`burst_sender.py#L338-L360`, `#L458-L595`):** `[Имя](tg://user?id=123456)` преобразуется в `<a href="tg://user?id=123456">Имя</a>` и **сохраняется даже в строгих чатах с `allow_tg_links=False`**, тогда как `t.me`/`tg://join` ссылки вырезаются. В `v11.0` `build_tg_msg_url(..., thread_id=...)` и `render_telegram_html(..., thread_id=...)` (вызывается из `send_burst` с `thread_id`) формируют точные диплинки внутри разделов форума `https://t.me/c/<cid>/<tid>/<mid>` (`#2134–2135`). В `send_album_safe()` (`burst_sender.py#L1155`) подписи усекаются до 1024 символов уже после HTML-экранирования.
+   - 4-слойная проверка `#msg_id` (`extract_candidate_msg_ids`, `tg_client.py#L4968-L5095`): несуществующие/удалённые ID вычищаются из БД и рендерятся обычным текстом, а для каждого живого `#msg_id` собирается карта его **собственного** `thread_id` (`msg_thread_map`) из памяти окна, SQLite (`get_messages_by_ids`) и Telethon (`_extract_thread_id`).
+   - **Нативные упоминания `tg://user?id=` и кросс-топиковые форумные диплинки (`burst_sender.py#L338-L362`, `#L458-L608`, `#L860-L1055`):** `[Имя](tg://user?id=123456)` преобразуется в `<a href="tg://user?id=123456">Имя</a>` и **сохраняется даже в строгих чатах с `allow_tg_links=False`**, тогда как `t.me`/`tg://join` ссылки вырезаются. В `v11.1` `render_telegram_html(..., msg_thread_map=...)` и `send_burst(..., msg_thread_map=...)` подставляют в `build_tg_msg_url` собственный `thread_id` цитируемого сообщения (или `0`, если топик неизвестен), никогда не подставляя чужой `thread_id` текущего ответа при ссылках между разными топиками форума. В `send_album_safe()` (`burst_sender.py#L1165`) подписи усекаются до 1024 символов уже после HTML-экранирования.
 
 > [!WARNING]
 > В `tests/test_v78_perf_and_timeouts.py` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `base_to = 420.0 if item["fn"] == "python_repl" else 150.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и 20 кросс-модульных атрибутов.
