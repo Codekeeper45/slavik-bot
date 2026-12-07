@@ -86,8 +86,8 @@ async def _make_env(tmp_path: Path, chat_id: int = -100777111):
 
 @pytest.mark.asyncio
 async def test_p1_1_artifact_history_schema_reply_id_strict_lineage_and_missing_gap(tmp_path: Path):
-    # 1. `recall` schema explicitly exposes `msg_id` while staying within 52 tools / <31,100 chars budget
-    assert len(TOOL_SCHEMAS) == 52
+    # 1. `recall` schema explicitly exposes `msg_id` while staying within 53 tools / <31,100 chars budget
+    assert len(TOOL_SCHEMAS) == 53
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
     recall_schema = next(t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") == "recall")
     assert "msg_id" in recall_schema["function"]["parameters"]["properties"]

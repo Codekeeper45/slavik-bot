@@ -28,7 +28,7 @@ SANDBOX_CPUS = 2.0
 SANDBOX_PIDS_LIMIT = 96
 SANDBOX_TMPFS_MB = 256
 DEFAULT_EXEC_TIMEOUT_SEC = 150.0
-RPC_EXTRA_BUDGET_SEC = 360.0  # RPC time (art generation, web, TG history) is not "CPU time", but is capped too
+RPC_EXTRA_BUDGET_SEC = 540.0  # RPC time (art/video/TTS/web/TG history) is not "CPU time", capped at 9 min
 IDLE_TTL_SEC = 7200.0  # 2 hours warm persistence (eliminates frequent cold Docker starts)
 REAP_INTERVAL_SEC = 300.0
 MAX_RPC_PER_EXEC = 80
@@ -88,6 +88,12 @@ class SandboxManager:
         self._warm_hits: int = 0
         self._warm_misses: int = 0
         self._boot_ms_samples: deque[int] = deque(maxlen=40)
+        from .video_studio import MediaLifecycleManager
+        self.lifecycle = MediaLifecycleManager(
+            sandbox_root=self.root_dir,
+            cache_dir=Path(base_data_dir) / "cache",
+            media_cache_dir=Path(base_data_dir) / "media_cache",
+        )
         self._last_boot_ms: int = 0
 
     @staticmethod
@@ -254,6 +260,11 @@ class SandboxManager:
             "-v", f"{ws}:/workspace:rw",
             *(["-v", f"{chat_ws_ro}:/chat_workspace:ro"] if chat_ws_ro is not None else []),
             "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
+            *(
+                ["-v", f"{self.worker_script.parent / 'sandbox_video_helpers.py'}:/app/sandbox_video_helpers.py:ro"]
+                if (self.worker_script.parent / "sandbox_video_helpers.py").is_file()
+                else []
+            ),
             *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
             "-w", "/workspace",
             SANDBOX_IMAGE,
@@ -431,6 +442,10 @@ class SandboxManager:
             return
 
         async def _loop() -> None:
+            try:
+                await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=set(), startup=True)
+            except Exception as e:
+                log.debug("Initial media lifecycle sweep skipped: %s", e)
             while True:
                 await asyncio.sleep(REAP_INTERVAL_SEC)
                 try:
@@ -973,7 +988,17 @@ class SandboxManager:
                 await self.reset_session(cid, wipe_files=False, only=s, is_owner=role)
                 reaped += 1
         self.prune_stale_chart_scripts()
+        try:
+            active_cids = {cid for (cid, _role), s in self._sessions.items() if s.lock.locked()}
+            await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=active_cids)
+        except Exception as e:
+            log.debug("Media lifecycle sweep error: %s", e)
         return reaped
+
+    async def run_media_lifecycle_sweep(self) -> dict[str, Any]:
+        """Run a non-destructive 4-tier media cleanup pass protecting currently executing chats."""
+        active_cids = {cid for (cid, _role), s in self._sessions.items() if s.lock.locked()}
+        return await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=active_cids)
 
     async def stop_all(self) -> None:
         if self._reaper_task and not self._reaper_task.done():

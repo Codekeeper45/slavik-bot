@@ -418,9 +418,9 @@ async def test_w3_chat_inspect_image_media_id_and_no_chart_boilerplate():
 
 
 def test_w4_w5_speaker_separation_compact_schemas_and_time_parser():
-    # Compact schemas with all 52 orthogonal tools
+    # Compact schemas with all 53 orthogonal tools
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 52 and "chat_analytics" in names and "chat_sql" in names and "live_quote" in names and "chat_info" in names
+    assert len(names) == 53 and "chat_analytics" in names and "chat_sql" in names and "live_quote" in names and "chat_info" in names and "inspect_video" in names
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 32000
     assert ToolExecutor.is_read_only_call("chat_analytics", {}) is True
 

@@ -381,6 +381,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "configured": bool(ta_path),
                 "available": ta_avail,
                 "allowed_chats": str(getattr(settings, "toster_archive_chats", "") or ""),
+                "db_extra_chats": str(await db.get_setting("toster_archive_chats", "") or ""),
+            },
+            "video_vision": {
+                "openrouter_configured": bool(getattr(settings, "openrouter_api_key", "")),
+                "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha")),
             },
             "tts_status": {
                 "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
@@ -488,9 +493,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
-            "chat_model", "aux_model", "vision_model", "dream_model", "image_model",
+            "chat_model", "aux_model", "vision_model", "video_model", "dream_model", "image_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
-            "visual_qa_enabled", "history_keep_days",
+            "visual_qa_enabled", "history_keep_days", "toster_archive_chats",
             # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
             "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
         }

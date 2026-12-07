@@ -35,12 +35,15 @@ class Settings:
     opencode_go_base_url: str = os.getenv("OPENCODE_GO_BASE_URL", "https://opencode.ai/zen/go/v1").rstrip("/")
     opencode_go_api_key: str = os.getenv("OPENCODE_GO_API_KEY", "")
 
+    openrouter_base_url: str = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
     # Archive of the Toster Script AI shows (built by the separate toster-archive service on Kubik, read-only here).
     toster_archive_db: str = os.getenv("TOSTER_ARCHIVE_DB", "/home/slavik/projects/toster-archive/data/toster.db")
-    toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1001000001504,-1001000001410")
+    toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1001000001504,-1001000001410,-1001000001573")
     fish_audio_model: str = os.getenv("FISH_AUDIO_MODEL", "s2.1-pro-free")
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
     gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
@@ -57,6 +60,7 @@ class Settings:
     default_chat_model: str = "opencode-go/deepseek-v4.1-flash"
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
     default_audio_model: str = "gemini-3.8-flash"
+    default_video_model: str = os.getenv("DEFAULT_VIDEO_MODEL", "openrouter/stealth/tinsel-alpha")
     default_image_model: str = "gpt-image-2.6"
     default_tts_provider: str = "fish"  # fish | gemini | edge | grok
     default_tts_voice: str = "6ada82e315e648b6a30a2e2210844cbf"  # Fish Audio: Дерзкий Парень

@@ -41,6 +41,9 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-3-pro-image-preview": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
     "gemini-2.5-flash-image": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
     "gpt-image-1": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    # OpenRouter native video understanding (stealth/tinsel-alpha — currently $0/$0)
+    "openrouter/stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
+    "stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     # Fallback default
     "_default": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.035},
 }

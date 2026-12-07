@@ -32,9 +32,9 @@ TZ_LOCAL = timezone(timedelta(hours=5))
 
 def test_v78_raised_timeouts_and_config_defaults():
     assert DEFAULT_EXEC_TIMEOUT_SEC == 150.0
-    assert RPC_EXTRA_BUDGET_SEC == 360.0
+    assert RPC_EXTRA_BUDGET_SEC == 540.0
     assert MAX_RPC_PER_EXEC == 80
-    assert MAX_TURN_WALL_SEC == 600.0
+    assert MAX_TURN_WALL_SEC == 900.0
 
     st = Settings(telegram_api_id=1, telegram_api_hash="h", owner_id=1000000001)
     assert st.min_cross_chat_gap_sec == 1.5

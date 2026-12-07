@@ -521,10 +521,14 @@ class TosterArchive:
                     v = vids.get(p["video_id"], {})
                     bl = best_line.get(pid)
                     at = float(bl["start"]) if bl is not None else float(p["start"])
+                    end_at = float(bl["end"]) if bl is not None else float(p["end"])
                     item: dict[str, Any] = {
+                        "video_id": str(p["video_id"]),
                         "video": v.get("title", ""),
                         "date": _date_h(str(v.get("upload_date") or "")),
                         "at": _clock(at),
+                        "start_sec": round(at, 2),
+                        "end_sec": round(end_at, 2),
                         "link": _link(p["video_id"], at - 2),
                         "speakers": p["speakers"],
                         "text": str(p["text"])[:650],
@@ -693,15 +697,17 @@ class TosterArchive:
             return out
 
 
-def chat_allowed(settings: Any, chat_id: int) -> bool:
-    raw = str(getattr(settings, "toster_archive_chats", "") or "")
+def chat_allowed(settings: Any, chat_id: int, *, extra_chats: str = "") -> bool:
+    raw_base = str(getattr(settings, "toster_archive_chats", "") or "")
+    raw = f"{raw_base},{extra_chats}" if extra_chats else raw_base
     ids = {int(x) for x in re.findall(r"-?\d+", raw)}
-    # Only the two fandom chats (Owner 07.12: the archive is the TosterScript fan base for these chats only)
     return int(chat_id) in ids
 
 
-def offered(settings: Any, chat_id: int) -> bool:
-    return chat_allowed(settings, chat_id) and TosterArchive.get(str(getattr(settings, "toster_archive_db", ""))).available()
+def offered(settings: Any, chat_id: int, *, extra_chats: str = "") -> bool:
+    return chat_allowed(settings, chat_id, extra_chats=extra_chats) and TosterArchive.get(
+        str(getattr(settings, "toster_archive_db", ""))
+    ).available()
 
 
 def _safe_int(v: Any, default: int) -> int:
@@ -713,8 +719,14 @@ def _safe_int(v: Any, default: int) -> int:
 
 async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     settings = ctx.settings
-    if not chat_allowed(settings, int(ctx.chat_id)):
-        return {"ok": False, "error": "архив Тостера доступен только в чатах Тостера и Светомафии"}
+    extra_chats = ""
+    if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "get_setting"):
+        try:
+            extra_chats = str(await ctx.db.get_setting("toster_archive_chats", "") or "")
+        except Exception:
+            extra_chats = ""
+    if not chat_allowed(settings, int(ctx.chat_id), extra_chats=extra_chats):
+        return {"ok": False, "error": "архив Тостера доступен только в чатах фандома ТостерСкрипт"}
     arch = TosterArchive.get(str(getattr(settings, "toster_archive_db", "")))
     if not arch.available():
         return {"ok": False, "error": "архив Тостера сейчас недоступен (файл базы не найден)"}

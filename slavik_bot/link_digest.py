@@ -299,14 +299,51 @@ async def digest_link(
     focus: str = "",
     aux_model: str = "",
     tavily_api_key: str = "",
+    allow_nsfw: bool = False,
 ) -> str:
-    """Fetch YouTube/GitHub/PDF/Article and generate 5 crisp bullet points + verdict ('стоит читать или вода')."""
+    """Fetch YouTube/TikTok/X/Instagram/GitHub/PDF/Article and generate 5 crisp bullet points + verdict.
+    For subtitle-less YouTube Shorts / TikTok / Instagram Reels / X videos, falls back to native video
+    understanding (`stealth/tinsel-alpha` + parallel audio STT)."""
     info = await fetch_link_content(url, tavily_api_key=tavily_api_key)
     body = (info.get("text") or "").strip()
+    kind = str(info.get("kind") or "")
+    has_video_candidate = (
+        kind in ("tiktok", "instagram", "x")
+        and ("🎬 Видео" in body or "/reel/" in url or "tiktok.com" in url or not body)
+    )
+    need_video_fallback = (
+        (kind == "youtube" and (not body or info.get("has_source_text") is False))
+        or (has_video_candidate and len(body) < 320)
+    )
+    if need_video_fallback and hasattr(llm, "video_describe"):
+        try:
+            from .video_studio import download_external_media
+            cache_dir = getattr(getattr(llm, "settings", None), "cache_dir", None)
+            if cache_dir is not None:
+                dl = await download_external_media(
+                    url, cache_dir=cache_dir, start_sec=0.0, end_sec=75.0, max_height=480, audio_only=False
+                )
+                if dl.get("ok") and dl.get("path"):
+                    v_raw = await asyncio.to_thread(dl["path"].read_bytes)
+                    vd = await llm.video_describe(
+                        v_raw,
+                        prompt=(
+                            f"Подробно разбери видео ({info.get('title') or kind}): сюжет, действия, текст в кадре, суть."
+                            + (f" Фокус: {focus.strip()}" if focus.strip() else "")
+                        ),
+                        allow_nsfw=allow_nsfw,
+                    )
+                    if vd.get("ok") and vd.get("text"):
+                        v_block = f"Видео-анализ ({vd.get('engine')}):\n{vd['text']}"
+                        body = f"{body}\n\n{v_block}".strip() if body else v_block
+                        info["has_source_text"] = True
+        except Exception as ve:
+            log.debug("link_digest video fallback skipped for %s: %s", url[:80], ve)
+
     if not body or info.get("has_source_text") is False:
-        if info.get("kind") == "youtube":
-            return f"[YOUTUBE] {info['title']}\n{info['meta']}\n\nСубтитры для этого видео недоступны, поэтому пересказать содержание без выдумок не смогу."
-        if info.get("kind") == "pdf":
+        if kind == "youtube":
+            return f"[YOUTUBE] {info['title']}\n{info['meta']}\n\nСубтитры для этого видео недоступны, а видео-превью не удалось прочитать."
+        if kind == "pdf":
             return f"[PDF] {info['title']}\n{info['meta']}\n\nВ этом PDF нет текстового слоя (похоже на скан)."
         return f"Не удалось вытащить текст со страницы ({info['title']})."
 

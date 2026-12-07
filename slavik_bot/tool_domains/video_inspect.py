@@ -1,0 +1,133 @@
+"""Native multimodal video inspection mixin (stealth/tinsel-alpha + parallel audio STT)."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Optional
+
+from ._shared import msg_mime_and_size
+
+
+class VideoInspectMixin:
+    """Provides `_do_inspect_video` for chat videos, video_notes, GIFs, /workspace files, vault, and URLs."""
+
+    async def _do_inspect_video(
+        self,
+        *,
+        message_id: int = 0,
+        url: str = "",
+        file_path: str = "",
+        media_id: int = 0,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        question: str = "",
+    ) -> str:
+        """Native multimodal video inspection via stealth/tinsel-alpha + parallel audio STT.
+        Supports chat message videos/video_notes/GIFs, /workspace files, media_vault items, and
+        public video URLs (YouTube, TikTok, X, Instagram, direct MP4/MKV/WebM)."""
+        raw_video: Optional[bytes] = None
+        mime = "video/mp4"
+        source_label = ""
+        mid_inspected = 0
+        s0 = max(0.0, float(start_sec or 0.0))
+        e0 = max(0.0, float(end_sec or 0.0))
+
+        if int(media_id or 0) > 0 and self.ctx.db is not None:
+            item = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
+            if not item or not item.get("file_path") or not Path(str(item["file_path"])).is_file():
+                return f"В медиа-сейфе этого чата не найден видеофайл media_id={int(media_id)}."
+            fp = Path(str(item["file_path"]))
+            raw_video = await asyncio.to_thread(fp.read_bytes)
+            mime = str(item.get("mime_type") or "video/mp4")
+            source_label = f"сейф#{int(media_id)} ({fp.name})"
+        elif str(file_path or "").strip():
+            fp, raw_ws = self._read_ws_file(str(file_path).strip())
+            raw_video = raw_ws
+            ext = fp.suffix.lower()
+            mime_map = {
+                ".mp4": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
+                ".webm": "video/webm", ".avi": "video/x-msvideo", ".gif": "image/gif", ".m4v": "video/mp4",
+            }
+            mime = mime_map.get(ext, "video/mp4")
+            source_label = f"/workspace/{fp.name}"
+        elif int(message_id or 0) > 0:
+            mid = int(message_id)
+            mid_inspected = mid
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+            if not msg or not msg.media:
+                return f"В сообщении #{mid} нет видео/медиа."
+            dm, dsize = msg_mime_and_size(msg)
+            if dsize and dsize > 55_000_000:
+                return f"Видео в сообщении #{mid} слишком тяжёлое ({dsize / 1_048_576:.1f} МБ > 55 МБ) — скачай нужный отрезок через download_media в python_repl."
+            raw_video = await self._download_msg_media(msg, max_bytes=55_000_000)
+            mime = dm or "video/mp4"
+            source_label = f"сообщение #{mid}"
+        elif str(url or "").strip().startswith(("http://", "https://")):
+            from ..video_studio import download_external_media
+            dl_end = e0 if e0 > s0 + 0.1 else (s0 + 90.0)
+            dl = await download_external_media(
+                str(url).strip(),
+                cache_dir=self.ctx.settings.cache_dir,
+                start_sec=s0,
+                end_sec=dl_end,
+                max_height=480,
+                audio_only=False,
+            )
+            if not dl.get("ok") or not dl.get("path"):
+                return f"Не удалось загрузить видео по ссылке: {dl.get('error') or 'ошибка источника'}."
+            fp = Path(dl["path"])
+            raw_video = await asyncio.to_thread(fp.read_bytes)
+            ext = fp.suffix.lower()
+            mime = "video/x-matroska" if ext == ".mkv" else ("video/webm" if ext == ".webm" else "video/mp4")
+            source_label = f"{dl.get('platform', 'web')} ({dl.get('title') or str(url)[:60]})"
+            s0, e0 = 0.0, 0.0
+        else:
+            return "Укажи один из источников для inspect_video: message_id, url, file_path (из /workspace) или media_id."
+
+        if not raw_video or len(raw_video) < 256:
+            return f"Не удалось прочитать байты видео ({source_label})."
+
+        vid_mdl = (
+            await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "openrouter/stealth/tinsel-alpha"))
+            if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "openrouter/stealth/tinsel-alpha")
+        )
+        vis_mdl = self.ctx.chat.get("vision_model_override") or (
+            await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
+            if self.ctx.db else self.ctx.settings.default_aux_model
+        )
+        aud_mdl = self.ctx.chat.get("audio_model_override") or self.ctx.settings.default_audio_model
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        q = (question or "").strip()
+        prompt = (
+            f"Ответь подробно и точно на русском по этому видео в динамике (с таймкодами ключевых моментов, "
+            f"видимым текстом, персонажами, действиями и качеством картинки): {q}"
+            if q else
+            "Подробно опиши на русском всё, что происходит в этом видео по ходу времени (таймкоды сцен, персонажи, "
+            "действия, эмоции, видимый текст/субтитры, визуальные эффекты и главный смысл/панчлайн)."
+        )
+        res = await self.ctx.llm.video_describe(
+            raw_video,
+            mime_type=mime,
+            prompt=prompt,
+            model=vid_mdl,
+            start_sec=s0,
+            end_sec=e0,
+            include_audio=True,
+            audio_model=aud_mdl,
+            vision_fallback_model=vis_mdl,
+            allow_nsfw=allow_nsfw,
+        )
+        if not res.get("ok"):
+            return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('fallback_reason') or 'ошибка модели'}."
+        meta = res.get("meta") or {}
+        hdr = (
+            f"[ВИДЕО: {source_label} | {meta.get('duration', '?')}с, {meta.get('width', '?')}x{meta.get('height', '?')}, "
+            f"звук={'да' if meta.get('has_audio') else 'нет'} | модель={res.get('engine')}]"
+        )
+        out_txt = f"{hdr}\n{res.get('text') or ''}".strip()
+        if mid_inspected > 0 and self.ctx.db is not None and res.get("text"):
+            try:
+                await self.ctx.db.update_message_media_desc(self.ctx.chat_id, mid_inspected, str(res["text"])[:500])
+            except Exception:
+                pass
+        return out_txt

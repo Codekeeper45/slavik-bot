@@ -20,6 +20,7 @@ from .tool_domains.dispatch import ToolDispatchMixin
 from .tool_domains.media_social import MediaSocialMixin
 from .tool_domains.sandbox_bridge import SandboxBridgeMixin
 from .tool_domains.schemas import TOOL_SCHEMAS  # noqa: F401
+from .tool_domains.video_inspect import VideoInspectMixin
 from .tool_domains.web_suite import WebSuiteMixin
 
 @dataclass
@@ -110,7 +111,7 @@ class ToolContext:
         return int(self.sender_id)
 
 
-class ToolExecutor(WebSuiteMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBridgeMixin, ToolDispatchMixin):
+class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBridgeMixin, ToolDispatchMixin):
     _topics_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
     _docs_forbidden_chats: dict[int, float] = {}
     _DOCS_FORBIDDEN_TTL_SEC: float = 6 * 3600.0

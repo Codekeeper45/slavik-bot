@@ -221,8 +221,8 @@ async def test_w1_recall_my_trace_plaintext_and_artifact_history(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_w1_tool_honesty_voice_search_get_tool_result_toster_and_budget(tmp_path: Path):
-    # Global tool budget strictly preserved (52 tools, < 31,100 chars)
-    assert len(TOOL_SCHEMAS) == 52
+    # Global tool budget strictly preserved (53 tools, < 31,100 chars)
+    assert len(TOOL_SCHEMAS) == 53
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
 
     db, settings, _ = await _make_db_env(tmp_path)

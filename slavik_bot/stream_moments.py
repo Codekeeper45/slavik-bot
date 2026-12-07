@@ -38,8 +38,8 @@ MAX_AUDIO_BYTES = 600 * 1024 * 1024
 MAX_CLIP_DOWNLOAD_BYTES = 350 * 1024 * 1024
 MAX_CLIP_BYTES = 48 * 1024 * 1024
 MAX_CLIP_SEC = 90
-CACHE_TTL_SEC = 3 * 86400
-MAX_CACHE_BYTES = 1500 * 1024 * 1024
+CACHE_TTL_SEC = 24 * 3600
+MAX_CACHE_BYTES = 800 * 1024 * 1024
 MAX_FIND_PROMPT_CHARS = 120_000
 YTDLP_INDEX_TIMEOUT_SEC = 300.0
 YTDLP_CLIP_TIMEOUT_SEC = 150.0
@@ -47,7 +47,7 @@ FFMPEG_CLIP_TIMEOUT_SEC = 240.0
 
 # Explicit allowlist of public video/stream extractors (disables yt-dlp's `generic` / `file:` / playlist extractors).
 ALLOWED_YTDLP_EXTRACTORS = [
-    r"(?i)^(youtube|twitch:(vod|clips)|vk|vkvideo|rutube|kick:(vod|clips)|vimeo|dailymotion|trovo:vod|bilibili|twitter|tiktok|reddit|soundcloud|coub|ok|dzen|rumble|odysee)$",
+    r"(?i)^(youtube|twitch:(vod|clips)|vk|vkvideo|rutube|kick:(vod|clips)|vimeo|dailymotion|trovo:vod|bilibili|twitter|tiktok|instagram|reddit|soundcloud|coub|ok|dzen|rumble|odysee)$",
 ]
 
 SCHEMA_STMTS = (

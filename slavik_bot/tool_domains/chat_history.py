@@ -1135,7 +1135,15 @@ class ChatHistoryMixin:
                         mime = dm
                         raw = await self._download_msg_media(msg, max_bytes=16_000_000)
                     else:
-                        # Video / GIF / silent MP4 / animated sticker: extract 3 keyframes (start/mid/end) + metadata!
+                        # Seamless upgrade: route real chat videos / video_notes / GIFs through native video_describe (tinsel-alpha + STT)!
+                        if is_animated_video_msg(msg) and dm not in ("image/webp", "application/x-tgsticker") and (not dsize or dsize <= 45_000_000) and hasattr(self.ctx.llm, "video_describe"):
+                            try:
+                                v_out = await self._do_inspect_video(message_id=mid, question=question)
+                                if v_out and not v_out.startswith("Не удалось"):
+                                    return v_out
+                            except Exception as ve_r:
+                                log.debug("Auto-route chat_inspect_image -> inspect_video failed on #%s: %s", mid, ve_r)
+                        # Fallback: extract 3 keyframes (start/mid/end) + metadata!
                         if is_animated_video_msg(msg) and (not dsize or dsize <= 16_000_000):
                             try:
                                 vraw = await self._download_msg_media(msg, max_bytes=16_000_000)
@@ -1163,6 +1171,13 @@ class ChatHistoryMixin:
         else:
             fp, raw_ws = self._read_ws_file(str(target))
             ext = fp.suffix.lower()
+            if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v") and hasattr(self.ctx.llm, "video_describe"):
+                try:
+                    v_out = await self._do_inspect_video(file_path=str(target), question=question)
+                    if v_out and not v_out.startswith("Не удалось"):
+                        return v_out
+                except Exception as ve_ws:
+                    log.debug("Auto-route ws video inspect failed on %s: %s", fp.name, ve_ws)
             if is_animated_bytes(raw_ws, filename=fp.name):
                 sheet_b, sheet_m, sheet_meta = await extract_video_keyframes_sheet(
                     raw_ws, filename=fp.name, max_frames=3

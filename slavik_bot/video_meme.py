@@ -247,7 +247,16 @@ async def probe_video_info(video_path: Path) -> dict[str, Any]:
         rot = 0
     if abs(rot) in (90, 270):
         w, h = h, w
-    return {"duration": dur or 3.0, "width": w, "height": h, "has_audio": has_audio}
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    return {
+        "duration": dur or 3.0,
+        "width": w,
+        "height": h,
+        "has_audio": has_audio,
+        "vcodec": str(v_stream.get("codec_name") or ""),
+        "acodec": str(a_stream.get("codec_name") or ""),
+        "rotation": rot,
+    }
 
 
 async def extract_clip_audio_ogg(video_bytes: bytes, *, start_sec: float = 0.0, duration_sec: float = 0.0) -> bytes:
@@ -260,7 +269,7 @@ async def extract_clip_audio_ogg(video_bytes: bytes, *, start_sec: float = 0.0, 
         if start_sec > 0:
             cmd += ["-ss", f"{float(start_sec):.2f}"]
         if duration_sec > 0:
-            cmd += ["-t", f"{min(60.0, float(duration_sec)):.2f}"]
+            cmd += ["-t", f"{min(180.0, float(duration_sec)):.2f}"]
         cmd += ["-i", str(inp), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", str(out)]
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
