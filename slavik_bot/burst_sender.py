@@ -16,7 +16,7 @@ from telethon.extensions import html as tl_html
 from telethon.tl.functions.messages import SendMessageRequest
 from telethon.tl.types import InputReplyToMessage
 from .telemetry import emit_event
-from .typos import maybe_inject_human_typo
+from .typos import maybe_inject_human_typo, sanitize_stray_foreign_tokens
 
 log = logging.getLogger("slavik.sender")
 
@@ -914,6 +914,7 @@ class AntiBanSender:
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
                     raw_chunk, reply_to, quote_lookup=quote_lookup
                 )
+                chunk = sanitize_stray_foreign_tokens(chunk)
                 if not chunk:
                     continue
                 eff_pm = parse_mode
@@ -1080,6 +1081,10 @@ class AntiBanSender:
         thread_id: int = 0,
         nosound_video: Optional[bool] = None,
         supports_streaming: bool = False,
+        thumb: Optional[bytes] = None,
+        video_note: bool = False,
+        force_document: bool = False,
+        spoiler: bool = False,
     ) -> Optional[int]:
         cap_pm: Optional[str] = None
         if caption:
@@ -1108,6 +1113,16 @@ class AntiBanSender:
                     kw["nosound_video"] = bool(nosound_video)
                 if supports_streaming:
                     kw["supports_streaming"] = True
+                if thumb:
+                    tb = io.BytesIO(thumb)
+                    tb.name = "thumb.jpg"
+                    kw["thumb"] = tb
+                if video_note:
+                    kw["video_note"] = True
+                if force_document:
+                    kw["force_document"] = True
+                if spoiler:
+                    kw["spoiler"] = True
                 return await client.send_file(chat_id, file_obj, **kw)
             return _do
 

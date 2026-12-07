@@ -116,7 +116,7 @@ log = logging.getLogger("slavik.tg")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
 MAX_TOOL_STEPS = 50
-MAX_TURN_WALL_SEC = 600.0
+MAX_TURN_WALL_SEC = 900.0
 MAX_AUDIO_BYTES = 4_000_000
 MAX_IMAGE_BYTES = 10_000_000
 AGENDA_STALE_SEC = 24 * 3600  # a follow-up that is >24h overdue (bot was offline) is dropped, not sent late
@@ -1389,7 +1389,7 @@ class SlavikUserbot:
     # Tools that actually read the conversation, memory or a source before an autonomous interjection.
     CONTEXT_RECON_TOOLS = frozenset({
         "chat_read_context", "chat_read_history", "chat_search", "chat_ant_search", "get_chat_digest",
-        "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image",
+        "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image", "inspect_video",
         "web_search", "web_extract", "chat_analytics", "chat_sql", "chat_info", "toster_archive",
     })
     # Expressive / multimodal / creative actions that are valid autonomous interjections on their own.
@@ -1813,8 +1813,24 @@ class SlavikUserbot:
                 if label == "кружок":
                     parts_desc: list[str] = []
                     raw_v = None
-                    if size <= 12_000_000:
+                    if size <= 18_000_000:
                         raw_v = await self.client.download_media(msg, file=bytes)
+                        if raw_v and len(raw_v) <= 18_000_000 and self.settings.openrouter_api_key and hasattr(self.llm, "video_describe"):
+                            try:
+                                vid_mdl = await self.db.get_setting("video_model", self.settings.default_video_model)
+                                vd_res = await asyncio.wait_for(
+                                    self.llm.video_describe(
+                                        raw_v, mime_type=mime or "video/mp4",
+                                        prompt="Кратко (2–3 предложения на русском) опиши видео-кружок в динамике: кто в кадре, что делает, эмоции и детали.",
+                                        model=vid_mdl, include_audio=True, audio_model=aud_mdl,
+                                        vision_fallback_model=vis_mdl, allow_nsfw=allow_nsfw,
+                                    ),
+                                    timeout=45.0,
+                                )
+                                if vd_res.get("ok") and vd_res.get("text"):
+                                    return label, str(vd_res["text"])[:500]
+                            except Exception:
+                                pass
                         if raw_v and len(raw_v) <= 12_000_000:
                             ogg = await self._extract_video_audio_ogg(raw_v)
                             if ogg:
@@ -1835,6 +1851,24 @@ class SlavikUserbot:
                             parts_desc.append(f"Кадр: {vd}")
                     return label, " | ".join(parts_desc)
                 if label in ("гифка", "видео"):
+                    if size <= 18_000_000 and self.settings.openrouter_api_key and hasattr(self.llm, "video_describe"):
+                        try:
+                            raw_v = await self.client.download_media(msg, file=bytes)
+                            if raw_v and len(raw_v) <= 18_000_000:
+                                vid_mdl = await self.db.get_setting("video_model", self.settings.default_video_model)
+                                vd_res = await asyncio.wait_for(
+                                    self.llm.video_describe(
+                                        raw_v, mime_type=mime or "video/mp4",
+                                        prompt=f"Кратко (2–3 предложения на русском) опиши {label} в динамике: сюжет, действия, текст в кадре и суть.",
+                                        model=vid_mdl, include_audio=(label == "видео"), audio_model=aud_mdl,
+                                        vision_fallback_model=vis_mdl, allow_nsfw=allow_nsfw,
+                                    ),
+                                    timeout=45.0,
+                                )
+                                if vd_res.get("ok") and vd_res.get("text"):
+                                    return label, str(vd_res["text"])[:500]
+                        except Exception:
+                            pass
                     thumb, t_mime = await download_best_visual(self.client, msg, max_bytes=12_000_000)
                     if thumb:
                         vd = await self.llm.vision_describe(
@@ -3922,7 +3956,8 @@ class SlavikUserbot:
                     _ta_assoc_path = ""
                     try:
                         from .tool_domains import toster_archive as _ta_mod
-                        if _ta_mod.offered(self.settings, chat_id):
+                        _ta_extra_chats = str(await self.db.get_setting("toster_archive_chats", "") or "")
+                        if _ta_mod.offered(self.settings, chat_id, extra_chats=_ta_extra_chats):
                             _ta_assoc_path = str(getattr(self.settings, "toster_archive_db", "") or "")
                     except Exception:
                         _ta_assoc_path = ""
@@ -4245,9 +4280,10 @@ class SlavikUserbot:
             if not _hidden_tools
             else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
-        # Chat-specific capability: the Toster show archive exists only for the Toster and Svetomafia chats
+        # Chat-specific capability: the Toster show archive exists for the TosterScript fandom chats
         from .tool_domains import toster_archive as _ta
-        if _ta.offered(self.settings, chat_id):
+        _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
+        if _ta.offered(self.settings, chat_id, extra_chats=_ta_extra_turn):
             turn_tools = list(turn_tools) + [_ta.TOOL_SCHEMA]
         consec_dups = 0
         progress_nudged = False

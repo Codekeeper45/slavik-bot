@@ -1,7 +1,7 @@
-"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (52 tools, v10.3).
+"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (53 tools, v11.4).
 
 Re-exported by `slavik_bot.tools.TOOL_SCHEMAS` for full backwards compatibility.
-Descriptions are kept crisp and cache-stable (<31.5k chars total) without dropping
+Descriptions are kept crisp and cache-stable (<31.1k chars total) without dropping
 any tool, parameter, or behavioral invariant.
 """
 from __future__ import annotations
@@ -15,11 +15,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: графики/гифки, сложная стата, PDF/Excel/Word, монтаж фото/видео, OCR, математика, код (не вместо chat_analytics). "
-                "Docker IPython (1024МБ, 2 CPU, /workspace 250МБ, сеть=none, [СРЕДА КОНТЕЙНЕРА]). "
-                "`show`/`save_image` локально; отправка: `send_photo`/`send_file(..., as_gif=True)`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "Хелперы: `read_skill`, `clean_plot_label`, `ocr_boxes`, `inpaint_region`, `make_contact_sheet`, `inspect_image`, `help_api`, `chat_*`, `download_chat_media`, `generate_image`, `web_*`, `media_*`. "
-                "Без `glob('/**')` — только `/workspace` и `/skills`. Заданы CHAT_ID, SENDER_ID, SENDER_NAME, MSG_ID, WORKSPACE."
+                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж видео/аудио (`ffmpeg`, `read_skill('video_studio')`), OCR, код. "
+                "Docker (1024МБ, 2 CPU, /workspace 250МБ, сеть=none; без `glob('/**')`). "
+                "Отправка: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`. "
+                "SDK: `download_media`, `extract_frames`, `inspect_video`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `help_api`."
             ),
             "parameters": {
                 "type": "object",
@@ -131,17 +130,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "КОГДА: ГС/войс, озвучка или песня. Fish Audio (s2.1-pro-free; резерв Gemini TTS). "
-                "Голос ищи через voice_settings(action='search'). "
-                "Для песни найди точный куплет (web_search) и передай в text с [singing]; lyrics_query — запасной автопоиск. "
+                "КОГДА: ГС/войс, озвучка или песня (Fish Audio s2.1-pro-free; резерв Gemini TTS). "
+                "Голос → voice_settings(action='search'). Песня: найди текст через web_search и передай в text с [singing]. "
                 "Теги: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Текст озвучки (или вступление при lyrics_query)."},
-                    "lyrics_query": {"type": "string", "description": "Песня + артист для автоподгрузки куплета (напр. 'КиШ — Кукла колдуна')."},
-                    "voice_id": {"type": "string", "description": "32-hex ID или имя голоса."},
+                    "text": {"type": "string"},
+                    "lyrics_query": {"type": "string"},
+                    "voice_id": {"type": "string"},
                     "style": {"type": "string"},
                     "scene": {"type": "string"},
                     "pace": {"type": "string"},
@@ -476,15 +474,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: глазами рассмотреть 1–6 (message_ids/media_ids → 1 контакт-лист VLM) фото, мемов, стикеров, графиков, видео/GIF (3 кадра) из чата, сейфа или `/workspace`.",
+            "description": "КОГДА: глазами рассмотреть 1–6 (message_ids/media_ids → 1 контакт-лист VLM) фото, мемов, стикеров, графиков или видео/GIF (3 кадра; для полного видео лучше inspect_video) из чата, сейфа или `/workspace`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
-                    "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id контакт-листом."},
-                    "media_id": {"type": "integer", "description": "ID из сейфа."},
-                    "media_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 ID из сейфа."},
+                    "message_ids": {"type": "array", "items": {"type": "integer"}},
+                    "media_id": {"type": "integer"},
+                    "media_ids": {"type": "array", "items": {"type": "integer"}},
                     "file_path": {"type": "string"},
+                    "question": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_video",
+            "description": "КОГДА: посмотреть видео/кружок/GIF/ссылку (YouTube/TikTok/X/IG) в динамике + услышать речь (stealth/tinsel-alpha + STT) из чата, сейфа, URL или `/workspace`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "integer"},
+                    "url": {"type": "string"},
+                    "file_path": {"type": "string"},
+                    "media_id": {"type": "integer"},
+                    "start_sec": {"type": "number"},
+                    "end_sec": {"type": "number"},
                     "question": {"type": "string"},
                 },
                 "required": [],
@@ -718,13 +736,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: любой свежий/незнакомый факт — НИКОГДА не гадай (новости, слухи, соцсети platform='x'|'instagram'|'tiktok'|'reddit'|'github'; queries=[...] до 4). Курсы/погода → live_quote.",
+            "description": "КОГДА: любой свежий/незнакомый факт — НИКОГДА не гадай (новости, соцсети platform='youtube'|'x'|'instagram'|'tiktok'|'reddit'|'github'; queries=[...] до 4). Курсы/погода → live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 4 запросов."},
-                    "platform": {"type": "string", "enum": ["web", "x", "instagram", "tiktok", "reddit", "github"]},
+                    "queries": {"type": "array", "items": {"type": "string"}},
+                    "platform": {"type": "string", "enum": ["web", "youtube", "x", "instagram", "tiktok", "reddit", "github"]},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "max_results": {"type": "integer"},
@@ -890,13 +908,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: без Docker прочитать плейбуки `skills/*.md` (`chat_multi_donut_activity`, `art_and_references`, `stream_moments` и др.) и/или сигнатуры SDK (`include_api_help`).",
+            "description": "КОГДА: без Docker прочитать плейбуки `skills/*.md` (`video_studio`, `art_and_references`, `stream_moments` и др.) и/или SDK (`include_api_help`).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Имя скилла (пусто = список всех 20 скиллов)."},
-                    "names": {"type": "array", "items": {"type": "string"}, "description": "Список имён скиллов за 1 вызов."},
-                    "include_api_help": {"type": "array", "items": {"type": "string"}, "description": "Темы/методы SDK песочницы (напр. ['chat_sql', 'send_file', 'ocr_boxes'])."},
+                    "name": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}},
+                    "include_api_help": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": [],
             },
@@ -906,11 +924,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_attachment",
-            "description": "КОГДА: без Docker (~30мс) прочитать документ/файл чата: PDF, DOCX, XLSX, CSV, JSON/код/логи, список ZIP/TAR, заголовки APK/EXE.",
+            "description": "КОГДА: без Docker (~30мс) прочитать файл чата: PDF, DOCX, XLSX, CSV, JSON/код/логи, ZIP/TAR, заголовки APK/EXE.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message_id": {"type": "integer", "description": "#msg_id с файлом (по умолч. reply_to)."},
+                    "message_id": {"type": "integer"},
                     "max_chars": {"type": "integer", "default": 6000},
                 },
                 "required": [],
@@ -962,17 +980,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "live_quote",
-            "description": (
-                "КОГДА: живые курсы валют (USD/KZT, EUR/KZT, USD/RUB), крипты (BTC/USD, ETH/USD, TON/USD), "
-                "история за N дней (history_days=7), погода (weather_city) или время в IANA-таймзоне (прямой API с UTC ~180мс)."
-            ),
+            "description": "КОГДА: курсы валют (USD/KZT, USD/RUB), крипты (BTC/USD, TON/USD), история (history_days=7), погода (weather_city) или время в IANA-таймзоне (~180мс).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbols": {"type": "array", "items": {"type": "string"}, "description": "Пары: ['USD/KZT','BTC/USD']."},
-                    "history_days": {"type": "integer", "default": 0, "description": "2..30 дней истории."},
-                    "weather_city": {"type": "string", "description": "Город для погоды."},
-                    "timezone": {"type": "string", "description": "IANA-таймзона ('Asia/Almaty')."},
+                    "symbols": {"type": "array", "items": {"type": "string"}},
+                    "history_days": {"type": "integer", "default": 0},
+                    "weather_city": {"type": "string"},
+                    "timezone": {"type": "string"},
                 },
                 "required": [],
             },
@@ -982,15 +997,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "telegram_poll",
-            "description": "КОГДА: создать опрос/викторину (action='create'), проголосовать (action='vote', message_id, vote_options), отменить голос ('retract') или список активных ('list').",
+            "description": "КОГДА: опрос/викторина: create, vote (message_id, vote_options), retract или list.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "vote", "retract", "list"], "default": "create"},
-                    "message_id": {"type": "integer", "description": "#msg_id опроса (по умолч. реплай/последний активный)."},
-                    "vote_options": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Текст варианта или 0-based индекс ([1])."},
+                    "message_id": {"type": "integer"},
+                    "vote_options": {"type": "array", "items": {"type": ["integer", "string"]}},
                     "question": {"type": "string"},
-                    "options": {"type": "array", "items": {"type": "string"}, "description": "2..10 вариантов."},
+                    "options": {"type": "array", "items": {"type": "string"}},
                     "is_quiz": {"type": "boolean", "default": False},
                     "correct_option_id": {"type": "integer", "default": 0},
                     "explanation": {"type": "string"},

@@ -74,3 +74,50 @@ def maybe_inject_human_typo(text: str, chance: float = 0.07) -> str:
     if corrupted == m.group(0):
         return raw
     return raw[:m.start()] + corrupted + raw[m.end():]
+
+
+# Stray non-Cyrillic/non-Latin single-token LLM glitches (e.g. Armenian "դատ" at end of a Russian reply, trace #2724).
+# Covers Armenian, Georgian, Hebrew, Arabic, Devanagari, Thai, Bengali, Tamil, Hangul, CJK Unified Ideographs.
+_STRAY_FOREIGN_SCRIPTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("armenian", re.compile(r"[\u0530-\u058F]+")),
+    ("georgian", re.compile(r"[\u10A0-\u10FF\u1C90-\u1CBF]+")),
+    ("hebrew", re.compile(r"[\u0590-\u05FF]+")),
+    ("arabic", re.compile(r"[\u0600-\u06FF]+")),
+    ("devanagari", re.compile(r"[\u0900-\u097F]+")),
+    ("thai", re.compile(r"[\u0E00-\u0E7F]+")),
+    ("cjk", re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+")),
+)
+_CYR_RE = re.compile(r"[А-Яа-яЁё]")
+_FOREIGN_REQ_RE = re.compile(
+    r"(?:перевед|на\s+(?:армян|грузин|япон|китай|корей|араб|иврит|тайск|хинди)|иероглиф|кандзи|катакан|хираган)",
+    re.I,
+)
+
+
+def sanitize_stray_foreign_tokens(text: str, *, context_text: str = "") -> str:
+    """Strip accidental stray foreign-script garbage tokens (e.g. lone Armenian `դատ` in a Russian reply)
+    while strictly preserving code blocks, intentional translations, and scripts present in user context."""
+    raw = text or ""
+    if not raw or "```" in raw or not _CYR_RE.search(raw):
+        return raw
+    ctx = context_text or ""
+    if ctx and _FOREIGN_REQ_RE.search(ctx):
+        return raw
+    out = raw
+    cyr_count = len(_CYR_RE.findall(out))
+    if cyr_count < 8:
+        return raw
+    for _name, rx in _STRAY_FOREIGN_SCRIPTS:
+        if ctx and rx.search(ctx):
+            continue
+        hits = list(rx.finditer(out))
+        if not hits:
+            continue
+        # Only strip small stray glitches (1-2 short tokens <= 8 chars total), never whole intentional foreign paragraphs
+        total_foreign_chars = sum(len(m.group(0)) for m in hits)
+        if len(hits) <= 2 and total_foreign_chars <= 8 and total_foreign_chars * 4 < cyr_count:
+            out = rx.sub("", out)
+            out = re.sub(r"[ \t]{2,}", " ", out)
+            out = re.sub(r" +([,.;:!?])", r"\1", out)
+            out = re.sub(r"[ \t]+\n", "\n", out).strip()
+    return out or raw

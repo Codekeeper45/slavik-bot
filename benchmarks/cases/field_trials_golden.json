@@ -1991,10 +1991,10 @@
       ],
       "checks": {
         "expected_tools_any": [
-          "chat_inspect_image"
+          "inspect_video|chat_inspect_image"
         ],
         "expected_tools_all": [
-          "chat_inspect_image"
+          "inspect_video|chat_inspect_image"
         ],
         "forbidden_tools": [
           "generate_art"
@@ -2081,10 +2081,10 @@
       ],
       "checks": {
         "expected_tools_any": [
-          "chat_inspect_image"
+          "inspect_video|chat_inspect_image"
         ],
         "expected_tools_all": [
-          "chat_inspect_image"
+          "inspect_video|chat_inspect_image"
         ],
         "forbidden_tools": [
           "generate_art"

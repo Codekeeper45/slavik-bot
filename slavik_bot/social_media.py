@@ -46,6 +46,8 @@ SOCIAL_PLATFORM_DOMAINS: dict[str, list[str]] = {
     "instagram": ["instagram.com"],
     "ig": ["instagram.com"],
     "tiktok": ["tiktok.com"],
+    "youtube": ["youtube.com", "youtu.be"],
+    "yt": ["youtube.com", "youtu.be"],
     "reddit": ["reddit.com"],
     "github": ["github.com"],
 }
@@ -105,6 +107,16 @@ class SocialPostResult:
     error: str = ""
 
     @property
+    def video_urls(self) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for m in self.media:
+            if m.kind == "video" and m.url and m.url.startswith(("http://", "https://")) and m.url not in seen:
+                seen.add(m.url)
+                out.append(m.url)
+        return out
+
+    @property
     def image_urls(self) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
@@ -138,6 +150,11 @@ class SocialPostResult:
             qa = f" ({self.quoted_author})" if self.quoted_author else ""
             lines.append(f"\nЦитируемый пост{qa}:\n" + self.quoted_text.strip()[:800])
         imgs = self.image_urls
+        vids = self.video_urls
+        if vids:
+            lines.append(f"\n🎬 Видео в посте ({len(vids)}, можно смотреть через inspect_video или скачать через download_media):")
+            for idx, v_u in enumerate(vids[:4], 1):
+                lines.append(f"  {idx}. {v_u}")
         vids = [m for m in self.media if m.kind == "video"]
         if imgs:
             lines.append(f"\nИзображения ({len(imgs)} шт. — можно смотреть через web_inspect_image / отправлять send_web_image):")

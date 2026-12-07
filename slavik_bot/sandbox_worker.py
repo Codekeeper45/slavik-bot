@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -22,6 +23,11 @@ import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+try:
+    from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient
+except ImportError:  # standalone container execution: python3 /app/sandbox_worker.py
+    from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient  # type: ignore[no-redef]
 
 WORKSPACE = Path("/workspace")
 SKILLS_DIR = Path("/skills")
@@ -116,8 +122,16 @@ def _rpc_call(method: str, **kwargs: Any) -> Any:
                 return msg.get("result")
 
 
-class SlavikSandboxAPI:
+class SlavikSandboxAPI(SandboxVideoHelpersMixin):
     """Capability-based SDK pre-loaded inside the persistent IPython REPL."""
+
+    @staticmethod
+    def _workspace_dir() -> Path:
+        return WORKSPACE
+
+    @staticmethod
+    def _rpc_invoke(method: str, **kwargs: Any) -> Any:
+        return _rpc_call(method, **kwargs)
 
     # --- AI & Generation ---
     def generate_image(
@@ -1543,6 +1557,8 @@ class SlavikSandboxAPI:
         avail = ", ".join(s["name"] for s in self.list_skills())
         return f"Скилл '{name}' не найден. Доступны: {avail}"
 
+    # Video & Audio Studio SDK methods live in SandboxVideoHelpersMixin (sandbox_video_helpers.py).
+
     def help_api(self, topic: str = "") -> str:
         """Inspect available sandbox helpers. Pass a function name or keyword (e.g. help_api('ocr_boxes') or help_api('font')) for exact signature & docstring."""
         import inspect as _inspect
@@ -1586,6 +1602,14 @@ class SlavikSandboxAPI:
             "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
             "chat_sql(sql, params=None, limit=200) -> мгновенный SELECT по всей локальной истории chat_messages (~10мс вместо chat_recent!) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7) -> живые курсы с UTC-меткой!",
             "chat_topics() / chat_oldest() / chat_recent(limit=200) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
+            "=== Видео-студия FFmpeg, скачивание, зрение видео, озвучка и арты в /workspace (read_skill('video_studio')) ===",
+            "download_media(source, filename='', start_sec=0, end_sec=0, max_height=720, audio_only=False) — YouTube (download_ranges!), TikTok, X, Instagram, #msg_id, vault:ID",
+            "youtube_find_windows(url, query) / toster_archive_query(action='search'|'sql'|'read'|'videos', ...) — поиск реплик @TosterScriptTwo с video_id/start_sec/end_sec",
+            "inspect_video(target, question='', start_sec=0, end_sec=0) — нативный просмотр видео в динамике (stealth/tinsel-alpha) + речь (STT)",
+            "extract_frames(video_path, timestamps=None, count=6, contact_sheet=True) — нарезка кадров + контакт-лист с таймкодами для inspect_image/ocr_boxes",
+            "generate_art_to_file(prompt, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='') / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
+            "probe_media / preflight_verify_media / ffmpeg_run / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio(..., mode='replace'|'mix'|'duck') / make_video_sticker / convert_media",
+            "send_video(path, caption='', as_circle=False, as_gif=False, as_document=False, codec='h264', spoiler=False) — стриминг MP4+thumb, кружок, GIF, WebM-стикер или точный контейнер (.mkv/.webm/.mov)",
             "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
             "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
             "=== Память, Медиа-сейф, Скиллы и действия ===",
@@ -1595,100 +1619,6 @@ class SlavikSandboxAPI:
             "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 50 RPC/запуск, до 4 отправок медиа за ход. НИКОГДА не делай glob('/**', recursive=True) по корню / (вешает контейнер на 90с!) — ищи только в /workspace и /skills.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
-
-class TavilySandboxClient:
-    """First-class Tavily Web Search API client inside the isolated Python sandbox.
-    Proxies all calls securely through host-side RPC (key never enters container; SSRF & safety enforced)."""
-
-    def __init__(self, api: SlavikSandboxAPI) -> None:
-        self._api = api
-
-    def raw(self, endpoint: str, payload: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
-        """Direct POST to api.tavily.com/{endpoint} ('search'|'extract'|'crawl'|'map')."""
-        return self._api.tavily_api(endpoint, payload, **kwargs)
-
-    def search(
-        self,
-        query: str,
-        *,
-        topic: str = "general",
-        time_range: str = "",
-        max_results: int = 5,
-        search_depth: str = "basic",
-        include_answer: bool = True,
-        include_raw_content: bool = False,
-        include_images: bool = False,
-        include_domains: Optional[list[str]] = None,
-        exclude_domains: Optional[list[str]] = None,
-        **extra: Any,
-    ) -> dict[str, Any]:
-        """Raw Tavily /search returning full JSON (answer, results[{title,url,content,raw_content,score,published_date}], images)."""
-        payload: dict[str, Any] = {
-            "query": str(query),
-            "topic": topic,
-            "max_results": int(max_results),
-            "search_depth": search_depth,
-            "include_answer": bool(include_answer),
-        }
-        if time_range:
-            payload["time_range"] = time_range
-        if include_raw_content:
-            payload["include_raw_content"] = "markdown" if include_raw_content is True else include_raw_content
-        if include_images:
-            payload["include_images"] = True
-            payload["include_image_descriptions"] = True
-        if include_domains:
-            payload["include_domains"] = list(include_domains)
-        if exclude_domains:
-            payload["exclude_domains"] = list(exclude_domains)
-        payload.update(extra)
-        return self._api.tavily_api("search", payload)
-
-    def extract(
-        self,
-        urls: list[str] | str,
-        *,
-        extract_depth: str = "basic",
-        format: str = "markdown",
-        include_images: bool = False,
-        **extra: Any,
-    ) -> dict[str, Any]:
-        """Raw Tavily /extract returning full markdown pages + failed_results (1..5 URLs)."""
-        u_list = [urls] if isinstance(urls, str) else list(urls)
-        payload: dict[str, Any] = {
-            "urls": u_list[:5],
-            "extract_depth": extract_depth,
-            "format": format,
-            "include_images": bool(include_images),
-        }
-        payload.update(extra)
-        return self._api.tavily_api("extract", payload)
-
-    def crawl(self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = 8, **extra: Any) -> dict[str, Any]:
-        """Raw Tavily /crawl across a site section (up to 8 pages)."""
-        payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
-        if instructions:
-            payload["instructions"] = str(instructions)
-        payload.update(extra)
-        return self._api.tavily_api("crawl", payload)
-
-    def map(self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = 40, **extra: Any) -> dict[str, Any]:
-        """Raw Tavily /map returning site URLs (up to 40)."""
-        payload: dict[str, Any] = {"url": str(url), "max_depth": int(max_depth), "limit": int(limit)}
-        if instructions:
-            payload["instructions"] = str(instructions)
-        payload.update(extra)
-        return self._api.tavily_api("map", payload)
-
-    def help(self) -> str:
-        return (
-            "Tavily Web Search API (встроен в песочницу поверх безопасного RPC):\n"
-            "- tavily.search(query, topic='general'|'news'|'finance', time_range='day'|'week'|'month'|'year', max_results=5, search_depth='basic'|'advanced', include_domains=[...], exclude_domains=[...], include_raw_content=False)\n"
-            "- tavily.extract(urls, extract_depth='basic'|'advanced', format='markdown')\n"
-            "- tavily.crawl(url, instructions='', max_depth=2, limit=8)\n"
-            "- tavily.map(url, instructions='', max_depth=2, limit=40)\n"
-            "- tavily.raw('search'|'extract'|'crawl'|'map', payload_dict) — сырой POST в Tavily REST API"
-        )
 
 
 def _workspace_listing() -> list[str]:
@@ -1776,7 +1706,12 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "send_file", "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
+            "send_file", "send_video", "download_media", "inspect_video", "youtube_find_windows",
+            "generate_art_to_file", "tts_to_file", "toster_archive_query", "probe_media",
+            "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",
+            "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
+            "make_video_sticker", "convert_media",
+            "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
             "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
         )

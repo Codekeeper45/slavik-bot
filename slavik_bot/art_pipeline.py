@@ -1149,20 +1149,58 @@ class ArtPipeline:
     async def _download_safe_ref_url(
         self, url: str, *, allow_nsfw: bool = False, label: str = "ref_url"
     ) -> Optional[tuple[bytes, str]]:
-        """Download a public image URL (e.g. Pinterest pin) via SSRF-safe safe_get."""
+        """Download a public image URL via SSRF-safe safe_get with retries & Origin Referer fallback (#2708)."""
+        from urllib.parse import urlsplit
+
         u = str(url or "").strip()
         if not u.startswith(("http://", "https://")):
             return None
+        origin = ""
         try:
-            ir = await safe_get(u, max_bytes=5_000_000, timeout=11.0)
+            sp = urlsplit(u)
+            if sp.scheme and sp.netloc:
+                origin = f"{sp.scheme}://{sp.netloc}/"
         except Exception:
-            return None
-        if not ir.is_success or ir.truncated or len(ir.content) < 4000:
-            return None
-        ct = _sniff_image_mime(ir.content) or (ir.content_type if ir.content_type in ("image/jpeg", "image/png", "image/webp") else "")
-        if ct not in ("image/jpeg", "image/png", "image/webp"):
-            return None
-        return ir.content, ct
+            origin = ""
+        header_variants: list[dict[str, str]] = [
+            {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"},
+            {
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+                "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8",
+                **({"Referer": origin} if origin else {}),
+            },
+            {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+                "Accept": "image/*,*/*;q=0.8",
+            },
+        ]
+        last_reason = "unknown"
+        for attempt, hdrs in enumerate(header_variants):
+            try:
+                ir = await safe_get(u, max_bytes=12_000_000, timeout=15.0, headers=hdrs)
+            except Exception as exc:
+                last_reason = f"{type(exc).__name__}: {str(exc)[:100]}"
+                if attempt < len(header_variants) - 1:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            if not ir.is_success:
+                last_reason = f"HTTP {ir.status_code}"
+                if attempt < len(header_variants) - 1 and ir.status_code in (403, 429, 500, 502, 503, 504):
+                    await asyncio.sleep(0.6 * (attempt + 1))
+                    continue
+                break
+            if ir.truncated or len(ir.content) < 4000:
+                last_reason = f"truncated={ir.truncated} bytes={len(ir.content)}"
+                break
+            ct = _sniff_image_mime(ir.content) or (
+                ir.content_type if ir.content_type in ("image/jpeg", "image/png", "image/webp") else ""
+            )
+            if ct in ("image/jpeg", "image/png", "image/webp"):
+                return ir.content, ct
+            last_reason = f"unsupported mime={ir.content_type!r}"
+            break
+        log.warning("Art ref URL download failed (%s) %s -> %s", label, u[:120], last_reason)
+        return None
 
     async def run_prompt_master(
         self,
@@ -1760,6 +1798,10 @@ class ArtPipeline:
                     ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
                     ref_entries.append({"kind": "web_url", "url": str(rurl).strip()})
                     ref_labels.append(f"Reference image #{len(ref_images)} (verified web visual reference) — {_ref_directive}")
+                else:
+                    # Keep Prompt Master strictly truthful: remove failed URL from pre_ref_context (#2708)
+                    _bad_tag = f"веб-реф ({str(rurl)[:80]})"
+                    pre_ref_context = [x for x in pre_ref_context if x != _bad_tag]
 
             for ep in (extra_ref_paths or [])[:4]:
                 if len(ref_images) >= 6:
@@ -1773,6 +1815,22 @@ class ArtPipeline:
                     ref_labels.append(f"Reference image #{len(ref_images)} (curated image {p.name}) — {_ref_directive}")
 
             has_explicit_visual_refs = bool(ref_images)
+            # Fail-loud guard (#2708): if caller explicitly requested visual refs (URLs/msgs/vault/files) without
+            # avatars or no_refs=True and ZERO of them loaded, NEVER silently draw from scratch ("Без референсов")!
+            _requested_explicit_visual = bool(
+                (ref_urls or []) or (ref_msg_ids or []) or (ref_media_ids or []) or (extra_ref_paths or [])
+            )
+            if (
+                _requested_explicit_visual
+                and not no_refs
+                and not has_explicit_visual_refs
+                and not (participant_names or [])
+                and not include_sender_avatar
+            ):
+                raise RuntimeError(
+                    "Не удалось скачать/загрузить ни один из указанных референсов "
+                    "(сайт референса не отдал картинку). Попробуй другой URL через web_image_search или фото из чата."
+                )
 
             # 2 & 3. Resolve participant list BEFORE stamping sender avatar so 2+ character scenes stamp ALL avatars consistently!
             from .tool_domains.batch_helpers import stamp_avatar_reference_banner
@@ -2790,31 +2848,88 @@ class ArtPipeline:
         user_name: str,
         raw_request: str,
         extra_ref_paths: Optional[list[Path]] = None,
+        ref_msg_ids: Optional[list[int]] = None,
+        ref_media_ids: Optional[list[int]] = None,
+        ref_urls: Optional[list[str]] = None,
+        ref_notes: str = "",
+        edit_mode: bool = False,
         use_prompt_master: bool = True,
     ) -> tuple[bytes, str]:
-        """Synchronous art pipeline for Python Sandbox generate_image() RPC."""
+        """Synchronous art pipeline for Python Sandbox generate_image() / generate_art_to_file() RPC."""
+        chat_id = int(chat.get("chat_id") or 0)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         lore_rows = [
-            r for r in await self.db.list_lore_for_chat(int(chat.get('chat_id') or 0))
+            r for r in await self.db.list_lore_for_chat(chat_id)
             if not str(r.get("slug") or "").startswith("self_")
         ]
         ref_images: list[tuple[bytes, str]] = []
         ref_labels: list[str] = []
+        ref_ctx: list[str] = []
+        ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
+        _directive = (
+            "BASE IMAGE TO EDIT — preserve layout/characters and apply requested edits."
+            if edit_mode
+            else ("REFERENCE IMAGE — follow EXPLICIT REFERENCE USAGE DIRECTIVES." if ref_notes_clean else "CHARACTER/STYLE REFERENCE ONLY.")
+        )
+        for mid in (ref_msg_ids or [])[:6]:
+            if len(ref_images) >= 6 or client is None:
+                break
+            try:
+                m = await client.get_messages(chat_id, ids=int(mid))
+                if m and m.media:
+                    raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                    sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
+                    if raw_m and sniffed:
+                        ref_images.append((raw_m, sniffed))
+                        ref_labels.append(f"Reference image #{len(ref_images)} (chat msg #{int(mid)}) — {_directive}")
+                        ref_ctx.append(f"сообщ.#{int(mid)}")
+            except Exception:
+                pass
+        for mv_id in (ref_media_ids or [])[:6]:
+            if len(ref_images) >= 6:
+                break
+            item = await self.db.get_media_item_for_chat(int(mv_id), chat_id)
+            if item and item.get("file_path") and Path(item["file_path"]).is_file():
+                p = Path(item["file_path"])
+                mime_m = item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
+                if mime_m.startswith("image/"):
+                    ref_images.append((await asyncio.to_thread(p.read_bytes), mime_m))
+                    v_title = str(item.get("title") or p.name)[:50]
+                    ref_labels.append(f"Reference image #{len(ref_images)} (vault #{int(mv_id)}: {v_title}) — {_directive}")
+                    ref_ctx.append(f"сейф#{int(mv_id)} ({v_title})")
+        for rurl in (ref_urls or [])[:4]:
+            if len(ref_images) >= 6:
+                break
+            got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="sync_ref_url")
+            if got_r:
+                ref_images.append(got_r)
+                ref_labels.append(f"Reference image #{len(ref_images)} (web visual reference) — {_directive}")
+                ref_ctx.append(f"веб-реф ({str(rurl)[:60]})")
         for idx_e, ep in enumerate((extra_ref_paths or [])[:4], 1):
+            if len(ref_images) >= 6:
+                break
             p = Path(ep)
             if p.is_file():
                 mime_e = "image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg")
                 ref_images.append((await asyncio.to_thread(p.read_bytes), mime_e))
-                ref_labels.append(f"Референс #{idx_e}: файл {p.name}")
+                ref_labels.append(f"Reference image #{len(ref_images)} (file {p.name}) — {_directive}")
+                ref_ctx.append(f"файл {p.name}")
+        _req_refs = bool((ref_urls or []) or (ref_msg_ids or []) or (ref_media_ids or []) or (extra_ref_paths or []))
+        if _req_refs and not ref_images:
+            raise RuntimeError("Не удалось загрузить ни один из указанных референсов для generate_art_to_file.")
         if use_prompt_master:
             plan = await self.run_prompt_master(
                 raw_request, chat, user_name, [r["title"] for r in lore_rows],
+                ref_context=ref_ctx, ref_notes=ref_notes_clean, edit_mode=edit_mode,
                 ref_images=ref_images, ref_image_labels=ref_labels,
             )
         else:
             style_prefix = await self.db.get_setting("art_style_prefix", "")
             plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
         prompt = str(plan.get("prompt") or raw_request).strip()
+        if ref_labels:
+            _notes_line = f"EXPLICIT REFERENCE USAGE DIRECTIVES: {ref_notes_clean}\n" if ref_notes_clean else ""
+            prompt = f"ATTACHED REFERENCE MAP:\n{_notes_line}" + "\n".join(ref_labels) + "\n\n" + prompt
         img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
         _nsfw_kw_s = {"allow_nsfw": True} if (allow_nsfw and isinstance(self.llm, LLMClient)) else {}
         img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw_s)
@@ -2827,7 +2942,7 @@ class ArtPipeline:
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, prompt, vis_model, allow_nsfw,
                 raw_request=raw_request, checklist=list(plan.get("checklist") or []),
-                ref_images=ref_images, ref_labels=ref_labels,
+                ref_images=ref_images, ref_labels=ref_labels, edit_mode=edit_mode,
             )
             if not ok and hint:
                 try:

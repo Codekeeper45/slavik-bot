@@ -77,9 +77,12 @@ def sniff_media_kind(raw: bytes, mime_hint: str = "") -> tuple[str, str]:
     if raw[:4] in (b"II*\x00", b"MM\x00*"):
         return "image", "image/tiff"
     # MP4 / MOV (ftyp box), WebM / Matroska (EBML header), AVI, FLV
-    if (len(raw) >= 8 and raw[4:8] == b"ftyp") or raw[:4] == b"\x1a\x45\xdf\xa3":
-        m = "video/webm" if raw[:4] == b"\x1a\x45\xdf\xa3" else "video/mp4"
-        return "video", m
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        brand = raw[8:12].lower()
+        return "video", ("video/quicktime" if brand.startswith(b"qt") else "video/mp4")
+    if raw[:4] == b"\x1a\x45\xdf\xa3":
+        head_l = raw[:64].lower()
+        return "video", ("video/x-matroska" if b"matroska" in head_l else "video/webm")
     if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"AVI ":
         return "video", "video/x-msvideo"
     if raw[:3] == b"FLV":

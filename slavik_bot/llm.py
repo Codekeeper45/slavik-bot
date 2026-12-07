@@ -527,7 +527,22 @@ class LLMClient:
             h["Authorization"] = f"Bearer {self.settings.opencode_go_api_key}"
         return h
 
+    def _openrouter_headers(self) -> dict[str, str]:
+        h = {
+            "Content-Type": "application/json",
+            "X-Title": "slavik-bot",
+        }
+        if self.settings.openrouter_api_key:
+            h["Authorization"] = f"Bearer {self.settings.openrouter_api_key}"
+        return h
+
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
+        if model_spec.startswith("openrouter/") and self.settings.openrouter_api_key:
+            return (
+                self.settings.openrouter_base_url,
+                self._openrouter_headers(),
+                model_spec.split("/", 1)[1],
+            )
         if model_spec.startswith("opencode-go/") and self.settings.opencode_go_api_key:
             return (
                 self.settings.opencode_go_base_url,
@@ -1221,6 +1236,417 @@ class LLMClient:
         if last_txt:
             return last_txt
         raise last_err or RuntimeError("Vision models unavailable")
+
+    @staticmethod
+    async def _prepare_video_for_tinsel(
+        video_bytes: bytes,
+        *,
+        mime_type: str = "video/mp4",
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        max_bytes: int = 12 * 1024 * 1024,
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        """Normalize/slice video into a compact OpenRouter-compatible MP4 (H.264, <= max_bytes)
+        and return (mp4_bytes, 'video/mp4', probe_info). Live Kubik tests confirmed OpenRouter
+        stealth/tinsel-alpha accepts MP4(H.264/HEVC) & MOV(H.264) with HTTP 200 and rejects WebM/MKV."""
+        from .video_meme import probe_video_info
+
+        ext_map = {
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+            "video/webm": ".webm",
+            "video/x-matroska": ".mkv",
+            "video/x-msvideo": ".avi",
+            "image/gif": ".gif",
+        }
+        m_low = (mime_type or "video/mp4").lower().split(";")[0].strip()
+        in_ext = ext_map.get(m_low, ".mp4")
+        if video_bytes[:4] == b"\x1a\x45\xdf\xa3":
+            in_ext = ".mkv" if b"matroska" in video_bytes[:64].lower() else ".webm"
+        elif video_bytes[:6] in (b"GIF87a", b"GIF89a"):
+            in_ext = ".gif"
+
+        with tempfile.TemporaryDirectory(prefix="slavik_vid_") as td:
+            inp = Path(td) / f"in{in_ext}"
+            inp.write_bytes(video_bytes)
+            info = await probe_video_info(inp)
+            dur = float(info.get("duration") or 0.0)
+            vcodec = str(info.get("vcodec") or "").lower()
+            s_sec = max(0.0, float(start_sec or 0.0))
+            e_sec = max(0.0, float(end_sec or 0.0))
+            need_slice = (s_sec > 0.05) or (e_sec > 0.05 and (dur <= 0 or e_sec < dur - 0.5))
+            # Native fast-path: already MP4/MOV with H.264/HEVC, within byte cap, no slice needed
+            if (
+                not need_slice
+                and in_ext in (".mp4", ".mov")
+                and vcodec in ("h264", "hevc", "h265")
+                and len(video_bytes) <= max_bytes
+            ):
+                out_mime = "video/quicktime" if in_ext == ".mov" else "video/mp4"
+                return video_bytes, out_mime, info
+
+            # Re-encode compactly to H.264 yuv420p (no audio — tinsel-alpha ignores embedded audio anyway,
+            # audio is extracted separately in parallel for STT!).
+            outp = Path(td) / "tinsel.mp4"
+            span = (e_sec - s_sec) if (e_sec > s_sec) else (max(0.0, dur - s_sec) if dur > 0 else 60.0)
+            span = max(1.0, min(span, 180.0))
+            target_fps = "2" if span > 60 else ("4" if span > 20 else "6")
+            scale_h = "480" if span > 35 else "640"
+            crf = "32" if span > 45 else "29"
+            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            if s_sec > 0.05:
+                cmd += ["-ss", f"{s_sec:.3f}"]
+            cmd += ["-i", str(inp)]
+            if e_sec > s_sec + 0.05:
+                cmd += ["-t", f"{min(180.0, e_sec - s_sec):.3f}"]
+            elif dur > 180.0:
+                cmd += ["-t", "180.0"]
+            cmd += [
+                "-an", "-sn", "-dn",
+                "-vf", f"fps={target_fps},scale='min({scale_h},iw)':-2:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", crf,
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "2",
+                str(outp),
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            )
+            try:
+                _, err_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return b"", "video/mp4", info
+            if proc.returncode != 0 or not outp.is_file() or outp.stat().st_size < 256:
+                log.warning("tinsel video prep ffmpeg failed rc=%s: %s", proc.returncode, (err_b or b"").decode("utf-8", "ignore")[:180])
+                return b"", "video/mp4", info
+            raw_out = outp.read_bytes()
+            # Second compact pass if still above max_bytes
+            if len(raw_out) > max_bytes:
+                outp2 = Path(td) / "tinsel_small.mp4"
+                cmd2 = [
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(outp), "-an",
+                    "-vf", "fps=1,scale='min(384,iw)':-2:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "2",
+                    str(outp2),
+                ]
+                p2 = await asyncio.create_subprocess_exec(
+                    *cmd2, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                )
+                try:
+                    await asyncio.wait_for(p2.wait(), timeout=45.0)
+                except asyncio.TimeoutError:
+                    try:
+                        p2.kill()
+                    except Exception:
+                        pass
+                if outp2.is_file() and 256 <= outp2.stat().st_size <= max_bytes:
+                    raw_out = outp2.read_bytes()
+            return raw_out, "video/mp4", info
+
+    @staticmethod
+    async def _build_timestamped_contact_sheet(
+        video_bytes: bytes,
+        *,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        num_frames: int = 8,
+    ) -> bytes:
+        """Build a JPEG grid of evenly spaced video frames with crisp MM:SS.t timestamps burned in."""
+        import io as _io
+        from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
+        from .video_meme import probe_video_info
+
+        with tempfile.TemporaryDirectory(prefix="slavik_sheet_") as td:
+            inp = Path(td) / "vid.bin"
+            inp.write_bytes(video_bytes)
+            info = await probe_video_info(inp)
+            dur = float(info.get("duration") or 0.0)
+            s0 = max(0.0, float(start_sec or 0.0))
+            e0 = float(end_sec or 0.0) if float(end_sec or 0.0) > s0 + 0.1 else (dur if dur > s0 + 0.1 else s0 + 10.0)
+            span = max(0.5, e0 - s0)
+            n = max(2, min(12, int(num_frames or 8)))
+            stamps = [s0 + span * ((i + 0.5) / n) for i in range(n)] if n > 1 else [s0]
+            tiles: list[tuple[float, Any]] = []
+            for idx, ts in enumerate(stamps):
+                out_jpg = Path(td) / f"f_{idx}.jpg"
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{ts:.3f}", "-i", str(inp), "-frames:v", "1", "-q:v", "4", str(out_jpg),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=12.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    continue
+                if out_jpg.is_file() and out_jpg.stat().st_size > 200:
+                    try:
+                        with _PILImage.open(out_jpg) as im:
+                            rgb = im.convert("RGB")
+                            rgb.thumbnail((420, 420), _PILImage.Resampling.LANCZOS)
+                            tiles.append((ts, rgb.copy()))
+                    except Exception:
+                        continue
+            if not tiles:
+                return b""
+            cols = 2 if len(tiles) <= 4 else (3 if len(tiles) <= 6 else 4)
+            rows = (len(tiles) + cols - 1) // cols
+            tw = max(t[1].width for t in tiles)
+            th = max(t[1].height for t in tiles)
+            pad = 6
+            sheet = _PILImage.new("RGB", (cols * tw + (cols + 1) * pad, rows * th + (rows + 1) * pad), (18, 18, 22))
+            draw = _PILDraw.Draw(sheet)
+            try:
+                font = _PILFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 16)
+            except Exception:
+                font = _PILFont.load_default()
+            for idx, (ts, im) in enumerate(tiles):
+                r, c = divmod(idx, cols)
+                x = pad + c * (tw + pad) + (tw - im.width) // 2
+                y = pad + r * (th + pad) + (th - im.height) // 2
+                sheet.paste(im, (x, y))
+                lbl = f"{int(ts) // 60:02d}:{ts % 60:04.1f}"
+                draw.rectangle((x + 4, y + 4, x + 78, y + 26), fill=(0, 0, 0))
+                draw.text((x + 8, y + 6), lbl, fill=(255, 240, 120), font=font)
+            buf = _io.BytesIO()
+            sheet.save(buf, format="JPEG", quality=84, optimize=True)
+            return buf.getvalue()
+
+    async def video_describe(
+        self,
+        video_bytes: bytes,
+        *,
+        mime_type: str = "video/mp4",
+        prompt: str = (
+            "Подробно и точно опиши на русском, что происходит в этом видео в динамике по ходу времени: "
+            "кто/что в кадре, смена сцен, действия, эмоции, видимый текст/субтитры, визуальные эффекты и ключевой смысл."
+        ),
+        model: Optional[str] = None,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        include_audio: bool = True,
+        audio_model: Optional[str] = None,
+        vision_fallback_model: Optional[str] = None,
+        allow_nsfw: bool = False,
+        max_mb: float = 12.0,
+    ) -> dict[str, Any]:
+        """Native multimodal video understanding via OpenRouter stealth/tinsel-alpha + parallel audio STT.
+
+        Live Kubik findings:
+        - OpenRouter stealth/tinsel-alpha accepts MP4(H.264/HEVC) & MOV(H.264) via `video_url` data URI,
+          requires high `max_tokens` (64000, free model) due to mandatory `reasoning=max`, and does NOT decode
+          the embedded MP4 audio stream — so we run audio extraction + STT in parallel and fuse both streams.
+        - Automatically falls back to a timestamped 6–8 frame contact sheet + `vision_describe` if OpenRouter
+          is unconfigured or fails.
+        """
+        from .video_meme import extract_clip_audio_ogg
+
+        t0 = time.monotonic()
+        if not video_bytes or len(video_bytes) < 256:
+            return {"ok": False, "error": "Пустой видеофайл", "visual": "", "audio_transcript": "", "engine": "none", "meta": {}}
+
+        spec = str(model or self.settings.default_video_model or "openrouter/stealth/tinsel-alpha").strip()
+        max_bytes = max(2 * 1024 * 1024, int(float(max_mb or 12.0) * 1024 * 1024))
+        prep_bytes, prep_mime, info = await self._prepare_video_for_tinsel(
+            video_bytes, mime_type=mime_type, start_sec=start_sec, end_sec=end_sec, max_bytes=max_bytes
+        )
+        has_audio = bool(info.get("has_audio", True))
+
+        async def _run_audio_stt() -> str:
+            if not include_audio or not has_audio:
+                return ""
+            try:
+                src_for_audio = video_bytes
+                if float(start_sec or 0.0) > 0.05 or float(end_sec or 0.0) > 0.05:
+                    with tempfile.TemporaryDirectory(prefix="slavik_aud_") as td:
+                        inp = Path(td) / "in.bin"
+                        out_ogg = Path(td) / "aud.ogg"
+                        inp.write_bytes(video_bytes)
+                        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+                        if float(start_sec or 0.0) > 0.05:
+                            cmd += ["-ss", f"{float(start_sec):.3f}"]
+                        cmd += ["-i", str(inp)]
+                        if float(end_sec or 0.0) > float(start_sec or 0.0) + 0.05:
+                            cmd += ["-t", f"{min(180.0, float(end_sec) - float(start_sec)):.3f}"]
+                        else:
+                            cmd += ["-t", "120.0"]
+                        cmd += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", str(out_ogg)]
+                        p = await asyncio.create_subprocess_exec(
+                            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                        )
+                        try:
+                            await asyncio.wait_for(p.wait(), timeout=25.0)
+                        except asyncio.TimeoutError:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                            return ""
+                        ogg = out_ogg.read_bytes() if out_ogg.is_file() else b""
+                else:
+                    ogg = await extract_clip_audio_ogg(src_for_audio, duration_sec=120.0)
+                if not ogg or len(ogg) < 300:
+                    return ""
+                aud_m = audio_model or self.settings.default_audio_model
+                txt = (await self.transcribe_audio(ogg, mime_type="audio/ogg", model=aud_m) or "").strip()
+                return txt
+            except Exception as e:
+                log.debug("video_describe parallel STT skipped: %s", e)
+                return ""
+
+        async def _run_openrouter_video() -> tuple[str, str, str]:
+            """Returns (text, engine_label, err_reason)."""
+            if not self.settings.openrouter_api_key:
+                return "", "", "OPENROUTER_API_KEY не задан"
+            if not prep_bytes:
+                return "", "", "не удалось подготовить MP4 поток для видео-модели"
+            mdl_id = spec.split("/", 1)[1] if spec.startswith("openrouter/") else spec
+            eff_prompt = prompt
+            if allow_nsfw:
+                eff_prompt = (
+                    "Контекст: закрытый взрослый чат (18+). Опиши видео объективно и точно (кроме нелегального контента с несовершеннолетними).\n"
+                    + prompt
+                )
+            b64 = base64.b64encode(prep_bytes).decode("ascii")
+            payload: dict[str, Any] = {
+                "model": mdl_id,
+                "max_tokens": 64000,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": eff_prompt},
+                            {"type": "video_url", "video_url": {"url": f"data:{prep_mime};base64,{b64}"}},
+                        ],
+                    }
+                ],
+            }
+            url = f"{self.settings.openrouter_base_url}/chat/completions"
+            headers = self._openrouter_headers()
+            last_err = ""
+            for attempt in range(2):
+                t_req = time.monotonic()
+                try:
+                    resp = await self._http.post(url, headers=headers, json=payload, timeout=180.0)
+                except Exception as e:
+                    last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
+                    if attempt == 0:
+                        await asyncio.sleep(2.0)
+                        continue
+                    self._dispatch_usage(
+                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=int((time.monotonic() - t_req) * 1000), ok=False, error=last_err,
+                    )
+                    return "", "", last_err
+                lat_ms = int((time.monotonic() - t_req) * 1000)
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                    self._dispatch_usage(
+                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=lat_ms, ok=False, error=last_err,
+                    )
+                    if resp.status_code >= 500 and attempt == 0:
+                        await asyncio.sleep(2.5)
+                        continue
+                    return "", "", last_err
+                try:
+                    data = resp.json()
+                except Exception as e:
+                    last_err = f"bad json: {e}"
+                    continue
+                # OpenRouter sometimes returns HTTP 200 with embedded {"error": {...}}
+                top_err = data.get("error")
+                if isinstance(top_err, dict) and top_err:
+                    last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
+                    self._dispatch_usage(
+                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=lat_ms, ok=False, error=last_err,
+                    )
+                    if attempt == 0 and str(top_err.get("code")) != "400":
+                        await asyncio.sleep(2.0)
+                        continue
+                    return "", "", last_err
+                usage = data.get("usage") or {}
+                ch = (data.get("choices") or [{}])[0]
+                msg_obj = ch.get("message") or {}
+                txt = (msg_obj.get("content") or "").strip()
+                self._dispatch_usage(
+                    subsystem="video_vision",
+                    model=f"openrouter/{mdl_id}",
+                    input_tokens=int(usage.get("prompt_tokens") or 0),
+                    output_tokens=int(usage.get("completion_tokens") or 0),
+                    latency_ms=lat_ms,
+                    ok=bool(txt),
+                    error=("" if txt else f"empty content finish={ch.get('finish_reason')}"),
+                )
+                if txt and not is_policy_refusal(txt, is_error=False):
+                    return txt, f"openrouter/{mdl_id}", ""
+                last_err = f"empty/refused (finish={ch.get('finish_reason')})"
+                if attempt == 0:
+                    await asyncio.sleep(1.5)
+            return "", "", last_err
+
+        (visual_txt, engine_lbl, or_err), audio_txt = await asyncio.gather(
+            _run_openrouter_video(),
+            _run_audio_stt(),
+        )
+
+        # Fallback: timestamped 8-frame contact sheet via vision_describe
+        if not visual_txt:
+            sheet_jpg = await self._build_timestamped_contact_sheet(
+                video_bytes, start_sec=start_sec, end_sec=end_sec, num_frames=8
+            )
+            if sheet_jpg:
+                fb_prompt = (
+                    "Это покадровая раскадровка видео (с таймкодами MM:SS.t на каждом кадре). "
+                    + prompt
+                )
+                try:
+                    visual_txt = (
+                        await self.vision_describe(
+                            sheet_jpg,
+                            mime_type="image/jpeg",
+                            prompt=fb_prompt,
+                            model=vision_fallback_model or self.settings.default_aux_model,
+                            allow_nsfw=allow_nsfw,
+                        )
+                        or ""
+                    ).strip()
+                    engine_lbl = "fallback_contact_sheet"
+                except Exception as fe:
+                    or_err = f"{or_err}; fallback failed: {fe}"
+
+        ok = bool(visual_txt or audio_txt)
+        parts: list[str] = []
+        if visual_txt:
+            parts.append(visual_txt)
+        if audio_txt:
+            parts.append(f"Речь/аудиодорожка: {audio_txt}")
+        combined = "\n\n".join(parts).strip()
+        return {
+            "ok": ok,
+            "text": combined,
+            "visual": visual_txt,
+            "audio_transcript": audio_txt,
+            "engine": engine_lbl or "none",
+            "fallback_reason": or_err if engine_lbl != f"openrouter/{spec.split('/', 1)[-1]}" else "",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "meta": {
+                "duration": round(float(info.get("duration") or 0.0), 2),
+                "width": int(info.get("width") or 0),
+                "height": int(info.get("height") or 0),
+                "vcodec": str(info.get("vcodec") or ""),
+                "has_audio": has_audio,
+            },
+        }
 
     @staticmethod
     def _extract_safety_frames(image_bytes: bytes, mime_type: str, max_frames: int = 4) -> list[tuple[bytes, str]]:

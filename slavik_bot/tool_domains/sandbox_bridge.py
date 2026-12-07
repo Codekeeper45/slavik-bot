@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+import tempfile
+
 from ._shared import *  # noqa: F401,F403
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 from ..media_gate import sniff_media_kind
 from ..netguard import assert_public_url
 from ..stream_moments import MAX_DURATION_SEC, NON_OWNER_MAX_DURATION_SEC
+from ..video_studio import (
+    AUDIO_EXTS,
+    VIDEO_EXTS,
+    download_external_media,
+    find_youtube_timecode_windows,
+    preflight_verify_media,
+    prepare_telegram_video,
+)
 
 
 class SandboxBridgeMixin:
@@ -169,7 +180,7 @@ class SandboxBridgeMixin:
             )
             return (res.get("content") or "").strip()
 
-        if method == "generate_image":
+        if method in ("generate_image", "generate_art_to_file"):
             if not c.chat.get("allow_art", 1):
                 raise RuntimeError("Генерация картинок выключена в этом чате")
             prompt = str(args.get("prompt") or "").strip()
@@ -197,6 +208,9 @@ class SandboxBridgeMixin:
                     tmp.write_bytes(data)
                     tmp_refs.append(tmp)
                     ref_paths.append(tmp)
+            ref_msg_ids = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
+            ref_media_ids = [int(x) for x in (args.get("ref_media_ids") or []) if str(x).isdigit()][:6]
+            ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
             try:
                 img_bytes, mime = await c.art.generate_sync(
                     client=c.client,
@@ -205,6 +219,11 @@ class SandboxBridgeMixin:
                     user_name=c.sender_name,
                     raw_request=prompt,
                     extra_ref_paths=ref_paths,
+                    ref_msg_ids=ref_msg_ids,
+                    ref_media_ids=ref_media_ids,
+                    ref_urls=ref_urls,
+                    ref_notes=str(args.get("ref_notes") or ""),
+                    edit_mode=bool(args.get("edit_mode", False)),
                     use_prompt_master=bool(args.get("use_prompt_master", True)),
                 )
             finally:
@@ -214,7 +233,181 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
+            if method == "generate_art_to_file":
+                return {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
             return f"/workspace/{dest.name}"
+
+        if method == "tts_to_file":
+            if not c.chat.get("allow_voice", 1):
+                raise RuntimeError("Озвучка отключена в этом чате")
+            txt = str(args.get("text") or "").strip()
+            if not txt:
+                raise ValueError("Пустой текст для tts_to_file")
+            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id
+            from ..gemini_tts import is_gemini_voice, resolve_gemini_voice
+            from ..video_meme import probe_video_info
+
+            explicit_v = str(args.get("voice_id") or "").strip()
+            chat_v = str(c.chat.get("voice_override") or "").split("|", 1)[0].strip()
+            p_voice = str((c.persona or {}).get("voice_id") or "").strip()
+            global_prov = (await c.db.get_setting("tts_provider", c.settings.default_tts_provider) or "fish").strip().lower()
+            global_voice = (await c.db.get_setting("tts_voice", c.settings.default_tts_voice) or DEFAULT_FISH_VOICE_ID).strip()
+            raw_v = explicit_v or chat_v or p_voice or global_voice
+            fish_ok = bool(c.fish and getattr(c.fish, "available", False))
+            if is_fish_voice_id(raw_v) and fish_ok:
+                prov, voice = "fish", raw_v
+            elif is_gemini_voice(raw_v) and c.llm.gemini_tts.available:
+                prov, voice = "gemini", resolve_gemini_voice(raw_v, default="Puck")["name"]
+            elif fish_ok and (global_prov == "fish" or explicit_v):
+                prov = "fish"
+                if explicit_v and not is_fish_voice_id(explicit_v):
+                    hits = await c.fish.search(query=explicit_v, language="ru", limit=3)
+                    voice = hits[0]["voice_id"] if hits else (global_voice if is_fish_voice_id(global_voice) else DEFAULT_FISH_VOICE_ID)
+                else:
+                    voice = global_voice if is_fish_voice_id(global_voice) else DEFAULT_FISH_VOICE_ID
+            elif c.llm.gemini_tts.available:
+                prov, voice = "gemini", resolve_gemini_voice(raw_v, default="Puck")["name"]
+            else:
+                prov, voice = global_prov or "edge", raw_v or DEFAULT_FISH_VOICE_ID
+            tts_meta: dict[str, str] = {}
+            ogg = await c.llm.synthesize_voice_ogg(
+                txt,
+                provider=prov,
+                voice=voice,
+                style=str(args.get("style") or ""),
+                scene=str(args.get("scene") or ""),
+                pace=str(args.get("pace") or ""),
+                accent=str(args.get("accent") or ""),
+                meta_out=tts_meta,
+            )
+            fname = _safe_fname(args.get("filename"), f"vo_{uuid.uuid4().hex[:8]}.ogg")
+            if not Path(fname).suffix:
+                fname += ".ogg"
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            safe_write_workspace(dest, ogg, root=self._ws_root())
+            info_a = await probe_video_info(dest)
+            return {
+                "ok": True,
+                "path": f"/workspace/{dest.name}",
+                "duration": round(float(info_a.get("duration") or 0.0), 2),
+                "size_bytes": len(ogg),
+                "provider": tts_meta.get("provider") or prov,
+                "voice": tts_meta.get("voice") or voice,
+            }
+
+        if method == "download_media":
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            src = args.get("source")
+            if src is None or str(src).strip() == "":
+                raise ValueError("Укажи source (URL YouTube/TikTok/X/Instagram, #msg_id или vault:ID)")
+            s0 = max(0.0, float(args.get("start_sec") or 0.0))
+            e0 = max(0.0, float(args.get("end_sec") or 0.0))
+            max_h = int(args.get("max_height") or 720)
+            aud_only = bool(args.get("audio_only", False))
+            if hasattr(c.sandbox, "run_media_lifecycle_sweep"):
+                try:
+                    await c.sandbox.run_media_lifecycle_sweep()
+                except Exception:
+                    pass
+            src_s = str(src).strip()
+            # 1) Chat message ID or vault:ID
+            if isinstance(src, int) or src_s.lstrip("#").isdigit() or src_s.lower().startswith("vault:"):
+                from ..video_meme import probe_video_info
+                from ..video_studio import _ffmpeg_slice_file
+                if src_s.lower().startswith("vault:"):
+                    vid_i = int(src_s.split(":", 1)[1].strip())
+                    item = await self._get_visible_media(vid_i)
+                    if not item or not Path(str(item.get("file_path") or "")).is_file():
+                        return {"ok": False, "error": f"Медиа vault:{vid_i} не найдено"}
+                    src_fp = Path(str(item["file_path"]))
+                    raw_b = await asyncio.to_thread(src_fp.read_bytes)
+                    ext = src_fp.suffix.lower() or ".bin"
+                    plat_s = "vault"
+                    title_s = str(item.get("title") or src_fp.name)
+                else:
+                    mid = int(src_s.lstrip("#"))
+                    msg = await c.client.get_messages(c.chat_id, ids=mid)
+                    if not msg or not msg.media:
+                        return {"ok": False, "error": f"В сообщении #{mid} нет медиа"}
+                    _, ext_m, _ = await self._detect_media_meta(msg)
+                    ext = f".{_safe_fname(ext_m, 'mp4')[:8].lstrip('.')}"
+                    raw_b = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
+                    plat_s = "telegram_chat"
+                    title_s = f"msg_{mid}"
+                if s0 > 0.05 or e0 > 0.05 or aud_only:
+                    with tempfile.TemporaryDirectory(prefix="slavik_chcut_") as td:
+                        in_p = Path(td) / f"in{ext}"
+                        out_ext = ".ogg" if aud_only else (ext if ext in VIDEO_EXTS else ".mp4")
+                        out_p = Path(td) / f"out{out_ext}"
+                        in_p.write_bytes(raw_b)
+                        if await _ffmpeg_slice_file(in_p, out_p, start_sec=s0, end_sec=e0, audio_only=aud_only):
+                            raw_b = out_p.read_bytes()
+                            ext = out_ext
+                fname = _safe_fname(args.get("filename"), f"dl_{uuid.uuid4().hex[:8]}{ext}")
+                if not Path(fname).suffix:
+                    fname += ext
+                dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+                safe_write_workspace(dest, raw_b, root=self._ws_root())
+                info_m = await probe_video_info(dest)
+                return {
+                    "ok": True, "path": f"/workspace/{dest.name}", "platform": plat_s, "title": title_s,
+                    "duration": round(float(info_m.get("duration") or 0.0), 2),
+                    "width": int(info_m.get("width") or 0), "height": int(info_m.get("height") or 0),
+                    "has_audio": bool(info_m.get("has_audio", False)), "size_bytes": len(raw_b),
+                }
+            # 2) External URL (YouTube / TikTok / X / Instagram / Reddit / direct media)
+            dl = await download_external_media(
+                src_s, cache_dir=c.settings.cache_dir, start_sec=s0, end_sec=e0, max_height=max_h, audio_only=aud_only
+            )
+            if not dl.get("ok") or not dl.get("path"):
+                return dl
+            cached_fp = Path(dl["path"])
+            ext = cached_fp.suffix.lower() or (".ogg" if aud_only else ".mkv")
+            fname = _safe_fname(args.get("filename"), f"{dl.get('platform', 'media')}_{uuid.uuid4().hex[:8]}{ext}")
+            if not Path(fname).suffix:
+                fname += ext
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            data_b = await asyncio.to_thread(cached_fp.read_bytes)
+            safe_write_workspace(dest, data_b, root=self._ws_root())
+            return {
+                "ok": True,
+                "path": f"/workspace/{dest.name}",
+                "cached": bool(dl.get("cached", False)),
+                "platform": dl.get("platform", "web"),
+                "title": dl.get("title", ""),
+                "duration": dl.get("duration", 0.0),
+                "width": dl.get("width", 0),
+                "height": dl.get("height", 0),
+                "vcodec": dl.get("vcodec", ""),
+                "has_audio": dl.get("has_audio", False),
+                "size_bytes": len(data_b),
+                "backend": dl.get("backend", ""),
+            }
+
+        if method == "inspect_video":
+            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            return await self._do_inspect_video(
+                message_id=int(args.get("message_id") or 0),
+                url=str(args.get("url") or "").strip(),
+                file_path=str(args.get("file_path") or "").strip(),
+                media_id=int(args.get("media_id") or 0),
+                start_sec=float(args.get("start_sec") or 0.0),
+                end_sec=float(args.get("end_sec") or 0.0),
+                question=str(args.get("question") or ""),
+            )
+
+        if method == "youtube_find_windows":
+            self._consume_rpc_budget("web", non_owner_max=6, owner_max=15)
+            return await find_youtube_timecode_windows(
+                str(args.get("url") or ""),
+                str(args.get("query") or ""),
+                window_sec=float(args.get("window_sec") or 30.0),
+                max_hits=int(args.get("max_hits") or 5),
+            )
+
+        if method == "toster_archive_query":
+            from .toster_archive import exec_toster_archive
+            return await exec_toster_archive(c, args)
 
         if method == "download_chat_media":
             mid = int(args.get("msg_id") or 0)
@@ -239,6 +432,121 @@ class SandboxBridgeMixin:
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
             return f"/workspace/{dest.name}"
+
+        if method == "send_video" or (
+            method == "send_file"
+            and not bool(args.get("voice_note", False))
+            and not bool(args.get("as_document", False))
+            and not bool(args.get("as_gif", False))
+            and (
+                Path(str(args.get("path") or "")).suffix.lower() in VIDEO_EXTS
+                or bool(args.get("as_circle", False))
+            )
+        ):
+            fp, raw_v = self._read_ws_file(str(args.get("path") or ""))
+            cap = str(args.get("caption") or "").strip()[:1000] or None
+            as_circle = bool(args.get("as_circle", False))
+            as_gif = bool(args.get("as_gif", False))
+            as_doc = bool(args.get("as_document", False))
+            codec_s = str(args.get("codec") or "h264").strip().lower()
+            spoiler_b = bool(args.get("spoiler", False))
+            custom_fn = str(args.get("filename") or "").strip()
+
+            # Non-MP4 containers explicitly sent via send_file without circle/gif default to document unless method=='send_video'
+            if method == "send_file" and not as_circle and not as_gif and fp.suffix.lower() in (".mkv", ".webm", ".avi"):
+                as_doc = True
+
+            # Stage private host copy (protects against symlink TOCTOU)
+            with tempfile.TemporaryDirectory(prefix="slavik_sv_") as td:
+                priv_fp = Path(td) / _safe_fname(fp.name, "video.mp4")
+                priv_fp.write_bytes(raw_v)
+                qa = await preflight_verify_media(priv_fp)
+                if not qa.get("ok") and not bool(args.get("skip_preflight", False)):
+                    # Warn only on hard-broken videos (zero duration / missing stream)
+                    if not (qa.get("info") or {}).get("vcodec") and fp.suffix.lower() in VIDEO_EXTS:
+                        return {"ok": False, "preflight_failed": True, "warnings": qa.get("warnings"), "error": "; ".join(qa.get("warnings") or ["Битый видеофайл"])}
+                prep = await prepare_telegram_video(
+                    priv_fp,
+                    as_circle=as_circle,
+                    as_gif=as_gif,
+                    as_document=as_doc,
+                    codec=codec_s,
+                    filename=custom_fn or fp.name,
+                )
+            if not prep.get("ok"):
+                return {"ok": False, "error": prep.get("error") or "Не удалось подготовить видео"}
+
+            data_out: bytes = prep["data"]
+            out_fname = _safe_fname(prep.get("filename") or fp.name, "video.mp4")
+            f_sha = hashlib.sha256(data_out).hexdigest()
+            if f_sha in c.sent_file_hashes_in_turn:
+                return {
+                    "ok": False,
+                    "already_sent": True,
+                    "error": f"Видео '{out_fname}' с таким же содержимым УЖЕ отправлено в этом ходе! НЕ дублируй отправку.",
+                }
+            # Mandatory fail-closed MediaEgressGate across multi-frame sampling
+            if not c.chat.get("allow_nsfw", 0):
+                await self._assert_media_safe(data_out, label=f"repl_video:{out_fname}")
+
+            is_doc_upload = bool(as_doc and not prep.get("is_video_sticker"))
+            if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
+                return {
+                    "ok": False,
+                    "docs_forbidden": True,
+                    "error": "В этом чате запрещена отправка документов (ChatSendDocsForbidden) — отправь видео инлайн через send_video(..., as_document=False).",
+                }
+            self._check_media_send_budget()
+            bio = io.BytesIO(data_out)
+            bio.name = out_fname
+            dur_i = int(prep.get("duration") or 1)
+            w_i = int(prep.get("width") or 640)
+            h_i = int(prep.get("height") or 360)
+            thumb_b = prep.get("thumb") or None
+
+            _send_kw: dict[str, Any] = {
+                "caption": (None if as_circle else cap),
+                "reply_to": c.msg_id,
+                "action": ("record-round" if as_circle else ("document" if is_doc_upload else "video")),
+                "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
+                "thread_id": c.thread_id,
+                "thumb": thumb_b,
+                "spoiler": spoiler_b,
+            }
+            if as_circle:
+                _send_kw["video_note"] = True
+                _send_kw["supports_streaming"] = True
+                _send_kw["attributes"] = [DocumentAttributeVideo(duration=dur_i, w=w_i, h=h_i, round_message=True, supports_streaming=True)]
+            elif as_gif:
+                _send_kw["nosound_video"] = False
+                _send_kw["supports_streaming"] = True
+                _send_kw["attributes"] = [DocumentAttributeAnimated()]
+            elif is_doc_upload:
+                _send_kw["force_document"] = True
+            elif not prep.get("is_video_sticker"):
+                _send_kw["supports_streaming"] = True
+                _send_kw["attributes"] = [DocumentAttributeVideo(duration=dur_i, w=w_i, h=h_i, supports_streaming=True)]
+
+            sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+            self._record_media_send()
+            c.sent_file_hashes_in_turn.add(f_sha)
+            c.sent_media_in_turn = True
+            c.replied_in_turn = True
+            c.replied_to_trigger_in_turn = True
+            mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
+            saved_desc = f"Видео из python_repl ({out_fname}, {dur_i}с, {w_i}x{h_i})"
+            await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+            return {
+                "ok": True,
+                "sent_msg_id": sent_id,
+                "filename": out_fname,
+                "kind": mtype,
+                "duration": dur_i,
+                "width": w_i,
+                "height": h_i,
+                "reencoded": bool(prep.get("reencoded", False)),
+                "preflight_warnings": qa.get("warnings") or [],
+            }
 
         if method in ("send_photo", "send_file"):
             fp, data = self._read_ws_file(str(args.get("path") or ""))
@@ -309,6 +617,22 @@ class SandboxBridgeMixin:
                     _send_kw["nosound_video"] = False
                     _send_kw["supports_streaming"] = True
                     _send_kw["attributes"] = [DocumentAttributeAnimated()]
+                elif not is_voice and fp.suffix.lower() in AUDIO_EXTS:
+                    from ..video_meme import probe_video_info
+                    with tempfile.TemporaryDirectory(prefix="slavik_audp_") as td_a:
+                        tmp_a = Path(td_a) / bio.name
+                        tmp_a.write_bytes(data)
+                        ai = await probe_video_info(tmp_a)
+                    dur_a = max(1, int(round(float(ai.get("duration") or 1.0))))
+                    _send_kw["attributes"] = [
+                        DocumentAttributeAudio(
+                            duration=dur_a,
+                            voice=False,
+                            title=(str(args.get("title") or "").strip()[:120] or fp.stem),
+                            performer=(str(args.get("performer") or "").strip()[:120] or c.settings.bot_name),
+                        )
+                    ]
+                    _send_kw["action"] = "record-audio"
                 sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
             except Exception as send_err:
                 err_sig = f"{type(send_err).__name__}: {send_err}".lower()

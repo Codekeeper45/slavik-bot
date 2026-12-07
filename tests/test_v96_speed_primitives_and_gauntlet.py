@@ -39,8 +39,8 @@ from slavik_bot.tools import ToolContext, ToolExecutor
 # 1. Contract & Schema Fuzzing across all 50 tools
 def test_v96_contract_all_50_schemas_valid_and_no_duplicates():
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 52
-    assert len(set(names)) == 52, "Duplicate tool schema detected"
+    assert len(names) == 53
+    assert len(set(names)) == 53, "Duplicate tool schema detected"
     for schema in TOOL_SCHEMAS:
         fn = schema["function"]
         assert fn["description"].strip()
