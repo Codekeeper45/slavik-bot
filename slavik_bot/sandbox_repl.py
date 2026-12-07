@@ -265,6 +265,11 @@ class SandboxManager:
                 if (self.worker_script.parent / "sandbox_video_helpers.py").is_file()
                 else []
             ),
+            *(
+                ["-v", f"{self.worker_script.parent / 'sandbox_audio_mashup.py'}:/app/sandbox_audio_mashup.py:ro"]
+                if (self.worker_script.parent / "sandbox_audio_mashup.py").is_file()
+                else []
+            ),
             *(["-v", f"{self.worker_script.parent.parent / 'skills'}:/skills:ro"] if (self.worker_script.parent.parent / "skills").is_dir() else []),
             "-w", "/workspace",
             SANDBOX_IMAGE,

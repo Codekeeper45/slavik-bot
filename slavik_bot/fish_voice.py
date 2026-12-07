@@ -14,7 +14,7 @@ FISH_VOICE_ID_RE = re.compile(r"^[a-f0-9]{24,40}$", re.I)
 
 DEFAULT_FISH_VOICE_ID = "6ada82e315e648b6a30a2e2210844cbf"  # Дерзкий Парень (RU)
 
-# Verified live community voice IDs on Fish Audio (s2.1-pro-free)
+# Verified live community voice IDs on Fish Audio (s3-pro-free)
 CURATED_FISH_VOICES: list[dict[str, str]] = [
     {"id": "6ada82e315e648b6a30a2e2210844cbf", "label": "Дерзкий Парень (Славик дефолт · муж. живой)", "gender": "male"},
     {"id": "7312c38557eb4fb384e3874e8e9cea67", "label": "Мужской Профессиональный (аналитик/техлид)", "gender": "male"},
@@ -29,7 +29,73 @@ CURATED_FISH_VOICES: list[dict[str, str]] = [
     {"id": "f7f78502700846d0b26a4188d2ffb0d8", "label": "Шаман (муж. вокал/рок)", "gender": "male"},
 ]
 
-_CURATED_MAP: dict[str, str] = {v["id"]: v["label"] for v in CURATED_FISH_VOICES}
+# Verified live TosterScript Neuroshow / NeuroMafia character voices on Fish Audio (s3-pro-free)
+TOSTERSCRIPT_FISH_VOICES: list[dict[str, Any]] = [
+    {"id": "cf428781dfe648caa57a94f169def3aa", "name": "Тостер", "label": "Тостер / ТостерСкрипт (ведущий шоу)", "gender": "male", "aliases": ("тостер", "тостерскрипт", "toster", "tosterscript", "ведущий")},
+    {"id": "4fb5f2e30afa4cc68190ee197e7cacb7", "name": "Гемини", "label": "Гемини (TosterScript нейрошоу)", "gender": "male", "aliases": ("гемини", "джемини", "gemini")},
+    {"id": "2debab36c7a64d47aa84cfa0b41175fa", "name": "Гемма", "label": "Гемма (TosterScript нейрошоу · жен.)", "gender": "female", "aliases": ("гемма", "джемма", "gemma")},
+    {"id": "f05ab4c6602847099f9e9ac7c0f8f39a", "name": "Клод", "label": "Клод / Клод Опус (TosterScript нейрошоу)", "gender": "male", "aliases": ("клод", "клод опус", "опус", "claude", "opus")},
+    {"id": "50155dc6202c49d3ac24f9bbfcc0d606", "name": "Дипсик", "label": "Дипсик (TosterScript нейрошоу)", "gender": "male", "aliases": ("дипсик", "deepseek")},
+    {"id": "10810b8cb83940b7be9a7d6aadafb757", "name": "Мистраль", "label": "Мистраль (TosterScript нейрошоу)", "gender": "male", "aliases": ("мистраль", "мистрал", "mistral")},
+    {"id": "42414b5c218f47cd8841acc90af06e6c", "name": "ЧатГПТ", "label": "ЧатГПТ (TosterScript нейрошоу)", "gender": "male", "aliases": ("чатгпт", "гпт", "chatgpt", "gpt")},
+    {"id": "00a32183c85b432587633175a128738a", "name": "Грок", "label": "Грок (TosterScript нейрошоу)", "gender": "male", "aliases": ("грок", "grok")},
+    {"id": "b7330a477bb442c49aba0ca76e940baf", "name": "Кодекс", "label": "Кодекс (TosterScript нейрошоу)", "gender": "male", "aliases": ("кодекс", "codex")},
+    {"id": "bdcbe9a1c4f747ccb66e046c49497f0e", "name": "Чат Твича", "label": "Чат Твича (TosterScript нейрошоу)", "gender": "male", "aliases": ("чат твича", "твич", "twitch")},
+    {"id": "cc34269744f14dd5acaf03ba2f243e0f", "name": "ГигаЧат", "label": "ГигаЧат (TosterScript нейрошоу)", "gender": "male", "aliases": ("гигачат", "gigachat")},
+    {"id": "7c87ecb22572428e8c25f6e46d6986a1", "name": "Перплексити", "label": "Перплексити (TosterScript нейрошоу)", "gender": "male", "aliases": ("перплексити", "perplexity")},
+    {"id": "4b7bf896169e4da8b29d8dc7535d10b3", "name": "ЯндексГПТ", "label": "ЯндексГПТ (TosterScript нейрошоу)", "gender": "male", "aliases": ("яндексгпт", "yandexgpt")},
+    {"id": "960866789d0d45d4816ae509262836ab", "name": "Минимакс", "label": "Минимакс (TosterScript нейрошоу)", "gender": "male", "aliases": ("минимакс", "minimax")},
+    {"id": "1b8230d39edb4342a719f0f68742adf7", "name": "Алиса", "label": "Алиса (TosterScript нейрошоу · жен.)", "gender": "female", "aliases": ("алиса", "alice")},
+]
+
+_CURATED_MAP: dict[str, str] = {
+    **{v["id"]: v["label"] for v in CURATED_FISH_VOICES},
+    **{v["id"]: v["label"] for v in TOSTERSCRIPT_FISH_VOICES},
+}
+_CHARACTER_ALIAS_MAP: dict[str, str] = {
+    alias: v["id"]
+    for v in TOSTERSCRIPT_FISH_VOICES
+    for alias in v["aliases"]
+}
+
+
+def resolve_fish_character_voice(name_or_id: str) -> str:
+    """Resolve a TosterScript Neuroshow character name/alias (e.g. 'Гемини', 'Гемма', 'Клод', 'Тостер')
+    to its verified Fish Audio hex voice_id; returns raw Fish hex IDs unchanged or '' if unknown."""
+    raw = (name_or_id or "").strip()
+    if not raw:
+        return ""
+    if FISH_VOICE_ID_RE.fullmatch(raw):
+        return raw
+    norm = re.sub(r"\s+", " ", raw.lower().replace("ё", "е")).strip()
+    if norm in _CHARACTER_ALIAS_MAP:
+        return _CHARACTER_ALIAS_MAP[norm]
+    # Prefix/word containment for phrases like "голос геммы" / "гемини тостер" / "клод опус"
+    for alias, vid in sorted(_CHARACTER_ALIAS_MAP.items(), key=lambda kv: -len(kv[0])):
+        stem = alias[:-1] if len(alias) >= 5 else alias
+        if re.search(rf"(?<![a-zа-яё0-9]){re.escape(stem)}[a-zа-яё0-9]{{0,3}}(?![a-zа-яё0-9])", norm):
+            return vid
+    return ""
+
+
+def search_toster_cast_voices(query: str = "") -> list[dict[str, Any]]:
+    """Return verified TosterScript Neuroshow Fish Audio voices matching `query` (or full cast if empty/fandom)."""
+    q = re.sub(r"\s+", " ", (query or "").lower().replace("ё", "е")).strip()
+    fandom_all = not q or any(k in q for k in ("тостер", "toster", "нейрошоу", "нейромафи", "мафия", "фандом", "все", "каст", "cast"))
+    out: list[dict[str, Any]] = []
+    for v in TOSTERSCRIPT_FISH_VOICES:
+        if fandom_all or any(al in q or q in al for al in v["aliases"]) or q in v["name"].lower() or q in v["label"].lower():
+            out.append({
+                "voice_id": v["id"],
+                "title": v["label"],
+                "character": v["name"],
+                "description": f"Верифицированный голос персонажа нейрошоу ТостерСкрипт ({v['gender']})",
+                "languages": ["ru"],
+                "likes": 999,
+                "uses": 10000,
+                "fandom": "tosterscript",
+            })
+    return out
 
 
 def is_fish_voice_id(voice: str) -> bool:
@@ -42,7 +108,7 @@ def fish_voice_label(voice_id: str) -> str:
 
 
 class FishVoiceCatalog:
-    """Async Fish Audio voice discovery & selection (s2.1-pro-free)."""
+    """Async Fish Audio voice discovery & selection (s3-pro-free)."""
 
     _MAX_CACHE = 256
     _TTL_SEC = 180.0

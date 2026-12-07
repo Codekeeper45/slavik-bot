@@ -76,7 +76,7 @@ def test_1_all_44_tool_schemas_rewritten_and_within_budget():
         assert desc.startswith("КОГДА:"), f"Tool {name} missing clear КОГДА: prefix: {desc[:60]!r}"
 
     # Key behavioral guarantees in tool descriptions
-    assert "s2.1-pro-free" in by_name["send_voice"] and "Fish Audio" in by_name["send_voice"]
+    assert "s3-pro-free" in by_name["send_voice"] and "Fish Audio" in by_name["send_voice"]
     assert "web_search" in by_name["send_voice"]
     assert "Fish Audio" in by_name["voice_settings"]
     assert "НИКОГДА не вызывай перед финальным ответом" in by_name["chat_update"]
@@ -89,7 +89,7 @@ def test_1_all_44_tool_schemas_rewritten_and_within_budget():
 def test_2_prompt_self_awareness_search_first_and_budget():
     assert SLAVIK_DEEP_PROMPT.startswith("Ты — Славик (иногда тебя называют Слава")
     assert "ВСЕГДА ИЩИ, НИКОГДА НЕ ГАДАЙ" in SLAVIK_DEEP_PROMPT
-    assert "Fish Audio (`s2.1-pro-free`" in SLAVIK_DEEP_PROMPT
+    assert "Fish Audio (`s3-pro-free`" in SLAVIK_DEEP_PROMPT
     assert "АНТИ-МОРАЛИЗАТОРСТВО" in SLAVIK_DEEP_PROMPT
     assert "самоуничижение" in SLAVIK_DEEP_PROMPT
     assert "1024МБ RAM" in SLAVIK_DEEP_PROMPT

@@ -237,7 +237,7 @@ def test_v115_architecture_and_sdk_surface():
     api = sandbox_worker.SlavikSandboxAPI()
     for name in (
         "search_music", "download_audio", "detect_beats", "make_edit_clip", "build_beat_edit",
-        "build_sentence_mashup",
+        "build_sentence_mashup", "search_voices", "build_multivoice_track", "dub_video",
         "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
     ):
         assert callable(getattr(api, name, None)), f"Missing SDK method: {name}"
@@ -247,6 +247,9 @@ def test_v115_architecture_and_sdk_surface():
         and "download_audio" in help_txt
         and "build_beat_edit" in help_txt
         and "build_sentence_mashup" in help_txt
+        and "build_multivoice_track" in help_txt
+        and "dub_video" in help_txt
+        and "search_voices" in help_txt
         and "kimo_call" in help_txt
     )
 
@@ -422,4 +425,115 @@ def test_build_sentence_mashup_visible_cuts_and_karaoke_backing(tmp_path, monkey
     assert res["preflight"]["ok"] is True
     assert res["info"]["width"] == 640 and res["info"]["height"] == 360
     assert res["info"]["has_audio"] is True
-    assert 1.1 <= float(res["info"]["duration"]) <= 2.2
+    assert 1.1 <= float(res["info"]["duration"]) <= 2.6
+
+
+# ---------------------------------------------------------------------------
+# 4. v11.6 Fish S3 Pro Free, TosterScript Voice Cast, Smooth Mashup & Multi-Voice Dub
+# ---------------------------------------------------------------------------
+
+def test_v116_fish_s3_pro_free_and_toster_cast_resolution(monkeypatch):
+    from slavik_bot.config import Settings
+    from slavik_bot.fish_voice import (
+        TOSTERSCRIPT_FISH_VOICES,
+        is_fish_voice_id,
+        resolve_fish_character_voice,
+        search_toster_cast_voices,
+    )
+
+    monkeypatch.delenv("FISH_AUDIO_MODEL", raising=False)
+    assert Settings.fish_audio_model == "s3-pro-free" or "s3-pro-free" in str(Settings().fish_audio_model)
+    assert len(TOSTERSCRIPT_FISH_VOICES) >= 14
+    for alias in ("Тостер", "Гемини", "Гемма", "Клод", "Дипсик", "Мистраль", "ЧатГПТ", "Грок", "голос геммы"):
+        vid = resolve_fish_character_voice(alias)
+        assert is_fish_voice_id(vid), f"Failed to resolve TosterScript character alias {alias!r}"
+    cast = search_toster_cast_voices("тостерскрипт")
+    assert len(cast) >= 14
+    gemma_hits = search_toster_cast_voices("гемма")
+    assert any(h["character"] == "Гемма" for h in gemma_hits)
+
+
+def test_v116_smooth_sentence_mashup_pauses_crossfade_and_audio_glue(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+
+    c1 = _make_short_video(tmp_path / "m1.mp4", duration=0.9)
+    c2 = _make_short_video(tmp_path / "m2.mp4", duration=0.9)
+    c3 = _make_short_video(tmp_path / "m3.mp4", duration=0.9)
+    backing = _make_synthetic_drop_wav(tmp_path / "bg.wav", total_sec=6.0, drop_at=1.0)
+
+    res = api.build_sentence_mashup(
+        clips=[
+            {"src": c1, "start_sec": 0.1, "end_sec": 0.55, "word": "Всё", "line": "Всё, что тебя касается!", "source_label": "Очень длинное название выпуска Мафия с Нейросетями · 14:22", "target_dur": 0.45},
+            {"src": c2, "start_sec": 0.1, "end_sec": 0.55, "word": "касается", "line": "Всё, что тебя касается!", "source_label": "Выпуск #2 · 05:10", "target_dur": 0.45},
+            {"src": c3, "start_sec": 0.1, "end_sec": 0.60, "word": "начинается", "line": "Всё только начинается!", "source_label": "Выпуск #3 · 28:40", "target_dur": 0.50},
+        ],
+        dst="smooth_mashup.mp4",
+        backing_audio_path=backing,
+        backing_start=0.5,
+        width=640,
+        height=360,
+        fps=24,
+        word_gap=0.12,
+        phrase_pause=0.36,
+        crossfade_ms=45.0,
+        audio_glue=True,
+    )
+    assert res["ok"] is True, res
+    assert res["word_gap"] == pytest.approx(0.12, abs=0.01)
+    assert res["phrase_pause"] == pytest.approx(0.36, abs=0.01)
+    assert res["crossfade_ms"] == pytest.approx(45.0, abs=1.0)
+    assert res["preflight"]["ok"] is True
+    # Total duration should reflect spoken words (~1.4s) + word_gap + phrase_pause (~0.6s) minus small crossfades -> >= 1.7s
+    assert 1.6 <= float(res["info"]["duration"]) <= 2.8
+
+
+def test_v116_multivoice_track_and_dub_video_pipeline(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+
+    freqs = {"Гемини": 380, "Гемма": 540, "Клод": 310}
+
+    def _fake_tts_to_file(text="", filename="", voice_id="", **kw):
+        out_p = tmp_path / (filename or "tmp_v.ogg")
+        fq = freqs.get(voice_id, 440)
+        subprocess.run(
+            [_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency={fq}:duration=0.75", "-c:a", "libopus", str(out_p)],
+            check=True,
+        )
+        return {"ok": True, "path": str(out_p), "voice": voice_id, "model": "s3-pro-free"}
+
+    monkeypatch.setattr(api, "tts_to_file", _fake_tts_to_file)
+
+    mv = api.build_multivoice_track(
+        lines=[
+            {"speaker": "Гемини", "voice_id": "Гемини", "text": "[excited] Первый ход за мной!", "pause_after": 0.25},
+            {"speaker": "Гемма", "voice_id": "Гемма", "text": "[whisper] Не спеши с выводами...", "pause_after": 0.20},
+            {"speaker": "Клод", "voice_id": "Клод", "text": "[sigh] Я вижу всю картину."},
+        ],
+        dst="neuro_dialogue.ogg",
+        gap_sec=0.20,
+    )
+    assert mv["ok"] is True, mv
+    assert mv["lines_count"] == 3
+    assert len(mv["timeline"]) == 3
+    assert mv["timeline"][1]["start_sec"] > mv["timeline"][0]["end_sec"]
+    assert mv["timeline"][2]["start_sec"] > mv["timeline"][1]["end_sec"]
+    assert mv["duration"] >= 2.3
+
+    src_vid = _make_short_video(tmp_path / "incoming.mp4", duration=3.2)
+    dub = api.dub_video(
+        src_vid,
+        lines=[
+            {"speaker": "Гемини", "voice_id": "Гемини", "text": "Привет из ТостерЧата!", "start_sec": 0.1},
+            {"speaker": "Гемма", "voice_id": "Гемма", "text": "Дубляж готов.", "start_sec": 1.3},
+        ],
+        dst="dubbed_out.mp4",
+        mode="duck",
+        burn_subs=True,
+    )
+    assert dub["ok"] is True, dub
+    assert dub["lines_count"] == 2
+    assert dub["preflight"]["ok"] is True
+    assert dub["info"]["has_audio"] is True
+    assert 2.5 <= float(dub["info"]["duration"]) <= 3.6

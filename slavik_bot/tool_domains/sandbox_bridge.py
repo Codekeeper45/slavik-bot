@@ -462,6 +462,36 @@ class SandboxBridgeMixin:
             from .toster_archive import exec_toster_archive
             return await exec_toster_archive(c, args)
 
+        if method == "search_voices":
+            from ..fish_voice import search_toster_cast_voices
+            from .toster_archive import chat_allowed as _ta_chat_allowed
+
+            q_v = str(args.get("query") or "").strip()
+            lang_v = str(args.get("language") or "ru").strip()
+            lim_v = max(1, min(20, int(args.get("limit") or 8)))
+            toster_chat = _ta_chat_allowed(c.settings, int(c.chat_id))
+            all_cast = search_toster_cast_voices("")
+            cast_hits = search_toster_cast_voices(q_v) if (toster_chat or q_v) else []
+            if not toster_chat and len(cast_hits) == len(all_cast) and not any(
+                k in q_v.lower() for k in ("тостер", "toster", "нейрошоу", "нейромафи", "мафия", "фандом")
+            ):
+                cast_hits = []
+            live_hits: list[dict[str, Any]] = []
+            if c.fish and getattr(c.fish, "available", False):
+                try:
+                    live_hits = await c.fish.search(query=q_v, language=lang_v, limit=lim_v)
+                except Exception:
+                    live_hits = []
+            seen_ids = {h["voice_id"] for h in cast_hits}
+            merged = list(cast_hits) + [h for h in live_hits if h["voice_id"] not in seen_ids]
+            return {
+                "ok": True,
+                "model": c.settings.fish_audio_model,
+                "is_toster_fandom_chat": toster_chat,
+                "count": len(merged[:lim_v]),
+                "voices": merged[:lim_v],
+            }
+
         if method in ("kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset"):
             from ..kimo_mcp import get_kimo_manager
 

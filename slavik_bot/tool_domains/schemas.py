@@ -130,8 +130,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "КОГДА: ГС/войс, озвучка или песня (Fish Audio s2.1-pro-free; резерв Gemini TTS). "
-                "Голос → voice_settings(action='search'). Песня: найди текст через web_search и передай в text с [singing]. "
+                "КОГДА: ГС/войс, озвучка или песня (Fish Audio s3-pro-free; резерв Gemini TTS). "
+                "Голос → voice_settings(action='search'); многоголосие speakers=[...]. Песня: найди текст через web_search. "
                 "Теги: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
             ),
             "parameters": {
