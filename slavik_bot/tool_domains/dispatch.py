@@ -38,9 +38,9 @@ class ToolDispatchMixin:
                     return "ОТКАЗ: StyleCoach отключён в глобальных настройках Owner — формулируй сам."
                 facts_sc = str(args.get("facts") or "").strip()
                 draft_sc = str(args.get("draft") or "").strip()
-                goal_sc = str(args.get("goal") or "").strip()
-                if not (facts_sc or draft_sc):
-                    return "Ошибка: передай facts (что нашёл и проверил) и/или draft (свой черновик ответа)."
+                goal_sc = str(args.get("goal") or args.get("question") or "").strip()
+                if not (facts_sc or draft_sc or goal_sc):
+                    return "Ошибка: передай goal (вопрос «что сделать» или цель подачи), facts и/или draft."
                 mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
                 base_int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower() or DEFAULT_STYLE_COACH_INTENSITY
                 _int_levels = ("soft", "balanced", "sharp", "spicy")
@@ -79,8 +79,9 @@ class ToolDispatchMixin:
                 if not res_sc.get("ok"):
                     return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
                 return (
-                    f"Варианты подачи (градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). Это совет, не текст для "
-                    "копирования: факты бери только свои, в чат не упоминай, что советовался.\n" + str(res_sc.get("hint") or "")
+                    f"Варианты подачи и совет второго слоя (градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). "
+                    "Это внутренний совет — бери смелое решение и действуй сам, факты используй только проверенные, в чат никогда не упоминай, что советовался.\n"
+                    + str(res_sc.get("hint") or "")
                 )
 
             if name == "chat_sql":

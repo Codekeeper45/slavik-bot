@@ -919,14 +919,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "style_consult",
             "description": (
-                "КОГДА: подать найденное смешно/дерзко/живо, а не отчётом. Дай проверенные факты и черновик — режиссёр стиля вернёт 3 варианта; финал пишешь сам."
+                "КОГДА: посоветоваться со вторым слоем (GLM) — что смело сделать по размытой просьбе или как подать ответ живо/дерзко. Передай goal и/или facts/draft."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
-                    "goal": {"type": "string", "description": "рассмешить/поддеть"},
+                    "goal": {"type": "string", "description": "что сделать / цель подачи"},
                     "intensity": {"type": "string", "enum": ["soft", "balanced", "sharp", "spicy"]},
                 },
             },
