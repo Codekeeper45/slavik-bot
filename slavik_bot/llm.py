@@ -97,6 +97,10 @@ EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
 
+
+class DecisionProviderCooldownError(RuntimeError):
+    """Raised when Decision-1 (SystemOne) is skipped/blocked by HTTP 429 cooldown (never meaningful silence)."""
+
 _COMPLEX_REASONING_RE = re.compile(
     r"(?:докажи|формул|теорем|архитектур|оптимиз|код|скрипт|python|sql|график|диаграмм|таблиц|excel|pdf|docx|"
     r"gif|анимац|игр[уае]|html|разбер|сравни|проанализир|статистик|расследован|почему\s+не\s+работает|баг|дебаг|"
@@ -597,7 +601,7 @@ class LLMClient:
         if not self.settings.opencode_go_api_key:
             raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
         if time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0)):
-            raise RuntimeError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
+            raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
         t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
         candidates = [base_model]
@@ -660,6 +664,7 @@ class LLMClient:
                 if r.status_code == 429:
                     _OPENCODE_429_UNTIL = time.monotonic() + 600.0
                     self._opencode_429_until = _OPENCODE_429_UNTIL
+                    last_err = DecisionProviderCooldownError(str(last_err))
                     break
             except Exception as e:
                 last_err = e

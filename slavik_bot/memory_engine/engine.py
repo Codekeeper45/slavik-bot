@@ -441,6 +441,18 @@ class MemoryEngine:
                 await self.conn.execute(
                     "ALTER TABLE portrait_details ADD COLUMN stage TEXT NOT NULL DEFAULT ''"
                 )
+            # v11.0 idempotent migration: grounded episode anchors on relationship_events
+            cur_re_cols = await self.conn.execute("PRAGMA table_info(relationship_events)")
+            re_cols = {str(r["name"]) for r in await cur_re_cols.fetchall()}
+            for _col, _ddl in (
+                ("slavik_action", "TEXT NOT NULL DEFAULT ''"),
+                ("human_reaction", "TEXT NOT NULL DEFAULT ''"),
+                ("unresolved_note", "TEXT NOT NULL DEFAULT ''"),
+                ("reaction_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("evidence_kind", "TEXT NOT NULL DEFAULT 'observation'"),
+            ):
+                if _col not in re_cols:
+                    await self.conn.execute(f"ALTER TABLE relationship_events ADD COLUMN {_col} {_ddl}")
             await self.conn.commit()
             self._schema_ready = True
 
@@ -3551,6 +3563,16 @@ class MemoryEngine:
 
     async def get_relationship_events(self, chat_id: int, user_id: int, *, limit: int = 5) -> list[dict[str, Any]]:
         return await _rel.get_relationship_events(self, chat_id, user_id, limit=limit)
+
+    async def list_unresolved_relationship_notes(
+        self, chat_id: int, *, min_age_sec: float = 0.0, max_age_sec: float = 7 * 86400.0, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        return await _rel.list_unresolved_relationship_notes(
+            self, chat_id, min_age_sec=min_age_sec, max_age_sec=max_age_sec, limit=limit
+        )
+
+    async def resolve_relationship_unresolved_note(self, *, chat_id: int, event_id: int) -> bool:
+        return await _rel.resolve_relationship_unresolved_note(self, chat_id=chat_id, event_id=event_id)
 
     async def get_relationship_brief(self, chat_id: int, user_id: int, *, owner_id: int = 0, limit: int = 4) -> str:
         return await _rel.get_relationship_brief(self, chat_id, user_id, owner_id=owner_id, limit=limit)

@@ -179,9 +179,11 @@ async def run_proactive_agenda_turn(
     else:
         task_note = (
             f"Ты сам решил проявить живую инициативу в чате (повод для {target}: «{about}»). "
-            "Выйди естественно, как свой участник чата — без ассистентских приветствий, без «кстати, хочу напомнить». "
-            "Можешь вспомнить историю, подкинуть тему/байку/острую шутку, кинуть стикер (`send_sticker`) или мем (`media_vault`), "
-            "либо вбросить дерзкий опрос (`telegram_poll`). Если видишь, что в чате сейчас это не в кассу — ответь `[SILENT]`."
+            "СНАЧАЛА проверь по последним сообщениям выше: если повод уже закрыт, тема исчерпана, "
+            "или собеседник уже сам получил результат/закрыл вопрос — ответь строго `[SILENT]` (не дёргай мёртвую ветку!). "
+            "Если повод ещё живой (ты обещал вернуться с результатом или человек ждал важное событие) — выйди естественно, "
+            "как свой участник чата, без ассистентских приветствий и без «кстати, хочу напомнить». "
+            "Можешь принести обещанный результат, спросить про событие, вспомнить историю, кинуть стикер (`send_sticker`) или мем (`media_vault`)."
         )
     ctx_parts.append(f"### ЗАДАЧА ВЫХОДА\n{task_note}")
     messages: list[dict[str, Any]] = [
@@ -287,6 +289,192 @@ async def run_proactive_agenda_turn(
     return bot._clean_final_text(final_txt), sent_via_tools
 
 
+_TOPIC_EXHAUSTED_RE = re.compile(
+    r"(?:вопрос\s+закрыт|тема\s+закрыта|вс[её]\s+решил[иа]?|разобрал(?:ся|ась|ись)|уже\s+не\s+актуально|забей|проехали|отбой|починил[иа]?\s+уже)",
+    re.I,
+)
+
+
+def _is_topic_already_exhausted(recent_msgs: list[dict[str, Any]], candidate_text: str) -> bool:
+    """Return True if the latest chat tail explicitly closed/resolved the topic matching `candidate_text`."""
+    if not recent_msgs:
+        return False
+    tail_txt = " ".join(str(m.get("text") or "") for m in recent_msgs[-5:]).strip()
+    if not tail_txt:
+        return False
+    if _TOPIC_EXHAUSTED_RE.search(tail_txt):
+        # If there's a specific candidate_text, check whether the exhaustion refers to the same thread or is general
+        cand_toks = {w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", candidate_text or "")}
+        tail_toks = {w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", tail_txt)}
+        if not cand_toks or (cand_toks & tail_toks):
+            return True
+    return False
+
+
+async def evaluate_proactive_candidate(
+    bot: Any,
+    chat: dict[str, Any],
+    *,
+    now: Optional[float] = None,
+    allow_daily_spark: bool = True,
+    min_quiet_sec: float = 3 * 3600.0,
+    min_loop_age_sec: float = 12 * 3600.0,
+) -> Optional[dict[str, Any]]:
+    """Inspect a single `allow_proactive=1` chat and return the highest-priority genuine proactive reason (or None).
+
+    Priority order:
+    1. `promised_return`: unresolved promise/commitment in `relationship_events.unresolved_note` (e.g. Slavik promised to come back with a result).
+    2. `awaited_event`: ripe `open_loop` in `memory_items` (e.g. human was waiting for an exam/release/trip/important event).
+    3. `daily_spark` (optional, only if `allow_daily_spark=True` and recent tail isn't exhausted): spontaneous LivingEngine topic.
+    """
+    cid = int(chat["chat_id"])
+    cur_ts = float(now if now is not None else time.time())
+    if (
+        not int(chat.get("enabled") or 0)
+        or not int(chat.get("allow_context_ai") or 0)
+        or not int(chat.get("allow_proactive") or 0)
+        or int(chat.get("strict_hard_limits") or 0)
+    ):
+        return None
+    if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid):
+        return None
+    recent_i = await bot.db.get_recent_messages(cid, limit=6)
+    if not recent_i:
+        return None
+    last_ts_i = float(recent_i[-1].get("ts") or 0.0)
+    age_i = cur_ts - last_ts_i
+    if age_i < float(min_quiet_sec) or age_i > 7 * 86400.0:
+        return None
+
+    # Priority 1: Slavik's own unresolved promise / pending return (`relationship_events.unresolved_note`)
+    if getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "list_unresolved_relationship_notes"):
+        try:
+            unres = await bot.memory_engine.list_unresolved_relationship_notes(
+                cid, min_age_sec=0.0, max_age_sec=7 * 86400.0, limit=3
+            )
+        except Exception:
+            unres = []
+        for ev in unres:
+            note_u = str(ev.get("unresolved_note") or "").strip()[:180]
+            if not note_u:
+                continue
+            if _is_topic_already_exhausted(recent_i, note_u):
+                continue
+            sub_u = int(ev.get("user_id") or 0)
+            target_lbl = "чат"
+            if sub_u > 0:
+                pt_u = await bot.memory_engine.get_user_portrait(cid, sub_u)
+                if pt_u and pt_u.get("display_name"):
+                    target_lbl = str(pt_u["display_name"])[:40]
+            return {
+                "kind": "promised_return",
+                "event_id": int(ev["id"]),
+                "target_user": target_lbl,
+                "about": f"Вернуться с обещанным результатом: {note_u}",
+                "source_text": note_u,
+            }
+
+    # Priority 2: Ripe `open_loop` (human awaited an important event / outcome)
+    if getattr(bot, "memory_engine", None) is not None:
+        ripe_loops = await bot.memory_engine.list_ripe_open_loops(
+            cid, min_age_sec=float(min_loop_age_sec), max_age_sec=7 * 86400.0, limit=3
+        )
+        for loop_it in ripe_loops:
+            stmt_l = str(loop_it.get("statement") or "").strip()[:180]
+            if not stmt_l:
+                continue
+            if _is_topic_already_exhausted(recent_i, stmt_l):
+                continue
+            sub_u = int(loop_it.get("subject_user_id") or 0)
+            target_lbl = "чат"
+            if sub_u > 0:
+                pt_u = await bot.memory_engine.get_user_portrait(cid, sub_u)
+                if pt_u and pt_u.get("display_name"):
+                    target_lbl = str(pt_u["display_name"])[:40]
+            return {
+                "kind": "open_loop",
+                "loop_id": int(loop_it["id"]),
+                "target_user": target_lbl,
+                "about": f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
+                "source_text": stmt_l,
+            }
+
+    # Priority 3: Optional spontaneous daily spark ONLY when recent topic wasn't explicitly closed/exhausted
+    if allow_daily_spark and not _is_topic_already_exhausted(recent_i, ""):
+        dl_cur = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
+        dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
+        dl_itch = str(dl_cur.get("creative_itch") or "").strip()
+        spark_seed = (dl_topics[abs(cid) % len(dl_topics)][:180] if dl_topics else dl_itch[:180]).strip()
+        if spark_seed:
+            return {
+                "kind": "daily_spark",
+                "target_user": "чат",
+                "about": f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
+                "source_text": spark_seed,
+            }
+    return None
+
+
+async def run_proactive_sweep_once(
+    bot: Any,
+    *,
+    now: Optional[float] = None,
+    bypass_time_gates: bool = False,
+    allow_daily_spark: bool = True,
+    min_quiet_sec: float = 3 * 3600.0,
+    min_loop_age_sec: float = 12 * 3600.0,
+) -> list[dict[str, Any]]:
+    """Run one deterministic proactive initiative sweep (used by `run_agenda_ticker` and isolated tests)."""
+    cur_ts = float(now if now is not None else time.time())
+    today_init = datetime.fromtimestamp(cur_ts, TZ_LOCAL).strftime("%Y-%m-%d")
+    scheduled: list[dict[str, Any]] = []
+    for ch_i in await bot.db.list_chats():
+        cid_i = int(ch_i["chat_id"])
+        if not bypass_time_gates:
+            if not _in_active_hours(ch_i.get("active_hours", "")):
+                continue
+            if (cur_ts - bot._last_proactive.get(cid_i, 0.0)) < max(PROACTIVE_MIN_GAP_SEC, 6 * 3600.0):
+                continue
+            if await bot.db.get_setting(f"initiative_done_{cid_i}", "") == today_init:
+                continue
+        cand = await evaluate_proactive_candidate(
+            bot,
+            ch_i,
+            now=cur_ts,
+            allow_daily_spark=allow_daily_spark,
+            min_quiet_sec=min_quiet_sec,
+            min_loop_age_sec=min_loop_age_sec,
+        )
+        if not cand:
+            continue
+        aid = await bot.db.create_agenda_item(
+            chat_id=cid_i,
+            target_user=str(cand["target_user"]),
+            about=str(cand["about"]),
+            ping_at=cur_ts + 60.0,
+            created_by=0,
+        )
+        await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
+        if cand["kind"] == "promised_return" and cand.get("event_id"):
+            await bot.memory_engine.resolve_relationship_unresolved_note(
+                chat_id=cid_i, event_id=int(cand["event_id"])
+            )
+        elif cand["kind"] == "open_loop" and cand.get("loop_id"):
+            await bot.memory_engine.cool_down_item(
+                chat_id=cid_i, item_id=int(cand["loop_id"]), reason="initiative_followup_scheduled"
+            )
+        emit_event(
+            "memory_initiative_scheduled",
+            chat_id=cid_i,
+            ok=True,
+            data={"kind": cand["kind"], "agenda_id": aid, "target": cand["target_user"], "about": cand["about"][:180]},
+        )
+        scheduled.append({"chat_id": cid_i, "agenda_id": aid, **cand})
+        if not bypass_time_gates:
+            break
+    return scheduled
+
+
 async def run_agenda_ticker(bot: Any) -> None:
     """Periodic reminder delivery + Phase 5 Memory/Life initiative (strictly respecting chat permissions)."""
     recovered_once = False
@@ -388,89 +576,8 @@ async def run_agenda_ticker(bot: Any) -> None:
             # AND NOT strict_hard_limits! Daily cap <= 1 per chat, daytime active hours, quiet chat gap >= 3h).
             if not (1 <= hour < 9) and (now - bot._last_initiative_check_ts) >= 600.0 and bot._active_turns_count == 0:
                 bot._last_initiative_check_ts = now
-                today_init = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
                 try:
-                    dl_cur = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
-                    dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
-                    dl_itch = str(dl_cur.get("creative_itch") or "").strip()
-                    for ch_i in await bot.db.list_chats():
-                        cid_i = int(ch_i["chat_id"])
-                        if (
-                            not int(ch_i.get("enabled") or 0)
-                            or not int(ch_i.get("allow_context_ai") or 0)
-                            or not int(ch_i.get("allow_proactive") or 0)
-                            or int(ch_i.get("strict_hard_limits") or 0)
-                        ):
-                            continue
-                        if hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(cid_i):
-                            continue
-                        if not _in_active_hours(ch_i.get("active_hours", "")):
-                            continue
-                        if (now - bot._last_proactive.get(cid_i, 0.0)) < max(PROACTIVE_MIN_GAP_SEC, 6 * 3600.0):
-                            continue
-                        if await bot.db.get_setting(f"initiative_done_{cid_i}", "") == today_init:
-                            continue
-                        recent_i = await bot.db.get_recent_messages(cid_i, limit=1)
-                        if not recent_i:
-                            continue
-                        last_ts_i = float(recent_i[-1].get("ts") or 0.0)
-                        age_i = now - last_ts_i
-                        if age_i < 3 * 3600.0 or age_i > 7 * 86400.0:
-                            continue
-                        ripe_loops = await bot.memory_engine.list_ripe_open_loops(
-                            cid_i, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=1
-                        )
-                        if ripe_loops:
-                            loop_it = ripe_loops[0]
-                            sub_u = int(loop_it.get("subject_user_id") or 0)
-                            target_lbl = "чат"
-                            if sub_u > 0:
-                                pt_u = await bot.memory_engine.get_user_portrait(cid_i, sub_u)
-                                if pt_u and pt_u.get("display_name"):
-                                    target_lbl = str(pt_u["display_name"])[:40]
-                            stmt_l = str(loop_it.get("statement") or "").strip()[:180]
-                            if not stmt_l:
-                                continue
-                            await bot.db.create_agenda_item(
-                                chat_id=cid_i,
-                                target_user=target_lbl,
-                                about=f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
-                                ping_at=now + 60.0,
-                                created_by=0,
-                            )
-                            await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
-                            await bot.memory_engine.cool_down_item(
-                                chat_id=cid_i, item_id=int(loop_it["id"]), reason="initiative_followup_scheduled"
-                            )
-                            emit_event(
-                                "memory_initiative_scheduled",
-                                chat_id=cid_i,
-                                ok=True,
-                                data={"kind": "open_loop", "loop_id": int(loop_it["id"]), "target": target_lbl, "statement": stmt_l},
-                            )
-                            break
-                        spark_seed = ""
-                        if dl_topics:
-                            spark_seed = dl_topics[abs(cid_i) % len(dl_topics)][:180]
-                        elif dl_itch:
-                            spark_seed = dl_itch[:180]
-                        if not spark_seed:
-                            continue
-                        await bot.db.create_agenda_item(
-                            chat_id=cid_i,
-                            target_user="чат",
-                            about=f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
-                            ping_at=now + 60.0,
-                            created_by=0,
-                        )
-                        await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
-                        emit_event(
-                            "memory_initiative_scheduled",
-                            chat_id=cid_i,
-                            ok=True,
-                            data={"kind": "daily_spark", "seed": spark_seed},
-                        )
-                        break
+                    await run_proactive_sweep_once(bot, now=now)
                 except Exception as init_e:
                     log.debug("Memory initiative sweep skipped: %s", init_e)
         except asyncio.CancelledError:

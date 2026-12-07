@@ -112,6 +112,7 @@ def assemble_chat_messages(
 
     tail_ids: set[int] = {int(m.get("msg_id") or 0) for m in tail if m.get("msg_id")}
     by_id: dict[int, dict[str, Any]] = {int(m["msg_id"]): m for m in recent_msgs if m.get("msg_id")}
+    idx_by_id: dict[int, int] = {int(m["msg_id"]): idx for idx, m in enumerate(recent_msgs) if m.get("msg_id")}
 
     older_budget = max(3000, int(char_budget * 0.40)) if older else 0
     older_lines = (
@@ -148,7 +149,14 @@ def assemble_chat_messages(
             tgt = by_id.get(rid_int)
             if tgt is not None:
                 tgt_who = "тебя" if tgt.get("is_bot") else _safe_display_name(tgt.get("sender_name") or "")
-                re_part = f" [ответ на #{rid_int} от {tgt_who}]"
+                cur_idx = idx_by_id.get(int(m.get("msg_id") or 0), -1)
+                tgt_idx = idx_by_id.get(rid_int, -1)
+                # When replying across intervening parallel messages (gap >= 2), include a compact snippet so parallel threads never bleed (#2257)
+                if cur_idx >= 0 and tgt_idx >= 0 and (cur_idx - tgt_idx) >= 2:
+                    tgt_snip = re.sub(r"\s+", " ", str(tgt.get("text") or tgt.get("media_desc") or "")).strip()[:90]
+                    re_part = f" [ответ на #{rid_int} от {tgt_who}: «{tgt_snip}»]" if tgt_snip else f" [ответ на #{rid_int} от {tgt_who}]"
+                else:
+                    re_part = f" [ответ на #{rid_int} от {tgt_who}]"
             elif extra_reply_targets and rid_int in extra_reply_targets:
                 et = extra_reply_targets[rid_int]
                 et_who = "тебя" if et.get("is_bot") else _safe_display_name(et.get("sender_name") or "")

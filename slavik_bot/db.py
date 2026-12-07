@@ -3741,6 +3741,20 @@ class Database:
                 "avg_score": round(float(r["avg_score"]), 3) if r["avg_score"] is not None else None,
                 "avg_ms": round(float(r["avg_ms"] or 0.0), 1),
             }
+        # v11.0 Telemetry accuracy: explicitly separate provider_cooldown/error from meaningful silence!
+        ctx_dec = decisions_agg.get("context_ai") or {}
+        meaningful_reply = int((ctx_dec.get("reply") or {}).get("count") or 0)
+        meaningful_skip = int((ctx_dec.get("skip") or {}).get("count") or 0)
+        provider_cooldown_n = int((ctx_dec.get("provider_cooldown") or {}).get("count") or 0)
+        provider_error_n = int((ctx_dec.get("provider_error") or {}).get("count") or 0) + int((ctx_dec.get("error") or {}).get("count") or 0)
+        meaningful_total = meaningful_reply + meaningful_skip
+        decisions_agg["context_ai_health"] = {
+            "meaningful_replies": meaningful_reply,
+            "meaningful_silences": meaningful_skip,
+            "provider_cooldowns": provider_cooldown_n,
+            "provider_errors": provider_error_n,
+            "effective_reply_rate_pct": round(100.0 * meaningful_reply / meaningful_total, 1) if meaningful_total > 0 else 0.0,
+        }
 
         cur_fb = await self.conn.execute(
             f"""SELECT feedback_kind, sentiment, trigger_kind, COUNT(*) AS n
