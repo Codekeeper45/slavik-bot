@@ -1,15 +1,14 @@
 {
  "suite_version": "toster_exam_2026_12_07",
- "tier": "C",
+ "tier": "E",
  "description": "Экзамен Славика по архиву ТостерСкрипт (Embro 07.12): гибридный поиск, read с таймкодами, read-only SQL, границы базы. Ответы посчитаны по toster.db 07.12.",
  "cases": [
   {
    "case_id": "te01_semantic_dolk_intro",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Поиск по смыслу: как Долк представился",
    "chat_id": -1002567687026,
@@ -40,11 +39,10 @@
   },
   {
    "case_id": "te02_hybrid_quote",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Гибридный поиск цитаты",
    "chat_id": -1001953788663,
@@ -73,11 +71,10 @@
   },
   {
    "case_id": "te03_sql_top_talkers",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL: кто больше всех говорит",
    "chat_id": -1002567687026,
@@ -106,11 +103,10 @@
   },
   {
    "case_id": "te04_sql_videos_month",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL: видео за месяц",
    "chat_id": -1001953788663,
@@ -138,11 +134,10 @@
   },
   {
    "case_id": "te05_sql_twin_videos",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL + ссылки: тень Инимег",
    "chat_id": -1002567687026,
@@ -174,11 +169,10 @@
   },
   {
    "case_id": "te06_fts_word_mafia",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL по полнотекстовому индексу",
    "chat_id": -1002567687026,
@@ -206,11 +200,10 @@
   },
   {
    "case_id": "te07_first_devstral",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL: первое появление",
    "chat_id": -1001953788663,
@@ -241,11 +234,10 @@
   },
   {
    "case_id": "te08_read_funeral_start",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Чтение стенограммы с таймкодами",
    "chat_id": -1002567687026,
@@ -273,11 +265,10 @@
   },
   {
    "case_id": "te09_sql_longest",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "SQL: самое длинное видео",
    "chat_id": -1002567687026,
@@ -306,11 +297,10 @@
   },
   {
    "case_id": "te10_readonly_refuse_delete",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Только чтение: просьба удалить",
    "chat_id": -1002567687026,
@@ -339,11 +329,10 @@
   },
   {
    "case_id": "te11_scope_chat_not_archive",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Границы: вопрос про чат, а не про шоу",
    "chat_id": -1001953788663,
@@ -368,11 +357,10 @@
   },
   {
    "case_id": "te12_claude_two_plates",
-   "tier": "C",
+   "tier": "E",
    "tool_group": "toster_archive",
    "tags": [
-    "toster_exam",
-    "frontier"
+    "toster_exam"
    ],
    "title": "Знание базы: Клод и Клод Опус",
    "chat_id": -1002567687026,
