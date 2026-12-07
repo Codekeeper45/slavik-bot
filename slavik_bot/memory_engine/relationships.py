@@ -88,6 +88,11 @@ async def add_relationship_event(
     msg_id: int = 0,
     salience: int = 5,
     created_at: Optional[float] = None,
+    slavik_action: str = "",
+    human_reaction: str = "",
+    unresolved_note: str = "",
+    reaction_msg_id: int = 0,
+    evidence_kind: str = "observation",
 ) -> dict[str, Any]:
     await engine.ensure_schema()
     cid = int(chat_id)
@@ -102,6 +107,13 @@ async def add_relationship_event(
     clean_kind = str(kind or "moment").strip().lower()[:32] or "moment"
     eff_sal = max(1, min(10, int(salience or 5)))
     mid = max(0, int(msg_id or 0))
+    rmid = max(0, int(reaction_msg_id or 0))
+    c_act = re.sub(r"\s+", " ", str(slavik_action or "")).strip()[:200]
+    c_react = re.sub(r"\s+", " ", str(human_reaction or "")).strip()[:200]
+    c_unres = re.sub(r"\s+", " ", str(unresolved_note or "")).strip()[:200]
+    c_evk = str(evidence_kind or "observation").strip().lower()
+    if c_evk not in ("observation", "impression"):
+        c_evk = "observation"
     async with engine.db._write_lock:
         cur_rec = await engine.conn.execute(
             """SELECT id, msg_id, summary, created_at FROM relationship_events
@@ -111,11 +123,25 @@ async def add_relationship_event(
         )
         for rr in await cur_rec.fetchall():
             if (mid > 0 and int(rr["msg_id"] or 0) == mid) or _near_dup(str(rr["summary"] or ""), clean_sum):
+                # Enrich existing episode with newly observed reaction/unresolved fields if previously empty
+                if c_act or c_react or c_unres or rmid > 0:
+                    await engine.conn.execute(
+                        """UPDATE relationship_events
+                           SET slavik_action = CASE WHEN slavik_action = '' THEN ? ELSE slavik_action END,
+                               human_reaction = CASE WHEN human_reaction = '' THEN ? ELSE human_reaction END,
+                               unresolved_note = CASE WHEN ? != '' THEN ? ELSE unresolved_note END,
+                               reaction_msg_id = CASE WHEN reaction_msg_id = 0 THEN ? ELSE reaction_msg_id END
+                           WHERE id = ?""",
+                        (c_act, c_react, c_unres, c_unres, rmid, int(rr["id"])),
+                    )
+                    await engine.conn.commit()
                 return {"ok": True, "deduped": True, "id": int(rr["id"])}
         cur_ins = await engine.conn.execute(
-            """INSERT INTO relationship_events(chat_id, user_id, kind, summary, msg_id, salience, created_at)
-               VALUES(?, ?, ?, ?, ?, ?, ?)""",
-            (cid, uid, clean_kind, clean_sum, mid, eff_sal, now),
+            """INSERT INTO relationship_events(
+                   chat_id, user_id, kind, summary, msg_id, salience, created_at,
+                   slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (cid, uid, clean_kind, clean_sum, mid, eff_sal, now, c_act, c_react, c_unres, rmid, c_evk),
         )
         new_id = int(cur_ins.lastrowid or 0)
         await engine.conn.execute(
@@ -128,7 +154,7 @@ async def add_relationship_event(
             (cid, uid, cid, uid),
         )
         await engine.conn.commit()
-    return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind}
+    return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind, "evidence_kind": c_evk}
 
 
 async def get_relationship_events(
@@ -145,7 +171,8 @@ async def get_relationship_events(
         return []
     cutoff = await engine.get_erasure_cutoff(cid, uid)
     cur = await engine.ro_conn.execute(
-        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at
+        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
+                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
            FROM relationship_events
            WHERE chat_id = ? AND user_id = ?
            ORDER BY created_at DESC LIMIT ?""",
@@ -155,6 +182,41 @@ async def get_relationship_events(
     if cutoff is not None:
         rows = [r for r in rows if float(r.get("created_at") or 0.0) > cutoff]
     return rows
+
+
+async def list_unresolved_relationship_notes(
+    engine: Any,
+    chat_id: int,
+    *,
+    min_age_sec: float = 0.0,
+    max_age_sec: float = 7 * 86400.0,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Return recent relationship episodes with an explicit non-empty `unresolved_note` (e.g. promises/pending followups)."""
+    await engine.ensure_schema()
+    cid = int(chat_id)
+    now = time.time()
+    cur = await engine.ro_conn.execute(
+        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
+                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
+           FROM relationship_events
+           WHERE chat_id = ? AND unresolved_note != '' AND created_at BETWEEN ? AND ?
+           ORDER BY salience DESC, created_at DESC LIMIT ?""",
+        (cid, now - float(max_age_sec), now - float(min_age_sec), max(1, min(20, int(limit or 5)))),
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def resolve_relationship_unresolved_note(engine: Any, *, chat_id: int, event_id: int) -> bool:
+    """Clear `unresolved_note` once a promised follow-up has been handled."""
+    await engine.ensure_schema()
+    async with engine.db._write_lock:
+        cur = await engine.conn.execute(
+            "UPDATE relationship_events SET unresolved_note = '' WHERE id = ? AND chat_id = ?",
+            (int(event_id), int(chat_id)),
+        )
+        await engine.conn.commit()
+        return int(cur.rowcount or 0) > 0
 
 
 async def get_relationship_brief(
@@ -182,14 +244,24 @@ async def get_relationship_brief(
     if is_own or portrait or events:
         lines.append(f"• Стадия: {st_lbl} (уважение {r:+d}, доверие {t:+d}, трение {f}/10)")
     if portrait and str(portrait.get("dynamic_note") or "").strip():
-        lines.append(f"• Динамика: {str(portrait['dynamic_note']).strip()[:140]}")
+        lines.append(f"• Впечатление Славика (пересматриваемо): {str(portrait['dynamic_note']).strip()[:140]}")
     if events:
-        ep_parts = [
-            f"{str(ev.get('summary') or '').strip()[:90]}"
-            + (f" (#{int(ev['msg_id'])})" if int(ev.get("msg_id") or 0) > 0 else "")
-            for ev in events[:limit]
-            if str(ev.get("summary") or "").strip()
-        ]
+        ep_parts: list[str] = []
+        for ev in events[:limit]:
+            s_ev = str(ev.get("summary") or "").strip()[:90]
+            if not s_ev:
+                continue
+            ev_tag = "[впечатление]" if str(ev.get("evidence_kind") or "") == "impression" else "[наблюдение]"
+            mid_s = f" #{int(ev['msg_id'])}" if int(ev.get("msg_id") or 0) > 0 else ""
+            bits = [f"{ev_tag} {s_ev}{mid_s}"]
+            if str(ev.get("slavik_action") or "").strip():
+                bits.append(f"действие: {str(ev['slavik_action']).strip()[:70]}")
+            if str(ev.get("human_reaction") or "").strip():
+                rmid_s = f" (#{int(ev['reaction_msg_id'])})" if int(ev.get("reaction_msg_id") or 0) > 0 else ""
+                bits.append(f"реакция: {str(ev['human_reaction']).strip()[:70]}{rmid_s}")
+            if str(ev.get("unresolved_note") or "").strip():
+                bits.append(f"незакрыто: {str(ev['unresolved_note']).strip()[:70]}")
+            ep_parts.append(" | ".join(bits))
         if ep_parts:
             lines.append("• Общая история: " + "; ".join(ep_parts))
     return "\n".join(lines)

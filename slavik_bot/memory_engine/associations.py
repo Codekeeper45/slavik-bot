@@ -95,6 +95,7 @@ class AssociationResult:
     self_slugs: list[str] = field(default_factory=list)
     item_ids: list[int] = field(default_factory=list)
     focus_terms: list[str] = field(default_factory=list)
+    key_texts: dict[str, str] = field(default_factory=dict)
 
 
 class AssociationEngine:
@@ -118,6 +119,8 @@ class AssociationEngine:
         self._focus: "OrderedDict[int, dict[str, tuple[float, float]]]" = OrderedDict()
         # chat_id -> {cooldown_key: until_ts}
         self._cooldowns: "OrderedDict[int, dict[str, float]]" = OrderedDict()
+        # chat_id -> {"surfaced": int, "opened": int, "actually_used": int}
+        self._usage_stats: "OrderedDict[int, dict[str, int]]" = OrderedDict()
 
     def _decay(self, weight: float, dt: float) -> float:
         if dt <= 0:
@@ -194,31 +197,121 @@ class AssociationEngine:
         alive = self._active_cooldown_map(chat_id, cur_ts)
         return {k[5:] for k in alive if k.startswith("self:")}
 
+    def get_usage_stats(self, chat_id: int) -> dict[str, int]:
+        """Return cumulative 3-stage usage counters (surfaced / opened / actually_used) for a chat."""
+        st = self._usage_stats.get(int(chat_id)) or {}
+        return {
+            "surfaced": int(st.get("surfaced") or 0),
+            "opened": int(st.get("opened") or 0),
+            "actually_used": int(st.get("actually_used") or 0),
+        }
+
+    @staticmethod
+    def _is_text_actually_used(candidate_text: str, delivered_text: str, *, key: str = "") -> bool:
+        """Return True only when a surfaced memory/lore actually appears in Slavik's delivered reply."""
+        deliv = str(delivered_text or "").strip()
+        cand = str(candidate_text or "").strip()
+        if not deliv or not cand:
+            return False
+        # Direct M-id / #msg_id citation match
+        if key.startswith("mem:"):
+            iid = key[4:]
+            if iid.isdigit() and re.search(rf"\b[MSLOP]-{iid}\b", deliv):
+                return True
+        deliv_stems = set(extract_focus_terms(deliv, max_terms=48))
+        cand_stems = set(extract_focus_terms(cand, max_terms=32))
+        if not deliv_stems or not cand_stems:
+            return False
+        overlap = deliv_stems & cand_stems
+        if len(overlap) >= 2:
+            return True
+        # A single distinctive/rare stem (len >= 6) counts only if it is verbatim or stemmed match in delivered reply
+        if len(overlap) == 1:
+            only = next(iter(overlap))
+            if len(only) >= 6:
+                return True
+        return False
+
     def mark_used(
         self,
         chat_id: int,
         result: Optional[AssociationResult] = None,
         *,
         self_lore_hits: Optional[Sequence[dict[str, Any]]] = None,
+        delivered_text: Optional[str] = None,
+        opened_refs: Optional[Sequence[Any]] = None,
         now: Optional[float] = None,
-    ) -> None:
-        """Apply per-chat cooldown ONLY after Slavik actually replies (prevents repeating the same story)."""
+    ) -> dict[str, list[str]]:
+        """v11.0 3-stage memory usage tracking (`surfaced` vs `opened` vs `actually_used`).
+
+        When `delivered_text` or `opened_refs` is supplied, ONLY memories/lore that were
+        `actually_used` in Slavik's delivered reply are placed on reuse cooldown — preventing
+        unused surfaced context from being hidden while cooling down overused running gags.
+        (When both are None, preserves legacy cooldown-all behavior for older callers.)
+        """
         cid = int(chat_id)
         cur_ts = float(now if now is not None else time.time())
         cd = self._cooldowns.setdefault(cid, {})
         self._cooldowns.move_to_end(cid)
         while len(self._cooldowns) > self.max_chats:
             self._cooldowns.popitem(last=False)
+
+        stats = self._usage_stats.setdefault(cid, {"surfaced": 0, "opened": 0, "actually_used": 0})
+        self._usage_stats.move_to_end(cid)
+        while len(self._usage_stats) > self.max_chats:
+            self._usage_stats.popitem(last=False)
+
+        # Collect all surfaced candidates (key -> representative text)
+        surfaced_map: dict[str, str] = {}
         if result is not None:
+            kt = getattr(result, "key_texts", None) or {}
             for k in result.surfaced_keys:
-                ttl = self.self_lore_cooldown_sec if k.startswith("self:") else self.assoc_cooldown_sec
-                cd[k] = cur_ts + ttl
+                surfaced_map[k] = str(kt.get(k) or "")
             for sl in result.self_slugs:
-                cd[f"self:{sl}"] = cur_ts + self.self_lore_cooldown_sec
+                sk = f"self:{sl}"
+                surfaced_map.setdefault(sk, str(kt.get(sk) or sl))
         for sl_row in (self_lore_hits or ()):
             slug = str(sl_row.get("slug") or "").strip()
             if slug.startswith("self_"):
-                cd[f"self:{slug}"] = cur_ts + self.self_lore_cooldown_sec
+                sk = f"self:{slug}"
+                sl_txt = f"{sl_row.get('title') or ''} {sl_row.get('content') or ''}".strip()
+                surfaced_map[sk] = sl_txt or surfaced_map.get(sk, slug)
+
+        surfaced_keys = list(surfaced_map.keys())
+        opened_ids: set[int] = set()
+        for rr in (opened_refs or ()):
+            digits = re.sub(r"[^0-9]", "", str(rr or ""))
+            if digits.isdigit() and int(digits) > 0:
+                opened_ids.add(int(digits))
+
+        opened_keys: list[str] = []
+        for k in surfaced_keys:
+            if k.startswith("mem:") and k[4:].isdigit() and int(k[4:]) in opened_ids:
+                opened_keys.append(k)
+
+        selective = (delivered_text is not None) or (opened_refs is not None)
+        used_keys: list[str] = []
+        if not selective:
+            # Legacy compatibility mode when caller didn't pass delivered_text/opened_refs
+            used_keys = list(surfaced_keys)
+        else:
+            deliv = str(delivered_text or "").strip()
+            for k, cand_txt in surfaced_map.items():
+                if self._is_text_actually_used(cand_txt, deliv, key=k):
+                    used_keys.append(k)
+
+        for k in used_keys:
+            ttl = self.self_lore_cooldown_sec if k.startswith("self:") else self.assoc_cooldown_sec
+            cd[k] = cur_ts + ttl
+
+        stats["surfaced"] += len(surfaced_keys)
+        stats["opened"] += len(opened_keys)
+        stats["actually_used"] += len(used_keys)
+        return {
+            "surfaced": surfaced_keys,
+            "opened": opened_keys,
+            "actually_used": used_keys,
+        }
 
     async def surface_associations(
         self,
@@ -507,6 +600,7 @@ class AssociationEngine:
         chosen_keys: list[str] = []
         chosen_slugs: list[str] = []
         chosen_ids: list[int] = []
+        chosen_key_texts: dict[str, str] = {}
         used_chars = 0
         for _, key, _, line, slug, iid in cands:
             if len(chosen_lines) >= max(1, int(max_items)):
@@ -515,6 +609,7 @@ class AssociationEngine:
                 break
             chosen_lines.append(line)
             chosen_keys.append(key)
+            chosen_key_texts[key] = line
             if slug:
                 chosen_slugs.append(slug)
             if iid > 0:
@@ -527,4 +622,5 @@ class AssociationEngine:
             self_slugs=chosen_slugs,
             item_ids=chosen_ids,
             focus_terms=focus_terms[:8],
+            key_texts=chosen_key_texts,
         )

@@ -154,16 +154,21 @@ CREATE TABLE IF NOT EXISTS portrait_details (
     stage           TEXT NOT NULL DEFAULT ''
 );
 
--- Phase 2: Relationship timeline (shared episodes per user in a chat; scrubbed by forget_me!)
+-- Phase 2 / v11.0: Relationship timeline (shared episodes with grounded action/reaction/unresolved anchors; scrubbed by forget_me!)
 CREATE TABLE IF NOT EXISTS relationship_events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id     INTEGER NOT NULL,
-    user_id     INTEGER NOT NULL,
-    kind        TEXT NOT NULL DEFAULT 'moment', -- moment | inside_joke | debate | help | art | praise | conflict | reconciliation | dream_note
-    summary     TEXT NOT NULL,
-    msg_id      INTEGER NOT NULL DEFAULT 0,
-    salience    INTEGER NOT NULL DEFAULT 5,
-    created_at  REAL NOT NULL
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id         INTEGER NOT NULL,
+    user_id         INTEGER NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'moment', -- moment | inside_joke | debate | help | art | praise | conflict | reconciliation | dream_note | promise | shift
+    summary         TEXT NOT NULL,
+    msg_id          INTEGER NOT NULL DEFAULT 0,
+    salience        INTEGER NOT NULL DEFAULT 5,
+    created_at      REAL NOT NULL,
+    slavik_action   TEXT NOT NULL DEFAULT '',
+    human_reaction  TEXT NOT NULL DEFAULT '',
+    unresolved_note TEXT NOT NULL DEFAULT '',
+    reaction_msg_id INTEGER NOT NULL DEFAULT 0,
+    evidence_kind   TEXT NOT NULL DEFAULT 'observation' -- observation | impression
 );
 CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
     ON relationship_events(chat_id, user_id, created_at DESC);

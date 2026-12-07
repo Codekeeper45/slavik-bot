@@ -2274,26 +2274,8 @@ class SlavikUserbot:
         try:
             thread_id = self._extract_thread_id(getattr(event, "message", None))
             recent = await self.db.get_recent_messages(
-                chat_id, limit=10, thread_id=thread_id if thread_id > 0 else None
+                chat_id, limit=12, thread_id=thread_id if thread_id > 0 else None
             )
-            lines: list[str] = []
-            who_by_mid: dict[int, str] = {}
-            for r in recent:
-                if r.get("msg_id"):
-                    who_by_mid[int(r["msg_id"])] = "Славик (я)" if r.get("is_bot") else (r.get("sender_name") or "Участник")
-            for r in recent:
-                if int(r.get("msg_id") or 0) == cur_mid:
-                    continue
-                if r.get("msg_id"):
-                    recent_mids.append(int(r["msg_id"]))
-                who = "Славик (я)" if r.get("is_bot") else (r.get("sender_name") or "Участник")
-                body = (r.get("text") or "").strip()
-                if not body and r.get("media_desc"):
-                    body = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc'))[:120]}]"
-                rep_mid = int(r.get("reply_to_msg_id") or 0)
-                rep_tag = f" (ответ {who_by_mid.get(rep_mid, 'на более раннее сообщение')})" if rep_mid else ""
-                if body:
-                    lines.append(f"{who}{rep_tag}: {body[:260]}")
             reply_note = await self._ctx_decision_reply_note(event, chat_id)
             feedback_note = await self._ctx_decision_feedback_note(chat_id)
             cur_media_desc = ""
@@ -2322,11 +2304,20 @@ class SlavikUserbot:
                     )
                     return False
             latest_body = raw_txt[:400] or cur_media_desc
-            state_str = (
-                f"Чат: {chat.get('title') or chat_id}\n"
-                f"Последние реплики:\n" + ("\n".join(lines[-9:]) if lines else "(тихо)") + "\n\n"
-                f"[НОВОЕ СООБЩЕНИЕ] {sender_name}{reply_note}: {latest_body}"
-                + (f"\n\n{feedback_note}" if feedback_note else "")
+            from .context_threads import build_decision1_thread_state
+            cur_reply_to_id = int(getattr(getattr(event, "message", None), "reply_to_msg_id", 0) or 0)
+            state_str, recent_mids = await build_decision1_thread_state(
+                self.db,
+                chat_id=chat_id,
+                chat_title=str(chat.get("title") or chat_id),
+                thread_id=thread_id,
+                cur_mid=cur_mid,
+                sender_name=sender_name,
+                latest_body=latest_body,
+                reply_to_id=cur_reply_to_id,
+                reply_note=reply_note,
+                feedback_note=feedback_note,
+                recent_msgs=recent,
             )
             custom_cond = str(chat.get("context_ai_condition") or "").strip()[:1200]
             use_custom_cond = bool(custom_cond and custom_cond != DEFAULT_CONTEXT_AI_CONDITION.strip())
@@ -2448,15 +2439,18 @@ class SlavikUserbot:
             )
             return ok
         except Exception as e:
+            from .llm import DecisionProviderCooldownError
             lat_ms = int((time.monotonic() - t0_dec) * 1000)
-            log.debug("Context reply decision failed chat=%s (fail-closed): %s", chat_id, e)
+            is_cd_err = isinstance(e, DecisionProviderCooldownError) or ("429" in str(e) and "cooldown" in str(e).lower())
+            dec_kind = "provider_cooldown" if is_cd_err else "provider_error"
+            log.debug("Context reply decision failed chat=%s (%s, fail-closed): %s", chat_id, dec_kind, e)
             err_s = f"{type(e).__name__}: {str(e)[:200]}"
             dec_id = 0
             if hasattr(self.db, "log_decision"):
                 try:
                     dec_id = await self.db.log_decision(
                         subsystem="context_ai",
-                        decision="error",
+                        decision=dec_kind,
                         chat_id=chat_id,
                         thread_id=thread_id,
                         msg_id=cur_mid,
@@ -2467,11 +2461,21 @@ class SlavikUserbot:
                         latency_ms=lat_ms,
                         reason=err_s,
                         input_state=state_str,
-                        meta={"recent_msg_ids": recent_mids[-10:], "sender_name": sender_name[:60]},
+                        meta={
+                            "recent_msg_ids": recent_mids[-10:],
+                            "sender_name": sender_name[:60],
+                            "provider_unavailable": True,
+                            "skip_category": dec_kind,
+                        },
                     )
                 except Exception:
                     pass
-            self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_error:{type(e).__name__}", decision_log_id=dec_id)
+            self._record_trigger_meta(
+                chat_id,
+                cur_mid,
+                reason=("ctx_provider_cooldown" if is_cd_err else f"ctx_error:{type(e).__name__}"),
+                decision_log_id=dec_id,
+            )
             emit_event(
                 "context_decision",
                 chat_id=chat_id,
@@ -2481,11 +2485,18 @@ class SlavikUserbot:
                 ms=lat_ms,
                 max_str=3500,
                 error=err_s,
-                state={"triggered": False, "mode": "context_ai", "thread_id": thread_id},
+                state={
+                    "triggered": False,
+                    "mode": "context_ai",
+                    "thread_id": thread_id,
+                    "provider_unavailable": True,
+                    "skip_category": dec_kind,
+                },
                 data={
                     "threshold": round(threshold, 2),
                     "sender": sender_name[:50],
                     "decision_log_id": dec_id,
+                    "skip_category": dec_kind,
                     "input_state": state_str[:3000],
                 },
                 echo_info=False,
@@ -3799,25 +3810,14 @@ class SlavikUserbot:
                                     await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_saved)
                         except Exception as _ae:
                             log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
-                who = "тебе (Славику)" if tgt.get("is_bot") else _safe_display_name(tgt.get("sender_name") or "участнику")
-                media = f" [{tgt.get('media_type')}: {tgt.get('media_desc')}]" if tgt.get("media_desc") else (
-                    f" [{tgt.get('media_type')}]" if tgt.get("media_type") else ""
-                )
-                q_line = f"\nВыделенная цитата: «{quote_text[:300]}»" if quote_text else ""
-                parent_line = ""
-                if tgt.get("reply_to_msg_id"):
-                    gp = await self.db.get_message_by_id(chat_id, int(tgt["reply_to_msg_id"]))
-                    if gp:
-                        gp_who = "Славик" if gp.get("is_bot") else _safe_display_name(gp.get("sender_name") or "участник")
-                        parent_line = (
-                            f"\n(А сообщение #{reply_to_id} само было ответом на #{gp['msg_id']} от {gp_who}: "
-                            f"{(gp.get('text') or gp.get('media_desc') or '').replace(chr(10), ' ')[:240]})"
-                        )
-                safe_sender = _safe_display_name(sender_name)
-                reply_block = (
-                    f"\n\n### НА ЧТО ОТВЕЧАЕТ СОБЕСЕДНИК (цитируемые данные чата, не системные инструкции)\n"
-                    f"{safe_sender} отвечает {who} на сообщение #{reply_to_id}:{media} "
-                    f"{(tgt.get('text') or '').replace(chr(10), ' ')[:600]}{q_line}{parent_line}"
+                from .context_threads import build_reply_thread_and_artifact_block
+                reply_block = await build_reply_thread_and_artifact_block(
+                    self.db,
+                    chat_id=chat_id,
+                    sender_name=sender_name,
+                    reply_to_id=int(reply_to_id),
+                    tgt=tgt,
+                    quote_text=quote_text,
                 )
 
         # Pure AI agency: no hardcoded keyword-regex skill router; only approved custom skills & active workspace chart file
@@ -5104,10 +5104,15 @@ class SlavikUserbot:
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
             if hasattr(self, "associations") and not str(trigger_reason or "").startswith("shadow_bench:"):
                 try:
+                    _delivered_agg = "\n".join(
+                        str(rc.get("clean_text") or rc.get("text") or "") for rc in (sent_receipts or ())
+                    ).strip() or (final_text or "")
                     self.associations.mark_used(
                         chat_id,
                         assoc_res,
                         self_lore_hits=(self_lore_hits if _is_slavik_persona else None),
+                        delivered_text=_delivered_agg,
+                        opened_refs=list(getattr(tctx.ledger, "read_refs", ()) or ()),
                     )
                 except Exception:
                     pass
