@@ -219,3 +219,71 @@ def test_video_director_grants_render_step_timeout_floor():
     src = inspect.getsource(vd.run_video_director)
     assert "is_final_render" in src
     assert "90.0 if is_final_render else 20.0" in src
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg missing")
+def test_verify_mashup_speakers_decodes_tv_range_yuv_checks_all_batches_and_dedups(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from PIL import Image
+
+    # Create a TV-range yuv420p MP4 (exact format where old `-vcodec mjpeg` silently failed on Kubik!)
+    mp4 = tmp_path / "tv_clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=0x224466:s=1280x720:r=30:d=0.4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-color_range", "tv",
+            str(mp4),
+        ],
+        check=True,
+    )
+
+    # 8 archive clips: indices 0..7, where #5 and #6 share the same 2s window (dedup test) and #7 is past the old 6-clip cap!
+    clips = [
+        {"kind": "tts", "src": "/workspace/tts.mp4", "speaker": "Гемини", "word": "Паштет"},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w1", "video_id": "v1", "cut": [10.0, 11.0]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w2", "video_id": "v2", "cut": [20.0, 21.0]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w3", "video_id": "v3", "cut": [30.0, 31.0]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w4", "video_id": "v4", "cut": [40.0, 41.0]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w5a", "video_id": "v5", "cut": [50.1, 50.8]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w5b", "video_id": "v5", "cut": [50.9, 51.5]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w6", "video_id": "v6", "cut": [60.0, 61.0]},
+        {"kind": "archive", "src": "/workspace/tv_clip.mp4", "speaker": "Гемини", "word": "w7", "video_id": "v7", "cut": [70.0, 71.0]},
+    ]
+
+    vision_calls: list[tuple[tuple[int, int], str]] = []
+
+    class _FakeLLM:
+        async def vision_describe(self, data: bytes, *, prompt: str, model: str, mime_type: str):
+            import io
+            im = Image.open(io.BytesIO(data))
+            vision_calls.append((im.size, prompt))
+            # Batch 1 has 6 unique tiles (w1..w6, with w5a+w5b deduplicated at tile #5) -> flag tile #5!
+            # Batch 2 has 1 tile (w7, index 8) -> flag tile #1!
+            if "«w5a»" in prompt:
+                return '{"bad": [5]}'
+            if "«w7»" in prompt:
+                return '{"bad": [1]}'
+            return '{"bad": []}'
+
+    res = asyncio.run(
+        am.verify_mashup_speakers_async(
+            clips,
+            read_ws_file=lambda p, max_bytes=0: (mp4, b""),
+            llm=_FakeLLM(),
+            db=None,
+            chat={},
+            settings=SimpleNamespace(default_aux_model="fake-vision"),
+        )
+    )
+    assert res["ok"] is True and res["checked"] is True
+    assert res["total_archive"] == 8
+    assert res["checked_clips"] == 8 and res["skipped_clips"] == 0
+    # Tile #5 in batch 1 maps to BOTH deduplicated indices 5 & 6; tile #1 in batch 2 maps to index 8 (past old cap of 6!)
+    assert res["bad_indices"] == [5, 6, 8]
+    assert len(vision_calls) == 2
+    # Lower-65% magnified tiles are 640x240 -> batch 1 (6 tiles = 3x2) is 1920x480, batch 2 (1 tile) is 640x240
+    sizes = sorted(sz for sz, _ in vision_calls)
+    assert sizes == [(640, 240), (1920, 480)]
+
