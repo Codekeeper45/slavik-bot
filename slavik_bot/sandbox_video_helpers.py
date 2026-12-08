@@ -11,6 +11,7 @@ burn_subtitles, mix_or_replace_audio, make_video_sticker, convert_media).
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -1595,3 +1596,67 @@ class TavilySandboxClient:
             "- tavily.map(url, instructions='', max_depth=2, limit=40)\n"
             "- tavily.raw('search'|'extract'|'crawl'|'map', payload_dict) — сырой POST в Tavily REST API"
         )
+
+_FONT_DIRS = ("/usr/share/fonts", "/usr/local/share/fonts", "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts")
+_FONT_PREF = {
+    "serif_italic": ("noto/NotoSerif-Italic.ttf", "liberation/LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf"),
+    "serif_bold": ("noto/NotoSerif-Bold.ttf", "dejavu/DejaVuSerif-Bold.ttf", "liberation/LiberationSerif-Bold.ttf"),
+    "serif": ("dejavu/DejaVuSerif.ttf", "noto/NotoSerif-Regular.ttf", "liberation/LiberationSerif-Regular.ttf"),
+    "mono": ("dejavu/DejaVuSansMono.ttf", "paratype/PTM55F.ttf", "liberation/LiberationMono-Regular.ttf"),
+    "bold": ("inter/Inter-Bold.otf", "dejavu/DejaVuSans-Bold.ttf", "noto/NotoSans-Bold.ttf"),
+    "italic": ("noto/NotoSans-Italic.ttf", "dejavu/DejaVuSans-Oblique.ttf", "liberation/LiberationSans-Italic.ttf"),
+    "sans": ("dejavu/DejaVuSans.ttf", "inter/Inter-Regular.otf", "noto/NotoSans-Regular.ttf"),
+}
+
+
+def _font_files() -> list[str]:
+    out: list[str] = []
+    for root in _FONT_DIRS:
+        for dp, _dn, fns in os.walk(root):
+            out.extend(os.path.join(dp, fn) for fn in fns if fn.lower().endswith((".ttf", ".otf", ".ttc")))
+    return out
+
+
+def font_fallback(path: str) -> str:
+    """Closest installed font for a missing path: same file name elsewhere, else same family kind and style."""
+    files = _font_files()
+    base = os.path.basename(str(path)).lower()
+    for f in files:
+        if os.path.basename(f).lower() == base:
+            return f
+    n = base.replace("-", "").replace("_", "")
+    italic = "italic" in n or "oblique" in n
+    bold = "bold" in n or "black" in n or "heavy" in n
+    serif = "serif" in n and "sans" not in n or any(k in n for k in ("times", "georgia", "garamond", "playfair", "lora", "merriweather"))
+    kind = ("mono" if "mono" in n or "courier" in n else
+            "serif_italic" if serif and italic else "serif_bold" if serif and bold else "serif" if serif else
+            "bold" if bold else "italic" if italic else "sans")
+    for rel in _FONT_PREF[kind] + _FONT_PREF["sans"]:
+        for f in files:
+            if f.endswith("/" + rel) or os.path.basename(f) == os.path.basename(rel):
+                return f
+    return files[0] if files else ""
+
+
+def install_font_fallback() -> None:
+    """A render must never die on a font path that is missing in this image (it killed a whole video once)."""
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return
+    if getattr(ImageFont.truetype, "_slavik_fallback", False):
+        return
+    orig = ImageFont.truetype
+
+    def truetype(font=None, size=10, *a, **kw):
+        try:
+            return orig(font, size, *a, **kw)
+        except OSError:
+            if isinstance(font, (str, os.PathLike)):
+                alt = font_fallback(os.fspath(font))
+                if alt:
+                    return orig(alt, size, *a, **kw)
+            raise
+
+    truetype._slavik_fallback = True  # type: ignore[attr-defined]
+    ImageFont.truetype = truetype

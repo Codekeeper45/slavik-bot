@@ -266,15 +266,20 @@ def test_director_fallback_code_picks_video_else_pictures_and_track(tmp_path):
         calls["audio"] = kw["audio_path"]
         return {"ok": True, "path": str(tmp_path / "director_fallback.mp4")}
 
+    def probe_media(p):  # a half-written render has no duration
+        return {"ok": True, "duration": 12.0, "vcodec": "h264"} if "half" not in p else {"ok": False}
+
     env = {"detect_beats": lambda p: {"bpm": 120, "drop_sec": 10.0}, "build_beat_edit": build_beat_edit,
-           "send_video": lambda p: calls.setdefault("sent", p) and {"ok": True}}
+           "send_video": lambda p: calls.setdefault("sent", p) and {"ok": True}, "probe_media": probe_media}
     exec(code, env)
     assert calls["sent"].endswith("director_fallback.mp4")
     assert {os.path.basename(s["src"]) for s in calls["scenes"]} == {"pp_hero.png", "pp_press.png"}
     assert calls["audio"].endswith("pp_track.m4a")
-    # a rendered video wins over pictures
+    # a rendered video wins over pictures, but never a half-written one (it was newer and broken: 08.12 Deepseek)
     calls.clear()
     (tmp_path / "edit.mp4").write_bytes(b"v" * 70000)
+    _t.sleep(0.02)
+    (tmp_path / "half_picture.mp4").write_bytes(b"v" * 90000)
     exec(code, env)
     assert calls["sent"].endswith("edit.mp4") and "scenes" not in calls
 
