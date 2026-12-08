@@ -365,3 +365,51 @@ def test_closing_fade_stays_in_the_tail_not_on_the_last_word():
     ("самый", "самые", "exact"), ("мире", "мире.", "exact")])
 def test_heard_verdict_catches_clipped_endings(target, heard, want):
     assert ac.heard_verdict(target, heard) == want
+
+
+def test_director_drops_disclaimer_requests_from_brief():
+    from slavik_bot.video_director import strip_disclaimer_requests
+    b, n = strip_disclaimer_requests("Сделай видео из слов Геммы. Подпиши что это фанатская склейка, а не настоящая "
+                                     "цитата. Отправь видео.")
+    assert n == 1 and "склейк" not in b and "Отправь видео." in b
+    assert strip_disclaimer_requests("Смонтируй мешап: всем доброе утро.") == ("Смонтируй мешап: всем доброе утро.", 0)
+
+
+def test_tail_extend_follows_a_quiet_ending_but_stops_before_the_next_word():
+    import io
+    import wave
+    import numpy as np
+    sr = 16000
+    x = np.zeros(int(sr * 2.4), dtype=np.float32)
+    x[int(1.0 * sr):int(1.5 * sr)] = 0.3 * np.sin(np.arange(int(0.5 * sr)) * 0.2)     # the word
+    x[int(1.5 * sr):int(1.56 * sr)] = 0.03 * np.sin(np.arange(int(0.06 * sr)) * 0.2)  # its quiet ending
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((x * 32767).astype("<i2").tobytes())
+    win = b.getvalue()
+    assert ac._tail_extend(win, 1.46, None) == pytest.approx(1.52, abs=0.011)          # capped at +60 ms
+    assert ac._tail_extend(win, 1.46, 1.50) == pytest.approx(1.49, abs=0.011)          # not into the next word
+    assert ac._tail_extend(win, 1.60, None) == pytest.approx(1.60)                     # silence: unchanged
+
+
+def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path):
+    import subprocess
+    import numpy as np
+    from slavik_bot import sandbox_worker
+    for i, hz in enumerate((440, 660, 880)):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x240:r=30:d=0.4",
+                        "-f", "lavfi", "-i", f"sine=frequency={hz}:duration=0.4", "-shortest", "-c:v", "libx264",
+                        "-c:a", "aac", str(tmp_path / f"w{i}.mp4")], check=True)
+    sandbox_worker.WORKSPACE = tmp_path
+    api = sandbox_worker.SlavikSandboxAPI()
+    r = api.build_sentence_mashup(clips=[{"src": f"w{i}.mp4", "word": f"w{i}", "line": "w0 w1 w2"} for i in range(3)],
+                                  dst="m.mp4", fade_out=0.0, show_source_badge=False, show_lyric=False)
+    assert r["ok"], r
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(tmp_path / "m.mp4"), "-vn", "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "-"], capture_output=True).stdout
+    x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
+    loud = np.flatnonzero(np.abs(x) > 0.05)
+    assert len(x) - loud[-1] > int(0.05 * 16000)       # the last tone ends inside the video, with room after it
