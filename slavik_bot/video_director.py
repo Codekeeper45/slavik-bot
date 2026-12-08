@@ -318,7 +318,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     tools_used: list[str] = []
     media_sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0)
     sent_media_before = bool(getattr(ctx, "sent_media_in_turn", False) or getattr(ctx, "sent_media", False))
+    sent_files_before = len(getattr(ctx, "sent_files_log_in_turn", None) or [])
     qa_checked_after_repl = False
+    last_qa_snippet = ""
+    last_send_snippet = ""
     did_repl = False
     nudged_qa = False
     final_report = ""
@@ -434,13 +437,19 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             tname = str((tc.get("function") or {}).get("name") or "")
             if tname == "python_repl":
                 did_repl = True
-                # If inspect_video was called directly inside python_repl output, count it as QA too
-                if "[ВИДЕО:" in out_str or "Речь/аудиодорожка:" in out_str:
+                tc_args_s = str((tc.get("function") or {}).get("arguments") or "")
+                # If inspect_video / verify_mashup ran inside python_repl output, capture factual QA too
+                if "[ВИДЕО:" in out_str or "Речь/аудиодорожка:" in out_str or "verify_mashup" in tc_args_s or '"score":' in out_str:
                     qa_checked_after_repl = True
-                elif "send_video" not in str((tc.get("function") or {}).get("arguments") or ""):
+                    last_qa_snippet = out_str.strip()[-900:]
+                elif "send_video" not in tc_args_s:
                     qa_checked_after_repl = False
+                if "send_video" in tc_args_s and out_str.strip():
+                    last_send_snippet = out_str.strip()[-400:]
             elif tname == "inspect_video":
                 qa_checked_after_repl = True
+                if out_str.strip():
+                    last_qa_snippet = out_str.strip()[-900:]
 
             # Keep director context compact so multi-round renders stay sharp and under context limits
             clipped = out_str if len(out_str) <= 9000 else (out_str[:6500] + "\n…[обрезано]…\n" + out_str[-1500:])
@@ -491,6 +500,15 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     status_tag = "ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ (НЕ дублируй отправку — просто ответь живо от лица Славика!)" if delivered_now else (
         "ВИДЕО НЕ ОТПРАВЛЕНО (см. путь/причину в отчёте режиссёра ниже)"
     )
+    sent_files_now = list(getattr(ctx, "sent_files_log_in_turn", None) or [])[sent_files_before:]
+    factual_bits: list[str] = []
+    if sent_files_now:
+        factual_bits.append("Отправлено в чат: " + ", ".join(str(x) for x in sent_files_now[-3:]))
+    elif last_send_snippet and not final_report:
+        factual_bits.append(f"Вывод отправки:\n{last_send_snippet}")
+    if last_qa_snippet and not final_report:
+        factual_bits.append(f"Последний QA (ориентируйся строго на факты, не додумывай отсутствующие слова):\n{last_qa_snippet}")
+    factual_block = ("\n".join(factual_bits) + "\n") if factual_bits else ""
     return (
         f"[VIDEO_DIRECTOR ({director_model}) · {rounds_done} раундов · {len(tools_used)} тулов · {elapsed_sec}с · "
         f"QA={'OK' if qa_checked_after_repl else 'не подтверждён'}]\n"
@@ -499,7 +517,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
            "пометки ломают шутку (решение Owner).\n" if (is_mashup or is_toster) else "")
         + "\n"
         + (f"{final_report}\n" if final_report else "")
+        + factual_block
         + (f"Причина остановки: {stop_reason}.\n" if stop_reason else "")
         + (f"{fallback_note}.\n" if fallback_note else "")
-        + ("" if (final_report or stop_reason or fallback_note) else "Субагент завершил работу без текстового резюме.")
+        + ("" if (final_report or factual_block or stop_reason or fallback_note) else "Субагент завершил работу без текстового резюме.")
     )

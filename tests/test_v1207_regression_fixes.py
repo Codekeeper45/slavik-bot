@@ -274,3 +274,77 @@ def test_p03_p29_p210_skills_hygiene_and_ungrounded_whitelists():
     for tool_name in ("web_extract", "web_crawl", "web_map", "toster_archive", "chat_analytics", "chat_info", "inspect_video"):
         assert SlavikUserbot._detect_ungrounded_claim(claim, {tool_name}) == ""
     assert {"fetch_url", "web_digest_link", "inspect_attachment", "live_quote", "find_chat_references"} <= SlavikUserbot.CONTEXT_RECON_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_v1208_video_director_empty_summary_includes_factual_qa_and_sent_file():
+    from slavik_bot.video_director import run_video_director
+
+    rounds = {"n": 0}
+
+    class _FakeLLM:
+        async def chat_complete(self, messages, **kw):
+            rounds["n"] += 1
+            if rounds["n"] == 1:
+                tc = {"id": "c1", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "send_video(\'/workspace/kimi_4734.mp4\')"}'}}
+                return {"raw_message": {"role": "assistant", "content": "", "tool_calls": [tc]}, "tool_calls": [tc], "content": ""}
+            if rounds["n"] == 2:
+                tc = {"id": "c2", "type": "function", "function": {"name": "inspect_video", "arguments": '{"file_path": "/workspace/kimi_4734.mp4"}'}}
+                return {"raw_message": {"role": "assistant", "content": "", "tool_calls": [tc]}, "tool_calls": [tc], "content": ""}
+            # Model finishes with empty text (the exact #4734/#4746 failure mode)
+            return {"raw_message": {"role": "assistant", "content": ""}, "tool_calls": [], "content": ""}
+
+    class _FakeExec:
+        async def execute(self, name, args):
+            if name == "python_repl":
+                ctx.media_sends_in_turn += 1
+                ctx.sent_media_in_turn = True
+                ctx.sent_files_log_in_turn.append("kimi_4734.mp4 (1.1s)")
+                return "{'ok': True, 'sent_msg_id': 4736}"
+            if name == "inspect_video":
+                return "Речь/аудиодорожка: «Мне импонирует» (1.1с, слов «суп» и «Гемини» нет)."
+            return ""
+
+    ctx = SimpleNamespace(
+        chat_id=-1001000001573,
+        msg_id=4734,
+        sender_name="Бородатый Агент",
+        chat={"title": "Test", "allow_nsfw": 0},
+        llm=_FakeLLM(),
+        settings=SimpleNamespace(default_video_director_model="gpt-6.2-sol", default_video_director_effort="medium"),
+        media_sends_in_turn=0,
+        sent_media_in_turn=False,
+        sent_files_log_in_turn=[],
+        db=None,
+    )
+    out = await run_video_director(_FakeExec(), ctx, {"brief": "Кими говорит Мне импонирует суп Гемини", "mode": "mashup", "deliver": True})
+    assert "Субагент завершил работу без текстового резюме" not in out
+    assert "kimi_4734.mp4" in out
+    assert "Мне импонирует" in out
+
+
+def test_v1208_archive_clips_preserves_voiceless_sibilant_onset(monkeypatch):
+    import asyncio
+    from slavik_bot import archive_clips as ac
+
+    async def fake_wav(vid, st, en, pad=True):
+        return b"wav"
+
+    async def loc_skazki(wav):
+        return [{"word": "сказки", "start": 1.0, "end": 1.5}]
+
+    async def loc_mafia(wav):
+        return [{"word": "мафия", "start": 1.0, "end": 1.5}]
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    monkeypatch.setattr(ac, "TAIL_EXTEND", False)
+    cd = {"video_id": "HQkvGOGAe1Y", "start_sec": 1952.4, "end_sec": 1952.9, "aligned": False}
+
+    # Fish 40ms trim on «сказки» (starts with 'с'): head trim capped to 10ms instead of 40ms!
+    got_sk = asyncio.run(ac.locate_word("сказки", cd, [(loc_skazki, 0.04, 0.04)], asyncio.Semaphore(2)))
+    assert got_sk == pytest.approx((1951.4 + 1.0 + 0.01, 1951.4 + 1.5 - 0.04))
+
+    # Non-fricative «мафия» keeps standard 40ms Fish head trim
+    got_mf = asyncio.run(ac.locate_word("мафия", cd, [(loc_mafia, 0.04, 0.04)], asyncio.Semaphore(2)))
+    assert got_mf == pytest.approx((1951.4 + 1.0 + 0.04, 1951.4 + 1.5 - 0.04))
+

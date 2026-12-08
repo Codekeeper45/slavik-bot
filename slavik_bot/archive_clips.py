@@ -624,13 +624,15 @@ async def _locate(word: str, cd: dict[str, Any], locators: Any,
             if 0.05 <= e0 - s0 <= 0.9 * len(tt) + 1.0:
                 return (s0, e0), a, wav
             continue
-        # «я», «в»: 2x40 ms ate half the word (08.12): trims scale with the edge word's length
-        k_s = min(1.0, 0.15 * (float(w0["end"]) - w_s) / max(1e-3, trim_s, trim_e))
+        # «я», «в»: 2x40 ms ate half the word (08.12): trims scale with the edge word's length.
+        # Quiet voiceless fricative/sibilant onsets («сказки» -> «каски», #4744): don't trim 40 ms into the start.
+        eff_trim_s = (0.01 if trim_s > 0.02 else trim_s) if (t and t[0] in "сшщфхцч") else trim_s
+        k_s = min(1.0, 0.15 * (float(w0["end"]) - w_s) / max(1e-3, eff_trim_s, trim_e))
         k_e = min(1.0, 0.15 * (w_e - float(w1["start"])) / max(1e-3, trim_s, trim_e))
         later = [float(x["start"]) for x in words if float(x.get("start") or 0) > float(w1["start"]) + 0.02]
         e_rel = (_tail_extend(wav, w_e - trim_e * k_e, min(later) if later else None) if TAIL_EXTEND
                  else w_e - trim_e * k_e)
-        s0, e0 = a + w_s + trim_s * k_s, a + e_rel
+        s0, e0 = a + w_s + eff_trim_s * k_s, a + e_rel
         if 0.05 <= e0 - s0 <= (2.5 if len(tt) == 1 else 0.9 * len(tt) + 1.0):
             return (s0, e0), a, wav
     return None, a, wav
