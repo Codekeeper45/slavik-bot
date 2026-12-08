@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Жизненный цикл хода в Telegram"
-description: "Уровень 3: сквозной путь сообщения в Slavik Bot v11.9 — наблюдение ассоциаций, триггеры Decision-1, последовательный пайплайн System 1 + Associations → StyleCoach, тул-луп (MAX_TURN_WALL_SEC=900s, video_director=600s, python_repl=420s), антибан-доставка burst_sender, отложенная доставка медиа media_outbox.py и graceful SIGTERM."
+description: "Уровень 3: сквозной путь сообщения в Slavik Bot v12.0 — наблюдение ассоциаций, триггеры Decision-1, последовательный пайплайн System 1 + Associations → StyleCoach, умная маршрутизация видеомонтажа, тул-луп (MAX_TURN_WALL_SEC=900s, video_director=600s, python_repl=420s), антибан-доставка burst_sender, отложенная доставка медиа media_outbox.py, graceful SIGTERM и исправленный restart_guard.py."
 tags:
   - telegram
   - turn-lifecycle
@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T08:41:15.500Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-f8b29e48a94c1298bd0aa689
     resource: repo://scripts/restart_guard.py
@@ -35,6 +35,8 @@ sources:
     resource: repo://slavik_bot/llm.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
+  - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
+    resource: repo://slavik_bot/persona.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
@@ -49,7 +51,7 @@ sources:
     resource: repo://slavik_bot/typos.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-08T08:41:15.500Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -136,7 +138,8 @@ sequenceDiagram
    - Готовый видеорендер, не успевший отправиться в свой ход (или поставленный в очередь оператором), записывается атомарно (`tmp` → `rename`) через `enqueue_media()` в `data/outbox/<id>.json`.
    - Фоновый тикер `run_outbox_ticker(bot)` каждые `OUTBOX_TICK_SEC = 30 с` вызывает `deliver_outbox_once(bot)`: сначала восстанавливает зависшие после рестарта `*.sending` файлы старше `OUTBOX_SENDING_STALE_SEC = 300 с` (`_recover_stale_sending`), валидирует JSON-объект и свежесть (`<= 24 ч`), проверяет `bot.authorized`, `chat.enabled` и `chat.allow_media`, и отправляет файл ровно тем же путём `ToolExecutor._sandbox_rpc("send_video", ...)` (preflight QA + Telegram preparation + `MediaEgressGate`).
    - Временные сбои (`retryable` / `TimeoutError` / `ConnectionError` / `OSError`) автоматически возвращают элемент в очередь до `OUTBOX_MAX_ATTEMPTS = 3`; итог переносится в `outbox/done/` или `outbox/failed/`.
-   - В `slavik_bot/main.py#L31-L49` подкласс `_Server(uvicorn.Server)` перехватывает `SIGINT`/`SIGTERM` без повторного переброса сигнала, чтобы блок `finally` всегда выполнял `bot.stop()`, `llm.close()` и `db.close()`. Перед любым плановым рестартом сервиса на Kubik запускается `scripts/restart_guard.py --minutes 20`, проверяющий отсутствие активных ходов.
+   - В `slavik_bot/main.py#L31-L49` подкласс `_Server(uvicorn.Server)` перехватывает `SIGINT`/`SIGTERM` без повторного переброса сигнала, чтобы блок `finally` всегда выполнял `bot.stop()`, `llm.close()` и `db.close()`. Перед любым плановым рестартом сервиса на Kubik запускается `scripts/restart_guard.py --minutes 20`: в `v12.0` (`scripts/restart_guard.py#L34-L39`) `scan()` сбрасывает незакрытые записи `turns`, `arts` и `directors` от умершего процесса при встрече события `lifecycle` с фазой `starting` или `ready`, исключая ложные `ЗАНЯТО` после предыдущего рестарта и одновременно надёжно фиксируя живую работу, начатую после запуска.
+   - В `slavik_bot/persona.py#L276` (`AUTONOMOUS_SKILLS_RULES`) добавлена умная маршрутизация видеомонтажа: простая фраза или диалог персонажа Тостера идёт напрямую в быстрый `toster_archive(action="mashup")` (~1 мин, с авто-QA спикеров), а эдиты под музыку, песни, Kimo, дубляж и точечные правки — в субагента `video_director`.
 
 > [!WARNING]
 > В `tests/test_v78_perf_and_timeouts.py#L33-L52` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `420.0 if item["fn"] == "python_repl" else 150.0`, `600.0 if item["fn"] == "video_director"`, `MAX_TURN_WALL_SEC == 900.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и кросс-модульные атрибуты.

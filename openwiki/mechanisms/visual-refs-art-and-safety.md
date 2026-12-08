@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T07:21:35.354Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -35,7 +35,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-generated: { by: "antigravity", at: "2026-12-07T07:21:35.354Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -122,10 +122,10 @@ sequenceDiagram
    - В обычном режиме поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L764`): когда аватарок больше, чем свободных слотов модели, лишние собираются на единый подписанный лист `make_avatar_cast_sheet()` (`batch_helpers.py#L785`, устойчивый к битым файлам и точно подрезающий длинные подписи по `draw.textlength`), а `pending_avs` индексируется по номеру слота (без коллизий одинаковых имён). Лимиты вывода и метаданных подняты соответственно (`format_art_refs_caption` до 12 аватарок, `format_art_generation_meta` и `refs_planned` до 16 рефов).
    - Все запросы лора внутри `ArtPipeline` и `send_fandom_image` используют строго `kind="community"` (и отфильтровывают `self_*` в `list_lore_for_chat`), чтобы личные заметки Славика никогда не утекали в промпты генерации изображений.
    - Кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
-2. **Генерация (Ст. 6 Конституции), групповая полнота Visual QA и поздние in-flight уточнения (`art_pipeline.py#L1435-L1505`, `#L1925-L2020`, `tool_domains/dispatch.py#L338-L410`, `v11.1`):**
+2. **Генерация (Ст. 6 Конституции), групповая полнота Visual QA и поздние in-flight уточнения (`art_pipeline.py#L1435-L1505`, `#L1925-L2020`, `tool_domains/dispatch.py#L351-L425`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
    - `visual_qa_check()` принимает явные списки `expected_people` (все запрошенные участники группового портрета) и `unverified_people` (участники без загруженного референса): при непустом `missing_people` QA принудительно выставляет `ok=False` и запускает `qa_repair`, а для участников без рефа дописывает «сходство не подтверждено для: ...» (`#2073–2075`).
-   - В `v11.1` `ArtJob` хранит `reply_to_msg_id`, `stage_generation_started`, `pending_clarifications`, `applied_clarifications_count` и `late_edit_applied`. Метод `attach_clarification_to_active_job()` и маршрутизация в `dispatch.py#L338-L410` (ДО списания квоты!) работают в двух фазах: до старта рендера вшивают правку напрямую (`folded=True`), а **после старта рендера** (`stage_generation_started=True`) ставят реальный автоматический проход `clarification_edit` (`queued_late_edit=True`), который `_drain_late_clarifications()` в `_run_job()` исполняет сразу после первого рендера (беря свежий кадр как Reference #1 + сохраняя правку в `prompt` на случай `qa_repair`) и повторно проверяет перед финальной доставкой. При этом новые независимые заказы того же пользователя (даже со словами «фон» или «очки», начинающиеся с `нарисуй`/`сгенерируй`/`создай` без реплая на активный джоб и без перекрытия темы) явно исключаются (`is_fresh_standalone_order`) и никогда не перехватываются как уточнение!
+   - В `v11.1` `ArtJob` хранит `reply_to_msg_id`, `stage_generation_started`, `pending_clarifications`, `applied_clarifications_count` и `late_edit_applied`. Метод `attach_clarification_to_active_job()` и маршрутизация в `dispatch.py#L351-L425` (ДО списания квоты!) работают в двух фазах: до старта рендера вшивают правку напрямую (`folded=True`), а **после старта рендера** (`stage_generation_started=True`) ставят реальный автоматический проход `clarification_edit` (`queued_late_edit=True`), который `_drain_late_clarifications()` в `_run_job()` исполняет сразу после первого рендера (беря свежий кадр как Reference #1 + сохраняя правку в `prompt` на случай `qa_repair`) и повторно проверяет перед финальной доставкой. При этом новые независимые заказы того же пользователя (даже со словами «фон» или «очки», начинающиеся с `нарисуй`/`сгенерируй`/`создай` без реплая на активный джоб и без перекрытия темы) явно исключаются (`is_fresh_standalone_order`) и никогда не перехватываются как уточнение!
    - Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
 3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**
    - До 6 вызовов `generate_art` и последующие `send_web_image` в одном ходе резервируют слоты в `TurnAlbum` и уходят одним нативным Telegram-альбомом в порядке вызовов.
@@ -157,7 +157,7 @@ sequenceDiagram
    - в 18+ режиме (`allow_nsfw=True`): ключ кэша изолируется суффиксом `f"{sha}:nsfw=1"` с пустым `dhash=""` (`media_gate.py:197-205, 267-269`), чтобы взрослые арты, прошедшие проверку красных линий в 18+ чате, никогда не отравляли SFW-кэш и `dHash`-пул.
 3. **Многокадровая проверка анимаций и видео:**
    - для GIF/WebP `LLMClient.check_image_safety(..., allow_nsfw=...)` проверяет до 4 кадров;
-   - для видео `extract_video_frames()` извлекает через `ffprobe`/`ffmpeg` до 4 равномерных кадров (если на длинном видео удалось достать `< 2` кадров — **жёсткий fail-closed блок** `video_decode_failed`).
+   - для видео `extract_video_frames()` (`media_gate.py#L98-L171`) извлекает через `ffprobe`/`ffmpeg` до 4 равномерных кадров (с аккуратным `proc.kill()` при `CancelledError`/таймауте; если на длинном видео удалось достать `< 2` кадров — **жёсткий fail-closed блок** `video_decode_failed`).
 4. **Аудит и fail-closed:** `assert_safe(..., allow_nsfw=...)` при `safe=False` поднимает `PermissionError("ОТКАЗ_ФИЛЬТРА: ...")`, все решающие вердикты пишутся в `media_safety_cache` и `audit_log` (`image_safety`, с меткой `[18+]` для 18+ проверок), а временные сбои (`safety_check_unavailable`, `video_decode_failed`) не кэшируются.
 
 ---
@@ -182,7 +182,7 @@ sequenceDiagram
 - Для генерации артов (`ArtPipeline` и `visual_qa_check`) в соответствии со Ст. 6 Конституции локальные NSFW-фильтры сняты в пользу встроенных фильтров самой модели-генератора, при этом в `allow_nsfw=True` чатах стикеры по-прежнему не добавляются в публичный стикерпак Славика.
 
 ### Наблюдения и техдолг
-- `slavik_bot/art_pipeline.py` (`2 789` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA (вкл. полноту групповых портретов и in-flight уточнения), интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
+- `slavik_bot/art_pipeline.py` (`2 986` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA (вкл. полноту групповых портретов и in-flight уточнения), интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
 
 ### Рекомендации
 - Регулярно следить в телеметрии за счётчиком `caption_traps_caught` в `ref_deep_search` и событиями `art_safety_block`: они показывают, сколько ложных референсов отбил RefEngine 2.0 и как отрабатывает пиксельный фильтр в обоих режимах.

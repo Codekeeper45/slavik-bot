@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:c9df97093b71ebc4860d25dc00659d05bab62436a420337b64678b5b5429259f",
+  "pageVersion": "sha256:31778a26e1ba7a03a2a7cde7146740ad04d0bb0b62c66316a52cc4b6a88363c7",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
@@ -58,11 +58,11 @@
     },
     {
       "id": "claim_644ffc7ae78b41dda0288025998216da",
-      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints (OpenCode Go, OpenRouter, CliProxy, Fish Audio s3-pro-free, Google GenAI), owner identity, toster_archive_db/toster_archive_chats, anti-ban limits, and default chat/aux/audio/video/video_director/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
+      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints (OpenCode Go, OpenRouter, CliProxy plus optional cliproxy_management_password, Fish Audio s3-pro-free, Google GenAI), owner identity, toster_archive_db/toster_archive_chats, anti-ban limits, and default chat/aux/audio/video/video_director/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L23-L79",
-          "version": "repo-lines-v1:sha256:c9a3006c2edc436873aec1c6493e9eceb4a943cfd58f97e1b341443c258ff877:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/config.py#L23-L80",
+          "version": "repo-lines-v1:sha256:622bf2c02e1f53a4b9655249b51f86736d14cd3e4e783997b40f55086dd4449b:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
@@ -115,10 +115,20 @@
           "version": "repo-file-v1:sha256:a18fd843b477a2c4748212625692bac1f4b864eef98c2ee850430dbe0c9cbcd2"
         }
       ]
+    },
+    {
+      "id": "claim_e79d8d94586c4ef8acf4ba288a194f70",
+      "statement": "collect_providers_health in slavik_bot/providers_health.py aggregates live status for CliProxy (/v1/models plus optional /v0/management/auth-files and quota probes when CLIPROXY_MANAGEMENT_PASSWORD is set), OpenCode Go, OpenRouter, Fish Audio, Google Direct STT 429 cooldowns, and Studio/Archive tools with masked account labels.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/providers_health.py#L416-L514",
+          "version": "repo-lines-v1:sha256:41e9eff8cefe1a967a1e1a70f02787f52095c462c2354b53227a48350788cbce:eyJzZWxlY3RlZExpbmVDb3VudCI6OTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4ZjU1YWM0NWEzMmFlNTVjYjc0MTA2NjU5N2ExZjMzNDM1YjhjNmQxYmRmZWZiNzJkMjFkYzRhZTcxZTI1NjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEwYzdjNzA5NmE3ZGVmMDM0MTBiOGViYjkwMDQ3ZDgxMGM4OTZlNjVlNTJmYjg0N2JmOTFhNDc1ZTljZmU0ZDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA0YTRlZmZmOTY3YTYxZDgxZDIxZWI4YjRmZmFjZWM2YTBlOGY3OTJkNDU0Njk1OTUwNGQ0NWM5OGJiM2M2NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-08T08:41:15.500Z"
+    "at": "2026-12-08T09:51:05.742Z"
   }
 }

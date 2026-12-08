@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "LLM-шлюз, роутинг моделей, Decision-1 и голос"
-description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy, OpenRouter), субагент video_director (gpt-6.2-sol, 420 с), Decision-1, Vision, видео-зрение stealth/tinsel-alpha, STT-контур (прямой Google GenAI с эскалируемым 429-кулдауном + OpenRouter word_times/hear_clip fallback + кэш неподдерживаемых аудио-моделей), Fish Audio s3-pro-free с 20 верифицированными голосами ТостерСкрипт и защитой неозвученных персонажей (v11.9.3)."
+description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy + диагностика квот аккаунтов providers_health.py, OpenRouter), субагент video_director (gpt-6.2-sol, 420 с), Decision-1, Vision, видео-зрение stealth/tinsel-alpha, STT-контур (прямой Google GenAI с эскалируемым 429-кулдауном + OpenRouter word_times/hear_clip fallback), Fish Audio s3-pro-free с 20 верифицированными голосами ТостерСкрипт (v12.0)."
 tags:
   - llm
   - decision-1
@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T08:41:15.500Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
@@ -26,11 +26,13 @@ sources:
     resource: repo://slavik_bot/llm.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-f06a85792b1b4065435c6587
+    resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-generated: { by: "antigravity", at: "2026-12-08T08:41:15.500Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -135,11 +137,17 @@ flowchart LR
 - **Верифицированный каст голосов нейрошоу ТостерСкрипт (`slavik_bot/fish_voice.py#L33-L122`):** содержит **20** проверенных на Fish Audio голосов персонажей (`TOSTERSCRIPT_FISH_VOICES`: Тостер, Гемини, Гемма, Клод/Опус, Дипсик, Мистраль, ЧатГПТ, Грок, Кодекс, Чат Твича, ГигаЧат, Перплексити, ЯндексГПТ, Минимакс, Алиса, а также добавленные в `v11.9` от тех же авторов сообщества `Зая`, `Мимо`, `Девстраль`, `Хайку`, `Фэйбл`). `resolve_fish_character_voice()` резолвит имя/падеж в точный hex `voice_id`, а `UNVOICED_TOSTER_CHARACTERS` + `is_unvoiced_toster_character()` (`fish_voice.py#L68-L83`) жёстко блокируют тихую подмену персонажей без верифицированного голоса (`Кими`, `Квен`, `Флэш`, `Пикстраль`, `Солар`, `Астра` и др.) случайным голосом из общего каталога Fish Audio (регрессия `#4708`).
 - **Многоголосая озвучка на Fish Audio `s3-pro-free`:** поддерживается напрямую в `synthesize_voice_ogg(..., speakers=[...])` (разбирает диалог `Спикер: реплика`, синтезирует каждую строку отдельным голосом Fish `s3-pro-free` и плавно склеивает через `ffmpeg` с паузой `0.20с` и выравниванием `dynaudnorm`), а также через студийные хелперы `build_multivoice_track()` и `dub_video()` в `slavik_bot/sandbox_audio_mashup.py` (см. [Инструменты, видео-режиссёр (GPT 6.2 Sol), Docker-песочница и навыки](./tools-sandbox-and-skills.md)).
 
+### 6. Диагностика здоровья провайдеров и лимиты аккаунтов CliProxy (`v12.0`, `slavik_bot/providers_health.py`)
+- Модуль `providers_health.py` (`collect_providers_health()`) собирает живой снимок состояния всех провайдеров (кэш 30 с базовый / 180 с для опроса квот CliProxy) и отдаёт его на главный экран панели через `GET /api/v2/providers/health`:
+  - **CliProxy:** доступность и задержка `/v1/models`, число моделей по владельцам (`xai`, `openai`, `antigravity`), статистика вызовов/ошибок за 1 ч; при наличии `CLIPROXY_MANAGEMENT_PASSWORD` (`config.py#L43` или SQLite-настройка `cliproxy_management_password`, задаваемая через `POST /api/v2/providers/cliproxy-password`) дополнительно читает `/v0/management/auth-files` и при `probe_limits=1` опрашивает read-only остаток квот аккаунтов Antigravity (`fetchAvailableModels` `remainingFraction`), Codex (`wham/usage` `primary_window`/`secondary_window`) и статусы xAI через официальный `/v0/management/api-call`. Все email/токены маскируются (`mask_account_label` / `_sanitize_status_message`), а сам пароль никогда не отдаётся обратно в браузер.
+  - **Google Direct STT:** точное число ключей, разбивка по 3 моделям (`active`, `cooling_429`, `dead`), максимальный остаток 429-кулдауна, `audio_proxy_cooldown_sec` и список `_audio_proxy_bad_models`.
+  - **OpenCode Go / OpenRouter / Fish Audio / Студия:** кулдаун Decision-1, `video_model` и `WORD_TIME_MODELS`, верифицированный каст Fish (`20`) и блок-лист неозвученных (`23`), доступность `Kimo MCP`, размер `toster.db`, число записей в `bad_speakers.json`, версия `yt-dlp` и JS-рантаймы (`deno`, `node`).
+
 ---
 
 ## Персоны, канон и трёхслойная сборка промпта (`slavik_bot/persona.py`)
 
-1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L290-L340`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 54 инструментов `AUTONOMOUS_SKILLS_RULES` включая субагента `video_director`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `v11.6–v11.7` блок самопознания (`persona.py#L51-L52`) обновлён под `Fish Audio (s3-pro-free)`, подбор голосов под тему чата (каст ТостерСкрипт и многоголосие вместо залипания в дефолтный тембр), просмотр/перевод/дубляж присланных видео, поиск трендов в X/TikTok и делегирование сложного монтажа в `video_director` (`gpt-6.2-sol`). Бюджет `≤ 18 500` соблюдается (`18 149` симв. при 12 стикерах).
+1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L291-L337`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 54 инструментов `AUTONOMOUS_SKILLS_RULES`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `v12.0` в `AUTONOMOUS_SKILLS_RULES` (`persona.py#L276`) закреплена умная маршрутизация видеомонтажа: простая фраза/диалог персонажа Тостера идёт напрямую в быстрый `toster_archive(action="mashup")` (~1 мин, с авто-QA спикеров), а сложные эдиты под музыку, песни, Kimo, дубляж и правки — в `video_director` (`gpt-6.2-sol`). Бюджет `≤ 18 500` соблюдается с запасом.
 2. **`SLAVIK_SELF_CORE` (`persona.py#L180-L185`):** байт-стабильное ядро канона, добавляется в кэшируемый `stable_world_block` только для персоны `slavik`.
 3. **`build_dynamic_context_block(...)` (`persona.py#L388-L720`):** изменчивый per-turn блок (время `UTC+5`, метаданные чата/собеседника, квоты, память, лор, `[СРЕДА КОНТЕЙНЕРА]`, последние действия и состояние игр).
 
