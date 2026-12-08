@@ -222,14 +222,14 @@ async def sync_history_range(
                         s_id = int(owner_id)
                     s_name = SlavikUserbot.OWNER_VIA_ACCOUNT_NAME
                     s_user = ""
-                rt = getattr(m, "reply_to", None)
+                from .context_enrichment import real_reply_to_msg_id
                 batch.append((
                     int(chat_id),
                     int(m.id),
                     s_id,
                     s_name or "",
                     s_user or "",
-                    getattr(rt, "reply_to_msg_id", None) if rt else None,
+                    real_reply_to_msg_id(m),
                     _forward_label(m, raw) or "",
                     mt or "",
                     md or "",

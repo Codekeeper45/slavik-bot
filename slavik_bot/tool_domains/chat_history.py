@@ -1134,6 +1134,8 @@ class ChatHistoryMixin:
                 else:
                     return f"В сообщении #{mid} нет медиа."
             if raw is None and msg and msg.media:
+                if type(msg.media).__name__ == "MessageMediaStory":
+                    msg = await unwrap_story_media(self.ctx.client, msg)
                 if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
                     dm, dsize = msg_mime_and_size(msg)
                     if dm in ("image/png", "image/webp", "image/jpeg"):
@@ -1851,7 +1853,7 @@ class ChatHistoryMixin:
                 "sender_username": suname,
                 "username": suname,
                 "text": (m.raw_text or "")[:900],
-                "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
+                "reply_to_msg_id": real_reply_to_msg_id(m),
                 "media_type": mk,
                 "media_kind": mk,
                 "media_desc": media_descs.get(int(m.id), ""),

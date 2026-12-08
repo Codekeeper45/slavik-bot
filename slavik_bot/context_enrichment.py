@@ -303,6 +303,34 @@ def format_dice_desc(emoticon: str, value: Optional[int]) -> str:
     return f"{em} выпало {v}"
 
 
+def real_reply_to_msg_id(msg_or_event: Any) -> Optional[int]:
+    """Return the real replied-to message ID, ignoring Telegram's synthetic forum-topic root pointer.
+
+    In non-General forum topics, Telethon sets `reply_to.forum_topic=True`, `reply_to.reply_to_top_id=None`,
+    and `reply_to.reply_to_msg_id=<topic_root_id>` even on plain non-reply messages.
+    """
+    msg = getattr(msg_or_event, "message", None) or msg_or_event
+    rt = getattr(msg, "reply_to", None)
+    if rt is not None:
+        if getattr(rt, "forum_topic", False) and not getattr(rt, "reply_to_top_id", None):
+            return None
+        rid = getattr(rt, "reply_to_msg_id", None)
+        return int(rid) if rid else None
+    rid = getattr(msg, "reply_to_msg_id", None)
+    return int(rid) if rid else None
+
+
+def has_real_reply(event: Any) -> bool:
+    """True only when `event` is a real reply to another message (not a plain post in a forum topic)."""
+    if not getattr(event, "is_reply", False):
+        return False
+    msg = getattr(event, "message", None) or event
+    rt = getattr(msg, "reply_to", None)
+    if rt is not None and getattr(rt, "forum_topic", False) and not getattr(rt, "reply_to_top_id", None):
+        return False
+    return True
+
+
 def extract_poll_update_snapshot(
     upd: Any,
     *,

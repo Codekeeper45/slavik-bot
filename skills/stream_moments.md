@@ -10,7 +10,7 @@
 r = media_index("https://www.youtube.com/watch?v=XXXX")   # или media_index(412) для видео из чата
 key = r["source_key"]; print(r)
 ```
-Если `already: True` и `status: done` — сразу ищи. Иначе проверь прогресс через `media_status(key)`. Долго ждать в одном запуске не надо: скажи в чате, что смотришь запись, и вызови `schedule_followup` на 3–5 минут, чтобы вернуться с результатом.
+Если `already: True` и `status: done` — сразу ищи. Иначе проверь прогресс через `media_status(key)`. Долго ждать в одном запуске не надо: скажи в чате, что смотришь запись, и вызови прямой инструмент `reminders(action="schedule", about="...", delay_minutes=4)` (или `schedule_followup(...)` внутри `python_repl`), чтобы вернуться с результатом.
 
 ## 2. Найди момент
 ```python

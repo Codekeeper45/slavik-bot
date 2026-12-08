@@ -29,7 +29,7 @@ print("Свежие медиа:", [(m["msg_id"], m["sender_name"], (m.get("text"
 ## 2. Подготовка к стикерам/артам по фандомам (аниме, игры, сериалы, персонажи)
 1. Сначала ПАРАЛЛЕЛЬНО проверь канон и внешность персонажей:
    - `web_search(query="<тайтл> главные персонажи внешность мемы")`
-   - `pinterest(action="search", query="<тайтл> characters chibi sticker art", limit=8)`
+   - `pinterest(action="search", query="<тайтл> characters chibi sticker art", max_results=8)`
 2. Если нужны локальные визуальные референсы чата — добавь `find_chat_references(query="...")`.
 3. Передай реальные `ref_urls` (из Pinterest), `ref_msg_ids`/`ref_media_ids` (из чата) и конкретные имена/черты персонажей в `generate_sticker_set` или `generate_art`.
 4. По умолчанию в `generate_sticker_set` оставляй `custom_pack_title=""` (зальёт в основной официальный пак Славика); отдельное название задавай только если прямо попросили новый отдельный стикерпак.
@@ -41,4 +41,4 @@ print("Свежие медиа:", [(m["msg_id"], m["sender_name"], (m.get("text"
 ## Работа со сверхгруппами-форумами (мульти-разделы / топики) и админами
 - **Список разделов:** `topics = chat_topics()` — возвращает `[{"topic_id": ..., "title": ...}]`.
 - **Выборочный поиск сразу по нескольким разделам:** передавай `topic_ids=["Арты", "Новости"]` (названия или ID) или `topic_ids=["all"]` в `chat_read_history`, `chat_search`, `get_chat_digest`, `find_chat_references`, `hybrid_search`, `chat_recent`, `chat_history_by_date`!
-- **Список админов (включая анонимных и создателя):** `admins = chat_admins()` или `chat_members(admins_only=True)` — возвращает `is_admin`, `role` (`creator`/`admin`), `custom_title`, `anonymous`. Для реплая админу можно сразу передавать `reply_to_message(target_user="админ", text=...)`.
+- **Список админов (включая анонимных и создателя):** напрямую без Docker `chat_info(action="admins")` / `chat_info(action="members")` (или в `python_repl`: `chat_admins()` / `chat_members(admins_only=True)`) — возвращает `is_admin`, `role` (`creator`/`admin`), `custom_title`, `anonymous`. Для реплая админу можно сразу передавать `reply_to_message(target_user="админ", text=...)`.
