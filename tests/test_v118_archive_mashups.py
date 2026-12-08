@@ -350,3 +350,10 @@ def test_pick_hears_slices_of_the_located_window_and_tries_others_only_on_a_miss
     net.clear()
     got = asyncio.run(ac.pick_clip("мафия", cands, stt2, asyncio.Semaphore(4), [(locate, 0.04, 0.04)]))
     assert got["video_id"] == "B" * 11 and got["check"] == "exact"
+
+
+def test_closing_fade_stays_in_the_tail_not_on_the_last_word():
+    import inspect
+    from slavik_bot.sandbox_audio_mashup import SandboxAudioMashupMixin as M
+    src = inspect.getsource(M.build_sentence_mashup)
+    assert "seg_gaps[-1]" in src and "min(1.0, float(fade_out" in src
