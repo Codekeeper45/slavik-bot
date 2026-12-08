@@ -276,6 +276,8 @@ LOCATE_LEN = 2.4
 TAIL_EXTEND = True     # energy-based end extension after the STT end (08.12)
 PHRASES = True         # runs of words said together are cut as one clip (08.12)
 SPLICE = True          # a missing word built from two of the speaker's words before TTS (08.12)
+SPLICE_BUDGET_S = 75.0  # all splices of one mashup run in parallel within this; real voice is worth ~30 s more (Owner:
+                        # quality over speed), and the deadline still leaves 45 s for the TTS fallback
 
 
 # A locator: (word-timestamp STT call, trim into its start, trim into its end). Measured 08.12 on 30 words by ear
@@ -833,10 +835,12 @@ async def prepare_word_clips(
         tk = toks[i]
         try:
             own = await asyncio.to_thread(speaker_counts, arch, tk["speaker"])
-            got = await splice_word(arch, tk["word"], tk["speaker"], own,
-                                    pick=lambda w, c: pick_clip(w, c, stt, hear_sem, locate),
-                                    stt=stt, confirm=confirm, cache=cache)  # type: ignore[arg-type]
-        except Exception as e:  # noqa: BLE001 - a splice is a bonus: TTS still covers the word
+            got = await asyncio.wait_for(
+                splice_word(arch, tk["word"], tk["speaker"], own,
+                            pick=lambda w, c: pick_clip(w, c, stt, hear_sem, locate),
+                            stt=stt, confirm=confirm, cache=cache),  # type: ignore[arg-type]
+                timeout=max(5.0, min(SPLICE_BUDGET_S, deadline_s - (time.monotonic() - t0) - 45.0)))
+        except (Exception, asyncio.TimeoutError) as e:  # noqa: BLE001 - a splice is a bonus: TTS still covers the word
             log.info("splice %s: %s", tk["word"], e)
             got = None
         if got:

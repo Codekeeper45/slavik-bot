@@ -31,7 +31,7 @@ CONTINUANT = set("аеиоуыэюяйлмнрсшщжзфвх")
 GRID = (-0.04, 0.0, 0.04)
 MIN_LEN = 4
 HEADS = 3
-TAILS = 4
+TAILS = 5
 
 
 def _norm(s: str) -> str:
@@ -106,20 +106,25 @@ async def splice_word(
     from . import archive_clips as ac
 
     t = _norm(word)
+
+    async def _audio(w: str) -> Optional[tuple[dict[str, Any], np.ndarray]]:
+        # pick + cut of one donor word; all donors of a word are fetched at once (one by one it was 13 s each)
+        occ = (await asyncio.to_thread(arch.words, w, speaker=speaker, limit=3)).get("words", {}).get(w) or []
+        pk = await pick(w, occ) if occ else None
+        if not pk or pk["check"] not in ("exact", "tail", "head"):
+            return None
+        st, en = pk["cut"]
+        return pk, _pcm(await ac.cut_audio_wav(pk["video_id"], st, en, pad=False))
+
     for head, p, suffix, tails in plans(t, own):
-        hw = (await asyncio.to_thread(arch.words, head, speaker=speaker, limit=3)).get("words", {}).get(head) or []
-        hp = await pick(head, hw) if hw else None
-        if not hp or hp["check"] not in ("exact", "tail", "head"):
+        got = await asyncio.gather(_audio(head), *(_audio(w) for w in tails), return_exceptions=True)
+        if not got[0] or isinstance(got[0], BaseException):
             continue
-        hst, hen = hp["cut"]
-        h_audio = _pcm(await ac.cut_audio_wav(hp["video_id"], hst, hen, pad=False))
-        for tail in tails:
-            tw = (await asyncio.to_thread(arch.words, tail, speaker=speaker, limit=3)).get("words", {}).get(tail) or []
-            tp = await pick(tail, tw) if tw else None
-            if not tp or tp["check"] not in ("exact", "tail", "head"):
+        hp, h_audio = got[0]
+        for tail, tg in zip(tails, got[1:]):
+            if not tg or isinstance(tg, BaseException):
                 continue
-            tst, ten = tp["cut"]
-            t_audio = _pcm(await ac.cut_audio_wav(tp["video_id"], tst, ten, pad=False))
+            tp, t_audio = tg
             hd, td = len(h_audio) / 16000, len(t_audio) / 16000
             if hd < 0.1 or td < 0.06:
                 continue
@@ -137,7 +142,7 @@ async def splice_word(
             res = [r for r in await asyncio.gather(*(trial(*g) for g in grid)) if r]
             exact = [r for r in res if r[3] == "exact"]
             log.info("splice %s/%s: %s+%s %d/%d exact", speaker, t, head, tail, len(exact), len(res))
-            for ch, ct, heard, _v in exact[:3]:
+            for ch, ct, _heard, _v in exact[:3]:
                 if confirm is not None:
                     try:
                         second = await confirm(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):]), 0.3))
@@ -181,9 +186,12 @@ async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, 
     pre = 0.02
     with_h = cache / f"splh_{hp['video_id']}_{int(hst * 1000)}_{int(dur * 1000)}.mp4"
     with_t = cache / f"splt_{tp['video_id']}_{int((tst + ct - pre) * 1000)}_{int(tail_len * 1000)}.mp4"
-    if not with_h.is_file() and not await ac.cut_video(hp["video_id"], hst, hst + dur + 0.05, with_h):
-        return None
-    if not with_t.is_file() and not await ac.cut_video(tp["video_id"], tst + ct - pre, tst + ct + tail_len, with_t):
+    async def _cut(vid: str, a: float, b: float, dst: Path) -> bool:
+        return dst.is_file() or await ac.cut_video(vid, a, b, dst)
+
+    oks = await asyncio.gather(_cut(hp["video_id"], hst, hst + dur + 0.05, with_h),
+                               _cut(tp["video_id"], tst + ct - pre, tst + ct + tail_len, with_t))
+    if not all(oks):
         return None
     out = cache / f"spl_{uuid.uuid4().hex[:10]}.mp4"
     fc = (f"[0:a]atrim=0:{ch + 0.004:.3f},asetpts=PTS-STARTPTS[a0];"
