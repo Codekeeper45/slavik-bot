@@ -44,6 +44,9 @@ class SandboxVideoHelpersMixin:
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/julietaula-montserrat-fonts/Montserrat-Bold.otf",
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
         ):
             if Path(cand).is_file():
                 return cand

@@ -39,6 +39,168 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             limit=max(1, min(20, int(limit or 8))),
         )
 
+    @staticmethod
+    def _tok_norm(text: str) -> str:
+        return re.sub(r"[^0-9a-zа-яё]", "", str(text or "").lower()).replace("ё", "е")
+
+    @classmethod
+    def _plan_karaoke_windows(
+        cls,
+        clips: list[dict[str, Any]],
+        lines_override: Optional[list[str]] = None,
+        max_words: int = 8,
+        max_chars: int = 50,
+    ) -> list[tuple[str, tuple[int, int]]]:
+        """Map every clip index to `(window_text, (active_start_tok, active_end_tok))`.
+
+        Fixes three structural bugs on long monologues & phrase clips:
+        1. Long lines are split into natural sentence/phrase windows (~4-8 words, <=50 chars) instead of
+           cramming 25+ words onto one clipped off-screen strip.
+        2. Multi-word phrase clips (e.g. `"в моей"`, `"когда ты"`, `"Я люблю"`) highlight ALL their words
+           together as one contiguous span.
+        3. Repeated words (`"Мелони"`, `"я"`, `"ты"`) track a monotonic cursor so ONLY the exact current
+           occurrence lights up in gold, with clear left-to-right progress (spoken -> active -> upcoming).
+        """
+        import difflib as _dl
+
+        n = len(clips)
+        if n == 0:
+            return []
+        result: list[tuple[str, tuple[int, int]]] = [("", (0, 0))] * n
+
+        # Group contiguous clips sharing the same (line, speaker) run
+        runs: list[tuple[str, list[int]]] = []
+        for idx, cl in enumerate(clips):
+            ln_s = (
+                str(lines_override[idx] or "").strip()
+                if lines_override is not None and idx < len(lines_override)
+                else str(cl.get("line") or "").strip()
+            )
+            spk_s = str(cl.get("speaker") or "").strip().lower()
+            key = (ln_s, spk_s)
+            if runs and runs[-1][0] == key:
+                runs[-1][1].append(idx)
+            else:
+                runs.append((key, [idx]))
+
+        def _split_long_span(toks: list[str], lo: int, hi: int) -> list[tuple[int, int]]:
+            sub = toks[lo:hi]
+            if not sub:
+                return []
+            if len(sub) <= max_words and len(" ".join(sub)) <= max_chars:
+                return [(lo, hi)]
+            # Pick balanced split near midpoint, preferring punctuation breaks (comma/semicolon/dash/colon)
+            m = len(sub)
+            best_k = max(1, m // 2)
+            best_cost = 10**9
+            for k in range(1, m):
+                left_s = " ".join(sub[:k])
+                right_s = " ".join(sub[k:])
+                balance = abs(len(left_s) - len(right_s))
+                punct_bonus = -14 if sub[k - 1].endswith((",", ";", ":", "—", "–", "-")) else 0
+                short_pen = 22 if (k < 2 or m - k < 2) else 0
+                cost = balance + punct_bonus + short_pen
+                if cost < best_cost:
+                    best_cost = cost
+                    best_k = k
+            return _split_long_span(toks, lo, lo + best_k) + _split_long_span(toks, lo + best_k, hi)
+
+        def _build_windows(toks: list[str]) -> list[tuple[int, int]]:
+            if not toks:
+                return []
+            # 1. Split on sentence-ending punctuation (. ! ? …)
+            sents: list[tuple[int, int]] = []
+            st = 0
+            for ti, tk in enumerate(toks):
+                if tk.endswith((".", "!", "?", "…")) or (
+                    len(tk) >= 2 and tk[-1] in ('"', "»", ")", "'") and tk[-2] in (".", "!", "?", "…")
+                ):
+                    sents.append((st, ti + 1))
+                    st = ti + 1
+            if st < len(toks):
+                sents.append((st, len(toks)))
+            # Merge tiny trailing 1-2 word fragments if combined stays compact
+            merged: list[tuple[int, int]] = []
+            for a, b in sents:
+                if merged and (b - a) <= 2:
+                    pa, pb = merged[-1]
+                    if (b - pa) <= max_words and len(" ".join(toks[pa:b])) <= max_chars:
+                        merged[-1] = (pa, b)
+                        continue
+                merged.append((a, b))
+            # 2. Split any sentence exceeding max_words / max_chars cleanly
+            wins: list[tuple[int, int]] = []
+            for a, b in merged:
+                wins.extend(_split_long_span(toks, a, b))
+            return wins or [(0, len(toks))]
+
+        def _match_span(tok_norms: list[str], w_parts: list[str], cursor: int) -> tuple[int, int]:
+            m = len(tok_norms)
+            k = len(w_parts)
+            if m == 0 or k == 0:
+                return (0, 0)
+            c0 = cursor if cursor < m else 0
+            # Pass 1: exact contiguous match starting from c0 (near window first, then rest of line)
+            for pos in range(c0, max(c0, m - k + 1)):
+                if all(tok_norms[pos + j] == w_parts[j] for j in range(k)):
+                    return (pos, pos + k)
+            # Pass 2: prefix / stem / near-form match within a short lookahead window
+            look_hi = min(m - k + 1, c0 + max(6, k + 3))
+            for pos in range(c0, max(c0, look_hi)):
+                ok_near = True
+                for j in range(k):
+                    tn, wn = tok_norms[pos + j], w_parts[j]
+                    if tn == wn:
+                        continue
+                    if len(tn) >= 3 and len(wn) >= 3 and (tn[:3] == wn[:3] or tn in wn or wn in tn):
+                        continue
+                    if len(tn) >= 3 and len(wn) >= 3 and _dl.SequenceMatcher(None, tn, wn).ratio() >= 0.65:
+                        continue
+                    ok_near = False
+                    break
+                if ok_near:
+                    return (pos, pos + k)
+            # Pass 3: exact match earlier in line (e.g. repeated chorus / cursor wrap)
+            for pos in range(0, min(c0, max(0, m - k + 1))):
+                if all(tok_norms[pos + j] == w_parts[j] for j in range(k)):
+                    return (pos, pos + k)
+            # Pass 4: graceful cursor fallback so progress still advances cleanly
+            s_fb = min(c0, max(0, m - 1))
+            return (s_fb, min(m, s_fb + k))
+
+        for (ln_s, _spk_s), idxs in runs:
+            if ln_s:
+                toks = ln_s.split()
+            else:
+                toks = " ".join(str(clips[i].get("word") or "").strip() for i in idxs).split()
+            if not toks:
+                continue
+            tok_norms = [cls._tok_norm(t) for t in toks]
+            windows = _build_windows(toks)
+            cursor = 0
+            for ci in idxs:
+                wd_raw = str(clips[ci].get("word") or "").strip()
+                w_parts = [cls._tok_norm(p) for p in wd_raw.split() if cls._tok_norm(p)]
+                if not w_parts:
+                    # Find window holding current cursor
+                    w0, w1 = next(((a, b) for a, b in windows if a <= min(cursor, len(toks) - 1) < b), windows[0])
+                    result[ci] = (" ".join(toks[w0:w1]), (0, 0))
+                    continue
+                s, e = _match_span(tok_norms, w_parts, cursor)
+                cursor = e
+                # Find window containing `s`
+                win_idx = next((wi for wi, (a, b) in enumerate(windows) if a <= s < b), len(windows) - 1)
+                w0, w1 = windows[win_idx]
+                if e <= w1:
+                    result[ci] = (" ".join(toks[w0:w1]), (s - w0, e - w0))
+                else:
+                    # Phrase clip spans across a sentence/window break (e.g. `"жизни Я"` across `"жизни. Я"`):
+                    # build a clean bridge window from `s` into the next window so BOTH spoken words highlight!
+                    nxt_end = windows[win_idx + 1][1] if (win_idx + 1) < len(windows) else len(toks)
+                    b_end = max(e, min(nxt_end, s + max_words))
+                    result[ci] = (" ".join(toks[s:b_end]), (0, e - s))
+        return result
+
     def _render_mashup_overlay_rgba(
         self,
         width: int,
@@ -51,10 +213,12 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         total_clips: int = 0,
         show_source_badge: bool = True,
         show_lyric: bool = True,
+        active_range: Optional[tuple[int, int]] = None,
     ) -> Any:
         """Render a transparent overlay keeping >=84% of the original video fully visible:
         compact top-left translucent source badge (`#03/16 · Видео… · 12:34`) with timestamp never clipped
-        + bottom karaoke lyric strip highlighting the currently sung word in glowing gold."""
+        + clean windowed 1-or-2-line bottom karaoke strip highlighting the exact spoken word/phrase in gold
+        with left-to-right progress (spoken=bright white, active=gold pill, upcoming=soft gray)."""
         from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
 
         canvas = _PILImage.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -88,47 +252,159 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             draw.rounded_rectangle([x0 + 4, y0 + 5, x0 + 10, y1 - 5], radius=3, fill=ac)
             draw.text((x0 + pad_x + 8, y0 + pad_y - 2), badge_txt, font=f_b, fill=(248, 250, 255, 255))
 
-        # 2. Bottom karaoke lyric strip highlighting the exact sung word in gold
+        # 2. Bottom karaoke lyric strip: clean 1-or-2 line layout, NEVER clipped off-screen
         ln_txt = str(line or "").strip()
         wd_txt = str(word or "").strip()
         if show_lyric and (ln_txt or wd_txt):
-            bar_h = max(64, int(height * 0.135))
-            draw.rectangle([0, height - bar_h, width, height], fill=(8, 10, 16, 178))
-            draw.line([(0, height - bar_h), (width, height - bar_h)], fill=(255, 204, 64, 150), width=2)
             display_line = ln_txt or wd_txt
-            fs_l = max(26, min(52, int(height * 0.056)))
-            f_l = _PILFont.truetype(fp_bold, fs_l) if fp_bold else _PILFont.load_default()
-            sw = max(2, fs_l // 12)
-            while fs_l > 22:
-                bb_all = draw.textbbox((0, 0), display_line, font=f_l, stroke_width=sw)
-                if (bb_all[2] - bb_all[0]) <= int(width * 0.92):
-                    break
-                fs_l -= 3
-                f_l = _PILFont.truetype(fp_bold, fs_l) if fp_bold else _PILFont.load_default()
-                sw = max(2, fs_l // 12)
-
             toks = display_line.split()
-            target_norm = re.sub(r"[^0-9a-zа-яё]", "", wd_txt.lower()).replace("ё", "е")
-            sp_w = draw.textbbox((0, 0), " ", font=f_l)[2]
-            tok_widths = [draw.textbbox((0, 0), tk, font=f_l, stroke_width=sw)[2] for tk in toks]
-            total_w = sum(tok_widths) + sp_w * max(0, len(toks) - 1)
-            cx = max(16, (width - total_w) // 2)
-            cy = height - bar_h + max(8, (bar_h - fs_l) // 2 - 4)
-            highlighted = False
-            for tk, tw_i in zip(toks, tok_widths):
-                tk_norm = re.sub(r"[^0-9a-zа-яё]", "", tk.lower()).replace("ё", "е")
-                is_active = bool(target_norm and (tk_norm == target_norm or (not highlighted and target_norm in tk_norm)))
-                if is_active:
-                    highlighted = True
-                    draw.rounded_rectangle(
-                        [cx - 6, cy - 3, cx + tw_i + 6, cy + fs_l + 6],
-                        radius=8, fill=(255, 196, 40, 56),
-                    )
-                    fill_c = (255, 224, 68, 255)
+            if not toks:
+                return canvas
+
+            # Resolve exact active span `[a0, a1)` (supports both pre-planned span & direct multi-word callers)
+            a0, a1 = 0, 0
+            if active_range is not None:
+                r0, r1 = int(active_range[0]), int(active_range[1])
+                r0 = max(0, min(len(toks), r0))
+                r1 = max(r0, min(len(toks), r1))
+                a0, a1 = r0, r1
+            elif wd_txt:
+                tok_norms = [self._tok_norm(t) for t in toks]
+                w_parts = [self._tok_norm(p) for p in wd_txt.split() if self._tok_norm(p)]
+                k = len(w_parts)
+                if k > 0:
+                    for pos in range(max(0, len(toks) - k + 1)):
+                        if all(tok_norms[pos + j] == w_parts[j] for j in range(k)):
+                            a0, a1 = pos, pos + k
+                            break
+                    if a0 == a1 and k == 1:
+                        for pos, tn in enumerate(tok_norms):
+                            if w_parts[0] and w_parts[0] in tn:
+                                a0, a1 = pos, pos + 1
+                                break
+
+            def _font_for(sz: int) -> Any:
+                return _PILFont.truetype(fp_bold, sz) if fp_bold else _PILFont.load_default()
+
+            def _measure_row(row_toks: list[str], fnt: Any, sw_i: int) -> tuple[list[int], int, int]:
+                if hasattr(draw, "textlength"):
+                    sp = max(4, int(round(draw.textlength(" ", font=fnt))))
+                    wds = [max(4, int(round(draw.textlength(t, font=fnt)))) for t in row_toks]
                 else:
-                    fill_c = (238, 242, 250, 225)
-                draw.text((cx, cy), tk, font=f_l, fill=fill_c, stroke_width=sw, stroke_fill=(6, 6, 10, 245))
-                cx += tw_i + sp_w
+                    sp = max(4, draw.textbbox((0, 0), " ", font=fnt)[2])
+                    wds = [max(4, draw.textbbox((0, 0), t, font=fnt, stroke_width=sw_i)[2]) for t in row_toks]
+                return wds, sp, sum(wds) + sp * max(0, len(row_toks) - 1)
+
+            max_w = int(width * 0.90)
+            fs_base = max(20, min(44, int(min(width * 0.048, height * 0.056))))
+            min_1line = max(22, int(fs_base * 0.78))
+            fs_l = fs_base
+            f_l = _font_for(fs_l)
+            sw = max(2, fs_l // 12)
+            rows_idx: list[list[int]] = [list(range(len(toks)))]
+
+            # Try fitting cleanly on 1 line down to min_1line; otherwise wrap into 2 balanced centered lines
+            fits_one = False
+            cur_fs = fs_base
+            while cur_fs >= min_1line:
+                cf = _font_for(cur_fs)
+                csw = max(2, cur_fs // 12)
+                _, _, tot_w = _measure_row(toks, cf, csw)
+                if tot_w <= max_w:
+                    fs_l, f_l, sw = cur_fs, cf, csw
+                    fits_one = True
+                    break
+                cur_fs -= 2
+
+            if not fits_one and len(toks) >= 2:
+                fs_l = max(18, int(fs_base * 0.92))
+                f_l = _font_for(fs_l)
+                sw = max(2, fs_l // 12)
+                best_split = max(1, len(toks) // 2)
+                best_score = 10**9
+                for k in range(1, len(toks)):
+                    _, _, w1 = _measure_row(toks[:k], f_l, sw)
+                    _, _, w2 = _measure_row(toks[k:], f_l, sw)
+                    sc = max(w1, w2) + abs(w1 - w2) // 4
+                    if toks[k - 1].endswith((",", ";", ":", "—", "–", ".", "!", "?")):
+                        sc -= int(max_w * 0.06)
+                    if sc < best_score:
+                        best_score = sc
+                        best_split = k
+                rows_idx = [list(range(0, best_split)), list(range(best_split, len(toks)))]
+                while fs_l > 16:
+                    f_l = _font_for(fs_l)
+                    sw = max(2, fs_l // 12)
+                    _, _, w1 = _measure_row([toks[i] for i in rows_idx[0]], f_l, sw)
+                    _, _, w2 = _measure_row([toks[i] for i in rows_idx[1]], f_l, sw)
+                    if max(w1, w2) <= max_w:
+                        break
+                    fs_l -= 2
+            elif not fits_one:
+                while fs_l > 16:
+                    f_l = _font_for(fs_l)
+                    sw = max(2, fs_l // 12)
+                    _, _, tot_w = _measure_row(toks, f_l, sw)
+                    if tot_w <= max_w:
+                        break
+                    fs_l -= 2
+
+            ref_bb = draw.textbbox((0, 0), "ЙйДдЩщ", font=f_l, stroke_width=sw)
+            line_h = max(12, ref_bb[3] - ref_bb[1])
+            top_off = ref_bb[1]
+            row_gap = max(10, int(fs_l * 0.34))
+            n_rows = len(rows_idx)
+            content_h = n_rows * line_h + max(0, n_rows - 1) * row_gap
+            pad_v = max(16, int(fs_l * 0.48))
+            bar_h = max(62 if n_rows == 1 else 96, content_h + pad_v * 2)
+            bar_top = height - bar_h
+            draw.rectangle([0, bar_top, width, height], fill=(8, 10, 16, 188))
+            draw.line([(0, bar_top), (width, bar_top)], fill=(255, 208, 70, 155), width=2)
+
+            has_active = a1 > a0
+            y_cursor = bar_top + (bar_h - content_h) // 2
+            for r_ids in rows_idx:
+                r_toks = [toks[i] for i in r_ids]
+                tok_widths, sp_w, row_w = _measure_row(r_toks, f_l, sw)
+                cx = max(16, (width - row_w) // 2)
+                xs: list[tuple[int, int, int]] = []
+                for ti, tw_i in zip(r_ids, tok_widths):
+                    xs.append((ti, cx, cx + tw_i))
+                    cx += tw_i + sp_w
+
+                # Draw ONE unified warm gold pill across the contiguous active phrase on this row
+                if has_active:
+                    act_xs = [(x0_i, x1_i) for ti, x0_i, x1_i in xs if a0 <= ti < a1]
+                    if act_xs:
+                        px0 = act_xs[0][0] - 6
+                        px1 = act_xs[-1][1] + 6
+                        draw.rounded_rectangle(
+                            [px0, y_cursor - 5, px1, y_cursor + line_h + 6],
+                            radius=10,
+                            fill=(255, 196, 40, 66),
+                            outline=(255, 214, 80, 150),
+                            width=1,
+                        )
+
+                y_draw = y_cursor - top_off
+                for ti, x0_i, _x1_i in xs:
+                    if not has_active:
+                        fill_c = (242, 246, 255, 240)
+                    elif a0 <= ti < a1:
+                        fill_c = (255, 226, 72, 255)
+                    elif ti < a0:
+                        fill_c = (245, 248, 255, 245)
+                    else:
+                        fill_c = (182, 190, 208, 172)
+                    draw.text(
+                        (x0_i, y_draw),
+                        toks[ti],
+                        font=f_l,
+                        fill=fill_c,
+                        stroke_width=sw,
+                        stroke_fill=(6, 6, 12, 245),
+                    )
+                y_cursor += line_h + row_gap
         return canvas
 
     def build_sentence_mashup(
@@ -142,7 +418,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         fps: int = 30,
         backing_vol: float = 0.30,
         voice_vol: float = 1.55,
-        cut_flash: bool = True,
+        cut_flash: bool = False,
         show_source_badge: bool = True,
         show_lyric: bool = True,
         word_gap: float = 0.10,
@@ -161,8 +437,12 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         - `phrase_pause` (default 0.30s): automatic musical phrase pause whenever `line` changes between clips.
         - `crossfade_ms` (default 40ms): true overlapping audio `acrossfade` across adjacent word cuts so
           audio transitions glide smoothly without clicks or jarring hard cuts!
+        - `cut_flash` (default False, Owner 08.12): no jarring white flash strobe between cuts unless explicitly enabled.
         - `audio_glue` (default True): cohesive vocal bus EQ + subtle room glue + dynamic leveling across
           the joined vocal track BEFORE gentle sidechain-ducking of the instrumental backing track."""
+        import numpy as _np
+        import wave as _wave
+
         if not clips:
             return {"ok": False, "error": "Пустой список клипов для build_sentence_mashup."}
         d_p = self._ws_resolve(dst)
@@ -179,14 +459,19 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         xf_sec = max(0.0, min(0.09, float(crossfade_ms or 0.0) / 1000.0))
         def_gap = max(0.0, min(0.6, float(word_gap or 0.0)))
         phr_gap = max(def_gap, min(1.2, float(phrase_pause or 0.0)))
+        karaoke_plan = self._plan_karaoke_windows(used_clips)
 
         with tempfile.TemporaryDirectory(prefix="mashup_") as td:
             td_p = Path(td)
             v_segs: list[Path] = []
-            a_segs: list[Path] = []
+            seg_meta: list[dict[str, Any]] = []
             seg_durs: list[float] = []
             seg_gaps: list[float] = []
 
+            # Pass 1: extract & overlap-add audio segments first to lock exact sample-accurate clip boundaries
+            # (eliminates cumulative 30fps floor-rounding A/V drift & prevents -shortest from chopping the final word!)
+            bus = _np.zeros((0, 2), dtype=_np.float32)
+            clip_start_samples: list[int] = []
             for idx, cl in enumerate(used_clips):
                 if not isinstance(cl, dict) or not cl.get("src"):
                     return {"ok": False, "error": f"Клип #{idx + 1} без поля 'src'."}
@@ -224,49 +509,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                     nxt_ln = str(used_clips[idx + 1].get("line") or "").strip().lower()
                     gap = phr_gap if (cur_ln and nxt_ln and cur_ln != nxt_ln) else def_gap
 
-                # Compensate segment video duration by crossfade overlap so A/V stays 100% locked across all clips
-                xf_trim = xf_sec if (xf_sec >= 0.008 and idx < n_total - 1) else 0.0
-                v_delta = gap - xf_trim
-                v_pad = max(0.0, v_delta)
-                if idx == n_total - 1:
-                    # the last picture outlasts the sound: the final mux is -shortest, and a video a crossfade and
-                    # a few frames shorter cut the last word off (08.12, «…у нас будет свадь» with fade_out=0)
-                    v_pad = gap + 0.25
-                    total_seg_v = max(0.14, spoken_dur + v_pad)
-                else:
-                    # When gap < xf_trim, audio shortens by xf_trim: trim video to match so A/V never drifts
-                    total_seg_v = max(0.12, spoken_dur + v_delta)
                 total_seg_a = spoken_dur + gap
-
-                ov_p = td_p / f"ov_{idx:02d}.png"
-                has_ov = bool(show_source_badge or show_lyric)
-                if has_ov:
-                    ov_img = self._render_mashup_overlay_rgba(
-                        w, h,
-                        word=str(cl.get("word") or ""),
-                        line=str(cl.get("line") or ""),
-                        source_label=str(cl.get("source_label") or s_p.stem),
-                        clip_num=idx + 1,
-                        total_clips=n_total,
-                        show_source_badge=show_source_badge,
-                        show_lyric=show_lyric,
-                    )
-                    ov_img.save(ov_p)
-
-                v_chain = (
-                    f"[0:v]setpts=(PTS-STARTPTS)/{speed:.4f},fps={f},"
-                    f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
-                )
-                if v_pad > 0.01:
-                    v_chain += f",tpad=stop_mode=clone:stop_duration={v_pad:.3f}"
-                if cut_flash:
-                    v_chain += ",eq=brightness=0.11:enable='lt(t,0.05)'"
-                if has_ov:
-                    v_chain += f"[base];[base][1:v]overlay=0:0:format=auto,trim=0:{total_seg_v:.3f},setpts=PTS-STARTPTS,format=yuv420p[vout]"
-                else:
-                    v_chain += f",trim=0:{total_seg_v:.3f},setpts=PTS-STARTPTS,format=yuv420p[vout]"
-
-                # Smooth audio segment: gentle edge fade-in/out + silence tail for breathing pause
                 ed_fade = min(max(0.002, float(edge_fade_ms or 0.0) / 1000.0), spoken_dur * 0.20)
                 fade_out_st = max(0.0, spoken_dur - ed_fade)
                 has_aud = bool(s_info.get("has_audio", True))
@@ -294,7 +537,6 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                         a_steps.append(f"atempo={eff_tempo:.4f}")
                     # one gain per word to a common speech level (07.12: dynaudnorm on a 0.3 s clip pumps)
                     try:
-                        import numpy as _np
                         _x = self._decode_f32(s_p, 16000, 1, s0, raw_dur)
                         _act = _x[_np.abs(_x) > 0.02] if getattr(_x, "size", 0) else _x
                         _rms = float(_np.sqrt(_np.mean(_act ** 2))) if getattr(_act, "size", 0) else 0.0
@@ -312,87 +554,155 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 else:
                     a_chain = f"anullsrc=r=44100:cl=stereo:d={total_seg_a:.3f}[aout]"
 
-                vseg_p = td_p / f"vseg_{idx:02d}.mkv"
                 aseg_p = td_p / f"aseg_{idx:02d}.wav"
-                cmd_seg: list[str] = []
+                cmd_a: list[str] = []
                 if s0 > 0.01:
-                    cmd_seg += ["-ss", f"{s0:.3f}"]
-                cmd_seg += ["-t", f"{raw_dur:.3f}", "-i", str(s_p)]
-                if has_ov:
-                    cmd_seg += ["-i", str(ov_p)]
-                cmd_seg += [
-                    "-filter_complex", f"{v_chain};{a_chain}",
-                    "-map", "[vout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-threads", "2", str(vseg_p),
+                    cmd_a += ["-ss", f"{s0:.3f}"]
+                cmd_a += [
+                    "-t", f"{raw_dur:.3f}", "-i", str(s_p),
+                    "-vn", "-filter_complex", a_chain,
                     "-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", str(aseg_p),
                 ]
-                rr_s = self.ffmpeg_run(cmd_seg, timeout=60)
-                if not rr_s["ok"]:
-                    return {"ok": False, "error": f"Сбой рендера клипа #{idx + 1}: {rr_s.get('stderr_tail', '')[:220]}"}
-                v_segs.append(vseg_p)
-                a_segs.append(aseg_p)
-                seg_durs.append(total_seg_a)
-                seg_gaps.append(gap)
+                rr_a = self.ffmpeg_run(cmd_a, timeout=60)
+                if not rr_a["ok"]:
+                    return {"ok": False, "error": f"Сбой аудио клипа #{idx + 1}: {rr_a.get('stderr_tail', '')[:220]}"}
 
-            # 1. Lossless video concat (crisp visible cuts + smooth frame holds during breathing pauses)
-            list_p = td_p / "vconcat.txt"
-            list_p.write_text("\n".join(f"file '{sp}'" for sp in v_segs), encoding="utf-8")
-            vid_only = td_p / "mashup_video.mkv"
-            rc_v = self.ffmpeg_run(["-f", "concat", "-safe", "0", "-i", str(list_p), "-c:v", "copy", str(vid_only)], timeout=90)
-            if not rc_v["ok"]:
-                return {**rc_v, "error": f"Ошибка склейки видео мешапа: {rc_v.get('stderr_tail', '')[:220]}"}
+                seg = self._decode_f32(aseg_p, 44100, 2)
+                if getattr(seg, "size", 0) == 0:
+                    seg = _np.zeros((max(1, int(round(total_seg_a * 44100))), 2), dtype=_np.float32)
+                else:
+                    seg = seg.astype(_np.float32)
 
-            # 2. Silky-smooth audio join with true overlapping acrossfade + studio vocal bus glue!
-            aud_joined = td_p / "mashup_vocals.wav"
-            a_inputs: list[str] = []
-            for ap in a_segs:
-                a_inputs += ["-i", str(ap)]
-            if len(a_segs) == 1:
-                a_fc = "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[vbus]"
-            elif xf_sec >= 0.008:
-                # Overlap-add in numpy: a chain of ffmpeg acrossfade over short word segments drops most of them
-                # (07.12, ffmpeg 7.0/7.1: 9 segments of 4.6 s came out 1.2-1.9 s — the «каша» in word mashups).
-                import numpy as _np
-                import wave as _wave
-                bus = _np.zeros((0, 2), dtype=_np.float32)
-                for ai, ap in enumerate(a_segs):
-                    seg = self._decode_f32(ap, 44100, 2)
-                    if getattr(seg, "size", 0) == 0:
-                        continue
-                    if bus.shape[0] == 0:
-                        bus = seg.astype(_np.float32)
-                        continue
-                    eff_xf = min(xf_sec, max(0.008, min(seg_durs[ai - 1], seg_durs[ai]) * 0.25))
+                if idx == 0 or bus.shape[0] == 0:
+                    clip_start_samples.append(0)
+                    bus = seg
+                elif xf_sec >= 0.008:
+                    # Overlap-add in numpy: a chain of ffmpeg acrossfade over short word segments drops most of them
+                    # (07.12, ffmpeg 7.0/7.1: 9 segments of 4.6 s came out 1.2-1.9 s — the «каша» in word mashups).
+                    eff_xf = min(xf_sec, max(0.008, min(seg_durs[-1], total_seg_a) * 0.25))
                     k = min(int(eff_xf * 44100), bus.shape[0], seg.shape[0])
                     if k > 1:
+                        clip_start_samples.append(bus.shape[0] - k)
                         ramp = _np.sin(_np.linspace(0, _np.pi / 2, k, dtype=_np.float32))[:, None]
                         bus[-k:] = bus[-k:] * ramp[::-1] + seg[:k] * ramp
                         bus = _np.concatenate([bus, seg[k:]])
                     else:
+                        clip_start_samples.append(bus.shape[0])
                         bus = _np.concatenate([bus, seg])
-                joined_raw = td_p / "mashup_joined_raw.wav"
-                with _wave.open(str(joined_raw), "wb") as wf:
-                    wf.setnchannels(2)
-                    wf.setsampwidth(2)
-                    wf.setframerate(44100)
-                    wf.writeframes((_np.clip(bus, -1, 1) * 32767).astype("<i2").tobytes())
-                a_inputs = ["-i", str(joined_raw)]
-                a_fc = "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[vbus]"
-            else:
-                cat_in = "".join(f"[{ai}:a]" for ai in range(len(a_segs)))
-                a_fc = f"{cat_in}concat=n={len(a_segs)}:v=0:a=1[vbus]"
+                else:
+                    clip_start_samples.append(bus.shape[0])
+                    bus = _np.concatenate([bus, seg])
 
+                seg_durs.append(total_seg_a)
+                seg_gaps.append(gap)
+                seg_meta.append({
+                    "src": s_p,
+                    "s0": s0,
+                    "raw_dur": raw_dur,
+                    "speed": speed,
+                    "spoken_dur": spoken_dur,
+                    "cl": cl,
+                })
+
+            aud_bus_dur = bus.shape[0] / 44100.0
+            last_spoken_end = (clip_start_samples[-1] / 44100.0) + seg_meta[-1]["spoken_dur"]
+            # Exact visual cut endpoints locked to sample timeline; last clip extends +0.18s past audio
+            # so -shortest NEVER cuts the final spoken word!
+            slot_ends = [
+                (clip_start_samples[i + 1] / 44100.0) if (i + 1) < n_total else (aud_bus_dur + 0.18)
+                for i in range(n_total)
+            ]
+
+            joined_raw = td_p / "mashup_joined_raw.wav"
+            with _wave.open(str(joined_raw), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes((_np.clip(bus, -1, 1) * 32767).astype("<i2").tobytes())
+
+            aud_joined = td_p / "mashup_vocals.wav"
+            a_fc = "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[vbus]"
             if audio_glue:
                 # Unified studio vocal bus: gentle tonal match + soft room cohesion + smooth leveling
                 a_fc += ";[vbus]highpass=f=85,lowpass=f=9500,aecho=0.84:0.88:26:0.14,dynaudnorm=f=120:g=7:p=0.90:m=10[aout]"
             else:
                 a_fc += ";[vbus]dynaudnorm=f=120:g=7:p=0.90:m=10[aout]"
-
             rc_a = self.ffmpeg_run(
-                [*a_inputs, "-filter_complex", a_fc, "-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", str(aud_joined)],
+                ["-i", str(joined_raw), "-filter_complex", a_fc, "-map", "[aout]",
+                 "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", str(aud_joined)],
                 timeout=90,
             )
             if not rc_a["ok"]:
                 return {**rc_a, "error": f"Ошибка сглаживания аудио мешапа: {rc_a.get('stderr_tail', '')[:220]}"}
+
+            # Pass 2: render video segments with exact cumulative frame accounting (<= ±0.5 frame error over 48 clips!)
+            cum_v_frames = 0
+            for idx, sm in enumerate(seg_meta):
+                cl = sm["cl"]
+                s_p = sm["src"]
+                s0 = sm["s0"]
+                raw_dur = sm["raw_dur"]
+                speed = sm["speed"]
+                target_cum_frames = max(cum_v_frames + 2, int(round(slot_ends[idx] * f)))
+                seg_frames = target_cum_frames - cum_v_frames
+                cum_v_frames = target_cum_frames
+                seg_v_dur = seg_frames / float(f)
+
+                ov_p = td_p / f"ov_{idx:02d}.png"
+                has_ov = bool(show_source_badge or show_lyric)
+                if has_ov:
+                    win_line, act_rng = karaoke_plan[idx] if idx < len(karaoke_plan) else (str(cl.get("line") or ""), None)
+                    ov_img = self._render_mashup_overlay_rgba(
+                        w, h,
+                        word=str(cl.get("word") or ""),
+                        line=win_line or str(cl.get("line") or ""),
+                        source_label=str(cl.get("source_label") or s_p.stem),
+                        clip_num=idx + 1,
+                        total_clips=n_total,
+                        show_source_badge=show_source_badge,
+                        show_lyric=show_lyric,
+                        active_range=act_rng,
+                    )
+                    ov_img.save(ov_p)
+
+                v_chain = (
+                    f"[0:v]setpts=(PTS-STARTPTS)/{speed:.4f},fps={f},"
+                    f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,"
+                    f"tpad=stop_mode=clone:stop_duration={seg_v_dur + 1.0:.3f}"
+                )
+                if cut_flash:
+                    v_chain += ",eq=brightness=0.11:enable='lt(t,0.05)'"
+                if has_ov:
+                    v_chain += "[base];[base][1:v]overlay=0:0:format=auto,setpts=PTS-STARTPTS,format=yuv420p[vout]"
+                else:
+                    v_chain += ",setpts=PTS-STARTPTS,format=yuv420p[vout]"
+
+                vseg_p = td_p / f"vseg_{idx:02d}.mp4"
+                cmd_v: list[str] = []
+                if s0 > 0.01:
+                    cmd_v += ["-ss", f"{s0:.3f}"]
+                cmd_v += ["-t", f"{raw_dur:.3f}", "-i", str(s_p)]
+                if has_ov:
+                    cmd_v += ["-i", str(ov_p)]
+                cmd_v += [
+                    "-filter_complex", v_chain,
+                    "-map", "[vout]", "-an", "-frames:v", str(seg_frames),
+                    "-r", str(f), "-video_track_timescale", str(f * 1000),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-threads", "2", str(vseg_p),
+                ]
+                rr_v = self.ffmpeg_run(cmd_v, timeout=60)
+                if not rr_v["ok"]:
+                    return {"ok": False, "error": f"Сбой рендера клипа #{idx + 1}: {rr_v.get('stderr_tail', '')[:220]}"}
+                v_segs.append(vseg_p)
+
+            # 1. Lossless video concat (exact CFR MP4 segments prevent Matroska 1-frame-per-cut A/V drift!)
+            list_p = td_p / "vconcat.txt"
+            list_p.write_text("\n".join(f"file '{sp}'" for sp in v_segs), encoding="utf-8")
+            vid_only = td_p / "mashup_video.mp4"
+            rc_v = self.ffmpeg_run(["-f", "concat", "-safe", "0", "-i", str(list_p), "-c:v", "copy", str(vid_only)], timeout=90)
+            if not rc_v["ok"]:
+                return {**rc_v, "error": f"Ошибка склейки видео мешапа: {rc_v.get('stderr_tail', '')[:220]}"}
 
             v_info = self.probe_media(vid_only)
             a_info = self.probe_media(aud_joined)
@@ -400,8 +710,9 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             aud_dur = max(0.5, float(a_info.get("duration") or total_dur))
             fo = max(0.0, min(seg_gaps[-1] if seg_gaps else 0.0, float(fade_out or 0.0)))
             fade_ref_dur = total_dur if bg_p is not None else min(total_dur, aud_dur)
-            fo_st = max(0.0, fade_ref_dur - fo)
-            afade_s = f",afade=t=out:st={fo_st:.3f}:d={fo:.3f}" if fo >= 0.1 else ""
+            fo_st = max(last_spoken_end + 0.03, fade_ref_dur - fo)
+            fo_eff = max(0.0, fade_ref_dur - fo_st)
+            afade_s = f",afade=t=out:st={fo_st:.3f}:d={fo_eff:.3f}" if fo_eff >= 0.08 else ""
 
             # 3. Mix cohesive vocal bus smoothly over instrumental backing track (gentle sidechain ducking)
             if bg_p is not None:
@@ -1081,22 +1392,29 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 wf.setframerate(sr)
                 wf.writeframes(pcm16.tobytes())
 
-            # video: each clip through its slot, last frame held
+            # video: each clip through its slot with exact cumulative frame lock (zero A/V drift!)
             w = max(320, int(width or 1280) // 2 * 2)
             h = max(240, int(height or 720) // 2 * 2)
+            karaoke_plan = self._plan_karaoke_windows(clips, lines_override=lines_used)
             segs = []
+            cum_frames = 0
             for i, cl in enumerate(clips):
-                seg_start = tl0 if i == 0 else starts[i]
-                seg_len = (starts[i + 1] if i + 1 < n else tl_end) - seg_start
+                seg_end = (starts[i + 1] if i + 1 < n else (tl_end + 0.18)) - tl0
+                target_cum = max(cum_frames + 2, int(round(seg_end * 30)))
+                seg_frames = target_cum - cum_frames
+                cum_frames = target_cum
+                seg_len = seg_frames / 30.0
                 src = self._ws_resolve(cl["src"])
                 ov = tdp / f"ov{i:02d}.png"
                 has_ov = bool(show_lyric or show_source_badge)
                 if has_ov:
+                    win_line, act_rng = karaoke_plan[i] if i < len(karaoke_plan) else (lines_used[i] if i < len(lines_used) else "", None)
                     img = self._render_mashup_overlay_rgba(w, h, word=str(cl.get("word") or ""),
-                                                           line=lines_used[i] if i < len(lines_used) else "",
+                                                           line=win_line or (lines_used[i] if i < len(lines_used) else ""),
                                                            source_label=str(cl.get("source_label") or ""),
                                                            clip_num=i + 1, total_clips=n,
-                                                           show_source_badge=show_source_badge, show_lyric=show_lyric)
+                                                           show_source_badge=show_source_badge, show_lyric=show_lyric,
+                                                           active_range=act_rng)
                     if isinstance(img, _Im.Image):
                         img.save(ov)
                     else:
@@ -1107,13 +1425,14 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                     if beat_zoom else ""
                 )
                 vf = (f"[0:v]fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{zoom_expr},setsar=1,"
-                      f"tpad=stop_mode=clone:stop_duration={seg_len + 1:.3f}")
-                vf += (f"[b];[b][1:v]overlay=0:0,trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]" if has_ov
-                       else f",trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]")
+                      f"tpad=stop_mode=clone:stop_duration={seg_len + 1.0:.3f}")
+                vf += ("[b];[b][1:v]overlay=0:0,setpts=PTS-STARTPTS,format=yuv420p[v]" if has_ov
+                       else ",setpts=PTS-STARTPTS,format=yuv420p[v]")
                 out = tdp / f"v{i:02d}.mp4"
                 rr = self.ffmpeg_run(["-i", str(src), *(["-i", str(ov)] if has_ov else []), "-filter_complex", vf,
-                                      "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-                                      "-r", "30", str(out)], timeout=90)
+                                      "-map", "[v]", "-an", "-frames:v", str(seg_frames),
+                                      "-r", "30", "-video_track_timescale", "30000",
+                                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", str(out)], timeout=90)
                 if not rr["ok"]:
                     return {"ok": False, "error": f"сбой видеосегмента #{i + 1}: {rr.get('stderr_tail', '')[-220:]}"}
                 segs.append(out)

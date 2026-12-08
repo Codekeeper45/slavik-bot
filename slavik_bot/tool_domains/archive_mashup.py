@@ -23,7 +23,7 @@ import json as _j
 _lines = _j.loads({lines})
 _dst = {dst}
 _rep = {{'file': _dst}}
-_res = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
+_res = fetch_archive_words(lines=_lines, fresh={fresh}{tts_arg}) or {{}}
 for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voiced_by_tts', 'not_made',
            'resolved_forms', 'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
     if _res.get(_k) is not None:
@@ -42,7 +42,7 @@ if _res.get('clips'):
                 _bcl = _res['clips'][_bi]
                 if callable(_mbad) and _bcl.get('video_id') and _bcl.get('speaker') and isinstance(_bcl.get('cut'), (list, tuple)) and _bcl['cut']:
                     _mbad(_bcl['video_id'], float(_bcl['cut'][0]), _bcl['speaker'], reason='mashup_visual_qa')
-            _res2 = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
+            _res2 = fetch_archive_words(lines=_lines, fresh={fresh}{tts_arg}) or {{}}
             if _res2.get('clips'):
                 _res = _res2
                 _rep['speaker_qa'] = {{'checked': True, 'replaced_bad': _bad_idx, 'bad_indices': []}}
@@ -61,14 +61,18 @@ if _res.get('clips'):
     if _b.get('ok'):
         _v = verify_mashup(_dst, {expected}) or {{}}
         _rep['verify'] = {{k: _v.get(k) for k in ('score', 'missing', 'extra')}}
-        _unvoiced_gap = bool(_res.get('tts_skipped_no_voice') and _res.get('not_made'))
+        _unvoiced_gap = bool((_res.get('tts_skipped_no_voice') or not {use_tts}) and _res.get('not_made'))
         if {deliver} and not _unvoiced_gap:
             _s = send_video(_dst, caption={caption}) or {{}}
             _rep['sent'] = bool(_s.get('ok'))
             _rep['send_error'] = _s.get('error')
         elif {deliver} and _unvoiced_gap:
             _rep['sent'] = False
-            _rep['send_error'] = 'пропущены слова у персонажа без верифицированного голоса Fish Audio — перефразируй словами из архива'
+            _rep['send_error'] = (
+                'часть слов отсутствует в архиве (use_tts=False) — замени их словами из near_forms или перефразируй'
+                if not {use_tts}
+                else 'пропущены слова у персонажа без верифицированного голоса Fish Audio — перефразируй словами из архива'
+            )
 print({mark} + _j.dumps(_rep, ensure_ascii=False, default=str))
 """
 
@@ -103,13 +107,15 @@ def _lines_from_args(args: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def build_code(lines: list[dict[str, str]], *, dst: str, deliver: bool = True, caption: str = "",
-               vertical: bool = False, fresh: bool = False) -> str:
-    build_kw: dict[str, Any] = {"show_source_badge": True, "fade_out": 0.6}
+               vertical: bool = False, fresh: bool = False, use_tts: bool = True) -> str:
+    build_kw: dict[str, Any] = {"show_source_badge": True, "fade_out": 0.6, "cut_flash": False}
     if vertical:
         build_kw.update({"width": 720, "height": 1280})
     expected = " ".join(ln["text"] for ln in lines)
+    tts_arg = "" if bool(use_tts) else ", tts_fill=False"
     return _CODE.format(lines=repr(json.dumps(lines, ensure_ascii=False)), dst=repr(dst),
-                        build_kw=repr(json.dumps(build_kw)), expected=repr(expected), deliver=bool(deliver), fresh=bool(fresh),
+                        build_kw=repr(json.dumps(build_kw)), expected=repr(expected), deliver=bool(deliver),
+                        fresh=bool(fresh), use_tts=bool(use_tts), tts_arg=tts_arg,
                         caption=repr(caption[:300]), mark=repr(MARK))
 
 
@@ -142,7 +148,8 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
         return {"ok": False, "error": "mashup: передай lines=[{speaker, text}] (или query + speaker) — кто что говорит"}
     dst = f"mashup_{int(time.time())}.mp4"
     code = build_code(lines, dst=dst, deliver=bool(args.get("deliver", True)), caption=str(args.get("caption") or ""),
-                      vertical=bool(args.get("vertical", False)), fresh=bool(args.get("fresh", False)))
+                      vertical=bool(args.get("vertical", False)), fresh=bool(args.get("fresh", False)),
+                      use_tts=bool(args.get("use_tts", True)))
     t0 = time.monotonic()
     sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0) if ctx is not None else 0
     sent_flag_before = bool(getattr(ctx, "sent_media_in_turn", False)) if ctx is not None else False
