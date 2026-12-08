@@ -882,131 +882,37 @@ class SlavikUserbot:
             log.debug("sync_self_profile failed: %s", e)
             return {}
 
-    async def sync_account_stickers(self, *, max_per_pack: int = 20, describe_with_vision: bool = False) -> dict[str, Any]:
-        """Index ALL stickerpacks installed on Slavik's Telegram userbot account (+ faved & recent stickers)."""
+    async def sync_account_stickers(
+        self,
+        *,
+        max_per_pack: int = 120,
+        describe_with_vision: bool = False,
+        max_vision_batches: int = 40,
+    ) -> dict[str, Any]:
+        """Index ALL stickerpacks installed on Slavik's Telegram userbot account (no 20-cap!) + faved/recent
+        stickers + Saved GIFs, batch-describe blind items via 4x4 Vision contact sheets + OCR, and vector-index."""
         if not self.client or not self.authorized:
-            return {"packs": 0, "stickers": 0}
-        from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+            return {"packs": 0, "stickers": 0, "gifs": 0}
+        from .sticker_gif_engine import sync_all_account_stickers_and_gifs
 
         self._last_sticker_sync_ts = time.monotonic()
-        existing_rows = await self.db.list_stickers(approved_only=False)
-        existing_desc_map = {int(r["doc_id"]): str(r.get("description") or "") for r in existing_rows}
-        seen_doc_ids: set[int] = set()
-        packs_synced = 0
-        stickers_synced = 0
-        vision_budget = 8 if describe_with_vision else 0
-
-        async def _ingest_doc(
-            doc: Any,
-            p_short: str,
-            p_title: str,
-            alt_hint: str = "",
-            bonus_tag: str = "",
-            *,
-            skip_if_seen: bool = False,
-        ) -> None:
-            nonlocal stickers_synced, vision_budget
-            if not doc or not getattr(doc, "id", None):
-                return
-            did_i = int(doc.id)
-            if skip_if_seen and did_i in seen_doc_ids:
-                return
-            seen_doc_ids.add(did_i)
-            alt = alt_hint
-            for attr in (getattr(doc, "attributes", None) or []):
-                if isinstance(attr, DocumentAttributeSticker) and getattr(attr, "alt", ""):
-                    alt = str(attr.alt)
-                    if not p_short:
-                        ss = getattr(attr, "stickerset", None)
-                        p_short = str(getattr(ss, "short_name", "") or "")
-            m_tags = enrich_sticker_mood_tags(alt, f"{p_title} {bonus_tag}".strip())
-            prev_desc = existing_desc_map.get(did_i, "")
-            generic_prev = (
-                (not prev_desc)
-                or (bool(p_title) and prev_desc.startswith(p_title))
-                or prev_desc.startswith(("Стикер ", "Избранные стикеры", "Недавние стикеры"))
-            )
-            desc = prev_desc if (prev_desc and not generic_prev) else f"{p_title or p_short or 'Стикер'} ({alt or '🎭'})"
-            if vision_budget > 0 and generic_prev and (getattr(doc, "mime_type", "") or "") == "image/webp":
-                vision_budget -= 1
-                try:
-                    raw = await self.client.download_media(doc, file=bytes)
-                    if raw:
-                        vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
-                        vd = await self.llm.vision_describe(
-                            raw,
-                            mime_type="image/webp",
-                            prompt="Очень кратко (до 12 слов) опиши этот стикер, текст на нём и для какой эмоции/ситуации в чате он подходит.",
-                            model=vis_mdl,
-                        )
-                        if vd and vd.strip():
-                            desc = re.sub(r"\s+", " ", vd).strip()[:150]
-                except Exception:
-                    pass
-            await self.db.upsert_sticker(
-                doc_id=did_i,
-                access_hash=int(doc.access_hash),
-                file_reference_b64=base64.b64encode(getattr(doc, "file_reference", b"") or b"").decode("ascii"),
-                pack_short=p_short or "account_fav",
-                pack_title=p_title or p_short or "Избранные аккаунта",
-                alt_emoji=alt,
-                description=desc,
-                mood_tags=m_tags,
-                mime_type=getattr(doc, "mime_type", None) or "image/webp",
-                approved=1,
-                added_by=int(self.settings.owner_id or 0),
-                preserve_rejected=True,
-                preserve_existing_meta=True,
-            )
-            existing_desc_map[did_i] = desc
-            stickers_synced += 1
-
-        # 1. All installed sticker sets on the account
-        try:
-            all_st = await self.client(GetAllStickersRequest(hash=0))
-            for sset in (getattr(all_st, "sets", None) or [])[:35]:
-                try:
-                    s_short = str(getattr(sset, "short_name", "") or "")
-                    s_title = str(getattr(sset, "title", "") or s_short)
-                    full_set = await self.client(
-                        GetStickerSetRequest(
-                            stickerset=InputStickerSetID(id=int(sset.id), access_hash=int(sset.access_hash)),
-                            hash=0,
-                        )
-                    )
-                    alt_map: dict[int, str] = {}
-                    for pk in (getattr(full_set, "packs", None) or []):
-                        for did in (getattr(pk, "documents", None) or []):
-                            alt_map.setdefault(int(did), str(getattr(pk, "emoticon", "") or ""))
-                    for doc in (getattr(full_set, "documents", None) or [])[:max_per_pack]:
-                        await _ingest_doc(doc, s_short, s_title, alt_map.get(int(doc.id), ""))
-                    packs_synced += 1
-                    await asyncio.sleep(0.08)
-                except Exception as pe:
-                    log.debug("Account sticker pack sync skipped (%s): %s", getattr(sset, "short_name", "?"), pe)
-        except Exception as ae:
-            log.debug("GetAllStickersRequest skipped: %s", ae)
-
-        # 2. Favorited & recently used stickers on the account (skip docs already synced with real pack metadata!)
-        for req_obj, tag_lbl, p_lbl in (
-            (GetFavedStickersRequest(hash=0), "избранное любимый", "Избранные стикеры"),
-            (GetRecentStickersRequest(hash=0, attached=False), "недавние частые", "Недавние стикеры"),
-        ):
-            try:
-                r_res = await self.client(req_obj)
-                for doc in (getattr(r_res, "stickers", None) or [])[:16]:
-                    await _ingest_doc(doc, "", p_lbl, "", bonus_tag=tag_lbl, skip_if_seen=True)
-            except Exception:
-                pass
-
-        # 3. Also ensure default clean packs are seeded if DB had zero packs
-        if packs_synced == 0 and not existing_rows:
+        res = await sync_all_account_stickers_and_gifs(
+            self.client,
+            self.db,
+            self.llm,
+            self.settings,
+            vec_mem=self.vec_mem,
+            max_packs=100,
+            max_per_pack=int(max_per_pack or 120),
+            describe_with_vision=bool(describe_with_vision),
+            max_vision_batches=int(max_vision_batches),
+        )
+        if int(res.get("packs") or 0) == 0 and not await self.db.list_stickers(approved_only=False):
             try:
                 await self.seed_slavik_stickers(describe_with_vision=False)
             except Exception:
                 pass
-        log.info("Account stickers synced: packs=%d, stickers_upserted=%d", packs_synced, stickers_synced)
-        return {"packs": packs_synced, "stickers": stickers_synced}
+        return res
 
     # ---- Telegram Incoming Event Loop ----
     def _register_handlers(self) -> None:
@@ -1625,27 +1531,88 @@ class SlavikUserbot:
                 return
             self._last_gallery_ts[chat_id] = now
 
-            if media_label not in ("фото", "картинка-файл", "стикер"):
+            if media_label not in ("фото", "картинка-файл", "стикер", "гифка"):
                 return
             size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
-            if size > 6_000_000:
+            if size > 8_000_000:
                 return
 
             pack_short = ""
             st_emoji = ""
             is_sticker = (media_label == "стикер")
-            if is_sticker and isinstance(getattr(msg, "media", None), MessageMediaDocument) and msg.media.document:
-                attrs = msg.media.document.attributes or []
+            is_gif = (media_label == "гифка")
+            msg_doc = msg.media.document if (isinstance(getattr(msg, "media", None), MessageMediaDocument) and msg.media.document) else None
+            if is_sticker and msg_doc is not None:
+                attrs = msg_doc.attributes or []
                 st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
                 if st_attr:
                     st_emoji = (getattr(st_attr, "alt", "") or "").strip()[:4]
                     ss = getattr(st_attr, "stickerset", None)
                     pack_short = str(getattr(ss, "short_name", "") or getattr(ss, "id", "") or "").strip()[:48]
-                if pack_short and await self.db.count_chat_auto_pack_stickers(chat_id, pack_short) >= 3:
+                if pack_short and await self.db.count_chat_auto_pack_stickers(chat_id, pack_short) >= 4:
                     return
 
             raw, mime = await download_best_visual(self.client, msg, max_bytes=12_000_000)
             if not raw or len(raw) < 400:
+                return
+
+            # Chat-learned native GIFs: check NSFW, describe, and save directly into saved_gifs + vec_mem (0 bytes on disk!)
+            if is_gif:
+                if msg_doc is None or not getattr(msg_doc, "id", None):
+                    return
+                if not chat.get("allow_nsfw", 0):
+                    _aux_g = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    _main_g = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                    verdict_g = await self.media_gate.check_bytes(
+                        raw, mime_hint=mime or "image/jpeg",
+                        vision_model=(chat.get("vision_model_override") or _aux_g),
+                        fallback_models=[m for m in (_aux_g, _main_g) if m],
+                        chat_id=chat_id, user_id=sender_id, label="auto_gallery:гифка",
+                    )
+                    if not verdict_g.get("safe"):
+                        return
+                gdesc = (existing_desc or "").strip()
+                if not gdesc or len(gdesc) < 12:
+                    vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    try:
+                        gdesc = (
+                            await self.llm.vision_describe(
+                                raw, mime_type=mime or "image/jpeg",
+                                prompt="Кратко (8-14 слов на русском) опиши эту GIF-анимацию: кто/что, эмоция, текст на картинке и для какой реакции в чате подходит.",
+                                model=vis_mdl, allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                            ) or ""
+                        ).strip()
+                    except Exception:
+                        gdesc = ""
+                if gdesc and hasattr(self.db, "upsert_saved_gif"):
+                    gdid = int(msg_doc.id)
+                    await self.db.upsert_saved_gif(
+                        doc_id=gdid,
+                        access_hash=int(msg_doc.access_hash),
+                        file_reference_b64=base64.b64encode(getattr(msg_doc, "file_reference", b"") or b"").decode("ascii"),
+                        chat_scope=int(chat_id),
+                        source="chat",
+                        query_hint=str(caption or "")[:120],
+                        description=gdesc[:240],
+                        mood_tags=f"{sender_name} {caption}".strip()[:160],
+                        mime_type=str(getattr(msg_doc, "mime_type", None) or "video/mp4"),
+                        approved=1,
+                        vision_done=1,
+                    )
+                    try:
+                        await self.db.update_message_media_desc(chat_id, int(msg.id), gdesc[:500])
+                    except Exception:
+                        pass
+                    if self.vec_mem is not None:
+                        await self.vec_mem.index_items([{
+                            "chat_id": int(chat_id),
+                            "thread_id": 0,
+                            "kind": "gif",
+                            "ref_id": gdid,
+                            "ts": now,
+                            "author": f"гифка [чат от {sender_name}]"[:64],
+                            "text": f"{gdesc} | {caption}".strip()[:600],
+                        }])
                 return
 
             dh = compute_dhash(raw)
@@ -1772,6 +1739,50 @@ class SlavikUserbot:
                     )
                 except Exception as ocr_e:
                     log.debug("RefEngine OCR index skipped: %s", ocr_e)
+                # Also save native Telegram sticker doc_id (chat-scoped) so Slavik can reuse chat's favorite stickers natively!
+                if is_sticker and msg_doc is not None and getattr(msg_doc, "id", None) and desc:
+                    try:
+                        from .sticker_gif_engine import ocr_sticker_pil
+                        from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+
+                        st_ocr = ""
+                        try:
+                            with Image.open(io.BytesIO(comp_bytes)) as _im_st:
+                                st_ocr = await asyncio.to_thread(ocr_sticker_pil, _im_st.copy())
+                        except Exception:
+                            st_ocr = ""
+                        sdid = int(msg_doc.id)
+                        st_tags = enrich_sticker_mood_tags(st_emoji, f"{pack_short} {caption}".strip())
+                        await self.db.upsert_sticker(
+                            doc_id=sdid,
+                            access_hash=int(msg_doc.access_hash),
+                            file_reference_b64=base64.b64encode(getattr(msg_doc, "file_reference", b"") or b"").decode("ascii"),
+                            pack_short=pack_short or f"chat_{int(chat_id)}",
+                            pack_title=pack_short or "Стикеры чата",
+                            alt_emoji=st_emoji,
+                            description=desc[:200],
+                            mood_tags=st_tags,
+                            mime_type=str(getattr(msg_doc, "mime_type", None) or "image/webp"),
+                            approved=1,
+                            added_by=int(sender_id or 0),
+                            preserve_rejected=True,
+                            preserve_existing_meta=True,
+                            ocr_text=st_ocr,
+                            chat_scope=int(chat_id),
+                            vision_done=1,
+                        )
+                        if self.vec_mem is not None:
+                            await self.vec_mem.index_items([{
+                                "chat_id": int(chat_id),
+                                "thread_id": 0,
+                                "kind": "sticker",
+                                "ref_id": sdid,
+                                "ts": now,
+                                "author": f"стикер {st_emoji} [{pack_short or 'чат'}]"[:64],
+                                "text": f"{st_emoji} | {desc} | {st_ocr} | {st_tags}"[:600],
+                            }])
+                    except Exception as st_auto_e:
+                        log.debug("Chat-native sticker auto-learn skipped: %s", st_auto_e)
                 await self.db.rotate_chat_auto_gallery(chat_id, max_auto=160)
         except Exception as e:
             log.warning("auto_archive_chat_media skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
@@ -2871,6 +2882,19 @@ class SlavikUserbot:
             except Exception:
                 raw_cat = "neutral"
             sent_lbl = "negative" if raw_cat == "toxic" else raw_cat
+            if sent_lbl in ("positive", "negative"):
+                try:
+                    from .sticker_gif_engine import lookup_sent_msg_doc
+                    hit_md = lookup_sent_msg_doc(chat_id, msg_id)
+                    if hit_md is not None:
+                        _hk, _hdid = hit_md
+                        _delta = 1 if sent_lbl == "positive" else -1
+                        if _hk == "gif" and hasattr(self.db, "bump_saved_gif_like"):
+                            await self.db.bump_saved_gif_like(_hdid, delta=_delta)
+                        elif _hk == "sticker" and hasattr(self.db, "bump_sticker_like"):
+                            await self.db.bump_sticker_like(_hdid, delta=_delta)
+                except Exception:
+                    pass
             t_id = str((turn_hit or {}).get("turn_id") or "")
             tkind = str((turn_hit or {}).get("trigger_kind") or "")
             bot_ts = float((turn_hit or {}).get("ts") or 0.0)
@@ -3750,7 +3774,7 @@ class SlavikUserbot:
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
             self.db.search_lore(lore_q, limit=4, chat_id=chat_id, kind="community", focus_text=trigger_text),
             self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
-            self.db.list_stickers(approved_only=True) if chat.get("allow_stickers", 1) else _empty_list(),
+            self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
             self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
             (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)),
@@ -3771,31 +3795,50 @@ class SlavikUserbot:
             ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
         matched_stickers: list[dict[str, Any]] = []
+        matched_gifs: list[dict[str, Any]] = []
         sticker_packs_summary = ""
-        if stickers and chat.get("allow_stickers", 1):
-            pk_counts: dict[str, tuple[str, int]] = {}
-            for st_r in stickers:
-                pks = str(st_r.get("pack_short") or "default")
-                pkt = str(st_r.get("pack_title") or pks)[:28]
-                prev_t, prev_c = pk_counts.get(pks, (pkt, 0))
-                pk_counts[pks] = (prev_t, prev_c + 1)
-            pk_parts = [f"{pt} [{ps}: {cnt}]" for ps, (pt, cnt) in list(pk_counts.items())[:10]]
-            sticker_packs_summary = f"всего {len(pk_counts)} паков ({len(stickers)} стикеров) — " + ", ".join(pk_parts)
-            if hasattr(self.db, "search_stickers"):
-                try:
-                    matched_stickers = await self.db.search_stickers(query=recall_query[:200], limit=10)
-                except Exception:
-                    matched_stickers = []
-            if len(matched_stickers) < 6:
+        media_turns_ago: Optional[int] = None
+        if chat.get("allow_stickers", 1):
+            from .sticker_gif_engine import (
+                format_all_sticker_packs_summary,
+                search_gifs_hybrid,
+                search_stickers_hybrid,
+            )
+
+            if stickers:
+                sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=900)
+            st_q = recall_query[:220]
+            try:
+                (matched_stickers, _st_sc), (matched_gifs, _gf_sc) = await asyncio.gather(
+                    search_stickers_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8)
+                    if stickers else asyncio.sleep(0, result=([], 0.0)),
+                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=4)
+                    if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
+                )
+            except Exception:
+                matched_stickers, matched_gifs = [], []
+            if stickers and len(matched_stickers) < 5:
                 seen_ms = {int(x["doc_id"]) for x in matched_stickers}
-                # Fill remaining slots round-robin across packs so every pack gets exposure
+                # Fill remaining slots with Vision-described stickers round-robin across packs
                 by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                for st_r in stickers:
+                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
                     if int(st_r["doc_id"]) not in seen_ms:
                         by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
                 for bucket_r in by_pk_r.values():
-                    if bucket_r and len(matched_stickers) < 10:
+                    if bucket_r and len(matched_stickers) < 6:
                         matched_stickers.append(bucket_r[0])
+            # Count how many recent bot turns ago Slavik sent a sticker or GIF in this chat (anti-spam pacing!)
+            bot_steps = 0
+            for _rm_m in reversed(recent or ()):
+                if not _rm_m.get("is_bot"):
+                    continue
+                _mt_low = str(_rm_m.get("media_type") or "").strip().lower()
+                if _mt_low in ("sticker", "стикер", "gif", "гифка"):
+                    media_turns_ago = bot_steps
+                    break
+                bot_steps += 1
+            if media_turns_ago is None:
+                media_turns_ago = max(bot_steps, 5)
         self_prof = getattr(self, "_self_profile_cache", None)
         if not isinstance(self_prof, dict):
             try:
@@ -3890,8 +3933,9 @@ class SlavikUserbot:
                         ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), [])
             except Exception:
                 forum_topics = []
-        # Cache-optimized split: static system prompt (cached 90%+) + volatile context in user msg
-        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
+        # Cache-optimized split: static system prompt uses ONLY account-wide stickers (KV-stable across chats!)
+        account_stickers = [s for s in stickers if int(s.get("chat_scope") or 0) == 0]
+        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers)
         sandbox_allowed = bool(chat.get("allow_sandbox", 1)) and (
             eff_is_owner or not bool(chat.get("sandbox_owner_only", 0))
         )
@@ -3930,6 +3974,7 @@ class SlavikUserbot:
             recent_art_generations=recent_art_gens,
             recent_reactions=recent_react_rows,
             matched_stickers=matched_stickers,
+            matched_gifs=matched_gifs,
             sticker_packs_summary=sticker_packs_summary,
             enrichment_bundle=enrichment_bundle,
             reply_to_msg_id=reply_to_id,
@@ -4121,8 +4166,8 @@ class SlavikUserbot:
                         for _o in (getattr(s1_res, "open_loops", None) or [])[:2]:
                             _sc_recalled_lines.append(f"• (незакрытое обещание) {str(_o.get('statement') or '')[:110]}")
                     _cap_bits: list[str] = []
-                    if bool(chat.get("allow_stickers", 1)) and matched_stickers:
-                        _cap_bits.append("стикеры (`send_sticker`)")
+                    if bool(chat.get("allow_stickers", 1)):
+                        _cap_bits.append("стикеры и GIF (`send_sticker`)")
                     if meme_hits or vault_items:
                         _cap_bits.append("мемы сейфа (`media_vault`)")
                     if bool(chat.get("allow_art", 1)):
@@ -4161,6 +4206,8 @@ class SlavikUserbot:
                         recalled_memory="\n".join(_sc_recalled_lines),
                         associations_text=(assoc_res.block_text if assoc_res else ""),
                         matched_stickers=matched_stickers,
+                        matched_gifs=matched_gifs,
+                        media_turns_ago=media_turns_ago,
                         capabilities_hint=", ".join(_cap_bits),
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,

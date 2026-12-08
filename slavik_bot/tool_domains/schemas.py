@@ -64,10 +64,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "participant_names": {"type": "array", "items": {"type": "string"}},
                     "include_sender_avatar": {"type": "boolean"},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id из сейфа (НЕ #msg_id)."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа (не #msg_id)."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "Что брать с каждого рефа, а что игнорировать."},
-                    "no_refs": {"type": "boolean", "description": "Совсем без рефов."},
+                    "ref_notes": {"type": "string", "description": "Что брать/игнорировать с рефов."},
+                    "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean", "default": False},
                 },
                 "required": ["prompt"],
@@ -204,14 +204,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "КОГДА: кинуть уместный стикер со всех стикерпаков твоего аккаунта — по doc_id ИЛИ сразу по смыслу/эмодзи/паку (query, emoji, pack).",
+            "description": "КОГДА: стикер со всех паков/чата или GIF (kind='gif' — сохранённые или @gif). По doc_id или query/emoji/pack; live_search=true ищет в Telegram.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "kind": {"type": "string", "enum": ["sticker", "gif"], "default": "sticker"},
                     "doc_id": {"type": "integer"},
                     "query": {"type": "string"},
                     "emoji": {"type": "string"},
                     "pack": {"type": "string"},
+                    "live_search": {"type": "boolean", "default": False},
+                    "caption": {"type": "string"},
                 },
                 "required": [],
             },
@@ -221,7 +224,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sticker_pack",
-            "description": "КОГДА: ссылка/число стикеров пака Славика (info) ИЛИ добавить готовое фото/стикер #message_id в пак (add). Новые стикеры рисуй через generate_art.",
+            "description": "КОГДА: инфо о паке Славика (info) или добавить #message_id в пак (add). Новые рисуй через generate_art.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -295,8 +298,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_update",
             "description": (
-                "КОГДА: ТОЛЬКО в начале (шаг 1 параллельно с тяжёлым тулом) или в середине долгой задачи (фраза ≤160 симв., макс 1 в строгих чатах / 3 в обычных). "
-                "НИКОГДА не вызывай перед финальным ответом и НЕ на быстрых ответах."
+                "КОГДА: в начале/середине долгой задачи (≤160 симв., макс 1/3). "
+                "НИКОГДА не вызывай перед финальным ответом."
             ),
             "parameters": {
                 "type": "object",
@@ -309,7 +312,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения (last_n=N или msg_ids) или перенести свои фото, арты, альбомы и тексты в другой раздел форума: move_to_topic=id раздела копирует их туда и удаляет здесь.",
+            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids) или перенести свои фото/арты/альбомы в другой раздел форума (move_to_topic).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -325,7 +328,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_my_quota",
-            "description": "КОГДА: проверить лимит сообщений/артов участника или дневной бюджет чата (read-only).",
+            "description": "КОГДА: проверить лимит участника или бюджет чата.",
             "parameters": {
                 "type": "object",
                 "properties": {"target_user": {"type": "string"}},

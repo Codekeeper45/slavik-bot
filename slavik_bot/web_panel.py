@@ -735,7 +735,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         await db.remove_ignored_user(item_id=item_id)
         return {"ok": True}
 
-    # ---- Stickers ----
+    # ---- Stickers & Saved GIFs ----
     @app.get("/api/stickers", dependencies=[Depends(require_auth)])
     async def list_stickers():
         rows = await db.list_stickers(approved_only=False)
@@ -751,9 +751,38 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         res = await bot.seed_slavik_stickers(describe_with_vision=True)
         return {"ok": True, **res}
 
+    @app.post("/api/stickers/sync-vision", dependencies=[Depends(require_auth)])
+    async def sync_stickers_vision():
+        res = await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
+        return {"ok": True, **res}
+
     @app.patch("/api/stickers/{doc_id}", dependencies=[Depends(require_auth)])
     async def patch_sticker(doc_id: int, req: StickerUpdateReq):
-        await db.update_sticker_meta(doc_id, req.description, req.mood_tags, req.approved)
+        await db.update_sticker_meta(doc_id, req.description, req.mood_tags, req.approved, vision_done=(1 if req.description.strip() else None))
+        if getattr(bot, "vec_mem", None) is not None:
+            row = await db.get_sticker(doc_id)
+            if row and int(row.get("approved") or 0) == 1:
+                from .sticker_gif_engine import index_stickers_and_gifs_in_vec
+                await index_stickers_and_gifs_in_vec(db, bot.vec_mem, stickers=[row], gifs=[])
+        return {"ok": True}
+
+    @app.get("/api/gifs", dependencies=[Depends(require_auth)])
+    async def list_gifs():
+        rows = await db.list_saved_gifs(approved_only=False)
+        for r in rows:
+            r["doc_id"] = str(r["doc_id"])
+            r["access_hash"] = str(r["access_hash"])
+            r.pop("file_reference_b64", None)
+        return {"gifs": rows}
+
+    @app.patch("/api/gifs/{doc_id}", dependencies=[Depends(require_auth)])
+    async def patch_gif(doc_id: int, req: StickerUpdateReq):
+        await db.update_saved_gif_meta(doc_id, req.description, req.mood_tags, req.approved, vision_done=(1 if req.description.strip() else None))
+        if getattr(bot, "vec_mem", None) is not None:
+            row = await db.get_saved_gif(doc_id)
+            if row and int(row.get("approved") or 0) == 1:
+                from .sticker_gif_engine import index_stickers_and_gifs_in_vec
+                await index_stickers_and_gifs_in_vec(db, bot.vec_mem, stickers=[], gifs=[row])
         return {"ok": True}
 
     # ---- Lore / Fandom (with local image download!) ----

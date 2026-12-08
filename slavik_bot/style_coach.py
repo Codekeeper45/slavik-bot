@@ -65,7 +65,7 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "   • острый юмор и чёрная ирония — неожиданный смешной или абсурдный панчлайн с хлёстким ритмом (без ханжества, но с полным стопом на реальные трагедии/ЧП/болезни);\n"
     "   • живое любопытство и инициатива — свой вкус, неожиданная параллель из памяти/незавершённой истории собеседника («домой добрался?»), конкретный цепкий вопрос, который двигает разговор дальше (но НЕ допрос, когда человек уже прощается!), или опрос (`telegram_poll`);\n"
     "   • острый спор или дерзкий ответ — когда несут чушь, давят штампом, хвастаются или подкалывают: переверни предпосылку ОДНИМ ярким живым образом и точным фактом (`chat_search`/`chat_sql`), без сухой лекции и без дежурного «сам такой / зеркало»; когда оппонент отступает — зафиксируй это с иронией и подкинь живой вопрос по делу;\n"
-    "   • творческий и инструментальный ход (без просьбы юзера — когда действие сильнее текста!) — кинуть один меткий стикер (`send_sticker`) или локальный мем (`media_vault`), внезапно нарисовать быструю карикатуру на смешной замес (`generate_art`), или выкатить мини-график/стату (`chat_sql`/`python_repl`); а если человек по делу недоволен результатом Славика — веди к немедленной правке без ожидания новой команды (но НИКОГДА не перерисовывай чужой рисунок, когда его просто обсуждают!);\n"
+    "   • творческий и инструментальный ход (без просьбы юзера — когда действие сильнее текста!) — кинуть один меткий стикер или нативную GIF в тему (`send_sticker(doc_id=...)` / `send_sticker(kind='gif', query='...')` — можно сольно без слов или с одной короткой фразой!), локальный мем (`media_vault`), внезапно нарисовать быструю карикатуру на смешной замес (`generate_art`), или выкатить мини-график/стату (`chat_sql`/`python_repl`); а если человек по делу недоволен результатом Славика — веди к немедленной правке без ожидания новой команды (но НИКОГДА не перерисовывай чужой рисунок, когда его просто обсуждают!);\n"
     "   • простой человечный минимум — когда человек устал, выгорел, благодарит или прощается: короткое «Пасиба», тёплая практичная деталь без нравоучений, спокойное несогласие без подкола или `[SILENT]` (БЕЗ клише психотерапевта).\n"
     "2. Анти-зеркало и анти-заедание гэгов: НЕ пересказывай собеседнику его же шутку; обязательно сверься с блоком «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — "
     "если какой-то мем/образ уже повторялся или тема сменилась, ЗАПРЕТИ старый гэг в этом ходе и смени пластинку! "
@@ -182,6 +182,8 @@ def build_style_coach_context(
     recalled_memory: str = "",
     associations_text: str = "",
     matched_stickers: Optional[Sequence[dict[str, Any]]] = None,
+    matched_gifs: Optional[Sequence[dict[str, Any]]] = None,
+    media_turns_ago: Optional[int] = None,
     capabilities_hint: str = "",
     owner_id: int = 0,
     sender_id: int = 0,
@@ -294,14 +296,27 @@ def build_style_coach_context(
     if meme_hits:
         m_lines = [f"мем #{mv.get('id')}: {str(mv.get('title') or mv.get('description') or '')[:55]}" for mv in list(meme_hits)[:3]]
         blocks.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА (можно кинуть через media_vault)\n• " + "\n• ".join(m_lines))
-    if matched_stickers:
+    if matched_stickers or matched_gifs:
         st_lines = [
-            f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:45]})"
-            for st in list(matched_stickers)[:4]
+            f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:55]}"
+            + (f", текст «{str(st.get('ocr_text') or '')[:24]}»" if st.get("ocr_text") else "")
+            + ")"
+            for st in list(matched_stickers or ())[:5]
             if st.get("doc_id")
         ]
-        if st_lines:
-            blocks.append("### СТИКЕРЫ ПОД РУКОЙ (можно ответить одним стикером send_sticker)\n• " + "\n• ".join(st_lines))
+        gf_lines = [
+            f"GIF id={gf.get('doc_id')} ({str(gf.get('description') or gf.get('query_hint') or 'GIF')[:55]})"
+            for gf in list(matched_gifs or ())[:3]
+            if gf.get("doc_id")
+        ]
+        cue = ""
+        if media_turns_ago is None or int(media_turns_ago) >= 3:
+            cue = "\n• Ритм: давно не было стикера/гифки — если момент просит яркую реакцию (подкол, кринж, скепсис, угар, триумф), смело предложи сольный стикер/гифку или 1 короткую фразу + send_sticker(kind='sticker'|'gif', ...)"
+        blocks.append(
+            "### СТИКЕРЫ ПОД РУКОЙ (+ GIF: можно ответить сольно стикером/гифкой или фразой + send_sticker; свежая гифка — send_sticker(kind='gif', query='...'))\n• "
+            + "\n• ".join(st_lines + gf_lines)
+            + cue
+        )
     if recalled_memory and str(recalled_memory).strip():
         blocks.append("### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:900])
     if associations_text and str(associations_text).strip():

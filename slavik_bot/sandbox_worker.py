@@ -550,9 +550,15 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             speakers=speakers,
         )
 
-    def send_sticker(self, doc_id: int = 0, query: str = "", emoji: str = "", pack: str = "") -> dict[str, Any]:
-        """Send an approved sticker from Slavik's library by doc_id or query/emoji/pack."""
-        return _rpc_call("send_sticker", doc_id=int(doc_id or 0), query=str(query or ""), emoji=str(emoji or ""), pack=str(pack or ""))
+    def send_sticker(
+        self, doc_id: int = 0, query: str = "", emoji: str = "", pack: str = "",
+        kind: str = "sticker", live_search: bool = False, caption: str = "",
+    ) -> dict[str, Any]:
+        """Send an approved sticker or GIF (kind='gif') from Slavik's library or live Telegram search."""
+        return _rpc_call(
+            "send_sticker", doc_id=int(doc_id or 0), query=str(query or ""), emoji=str(emoji or ""),
+            pack=str(pack or ""), kind=str(kind or "sticker"), live_search=bool(live_search), caption=str(caption or ""),
+        )
 
     def send_sticker_file(self, path: str) -> dict[str, Any]:
         """Send a custom 512x512 WebP sticker created in /workspace as a Telegram sticker (MediaEgressGate-checked)."""

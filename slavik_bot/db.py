@@ -210,8 +210,30 @@ CREATE TABLE IF NOT EXISTS stickers (
     approved INTEGER NOT NULL DEFAULT 1,
     use_count INTEGER NOT NULL DEFAULT 0,
     added_by INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    ocr_text TEXT NOT NULL DEFAULT '',
+    chat_scope INTEGER NOT NULL DEFAULT 0,
+    vision_done INTEGER NOT NULL DEFAULT 0,
+    likes_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS saved_gifs (
+    doc_id INTEGER PRIMARY KEY,
+    access_hash INTEGER NOT NULL,
+    file_reference_b64 TEXT NOT NULL DEFAULT '',
+    chat_scope INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'account',
+    query_hint TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    mood_tags TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT 'video/mp4',
+    approved INTEGER NOT NULL DEFAULT 1,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    likes_count INTEGER NOT NULL DEFAULT 0,
+    vision_done INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_saved_gifs_scope ON saved_gifs(chat_scope, approved, use_count DESC);
 
 CREATE TABLE IF NOT EXISTS media_vault (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -719,6 +741,10 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "ocr_text", "TEXT NOT NULL DEFAULT ''"),
+    ("stickers", "chat_scope", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "vision_done", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "likes_count", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -1889,7 +1915,7 @@ class Database:
             out.append(d)
         return out
 
-    # ---- Stickers ----
+    # ---- Stickers & Saved GIFs ----
     async def upsert_sticker(
         self,
         doc_id: int,
@@ -1905,6 +1931,9 @@ class Database:
         added_by: int = 0,
         preserve_rejected: bool = True,
         preserve_existing_meta: bool = False,
+        ocr_text: str = "",
+        chat_scope: int = 0,
+        vision_done: int = 0,
     ) -> None:
         approved_expr = (
             "CASE WHEN stickers.approved = 0 THEN 0 ELSE excluded.approved END"
@@ -1914,42 +1943,66 @@ class Database:
         if preserve_existing_meta:
             ps_expr = "CASE WHEN stickers.pack_short != '' AND stickers.pack_short != 'account_fav' THEN stickers.pack_short ELSE excluded.pack_short END"
             pt_expr = "CASE WHEN stickers.pack_title != '' AND stickers.pack_title NOT IN ('Избранные стикеры', 'Недавние стикеры', 'Избранные аккаунта') THEN stickers.pack_title ELSE excluded.pack_title END"
-            mt_expr = "CASE WHEN stickers.mood_tags != '' THEN stickers.mood_tags ELSE excluded.mood_tags END"
+            mt_expr = "CASE WHEN stickers.mood_tags != '' AND stickers.vision_done = 1 THEN stickers.mood_tags WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END"
+            desc_expr = "CASE WHEN stickers.vision_done = 1 AND excluded.vision_done = 0 AND stickers.description != '' THEN stickers.description WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END"
         else:
             ps_expr = "CASE WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END"
             pt_expr = "CASE WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END"
             mt_expr = "CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END"
+            desc_expr = "CASE WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END"
+        # Account-wide (chat_scope=0) always wins over chat-scoped so installed packs stay global
+        scope_expr = "CASE WHEN stickers.chat_scope = 0 OR excluded.chat_scope = 0 THEN 0 ELSE stickers.chat_scope END"
         async with self._write_lock:
             await self.conn.execute(
                 f"""
                 INSERT INTO stickers
-                (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at, ocr_text, chat_scope, vision_done)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_id) DO UPDATE SET
                     access_hash=excluded.access_hash,
                     file_reference_b64=excluded.file_reference_b64,
                     pack_short={ps_expr},
                     pack_title={pt_expr},
                     alt_emoji=CASE WHEN excluded.alt_emoji != '' THEN excluded.alt_emoji ELSE stickers.alt_emoji END,
-                    description=CASE WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END,
+                    description={desc_expr},
                     mood_tags={mt_expr},
                     mime_type=excluded.mime_type,
-                    approved={approved_expr}
+                    approved={approved_expr},
+                    ocr_text=CASE WHEN excluded.ocr_text != '' THEN excluded.ocr_text ELSE stickers.ocr_text END,
+                    chat_scope={scope_expr},
+                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE stickers.vision_done END
                 """,
                 (
                     doc_id, access_hash, file_reference_b64, pack_short, pack_title,
                     alt_emoji, description, mood_tags, mime_type, approved, added_by, time.time(),
+                    str(ocr_text or "")[:240], int(chat_scope or 0), int(1 if vision_done else 0),
                 ),
             )
             await self.conn.commit()
 
-    async def list_stickers(self, approved_only: bool = True) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM stickers" + (" WHERE approved = 1" if approved_only else "") + " ORDER BY use_count DESC, created_at DESC"
-        cur = await self.conn.execute(sql)
+    async def list_stickers(
+        self,
+        approved_only: bool = True,
+        *,
+        chat_id: Optional[int] = None,
+        account_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if approved_only:
+            clauses.append("approved = 1")
+        if account_only:
+            clauses.append("chat_scope = 0")
+        elif chat_id is not None:
+            clauses.append("chat_scope IN (0, ?)")
+            params.append(int(chat_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM stickers{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC"
+        cur = await self.ro_conn.execute(sql, params)
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_sticker(self, doc_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM stickers WHERE doc_id = ?", (doc_id,))
+        cur = await self.ro_conn.execute("SELECT * FROM stickers WHERE doc_id = ?", (doc_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
 
@@ -1966,13 +2019,188 @@ class Database:
             await self.conn.execute("UPDATE stickers SET use_count = use_count + 1 WHERE doc_id = ?", (doc_id,))
             await self.conn.commit()
 
-    async def update_sticker_meta(self, doc_id: int, description: str, mood_tags: str, approved: int) -> None:
+    async def bump_sticker_like(self, doc_id: int, delta: int = 1) -> None:
+        async with self._write_lock:
+            await self.conn.execute("UPDATE stickers SET likes_count = MAX(0, likes_count + ?) WHERE doc_id = ?", (int(delta), int(doc_id)))
+            await self.conn.commit()
+
+    async def update_sticker_meta(
+        self,
+        doc_id: int,
+        description: str,
+        mood_tags: str,
+        approved: int,
+        *,
+        ocr_text: Optional[str] = None,
+        vision_done: Optional[int] = None,
+    ) -> None:
+        async with self._write_lock:
+            if ocr_text is not None or vision_done is not None:
+                await self.conn.execute(
+                    """
+                    UPDATE stickers
+                    SET description = ?, mood_tags = ?, approved = ?,
+                        ocr_text = COALESCE(?, ocr_text),
+                        vision_done = COALESCE(?, vision_done)
+                    WHERE doc_id = ?
+                    """,
+                    (description, mood_tags, approved, ocr_text, vision_done, doc_id),
+                )
+            else:
+                await self.conn.execute(
+                    "UPDATE stickers SET description = ?, mood_tags = ?, approved = ? WHERE doc_id = ?",
+                    (description, mood_tags, approved, doc_id),
+                )
+            await self.conn.commit()
+
+    async def upsert_saved_gif(
+        self,
+        doc_id: int,
+        access_hash: int,
+        file_reference_b64: str,
+        *,
+        chat_scope: int = 0,
+        source: str = "account",
+        query_hint: str = "",
+        description: str = "",
+        mood_tags: str = "",
+        mime_type: str = "video/mp4",
+        approved: int = 1,
+        vision_done: int = 0,
+    ) -> None:
+        scope_expr = "CASE WHEN saved_gifs.chat_scope = 0 OR excluded.chat_scope = 0 THEN 0 ELSE saved_gifs.chat_scope END"
         async with self._write_lock:
             await self.conn.execute(
-                "UPDATE stickers SET description = ?, mood_tags = ?, approved = ? WHERE doc_id = ?",
-                (description, mood_tags, approved, doc_id),
+                f"""
+                INSERT INTO saved_gifs
+                (doc_id, access_hash, file_reference_b64, chat_scope, source, query_hint, description, mood_tags, mime_type, approved, vision_done, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    access_hash=excluded.access_hash,
+                    file_reference_b64=excluded.file_reference_b64,
+                    chat_scope={scope_expr},
+                    source=CASE WHEN saved_gifs.source = 'account' THEN 'account' ELSE excluded.source END,
+                    query_hint=CASE WHEN excluded.query_hint != '' THEN excluded.query_hint ELSE saved_gifs.query_hint END,
+                    description=CASE WHEN saved_gifs.vision_done = 1 AND excluded.vision_done = 0 AND saved_gifs.description != '' THEN saved_gifs.description WHEN excluded.description != '' THEN excluded.description ELSE saved_gifs.description END,
+                    mood_tags=CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE saved_gifs.mood_tags END,
+                    mime_type=excluded.mime_type,
+                    approved=CASE WHEN saved_gifs.approved = 0 THEN 0 ELSE excluded.approved END,
+                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE saved_gifs.vision_done END
+                """,
+                (
+                    int(doc_id), int(access_hash), str(file_reference_b64 or ""), int(chat_scope or 0),
+                    str(source or "account")[:24], str(query_hint or "")[:160],
+                    str(description or "")[:280], str(mood_tags or "")[:220],
+                    str(mime_type or "video/mp4")[:64], int(approved), int(1 if vision_done else 0), time.time(),
+                ),
             )
             await self.conn.commit()
+
+    async def list_saved_gifs(
+        self,
+        *,
+        approved_only: bool = True,
+        chat_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if approved_only:
+            clauses.append("approved = 1")
+        if chat_id is not None:
+            clauses.append("chat_scope IN (0, ?)")
+            params.append(int(chat_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cur = await self.ro_conn.execute(
+            f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
+            params,
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_saved_gif(self, doc_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.ro_conn.execute("SELECT * FROM saved_gifs WHERE doc_id = ?", (int(doc_id),))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def update_saved_gif_ref(self, doc_id: int, access_hash: int, file_reference_b64: str) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE saved_gifs SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
+                (int(access_hash), str(file_reference_b64 or ""), int(doc_id)),
+            )
+            await self.conn.commit()
+
+    async def update_saved_gif_meta(
+        self,
+        doc_id: int,
+        description: str,
+        mood_tags: str,
+        approved: int,
+        *,
+        vision_done: Optional[int] = None,
+    ) -> None:
+        async with self._write_lock:
+            if vision_done is not None:
+                await self.conn.execute(
+                    "UPDATE saved_gifs SET description = ?, mood_tags = ?, approved = ?, vision_done = ? WHERE doc_id = ?",
+                    (description, mood_tags, approved, int(vision_done), int(doc_id)),
+                )
+            else:
+                await self.conn.execute(
+                    "UPDATE saved_gifs SET description = ?, mood_tags = ?, approved = ? WHERE doc_id = ?",
+                    (description, mood_tags, approved, int(doc_id)),
+                )
+            await self.conn.commit()
+
+    async def bump_saved_gif_use(self, doc_id: int) -> None:
+        async with self._write_lock:
+            await self.conn.execute("UPDATE saved_gifs SET use_count = use_count + 1 WHERE doc_id = ?", (int(doc_id),))
+            await self.conn.commit()
+
+    async def bump_saved_gif_like(self, doc_id: int, delta: int = 1) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE saved_gifs SET likes_count = MAX(0, likes_count + ?) WHERE doc_id = ?",
+                (int(delta), int(doc_id)),
+            )
+            await self.conn.commit()
+
+    async def search_saved_gifs(
+        self,
+        *,
+        query: str = "",
+        chat_id: Optional[int] = None,
+        limit: int = 12,
+        recent_doc_ids: Optional[set[int]] = None,
+    ) -> list[dict[str, Any]]:
+        all_rows = await self.list_saved_gifs(approved_only=True, chat_id=chat_id)
+        if not all_rows:
+            return []
+        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower().replace("ё", "е"))]
+        recent = recent_doc_ids or set()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for r in all_rows:
+            hay = " ".join([
+                str(r.get("query_hint") or ""),
+                str(r.get("description") or ""),
+                str(r.get("mood_tags") or ""),
+            ]).lower().replace("ё", "е")
+            sc = 0.0
+            for qt in q_toks:
+                if qt in hay:
+                    sc += 3.2
+                elif len(qt) >= 4 and qt[:4] in hay:
+                    sc += 1.6
+            if q_toks and sc <= 0.0:
+                continue
+            if int(r.get("vision_done") or 0):
+                sc += 0.5
+            sc += min(1.0, int(r.get("likes_count") or 0) * 0.25)
+            sc -= min(1.2, int(r.get("use_count") or 0) * 0.08)
+            if int(r.get("doc_id") or 0) in recent:
+                sc -= 4.5
+            scored.append((sc, r))
+        scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
+        return [r for _, r in scored[: max(1, min(30, int(limit or 12)))]]
 
     # ---- Lore / Fandom ----
     async def upsert_lore(
@@ -5046,26 +5274,38 @@ class Database:
         query: str = "",
         emoji: str = "",
         pack: str = "",
+        chat_id: Optional[int] = None,
         limit: int = 16,
+        recent_doc_ids: Optional[set[int]] = None,
     ) -> list[dict[str, Any]]:
-        """Fast ranked search across ALL approved stickers on Slavik's account."""
-        cur = await self.ro_conn.execute(
-            "SELECT * FROM stickers WHERE approved = 1 ORDER BY use_count ASC, created_at DESC"
-        )
+        """Fast ranked search across ALL approved account stickers (+ chat-learned stickers for chat_id)."""
+        if chat_id is not None:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM stickers WHERE approved = 1 AND chat_scope IN (0, ?) ORDER BY vision_done DESC, use_count ASC, created_at DESC",
+                (int(chat_id),),
+            )
+        else:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM stickers WHERE approved = 1 ORDER BY vision_done DESC, use_count ASC, created_at DESC"
+            )
         all_rows = [dict(r) for r in await cur.fetchall()]
         if not all_rows:
             return []
-        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower()) if len(t) >= 2]
+        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower().replace("ё", "е")) if len(t) >= 2]
         em_clean = (emoji or "").strip()
         pk_clean = (pack or "").strip().lower()
+        recent = recent_doc_ids or set()
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in all_rows:
+            ocr_low = str(r.get("ocr_text") or "").lower().replace("ё", "е")
+            desc_low = str(r.get("description") or "").lower().replace("ё", "е")
             hay = " ".join([
                 str(r.get("pack_short") or ""),
                 str(r.get("pack_title") or ""),
                 str(r.get("alt_emoji") or ""),
-                str(r.get("description") or ""),
-                str(r.get("mood_tags") or ""),
+                desc_low,
+                ocr_low,
+                str(r.get("mood_tags") or "").lower().replace("ё", "е"),
             ]).lower()
             sc = 0.0
             if pk_clean:
@@ -5076,14 +5316,23 @@ class Database:
             if em_clean and em_clean in (str(r.get("alt_emoji") or "") + " " + str(r.get("mood_tags") or "")):
                 sc += 6.0
             for qt in q_toks:
-                if qt in hay:
+                if qt in ocr_low:
+                    sc += 4.2  # Exact caption text on sticker is highest signal!
+                elif qt in hay:
                     sc += 3.0
                 elif len(qt) >= 4 and qt[:4] in hay:
                     sc += 1.5
             if (q_toks or em_clean) and sc <= 0.0 and not pk_clean:
                 continue
-            # Slight preference for less overused stickers so variety stays fresh
+            if int(r.get("vision_done") or 0):
+                sc += 0.6
+            if int(r.get("chat_scope") or 0) != 0 and chat_id is not None and int(r.get("chat_scope") or 0) == int(chat_id):
+                sc += 0.4  # Slight local-chat affinity for stickers popular in this group
+            sc += min(1.0, int(r.get("likes_count") or 0) * 0.25)
+            # Slight preference for less overused stickers + strong cooldown on recently sent docs
             sc -= min(1.2, int(r.get("use_count") or 0) * 0.08)
+            if int(r.get("doc_id") or 0) in recent:
+                sc -= 5.0
             scored.append((sc, r))
         scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
         return [r for _, r in scored[: max(1, min(40, int(limit or 16)))]]
