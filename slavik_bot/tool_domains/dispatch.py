@@ -134,6 +134,11 @@ class ToolDispatchMixin:
                     )
                 return wrap_untrusted("результат chat_sql", json.dumps(res_sql, ensure_ascii=False, default=str))
 
+            if name == "toster_archive" and str(args.get("action") or "").strip().lower() == "mashup":
+                # our own pipeline report (not archive text): plain JSON, the delivery status must be read as is
+                from .archive_mashup import exec_archive_mashup
+                return json.dumps(await exec_archive_mashup(self, args), ensure_ascii=False, default=str)
+
             if name == "toster_archive":
                 from .toster_archive import exec_toster_archive
                 res_ta = await exec_toster_archive(c, args)

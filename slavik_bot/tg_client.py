@@ -4520,6 +4520,8 @@ class SlavikUserbot:
                         return item["parse_err"], item["parse_err"], 0, False
                     tc_t0 = time.monotonic()
                     base_to = 600.0 if item["fn"] == "video_director" else (420.0 if item["fn"] == "python_repl" else 150.0)
+                    if item["fn"] == "toster_archive" and str((item.get("parsed_args") or {}).get("action") or "").lower() == "mashup":
+                        base_to = 420.0      # words + build + ear check + send in one call
                     rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
                     _tc_to = max(8.0, min(base_to, rem_wall + 12.0))
                     raw_val = ""

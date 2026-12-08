@@ -1599,6 +1599,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         """True iff the tool call is strictly side-effect-free (safe for caching & asyncio.gather parallel runs)."""
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
+        if name == "toster_archive" and act == "mashup":
+            return False      # renders and sends a video: never cached, never run as a parallel read
         if name in (
             "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "chat_info", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_analytics", "recall", "memory_open",
