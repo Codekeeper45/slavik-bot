@@ -176,6 +176,9 @@ def test_word_splice_3_letter_plans_and_heard_verdict_punctuation():
     assert pl[0][1] == 2 and pl[0][2] == "ур"
     assert ac.heard_verdict("в.", "в") == "exact"
     assert ac.heard_verdict("да!", "да") == "exact"
+    assert ac.heard_verdict("Гемини", "Гимене") == "exact"
+    assert ac.heard_verdict("Гемини", "Емине") == "cut_head"
+    assert ac.heard_verdict("лес", "лис") == "miss"
     assert ac._slice_wav(b"not-a-valid-wav", 0.0, 0.1, 0.4) == b""
 
 
