@@ -551,6 +551,9 @@ class CommandHandler:
                 await _reply(txt)
                 return True
             st = await self.quotas.format_user_status(chat_id, sender_id, sender_name)
+            if not is_dm:
+                ch_sum = await self.quotas.format_chat_budget_summary(chat_id)
+                st = f"{st}\n\n{ch_sum}"
             await _reply(st)
             return True
 
@@ -562,6 +565,9 @@ class CommandHandler:
             return True
         if op == "view":
             st = await self.quotas.format_user_status(chat_id, target_id)
+            if not is_dm:
+                ch_sum = await self.quotas.format_chat_budget_summary(chat_id)
+                st = f"{st}\n\n{ch_sum}"
             await _reply(st)
             return True
         if not is_owner:

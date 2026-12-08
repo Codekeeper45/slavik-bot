@@ -539,6 +539,34 @@ class QuotaManager:
         except Exception:
             return ""
 
+    async def format_chat_budget_summary(self, chat_id: int) -> str:
+        """Compact daily chat-wide quota block appended below /сллимит in group chats."""
+        day = today_str()
+        chat = await self.db.get_chat(chat_id) or {}
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        raw_m = int(chat.get("daily_msg_limit") or 0)
+        raw_a = int(chat.get("daily_art_limit") or 0)
+        m_cap = (raw_m + int(cb.get("extra_msg") or 0)) if raw_m > 0 else 0
+        a_cap = (raw_a + int(cb.get("extra_art") or 0)) if raw_a > 0 else 0
+        m_used = int(cb.get("msg_used") or 0)
+        a_used = int(cb.get("art_used") or 0)
+
+        if m_cap > 0:
+            m_rem = max(0, m_cap - m_used)
+            m_tail = f"осталось {m_rem}" if m_rem > 0 else "исчерпан до 00:00 ⚠️"
+            m_line = f"• Сообщения: <b>{m_used}/{m_cap}</b> ({m_tail})"
+        else:
+            m_line = f"• Сообщения: <b>{m_used}</b> (без общего лимита)"
+
+        if a_cap > 0:
+            a_rem = max(0, a_cap - a_used)
+            a_tail = f"осталось {a_rem}" if a_rem > 0 else "исчерпан до 00:00 ⚠️"
+            a_line = f"• Картинки: <b>{a_used}/{a_cap}</b> ({a_tail})"
+        else:
+            a_line = f"• Картинки: <b>{a_used}</b> (без общего лимита)"
+
+        return f"<b>Лимит всего чата (день):</b>\n{m_line}\n{a_line}"
+
     async def format_chat_limits(self, chat_id: int) -> str:
         day = today_str()
         now = time.time()
