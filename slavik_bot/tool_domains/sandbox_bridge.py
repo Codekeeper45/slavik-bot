@@ -753,35 +753,19 @@ class SandboxBridgeMixin:
             c.replied_in_turn = True
             c.replied_to_trigger_in_turn = True
             mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
-            saved_desc = f"Видео из python_repl ({out_fname}, {dur_i}с, {w_i}x{h_i})"
+            from .archive_mashup import record_sent_mashup_manifest
+            saved_desc = record_sent_mashup_manifest(
+                fp,
+                sent_id=int(sent_id or 0),
+                out_fname=out_fname,
+                dur_i=dur_i,
+                w_i=w_i,
+                h_i=h_i,
+                cap=cap or "",
+                ws_root=self._ws_root(),
+                safe_write_fn=lambda p, b: safe_write_workspace(p, b, root=self._ws_root()),
+            )
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
-            # Record mashup manifest entry so follow-up edit requests («замени 2-й клип / смени музыку») reuse *_clips.json in ~15s
-            try:
-                ws_dir = fp.parent
-                comp = ws_dir / f"{fp.stem}_clips.json"
-                if not comp.is_file():
-                    recent_cj = sorted(
-                        (p for p in ws_dir.glob("*_clips.json") if p.is_file() and (time.time() - p.stat().st_mtime) <= 600),
-                        key=lambda p: p.stat().st_mtime, reverse=True,
-                    )
-                    if recent_cj:
-                        comp = recent_cj[0]
-                if comp.is_file():
-                    mf_p = ws_dir / "mashup_manifest.json"
-                    entries = json.loads(mf_p.read_text(encoding="utf-8")) if mf_p.is_file() else []
-                    if not isinstance(entries, list):
-                        entries = []
-                    entries = [e for e in entries if isinstance(e, dict) and int(e.get("sent_msg_id") or 0) != int(sent_id or 0)]
-                    entries.append({
-                        "sent_msg_id": int(sent_id or 0),
-                        "video": fp.name,
-                        "clips_json": comp.name,
-                        "caption": str(cap or "")[:160],
-                        "ts": round(time.time(), 1),
-                    })
-                    safe_write_workspace(mf_p, json.dumps(entries[-12:], ensure_ascii=False, indent=2).encode("utf-8"), root=self._ws_root())
-            except Exception:
-                pass
             return {
                 "ok": True,
                 "sent_msg_id": sent_id,

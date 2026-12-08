@@ -38,26 +38,50 @@ DIRECTOR_WALL_BUDGET_SEC = 420.0
 DIRECTOR_FALLBACK_RESERVE_SEC = 60.0
 DIRECTOR_RENDER_NUDGE_SEC = 100.0
 
-# Runs in the chat sandbox when the director ends without sending: the newest video made in this run, else a beat
-# edit from the pictures and the track it already prepared. A result is always better than «не получилось».
+# Runs in the chat sandbox when the director ends without sending: prefer a full assembled video (with its own
+# *_clips.json sidecar or >= min_dur), NEVER shipping a 1-2s intermediate scratch fragment (#4787).
 _FALLBACK_CODE = """
-import glob as _g, os as _os
+import glob as _g, json as _j, os as _os
 _t0 = {t0!r}
+_min_dur = float(globals().get('_fb_min_dur', 1.2))
+_SKIP_PREF = ('tmp_', '.', 'aw_', 'raw_', 'clip_', 'part_', 'seg_', 'cut_', 'trim_', 'clean_', 'test_', 'preview_', 'word_')
+_SKIP_SUF = ('_clean.mp4', '_trim.mp4', '_part.mp4', '_cut.mp4', '_raw.mp4')
 _fs = [f for f in _g.glob('/workspace/*') if _os.path.isfile(f) and _os.path.getmtime(f) >= _t0
-       and not _os.path.basename(f).startswith(('tmp_', '.', 'aw_'))]
-def _whole(f):
-    # a render killed mid-write has no moov atom / no duration: never send half a file
+       and not _os.path.basename(f).lower().startswith(_SKIP_PREF)
+       and not _os.path.basename(f).lower().endswith(_SKIP_SUF)]
+def _score_vid(f):
     _pi = probe_media(f) or {{}}
-    return bool(_pi.get('ok')) and float(_pi.get('duration') or 0) >= 1.0 and bool(_pi.get('vcodec') or _pi.get('width'))
-_vid = sorted([f for f in _fs if f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(f) > 60000
-               and _whole(f)], key=_os.path.getmtime)
+    _dur = float(_pi.get('duration') or 0)
+    if not (_pi.get('ok') and _dur >= 1.0 and bool(_pi.get('vcodec') or _pi.get('width'))):
+        return None
+    _cj = _os.path.splitext(f)[0] + '_clips.json'
+    _nclips = 0
+    if _os.path.isfile(_cj):
+        try:
+            _cl = _j.loads(open(_cj, encoding='utf-8').read())
+            _nclips = len(_cl) if isinstance(_cl, list) else 0
+        except Exception:
+            _nclips = 0
+    return (_nclips, _dur, _os.path.getmtime(f), f)
+_cands = []
+for _f in _fs:
+    if _f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(_f) > 60000:
+        _sc = _score_vid(_f)
+        if _sc is not None:
+            _cands.append(_sc)
 _img = sorted([f for f in _fs if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and _os.path.getsize(f) > 30000],
               key=_os.path.getmtime)
 _aud = sorted([f for f in _fs if f.lower().endswith(('.m4a', '.mp3', '.ogg', '.opus', '.wav', '.aac', '.flac'))],
               key=_os.path.getsize)
 _out = ''
-if _vid:
-    _out = _vid[-1]
+# Prefer assembled mashups with >=2 clips or duration >= _min_dur; refuse sending a tiny 1-phrase stump during an edit!
+_good = [c for c in _cands if (c[0] >= 2) or (c[1] >= _min_dur)]
+if _good:
+    _good.sort(key=lambda c: (1 if c[0] >= 2 else 0, round(c[1], 1), c[2]))
+    _out = _good[-1][3]
+elif _cands and _min_dur <= 1.2:
+    _cands.sort(key=lambda c: (c[1], c[2]))
+    _out = _cands[-1][3]
 elif _img and _aud:
     _bt = detect_beats(_aud[-1])
     _start = max(0.0, float((_bt or {{}}).get('drop_sec') or 0.0) - 0.4)
@@ -72,6 +96,8 @@ elif _img and _aud:
 if _out:
     _sr = send_video(_out) or {{}}
     print('FALLBACK_SENT' if _sr.get('ok') else 'FALLBACK_SEND_FAILED', _out, _sr)
+elif _cands:
+    print('FALLBACK_REFUSED_STUMP', [(c[3], round(c[1], 2), c[0]) for c in _cands])
 else:
     print('FALLBACK_NOTHING', len(_fs), 'files')
 """
@@ -173,8 +199,14 @@ def _build_director_system_prompt(
         "(если в кадре говорит «Письмо доната» или другой персонаж вроде Мимо вместо Кими из-за ошибки разметки архива — "
         "СНАЧАЛА вызови `mark_bad_archive_clip(video_id, start_sec, speaker, reason='...')`, чтобы эта ошибка запомнилась навсегда, "
         "затем замени этот кусок другим вхождением!). "
-        "ПРАВКА ПРОШЛОГО РОЛИКА («замени 2-й клип / смени музыку / паузы»): не ищи весь архив заново — вызови `load_mashup_clips(msg_id=...)` "
-        "(берёт готовый `*_clips.json` из `/workspace`), поменяй ТОЛЬКО нужный кусок/музыку и пересобери за ~15–20 с! "
+        "ПРАВКА ПРОШЛОГО РОЛИКА (ЖЕЛЕЗНОЕ ПРАВИЛО НЕПРЕРЫВНОСТИ, #4778–#4787): когда просят заменить/добавить/убрать отдельные фразы "
+        "или имя в прошлом ролике — НИКОГДА не пересобирай весь ролик с нуля и НИКОГДА не выкидывай остальные фразы! "
+        "СНАЧАЛА вызови `load_mashup_clips(msg_id=...)` (список уже лежит у тебя в блоке «ТЕКУЩИЙ МЕШАП В /workspace» ниже), "
+        "СОХРАНИ все нетронутые клипы в том же порядке (их файлы `/workspace/aw_*.mp4` уже на диске!), добери через `fetch_archive_words` "
+        "ТОЛЬКО новые/заменяемые слова, вставь/замени их в списке `clips` и сразу собери `build_sentence_mashup` целиком за ~25–45 с! "
+        "Перед рендером распечатай `[c['word'] for c in clips]` и убедись, что НЕ пропало ни обращение/имя, ни одна из прежних фраз; "
+        "НИКОГДА не отправляй обрывок из 1–2 фраз вместо полного ролика! "
+        "Промежуточные клипы называй с префиксом `tmp_` (напр. `tmp_rest.mp4`), а итоговый ролик — чистым именем (`final_mashup.mp4`). "
         "Цель — уложиться в 90 с. `fade_out` не обнуляй (08.12: пропадало последнее слово).\n"
     )
     return (
@@ -303,6 +335,48 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         user_parts.append(f"Исходные сообщения чата (source_msg_ids): {src_mids}")
     if src_urls:
         user_parts.append("Исходные ссылки (source_urls):\n" + "\n".join(f"- {u}" for u in src_urls))
+
+    # Inject verbatim recent chat thread so director NEVER misses an instruction/name across multi-turn edits (#4778-#4787)
+    if ctx.db is not None and hasattr(ctx.db, "get_recent_messages"):
+        try:
+            recent_msgs = await ctx.db.get_recent_messages(int(ctx.chat_id), limit=12)
+            seen_mids = {int(m.get("msg_id") or 0) for m in recent_msgs}
+            if src_mids and hasattr(ctx.db, "get_message_by_id"):
+                for smid in src_mids:
+                    if smid not in seen_mids:
+                        extra_m = await ctx.db.get_message_by_id(int(ctx.chat_id), smid)
+                        if extra_m:
+                            recent_msgs.insert(0, extra_m)
+                            seen_mids.add(smid)
+            thread_lines: list[str] = []
+            for m in recent_msgs[-12:]:
+                mid_i = int(m.get("msg_id") or 0)
+                sname = str(m.get("sender_name") or "?")
+                rto = int(m.get("reply_to_msg_id") or 0)
+                rtag = f" ↩#{rto}" if rto > 0 else ""
+                mtype_s = f" ({m.get('media_type')})" if m.get("media_type") else ""
+                txt_s = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()[:220]
+                md_s = re.sub(r"\s+", " ", str(m.get("media_desc") or "")).strip()[:200]
+                body = txt_s + (f" | [{md_s}]" if md_s else "")
+                if body:
+                    thread_lines.append(f"  #{mid_i} [{sname}]{rtag}{mtype_s}: {body}")
+            if thread_lines:
+                user_parts.append("\n=== ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА (точный контекст правок!) ===\n" + "\n".join(thread_lines)[-1900:])
+        except Exception:
+            pass
+
+    # Inject active /workspace mashup manifest & clip table so edits preserve all untouched clips in ~25-45s!
+    base_mashup_dur = 0.0
+    try:
+        ws_root_fn = getattr(executor, "_ws_root", None)
+        if callable(ws_root_fn):
+            from .tool_domains.archive_mashup import build_workspace_mashup_context
+            ws_block, base_mashup_dur = build_workspace_mashup_context(ws_root_fn(), target_msg_ids=src_mids)
+            if ws_block:
+                user_parts.append("\n" + ws_block)
+    except Exception:
+        pass
+
     user_parts.append(f"\nТЗ:\n{brief}")
 
     messages: list[dict[str, Any]] = [
@@ -470,11 +544,19 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
     delivered_now = _delivered_now()
     fallback_note = ""
+    is_edit_task = bool(
+        src_mids or base_mashup_dur >= 2.5 or mode == "remix"
+        or re.search(r"передел|замен|добав|верн|правк|прошл\w*\s+ролик|предыдущ\w*\s+(?:ролик|видео)", brief, re.I)
+    )
+    fb_min_dur = max(2.8, min(5.0, base_mashup_dur * 0.55)) if is_edit_task else 1.2
     if deliver and not delivered_now and did_repl:
         # always a result: send what was rendered, or cut the prepared pictures + track to the beat
         try:
             fb = await asyncio.wait_for(
-                executor.execute("python_repl", {"code": _FALLBACK_CODE.format(t0=wall_t0 - 5.0)}),
+                executor.execute(
+                    "python_repl",
+                    {"code": f"_fb_min_dur = {round(fb_min_dur, 2)!r}\n" + _FALLBACK_CODE.format(t0=wall_t0 - 5.0)},
+                ),
                 timeout=max(30.0, t0 + DIRECTOR_WALL_BUDGET_SEC + 40.0 - time.monotonic()),
             )
             fb_s = str(fb or "")

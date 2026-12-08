@@ -287,3 +287,119 @@ def test_verify_mashup_speakers_decodes_tv_range_yuv_checks_all_batches_and_dedu
     sizes = sorted(sz for sz, _ in vision_calls)
     assert sizes == [(640, 240), (1920, 480)]
 
+
+def test_mashup_manifest_records_spoken_script_and_builds_director_edit_context(tmp_path):
+    # Simulate a video_director-rendered mashup with auto-saved sidecar *_clips.json
+    vid = tmp_path / "gemini_owner.mp4"
+    vid.write_bytes(b"\x00" * 100000)
+    (tmp_path / "aw_01.mp4").write_bytes(b"\x00" * 50000)
+    (tmp_path / "aw_02.mp4").write_bytes(b"\x00" * 50000)
+    clips = [
+        {"src": "/workspace/aw_01.mp4", "word": "Паштет", "speaker": "Гемини", "kind": "tts"},
+        {"src": "/workspace/aw_02.mp4", "word": "мой дорогой друг", "speaker": "Гемини", "kind": "archive", "video_id": "Q1lu2JPEO-8", "cut": [6817.49, 6818.71]},
+    ]
+    (tmp_path / "gemini_owner_clips.json").write_text(json.dumps(clips, ensure_ascii=False), encoding="utf-8")
+
+    desc = am.record_sent_mashup_manifest(
+        vid,
+        sent_id=4782,
+        out_fname="gemini_owner.mp4",
+        dur_i=7,
+        w_i=1280,
+        h_i=720,
+        cap="Паштет",
+        ws_root=tmp_path,
+        safe_write_fn=lambda p, b: p.write_bytes(b),
+    )
+    assert desc.startswith("Мешап (gemini_owner.mp4, 7с, Гемини, 2 кл., TTS: Паштет):")
+    assert "Паштет мой дорогой друг" in desc
+
+    block, base_dur = am.build_workspace_mashup_context(tmp_path, target_msg_ids=[4782])
+    assert base_dur == 7.0
+    assert "msg #4782" in block
+    assert "#00 [tts] Гемини: «Паштет»" in block
+    assert "#01 [archive] Гемини: «мой дорогой друг»" in block
+    assert "Q1lu2JPEO-8@6817.5" in block
+
+
+def test_video_director_injects_recent_chat_and_workspace_mashup_context(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from slavik_bot import video_director as vd
+
+    # Prepare workspace manifest + clips
+    (tmp_path / "aw_01.mp4").write_bytes(b"\x00" * 1000)
+    (tmp_path / "m1_clips.json").write_text(
+        json.dumps([{"src": "/workspace/aw_01.mp4", "word": "мой дорогой друг", "speaker": "Гемини", "kind": "archive"}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "mashup_manifest.json").write_text(
+        json.dumps([{"sent_msg_id": 4782, "video": "m1.mp4", "clips_json": "m1_clips.json", "duration": 7, "spoken_script": "мой дорогой друг"}]),
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    class _FakeLLM:
+        async def chat_complete(self, messages, **kw):
+            seen_prompts.append("\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "user"))
+            return {"content": "Готово", "tool_calls": [], "raw_message": {"role": "assistant", "content": "Готово"}}
+
+    class _FakeDB:
+        async def get_setting(self, k, default=""):
+            return default
+
+        async def get_recent_messages(self, chat_id, limit=12):
+            return [
+                {"msg_id": 4782, "sender_name": "Славик", "reply_to_msg_id": 4781, "media_type": "video", "text": "", "media_desc": "Мешап (m1.mp4, 7с): «мой дорогой друг»"},
+                {"msg_id": 4784, "sender_name": "Owner", "reply_to_msg_id": 4782, "media_type": "", "text": "а где же паштет? добавь", "media_desc": ""},
+            ]
+
+    ctx = SimpleNamespace(
+        llm=_FakeLLM(),
+        db=_FakeDB(),
+        settings=SimpleNamespace(
+            default_video_director_model="fake-sol",
+            fish_audio_model="s3-pro-free",
+            toster_archive_chats="",
+            toster_archive_db="",
+        ),
+        chat_id=-1001000001573,
+        chat={"title": "Test"},
+        sender_name="Owner",
+        msg_id=4785,
+        media_sends_in_turn=0,
+        sent_media_in_turn=False,
+        sent_media=False,
+        sent_files_log_in_turn=[],
+    )
+    executor = SimpleNamespace(_ws_root=lambda: tmp_path)
+    asyncio.run(vd.run_video_director(executor, ctx, {"brief": "Добавь Паштет в начало", "mode": "remix", "source_msg_ids": [4782], "deliver": False}))
+    assert seen_prompts
+    up = seen_prompts[0]
+    assert "ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА" in up
+    assert "а где же паштет? добавь" in up
+    assert "ТЕКУЩИЙ МЕШАП В /workspace" in up
+    assert "#00 [archive] Гемини: «мой дорогой друг»" in up
+
+
+def test_director_fallback_refuses_short_single_phrase_stump_during_edit(tmp_path):
+    from slavik_bot import video_director as vd
+
+    stump = tmp_path / "owner_gemini.mp4"
+    stump.write_bytes(b"\x00" * 138000)
+    code = "_fb_min_dur = 3.5\n" + vd._FALLBACK_CODE.format(t0=0.0).replace("/workspace/*", str(tmp_path / "*"))
+    sent: list[str] = []
+    printed: list[str] = []
+    exec(
+        code,
+        {
+            "probe_media": lambda f: {"ok": True, "duration": 1.85, "vcodec": "h264", "width": 1280},
+            "send_video": lambda p: sent.append(p) or {"ok": True},
+            "print": lambda *a: printed.append(" ".join(str(x) for x in a)),
+        },
+    )
+    assert sent == []
+    assert any("FALLBACK_REFUSED_STUMP" in line for line in printed)
+
+
