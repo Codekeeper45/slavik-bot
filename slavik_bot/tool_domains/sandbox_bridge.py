@@ -502,7 +502,7 @@ class SandboxBridgeMixin:
             return await prepare_word_clips(
                 arch, lines, write=_write, stt=hooks["stt"] if args.get("verify", True) else None,
                 tts=hooks["tts"] if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
-                locate=hooks["locate"],
+                locate=hooks["locate"], confirm=hooks.get("confirm"),
             )
 
         if method == "toster_archive_query":

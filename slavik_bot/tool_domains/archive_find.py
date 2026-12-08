@@ -134,6 +134,27 @@ def vocab_for(arch: Any, conn: sqlite3.Connection) -> _Vocab:
     return v
 
 
+_SPK: dict[tuple[str, tuple[str, ...]], tuple[tuple[int, int], Counter]] = {}
+
+
+def speaker_counts(arch: Any, speaker: str) -> Counter:
+    """Every word `speaker` said in the archive with its count (their own vocabulary, for spliced words)."""
+    with arch._lock, closing(arch._conn()) as conn:
+        names = tuple(arch._speaker_names(conn, speaker)) if speaker else ()
+        if not names:
+            return Counter()
+        key = tuple(conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM utterances").fetchone())
+        hit = _SPK.get((arch.path, names))
+        if hit and hit[0] == key:
+            return hit[1]
+        cnt: Counter = Counter()
+        ph = ",".join("?" for _ in names)
+        for (tx,) in conn.execute(f"SELECT text FROM utterances WHERE speaker IN ({ph})", names):
+            cnt.update(_TOKEN_RE.findall(_norm(tx)))
+        _SPK[(arch.path, names)] = (key, cnt)
+        return cnt
+
+
 def _match_positions(toks: list[str], groups: list[set[str]]) -> tuple[list[int], bool]:
     """Positions of the query words in a line (in order, <= PHRASE_GAP words between); ([], _) if absent.
     For 3+ words one missing word is allowed (partial=True)."""
