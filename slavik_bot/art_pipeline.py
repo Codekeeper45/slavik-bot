@@ -381,6 +381,31 @@ class ArtJob:
         }
 
 
+_NOOP_EDIT_HEDGES_RE = re.compile(
+    r"(?:,\s*if\s+(?:present|any|applicable)\b|\bchange\s+nothing\s+else\.?)",
+    re.I,
+)
+
+
+def _build_qa_repair_prompt(prompt: str, hint: str, *, edit_mode: bool = False) -> str:
+    """Build a direct, front-loaded repair prompt so gpt-image-2.6 applies the fix visibly instead of
+    copying the broken pixels unchanged (no references to an invisible 'previous attempt')."""
+    raw_h = re.sub(r"\s+", " ", str(hint or "")).strip()
+    if "|| FIX:" in raw_h:
+        prob_p, fix_p = (s.strip() for s in raw_h.split("|| FIX:", 1))
+        fix_clean = f"{fix_p} | Issues to eliminate: {prob_p}" if (fix_p and prob_p) else (fix_p or prob_p)
+    else:
+        fix_clean = raw_h
+    base = str(prompt or "").strip()
+    if edit_mode:
+        base = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
+        return (
+            f"PRIORITY EDIT FIX (MUST BE VISIBLY APPLIED — redraw the affected region cleanly instead of leaving it unchanged): "
+            f"{fix_clean}\n\n{base}"
+        )
+    return f"CRITICAL REQUIREMENTS (MUST BE CORRECT IN THIS IMAGE): {fix_clean}\n\n{base}"
+
+
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
@@ -1264,7 +1289,13 @@ class ArtPipeline:
             if as_sticker else ""
         )
         ref_mode_rule = (
-            "- РЕЖИМ РЕДАКТИРОВАНИЯ СУЩЕСТВУЮЩЕЙ КАРТИНКИ (edit_mode=true): сохрани базовую композицию, персонажей и стиль исходного изображения-референса и внеси СТРОГО запрошенные правки.\n"
+            "- РЕЖИМ РЕДАКТИРОВАНИЯ СУЩЕСТВУЮЩЕЙ КАРТИНКИ (edit_mode=true): сначала САМ внимательно осмотри пиксели РЕФЕРЕНС #1 — "
+            "если в запросе указан дефект (лишняя рука/палец, артефакт, ошибка анатомии или объекта), найди его ТОЧНОЕ место прямо на картинке "
+            "(проследи каждую руку от плеча/рукава, не верь вслепую ошибочному описанию). "
+            "В самом начале `prompt` чётко и однозначно укажи конкретное визуальное изменение и прямо разреши чисто перерисовать затронутую область "
+            "(плечо/рукав/торс/фон/позу) так, чтобы дефект исчез наглядно. "
+            "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
+            "вернуть исходник без изменений; про сохранность напиши коротко в конце (сохрани персонажей, стиль, реплики и общую сцену).\n"
             if edit_mode
             else (
                 "- РЕФЕРЕНСЫ = ТОЛЬКО ВНЕШНОСТЬ ПЕРСОНАЖЕЙ, НИКОГДА НЕ КОПИЯ СТАРОЙ СЦЕНЫ (КРИТИЧНО): "
@@ -1341,11 +1372,12 @@ class ArtPipeline:
         user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
         for content, call_model in user_contents:
             try:
+                pm_effort = "low" if (isinstance(content, list) and (edit_mode or ref_images)) else "none"
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                     model=call_model,
                     temperature=0.35,
-                    reasoning_effort="none",
+                    reasoning_effort=pm_effort,
                     max_tokens=1800,
                     session_key="prompt_master",
                     allow_fallback=not isinstance(content, list),
@@ -1409,9 +1441,15 @@ class ArtPipeline:
             + (f"Запрос пользователя: {raw_request[:1200]}\n" if raw_request else "")
             + f"Промпт генератора: {prompt[:2500]}\n"
             + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
-            + ("Это ПРАВКА исходной картинки: всё, что менять не просили, должно остаться как на исходнике.\n" if edit_mode else "")
+            + (
+                "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
+                "РЕАЛЬНО и наглядно применено! Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
+                "и в repair_hint прямо укажи, какую именно область/деталь нужно перерисовать. Остальные элементы, которые менять не просили, не должны сломаться.\n"
+                if edit_mode
+                else ""
+            )
             + "Найди реальные проблемы:\n"
-            "1) артефакты: лишние, сросшиеся или искажённые пальцы и конечности, поломанные лица, слипшиеся или перепутанные персонажи, мусорный или нечитаемый текст;\n"
+            "1) артефакты: проследи у каждого персонажа все конечности ОТ ПЛЕЧА/РУКАВА (включая края кадра) — лишние, сросшиеся или искажённые руки и пальцы, поломанные лица, слипшиеся или перепутанные персонажи, мусорный или нечитаемый текст;\n"
             "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
@@ -1435,8 +1473,8 @@ class ArtPipeline:
                 [{"role": "user", "content": content}],
                 model=vision_model,
                 temperature=0.1,
-                reasoning_effort="none",
-                max_tokens=1200,
+                reasoning_effort="low",
+                max_tokens=1400,
                 session_key="vision_art_qa",
                 allow_fallback=False,
             )
@@ -1987,7 +2025,7 @@ class ArtPipeline:
 
             if ref_labels:
                 _map_hdr = (
-                    "ATTACHED REFERENCE MAP (EDIT MODE — preserve base image composition and apply requested edits):"
+                    "ATTACHED REFERENCE MAP (EDIT MODE — apply the requested visual edits cleanly and visibly to Reference #1, redrawing affected areas as needed while keeping the rest consistent):"
                     if edit_mode
                     else "ATTACHED REFERENCE MAP (NEW SCENE — take ONLY character identity/design from refs unless EXPLICIT REFERENCE USAGE DIRECTIVES specify otherwise; NEVER copy old backgrounds/plots/poses from refs):"
                 )
@@ -2064,10 +2102,7 @@ class ArtPipeline:
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint:
                     job.status = "qa_repair"
-                    repaired_prompt = (
-                        f"{prompt}\n\nSELF-CHECK OF THE PREVIOUS ATTEMPT FOUND THESE PROBLEMS — fix every one of them "
-                        f"and keep everything else exactly as required: {hint}"
-                    )
+                    repaired_prompt = _build_qa_repair_prompt(prompt, hint, edit_mode=bool(edit_mode))
                     try:
                         img_bytes2, mime2 = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
                         ok2, hint2 = await self.visual_qa_check(img_bytes2, mime2, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
@@ -2978,7 +3013,7 @@ class ArtPipeline:
             if not ok and hint:
                 try:
                     img_bytes, mime = await self.llm.generate_image(
-                        f"{prompt}\n\nSELF-CHECK OF THE PREVIOUS ATTEMPT FOUND THESE PROBLEMS — fix every one of them: {hint}",
+                        _build_qa_repair_prompt(prompt, hint, edit_mode=bool(edit_mode)),
                         ref_images=ref_images, model=img_model, **_nsfw_kw_s,
                     )
                 except Exception:

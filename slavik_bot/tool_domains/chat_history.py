@@ -1064,8 +1064,10 @@ class ChatHistoryMixin:
             sheet_mime = "image/jpeg"
             if not sheet_bytes:
                 return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(notes)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
+        vis_mdl = (
+            self.ctx.chat.get("vision_model_override")
+            or await self.ctx.db.get_setting("vision_model", "")
+            or await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
         )
         base_q = (question or "").strip() or "Подробно опиши каждое подписанное изображение: кто/что на нём, стиль, текст и отличия."
         q = (
@@ -1073,7 +1075,10 @@ class ChatHistoryMixin:
             f"Разбери КАЖДЫЙ подписанный кадр отдельно (указывая его метку [#id] или [V-id]).\nЗадача: {base_q}"
         )
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-        desc = await self.ctx.llm.vision_describe(sheet_bytes, mime_type=sheet_mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
+        vis_b_kw: dict[str, Any] = {"mime_type": sheet_mime, "prompt": q, "model": vis_mdl, "allow_nsfw": allow_nsfw}
+        if isinstance(self.ctx.llm, LLMClient) and (question or "").strip():
+            vis_b_kw["reasoning_effort"] = "low"
+        desc = await self.ctx.llm.vision_describe(sheet_bytes, **vis_b_kw)
         return "Статус загрузки:\n" + "\n".join(notes) + "\n\nРезультат Vision (1 батч-вызов):\n" + (desc or "Не удалось описать.")
 
     async def _do_inspect_image(self, target: int | str, question: str = "", *, media_id: int = 0) -> str:
@@ -1194,8 +1199,10 @@ class ChatHistoryMixin:
 
         if not raw:
             return "Не удалось скачать изображение."
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
+        vis_mdl = (
+            self.ctx.chat.get("vision_model_override")
+            or await self.ctx.db.get_setting("vision_model", "")
+            or await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
         )
         base_q = question.strip()
         target_hint_s = f"{base_q} {target if isinstance(target, str) else ''}"
@@ -1230,6 +1237,8 @@ class ChatHistoryMixin:
             vis_kw["allow_nsfw"] = True
         if isinstance(self.ctx.llm, LLMClient):
             vis_kw["fallback_models"] = await self._search_fallback_models()
+            if base_q:
+                vis_kw["reasoning_effort"] = "low"
         desc = await self.ctx.llm.vision_describe(raw, **vis_kw)
         meta_hdr = format_video_meta_header(anim_meta) if anim_meta else ""
         art_gen_hdr = ""

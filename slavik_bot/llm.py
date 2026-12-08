@@ -1176,6 +1176,7 @@ class LLMClient:
         allow_fallback: bool = True,
         fallback_models: Optional[list[str]] = None,
         allow_nsfw: bool = False,
+        reasoning_effort: str = "none",
     ) -> str:
         mdl = model or self.settings.default_aux_model
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -1215,7 +1216,7 @@ class LLMClient:
                     messages,
                     model=cand,
                     temperature=0.2,
-                    reasoning_effort="none",
+                    reasoning_effort=(reasoning_effort or "none"),
                     max_tokens=2048,
                     session_key="vision",
                     allow_fallback=(allow_fallback and idx_c == len(cands) - 1),

@@ -68,7 +68,7 @@ def build_labeled_contact_sheet(
     n = len(items)
     cols = min(max_cols, n)
     rows = math.ceil(n / cols)
-    cw, ch = cell_size
+    cw, ch = (720, 720) if (cell_size == (460, 460) and n <= 3) else cell_size
     banner_h = 34
     pad = 10
     total_w = cols * cw + (cols + 1) * pad
