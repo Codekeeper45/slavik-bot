@@ -906,3 +906,51 @@ async def test_v1204_decision1_addressed_promotes_to_direct_and_respects_per_thr
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_v1205_sllimit_appends_chat_budget_summary_in_groups(tmp_path):
+    from slavik_bot.commands import CommandHandler
+    from slavik_bot.quotas import QuotaManager, today_str
+
+    db = Database(tmp_path / "sllimit_v1205.db")
+    await db.connect()
+    cid = -1001000001504
+    try:
+        await db.upsert_chat(cid, "Тостер Скрипт (Chat)")
+        await db.update_chat(cid, daily_msg_limit=50, daily_art_limit=8, user_daily_msg_limit=3, user_daily_art_limit=1)
+        day = today_str()
+        await db.add_chat_budget_used(day, cid, delta_msg=52, delta_art=5)
+        qm = QuotaManager(db, owner_id=1000000001)
+
+        sent: list[str] = []
+        ch = CommandHandler.__new__(CommandHandler)
+        ch.db = db
+        ch.quotas = qm
+        ch.settings = SimpleNamespace(owner_id=1000000001)
+
+        async def _fake_send(_client, _cid, msg, **kw):
+            sent.append(msg)
+
+        ch._send_cmd_reply = _fake_send
+        ev = SimpleNamespace(chat_id=cid, id=100, is_reply=False)
+
+        # Regular user in group: sees personal status + chat-wide exhausted block below
+        await ch._apply_limit_command(None, ev, [], sender_id=777, sender_name="Вася", is_dm=False, show_chat_on_empty=False, is_owner=False)
+        assert len(sent) == 1
+        assert "Тариф (Вася): <b>FREE</b>" in sent[0]
+        assert "<b>Лимит всего чата (день):</b>" in sent[0]
+        assert "<b>52/50</b> (исчерпан до 00:00 ⚠️)" in sent[0]
+        assert "<b>5/8</b> (осталось 3)" in sent[0]
+
+        # Owner in group: also sees chat-wide summary below OWNER line
+        await ch._apply_limit_command(None, ev, [], sender_id=1000000001, sender_name="Owner", is_dm=False, show_chat_on_empty=False, is_owner=True)
+        assert "<b>OWNER</b>" in sent[1]
+        assert "<b>Лимит всего чата (день):</b>" in sent[1]
+
+        # DM: stays personal-only without group budget block
+        await ch._apply_limit_command(None, ev, [], sender_id=777, sender_name="Вася", is_dm=True, show_chat_on_empty=False, is_owner=False)
+        assert "Лимит всего чата" not in sent[2]
+    finally:
+        await db.close()
+
+
+
