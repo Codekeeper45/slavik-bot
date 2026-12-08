@@ -31,6 +31,24 @@ for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voic
 _rep['prep_sec'] = _res.get('elapsed_sec')
 if _res.get('clips'):
     _cpath = _dst.rsplit('.', 1)[0] + '_clips.json'
+    _vsp = globals().get('verify_mashup_speakers')
+    if {deliver} and callable(_vsp):
+        _sp_qa = _vsp(_res['clips']) or {{}}
+        _bad_idx = [int(_i) for _i in (_sp_qa.get('bad_indices') or []) if 0 <= int(_i) < len(_res['clips'])]
+        _rep['speaker_qa'] = {{'checked': bool(_sp_qa.get('checked')), 'bad_indices': _bad_idx}}
+        if _bad_idx:
+            _mbad = globals().get('mark_bad_archive_clip')
+            for _bi in _bad_idx:
+                _bcl = _res['clips'][_bi]
+                if callable(_mbad) and _bcl.get('video_id') and _bcl.get('speaker') and isinstance(_bcl.get('cut'), (list, tuple)) and _bcl['cut']:
+                    _mbad(_bcl['video_id'], float(_bcl['cut'][0]), _bcl['speaker'], reason='mashup_visual_qa')
+            _res2 = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
+            if _res2.get('clips'):
+                _res = _res2
+                for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voiced_by_tts', 'not_made',
+                           'resolved_forms', 'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
+                    if _res.get(_k) is not None:
+                        _rep[_k] = _res.get(_k)
     with open(_cpath, 'w', encoding='utf-8') as _cf:
         _j.dump(_res['clips'], _cf, ensure_ascii=False)
     _rep['clips_json'] = _cpath

@@ -40,6 +40,7 @@ class Settings:
 
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
+    cliproxy_management_password: str = os.getenv("CLIPROXY_MANAGEMENT_PASSWORD", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
     # Archive of the Toster Script AI shows (built by the separate toster-archive service on Kubik, read-only here).
     toster_archive_db: str = os.getenv("TOSTER_ARCHIVE_DB", "/home/slavik/projects/toster-archive/data/toster.db")

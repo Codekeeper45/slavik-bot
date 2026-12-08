@@ -539,6 +539,118 @@ class SandboxBridgeMixin:
             save_used_clips(cache_root, int(c.chat_id), res.get("clips") or [], keep=avoid)
             return res
 
+        if method == "mark_bad_archive_clip":
+            from ..archive_clips import mark_bad_speaker
+            from .toster_archive import chat_allowed as _ta_ok
+            extra = str(await c.db.get_setting("toster_archive_chats", "") or "") if c.db else ""
+            if not _ta_ok(c.settings, int(c.chat_id), extra_chats=extra):
+                return {"ok": False, "error": "архив Тостера доступен только в чатах фандома ТостерСкрипт"}
+            return mark_bad_speaker(
+                Path(c.settings.cache_dir),
+                str(args.get("video_id") or ""),
+                float(args.get("start_sec") or 0.0),
+                str(args.get("speaker") or ""),
+                reason=str(args.get("reason") or ""),
+            )
+
+        if method == "verify_mashup_speakers":
+            import io as _io
+            from PIL import Image as _PilImg, ImageDraw as _PilDraw
+            raw_clips = args.get("clips")
+            if not isinstance(raw_clips, list) or not raw_clips or c.llm is None:
+                return {"ok": True, "checked": False, "bad_indices": []}
+            arch_items: list[tuple[int, dict[str, Any], Path]] = []
+            for idx, cl in enumerate(raw_clips):
+                if not isinstance(cl, dict) or cl.get("kind") != "archive" or not cl.get("src") or not cl.get("speaker"):
+                    continue
+                try:
+                    fp_c, _ = self._read_ws_file(str(cl["src"]), max_bytes=25 * 1024 * 1024)
+                except Exception:
+                    continue
+                arch_items.append((idx, cl, fp_c))
+                if len(arch_items) >= 6:
+                    break
+            if not arch_items:
+                return {"ok": True, "checked": False, "bad_indices": []}
+
+            async def _grab_mid_frame(fp_c: Path) -> bytes:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-nostdin", "-v", "error", "-i", str(fp_c),
+                    "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+                    return out_b or b""
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    return b""
+
+            frames_b = await asyncio.gather(*(_grab_mid_frame(fp_c) for _, _, fp_c in arch_items))
+            tiles: list[tuple[int, dict[str, Any], Any]] = []
+            for (orig_i, cl, _), fb in zip(arch_items, frames_b):
+                if not fb:
+                    continue
+                try:
+                    im = _PilImg.open(_io.BytesIO(fb)).convert("RGB")
+                    tiles.append((orig_i, cl, im))
+                except Exception:
+                    continue
+            if not tiles:
+                return {"ok": True, "checked": False, "bad_indices": []}
+            tw, th = 480, 270
+            cols = min(3, len(tiles))
+            rows = (len(tiles) + cols - 1) // cols
+            sheet = _PilImg.new("RGB", (cols * tw, rows * th), (18, 18, 22))
+            dr = _PilDraw.Draw(sheet)
+            desc_lines: list[str] = []
+            for ti, (orig_i, cl, im) in enumerate(tiles):
+                im_r = im.resize((tw, th))
+                r_i, c_i = divmod(ti, cols)
+                ox, oy = c_i * tw, r_i * th
+                sheet.paste(im_r, (ox, oy))
+                dr.rectangle((ox + 6, oy + 6, ox + 58, oy + 32), fill=(0, 0, 0))
+                dr.text((ox + 12, oy + 11), f"#{ti + 1}", fill=(255, 220, 60))
+                desc_lines.append(f"#{ti + 1}: ожидаемый говорящий = «{cl.get('speaker')}» (слово «{cl.get('word', '')}»)")
+            buf = _io.BytesIO()
+            sheet.save(buf, format="JPEG", quality=82)
+            prompt_v = (
+                "На контакт-листе пронумерованы кадры (#1..#N) из нейрошоу ТостерСкрипт.\n"
+                + "\n".join(desc_lines)
+                + "\nДля каждого кадра посмотри ТОЛЬКО на ТАБЛИЧКУ С ИМЕНЕМ ПЕРСОНАЖА под хвостом белого речевого облака. "
+                "Если на каком-то кадре говорит ЯВНО ДРУГОЙ персонаж (например Мимо вместо Кими, Клод вместо Гемини) "
+                "или показано «Письмо доната» / донат-окошко вместо нужного спикера — укажи номера этих кадров.\n"
+                'Ответь СТРОГО JSON без пояснений: {"bad": [номера_кадров_с_1]} (если все верны или облака нет — {"bad": []}).'
+            )
+            try:
+                vis_mdl = c.chat.get("vision_model_override") or (
+                    await c.db.get_setting("vision_model", "") if c.db else ""
+                ) or (
+                    await c.db.get_setting("aux_model", c.settings.default_aux_model) if c.db else c.settings.default_aux_model
+                )
+                ans = await asyncio.wait_for(
+                    c.llm.vision_describe(buf.getvalue(), prompt=prompt_v, model=vis_mdl, mime_type="image/jpeg"),
+                    timeout=18.0,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.debug("verify_mashup_speakers vision skipped: %s", type(e).__name__)
+                return {"ok": True, "checked": False, "bad_indices": []}
+            m_js = re.search(r"\{[^{}]*\"bad\"[^{}]*\}", str(ans or ""), flags=re.S)
+            bad_orig: list[int] = []
+            if m_js:
+                try:
+                    parsed = json.loads(m_js.group(0))
+                    for num in parsed.get("bad") or []:
+                        k = int(num) - 1
+                        if 0 <= k < len(tiles):
+                            bad_orig.append(tiles[k][0])
+                except Exception:
+                    pass
+            return {"ok": True, "checked": True, "bad_indices": sorted(set(bad_orig)), "raw": str(ans or "")[:240]}
+
         if method == "toster_archive_query":
             from .toster_archive import exec_toster_archive
             return await exec_toster_archive(c, args)
@@ -730,6 +842,33 @@ class SandboxBridgeMixin:
             mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
             saved_desc = f"Видео из python_repl ({out_fname}, {dur_i}с, {w_i}x{h_i})"
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+            # Record mashup manifest entry so follow-up edit requests («замени 2-й клип / смени музыку») reuse *_clips.json in ~15s
+            try:
+                ws_dir = fp.parent
+                comp = ws_dir / f"{fp.stem}_clips.json"
+                if not comp.is_file():
+                    recent_cj = sorted(
+                        (p for p in ws_dir.glob("*_clips.json") if p.is_file() and (time.time() - p.stat().st_mtime) <= 600),
+                        key=lambda p: p.stat().st_mtime, reverse=True,
+                    )
+                    if recent_cj:
+                        comp = recent_cj[0]
+                if comp.is_file():
+                    mf_p = ws_dir / "mashup_manifest.json"
+                    entries = json.loads(mf_p.read_text(encoding="utf-8")) if mf_p.is_file() else []
+                    if not isinstance(entries, list):
+                        entries = []
+                    entries = [e for e in entries if isinstance(e, dict) and int(e.get("sent_msg_id") or 0) != int(sent_id or 0)]
+                    entries.append({
+                        "sent_msg_id": int(sent_id or 0),
+                        "video": fp.name,
+                        "clips_json": comp.name,
+                        "caption": str(cap or "")[:160],
+                        "ts": round(time.time(), 1),
+                    })
+                    safe_write_workspace(mf_p, json.dumps(entries[-12:], ensure_ascii=False, indent=2).encode("utf-8"), root=self._ws_root())
+            except Exception:
+                pass
             return {
                 "ok": True,
                 "sent_msg_id": sent_id,

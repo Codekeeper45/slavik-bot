@@ -1680,3 +1680,251 @@ dialog.ax-dialog::backdrop {
 .ax-runtime-tile-k { font-size: 12px; color: var(--ink-3); font-weight: 500; }
 .ax-runtime-tile-v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
 .ax-runtime-tile-s { font-size: 12px; color: var(--ink-2); }
+
+/* ---- Providers Health & CliProxy Limits Widget (v12.0) ---- */
+.ax-prov-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ax-prov-status-msg {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.ax-prov-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 1080px) {
+  .ax-prov-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .ax-prov-grid { grid-template-columns: 1fr; }
+}
+.ax-prov-card {
+  container-type: inline-size;
+  background: var(--tile);
+  border-radius: var(--r-tile);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.ax-prov-card > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ax-prov-card > header h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ax-prov-card > dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px;
+  font-size: 12.5px;
+  align-items: baseline;
+}
+.ax-prov-card > dl dt {
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.ax-prov-card > dl dd {
+  margin: 0;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+@container (width < 240px) {
+  .ax-prov-card > dl {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .ax-prov-card > dl dd {
+    text-align: left;
+    margin-bottom: 4px;
+  }
+}
+
+.ax-prov-accounts-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--divider);
+}
+.ax-prov-accounts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.ax-prov-accounts-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ax-prov-table-wrap {
+  max-block-size: min(440px, 70vh);
+}
+.ax-prov-table {
+  --label-2: "Провайдер";
+  --label-3: "Статус";
+  --label-4: "Остаток лимита";
+  --label-5: "Сброс / детали";
+}
+.ax-prov-table tbody th[scope="row"] {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 13px;
+  border-bottom: 1px solid var(--divider);
+  text-align: left;
+  padding: 10px 12px;
+  white-space: nowrap;
+}
+.ax-prov-table tbody tr:hover th[scope="row"] {
+  background: var(--tile);
+}
+@container (width < 600px) {
+  .ax-prov-table,
+  .ax-prov-table thead,
+  .ax-prov-table tbody,
+  .ax-prov-table tr,
+  .ax-prov-table th,
+  .ax-prov-table td {
+    display: block;
+  }
+  .ax-prov-table thead {
+    display: none;
+  }
+  .ax-prov-table tbody tr {
+    margin-block-end: 10px;
+    border: 1px solid var(--divider);
+    border-radius: var(--r-tile);
+    overflow: clip;
+  }
+  .ax-prov-table tbody th[scope="row"] {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--tile);
+    border-bottom: 1px solid var(--divider);
+  }
+  .ax-prov-table tbody td {
+    border-bottom: none;
+    padding: 6px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .ax-prov-table tbody td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-3);
+    flex-shrink: 0;
+  }
+  .ax-prov-table tbody td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-3);
+    flex-shrink: 0;
+  }
+  .ax-prov-table tbody td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-3);
+    flex-shrink: 0;
+  }
+  .ax-prov-table tbody td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-3);
+    flex-shrink: 0;
+  }
+}
+
+/* Native <progress> quota bar — separate vendor pseudo-element rules */
+.ax-quota-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 145px;
+}
+.ax-quota-pct {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 40px;
+  text-align: right;
+}
+progress.ax-quota-bar {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  inline-size: 88px;
+  block-size: 7px;
+  --quota-radius: 1e5px;
+  border-radius: var(--quota-radius);
+  background: var(--divider);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.12);
+}
+progress.ax-quota-bar::-webkit-progress-bar {
+  background: transparent;
+}
+progress.ax-quota-bar::-webkit-progress-value {
+  background: var(--quota-fill, var(--ok));
+  border-radius: var(--quota-radius);
+  transition: inline-size 0.3s;
+}
+progress.ax-quota-bar::-moz-progress-bar {
+  background: var(--quota-fill, var(--ok));
+  border-radius: var(--quota-radius);
+  transition: inline-size 0.3s;
+}
+
+.ax-cliproxy-cfg {
+  margin-top: 12px;
+  background: var(--tile);
+  border-radius: var(--r-tile);
+  padding: 10px 14px;
+}
+.ax-cliproxy-cfg summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.ax-cliproxy-cfg-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ax-cliproxy-cfg-row .ax-input {
+  max-width: 300px;
+}

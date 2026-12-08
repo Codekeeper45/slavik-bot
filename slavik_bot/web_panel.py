@@ -346,7 +346,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 else (getattr(bot.living, "_cached_daily", None) or {})
             ),
             "agenda": await db.list_agenda(limit=15),
-            "settings": await db.get_all_settings(),
+            "settings": {k: v for k, v in (await db.get_all_settings()).items() if k != "cliproxy_management_password"},
             "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
             "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
@@ -525,7 +525,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 sv_clean = sv.strip()
                 v = "" if sv_clean == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_clean[:4000]
             await db.set_setting(k, str(v))
-        return {"ok": True, "settings": await db.get_all_settings()}
+        return {"ok": True, "settings": {k: v for k, v in (await db.get_all_settings()).items() if k != "cliproxy_management_password"}}
 
     # ---- Chats & Today Activity Table ----
     @app.get("/api/chats", dependencies=[Depends(require_auth)])

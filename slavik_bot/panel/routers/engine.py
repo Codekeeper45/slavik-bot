@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from ...memory_engine import MemoryEngine
 from ...memory_engine.dream import run_chat_dream
+from ...providers_health import collect_providers_health, invalidate_providers_health_cache
 from ..deps import PanelContext
 
 
@@ -32,6 +33,10 @@ class FederationLinkReq(BaseModel):
     chat_a: int
     chat_b: int
     status: str  # linked | blocked | auto
+
+
+class CliproxyPasswordReq(BaseModel):
+    password: str = ""
 
 
 def _get_engine(pctx: PanelContext) -> MemoryEngine:
@@ -152,5 +157,26 @@ def build_router(pctx: PanelContext) -> APIRouter:
             (int(chat_id), max(1, min(100, int(limit)))),
         )
         return {"artifacts": [dict(r) for r in await cur.fetchall()]}
+
+    @router.get("/providers/health")
+    async def get_providers_health(probe_limits: int = 0, force: int = 0) -> dict[str, Any]:
+        """Live health across CliProxy (+ optional account limits), OpenCode Go, OpenRouter, Fish, Google STT & Studio."""
+        return await collect_providers_health(
+            pctx.settings,
+            pctx.db,
+            pctx.llm,
+            pctx.bot,
+            probe_cliproxy_limits=bool(int(probe_limits or 0)),
+            force=bool(int(force or 0)),
+        )
+
+    @router.post("/providers/cliproxy-password")
+    async def set_cliproxy_management_password(req: CliproxyPasswordReq) -> dict[str, Any]:
+        """Store or clear CliProxy Management API password in SQLite (never echoed back in any API)."""
+        pw = str(req.password or "").strip()[:512]
+        await pctx.db.set_setting("cliproxy_management_password", pw)
+        invalidate_providers_health_cache()
+        env_set = bool(str(getattr(pctx.settings, "cliproxy_management_password", "") or "").strip())
+        return {"ok": True, "configured": bool(pw or env_set)}
 
     return router

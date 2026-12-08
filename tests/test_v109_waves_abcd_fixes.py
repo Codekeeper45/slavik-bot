@@ -269,7 +269,7 @@ async def test_wave_cd_panel_games_dreams_policy_csrf_and_base_css(tmp_path: Pat
             r_html = await client.get("/")
             assert r_html.status_code == 200
             assert "</script></script>" not in r_html.text
-            assert "/static/panel/base.css?v=109" in r_html.text
+            assert "/static/panel/base.css?v=" in r_html.text
             assert 'data-tab="mem_games"' in r_html.text
             assert "Марат" not in r_html.text
             assert (await client.get("/static/panel/base.css")).status_code == 200

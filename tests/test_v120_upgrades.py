@@ -1,0 +1,614 @@
+"""Comprehensive real-contract tests for Slavik v12.0 upgrades (items 1.2, 1.3, 1.4, 1.5, 2.1, 2.2, 2.3)."""
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+from slavik_bot import archive_clips as ac
+from slavik_bot import providers_health as ph
+from slavik_bot import word_splice as ws
+from slavik_bot.db import Database
+from slavik_bot.memory_engine import MemoryEngine
+from slavik_bot.persona import DEFAULT_PERSONAS, build_static_system_prompt
+from slavik_bot.ref_engine import RefEngine
+from slavik_bot.sandbox_audio_mashup import SandboxAudioMashupMixin
+from slavik_bot.tool_domains import archive_mashup as am
+from slavik_bot.tools import TOOL_SCHEMAS
+from slavik_bot.web_panel import create_app
+
+
+def _make_synth_mp4(dst: Path, dur: float = 0.8, freq: float = 220.0, color: str = "navy") -> Path:
+    cmd = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", f"color=c={color}:s=320x240:r=30:d={dur:.2f}",
+        "-f", "lavfi", "-i", f"sine=frequency={freq:.1f}:sample_rate=48000:duration={dur:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
+        str(dst),
+    ]
+    r = subprocess.run(cmd, capture_output=True, timeout=30)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "ignore")
+    return dst
+
+
+def _make_synth_wav(dst: Path, dur: float = 2.0, freq: float = 110.0) -> Path:
+    cmd = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", f"sine=frequency={freq:.1f}:sample_rate=48000:duration={dur:.2f}",
+        "-ar", "48000", "-ac", "2",
+        str(dst),
+    ]
+    r = subprocess.run(cmd, capture_output=True, timeout=30)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "ignore")
+    return dst
+
+
+# ==============================================================================
+# Item 1.2: Live video background for TTS fallback (fallback to still_frame)
+# ==============================================================================
+@pytest.mark.asyncio
+async def test_12_tts_fallback_prefers_live_video_clip_and_falls_back_to_still(tmp_path, monkeypatch):
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    cache_dir = tmp_path / "cache"
+    calls: list[str] = []
+
+    import sqlite3
+    arch_db = tmp_path / "toster_mini.db"
+    with sqlite3.connect(arch_db) as conn:
+        conn.execute("CREATE TABLE utterances(video_id TEXT, speaker TEXT, start REAL, end REAL, source TEXT)")
+        conn.execute("INSERT INTO utterances VALUES ('vidLIVE01', 'Кими', 42.0, 47.5, 'bubble')")
+        conn.commit()
+
+    class _FakeArch:
+        path = arch_db
+
+        def _speaker_names(self, conn, speaker):
+            return [speaker]
+
+        def words(self, text, speaker="", limit=12):
+            return {"words": {}, "near_forms": {}}
+
+        def phrases(self, text, speaker="", limit=12):
+            return {"chunks": []}
+
+    async def _fake_tts(text: str, speaker: str) -> bytes:
+        wav_p = tmp_path / "tts.wav"
+        _make_synth_wav(wav_p, dur=0.7, freq=260.0)
+        return wav_p.read_bytes()
+
+    async def _fake_live(video_id: str, at: float, dur: float, dst: Path) -> bool:
+        calls.append(f"live:{video_id}")
+        _make_synth_mp4(dst, dur=0.9, freq=0.0 or 180.0, color="darkgreen")
+        return True
+
+    async def _fake_still(video_id: str, at: float, dst: Path) -> bool:
+        calls.append(f"still:{video_id}")
+        from PIL import Image
+        Image.new("RGB", (320, 240), (30, 40, 80)).save(dst, "JPEG")
+        return True
+
+    monkeypatch.setattr(ac, "live_video_clip", _fake_live)
+    monkeypatch.setattr(ac, "still_frame", _fake_still)
+
+    def _write(name: str, data: bytes) -> str:
+        p = ws_dir / name
+        p.write_bytes(data)
+        return f"/workspace/{name}"
+
+    res = await ac.prepare_word_clips(
+        _FakeArch(),
+        [{"speaker": "Кими", "text": "квантовый"}],
+        write=_write,
+        stt=None,
+        tts=_fake_tts,
+        cache_dir=cache_dir,
+        tts_fill=True,
+    )
+    assert res["ok"] and res["voiced_by_tts"] == ["квантовый"]
+    assert "live:vidLIVE01" in calls
+    assert not any(c.startswith("still:") for c in calls)
+    assert len(res["clips"]) == 1
+    out_file = ws_dir / Path(res["clips"][0]["src"]).name
+    assert out_file.is_file() and out_file.stat().st_size > 2000
+
+    # Now verify fallback when live_video_clip fails -> uses still_frame cleanly
+    calls.clear()
+
+    async def _fail_live(video_id: str, at: float, dur: float, dst: Path) -> bool:
+        calls.append(f"live_fail:{video_id}")
+        return False
+
+    monkeypatch.setattr(ac, "live_video_clip", _fail_live)
+    res2 = await ac.prepare_word_clips(
+        _FakeArch(),
+        [{"speaker": "Кими", "text": "сингулярность"}],
+        write=_write,
+        stt=None,
+        tts=_fake_tts,
+        cache_dir=cache_dir,
+        tts_fill=True,
+    )
+    assert res2["ok"] and res2["voiced_by_tts"] == ["сингулярность"]
+    assert "live_fail:vidLIVE01" in calls and "still:vidLIVE01" in calls
+
+
+# ==============================================================================
+# Item 1.3: Fast ~15s targeted edits via mashup_manifest.json + load_mashup_clips
+# ==============================================================================
+class _MiniMashupWorker(SandboxAudioMashupMixin):
+    def __init__(self, ws_dir: Path):
+        self._ws = ws_dir
+
+    def _ws_resolve(self, p):
+        s = str(p or "")
+        if s.startswith("/workspace/"):
+            s = s[len("/workspace/"):]
+        return (self._ws / s).resolve()
+
+    def ffmpeg_run(self, args, timeout=60):
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], capture_output=True, timeout=timeout)
+        return {"ok": r.returncode == 0, "stderr_tail": r.stderr.decode("utf-8", "ignore")[-300:]}
+
+    def preflight_verify_media(self, path, expect_audio=True):
+        p = Path(path)
+        return {"ok": p.is_file() and p.stat().st_size > 1000, "bytes": p.stat().st_size if p.is_file() else 0}
+
+    def _render_mashup_overlay_rgba(self, w, h, **kw):
+        from PIL import Image
+        return Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+
+def test_13_load_mashup_clips_reads_manifest_and_detects_missing_files(tmp_path):
+    w = _MiniMashupWorker(tmp_path)
+    (tmp_path / "w00.mp4").write_bytes(b"fake-video-bytes")
+    clips_payload = [
+        {"src": "/workspace/w00.mp4", "word": "привет", "speaker": "Кими"},
+        {"src": "/workspace/w01_deleted.mp4", "word": "чат", "speaker": "Кими"},
+    ]
+    (tmp_path / "m_1_clips.json").write_text(json.dumps(clips_payload, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "mashup_manifest.json").write_text(
+        json.dumps([
+            {"sent_msg_id": 4708, "video": "old.mp4", "clips_json": "old_clips.json", "ts": 100.0},
+            {"sent_msg_id": 4712, "video": "m_1.mp4", "clips_json": "m_1_clips.json", "ts": 200.0},
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    loaded = w.load_mashup_clips(msg_id=4712)
+    assert loaded["ok"] is True
+    assert loaded["sent_msg_id"] == 4712
+    assert loaded["video"] == "/workspace/m_1.mp4"
+    assert loaded["clips_json"] == "/workspace/m_1_clips.json"
+    assert len(loaded["clips"]) == 2
+    assert loaded["missing_files"] == [1]
+
+    # Default msg_id=0 picks the most recent manifest entry
+    latest = w.load_mashup_clips()
+    assert latest["ok"] is True and latest["sent_msg_id"] == 4712
+
+
+# ==============================================================================
+# Item 1.4: Persistent bad_speakers.json cache + picks.json eviction + filtering
+# ==============================================================================
+def test_14_mark_bad_speaker_persists_evicts_picks_and_matches_tolerance(tmp_path):
+    cache_dir = tmp_path / "cache"
+    aw_dir = cache_dir / "archive_words"
+    aw_dir.mkdir(parents=True)
+    picks_p = aw_dir / "picks.json"
+    picks_p.write_text(json.dumps({
+        "привет|vidBAD1|120.50": {"s": 120.1, "e": 120.9},
+        "привет|vidOK99|50.00": {"s": 49.8, "e": 50.4},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    res = ac.mark_bad_speaker(cache_dir, "vidBAD1", 121.0, "Кими", reason="На экране Мимо")
+    assert res["ok"] is True
+    assert res["evicted_picks"] == 1
+    assert res["total_bad"] == 1
+
+    rows = ac.load_bad_speakers(cache_dir)
+    assert len(rows) == 1
+    assert ac._is_bad_speaker_hit(rows, "vidBAD1", 122.8, "кими") is True
+    assert ac._is_bad_speaker_hit(rows, "vidBAD1", 130.0, "Кими") is False
+    assert ac._is_bad_speaker_hit(rows, "vidBAD1", 121.0, "Мимо") is False
+
+    rem_picks = json.loads(picks_p.read_text(encoding="utf-8"))
+    assert "привет|vidBAD1|120.50" not in rem_picks
+    assert "привет|vidOK99|50.00" in rem_picks
+
+
+@pytest.mark.asyncio
+async def test_14_prepare_word_clips_filters_out_bad_speakers(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "cache"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ac.mark_bad_speaker(cache_dir, "vidMIMO", 10.0, "Кими", reason="mislabeled")
+
+    seen_vids: list[str] = []
+
+    class _FakeArch:
+        def words(self, text, speaker="", limit=12):
+            return {
+                "words": {
+                    "привет": [
+                        {"video_id": "vidMIMO", "start_sec": 10.5, "end_sec": 12.0, "text": "привет", "speaker": "Кими", "video_title": "S1"},
+                        {"video_id": "vidKIMI", "start_sec": 30.0, "end_sec": 31.5, "text": "привет", "speaker": "Кими", "video_title": "S2"},
+                    ]
+                },
+                "near_forms": {},
+            }
+
+        def phrases(self, text, speaker="", limit=12):
+            return {"chunks": []}
+
+    async def _fake_resolve(vid: str):
+        seen_vids.append(vid)
+        return {"video": {"url": "http://example/v"}, "audio": {"url": "http://example/a"}}
+
+    async def _fake_cut_video(vid: str, s: float, e: float, dst: Path) -> bool:
+        _make_synth_mp4(dst, dur=0.7, freq=220.0)
+        return True
+
+    async def _fake_cut_audio_wav(vid: str, s: float, e: float, pad: bool = True) -> bytes:
+        wp = tmp_path / f"w_{vid}.wav"
+        _make_synth_wav(wp, dur=0.7, freq=220.0)
+        return wp.read_bytes()
+
+    monkeypatch.setattr(ac, "resolve_streams", _fake_resolve)
+    monkeypatch.setattr(ac, "cut_video", _fake_cut_video)
+    monkeypatch.setattr(ac, "cut_audio_wav", _fake_cut_audio_wav)
+
+    res = await ac.prepare_word_clips(
+        _FakeArch(),
+        [{"speaker": "Кими", "text": "привет"}],
+        write=lambda name, data: (ws_dir / name).write_bytes(data) and f"/workspace/{name}",
+        stt=None,
+        tts=None,
+        cache_dir=cache_dir,
+        tts_fill=False,
+    )
+    assert res["ok"] is True
+    assert "vidMIMO" not in seen_vids
+    assert res["clips"][0]["video_id"] == "vidKIMI"
+
+
+# ==============================================================================
+# Item 1.5: Word-splice RMS + F0 pitch matching AND build_song_mashup beat_zoom
+# ==============================================================================
+def test_15_word_splice_gain_and_pitch_matching():
+    sr = 16000
+    t = np.arange(int(0.25 * sr), dtype=np.float32) / sr
+    head = (np.sin(2.0 * np.pi * 200.0 * t) * 12000.0).astype(np.float32)
+    tail_quiet_higher = (np.sin(2.0 * np.pi * 230.0 * t) * 6000.0).astype(np.float32)
+
+    gain, pitch = ws._match_gain_pitch(head, tail_quiet_higher)
+    assert 1.5 <= gain <= 1.8  # clamped upper gain lifts quiet tail toward head RMS
+    assert 0.82 <= pitch <= 0.92  # ~200/230 = 0.87 pulls tail pitch down to head pitch
+
+    joined = ws._join(head, tail_quiet_higher, n=64)
+    assert len(joined) == len(head) + len(tail_quiet_higher) - 64
+    rms_after_head = ws._rms_active(joined[: len(head) - 64])
+    rms_after_tail = ws._rms_active(joined[len(head) :])
+    assert abs(rms_after_head - rms_after_tail) / rms_after_head < 0.25
+
+
+def test_15_build_song_mashup_with_beat_zoom_renders_valid_mp4(tmp_path):
+    w = _MiniMashupWorker(tmp_path)
+    c1 = _make_synth_mp4(tmp_path / "c1.mp4", dur=0.6, freq=260.0, color="navy")
+    c2 = _make_synth_mp4(tmp_path / "c2.mp4", dur=0.6, freq=330.0, color="maroon")
+    song = _make_synth_wav(tmp_path / "song.wav", dur=2.2, freq=110.0)
+    dst = tmp_path / "out_song.mp4"
+
+    res = w.build_song_mashup(
+        clips=[
+            {"src": f"/workspace/{c1.name}", "word": "привет", "speaker": "Кими"},
+            {"src": f"/workspace/{c2.name}", "word": "мир", "speaker": "Кими"},
+        ],
+        song_path=f"/workspace/{song.name}",
+        dst=f"/workspace/{dst.name}",
+        width=320,
+        height=240,
+        beat_zoom=True,
+        show_lyric=True,
+    )
+    assert res["ok"] is True, res
+    assert dst.is_file() and dst.stat().st_size > 4000
+    assert res["duration"] > 0.5
+
+
+# ==============================================================================
+# Item 2.1: Smart routing + auto speaker QA retry inside archive_mashup
+# ==============================================================================
+def test_21_archive_mashup_auto_qa_marks_bad_speaker_and_rebuilds_once(tmp_path):
+    lines = [{"speaker": "Кими", "text": "привет чат"}]
+    code = am.build_code(lines, dst=str(tmp_path / "m.mp4"), caption="", vertical=True)
+    calls: list[str] = []
+    marked: list[tuple] = []
+
+    def fetch_archive_words(lines, fresh=False):
+        calls.append("fetch")
+        vid = "vidMIMO_BAD" if len([c for c in calls if c == "fetch"]) == 1 else "vidKIMI_GOOD"
+        return {
+            "clips": [{"src": "/workspace/a.mp4", "word": "привет чат", "video_id": vid, "speaker": "Кими", "cut": [12.3, 14.0]}],
+            "words_total": 2, "from_archive": 2, "phrase_clips": ["привет чат"], "voiced_by_tts": [], "elapsed_sec": 8.0,
+        }
+
+    def verify_mashup_speakers(clips):
+        calls.append("qa_speakers")
+        return {"ok": True, "checked": True, "bad_indices": [0] if clips[0]["video_id"] == "vidMIMO_BAD" else []}
+
+    def mark_bad_archive_clip(video_id, start_sec, speaker, reason=""):
+        calls.append("mark_bad")
+        marked.append((video_id, start_sec, speaker, reason))
+        return {"ok": True}
+
+    def build_sentence_mashup(clips, dst, **kw):
+        calls.append(f"build:{clips[0]['video_id']}")
+        return {"ok": True}
+
+    def verify_mashup(path, expected):
+        calls.append("verify")
+        return {"score": 1.0, "missing": [], "extra": []}
+
+    def send_video(path, caption=""):
+        calls.append("send")
+        return {"ok": True}
+
+    printed: list[str] = []
+    exec(code, {
+        "fetch_archive_words": fetch_archive_words,
+        "verify_mashup_speakers": verify_mashup_speakers,
+        "mark_bad_archive_clip": mark_bad_archive_clip,
+        "build_sentence_mashup": build_sentence_mashup,
+        "verify_mashup": verify_mashup,
+        "send_video": send_video,
+        "print": printed.append,
+    })
+    assert calls == ["fetch", "qa_speakers", "mark_bad", "fetch", "build:vidKIMI_GOOD", "verify", "send"]
+    assert marked == [("vidMIMO_BAD", 12.3, "Кими", "mashup_visual_qa")]
+    rep = am.parse_report(printed[-1])
+    assert rep["speaker_qa"] == {"checked": True, "bad_indices": [0]}
+
+
+def test_21_routing_and_constitution_budgets():
+    static_sys = build_static_system_prompt(DEFAULT_PERSONAS[0], {}, [])
+    assert 'toster_archive(action="mashup")' in static_sys
+    assert "video_director" in static_sys
+    assert len(static_sys) <= 18500, f"static_sys budget exceeded: {len(static_sys)}"
+    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
+    root = Path(__file__).resolve().parent.parent
+    bridge_lines = len((root / "slavik_bot/tool_domains/sandbox_bridge.py").read_text(encoding="utf-8").splitlines())
+    assert bridge_lines < 2000, f"sandbox_bridge.py exceeded 2000 lines: {bridge_lines}"
+
+
+# ==============================================================================
+# Item 2.2: Providers Health API + CliProxy Quotas + Secret Masking + UI checks
+# ==============================================================================
+def test_22_mask_account_label_redacts_emails_and_bearers():
+    assert ph.mask_account_label("owner.secret@example.com") == "ow***@example.com"
+    assert ph.mask_account_label("Bearer sk-supersecret123") == "Bearer [REDACTED]"
+    assert ph.mask_account_label("") == "—"
+
+
+@pytest.mark.asyncio
+async def test_22_providers_health_endpoint_cliproxy_quotas_and_secret_masking(tmp_path, monkeypatch):
+    ph.invalidate_providers_health_cache()
+    settings = SimpleNamespace(
+        db_path=tmp_path / "panel_v120.db",
+        cache_dir=tmp_path / "cache",
+        web_panel_token="panel-token-v120",
+        owner_id=1000000001,
+        owner_username="owner",
+        live_context_char_budget=24000,
+        cliproxy_base_url="http://127.0.0.1:8317/v1",
+        cliproxy_api_key="cp-key-1",
+        cliproxy_management_password="",
+        opencode_go_api_key="ocg-key-1",
+        openrouter_api_key="or-key-1",
+        fish_audio_api_key="fish-key-1",
+        fish_audio_model="s3-pro-free",
+        google_genai_api_keys=("gkey-1", "gkey-2"),
+        default_video_model="openrouter/stealth/tinsel-alpha",
+        default_video_director_model="gpt-6.2-sol",
+        toster_archive_db="",
+    )
+    db = Database(settings.db_path)
+    await db.connect()
+
+    now_m = time.monotonic()
+    fake_llm = SimpleNamespace(
+        _decision_cooldown_until=now_m + 45.0,
+        _gemini_dead_km={("gemini-2.5-flash", 1)},
+        _gemini_429_until={("gemini-2.5-flash-lite", 0): now_m + 120.0},
+        _audio_proxy_cooldown_until=0.0,
+        _audio_proxy_bad_models={"gpt-6.1-terra"},
+        WORD_TIME_MODELS=("openrouter/google/gemini-2.5-flash",),
+        gemini_tts=SimpleNamespace(available=True, keys=["k1", "k2"], models=["gemini-2.5-flash-preview-tts"]),
+    )
+
+    class _DummyBot:
+        def __init__(self):
+            self.started_at = time.time() - 600
+            self.connected = True
+            self.authorized = True
+            self.me = SimpleNamespace(id=999, first_name="Славик", username="slavik_bot")
+            self.memory_engine = MemoryEngine(db)
+            self.ref_engine = RefEngine(db, llm=None, memory_engine=self.memory_engine)
+            self.fish = SimpleNamespace(available=True)
+            self.art = SimpleNamespace(list_jobs=lambda limit=20: [])
+            self.sandbox = SimpleNamespace(list_sessions=lambda: [])
+            self.living = SimpleNamespace(get_cached_daily_life=lambda: {})
+            self.diag = SimpleNamespace(get_health_snapshot=lambda: {"status": "ok", "llm_errors_1h": 0})
+
+    bot = _DummyBot()
+    await bot.memory_engine.ensure_schema()
+
+    # Intercept outgoing httpx calls to CliProxy (without breaking ASGI transport for FastAPI)
+    class _FakeResp:
+        def __init__(self, code: int, payload: dict):
+            self.status_code = code
+            self._payload = payload
+            self.content = json.dumps(payload).encode("utf-8")
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, headers=None, timeout=5.0):
+            if url.endswith("/v1/models"):
+                return _FakeResp(200, {"data": [{"id": "gpt-6.2-sol", "owned_by": "codex"}, {"id": "gemini-3-pro", "owned_by": "antigravity"}]})
+            if url.endswith("/v0/management/auth-files"):
+                if (headers or {}).get("Authorization") != "Bearer my-super-mgmt-secret":
+                    return _FakeResp(401, {"error": "unauthorized"})
+                return _FakeResp(200, {
+                    "files": [
+                        {"provider": "codex", "email": "alice.codex@example.com", "account_id": "acc1", "auth_index": "idx_codex", "status": "active"},
+                        {"provider": "antigravity", "email": "bob.ag@example.com", "project_id": "proj1", "auth_index": "idx_ag", "status": "active"},
+                        {"provider": "xai", "email": "carol.xai@example.com", "auth_index": "idx_xai", "quota_exceeded": True, "next_retry_after": "2026-12-08T16:00:00Z"},
+                    ]
+                })
+            return _FakeResp(404, {})
+
+        async def post(self, url, headers=None, json=None, timeout=14.0):
+            if url.endswith("/v0/management/api-call"):
+                ai = (json or {}).get("authIndex")
+                if ai == "idx_codex":
+                    return _FakeResp(200, {
+                        "status_code": 200,
+                        "body": __import__("json").dumps({
+                            "plan_type": "plus",
+                            "rate_limit": {"primary_window": {"used_percent": 35, "reset_at": "2026-12-08T17:00:00Z"}, "secondary_window": {"used_percent": 20}},
+                        }),
+                    })
+                if ai == "idx_ag":
+                    return _FakeResp(200, {
+                        "status_code": 200,
+                        "body": __import__("json").dumps({
+                            "models": {
+                                "claude-opus": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 0.42, "resetTime": "2026-12-08T18:00:00Z"}},
+                                "gemini-3-pro": {"displayName": "Gemini 3 Pro", "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2026-12-08T18:00:00Z"}},
+                            }
+                        }),
+                    })
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(ph, "_http_client_factory", _FakeAsyncClient)
+
+    app = create_app(settings=settings, db=db, llm=fake_llm, bot=bot)
+    auth_hdr = {"Authorization": f"Bearer {settings.web_panel_token}"}
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8790") as client:
+            # Unauthenticated fails closed
+            assert (await client.get("/api/v2/providers/health")).status_code == 401
+
+            # Store CliProxy management password via dedicated endpoint
+            r_pw = await client.post("/api/v2/providers/cliproxy-password", headers=auth_hdr, json={"password": "my-super-mgmt-secret"})
+            assert r_pw.status_code == 200
+            assert r_pw.json() == {"ok": True, "configured": True}
+            assert "my-super-mgmt-secret" not in r_pw.text
+
+            # Verify password NEVER leaks via /api/status or /api/settings!
+            r_st = await client.get("/api/status", headers=auth_hdr)
+            assert r_st.status_code == 200
+            assert "cliproxy_management_password" not in (r_st.json().get("settings") or {})
+            assert "my-super-mgmt-secret" not in r_st.text
+
+            r_set = await client.post("/api/settings", headers=auth_hdr, json={"values": {"visual_qa_enabled": "1"}})
+            assert r_set.status_code == 200
+            assert "cliproxy_management_password" not in (r_set.json().get("settings") or {})
+            assert "my-super-mgmt-secret" not in r_set.text
+
+            # Query providers health WITH live CliProxy quota probing
+            r_ph = await client.get("/api/v2/providers/health?probe_limits=1&force=1", headers=auth_hdr)
+            assert r_ph.status_code == 200
+            body = r_ph.json()
+            assert body["ok"] is True
+            assert "my-super-mgmt-secret" not in r_ph.text
+            assert "alice.codex@example.com" not in r_ph.text  # masked!
+
+            cp = body["providers"]["cliproxy"]
+            assert cp["reachable"] is True and cp["models_count"] == 2
+            assert cp["management_ok"] is True and cp["probed_limits"] is True
+            assert cp["accounts_total"] == 3 and cp["accounts_active"] == 2 and cp["accounts_limited"] == 1
+            by_acct = {a["provider"]: a for a in cp["accounts"]}
+            assert by_acct["codex"]["account"] == "al***@example.com"
+            assert by_acct["codex"]["remaining_pct"] == 65.0
+            assert by_acct["codex"]["plan_type"] == "plus"
+            assert by_acct["antigravity"]["remaining_pct"] == 42.0
+            assert by_acct["xai"]["quota_exceeded"] is True
+
+            gs = body["providers"]["google_stt"]
+            assert gs["keys_total"] == 2
+            assert gs["models"]["gemini-2.5-flash"]["dead"] == 1
+            assert gs["models"]["gemini-2.5-flash-lite"]["cooling_429"] == 1
+            assert gs["max_429_cooldown_sec"] > 0
+            assert "gpt-6.1-terra" in gs["bad_audio_models"]
+
+            og = body["providers"]["opencode_go"]
+            assert og["status"] == "warn" and og["decision_cooldown_sec"] > 0
+
+            # Verify Dashboard UI & CSS include semantic widget & separate vendor progress rules
+            r_ui = await client.get("/")
+            assert r_ui.status_code == 200
+            assert 'id="providersHealthCard"' in r_ui.text
+            assert 'role="status" aria-live="polite"' in r_ui.text
+            assert "/api/v2/providers/health" in r_ui.text
+            assert "Марат" not in r_ui.text
+
+            r_css = await client.get("/static/panel/base.css")
+            assert r_css.status_code == 200
+            assert "progress.ax-quota-bar::-webkit-progress-value" in r_css.text
+            assert "progress.ax-quota-bar::-moz-progress-bar" in r_css.text
+            # Never grouped together
+            assert "::-webkit-progress-value,\nprogress.ax-quota-bar::-moz-progress-bar" not in r_css.text
+    finally:
+        await db.close()
+
+
+# ==============================================================================
+# Item 2.3: scripts/restart_guard.py drops stale turns across lifecycle restarts
+# ==============================================================================
+def test_23_restart_guard_clears_stale_entries_on_lifecycle_restart():
+    import importlib.util
+
+    rg_path = Path(__file__).resolve().parent.parent / "scripts" / "restart_guard.py"
+    spec = importlib.util.spec_from_file_location("restart_guard_mod", rg_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    now = time.time()
+    # Stale turn + director from previous process BEFORE restart -> cleared by lifecycle starting/ready
+    stale_lines = [
+        json.dumps({"ts": now - 300, "dt": "2026-12-08T10:00:00Z", "event": "turn_start", "turn_id": "t_old", "chat_id": -1001, "msg_id": 10}),
+        json.dumps({"ts": now - 295, "dt": "2026-12-08T10:00:05Z", "event": "tool_call", "turn_id": "t_old", "chat_id": -1001, "msg_id": 10, "data": {"tool": "video_director"}}),
+        json.dumps({"ts": now - 290, "dt": "2026-12-08T10:00:10Z", "event": "art_job_start", "chat_id": -1001, "msg_id": 11, "data": {"job_id": "art_old"}}),
+        json.dumps({"ts": now - 200, "dt": "2026-12-08T10:01:40Z", "event": "lifecycle", "data": {"phase": "starting"}}),
+        json.dumps({"ts": now - 195, "dt": "2026-12-08T10:01:45Z", "event": "lifecycle", "data": {"phase": "ready"}}),
+    ]
+    assert mod.scan(stale_lines, since=now - 600) == []
+
+    # Active turn started AFTER lifecycle ready MUST still be caught as ЗАНЯТО
+    active_lines = stale_lines + [
+        json.dumps({"ts": now - 30, "dt": "2026-12-08T10:04:30Z", "event": "turn_start", "turn_id": "t_live", "chat_id": -1002, "msg_id": 99}),
+    ]
+    busy = mod.scan(active_lines, since=now - 600)
+    assert len(busy) == 1 and "t_live" in busy[0]

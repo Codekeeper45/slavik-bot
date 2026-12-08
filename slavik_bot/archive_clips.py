@@ -364,6 +364,114 @@ async def still_frame(video_id: str, at: float, dst: Path) -> bool:
                        "-i", v["url"], "-frames:v", "1", "-vf", f"scale=-2:{CLIP_HEIGHT}", str(dst)], timeout=40)
 
 
+async def live_video_clip(video_id: str, at: float, dur: float, dst: Path) -> bool:
+    """Muted live video clip from a character's bubble line so TTS fallback never looks like a frozen still."""
+    s = await resolve_streams(video_id)
+    v = s["video"]
+    d = max(0.5, min(12.0, float(dur or 2.0) + 0.35))
+    return await _run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-headers", _hdr(v), "-ss", f"{max(0.0, at):.3f}", "-t", f"{d:.3f}", "-i", v["url"],
+        "-an", "-vf", f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        str(dst),
+    ], timeout=40)
+
+
+async def _probe_audio_dur(path: Path) -> float:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        return max(0.3, float((out or b"").decode("utf-8", "ignore").strip() or 0.0))
+    except Exception:  # noqa: BLE001
+        return 2.0
+
+
+def load_bad_speakers(cache_dir: Path) -> list[dict[str, Any]]:
+    """Persisted archive attribution mismatches caught by visual QA (e.g. Mimo mislabeled as Kimi in toster.db)."""
+    p = Path(cache_dir) / "archive_words" / "bad_speakers.json"
+    with _CACHE_IO_LOCK:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+        except (OSError, ValueError):
+            return []
+
+
+def _is_bad_speaker_hit(bad_rows: list[dict[str, Any]], video_id: str, start_sec: float, speaker: str) -> bool:
+    if not bad_rows or not video_id or not speaker:
+        return False
+    sp = _norm(speaker).strip()
+    vid = str(video_id).strip()
+    st = float(start_sec or 0.0)
+    for row in bad_rows:
+        if str(row.get("video_id") or "").strip() != vid:
+            continue
+        if _norm(str(row.get("speaker") or "")).strip() != sp:
+            continue
+        if abs(float(row.get("start_sec") or 0.0) - st) <= 3.0:
+            return True
+    return False
+
+
+def mark_bad_speaker(cache_dir: Path, video_id: str, start_sec: float, speaker: str, reason: str = "") -> dict[str, Any]:
+    """Persist a verified wrong-speaker bubble in bad_speakers.json and evict matching cached picks."""
+    vid = str(video_id or "").strip()
+    sp = str(speaker or "").strip()
+    if not vid or not sp:
+        return {"ok": False, "error": "video_id и speaker обязательны"}
+    st = round(float(start_sec or 0.0), 3)
+    d = Path(cache_dir) / "archive_words"
+    p = d / "bad_speakers.json"
+    picks_p = d / "picks.json"
+    with _CACHE_IO_LOCK:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            cur = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
+            if not isinstance(cur, list):
+                cur = []
+            already = _is_bad_speaker_hit(cur, vid, st, sp)
+            if not already:
+                cur.append({
+                    "video_id": vid, "start_sec": st, "speaker": sp,
+                    "reason": str(reason or "")[:200], "ts": round(time.time(), 1),
+                })
+                cur = cur[-2000:]
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(p)
+            # Evict any cached picks.json entries pointing at this mislabeled clip (±3s)
+            evicted = 0
+            if picks_p.is_file():
+                try:
+                    pk = json.loads(picks_p.read_text(encoding="utf-8"))
+                    if isinstance(pk, dict):
+                        keep_pk = {}
+                        for k, v in pk.items():
+                            parts = str(k).split("|")
+                            if len(parts) == 3 and parts[1] == vid:
+                                try:
+                                    if abs(float(parts[2]) - st) <= 3.0:
+                                        evicted += 1
+                                        continue
+                                except ValueError:
+                                    pass
+                            keep_pk[k] = v
+                        if evicted:
+                            tmp_pk = picks_p.with_suffix(".tmp")
+                            tmp_pk.write_text(json.dumps(keep_pk, ensure_ascii=False), encoding="utf-8")
+                            tmp_pk.replace(picks_p)
+                except (OSError, ValueError):
+                    pass
+            return {"ok": True, "already_known": already, "evicted_picks": evicted, "total_bad": len(cur)}
+        except OSError as e:
+            return {"ok": False, "error": str(e)}
+
+
 def _trim_cache(cache: Path) -> None:
     files = sorted((p for p in cache.glob("*.mp4") if p.is_file()), key=lambda p: p.stat().st_atime)
     total = sum(p.stat().st_size for p in files)
@@ -921,10 +1029,23 @@ async def prepare_word_clips(
                 ).get("chunks") or []
             except Exception as e:  # noqa: BLE001 - phrases are a bonus: words still cover everything
                 log.info("phrases %s: %s", phrase_text, e)
+    bad_speakers = load_bad_speakers(cache_dir)
     for tk in toks:
         r = by_line.get(tk["line"]) or {}
-        tk["cands"] = list((r.get("words") or {}).get(tk["norm"]) or [])
+        raw_cands = list((r.get("words") or {}).get(tk["norm"]) or [])
+        tk["cands"] = [
+            c for c in raw_cands
+            if not _is_bad_speaker_hit(bad_speakers, str(c.get("video_id") or ""), float(c.get("start_sec") or 0.0), tk["speaker"])
+        ]
         tk["near"] = [f.get("form") for f in ((r.get("near_forms") or {}).get(tk["norm"]) or [])]
+    if bad_speakers:
+        for li, chunks in runs_by_line.items():
+            spk_li = str(lines[li].get("speaker") or "")
+            for ch in chunks:
+                ch["cands"] = [
+                    c for c in (ch.get("cands") or [])
+                    if not _is_bad_speaker_hit(bad_speakers, str(c.get("video_id") or ""), float(c.get("start_sec") or 0.0), spk_li)
+                ]
 
     # fewer distinct videos = fewer 6 s stream lookups: among near-equal occurrences prefer a video other words of
     # the phrase also come from
@@ -1096,27 +1217,70 @@ async def prepare_word_clips(
             if tk0["speaker"] and not resolve_fish_character_voice(tk0["speaker"]):
                 tts_no_voice_speakers.add(tk0["speaker"])
             return
-        # a still of the same speaker: one of their chosen words in this montage, else any line of theirs
+        # Prefer a muted live video clip of the same speaker over a frozen still frame (Owner 08.12)
         same = [toks[j] for j in range(len(toks)) if toks[j].get("pick") and toks[j]["speaker"] == tk0["speaker"]]
         frame_src = same[0]["pick"] if same else None
         with tempfile.TemporaryDirectory(prefix="awt_") as td:
             tdp = Path(td)
-            img = tdp / "f.jpg"
-            got = False
-            if frame_src:
-                got = await still_frame(frame_src["video_id"], float(frame_src["cut"][0]) + 0.05, img)
-            if not got:
-                spot = await asyncio.to_thread(_speaker_spot, arch, tk0["speaker"])
-                if spot:
-                    got = await still_frame(spot[0], spot[1], img)
             aud = tdp / "t.bin"
             aud.write_bytes(audio)
+            aud_dur = await _probe_audio_dur(aud)
+            bg_vid = tdp / "bg.mp4"
+            img = tdp / "f.jpg"
+            got_live = False
+            got_still = False
+            spot = await asyncio.to_thread(_speaker_spot, arch, tk0["speaker"])
+            live_candidates: list[tuple[str, float]] = []
+            if spot:
+                live_candidates.append(spot)
+            if frame_src:
+                live_candidates.append((str(frame_src["video_id"]), max(0.0, float(frame_src["cut"][0]))))
+            for lv_vid, lv_at in live_candidates:
+                try:
+                    if await live_video_clip(lv_vid, lv_at, aud_dur, bg_vid) and bg_vid.is_file() and bg_vid.stat().st_size > 2000:
+                        got_live = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if not got_live:
+                for lv_vid, lv_at in live_candidates:
+                    try:
+                        if await still_frame(lv_vid, lv_at + 0.05, img) and img.is_file():
+                            got_still = True
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
             out = tdp / "o.mp4"
-            vin = ["-loop", "1", "-i", str(img)] if got else ["-f", "lavfi", "-i", f"color=c=black:s=854x{CLIP_HEIGHT}"]
+            if got_live:
+                vin = ["-stream_loop", "-1", "-i", str(bg_vid)]
+                v_flt = f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1,format=yuv420p"
+            elif got_still:
+                # Subtle gentle zoom-in fallback with fixed crop dimensions so even a still feels alive
+                vin = ["-loop", "1", "-i", str(img)]
+                v_flt = f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1,format=yuv420p"
+                try:
+                    from PIL import Image as _PilImg
+                    with _PilImg.open(img) as _im:
+                        _iw, _ih = _im.size
+                    if _iw > 0 and _ih > 0:
+                        _tw = max(2, int(round(_iw * CLIP_HEIGHT / _ih)) // 2 * 2)
+                        _th = CLIP_HEIGHT
+                        v_flt = (
+                            f"scale={_tw}:{_th},fps=30,"
+                            f"scale=w=trunc({_tw}*(1+0.03*min(1\\,t/3))/2)*2:"
+                            f"h=trunc({_th}*(1+0.03*min(1\\,t/3))/2)*2:eval=frame,"
+                            f"crop={_tw}:{_th},setsar=1,format=yuv420p"
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                vin = ["-f", "lavfi", "-i", f"color=c=black:s=854x{CLIP_HEIGHT}"]
+                v_flt = f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1,format=yuv420p"
             ok = await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", *vin, "-i", str(aud),
+                             "-map", "0:v:0", "-map", "1:a:0",
                              "-af", "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:"
                                     "stop_threshold=-45dB:stop_duration=0.15,afade=t=in:d=0.01",
-                             "-vf", f"scale=-2:{CLIP_HEIGHT},fps=30,setsar=1,format=yuv420p", "-shortest",
+                             "-vf", v_flt, "-shortest",
                              "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-ar", "48000",
                              "-ac", "2", "-b:a", "160k", "-movflags", "+faststart", str(out)], timeout=60)
             if not ok:
