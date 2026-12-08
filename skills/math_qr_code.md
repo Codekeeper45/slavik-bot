@@ -18,5 +18,6 @@ qr = qrcode.QRCode(box_size=12, border=3, error_correction=qrcode.constants.ERRO
 qr.add_data("https://example.com")
 qr.make(fit=True)
 img = qr.make_image(fill_color="#111318", back_color="#ffffff").convert("RGB")
-show(img, caption="Готово, сканируй")
+p = save_image(img, "qr.png")
+send_photo(p, caption="Готово, сканируй")
 ```

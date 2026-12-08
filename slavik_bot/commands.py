@@ -28,6 +28,7 @@ from telethon.tl.types import (
 
 from .art_pipeline import ArtPipeline, convert_image_to_sticker_webp
 from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_html_tags
+from .context_enrichment import has_real_reply, real_reply_to_msg_id
 from .config import Settings
 from .db import Database
 from .media_utils import download_best_visual
@@ -212,7 +213,7 @@ class CommandHandler:
                 reply_to=event.id, burst_enabled=False,
             )
             return True
-        if not event.is_reply:
+        if not has_real_reply(event):
             return False
         replied = await event.get_reply_message()
         if not replied or not isinstance(replied.media, MessageMediaDocument) or not replied.media.document:
@@ -283,7 +284,7 @@ class CommandHandler:
                 reply_to=event.id, burst_enabled=False,
             )
             return True
-        if not event.is_reply:
+        if not has_real_reply(event):
             return False
         replied = await event.get_reply_message()
         if not replied or not replied.media:
@@ -384,7 +385,7 @@ class CommandHandler:
             return True
 
         targets: list[int] = []
-        if event.is_reply:
+        if has_real_reply(event):
             rep = await event.get_reply_message()
             if not rep or getattr(rep, "sender_id", None) != me.id:
                 await self.sender.send_burst(
@@ -395,8 +396,8 @@ class CommandHandler:
             if not eff_owner:
                 age_sec = (time.time() - rep.date.timestamp()) if getattr(rep, "date", None) else 0
                 is_reply_to_sender = False
-                if rep.reply_to and rep.reply_to.reply_to_msg_id:
-                    pid = int(rep.reply_to.reply_to_msg_id)
+                pid = real_reply_to_msg_id(rep)
+                if pid:
                     parent = await self.db.get_message_by_id(chat_id, pid)
                     if parent and int(parent.get("sender_id") or 0) == int(sender_id):
                         is_reply_to_sender = True
@@ -533,7 +534,7 @@ class CommandHandler:
             await self._send_cmd_reply(client, chat_id, msg, reply_to=event.id, is_dm=is_dm, parse_mode="html", auto_delete_sec=30.0)
 
         # No reply: view own/chat limits, OR owner resets everyone in chat
-        if not event.is_reply:
+        if not has_real_reply(event):
             if op == "reset":
                 if not is_owner:
                     await _reply("Сбрасывать лимиты всем может только Owner")
@@ -676,7 +677,7 @@ class CommandHandler:
         if getattr(event, "media", None):
             media_source_msg = event.message
             ref_mids.append(int(event.id))
-        if event.is_reply:
+        if has_real_reply(event):
             try:
                 rep = await event.get_reply_message()
                 if rep and getattr(rep, "media", None):
@@ -922,21 +923,21 @@ class CommandHandler:
 
         low = raw.lower()
         # 1. Natural sticker save command (strictly addressed to Slavik -> zero conflict with Murka!)
-        if event.is_reply and re.search(
+        if has_real_reply(event) and re.search(
             r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+этот|\s+себе)?\s+стикер",
             low,
         ):
             return await self.handle_save_sticker(client, event, sender_id, is_owner=is_owner)
 
         # 1b. Natural universal media vault save command (strictly addressed to Slavik)
-        if event.is_reply and re.search(
+        if has_real_reply(event) and re.search(
             r"(?:славик|слава|слав|slavik)[,\s]+сохрани(?:\s+себе)?\s+(?:это|эту|картинку|фото|фотку|медиа|гифку|гиф|видео|в\s+сейф|в\s+медиа-?сейф)",
             low,
         ):
             return await self.handle_save_media_vault(client, event, sender_id, raw, is_owner=is_owner)
 
         # 1c. Natural fast self-message delete on reply: "славик удали" / "славик удали это" / "славик сотри"
-        if event.is_reply and re.fullmatch(
+        if has_real_reply(event) and re.fullmatch(
             r"(?:славик|слава|слав|slavik)[,\s]+(?:удали|удали\s+это|убери|убери\s+это|сотри|сотри\s+это)[!.?]*",
             low,
         ):
@@ -959,7 +960,7 @@ class CommandHandler:
         if m_art:
             return await self._run_direct_art(client, event, m_art.group(1), sender_id, sender_name, is_dm, as_sticker=False)
         m_st = re.match(r"^(?:славик|слава|слав|slavik)[,\s]+стикер(?:\s+(.+))?$", raw, flags=re.I | re.S)
-        if m_st and ((m_st.group(1) or "").strip() or event.is_reply or getattr(event, "media", None)):
+        if m_st and ((m_st.group(1) or "").strip() or has_real_reply(event) or getattr(event, "media", None)):
             return await self._run_direct_art(client, event, (m_st.group(1) or "").strip(), sender_id, sender_name, is_dm, as_sticker=True)
 
         # 2b. Natural handbook & sticker pack commands
@@ -1037,7 +1038,7 @@ class CommandHandler:
                 await reply_html("Менять чёрный список может только Owner")
                 return True
             uid, un, rsn = 0, "", ""
-            if event.is_reply and not args:
+            if has_real_reply(event) and not args:
                 rep = await event.get_reply_message()
                 if rep and rep.sender_id:
                     snd = await rep.get_sender()
@@ -1056,7 +1057,7 @@ class CommandHandler:
                     un = getattr(u, "username", "") or un
                 except Exception:
                     pass
-            elif event.is_reply:
+            elif has_real_reply(event):
                 rep = await event.get_reply_message()
                 if rep and rep.sender_id:
                     snd = await rep.get_sender()
@@ -1080,7 +1081,7 @@ class CommandHandler:
                 await reply_html("Менять чёрный список может только Owner")
                 return True
             uid, un = 0, ""
-            if event.is_reply and not args:
+            if has_real_reply(event) and not args:
                 rep = await event.get_reply_message()
                 if rep and rep.sender_id:
                     snd = await rep.get_sender()
@@ -1102,7 +1103,7 @@ class CommandHandler:
         # ---- Fast self-delete (/слудали [N]) ----
         if cmd in ("слудали", "sldel"):
             n = int(args[0]) if (args and args[0].isdigit()) else 0
-            emit_event("command_exec", chat_id=chat_id, user_id=sender_id, msg_id=event.id, data={"cmd": cmd, "count": n, "is_reply": bool(event.is_reply)})
+            emit_event("command_exec", chat_id=chat_id, user_id=sender_id, msg_id=event.id, data={"cmd": cmd, "count": n, "is_reply": has_real_reply(event)})
             return await self.handle_delete_own(client, event, sender_id, count=n, is_owner=is_owner)
 
         # ---- Direct /слпин /slpin (Public Pinterest search, pins & boards) ----
@@ -1231,7 +1232,7 @@ class CommandHandler:
             ref_mids_s: list[int] = []
             if getattr(event, "media", None):
                 ref_mids_s.append(int(event.id))
-            if event.is_reply:
+            if has_real_reply(event):
                 try:
                     rep_s = await event.get_reply_message()
                     if rep_s and getattr(rep_s, "media", None):
@@ -1268,7 +1269,7 @@ class CommandHandler:
                     if q_pk.should_warn and q_pk.warning_text:
                         await reply_html(esc_html(q_pk.warning_text))
                     return True
-                src_m = event.message if getattr(event, "media", None) else (await event.get_reply_message() if event.is_reply else None)
+                src_m = event.message if getattr(event, "media", None) else (await event.get_reply_message() if has_real_reply(event) else None)
                 if not src_m or not getattr(src_m, "media", None):
                     await reply_html("Ответь реплаем на фото/стикер или прикрепи картинку с подписью <code>/слпак добавить 😎</code>")
                     return True
@@ -1309,7 +1310,7 @@ class CommandHandler:
                 if not is_owner:
                     await reply_html("Удалять стикеры из пака может только Owner")
                     return True
-                rep_s = await event.get_reply_message() if event.is_reply else None
+                rep_s = await event.get_reply_message() if has_real_reply(event) else None
                 if not rep_s or not getattr(rep_s, "media", None):
                     await reply_html("Ответь реплаем на стикер из пака Славика командой <code>/слпак удалить</code>")
                     return True
@@ -1562,7 +1563,7 @@ class CommandHandler:
             if tier not in TIER_SPECS:
                 await reply_html("Тарифы: <code>free | plus | pro | pro10 | max</code>")
                 return True
-            if not event.is_reply:
+            if not has_real_reply(event):
                 await reply_html("Ответь реплаем на сообщение человека, которому меняешь тариф")
                 return True
             rep = await event.get_reply_message()
@@ -1633,7 +1634,7 @@ class CommandHandler:
             if not delta:
                 await reply_html("Пример: <code>/слартлимит +10</code> (или реплаем участнику <code>/сллимит арт + 2</code>)")
                 return True
-            if event.is_reply:
+            if has_real_reply(event):
                 rep = await event.get_reply_message()
                 if rep and rep.sender_id:
                     await self.db.adjust_user_bonus(chat_id, rep.sender_id, delta_art=delta)

@@ -64,6 +64,7 @@ class ToolOutcome:
     display_out: str
     raw_out: str
     elapsed_ms: int = 0
+    read_only: bool = False
     side_effects: dict[str, Any] = field(default_factory=dict)
 
 

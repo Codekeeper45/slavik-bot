@@ -261,9 +261,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             body.update(kwargs)
         return _rpc_call("tavily_api", endpoint=str(endpoint), payload=body)
 
-    def web_image_search(self, query: str, max_results: int = 6, source: str = "all") -> dict[str, Any]:
-        """Search safe images on the web or social platforms (source='all'|'web'|'x'|'instagram'|'tiktok')."""
-        return _rpc_call("web_image_search", query=query, max_results=int(max_results), source=str(source or "all"))
+    def web_image_search(self, query: str, max_results: int = 6, source: str = "all", prefer_canon: bool = False) -> dict[str, Any]:
+        """Search safe images on the web or social platforms (source='all'|'web'|'x'|'instagram'|'tiktok', prefer_canon=True for wiki/canon refs)."""
+        return _rpc_call("web_image_search", query=query, max_results=int(max_results), source=str(source or "all"), prefer_canon=bool(prefer_canon))
 
     def pinterest_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
         """Public Pinterest search (returns direct i.pinimg.com URLs & titles; NSFW filtered)."""
@@ -512,6 +512,8 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
         voice_note: bool = False,
         filename: str = "",
         as_gif: bool = False,
+        title: str = "",
+        performer: str = "",
     ) -> dict[str, Any]:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat.
         Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF."""
@@ -522,6 +524,8 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             voice_note=bool(voice_note),
             filename=str(filename or ""),
             as_gif=bool(as_gif),
+            title=str(title or ""),
+            performer=str(performer or ""),
         )
 
     def send_voice(
@@ -532,8 +536,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
         scene: str = "",
         pace: str = "",
         accent: str = "",
+        speakers: Optional[list[dict[str, str]]] = None,
     ) -> dict[str, Any]:
-        """Synthesize Gemini 3.8 Flash TTS voice note (30 voices + Director's Notes style/scene/pace/accent + audio tags)."""
+        """Synthesize voice note (Fish Audio s3-pro-free / Gemini TTS; supports audio tags & multi-voice speakers)."""
         return _rpc_call(
             "send_voice",
             text=str(text),
@@ -542,22 +547,25 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             scene=str(scene or ""),
             pace=str(pace or ""),
             accent=str(accent or ""),
+            speakers=speakers,
         )
 
-    def send_sticker(self, doc_id: int) -> dict[str, Any]:
-        """Send an approved sticker from Slavik's library."""
-        return _rpc_call("send_sticker", doc_id=int(doc_id))
+    def send_sticker(self, doc_id: int = 0, query: str = "", emoji: str = "", pack: str = "") -> dict[str, Any]:
+        """Send an approved sticker from Slavik's library by doc_id or query/emoji/pack."""
+        return _rpc_call("send_sticker", doc_id=int(doc_id or 0), query=str(query or ""), emoji=str(emoji or ""), pack=str(pack or ""))
 
     def send_sticker_file(self, path: str) -> dict[str, Any]:
         """Send a custom 512x512 WebP sticker created in /workspace as a Telegram sticker (MediaEgressGate-checked)."""
         return _rpc_call("send_sticker_file", path=str(path))
 
-    def react(self, msg_id: int, emoji: str) -> dict[str, Any]:
-        """React to a message in the current chat."""
-        return _rpc_call("react", msg_id=int(msg_id), emoji=str(emoji))
+    def react(self, msg_id: int, emoji: str = "👍", remove: bool = False) -> dict[str, Any]:
+        """React to a message in the current chat (or remove own reaction with remove=True)."""
+        return _rpc_call("react", msg_id=int(msg_id), emoji=str(emoji or ""), remove=bool(remove))
 
-    def delete_my_message(self, msg_ids: Optional[list[int]] = None, last_n: int = 1, query: str = "") -> dict[str, Any]:
-        return _rpc_call("delete_my_message", msg_ids=msg_ids, last_n=int(last_n), query=str(query or ""))
+    def delete_my_message(
+        self, msg_ids: Optional[list[int]] = None, last_n: int = 1, query: str = "", move_to_topic: int = 0
+    ) -> dict[str, Any]:
+        return _rpc_call("delete_my_message", msg_ids=msg_ids, last_n=int(last_n), query=str(query or ""), move_to_topic=int(move_to_topic or 0))
 
     def send_quote(self, text: str, reply_to: Optional[int] = None, quote_text: str = "") -> dict[str, Any]:
         return _rpc_call("send_quote", text=text, reply_to=reply_to, quote_text=quote_text)
@@ -589,6 +597,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
         media_kind: str = "all",
         limit: int = 5,
         topic_ids: Optional[Any] = None,
+        appearance: str = "",
+        include_self_generated: bool = True,
+        ref_type: str = "any",
+        verify_canon: bool = False,
     ) -> list[dict[str, Any]]:
         """Search visual references (stickers/photos/memes) in THIS chat's gallery and history (supports topic_ids for forums)."""
         return _rpc_call(
@@ -598,6 +610,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             media_kind=str(media_kind or "all"),
             limit=int(limit),
             topic_ids=topic_ids,
+            appearance=str(appearance or ""),
+            include_self_generated=bool(include_self_generated),
+            ref_type=str(ref_type or "any"),
+            verify_canon=bool(verify_canon),
         )
 
     def chat_read_history(
@@ -1614,7 +1630,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
             "search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst, gap_sec=0.22) / dub_video(src_video, lines, dst, mode='duck'|'replace', burn_subs=True) — поиск голосов Fish Audio s3-pro-free (включая каст персонажей нейрошоу Тостера!) и многоголосая озвучка/дубляж видео!",
             "kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, **args) / kimo_reset() — внешний Rust MCP-видеоредактор Kimo (550+ команд: многослойный таймлайн, кейфреймы, частицы, цветокор, титры, рендер кадра для самопроверки)!",
             "fetch_archive_words(text='', speaker='', lines=[{speaker, text}], fresh=False) → готовые прослушанные клипы КАЖДОГО слова из архива Тостера (недостающие — на живом видеофоне персонажа; fresh=True — другие моменты) · load_mashup_clips(msg_id=0) — загрузить *_clips.json прошлого ролика для быстрой правки · mark_bad_archive_clip(video_id, start_sec, speaker, reason='') — запомнить битый/чужой клип в bad_speakers.json · verify_mashup_speakers(clips) · trim_to_words(path, text, dst='') · build_song_mashup(clips, song_path, dst, lyrics=None, minus_path='', melody=True, beat_zoom=True) · fetch_synced_lyrics(title, artist) · verify_mashup(path, expected_text)",
-            "youtube_find_windows(url, query) / toster_archive_query(action='search'|'words'|'sql'|'read'|'videos', ...) — поиск реплик и точных таймкодов отдельных слов @TosterScriptTwo с video_id/start_sec/end_sec",
+            "youtube_find_windows(url, query) / toster_archive_query(action='search'|'find'|'words'|'sql'|'read'|'videos'|'schema', ...) — поиск реплик и точных таймкодов отдельных слов @TosterScriptTwo с video_id/start_sec/end_sec",
             "inspect_video(target, question='', start_sec=0, end_sec=0) — нативный просмотр видео в динамике (stealth/tinsel-alpha) + речь (STT)",
             "extract_frames(video_path, timestamps=None, count=6, contact_sheet=True) — нарезка кадров + контакт-лист с таймкодами для inspect_image/ocr_boxes",
             "generate_art_to_file(prompt, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='') / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
@@ -1732,6 +1748,7 @@ def main() -> None:
             "inspect_image", "vision", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
             "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
+            "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",
         )
         if k in ns
     }

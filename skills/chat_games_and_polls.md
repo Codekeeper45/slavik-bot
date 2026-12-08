@@ -11,6 +11,6 @@
 6. **«Авторское шоу» (`game_type="custom_show"`)** — конструктор для «Бункера», «Слабого звена», «ЧГК»: лобби `join`, раунды `next_round`, статусы `set_status`, очки `award` и секретная раздача карточек в ЛС (`move="deal_cards", data={"cards": {"Имя": "текст карточки"}}`).
 
 ## Нативные опросы Telegram, кубики и живое табло
-- Открытое голосование: `send_poll("Вопрос", ["Вариант 1", "Вариант 2"], anonymous=False)` — голоса в реальном времени попадают в `chat_polls` (и синхронизируются с «Башней» и «Шпионом»!).
-- Квиз Telegram: `send_poll("Вопрос", ["A", "B", "C"], quiz_correct_index=0, explanation="...")`.
-- Кубик / дартс / баскет / футбол / боулинг / слоты: напрямую без Docker — `chat_game(action="dice", topic="🎲")` (или в Python `send_dice("🎲")`; поддерживаются `🎲`, `🎯`, `🏀`, `⚽`, `🎳`, `🎰`).
+- Открытое голосование напрямую без Docker: `telegram_poll(action="create", question="Вопрос", options=["Вариант 1", "Вариант 2"], is_anonymous=False)` (или в `python_repl`: `send_poll("Вопрос", ["Вариант 1", "Вариант 2"], anonymous=False)`) — голоса в реальном времени попадают в `chat_polls` и синхронизируются с «Башней» и «Шпионом»!
+- Квиз Telegram: `telegram_poll(action="create", question="Вопрос", options=["A", "B", "C"], is_quiz=True, correct_option_id=0, explanation="...")` (или в `python_repl`: `send_poll(..., quiz_correct_index=0, explanation="...")`).
+- Кубик / дартс / баскет / футбол / боулинг / слоты: напрямую без Docker — `chat_game(action="dice", topic="🎲")` (или в `python_repl`: `send_dice("🎲")`; поддерживаются `🎲`, `🎯`, `🏀`, `⚽`, `🎳`, `🎰`).

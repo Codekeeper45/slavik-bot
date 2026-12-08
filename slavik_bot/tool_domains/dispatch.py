@@ -170,6 +170,7 @@ class ToolDispatchMixin:
                     multiple_answers=bool(args.get("multiple_answers", False)),
                     message_id=int(args.get("message_id") or 0),
                     vote_options=args.get("vote_options"),
+                    record_fn=self._record_bot_media,
                 )
 
             if name == "get_tool_result":

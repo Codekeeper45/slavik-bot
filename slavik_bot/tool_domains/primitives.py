@@ -925,6 +925,7 @@ async def exec_telegram_poll(
     multiple_answers: bool = False,
     message_id: int = 0,
     vote_options: Any = None,
+    record_fn: Any = None,
 ) -> str:
     """Create a native Telegram Poll/Quiz (`create`), vote in an existing poll (`vote`), retract vote (`retract`), or list active polls (`list`)."""
     act = (action or "").strip().lower()
@@ -1184,12 +1185,38 @@ async def exec_telegram_poll(
     mid = int(getattr(sent, "id", 0) or 0)
     if mid:
         ctx.sent_msg_ids_in_turn.append(mid)
+    psnap = None
     if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
         try:
             from ..context_enrichment import extract_poll_snapshot
             psnap = extract_poll_snapshot(sent, int(ctx.chat_id), int(getattr(ctx, "thread_id", 0) or 0))
             if psnap:
                 await ctx.db.upsert_chat_poll(**psnap)
+        except Exception:
+            pass
+    from ..context_enrichment import format_poll_media_desc
+    poll_desc = format_poll_media_desc(psnap) if psnap else f"{'Викторина' if is_quiz else 'Опрос'}: «{q}» [{' / '.join(opts[:6])}]"
+    if callable(record_fn):
+        try:
+            await record_fn(mid or None, "опрос", poll_desc, caption=q)
+        except Exception:
+            pass
+    elif mid and getattr(ctx, "db", None) is not None and hasattr(ctx.db, "save_message"):
+        try:
+            b_name = str(getattr(getattr(ctx, "settings", None), "bot_name", "") or "Славик")
+            await ctx.db.save_message(
+                chat_id=int(ctx.chat_id),
+                msg_id=mid,
+                sender_id=0,
+                sender_name=b_name,
+                sender_username="",
+                reply_to_msg_id=(int(reply_target) if reply_target else None),
+                text=q,
+                media_type="опрос",
+                media_desc=poll_desc,
+                is_bot=True,
+                thread_id=int(getattr(ctx, "thread_id", 0) or 0),
+            )
         except Exception:
             pass
     ctx.sent_media_in_turn = True

@@ -530,9 +530,11 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return self.ctx.sender_id, self.ctx.sender_name, self.ctx.sender_username
 
         if t_str.lower() in ("replied", "reply", "parent", "реплай"):
+            from .context_enrichment import real_reply_to_msg_id
             cur = await self.ctx.client.get_messages(self.ctx.chat_id, ids=self.ctx.msg_id)
-            if cur and cur.reply_to and cur.reply_to.reply_to_msg_id:
-                rep = await self.ctx.client.get_messages(self.ctx.chat_id, ids=int(cur.reply_to.reply_to_msg_id))
+            rep_id = real_reply_to_msg_id(cur)
+            if rep_id:
+                rep = await self.ctx.client.get_messages(self.ctx.chat_id, ids=rep_id)
                 if rep and rep.sender_id:
                     snd = await rep.get_sender()
                     nm = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() or str(rep.sender_id)
@@ -812,10 +814,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         now = time.time()
         q_clean = (query or "").strip().lower()
 
+        from .context_enrichment import real_reply_to_msg_id
+
         async def _parent_belongs_to_sender(m) -> bool:
-            if not (m and getattr(m, "reply_to", None) and getattr(m.reply_to, "reply_to_msg_id", None)):
+            pid = real_reply_to_msg_id(m)
+            if not pid:
                 return False
-            pid = int(m.reply_to.reply_to_msg_id)
             parent = await c.db.get_message_by_id(c.chat_id, pid)
             if parent:
                 return int(parent.get("sender_id") or 0) == int(c.sender_id)
@@ -845,7 +849,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             if await _parent_belongs_to_sender(m):
                 return True
             # Allow deleting burst continuation bubbles (reply_to=None) sent within 15s right after a reply to this user!
-            if not (getattr(m, "reply_to", None) and getattr(m.reply_to, "reply_to_msg_id", None)) and recent_own_context:
+            if not real_reply_to_msg_id(m) and recent_own_context:
                 m_id = int(m.id)
                 for prev in recent_own_context:
                     if not prev or getattr(prev, "sender_id", None) != me.id:
@@ -1604,7 +1608,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if name in (
             "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "chat_info", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_analytics", "recall", "memory_open",
-            "chat_inspect_image", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
+            "chat_inspect_image", "inspect_video", "chat_ant_search", "get_chat_digest", "hybrid_search", "get_daily_pulse",
             "web_search", "web_image_search", "pinterest_search", "pinterest_board", "pinterest",
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
             "list_saved_media", "list_reminders", "game_status", "game_leaderboard", "get_sticker_pack",
@@ -1612,6 +1616,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "toster_archive",
         ):
             return True
+        if name == "telegram_poll":
+            return act == "list"
         if name == "voice_settings":
             return act == "search"
         if name == "media_vault":
@@ -1708,7 +1714,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         _research_tools = {
             "chat_topics", "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
             "web_image_search", "web_search", "web_extract", "web_crawl", "web_map",
-            "web_inspect_image", "chat_inspect_image",
+            "web_inspect_image", "chat_inspect_image", "inspect_video",
             "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search", "chat_analytics",
             "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
             "web_research", "media_vault", "list_saved_media",
@@ -1740,6 +1746,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             display_out=out,
             raw_out=raw_out,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            read_only=side_effect_free,
             side_effects=effects,
         )
         self.ctx.ledger.record_outcome(outcome)

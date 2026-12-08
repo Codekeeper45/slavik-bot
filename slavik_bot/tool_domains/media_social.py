@@ -220,9 +220,11 @@ class MediaSocialMixin:
             target_id = int(raw_mid)
         elif raw_mid in ("replied", "reply", "parent", "реплай", "") and not (target_user or "").strip():
             # Check what the requester replied to!
+            from ..context_enrichment import real_reply_to_msg_id
             cur = await c.client.get_messages(c.chat_id, ids=c.msg_id) if c.client else None
-            if cur and getattr(cur, "reply_to", None) and cur.reply_to.reply_to_msg_id:
-                target_id = int(cur.reply_to.reply_to_msg_id)
+            _cur_rep = real_reply_to_msg_id(cur)
+            if _cur_rep:
+                target_id = _cur_rep
             else:
                 row_cur = await c.db.get_message_by_id(c.chat_id, c.msg_id)
                 if row_cur and row_cur.get("reply_to_msg_id"):

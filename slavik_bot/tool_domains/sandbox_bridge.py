@@ -1158,11 +1158,17 @@ class SandboxBridgeMixin:
                     scene=str(args.get("scene") or ""),
                     pace=str(args.get("pace") or ""),
                     accent=str(args.get("accent") or ""),
+                    speakers=args.get("speakers") if isinstance(args.get("speakers"), list) else None,
                 ),
             }
 
         if method == "send_sticker":
-            return {"result": await self._send_sticker_by_id(int(args.get("doc_id") or 0))}
+            return {"result": await self._send_sticker_by_id(
+                int(args.get("doc_id") or 0),
+                query=str(args.get("query") or ""),
+                emoji=str(args.get("emoji") or ""),
+                pack=str(args.get("pack") or ""),
+            )}
 
         if method == "send_sticker_file":
             if not c.chat.get("allow_stickers", 1):
@@ -1186,7 +1192,7 @@ class SandboxBridgeMixin:
                     log.debug("Auto-add repl sticker to pack skipped: %s", pe)
             if pack_doc is not None:
                 sent_id = await c.sender.send_file_safe(
-                    c.client, c.chat_id, pack_doc, reply_to=c.msg_id, action="typing",
+                    c.client, c.chat_id, pack_doc, reply_to=c.msg_id, action="typing", thread_id=c.thread_id,
                 )
             else:
                 bio = io.BytesIO(data)
@@ -1196,7 +1202,7 @@ class SandboxBridgeMixin:
                     DocumentAttributeFilename(file_name="sticker.webp"),
                 ]
                 sent_id = await c.sender.send_file_safe(
-                    c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs,
+                    c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs, thread_id=c.thread_id,
                 )
             await self._record_bot_media(sent_id, "sticker", f"Стикер из python_repl ({fp.name})")
             c.sent_media_in_turn = True
@@ -1210,7 +1216,10 @@ class SandboxBridgeMixin:
 
         if method == "delete_my_message":
             mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
-            return {"ok": True, "result": await self._do_delete_my_messages(mids, int(args.get("last_n") or 1), str(args.get("query") or ""))}
+            return {"ok": True, "result": await self._do_delete_my_messages(
+                mids, int(args.get("last_n") or 1), str(args.get("query") or ""),
+                move_to_topic=int(args.get("move_to_topic") or 0),
+            )}
 
         if method == "send_quote":
             txt = str(args.get("text") or "").strip()[:3800]
@@ -1394,9 +1403,18 @@ class SandboxBridgeMixin:
                     raise ValueError(f"quiz_correct_index должен быть от 0 до {len(raw_opts) - 1}")
                 correct = [ci]
             expl = str(args.get("explanation") or "").strip()[:200] or None
-            media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl)
-            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=c.msg_id))
+            media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl, solution_entities=([] if expl else None))
+            _rt_poll = int(c.thread_id) if (getattr(c, "thread_id", 0) and int(c.thread_id) > 0) else c.msg_id
+            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=_rt_poll))
             sent_id = sent_msg.id if sent_msg else None
+            if sent_msg is not None and getattr(c, "db", None) is not None and hasattr(c.db, "upsert_chat_poll"):
+                try:
+                    from ..context_enrichment import extract_poll_snapshot
+                    psnap = extract_poll_snapshot(sent_msg, int(c.chat_id), int(getattr(c, "thread_id", 0) or 0))
+                    if psnap:
+                        await c.db.upsert_chat_poll(**psnap)
+                except Exception:
+                    pass
             await self._record_bot_media(sent_id, "poll", f"Опрос: {q_txt} ({', '.join(raw_opts[:4])})", caption=q_txt)
             c.sent_media_in_turn = True
             return {"ok": True, "sent_msg_id": sent_id}
@@ -1557,7 +1575,7 @@ class SandboxBridgeMixin:
                 "username": suname,
                 "topic_id": self._msg_topic_id(m),
                 "text": (m.raw_text or "")[:3000],
-                "reply_to_msg_id": m.reply_to.reply_to_msg_id if m.reply_to else None,
+                "reply_to_msg_id": real_reply_to_msg_id(m),
                 "quote_text": (getattr(m.reply_to, "quote_text", None) or "") if m.reply_to else "",
                 "forwarded": bool(getattr(m, "fwd_from", None)),
                 "has_media": bool(m.media),

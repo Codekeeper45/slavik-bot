@@ -35,7 +35,19 @@ _MEDIA_LABELS = {
     "audio": "аудио",
     "document": "файл",
     "dice": "кубик",
+    "poll": "опрос",
+    "story": "сторис",
+    "MessageMediaPhoto": "фото",
+    "MessageMediaDocument": "файл",
+    "MessageMediaWebPage": "ссылка",
+    "MessageMediaGeo": "геометка",
+    "MessageMediaGeoLive": "геометка",
+    "MessageMediaVenue": "геометка",
+    "MessageMediaContact": "контакт",
+    "MessageMediaPoll": "опрос",
     "MessageMediaDice": "кубик",
+    "MessageMediaStory": "сторис",
+    "MessageMediaGame": "игра",
 }
 
 

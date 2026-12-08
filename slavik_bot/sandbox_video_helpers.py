@@ -187,6 +187,9 @@ class SandboxVideoHelpersMixin:
         sql: str = "",
         params: Optional[list[Any]] = None,
         limit: int = 6,
+        offset: int = 0,
+        exact_only: bool = False,
+        meaning: bool = False,
     ) -> dict[str, Any]:
         """Query the TosterScript fandom archive (@TosterScriptTwo, 162 videos, 57k speaker-labeled utterances)
         from python_repl. Returns exact video_id, start_sec, end_sec, link for direct download_media slicing."""
@@ -203,6 +206,37 @@ class SandboxVideoHelpersMixin:
             sql=str(sql or ""),
             params=list(params or []),
             limit=int(limit or 6),
+            offset=int(offset or 0),
+            exact_only=bool(exact_only),
+            meaning=bool(meaning),
+        )
+
+    def video_to_meme(
+        self,
+        message_id: int = 0,
+        output_format: str = "gif",
+        subtitle_text: Optional[str] = "auto",
+        top_text: str = "",
+        start_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        add_to_pack: bool = True,
+        emoji: str = "😂",
+        circle_mask: Optional[bool] = None,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Turn a chat video/circle into a subtitled GIF or WebM video sticker."""
+        return self._rpc_invoke(
+            "video_to_meme",
+            message_id=int(message_id or 0),
+            output_format=str(output_format or "gif"),
+            subtitle_text=subtitle_text,
+            top_text=str(top_text or ""),
+            start_sec=float(start_sec or 0.0),
+            duration_sec=float(duration_sec or 0.0),
+            add_to_pack=bool(add_to_pack),
+            emoji=str(emoji or "😂"),
+            circle_mask=circle_mask,
+            caption=str(caption or ""),
         )
 
     def send_video(

@@ -74,10 +74,12 @@ from .context_enrichment import (
     extract_webpage_preview,
     format_dice_desc,
     format_poll_media_desc,
+    has_real_reply,
     is_meaningful_edit,
+    real_reply_to_msg_id,
 )
 from .db import Database
-from .media_utils import download_best_visual
+from .media_utils import download_best_visual, unwrap_story_media
 from .diagnostics import DiagnosticsMonitor, compute_next_recurrence
 from .pricing import estimate_usage_cost, evaluate_turn_anomalies, normalize_tool_signature
 from .fish_voice import FishVoiceCatalog
@@ -687,7 +689,7 @@ class SlavikUserbot:
                       or getattr(r_sender, "title", "") or str(m.sender_id or 0))
                 batch_rows.append((
                     chat_id, int(m.id), int(m.sender_id or 0), rn, getattr(r_sender, "username", "") or "",
-                    (m.reply_to.reply_to_msg_id if m.reply_to else None),
+                    real_reply_to_msg_id(m),
                     self._format_forwarded_text(m, m.raw_text or ""), rt, rd,
                     1 if (self.me and m.sender_id == self.me.id) else 0,
                     m.date.timestamp() if m.date else time.time(), self._extract_thread_id(m),
@@ -1204,7 +1206,28 @@ class SlavikUserbot:
                 str(getattr(media, "emoticon", "") or "🎲"),
                 getattr(media, "value", None),
             )
-        return type(media).__name__, ""
+        mcls = type(media).__name__
+        if mcls == "MessageMediaStory":
+            sid_s = getattr(media, "id", None)
+            return "сторис", (f"сторис #{sid_s}" if sid_s else "сторис")
+        if mcls == "MessageMediaVenue":
+            vt = str(getattr(media, "title", "") or "").strip()[:100]
+            va = str(getattr(media, "address", "") or "").strip()[:120]
+            vdesc = f"{vt} ({va})" if (vt and va) else (vt or va or "место")
+            return "геометка", vdesc
+        if mcls in ("MessageMediaGeo", "MessageMediaGeoLive"):
+            g_obj = getattr(media, "geo", None)
+            lat, lon = getattr(g_obj, "lat", None), getattr(g_obj, "long", None)
+            return "геометка", (f"{float(lat):.5f}, {float(lon):.5f}" if lat is not None and lon is not None else "локация")
+        if mcls == "MessageMediaContact":
+            cfn = f"{getattr(media, 'first_name', '') or ''} {getattr(media, 'last_name', '') or ''}".strip()
+            cph = str(getattr(media, "phone_number", "") or "").strip()
+            cdesc = f"{cfn} ({cph})" if (cfn and cph) else (cfn or cph or "контакт")
+            return "контакт", cdesc[:160]
+        if mcls == "MessageMediaGame":
+            gm_t = str(getattr(getattr(media, "game", None), "title", "") or "").strip()[:120]
+            return "игра", gm_t or "Telegram-игра"
+        return mcls, ""
 
     @staticmethod
     def _extract_thread_id(msg) -> int:
@@ -1332,11 +1355,10 @@ class SlavikUserbot:
         await self.db.mark_owner_manual(chat_id, mid, ts=event.message.date.timestamp() if event.message.date else None)
         text = event.raw_text or ""
         mlabel, mdesc = self._media_label(event.message) if event.media else ("", "")
-        rt = event.message.reply_to
         await self.db.save_message(
             chat_id=chat_id, msg_id=mid, sender_id=int(self.settings.owner_id or 0),
             sender_name=self.OWNER_VIA_ACCOUNT_NAME, sender_username="",
-            reply_to_msg_id=getattr(rt, "reply_to_msg_id", None) if rt else None,
+            reply_to_msg_id=real_reply_to_msg_id(event.message),
             text=text, media_type=mlabel, media_desc=mdesc, is_bot=False,
             ts=event.message.date.timestamp() if event.message.date else None,
             max_keep=self.settings.max_stored_msgs_per_chat,
@@ -1399,7 +1421,9 @@ class SlavikUserbot:
     CONTEXT_RECON_TOOLS = frozenset({
         "chat_read_context", "chat_read_history", "chat_search", "chat_ant_search", "get_chat_digest",
         "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image", "inspect_video",
-        "web_search", "web_extract", "chat_analytics", "chat_sql", "chat_info", "toster_archive",
+        "web_search", "web_extract", "web_crawl", "web_map", "fetch_url", "web_digest_link",
+        "inspect_attachment", "live_quote", "find_chat_references",
+        "chat_analytics", "chat_sql", "chat_info", "toster_archive",
     })
     # Expressive / multimodal / creative actions that are valid autonomous interjections on their own.
     CONTEXT_EXPRESSIVE_TOOLS = frozenset({
@@ -1489,9 +1513,11 @@ class SlavikUserbot:
                 return "заявлен запуск игры/шоу/опроса без вызова chat_game/telegram_poll"
         read_tools = {
             "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
+            "chat_analytics", "count_mentions", "chat_info", "chat_inspect_image", "inspect_video",
             "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
-            "web_search", "web_image_search", "fetch_url", "web_research",
+            "web_search", "web_image_search", "web_extract", "web_crawl", "web_map", "fetch_url",
             "web_digest_link", "pinterest", "python_repl", "chat_sql", "live_quote", "inspect_attachment",
+            "toster_archive",
         }
         if not (ok_tools & read_tools):
             if re.search(
@@ -1753,6 +1779,8 @@ class SlavikUserbot:
     async def _describe_incoming_media(self, msg, chat: dict[str, Any]) -> tuple[str, str]:
         if not msg or not msg.media:
             return "", ""
+        if type(msg.media).__name__ == "MessageMediaStory" and self.client is not None:
+            msg = await unwrap_story_media(self.client, msg)
         label, cheap_desc = self._media_label(msg)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
@@ -1887,14 +1915,14 @@ class SlavikUserbot:
                             allow_nsfw=allow_nsfw,
                         )
                         return label, vd
-                    return label, ""
+                    return label, cheap_desc
                 if mime in ("image/jpeg", "image/png", "image/webp") and size <= MAX_IMAGE_BYTES:
                     raw = await self.client.download_media(msg, file=bytes)
                     if raw:
                         return "картинка-файл", await self.llm.vision_describe(
                             raw, mime_type=mime, model=vis_mdl, allow_nsfw=allow_nsfw
                         )
-                return label, ""
+                return label, cheap_desc
         except Exception as e:
             log.debug("Media describe error: %s", e)
         return label or type(msg.media).__name__, cheap_desc
@@ -2115,7 +2143,7 @@ class SlavikUserbot:
         allow_ctx_ai = bool(chat.get("allow_context_ai")) or (raw_mode == "context_ai")
 
         if allow_mentions:
-            if event.is_reply:
+            if has_real_reply(event):
                 try:
                     rep = await event.get_reply_message()
                     if rep and self.me and rep.sender_id == self.me.id:
@@ -2164,9 +2192,7 @@ class SlavikUserbot:
 
         from .clocktower.tg_bridge import classify_group_game_trigger
         _g_tid = self._extract_thread_id(event.message)
-        _is_rep_other_human = bool(event.is_reply) and not (
-            getattr(event.reply_to, "forum_topic", False) and not getattr(event.reply_to, "reply_to_top_id", None)
-        )
+        _is_rep_other_human = has_real_reply(event)
         g_trig, g_rsn = await classify_group_game_trigger(
             self.games, chat, cid, snd_id, low, thread_id=_g_tid, is_reply_to_other_human=_is_rep_other_human,
         )
@@ -2196,9 +2222,8 @@ class SlavikUserbot:
 
     async def _ctx_decision_reply_note(self, event, chat_id: int) -> str:
         """Who and what the new message replies to: Decision-1 must see that "Ты про что?" was asked of someone else."""
-        rt = getattr(getattr(event, "message", None), "reply_to", None)
-        rep_id = int(getattr(rt, "reply_to_msg_id", 0) or 0) if rt else 0
-        if not rep_id or getattr(rt, "forum_topic", False) and getattr(rt, "reply_to_top_id", None) is None:
+        rep_id = real_reply_to_msg_id(event) or 0
+        if not rep_id:
             return ""
         row: Optional[dict[str, Any]] = None
         try:
@@ -3034,11 +3059,7 @@ class SlavikUserbot:
 
         thread_id = self._extract_thread_id(event.message)
         # In Telegram Forum supergroups, forum_topic=True with reply_to_top_id=None means "message in topic", NOT reply!
-        rt_hdr = getattr(event, "reply_to", None)
-        if rt_hdr and getattr(rt_hdr, "forum_topic", False) and getattr(rt_hdr, "reply_to_top_id", None) is None:
-            reply_to_id = None
-        else:
-            reply_to_id = rt_hdr.reply_to_msg_id if rt_hdr else None
+        reply_to_id = real_reply_to_msg_id(event)
 
         if is_other_bot:
             if not chat.get("enabled") or is_dm:
@@ -3442,8 +3463,16 @@ class SlavikUserbot:
                         if isinstance(d_res, BaseException):
                             continue
                         m_type, m_desc = d_res
-                        ev_txt = self._format_forwarded_text(ev_a.message, ev_a.raw_text or "")
-                        ev_rt = (ev_a.reply_to.reply_to_msg_id if getattr(ev_a, "reply_to", None) else reply_to_id)
+                        if ev_a.id == event.id:
+                            ev_txt = stored_text
+                        elif getattr(ev_a.message, "fwd_from", None):
+                            ev_txt = await self.enrichment.format_forwarded_text_rich(self.client, ev_a.message, ev_a.raw_text or "")
+                        else:
+                            ev_txt = ev_a.raw_text or ""
+                        ev_rt = real_reply_to_msg_id(ev_a) if getattr(ev_a, "reply_to", None) else reply_to_id
+                        ev_ce = extract_custom_emojis_hint(ev_a.message)
+                        if m_desc and ev_ce and ev_ce not in m_desc:
+                            m_desc = f"{m_desc} {ev_ce}".strip()
                         if m_desc:
                             await self.db.save_message(
                                 chat_id=chat_id, msg_id=ev_a.id, sender_id=sender_id,
@@ -3471,7 +3500,7 @@ class SlavikUserbot:
                                     existing_desc=m_desc,
                                 )
                             )
-                if event.is_reply and reply_to_id:
+                if has_real_reply(event) and reply_to_id:
                     await self._ensure_reply_target_cached(event, chat_id, chat)
                 repeat_note = ""
                 if not is_unsolicited_trigger:
@@ -3541,7 +3570,7 @@ class SlavikUserbot:
         await self.db.save_message(
             chat_id=chat_id, msg_id=msg.id, sender_id=msg.sender_id or 0,
             sender_name=rn, sender_username=ru,
-            reply_to_msg_id=(msg.reply_to.reply_to_msg_id if msg.reply_to else None),
+            reply_to_msg_id=real_reply_to_msg_id(msg),
             text=txt, media_type=rt, media_desc=rd,
             is_bot=bool(self.me and msg.sender_id == self.me.id),
             ts=msg.date.timestamp() if msg.date else None,
@@ -3582,7 +3611,7 @@ class SlavikUserbot:
             return
         await self._cache_single_message(rep, chat_id, chat, describe_media=True)
         # 2nd hop for 3-person debate threads: cache parent of the replied message too (cheap label only)
-        parent_id = rep.reply_to.reply_to_msg_id if rep.reply_to else None
+        parent_id = real_reply_to_msg_id(rep)
         if parent_id and not await self.db.get_message_by_id(chat_id, int(parent_id)):
             try:
                 gp = await self.client.get_messages(chat_id, ids=int(parent_id))
@@ -4950,7 +4979,7 @@ class SlavikUserbot:
         # An unasked turn may run any read-only recon tool and then decide to stay quiet:
         # read-only recon must never turn `[SILENT]` into a forced third-person report posted to the group.
         _all_ok_read_only = (
-            all(ToolExecutor.is_read_only_call(o.tool) for o in tctx.ledger.outcomes if o.ok)
+            all(bool(getattr(o, "read_only", False)) for o in tctx.ledger.outcomes if o.ok)
             if tctx.ledger.outcomes
             else (ok_tool_names <= self.CONTEXT_RECON_TOOLS)
         )
@@ -5042,7 +5071,11 @@ class SlavikUserbot:
                     if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
                         for fr_mid, fr_em in fix_reacts[:2]:
                             try:
-                                await executor.execute("react_to_message", {"msg_id": fr_mid, "emoji": fr_em})
+                                _is_rm = fr_em == "__remove__"
+                                await executor.execute(
+                                    "react_to_message",
+                                    {"message_id": fr_mid, "emoji": ("" if _is_rm else fr_em), "remove": _is_rm},
+                                )
                                 sent_inline_reaction = True
                             except Exception:
                                 pass

@@ -15,15 +15,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж видео/аудио (`ffmpeg`, `read_skill('video_studio')`), OCR, код. "
-                "Docker (1024МБ, 2 CPU, /workspace 250МБ, сеть=none; без `glob('/**')`). "
-                "Отправка: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`. "
-                "SDK: `download_media`, `extract_frames`, `inspect_video`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `help_api`."
+                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код. "
+                "Docker (1ГБ, 2CPU, /workspace 250МБ, без сети и `glob('/**')`). "
+                "Отправка: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
+                "SDK: `download_media`, `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `help_api`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Python-код (объединяй шаги; тяжёлые данные кэшируй в /workspace)."},
+                    "code": {"type": "string", "description": "Python-код (объединяй шаги; кэшируй в /workspace)."},
                 },
                 "required": ["code"],
             },
@@ -965,11 +965,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "sql": {"type": "string", "description": "Только read-only SELECT / WITH SELECT по таблице `chat_messages`."},
+                    "sql": {"type": "string", "description": "Read-only SELECT/WITH по `chat_messages`."},
                     "period": {"type": "string", "description": "today|yesterday|last_24h|last_3d|last_7d|last_30d"},
                     "date_from": {"type": "string", "description": "YYYY-MM-DD[ HH:MM]"},
                     "date_to": {"type": "string"},
-                    "params": {"type": "array", "items": {"type": "string"}, "description": "Опциональные позиционные параметры `?`."},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "Позиционные `?`."},
                     "limit": {"type": "integer", "default": 100},
                 },
                 "required": ["sql"],
@@ -980,7 +980,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "live_quote",
-            "description": "КОГДА: курсы валют (USD/KZT, USD/RUB), крипты (BTC/USD, TON/USD), история (history_days=7), погода (weather_city) или время в IANA-таймзоне (~180мс).",
+            "description": "КОГДА: курсы (USD/KZT, USD/RUB), крипта (BTC/USD, TON/USD), history_days=7, погода (weather_city) или время (timezone).",
             "parameters": {
                 "type": "object",
                 "properties": {

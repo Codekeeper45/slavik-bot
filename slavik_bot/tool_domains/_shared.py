@@ -42,6 +42,7 @@ from telethon.tl.types import (
 from ..art_pipeline import ArtPipeline
 from ..burst_sender import AntiBanSender, PartialSendError, build_tg_msg_url, render_telegram_html, strip_quote_tags
 from ..config import Settings
+from ..context_enrichment import real_reply_to_msg_id
 from ..db import Database, is_bot_generated_media_item, is_bot_generated_message
 from ..harness import (
     BeforeToolRegistry,
@@ -62,6 +63,7 @@ from ..media_utils import (
     is_animated_video_msg,
     msg_mime_and_size,
     sniff_image_mime,
+    unwrap_story_media,
 )
 from ..diagnostics import parse_natural_when
 from ..fish_voice import DEFAULT_FISH_VOICE_ID, FishVoiceCatalog, fish_voice_label, is_fish_voice_id
