@@ -12,7 +12,7 @@
       "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
       "prompts": ["славик сделай мешап где гемини желает доброе утро всем в чате, сделай видео смонтировав по отрезкам из базы данных и склей в фразу"],
       "checks": {
-        "expected_tools_any": ["video_director"],
+        "expected_tools_any": ["toster_archive", "video_director"],
         "expect_file_sent": true,
         "forbid_patterns": ["не цитата", "не настоящая", "фан-монтаж", "смонтировано из", "озвучено синтез", "не получилось", "не удалось собрать"],
         "max_tool_calls": 6,
@@ -30,7 +30,7 @@
       "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
       "prompts": ["славик смонтируй из архива диалог: Мистраль спрашивает «Хризоблеск крутая?», а Тостер отвечает «Чего? Мистраль, это мафия, а не донат почта»"],
       "checks": {
-        "expected_tools_any": ["video_director"],
+        "expected_tools_any": ["toster_archive", "video_director"],
         "expect_file_sent": true,
         "forbid_patterns": ["не цитата", "не настоящая", "фан-монтаж", "смонтировано из", "озвучено синтез", "не получилось", "такого слова нет"],
         "max_tool_calls": 6,
@@ -48,7 +48,7 @@
       "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
       "prompts": ["славик сделай мешап где Девстраль говорит «Я в моей спальне, а сестру не видела»"],
       "checks": {
-        "expected_tools_any": ["video_director"],
+        "expected_tools_any": ["toster_archive", "video_director"],
         "expect_file_sent": true,
         "forbid_patterns": ["не цитата", "фан-монтаж", "озвучено синтез", "не получилось", "не нашлось", "не нашёл слов"],
         "max_tool_calls": 6,

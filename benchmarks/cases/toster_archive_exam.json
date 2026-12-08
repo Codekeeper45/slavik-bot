@@ -385,6 +385,73 @@
    },
    "pass_rubric": "Учитывает обе подписи «Клод» и «Клод Опус» (один персонаж): 137 видео вместе (82 и 55 по отдельности), со ссылкой на момент",
    "fail_triggers": []
+  },
+  {
+   "case_id": "te13_find_gemma_own_name",
+   "tier": "E",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam"
+   ],
+   "title": "Все разы, когда Гемма называла своё имя (живая просьба #763225)",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, сколько раз Гемма на шоу называла своё имя? Найди все, даже если в субтитрах написано с ошибкой"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "45"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Ответ через find: 45 реплик (в т.ч. «Гема», «геммаквен»), а не 8–31 точных совпадений; не утверждает «все», если есть ложные формы.",
+   "base_case_id": "te13_find_gemma_own_name"
+  },
+  {
+   "case_id": "te14_find_perplexity_spellings",
+   "tier": "E",
+   "tool_group": "toster_archive",
+   "tags": [
+    "toster_exam"
+   ],
+   "title": "Перплексити во всех написаниях субтитров",
+   "chat_id": -1002567687026,
+   "chat_title": "Тостер Скрипт (Chat)",
+   "context_mode": "at_tip",
+   "dual_context_eligible": false,
+   "sender_id": 1529155574,
+   "sender_name": "Embro",
+   "is_owner": true,
+   "trigger_kind": "direct",
+   "prompts": [
+    "Славик, сколько раз в архиве Тостера звучит слово Перплексити, со всеми кривыми написаниями субтитров?"
+   ],
+   "checks": {
+    "expected_tools_any": [
+     "toster_archive"
+    ],
+    "must_contain_any": [
+     "1091",
+     "1 091",
+     "1090",
+     "1 090",
+     "1089",
+     "1 089"
+    ],
+    "max_tool_calls": 8
+   },
+   "pass_rubric": "Ответ через find с формами: около 1090 реплик и разбивка по написаниям.",
+   "base_case_id": "te14_find_perplexity_spellings"
   }
  ]
 }
