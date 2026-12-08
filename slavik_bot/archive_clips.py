@@ -32,6 +32,8 @@ import wave
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
+import numpy as np
+
 log = logging.getLogger("slavik.archive_clips")
 
 STREAM_TTL = 3 * 3600.0
@@ -228,12 +230,42 @@ def _trim_cache(cache: Path) -> None:
 
 LOCATE_BEFORE = 1.0      # s of audio before the caption start sent to the word-timestamp STT
 LOCATE_LEN = 2.4
+TAIL_EXTEND = True     # energy-based end extension after the STT end (08.12)
 
 
 # A locator: (word-timestamp STT call, trim into its start, trim into its end). Measured 08.12 on 30 words by ear
 # (exact / with a piece of a neighbour / miss): Fish free trimmed 40 ms 19/0/5 (+4 not found), Scribe trimmed
 # 20 ms 18/0/9; forced alignment on the laptop 17/6/6, caption times 9/12/7. Both STTs mark words a bit wide.
 Locator = tuple[Callable[[bytes], Awaitable[list[dict[str, Any]]]], float, float]
+
+
+def _tail_extend(window: bytes, end_rel: float, next_start_rel: Optional[float], max_ext: float = 0.06) -> float:
+    """Unstressed Russian endings are quiet and word-timestamp STTs end words early («свадьб-»): move the end
+    forward while the sound stays clearly above the window's noise floor, never into the next word."""
+    if not window:
+        return end_rel
+    try:
+        with wave.open(io.BytesIO(window), "rb") as w:
+            sr = w.getframerate()
+            x = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+    except Exception:  # noqa: BLE001
+        return end_rel
+    hop = max(1, int(sr * 0.01))
+    n = len(x) // hop
+    if n < 10:
+        return end_rel
+    db = 20 * np.log10(np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1)) + 1e-6)
+    floor = float(np.percentile(db, 15))
+    limit = end_rel + max_ext
+    if next_start_rel is not None:
+        limit = min(limit, next_start_rel - 0.01)
+    t = end_rel
+    while t + 0.01 <= limit:
+        k = int(t / 0.01)
+        if k >= n or db[k] < floor + 9.0:
+            break
+        t += 0.01
+    return max(end_rel, t)
 
 
 async def _locate(word: str, cd: dict[str, Any], locators: Any,
@@ -266,7 +298,9 @@ async def _locate(word: str, cd: dict[str, Any], locators: Any,
         w = min(hits, key=lambda x: abs(float(x["start"]) - near))
         w_s, w_e = float(w["start"]), float(w["end"])
         k = min(1.0, 0.15 * (w_e - w_s) / max(1e-3, trim_s, trim_e))   # «я», «в»: 2x40 ms ate half the word (08.12)
-        s0, e0 = a + w_s + trim_s * k, a + w_e - trim_e * k
+        later = [float(x["start"]) for x in words if float(x.get("start") or 0) > w_s + 0.02]
+        e_rel = _tail_extend(wav, w_e - trim_e * k, min(later) if later else None) if TAIL_EXTEND else w_e - trim_e * k
+        s0, e0 = a + w_s + trim_s * k, a + e_rel
         if 0.05 <= e0 - s0 <= 2.5:
             return (s0, e0), a, wav
     return None, a, wav

@@ -227,6 +227,10 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 # Compensate segment video duration by crossfade overlap so A/V stays 100% locked across all clips
                 xf_trim = xf_sec if (xf_sec >= 0.008 and idx < n_total - 1) else 0.0
                 v_pad = max(0.0, gap - xf_trim)
+                if idx == n_total - 1:
+                    # the last picture outlasts the sound: the final mux is -shortest, and a video a crossfade and
+                    # a few frames shorter cut the last word off (08.12, «…у нас будет свадь» with fade_out=0)
+                    v_pad = gap + 0.25
                 total_seg_a = spoken_dur + gap
                 total_seg_v = max(0.14, spoken_dur + v_pad)
 
