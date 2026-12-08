@@ -463,9 +463,9 @@ async def collect_providers_health(
     openrouter_ok = bool(getattr(settings, "openrouter_api_key", ""))
     fish_ok = bool(getattr(getattr(bot, "fish", None), "available", False) or getattr(settings, "fish_audio_api_key", ""))
     vid_model = (
-        await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha"))
+        await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free"))
         if (db is not None and hasattr(db, "get_setting"))
-        else getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha")
+        else getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free")
     )
 
     google_stt = _collect_google_stt_health(llm, settings)

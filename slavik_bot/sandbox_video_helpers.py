@@ -99,7 +99,7 @@ class SandboxVideoHelpersMixin:
         message_id: int = 0,
         media_id: int = 0,
     ) -> str:
-        """Watch a video in motion + hear its speech via native stealth/tinsel-alpha + parallel STT.
+        """Watch a video in motion + hear its speech via native Meta Muse Ember + parallel STT.
         `target` can be a /workspace file path, public URL, or chat #msg_id."""
         fp_s = ""
         u_s = str(url or "").strip()

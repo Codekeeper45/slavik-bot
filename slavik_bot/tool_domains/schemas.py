@@ -496,7 +496,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_video",
-            "description": "КОГДА: посмотреть видео/кружок/GIF/ссылку (YouTube/TikTok/X/IG) в динамике + услышать речь (stealth/tinsel-alpha + STT) из чата, сейфа, URL или `/workspace`.",
+            "description": "КОГДА: посмотреть видео/кружок/GIF/ссылку (YouTube/TikTok/X/IG) в динамике + услышать речь (Muse Ember + STT) из чата, сейфа, URL или `/workspace`.",
             "parameters": {
                 "type": "object",
                 "properties": {

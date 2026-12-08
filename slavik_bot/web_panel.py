@@ -386,7 +386,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             },
             "video_vision": {
                 "openrouter_configured": bool(getattr(settings, "openrouter_api_key", "")),
-                "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/stealth/tinsel-alpha")),
+                "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free")),
                 "video_director_model": await db.get_setting("video_director_model", getattr(settings, "default_video_director_model", "gpt-6.2-sol")),
             },
             "kimo_mcp": {
@@ -752,9 +752,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         return {"ok": True, **res}
 
     @app.post("/api/stickers/sync-vision", dependencies=[Depends(require_auth)])
-    async def sync_stickers_vision():
-        res = await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
-        return {"ok": True, **res}
+    async def sync_stickers_vision(sync: int = 0):
+        if sync:
+            res = await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
+            return {"ok": True, **res}
+        bot._spawn_bg(bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0))
+        return {"ok": True, "started": True, "message": "Фоновая индексация всех паков и GIF (Vision + OCR + векторы) запущена"}
 
     @app.patch("/api/stickers/{doc_id}", dependencies=[Depends(require_auth)])
     async def patch_sticker(doc_id: int, req: StickerUpdateReq):

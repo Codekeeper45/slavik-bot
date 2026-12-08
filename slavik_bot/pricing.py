@@ -41,7 +41,12 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-3-pro-image-preview": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
     "gemini-2.5-flash-image": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
     "gpt-image-1": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
-    # OpenRouter native video understanding (stealth/tinsel-alpha — currently $0/$0)
+    # OpenRouter native multimodal video+audio+OCR understanding (Meta Muse Ember 1.1)
+    "openrouter/meta/muse-ember-1.1:free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
+    "meta/muse-ember-1.1:free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
+    "openrouter/meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
+    "meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
+    # Legacy OpenRouter stealth video model (retired 404, kept for historical trace billing)
     "openrouter/stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     # Fallback default

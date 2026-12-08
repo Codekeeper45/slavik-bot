@@ -182,11 +182,11 @@ def test_sync_all_account_stickers_and_gifs_full_pack_and_vision_batch(tmp_path)
             vision_calls = []
 
             class _FakeLLM:
-                async def vision_describe(self, img_bytes, mime_type="", prompt="", model=""):
+                async def vision_describe(self, img_bytes, mime_type="", prompt="", model="", **kw):
                     vision_calls.append(len(img_bytes))
                     # Return JSON entries for all 1..16 slots
                     return json.dumps({
-                        str(i): {"desc": f"стикер кот #{i} с ухмылкой", "tags": "кот ухмылка крутой"}
+                        str(i): {"desc": f"стикер кот #{i} с ухмылкой", "tags": "кот ухмылка крутой", "ocr": f"ТЕКСТ {i}"}
                         for i in range(1, 17)
                     }, ensure_ascii=False)
 
@@ -331,3 +331,85 @@ def test_dynamic_context_and_style_coach_include_packs_gifs_and_pacing():
         media_turns_ago=1,
     )
     assert "давно не было стикера/гифки" not in sc_recent
+
+
+def test_muse_ember_video_describe_fused_audio_and_429_paid_fallback():
+    from slavik_bot.llm import LLMClient
+
+    seen_payloads = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _FakeHTTP:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            seen_payloads.append(json)
+            if json["model"] == "meta/muse-ember-1.1:free":
+                return _FakeResp(429, {"error": {"code": 429, "message": "free-models-per-day"}})
+            return _FakeResp(200, {
+                "choices": [{"message": {"content": "Мужской голос, на табличке Гемма."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1800, "completion_tokens": 40},
+            })
+
+    st = Settings(openrouter_api_key="or-key", default_video_model="openrouter/meta/muse-ember-1.1:free")
+    client = LLMClient.__new__(LLMClient)
+    client.settings = st
+    client._http = _FakeHTTP()
+    client._openrouter_headers = lambda: {"Authorization": "Bearer or-key"}
+    client._dispatch_usage = lambda **kw: None
+
+    async def fake_prep(video_bytes, **kw):
+        return (b"0" * 1024, "video/mp4", {"duration": 6.0, "width": 1280, "height": 720, "vcodec": "h264", "has_audio": False})
+
+    client._prepare_video_for_tinsel = fake_prep
+
+    out = asyncio.run(client.video_describe(b"x" * 1024, include_audio=False))
+    assert out["ok"] is True
+    assert out["engine"] == "openrouter/meta/muse-ember"
+    assert [p["model"] for p in seen_payloads] == ["meta/muse-ember-1.1:free", "meta/muse-ember"]
+    assert all(p.get("reasoning") == {"effort": "low"} for p in seen_payloads)
+    assert all(p.get("max_tokens") == 8192 for p in seen_payloads)
+
+
+def test_muse_ember_chat_complete_maps_none_effort_to_minimal():
+    from slavik_bot.llm import LLMClient
+
+    seen = []
+
+    class _FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}], "usage": {}}
+
+    class _FakeHTTP:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            seen.append(json)
+            return _FakeResp()
+
+        async def aclose(self):
+            return None
+
+    st = Settings(openrouter_api_key="or-key")
+    client = LLMClient(st)
+    client._http = _FakeHTTP()
+    res = asyncio.run(
+        client.chat_complete(
+            [{"role": "user", "content": "OCR test"}],
+            model="openrouter/meta/muse-ember-1.1:free",
+            reasoning_effort="none",
+            allow_fallback=False,
+        )
+    )
+    asyncio.run(client.close())
+    assert res["content"] == "OK"
+    assert seen[0]["reasoning"] == {"effort": "minimal"}
+    assert "reasoning_effort" not in seen[0]
+

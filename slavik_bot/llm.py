@@ -953,7 +953,7 @@ class LLMClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
-            if session_key and not mdl_spec.startswith("opencode-go/"):
+            if session_key and not mdl_spec.startswith(("opencode-go/", "openrouter/")):
                 # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
                 _sk_id = _cliproxy_session_id(session_key)
                 payload["prompt_cache_key"] = _sk_id
@@ -962,7 +962,10 @@ class LLMClient:
                 payload["tools"] = tools
                 payload["tool_choice"] = tool_choice
             eff_norm = (reasoning_effort or "").strip().lower()
-            if eff_norm in ("off", "none"):
+            if "muse-ember" in mdl_spec.lower():
+                # Meta Muse Ember mandates reasoning (effort='none' returns HTTP 400); 'minimal' is fastest (~3.5-4.8s)!
+                payload["reasoning"] = {"effort": ("minimal" if eff_norm in ("", "off", "none") else eff_norm)}
+            elif eff_norm in ("off", "none"):
                 # OpenCode Go models (deepseek-v4.1-flash, glm-5.3-flash, mimo-v2.6-flash) default to thinking ON
                 # unless "reasoning_effort": "none" is explicitly passed; 400 retry below strips it if unsupported.
                 payload["reasoning_effort"] = "none"
@@ -1198,6 +1201,8 @@ class LLMClient:
             }
         ]
         cands: list[str] = [mdl]
+        if "muse-ember" in str(mdl or "").lower() and str(mdl or "").endswith(":free"):
+            cands.append("openrouter/meta/muse-ember")
         if allow_fallback:
             for fm in [
                 *(fallback_models or ()),
@@ -1457,12 +1462,47 @@ class LLMClient:
         if not video_bytes or len(video_bytes) < 256:
             return {"ok": False, "error": "Пустой видеофайл", "visual": "", "audio_transcript": "", "engine": "none", "meta": {}}
 
-        spec = str(model or self.settings.default_video_model or "openrouter/stealth/tinsel-alpha").strip()
+        spec = str(model or self.settings.default_video_model or "openrouter/meta/muse-ember-1.1:free").strip()
         max_bytes = max(2 * 1024 * 1024, int(float(max_mb or 12.0) * 1024 * 1024))
         prep_bytes, prep_mime, info = await self._prepare_video_for_tinsel(
             video_bytes, mime_type=mime_type, start_sec=start_sec, end_sec=end_sec, max_bytes=max_bytes
         )
         has_audio = bool(info.get("has_audio", True))
+
+        async def _extract_compact_wav_b64() -> str:
+            """Extract compact 16kHz mono WAV (<=60s, <=2.2MB) for fused video_url + input_audio on Meta Muse Ember."""
+            if not include_audio or not has_audio:
+                return ""
+            try:
+                with tempfile.TemporaryDirectory(prefix="slavik_vaud_") as td:
+                    inp = Path(td) / "in.bin"
+                    out_wav = Path(td) / "a.wav"
+                    inp.write_bytes(video_bytes)
+                    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+                    if float(start_sec or 0.0) > 0.05:
+                        cmd += ["-ss", f"{float(start_sec):.3f}"]
+                    cmd += ["-i", str(inp)]
+                    if float(end_sec or 0.0) > float(start_sec or 0.0) + 0.05:
+                        cmd += ["-t", f"{min(60.0, float(end_sec) - float(start_sec)):.3f}"]
+                    else:
+                        cmd += ["-t", "60.0"]
+                    cmd += ["-vn", "-ac", "1", "-ar", "16000", str(out_wav)]
+                    p = await asyncio.create_subprocess_exec(
+                        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                    )
+                    try:
+                        await asyncio.wait_for(p.wait(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                        return ""
+                    if out_wav.is_file() and 400 <= out_wav.stat().st_size <= 2_300_000:
+                        return base64.b64encode(out_wav.read_bytes()).decode("ascii")
+            except Exception:
+                return ""
+            return ""
 
         async def _run_audio_stt() -> str:
             if not include_audio or not has_audio:
@@ -1513,12 +1553,20 @@ class LLMClient:
                 return ""
 
         async def _run_openrouter_video() -> tuple[str, str, str]:
-            """Returns (text, engine_label, err_reason)."""
+            """Returns (text, engine_label, err_reason). Supports fused video_url + input_audio on Meta Muse Ember
+            with automatic `:free` -> paid `meta/muse-ember` fallback on 429/404."""
             if not self.settings.openrouter_api_key:
                 return "", "", "OPENROUTER_API_KEY не задан"
             if not prep_bytes:
                 return "", "", "не удалось подготовить MP4 поток для видео-модели"
-            mdl_id = spec.split("/", 1)[1] if spec.startswith("openrouter/") else spec
+            primary_id = spec.split("/", 1)[1] if spec.startswith("openrouter/") else spec
+            cand_ids: list[str] = [primary_id]
+            if primary_id == "meta/muse-ember-1.1:free":
+                cand_ids.append("meta/muse-ember")
+            elif primary_id == "stealth/tinsel-alpha":
+                # Auto-heal retired 404 stealth/tinsel-alpha to its public successor Meta Muse Ember
+                cand_ids.extend(["meta/muse-ember-1.1:free", "meta/muse-ember"])
+
             eff_prompt = prompt
             if allow_nsfw:
                 eff_prompt = (
@@ -1526,86 +1574,101 @@ class LLMClient:
                     + prompt
                 )
             b64 = base64.b64encode(prep_bytes).decode("ascii")
-            payload: dict[str, Any] = {
-                "model": mdl_id,
-                "max_tokens": 64000,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": eff_prompt},
-                            {"type": "video_url", "video_url": {"url": f"data:{prep_mime};base64,{b64}"}},
-                        ],
-                    }
-                ],
-            }
+            wav_b64 = (
+                await _extract_compact_wav_b64()
+                if any("muse-ember" in cid.lower() for cid in cand_ids)
+                else ""
+            )
             url = f"{self.settings.openrouter_base_url}/chat/completions"
             headers = self._openrouter_headers()
             req_timeout = max(15.0, min(120.0, float(video_timeout_sec or 55.0)))
             last_err = ""
-            for attempt in range(2):
-                t_req = time.monotonic()
-                try:
-                    resp = await self._http.post(url, headers=headers, json=payload, timeout=req_timeout)
-                except Exception as e:
+
+            for mdl_id in cand_ids:
+                is_muse = "muse-ember" in mdl_id.lower()
+                content_parts: list[dict[str, Any]] = [
+                    {"type": "text", "text": eff_prompt},
+                    {"type": "video_url", "video_url": {"url": f"data:{prep_mime};base64,{b64}"}},
+                ]
+                if is_muse and wav_b64:
+                    content_parts.append({"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}})
+                payload: dict[str, Any] = {
+                    "model": mdl_id,
+                    "max_tokens": (8192 if is_muse else 64000),
+                    "messages": [{"role": "user", "content": content_parts}],
+                }
+                if is_muse:
+                    payload["reasoning"] = {"effort": "low"}
+
+                for attempt in range(2):
+                    t_req = time.monotonic()
+                    try:
+                        resp = await self._http.post(url, headers=headers, json=payload, timeout=req_timeout)
+                    except Exception as e:
+                        lat_ms = int((time.monotonic() - t_req) * 1000)
+                        last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
+                        is_timeout = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
+                        # Never retry a full timeout: fall straight through to fast 8-frame contact-sheet + STT fallback (#4794)
+                        if attempt == 0 and not is_timeout and lat_ms < 12000:
+                            await asyncio.sleep(2.0)
+                            continue
+                        self._dispatch_usage(
+                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            latency_ms=lat_ms, ok=False, error=last_err,
+                        )
+                        if is_timeout:
+                            return "", "", last_err
+                        break
                     lat_ms = int((time.monotonic() - t_req) * 1000)
-                    last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
-                    is_timeout = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
-                    # Never retry a full timeout: fall straight through to fast 8-frame contact-sheet + STT fallback (#4794)
-                    if attempt == 0 and not is_timeout and lat_ms < 12000:
-                        await asyncio.sleep(2.0)
+                    if resp.status_code != 200:
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                        self._dispatch_usage(
+                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            latency_ms=lat_ms, ok=False, error=last_err,
+                        )
+                        if resp.status_code in (404, 429) and len(cand_ids) > 1:
+                            break  # Immediately move to fallback model (e.g. :free -> paid meta/muse-ember)
+                        if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
+                            await asyncio.sleep(2.5)
+                            continue
+                        break
+                    try:
+                        data = resp.json()
+                    except Exception as e:
+                        last_err = f"bad json: {e}"
                         continue
+                    # OpenRouter sometimes returns HTTP 200 with embedded {"error": {...}}
+                    top_err = data.get("error")
+                    if isinstance(top_err, dict) and top_err:
+                        last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
+                        self._dispatch_usage(
+                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            latency_ms=lat_ms, ok=False, error=last_err,
+                        )
+                        if str(top_err.get("code")) in ("404", "429") and len(cand_ids) > 1:
+                            break
+                        if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
+                            await asyncio.sleep(2.0)
+                            continue
+                        break
+                    usage = data.get("usage") or {}
+                    ch = (data.get("choices") or [{}])[0]
+                    msg_obj = ch.get("message") or {}
+                    txt = (msg_obj.get("content") or "").strip()
                     self._dispatch_usage(
-                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
-                        latency_ms=lat_ms, ok=False, error=last_err,
+                        subsystem="video_vision",
+                        model=f"openrouter/{mdl_id}",
+                        input_tokens=int(usage.get("prompt_tokens") or 0),
+                        output_tokens=int(usage.get("completion_tokens") or 0),
+                        latency_ms=lat_ms,
+                        ok=bool(txt),
+                        error=("" if txt else f"empty content finish={ch.get('finish_reason')}"),
                     )
-                    return "", "", last_err
-                lat_ms = int((time.monotonic() - t_req) * 1000)
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
-                    self._dispatch_usage(
-                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
-                        latency_ms=lat_ms, ok=False, error=last_err,
-                    )
-                    if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
-                        await asyncio.sleep(2.5)
-                        continue
-                    return "", "", last_err
-                try:
-                    data = resp.json()
-                except Exception as e:
-                    last_err = f"bad json: {e}"
-                    continue
-                # OpenRouter sometimes returns HTTP 200 with embedded {"error": {...}}
-                top_err = data.get("error")
-                if isinstance(top_err, dict) and top_err:
-                    last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
-                    self._dispatch_usage(
-                        subsystem="video_vision", model=f"openrouter/{mdl_id}",
-                        latency_ms=lat_ms, ok=False, error=last_err,
-                    )
-                    if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
-                        await asyncio.sleep(2.0)
-                        continue
-                    return "", "", last_err
-                usage = data.get("usage") or {}
-                ch = (data.get("choices") or [{}])[0]
-                msg_obj = ch.get("message") or {}
-                txt = (msg_obj.get("content") or "").strip()
-                self._dispatch_usage(
-                    subsystem="video_vision",
-                    model=f"openrouter/{mdl_id}",
-                    input_tokens=int(usage.get("prompt_tokens") or 0),
-                    output_tokens=int(usage.get("completion_tokens") or 0),
-                    latency_ms=lat_ms,
-                    ok=bool(txt),
-                    error=("" if txt else f"empty content finish={ch.get('finish_reason')}"),
-                )
-                if txt and not is_policy_refusal(txt, is_error=False):
-                    return txt, f"openrouter/{mdl_id}", ""
-                last_err = f"empty/refused (finish={ch.get('finish_reason')})"
-                if attempt == 0:
-                    await asyncio.sleep(1.5)
+                    if txt and not is_policy_refusal(txt, is_error=False):
+                        return txt, f"openrouter/{mdl_id}", ""
+                    last_err = f"empty/refused (finish={ch.get('finish_reason')})"
+                    if attempt == 0:
+                        await asyncio.sleep(1.5)
             return "", "", last_err
 
         (visual_txt, engine_lbl, or_err), audio_txt = await asyncio.gather(
