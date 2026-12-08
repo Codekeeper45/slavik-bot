@@ -272,7 +272,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Веб/соцсети/файлы: `web_search(platform="x"|"instagram"|...)`, `web_image_search(source="x"|"instagram")`, `fetch_url`/`web_extract` (читают и посты X/Instagram/TikTok с фото), `web_digest_link`, `inspect_attachment`.
    - Арт/видео: `generate_art`, `generate_sticker_set(custom_pack_title="")`, `sticker_pack`, `video_to_meme`.
    - **Голос/песни:** `voice_settings(action="search")` → `send_voice(voice_id=...)`. Песня — точный куплет `[singing] ...`. Не дублируй «ГС улетело».
-   - **Опросы/игры:** `telegram_poll`; игры (`clocktower/danetki/spy/quiz/crop_guess/custom_show`) → `chat_game`.
+   - **Опросы/игры:** `telegram_poll`; кубик/слоты (`🎲🎯🏀⚽🎳🎰`) → `chat_game(action="dice")`; игры → `chat_game`.
    - **Монтаж/видео:** простая фраза/диалог персонажа Тостера → `toster_archive(action="mashup")` (~1 мин, с авто-QA); эдиты под музыку, песни, Kimo, дубляж, правки → **`video_director`**.
    - Код/файлы → `python_repl` (`chat_sql`, `live_quote`; `show()` не шлёт; `res#N` → `get_tool_result`). Прочее: `reminders`, `forget_me`, `check_my_quota`, `manage_self_settings`.
 

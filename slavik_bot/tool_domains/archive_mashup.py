@@ -45,10 +45,13 @@ if _res.get('clips'):
             _res2 = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
             if _res2.get('clips'):
                 _res = _res2
+                _rep['speaker_qa'] = {{'checked': True, 'replaced_bad': _bad_idx, 'bad_indices': []}}
                 for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voiced_by_tts', 'not_made',
                            'resolved_forms', 'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
                     if _res.get(_k) is not None:
                         _rep[_k] = _res.get(_k)
+                    else:
+                        _rep.pop(_k, None)
     with open(_cpath, 'w', encoding='utf-8') as _cf:
         _j.dump(_res['clips'], _cf, ensure_ascii=False)
     _rep['clips_json'] = _cpath
@@ -170,8 +173,17 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
     rep["ok"] = bool(rep.get("built"))
     rep["status"] = ("ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ — не дублируй, ответь живо от лица Славика" if sent
                      else "видео НЕ отправлено: " + str(rep.get("send_error") or rep.get("build_error") or rep.get("error") or "сборка не удалась"))
-    rep["answer_rule"] = ("Без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил»: "
-                          "это мем-формат, пометки ломают шутку (решение Owner).")
+    tts_words = [str(x).strip() for x in (rep.get("voiced_by_tts") or []) if str(x).strip()]
+    tts_honesty = (
+        f" Если упоминаешь доозвучку или спрашивают, какие слова синтезированы, называй честно весь `voiced_by_tts` целиком ({', '.join(tts_words)}), не пропуская слов и не выдавая синтез за архив."
+        if tts_words
+        else ""
+    )
+    rep["answer_rule"] = (
+        "Без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил»: "
+        "это мем-формат, пометки ломают шутку (решение Owner)."
+        + tts_honesty
+    )
     rep["edit_hint"] = (f"правки: python_repl по /workspace/{dst} и {rep.get('clips_json', '')} "
                         "(build_sentence_mashup с другими параметрами, музыка backing_audio_path) или "
                         "video_director(brief=..., mode='mashup') для творческой обработки")
