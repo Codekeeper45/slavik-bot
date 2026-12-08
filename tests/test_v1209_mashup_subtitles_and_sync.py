@@ -259,13 +259,13 @@ def test_verify_mashup_speakers_decodes_tv_range_yuv_checks_all_batches_and_dedu
             import io
             im = Image.open(io.BytesIO(data))
             vision_calls.append((im.size, prompt))
-            # Batch 1 has 6 unique tiles (w1..w6, with w5a+w5b deduplicated at tile #5) -> flag tile #5!
-            # Batch 2 has 1 tile (w7, index 8) -> flag tile #1!
+            # Batch 1: test deterministic cross-check via `seen` (Latin "Gemini" suppresses false bad on #4,
+            # while "Клод Опус" on #5 catches BOTH deduplicated indices 5 & 6!)
             if "«w5a»" in prompt:
-                return '{"bad": [5]}'
+                return '{"seen": {"1": "Гемини", "2": "Гемини", "3": "Гемини", "4": "Gemini", "5": "Клод Опус", "6": "Гемини"}, "bad": [4, 5]}'
             if "«w7»" in prompt:
-                return '{"bad": [1]}'
-            return '{"bad": []}'
+                return '{"seen": {"1": "Клод Опус"}, "bad": [1]}'
+            return '{"seen": {}, "bad": []}'
 
     res = asyncio.run(
         am.verify_mashup_speakers_async(

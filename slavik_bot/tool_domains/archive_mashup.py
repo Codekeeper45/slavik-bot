@@ -338,12 +338,12 @@ async def verify_mashup_speakers_async(
         prompt_v = (
             "На контакт-листе пронумерованы увеличенные нижние части кадров (#1..#N) из нейрошоу ТостерСкрипт.\n"
             + "\n".join(desc_lines)
-            + "\nДля каждого кадра найди белое речевое облако, проследи его острый ХВОСТИК вниз и прочитай ТАБЛИЧКУ С ИМЕНЕМ "
-            "ПЕРСОНАЖА ровно под хвостиком (внимательно на крайнем левом краю, где Клод Опус сидит рядом с Гемини!).\n"
-            "Если хвостик облака явно указывает на ДРУГОГО персонажа (напр. Клод Опус вместо Гемини, Мимо вместо Кими, "
-            "Минимакс вместо Гемини) ИЛИ в облаке читается «Донат-письмо»/«Письмо доната» вместо ответа персонажа — укажи номера этих кадров.\n"
-            "Если табличка совпадает с ожидаемым говорящим или речевого облака нет — НЕ помечай кадр.\n"
-            'Ответь СТРОГО JSON без пояснений: {"bad": [номера_кадров_с_1]} (если все верны — {"bad": []}).'
+            + "\nДля КАЖДОГО кадра: найди белое речевое облако, проследи его острый ХВОСТИК вниз к персонажу с открытым "
+            "ртом (говорящий всегда чуть ярче/крупнее соседей) и прочитай белую ТАБЛИЧКУ С ИМЕНЕМ прямо под этим персонажем "
+            "(если в облаке «Донат-письмо» — напиши \"Письмо доната\"; если облака нет — \"\").\n"
+            "В массив \"bad\" включай ТОЛЬКО те номера, где прочитанное на табличке имя ЯВНО НЕ совпадает с ожидаемым "
+            "(напр. на табличке «Клод Опус», а ожидается «Гемини», или «Мимо» вместо «Кими», или «Письмо доната»).\n"
+            'Ответь СТРОГО JSON без пояснений: {"seen": {"1": "имя_с_таблички", ...}, "bad": [номера_с_1]}.'
         )
         try:
             ans = await asyncio.wait_for(
@@ -353,18 +353,48 @@ async def verify_mashup_speakers_async(
         except Exception as e:  # noqa: BLE001
             log.debug("verify_mashup_speakers vision batch skipped: %s", type(e).__name__)
             return False, [], ""
-        m_js = re.search(r"\{[^{}]*\"bad\"[^{}]*\}", str(ans or ""), flags=re.S)
-        bad_ids: list[int] = []
-        if m_js:
+        ans_s = str(ans or "")
+        # Extract JSON object (supports nested {"seen": {...}, "bad": [...]})
+        j0, j1 = ans_s.find("{"), ans_s.rfind("}")
+        parsed: dict[str, Any] = {}
+        if 0 <= j0 < j1:
             try:
-                parsed = json.loads(m_js.group(0))
-                for num in parsed.get("bad") or []:
-                    k = int(num) - 1
-                    if 0 <= k < len(batch):
-                        bad_ids.extend(batch[k][0])
+                obj = json.loads(ans_s[j0:j1 + 1])
+                if isinstance(obj, dict):
+                    parsed = obj
             except Exception:
+                parsed = {}
+        seen_map = parsed.get("seen") if isinstance(parsed.get("seen"), dict) else {}
+
+        from .toster_archive import _speaker_key as _ta_spk_key
+
+        def _spk_matches(expected_s: str, seen_s: str) -> bool:
+            e, v = _ta_spk_key(expected_s), _ta_spk_key(seen_s)
+            if not v or not e:
+                return True
+            if e == v or e in v or v in e:
+                return True
+            if e == "клод" and v.startswith("клод"):
+                return True
+            return False
+
+        bad_ids: list[int] = []
+        raw_bad = set()
+        for num in parsed.get("bad") or []:
+            try:
+                raw_bad.add(int(num))
+            except (TypeError, ValueError):
                 pass
-        return True, bad_ids, str(ans or "")[:160]
+        for ti, (orig_ids, cl, _im) in enumerate(batch, start=1):
+            exp_spk = str(cl.get("speaker") or "")
+            seen_spk = str(seen_map.get(str(ti)) or "").strip()
+            if seen_spk:
+                # Deterministic cross-check against Vision's own nameplate transcription prevents false positives!
+                if not _spk_matches(exp_spk, seen_spk):
+                    bad_ids.extend(orig_ids)
+            elif ti in raw_bad:
+                bad_ids.extend(orig_ids)
+        return True, bad_ids, ans_s[:200]
 
     batch_res = await asyncio.gather(*(_check_batch(b) for b in batches))
     any_ok = any(ok for ok, _, _ in batch_res)
