@@ -468,6 +468,19 @@ class SandboxBridgeMixin:
             from ..archive_clips import fetch_synced_lyrics
             return await fetch_synced_lyrics(str(args.get("title") or ""), str(args.get("artist") or ""))
 
+        if method == "trim_to_words":
+            # any clip cut to exactly the given words by OpenRouter word timestamps (08.12, #4695)
+            from ..archive_clips import make_hooks, trim_to_words
+            fp, _raw = self._read_ws_file(str(args.get("path") or ""), max_bytes=48 * 1024 * 1024)
+            fname = _safe_fname(args.get("dst"), f"{fp.stem}_trim.mp4")
+            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            hooks = make_hooks(c.llm)
+            res = await trim_to_words(fp, str(args.get("text") or ""), dest, word_times=c.llm.word_times,
+                                      stt=hooks["stt"])
+            if res.get("ok"):
+                res["path"] = f"/workspace/{dest.name}"
+            return res
+
         if method == "fetch_archive_words":
             # One RPC for a whole phrase/dialogue (not one download_media per word: those cap at 8 a turn)
             self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
@@ -499,11 +512,17 @@ class SandboxBridgeMixin:
             hooks = make_hooks(c.llm, c.fish if (c.fish and getattr(c.fish, "available", False)) else None)
 
             allow_tts = bool(args.get("tts_fill", True)) and bool(c.chat.get("allow_voice", 1))
-            return await prepare_word_clips(
+            from ..archive_clips import load_used_clips, save_used_clips
+            cache_root = Path(c.settings.cache_dir)
+            avoid = load_used_clips(cache_root, int(c.chat_id)) if args.get("fresh") else []
+            res = await prepare_word_clips(
                 arch, lines, write=_write, stt=hooks["stt"] if args.get("verify", True) else None,
-                tts=hooks["tts"] if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
-                locate=hooks["locate"], confirm=hooks.get("confirm"),
+                tts=hooks["tts"] if allow_tts else None, cache_dir=cache_root, tts_fill=allow_tts,
+                locate=hooks["locate"], confirm=hooks.get("confirm"), avoid=avoid,
             )
+            # «другие моменты» next time: this mashup's clips plus what was avoided now (several retries in a row)
+            save_used_clips(cache_root, int(c.chat_id), res.get("clips") or [], keep=avoid)
+            return res
 
         if method == "toster_archive_query":
             from .toster_archive import exec_toster_archive
