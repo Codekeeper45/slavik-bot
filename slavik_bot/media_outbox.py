@@ -80,8 +80,9 @@ async def _send_item(bot: Any, item: dict[str, Any]) -> dict[str, Any]:
         trigger_kind="outbox", is_owner_verified=owner_ws,
     )
     ex = ToolExecutor(tctx)
+    _rpc = "send_photo" if Path(str(item["path"])).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"} else "send_video"
     res = await asyncio.wait_for(
-        ex._sandbox_rpc("send_video", {"path": str(item["path"]), "caption": str(item.get("caption") or "")}),
+        ex._sandbox_rpc(_rpc, {"path": str(item["path"]), "caption": str(item.get("caption") or "")}),
         timeout=180.0,
     )
     return res if isinstance(res, dict) else {"ok": False, "error": str(res)[:300]}
