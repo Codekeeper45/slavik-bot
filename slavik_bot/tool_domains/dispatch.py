@@ -4,6 +4,20 @@ from ._shared import *  # noqa: F401,F403
 from .batch_helpers import MAX_ART_PARTICIPANTS
 
 
+_FRESH_ART_RE = re.compile(
+    r"^\s*(?:нарисуй|сгенерир\w*|создай|изобраз\w*|сделай\s+(?:(?:\w+\s+){0,2}?)(?:арт|картин\w*|рисун\w*|"
+    r"портрет|стикер|комикс|мем|аватар\w*|аву|авк\w*|обложк\w*|иллюстрац\w*|обо\w*|баннер\w*|постер\w*))\b")
+
+
+def is_fresh_art_order(prompt: str, *, edit_mode: bool, replied_to_job: bool, overlap: float, same_user: bool) -> bool:
+    """A new picture order, not an amendment or a repeat of the art already being drawn in this chat. Someone else's
+    order for something else is never a duplicate (08.12 #2990: «зимняя аватарка» for ai was refused as a dup of
+    Owner's group art and never drawn)."""
+    if edit_mode or replied_to_job or overlap >= 0.45:
+        return False
+    return bool(_FRESH_ART_RE.match(prompt.lower())) or (not same_user and overlap < 0.25)
+
+
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -358,15 +372,9 @@ class ToolDispatchMixin:
                     aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
                     overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
                     # A brand-new standalone order starting with «нарисуй/сгенерируй/создай...» with low overlap is NEVER hijacked as an amendment!
-                    is_fresh_standalone_order = bool(
-                        not bool(args.get("edit_mode", False))
-                        and not replied_to_job
-                        and overlap < 0.45
-                        and re.match(
-                            r"^\s*(?:нарисуй|сгенерир\w*|создай|изобраз\w*|сделай\s+(?:арт|картин\w*|рисун\w*|портрет|стикер|комикс|мем))\b",
-                            prompt.lower(),
-                        )
-                    )
+                    is_fresh_standalone_order = is_fresh_art_order(
+                        prompt, edit_mode=bool(args.get("edit_mode", False)), replied_to_job=replied_to_job,
+                        overlap=overlap, same_user=same_user)
                     is_amendment_phrase = bool(
                         re.search(
                             r"^\s*(?:и\s+|а\s+|ещ[её]\s+|только\s+)?(?:добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|сделай\s+(?:его|её|ее|их|фон|цвет|глаза|руки)|вместо|без\s+)",

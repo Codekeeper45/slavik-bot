@@ -413,3 +413,36 @@ def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path):
     x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
     loud = np.flatnonzero(np.abs(x) > 0.05)
     assert len(x) - loud[-1] > int(0.05 * 16000)       # the last tone ends inside the video, with room after it
+
+
+@pytest.mark.parametrize("prompt,same_user,overlap,want", [
+    ("Сделай зимнюю аватарку для участницы ai по её аватарке", False, 0.0, True),   # #2990
+    ("Нарисуй кота в шарфе", True, 0.1, True),
+    ("Сделай фон потемнее", True, 0.1, False),                                       # an amendment of my own art
+    ("добавь снег", True, 0.0, False),
+    ("Глава 2 манги чата с капюшоном", False, 0.6, False),                          # same thing again
+    ("а ещё сердечко", False, 0.3, False),
+])
+def test_fresh_art_order_vs_duplicate(prompt, same_user, overlap, want):
+    from slavik_bot.tool_domains.dispatch import is_fresh_art_order
+    assert is_fresh_art_order(prompt, edit_mode=False, replied_to_job=False, overlap=overlap, same_user=same_user) is want
+
+
+def test_restart_guard_sees_running_art_jobs_and_turns():
+    import importlib.util
+    import json as _j
+    spec = importlib.util.spec_from_file_location("rg", "scripts/restart_guard.py")
+    rg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rg)
+    ev = [
+        {"ts": 100, "event": "turn_start", "turn_id": "t1"},
+        {"ts": 101, "event": "tool_exec", "turn_id": "t1", "data": {"tool": "generate_art",
+                                                                    "out_preview": "Фоновое задание #2cd317c2 запущено | ..."}},
+        {"ts": 102, "event": "turn_end", "turn_id": "t1"},
+        {"ts": 103, "event": "turn_start", "turn_id": "t2"},
+    ]
+    busy = rg.scan([_j.dumps(e, ensure_ascii=False) for e in ev], since=0)
+    assert any("2cd317c2" in b for b in busy) and any("t2" in b for b in busy) and not any("t1 " in b for b in busy)
+    ev.append({"ts": 110, "event": "art_job_result", "data": {"job_id": "2cd317c2"}})
+    ev.append({"ts": 111, "event": "turn_end", "turn_id": "t2"})
+    assert rg.scan([_j.dumps(e, ensure_ascii=False) for e in ev], since=0) == []
