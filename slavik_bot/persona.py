@@ -306,9 +306,9 @@ def build_static_system_prompt(
     if not persona.get("burst_enabled", 1):
         parts.append("\n- Для этого режима НЕ разделяй сообщения через `||`, отвечай одним сообщением.")
     if stickers and chat.get("allow_stickers", 1):
-        # Deterministic multi-pack selection of 12 starter stickers (preserves byte-identical KV prefix!)
+        # Deterministic multi-pack selection of 12 starter stickers (prefer Vision-described; preserves byte-identical KV prefix!)
         by_pack: dict[str, list[dict[str, Any]]] = {}
-        for s in sorted(stickers, key=lambda x: int(x["doc_id"])):
+        for s in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x["doc_id"]))):
             pk = str(s.get("pack_short") or "default")
             by_pack.setdefault(pk, []).append(s)
         picked_st: list[dict[str, Any]] = []
@@ -410,6 +410,7 @@ def build_dynamic_context_block(
     recent_art_generations: Optional[list[dict[str, Any]]] = None,
     recent_reactions: Optional[list[dict[str, Any]]] = None,
     matched_stickers: Optional[list[dict[str, Any]]] = None,
+    matched_gifs: Optional[list[dict[str, Any]]] = None,
     sticker_packs_summary: str = "",
     enrichment_bundle: Optional[dict[str, Any]] = None,
     reply_to_msg_id: Optional[int] = None,
@@ -517,16 +518,21 @@ def build_dynamic_context_block(
                 "\n### ПОДХОДЯЩИЕ ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА (смело кидай в тему, когда заходит по вайбу: media_vault(action='send', media_id=...))\n"
                 + "\n".join(m_lines)
             )
-    if (matched_stickers or sticker_packs_summary) and bool(chat.get("allow_stickers", 1)):
+    if (matched_stickers or matched_gifs or sticker_packs_summary) and bool(chat.get("allow_stickers", 1)):
         ms_lines: list[str] = []
         if sticker_packs_summary:
-            ms_lines.append(f"• Паки аккаунта: {sticker_packs_summary[:140]}")
-        for ms in (matched_stickers or [])[:4]:
-            ms_desc = str(ms.get("description") or ms.get("mood_tags") or ms.get("pack_title") or "")[:55]
-            ms_lines.append(f"• id={ms['doc_id']} | {ms.get('alt_emoji','')} | {ms.get('pack_short','')} | {ms_desc}")
+            ms_lines.append(f"• Все паки аккаунта: {sticker_packs_summary[:900]}")
+        for ms in (matched_stickers or [])[:6]:
+            ms_desc = str(ms.get("description") or ms.get("mood_tags") or ms.get("pack_title") or "")[:72]
+            ocr_bit = f" [текст: «{str(ms.get('ocr_text') or '')[:32]}»]" if ms.get("ocr_text") else ""
+            ms_lines.append(f"• id={ms['doc_id']} | {ms.get('alt_emoji','')} | {ms.get('pack_short','')} | {ms_desc}{ocr_bit}")
+        for mg in (matched_gifs or [])[:3]:
+            mg_desc = str(mg.get("description") or mg.get("query_hint") or "GIF")[:75]
+            ms_lines.append(f"• GIF id={mg['doc_id']} | {mg_desc}")
+        ms_lines.append("• Другой стикер/гифка по теме: send_sticker(query='...', live_search=true) или send_sticker(kind='gif', query='...')")
         if ms_lines:
             parts.append(
-                "\n### ПОДБОРКА СТИКЕРОВ СО ВСЕХ ПАКОВ ТВОЕГО АККАУНТА (send_sticker(doc_id=...) или query/emoji)\n"
+                "\n### ПОДБОРКА СТИКЕРОВ СО ВСЕХ ПАКОВ ТВОЕГО АККАУНТА (+ ЧАТ И GIF через send_sticker — можно сольно или с короткой фразой)\n"
                 + "\n".join(ms_lines)
             )
     if vault_items:

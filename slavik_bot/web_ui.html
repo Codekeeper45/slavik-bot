@@ -500,11 +500,12 @@
           <div class="ax-surface-head">
             <div>
               <h2 class="ax-surface-title">Медиатека стикеров Славика</h2>
-              <p class="ax-surface-desc">Описания, теги эмоций и допуск к использованию в чатах</p>
+              <p class="ax-surface-desc" id="stickersStatsLine">Описания, OCR-текст, теги эмоций и допуск к использованию в чатах</p>
             </div>
             <div class="ax-row">
-              <input type="search" class="ax-input sm" id="stickerFilterInput" placeholder="Фильтр по паку или описанию..." style="width:240px" oninput="renderStickers()">
-              <button type="button" class="ax-btn primary" onclick="seedStickers()">Загрузить паки Славика</button>
+              <input type="search" class="ax-input sm" id="stickerFilterInput" placeholder="Фильтр по паку, OCR или описанию..." style="width:240px" oninput="renderStickers()">
+              <button type="button" class="ax-btn primary" onclick="syncStickersVision()">Индексировать все паки и GIF (Vision)</button>
+              <button type="button" class="ax-btn secondary" onclick="seedStickers()">Загрузить паки Славика</button>
             </div>
           </div>
           <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Медиатека стикеров">
@@ -520,6 +521,32 @@
                 </tr>
               </thead>
               <tbody id="stickersBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ax-surface">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Медиатека GIF Славика</h2>
+              <p class="ax-surface-desc">Сохранённые GIF аккаунта, гифки из чатов и кэш живого поиска @gif</p>
+            </div>
+            <div class="ax-row">
+              <input type="search" class="ax-input sm" id="gifFilterInput" placeholder="Фильтр GIF по описанию или тегам..." style="width:240px" oninput="renderGifs()">
+            </div>
+          </div>
+          <div class="ax-table-wrap" tabindex="0" role="region" aria-label="Медиатека GIF">
+            <table class="ax-table stackable">
+              <thead>
+                <tr>
+                  <th>Источник</th>
+                  <th>Описание / теги настроения</th>
+                  <th>Исп.</th>
+                  <th>Статус</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="gifsBody"></tbody>
             </table>
           </div>
         </div>
@@ -1059,6 +1086,7 @@ let VOICES = { gemini: [], edge: [], grok: [] };
 let PERSONAS = [];
 let CHATS = [];
 let STICKERS = [];
+let GIFS = [];
 let VAULT = [];
 let IGNORED = [];
 let TIERS = {};
@@ -1736,6 +1764,7 @@ async function loadAll(notify = false) {
     api('/api/tiers'),
     api('/api/health'),
     api('/api/v2/providers/health'),
+    api('/api/gifs'),
   ]);
   const val = (i, def) => (settled[i] && settled[i].status === 'fulfilled' && settled[i].value) ? settled[i].value : def;
   const md = val(0, { models: [] }), ch = val(1, { chats: [] }), ps = val(2, { personas: [] });
@@ -1745,11 +1774,13 @@ async function loadAll(notify = false) {
   const tr = val(11, { tiers: sb.tiers || {} });
   const hlt = val(12, {});
   const provHlt = val(13, null);
+  const gf = val(14, { gifs: [] });
   MODELS = md.models || [];
   VOICES = md.voices || { gemini: [], edge: [], grok: [] };
   PERSONAS = ps.personas || [];
   CHATS = ch.chats || [];
   STICKERS = sk.stickers || [];
+  GIFS = gf.gifs || [];
   VAULT = mv.items || [];
   IGNORED = ig.ignored || [];
   TIERS = tr.tiers || sb.tiers || {};
@@ -2020,6 +2051,7 @@ async function loadAll(notify = false) {
   renderTiersEditor();
   renderIgnored();
   renderStickers();
+  renderGifs();
   renderVault();
   if (window.SlavikMemoryUI) {
     window.SlavikMemoryUI.syncChats(CHATS);
@@ -2428,10 +2460,17 @@ async function delIgnore(id) {
 
 function renderStickers() {
   const q = (document.getElementById('stickerFilterInput')?.value || '').trim().toLowerCase();
-  const list = STICKERS.filter(s => !q || `${s.pack_short} ${s.pack_title} ${s.description} ${s.mood_tags}`.toLowerCase().includes(q));
-  document.getElementById('stickersBody').innerHTML = list.map(s => `<tr>
+  const packsSet = new Set(STICKERS.filter(s => !s.chat_scope).map(s => s.pack_short || 'default'));
+  const visCnt = STICKERS.filter(s => Number(s.vision_done || 0) === 1).length;
+  const pct = STICKERS.length ? Math.round((100 * visCnt) / STICKERS.length) : 0;
+  const statsEl = document.getElementById('stickersStatsLine');
+  if (statsEl) {
+    statsEl.textContent = `Паков аккаунта: ${packsSet.size} · Стикеров: ${STICKERS.length} (описано Vision: ${visCnt}, ${pct}%) · GIF: ${GIFS.length}`;
+  }
+  const list = STICKERS.filter(s => !q || `${s.pack_short} ${s.pack_title} ${s.description} ${s.mood_tags} ${s.ocr_text || ''}`.toLowerCase().includes(q));
+  document.getElementById('stickersBody').innerHTML = list.slice(0, 400).map(s => `<tr>
     <td data-label="Эмодзи" style="font-size:20px">${esc(s.alt_emoji || '·')}</td>
-    <td data-label="Пак"><span class="mono">${esc(s.pack_short)}</span><div style="font-size:12.5px;color:var(--ink-3)">${esc(s.pack_title)}</div></td>
+    <td data-label="Пак"><span class="mono">${esc(s.pack_short)}</span><div style="font-size:12.5px;color:var(--ink-3)">${esc(s.pack_title)}</div>${s.ocr_text ? `<div style="font-size:11.5px;color:var(--accent)">OCR: «${esc(s.ocr_text)}»</div>` : ''}</td>
     <td data-label="Описание">
       <input id="sd_${esc(s.doc_id)}" class="ax-input sm" value="${esc(s.description)}">
       <input id="sm_${esc(s.doc_id)}" class="ax-input sm" value="${esc(s.mood_tags)}" style="margin-top:6px" placeholder="Теги эмоций">
@@ -2445,6 +2484,28 @@ function renderStickers() {
       </div>
     </td>
   </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--ink-2);padding:24px">Стикеров по фильтру не найдено.</td></tr>';
+}
+
+function renderGifs() {
+  const box = document.getElementById('gifsBody');
+  if (!box) return;
+  const q = (document.getElementById('gifFilterInput')?.value || '').trim().toLowerCase();
+  const list = GIFS.filter(g => !q || `${g.source} ${g.query_hint || ''} ${g.description} ${g.mood_tags}`.toLowerCase().includes(q));
+  box.innerHTML = list.slice(0, 200).map(g => `<tr>
+    <td data-label="Источник"><span class="ax-badge">${esc(g.source || 'account')}</span>${g.query_hint ? `<div style="font-size:12px;color:var(--ink-3);margin-top:4px">${esc(g.query_hint)}</div>` : ''}</td>
+    <td data-label="Описание">
+      <input id="gd_${esc(g.doc_id)}" class="ax-input sm" value="${esc(g.description || '')}" placeholder="Описание GIF">
+      <input id="gm_${esc(g.doc_id)}" class="ax-input sm" value="${esc(g.mood_tags || '')}" style="margin-top:6px" placeholder="Теги настроения">
+    </td>
+    <td data-label="Исп." class="tabular">${g.use_count || 0}</td>
+    <td data-label="Статус"><span class="ax-badge ${g.approved ? 'green' : 'red'}">${g.approved ? 'Активен' : 'Выкл'}</span></td>
+    <td data-label="Действия">
+      <div class="ax-row" style="flex-wrap:nowrap">
+        <button type="button" class="ax-btn primary sm" onclick="saveGif(${jsArg(g.doc_id)},${g.approved ? 1 : 0})">Сохр.</button>
+        <button type="button" class="ax-btn secondary sm" onclick="saveGif(${jsArg(g.doc_id)},${g.approved ? 0 : 1})">${g.approved ? 'Выкл' : 'Вкл'}</button>
+      </div>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--ink-2);padding:24px">GIF ещё не загружены — нажми «Индексировать все паки и GIF (Vision)».</td></tr>';
 }
 
 function renderVault() {
@@ -2847,6 +2908,30 @@ async function saveSub() {
     toast('Подписка сохранена', 'success');
     loadAll();
   }, 'Ошибка подписки');
+}
+
+async function syncStickersVision() {
+  toast('Индексирую все стикерпаки и GIF через Vision + векторный поиск...');
+  return runAction(async () => {
+    const r = await api('/api/stickers/sync-vision', { method: 'POST' });
+    toast(`Паков: ${r.packs || 0} · Стикеров: ${r.stickers || 0} (Vision +${r.described_stickers || 0}) · GIF: ${r.gifs || 0} (Vision +${r.described_gifs || 0})`, 'success');
+    loadAll();
+  }, 'Ошибка индексации стикеров и GIF');
+}
+
+async function saveGif(id, appr) {
+  return runAction(async () => {
+    await api('/api/gifs/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        description: document.getElementById('gd_' + id).value,
+        mood_tags: document.getElementById('gm_' + id).value,
+        approved: appr,
+      }),
+    });
+    toast('GIF обновлён', 'success');
+    loadAll();
+  }, 'Ошибка GIF');
 }
 
 async function seedStickers() {

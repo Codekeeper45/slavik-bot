@@ -1065,6 +1065,9 @@ class SandboxBridgeMixin:
                 query=str(args.get("query") or ""),
                 emoji=str(args.get("emoji") or ""),
                 pack=str(args.get("pack") or ""),
+                kind=str(args.get("kind") or "sticker"),
+                live_search=bool(args.get("live_search", False)),
+                caption=str(args.get("caption") or ""),
             )}
 
         if method == "send_sticker_file":

@@ -1445,17 +1445,41 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         query: str = "",
         emoji: str = "",
         pack: str = "",
+        kind: str = "sticker",
+        live_search: bool = False,
+        caption: str = "",
     ) -> str:
+        from .sticker_gif_engine import (
+            record_sent_doc,
+            search_live_telegram_sticker,
+            search_stickers_hybrid,
+            send_gif_from_tool,
+        )
+
         c = self.ctx
         if not c.chat.get("allow_stickers", 1):
-            return "Стикеры выключены в этом чате."
+            return "Стикеры и гифки выключены в этом чате."
+
+        # Variant A: kind='gif' routes through hybrid saved/chat GIF search + live Telegram @gif (Tenor)
+        if str(kind or "sticker").strip().lower() in ("gif", "animation", "гифка"):
+            return await send_gif_from_tool(
+                self,
+                doc_id=int(doc_id or 0),
+                query=str(query or emoji or ""),
+                live_search=bool(live_search),
+                caption=str(caption or ""),
+            )
+
         match: Optional[dict[str, Any]] = None
+        top_score = 0.0
         if int(doc_id or 0) > 0:
-            match = await c.db.get_sticker(int(doc_id))
-            if match and not match.get("approved"):
-                match = None
-        if not match and (query.strip() or emoji.strip() or pack.strip()) and hasattr(c.db, "search_stickers"):
-            cands = await c.db.search_stickers(query=query, emoji=emoji, pack=pack, limit=6)
+            row_id = await c.db.get_sticker(int(doc_id))
+            if row_id and row_id.get("approved") and int(row_id.get("chat_scope") or 0) in (0, int(c.chat_id)):
+                match = row_id
+        if not match and not live_search and (query.strip() or emoji.strip() or pack.strip()) and hasattr(c.db, "search_stickers"):
+            cands, top_score = await search_stickers_hybrid(
+                c.db, c.vec_mem, query=query, emoji=emoji, pack=pack, chat_id=int(c.chat_id), limit=6,
+            )
             if cands:
                 match = cands[0]
         # On-demand live Telegram pack lookup ONLY for installed account packs (or explicit owner request)
@@ -1492,7 +1516,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     for pk_o in (res_set.packs or []):
                         for did_o in (pk_o.documents or []):
                             alt_m.setdefault(int(did_o), str(pk_o.emoticon or ""))
-                    for doc_o in (res_set.documents or [])[:24]:
+                    for doc_o in (res_set.documents or [])[:120]:
                         alt_o = alt_m.get(int(doc_o.id), "")
                         for attr_o in (doc_o.attributes or []):
                             if isinstance(attr_o, DocumentAttributeSticker) and attr_o.alt:
@@ -1510,16 +1534,85 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                             approved=1,
                             added_by=int(c.settings.owner_id or 0),
                             preserve_rejected=True,
+                            chat_scope=0,
                         )
-                    cands2 = await c.db.search_stickers(query=query, emoji=emoji, pack=s_short, limit=4)
+                    cands2, _ = await search_stickers_hybrid(
+                        c.db, c.vec_mem, query=query, emoji=emoji, pack=s_short, chat_id=int(c.chat_id), limit=4,
+                    )
                     if cands2:
                         match = cands2[0]
                 except Exception as pk_e:
                     log.debug("Live pack fetch in send_sticker skipped (%s): %s", pack, pk_e)
+
+        # Live Telegram sticker search when explicitly requested OR when no strong local hit was found
+        if (live_search or (not match and not pack.strip()) or (match and not pack.strip() and top_score < 0.45 and (query.strip() or emoji.strip()))) and (query.strip() or emoji.strip()) and c.client is not None and c.llm is not None:
+            vis_mdl = c.chat.get("vision_model_override") or (
+                await c.db.get_setting("aux_model", c.settings.default_aux_model)
+                if c.db is not None else c.settings.default_aux_model
+            )
+            live_st = await search_live_telegram_sticker(
+                c.client,
+                c.llm,
+                query=query,
+                emoji=emoji,
+                allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                vision_model=vis_mdl,
+            )
+            if live_st.get("ok") and live_st.get("document") is not None:
+                ldoc = live_st["document"]
+                self._consume_media_send()
+                sent_sid_l = await c.sender.send_file_safe(
+                    c.client, c.chat_id, ldoc, reply_to=c.msg_id, action="typing", thread_id=c.thread_id
+                )
+                ldid = int(getattr(ldoc, "id", 0) or 0)
+                ldesc = str(live_st.get("desc") or query or emoji)[:180]
+                ltags = str(live_st.get("tags") or "")[:160]
+                locr = str(live_st.get("ocr_text") or "")[:140]
+                lalt = str(live_st.get("alt_emoji") or emoji or "")[:8]
+                lpack = str(live_st.get("pack_short") or "tg_live")[:64]
+                if ldid and c.db is not None:
+                    try:
+                        await c.db.upsert_sticker(
+                            doc_id=ldid,
+                            access_hash=int(getattr(ldoc, "access_hash", 0) or 0),
+                            file_reference_b64=base64.b64encode(getattr(ldoc, "file_reference", b"") or b"").decode("ascii"),
+                            pack_short=lpack,
+                            pack_title=lpack,
+                            alt_emoji=lalt,
+                            description=ldesc,
+                            mood_tags=ltags,
+                            mime_type=str(getattr(ldoc, "mime_type", None) or "image/webp"),
+                            approved=1,
+                            added_by=int(c.sender_id or 0),
+                            preserve_rejected=True,
+                            ocr_text=locr,
+                            chat_scope=int(c.chat_id),
+                            vision_done=1,
+                        )
+                        await c.db.bump_sticker_use(ldid)
+                        if c.vec_mem is not None:
+                            await c.vec_mem.index_items([{
+                                "chat_id": int(c.chat_id),
+                                "thread_id": 0,
+                                "kind": "sticker",
+                                "ref_id": ldid,
+                                "ts": time.time(),
+                                "author": f"стикер {lalt} [{lpack}]"[:64],
+                                "text": f"{lalt} | {ldesc} | {locr} | {ltags}",
+                            }])
+                    except Exception:
+                        pass
+                if ldid:
+                    record_sent_doc(int(c.chat_id), ldid, msg_id=int(sent_sid_l or 0), kind="sticker")
+                if sent_sid_l:
+                    await self._record_bot_media(sent_sid_l, "sticker", f"Стикер {lalt} (Telegram live): {ldesc[:120]}")
+                c.sent_media_in_turn = True
+                return f"Стикер найден в Telegram и отправлен (msg_id=#{sent_sid_l or 0} | doc_id={ldid} | {lalt} | описание: «{ldesc[:90]}»)."
+
         if not match:
             if int(doc_id or 0) > 0:
                 return f"Стикер doc_id={doc_id} не найден — передай doc_id из подборки ИЛИ вызови send_sticker(query='...', emoji='...')."
-            return f"Подходящий стикер по запросу query='{query}' emoji='{emoji}' pack='{pack}' не найден в медиатеке аккаунта."
+            return f"Подходящий стикер по запросу query='{query}' emoji='{emoji}' pack='{pack}' не найден."
         eff_doc_id = int(match["doc_id"])
         self._consume_media_send()
         try:
@@ -1541,6 +1634,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 return "Стикер протух и обновить его из пака не вышло — выбери другой."
             sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
         await c.db.bump_sticker_use(eff_doc_id)
+        record_sent_doc(int(c.chat_id), eff_doc_id, msg_id=int(sent_sid or 0), kind="sticker")
         if sent_sid:
             await self._record_bot_media(
                 sent_sid,
