@@ -2135,8 +2135,13 @@ class ArtPipeline:
                 defect = qa_defect_note(job.qa_verdict)
                 if defect:
                     # the self-check found a defect the redraw did not fix: say so instead of passing it off as
-                    # done (08.12 review: 5 of 15 arts went out with a known defect and no word about it)
-                    art_caption = ((art_caption or "").rstrip() + "\n\n" + defect).strip()[:1000]
+                    # done (08.12 review: 5 of 15 arts went out with a known defect and no word about it).
+                    # Trim the reference prefix first so the honest defect line is never silently chopped at 1000 chars.
+                    base_cap = (art_caption or "").rstrip()
+                    room = max(0, 1000 - len(defect) - (2 if base_cap else 0))
+                    if len(base_cap) > room:
+                        base_cap = base_cap[: max(0, room - 1)].rstrip() + "…" if room > 1 else ""
+                    art_caption = (f"{base_cap}\n\n{defect}" if base_cap else defect).strip()[:1000]
                 job.delivered = True
                 if album is not None and album_slot >= 0:
                     # Part of this turn's album: wait until every picture of the turn is ready, go out together.

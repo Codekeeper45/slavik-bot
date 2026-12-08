@@ -400,7 +400,8 @@ def test_tail_extend_follows_a_quiet_ending_but_stops_before_the_next_word():
     assert ac._tail_extend(win, 1.60, None) == pytest.approx(1.60)                     # silence: unchanged
 
 
-def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path):
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg missing")
+def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path, monkeypatch):
     import subprocess
     import numpy as np
     from slavik_bot import sandbox_worker
@@ -408,7 +409,7 @@ def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x240:r=30:d=0.4",
                         "-f", "lavfi", "-i", f"sine=frequency={hz}:duration=0.4", "-shortest", "-c:v", "libx264",
                         "-c:a", "aac", str(tmp_path / f"w{i}.mp4")], check=True)
-    sandbox_worker.WORKSPACE = tmp_path
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
     api = sandbox_worker.SlavikSandboxAPI()
     r = api.build_sentence_mashup(clips=[{"src": f"w{i}.mp4", "word": f"w{i}", "line": "w0 w1 w2"} for i in range(3)],
                                   dst="m.mp4", fade_out=0.0, show_source_badge=False, show_lyric=False)

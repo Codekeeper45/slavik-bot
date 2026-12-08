@@ -24,22 +24,30 @@ _lines = _j.loads({lines})
 _dst = {dst}
 _rep = {{'file': _dst}}
 _res = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
-for _k in ('words_total', 'from_archive', 'phrase_clips', 'voiced_by_tts', 'not_made', 'ear_check', 'error'):
-    _rep[_k] = _res.get(_k)
+for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voiced_by_tts', 'not_made',
+           'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
+    if _res.get(_k) is not None:
+        _rep[_k] = _res.get(_k)
 _rep['prep_sec'] = _res.get('elapsed_sec')
 if _res.get('clips'):
-    _j.dump(_res['clips'], open(_dst.rsplit('.', 1)[0] + '_clips.json', 'w'), ensure_ascii=False)
-    _rep['clips_json'] = _dst.rsplit('.', 1)[0] + '_clips.json'
+    _cpath = _dst.rsplit('.', 1)[0] + '_clips.json'
+    with open(_cpath, 'w', encoding='utf-8') as _cf:
+        _j.dump(_res['clips'], _cf, ensure_ascii=False)
+    _rep['clips_json'] = _cpath
     _b = build_sentence_mashup(clips=_res['clips'], dst=_dst, **_j.loads({build_kw})) or {{}}
     _rep['built'] = bool(_b.get('ok'))
     _rep['build_error'] = _b.get('error')
     if _b.get('ok'):
         _v = verify_mashup(_dst, {expected}) or {{}}
         _rep['verify'] = {{k: _v.get(k) for k in ('score', 'missing', 'extra')}}
-        if {deliver}:
+        _unvoiced_gap = bool(_res.get('tts_skipped_no_voice') and _res.get('not_made'))
+        if {deliver} and not _unvoiced_gap:
             _s = send_video(_dst, caption={caption}) or {{}}
             _rep['sent'] = bool(_s.get('ok'))
             _rep['send_error'] = _s.get('error')
+        elif {deliver} and _unvoiced_gap:
+            _rep['sent'] = False
+            _rep['send_error'] = 'пропущены слова у персонажа без верифицированного голоса Fish Audio — перефразируй словами из архива'
 print({mark} + _j.dumps(_rep, ensure_ascii=False, default=str))
 """
 
@@ -62,10 +70,14 @@ def _lines_from_args(args: dict[str, Any]) -> list[dict[str, str]]:
     total = 0
     kept: list[dict[str, str]] = []
     for ln in out:
-        total += len(ln["text"])
-        if total > MAX_CHARS:
+        rem = MAX_CHARS - total
+        if rem <= 0:
             break
-        kept.append(ln)
+        txt = ln["text"][:rem].strip()
+        if not txt:
+            continue
+        total += len(txt)
+        kept.append({"speaker": ln["speaker"], "text": txt})
     return kept
 
 
@@ -91,6 +103,19 @@ def parse_report(out: str) -> dict[str, Any]:
 
 
 async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, Any]:
+    ctx = getattr(executor, "ctx", None)
+    if ctx is not None and getattr(ctx, "settings", None) is not None:
+        from .toster_archive import TosterArchive, chat_allowed as _ta_ok
+        extra = ""
+        if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "get_setting"):
+            try:
+                extra = str(await ctx.db.get_setting("toster_archive_chats", "") or "")
+            except Exception:
+                extra = ""
+        if not _ta_ok(ctx.settings, int(ctx.chat_id), extra_chats=extra):
+            return {"ok": False, "error": "архив Тостера доступен только в чатах фандома ТостерСкрипт"}
+        if not TosterArchive.get(str(getattr(ctx.settings, "toster_archive_db", ""))).available():
+            return {"ok": False, "error": "архив Тостера сейчас недоступен (файл базы не найден)"}
     lines = _lines_from_args(args)
     if not lines or not all(ln["speaker"] for ln in lines):
         return {"ok": False, "error": "mashup: передай lines=[{speaker, text}] (или query + speaker) — кто что говорит"}
@@ -98,13 +123,31 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
     code = build_code(lines, dst=dst, deliver=bool(args.get("deliver", True)), caption=str(args.get("caption") or ""),
                       vertical=bool(args.get("vertical", False)), fresh=bool(args.get("fresh", False)))
     t0 = time.monotonic()
+    sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0) if ctx is not None else 0
+    sent_flag_before = bool(getattr(ctx, "sent_media_in_turn", False)) if ctx is not None else False
     out = await executor.execute("python_repl", {"code": code})
     rep = parse_report(str(out))
+    # Verified delivery state (AGENTS.md p.4): check real Telegram send counter on ctx when available,
+    # never solely trust stdout markers (handles timeout right after send_video too!)
+    ctx_sent = (
+        ctx is not None and (
+            int(getattr(ctx, "media_sends_in_turn", 0) or 0) > sends_before
+            or (bool(getattr(ctx, "sent_media_in_turn", False)) and not sent_flag_before)
+        )
+    )
     if not rep:
+        if ctx_sent:
+            return {
+                "ok": True, "file": dst, "sent": True, "elapsed_sec": round(time.monotonic() - t0, 1),
+                "status": "ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ — не дублируй, ответь живо от лица Славика",
+                "answer_rule": ("Без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил»: "
+                                "это мем-формат, пометки ломают шутку (решение Owner)."),
+            }
         return {"ok": False, "error": "монтаж не дошёл до конца", "repl_tail": str(out)[-900:],
                 "next": "собери вручную через python_repl (fetch_archive_words → build_sentence_mashup) или video_director"}
     rep["elapsed_sec"] = round(time.monotonic() - t0, 1)
-    sent = bool(rep.get("sent"))
+    sent = ctx_sent if (ctx is not None and hasattr(ctx, "media_sends_in_turn")) else bool(rep.get("sent"))
+    rep["sent"] = sent
     score = float((rep.get("verify") or {}).get("score") or 0.0)
     rep["ok"] = bool(rep.get("built"))
     rep["status"] = ("ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ — не дублируй, ответь живо от лица Славика" if sent

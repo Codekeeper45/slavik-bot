@@ -44,7 +44,8 @@ TOOL_SCHEMA: dict[str, Any] = {
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
             "sql: аналитический SELECT по базе, только чтение; "
             "mashup: готовый видеомешап «персонаж говорит текст» из реплик шоу (lines=[{speaker,text}] или query+speaker; "
-            "сначала целые фразы, потом слова, недостающее его голосом), ~1-2 мин, сам отправляет ролик; правки — python_repl по "
+            "имена адресатов включай прямо в речь в именительном: «Тая Буран, я тебя люблю»; сначала целые фразы, потом слова, "
+            "недостающее — только верифицированным голосом персонажа), ~1-2 мин, сам отправляет ролик; правки — python_repl по "
             "файлам из ответа или video_director. Факт из архива подтверждай ссылкой link (YouTube с таймкодом момента)."
         ),
         "parameters": {
@@ -56,8 +57,11 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
                     "speaker": {"type": "string"}, "text": {"type": "string"}}},
                     "description": "для mashup: реплики по порядку"},
+                "deliver": {"type": "boolean", "description": "для mashup: отправить видео сразу (default true)"},
+                "caption": {"type": "string", "description": "для mashup: короткая подпись к ролику"},
                 "vertical": {"type": "boolean", "description": "для mashup: вертикально 720x1280"},
                 "fresh": {"type": "boolean", "description": "для mashup: «другие моменты» — не те вырезки, что в прошлый раз"},
+                "meaning": {"type": "boolean", "description": "для find: добавить by_meaning (default true)"},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},
@@ -112,6 +116,23 @@ WORDS_UTT_CAP = 160      # lines heard per word in words(): enough for 5-12 good
 
 def _norm(s: str) -> str:
     return (s or "").lower().replace("ё", "е")
+
+
+def _in_unopened_quote_spillover(text: str, needle: str) -> bool:
+    """True when `needle` appears BEFORE an unmatched closing quote (e.g. a donation letter ending with `\"`
+    that spilled into the start of the next character's utterance in toster.db, 08.12 #763723)."""
+    low = _norm(text)
+    pos = low.find(_norm(needle))
+    if pos < 0:
+        return False
+    before = low[:pos]
+    after = low[pos:]
+    if '"' in after and before.count('"') % 2 == 0:
+        q_pos = after.find('"')
+        # Unmatched closing quote: no opening quote before `needle`, and only one closing quote nearby after it
+        if '"' not in before and after.count('"') % 2 == 1 and q_pos < 160:
+            return True
+    return False
 
 
 def _speaker_key(s: str) -> str:
@@ -835,6 +856,7 @@ class TosterArchive:
                         score -= 0.8 * music
                         score -= 0.5 * (str(u["source"] or "") not in ("bubble", "voice"))
                         score -= 0.3 * (k == 0 or k == len(w_rows) - 1)
+                        score -= 3.0 * _in_unopened_quote_spillover(str(u["text"] or ""), norm_w)
                         score -= 1.5 * max(0.0, abs(dur - guess) - 0.25)
                         cands.append((score, {
                             "video_id": vid,
@@ -870,6 +892,14 @@ class TosterArchive:
                 missing.append(norm_w)
                 st_w = _stem(norm_w)
                 forms: dict[str, list[sqlite3.Row]] = {}
+                if len(norm_w) == 3 and norm_w[2] in "аяеуюиы":
+                    # 3-letter Russian nouns/names in another case («Тае» -> «Тая»/«Таю»/«Таи», #763723)
+                    sibs = [norm_w[:2] + v for v in "аяеуюиы" if norm_w[:2] + v != norm_w]
+                    sib_q = " OR ".join(f'"{v}"' for sb in sibs for v in self._fts_word_variants(sb))
+                    for u in utts_for(sib_q):
+                        for tk in _TOKEN_RE.findall(_norm(u["text"])):
+                            if tk in sibs:
+                                forms.setdefault(tk, []).append(u)
                 for u in utts_for(f'"{st_w}"*') if len(st_w) >= 3 else []:
                     for tk in _TOKEN_RE.findall(_norm(u["text"])):
                         if tk.startswith(st_w) and tk != norm_w:
@@ -980,6 +1010,7 @@ class TosterArchive:
             last_txt = str(r1["text"] or "").strip()
             score = 1.0 * aligned + 0.3 * bool(re.search(r"[.,!?;:…]$", last_txt))
             score += 0.5 * (str(u["source"] or "") in ("bubble", "voice")) - 0.8 * music
+            score -= 3.0 * _in_unopened_quote_spillover(str(u["text"] or ""), " ".join(seq))
             score += 0.2 * (pos == 0) + 0.2 * (pos + n == len(u_toks))      # a whole sentence edge: natural intonation
             scored.append((score, {
                 "video_id": vid, "video": str(vids.get(vid, {}).get("title") or ""),
@@ -1172,6 +1203,8 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 arch.sql, str(args.get("sql") or args.get("query") or ""),
                 list(raw_params) if isinstance(raw_params, (list, tuple)) else [], _safe_int(args.get("limit"), 50))
             return {"ok": not bool(out.get("error")), **out}
+        if action == "mashup":
+            return {"ok": False, "error": "внутри python_repl вызывай fetch_archive_words(...) + build_sentence_mashup(...) напрямую"}
         if action == "find":
             from .archive_find import find as _find
             fq = str(args.get("query") or "").strip()[:200]

@@ -68,6 +68,18 @@ class _Vocab:
         n = len(q)
         if n <= 2:
             return [{"form": q, "kind": "exact", "count": self.counts.get(q, 0)}]
+        if n == 3 and q[2] in "аяеуюиы":
+            # 3-letter Russian nouns/names in another case («Тае» <-> «Тая»/«Таю»/«Таи»/«Таей», 08.12 #763723)
+            pre2 = q[:2]
+            j = bisect.bisect_left(self.sorted_words, pre2)
+            while j < len(self.sorted_words) and self.sorted_words[j].startswith(pre2):
+                w = self.sorted_words[j]
+                if w not in out and w != q and (
+                    (len(w) == 3 and w[2] in "аяеуюиы")
+                    or (len(w) == 4 and w[2:] in ("ей", "ой", "ом", "ам", "ах"))
+                ):
+                    out[w] = "form"
+                j += 1
         # forms: the same beginning (stem) — Гемма/Гемму/Геммой, мафия/мафией
         # «гем» is Gemma AND Gemini: a stem keeps all but the last two letters, at least four (08.12)
         stem = q[:n - 2] if n >= 6 else q[:4] if n == 5 else q
@@ -214,9 +226,27 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             vs = [v for v in vs if v["count"] > 0][:MAX_VARIANTS] or [{"form": t, "kind": "exact", "count": 0}]
             variants[t] = vs
             groups.append({v["form"] for v in vs})
-        # FTS: every content word by any of its forms (AND), the order is checked below
-        fts = " AND ".join("(" + " OR ".join(f'"{f}"' for f in sorted(groups[i])) + ")"
-                           for i, t in enumerate(q_toks) if t in content)
+        # FTS5 does not fold ё into е (unlike _Vocab which folds ё->е): expand each form with its е/ё variants
+        from .toster_archive import TosterArchive as _TA
+
+        def _fts_group(forms_set: set[str]) -> str:
+            expanded: set[str] = set()
+            for fm in forms_set:
+                expanded.update(_TA._fts_word_variants(fm))
+            return "(" + " OR ".join(f'"{f}"' for f in sorted(expanded)) + ")"
+
+        content_idx = [i for i, t in enumerate(q_toks) if t in content]
+        group_exprs = [_fts_group(groups[i]) for i in content_idx]
+        # Full phrase (all content words ANDed), plus leave-one-out clauses for 3..5 content words so partial
+        # matches (1 lost word in a 3+ word phrase) actually reach _match_positions instead of being dropped by FTS
+        if 3 <= len(group_exprs) <= 5:
+            loo = [
+                "(" + " AND ".join(e for k, e in enumerate(group_exprs) if k != skip) + ")"
+                for skip in range(len(group_exprs))
+            ]
+            fts = " OR ".join(loo)
+        else:
+            fts = " AND ".join(group_exprs)
         sph = ",".join("?" for _ in spk)
         sql = ("SELECT u.id, u.video_id, u.start, u.end, u.speaker, u.text FROM utterances_fts f "
                "JOIN utterances u ON u.id = f.utt_id WHERE utterances_fts MATCH ?"
@@ -311,19 +341,27 @@ def _by_meaning(arch: Any, conn: sqlite3.Connection, qvec: list[float], allowed:
         return []
     q = np.asarray(qvec, dtype=np.float32)
     q /= (np.linalg.norm(q) or 1.0)
-    sims = arch._p_mat @ q
-    cut = float(np.percentile(sims, 99.5))
+    mask = np.array([
+        (m[0] in allowed)
+        and (not spk or any(s in (x.strip() for x in m[3].split(",")) for s in spk))
+        for m in arch._p_meta
+    ], dtype=bool)
+    valid_idx = np.flatnonzero(mask)
+    if not valid_idx.size:
+        return []
+    sims = arch._p_mat[valid_idx] @ q
+    cut = float(np.percentile(sims, 99.5)) if sims.size >= 40 else float(np.percentile(sims, 80.0))
     covered = {(h["r"]["video_id"], int(float(h["r"]["start"]) // 30)) for h in hits}
     out: list[dict[str, Any]] = []
-    for i in np.argsort(-sims)[:200]:
-        if float(sims[i]) < cut or len(out) >= top:
+    for rel_i in np.argsort(-sims)[:200]:
+        sim_v = float(sims[int(rel_i)])
+        if sim_v < cut or len(out) >= top:
             break
-        vid, st, _end, speakers = arch._p_meta[int(i)]
-        if vid not in allowed or (vid, int(st // 30)) in covered:
+        gi = int(valid_idx[int(rel_i)])
+        vid, st, _end, _speakers = arch._p_meta[gi]
+        if (vid, int(st // 30)) in covered:
             continue
-        if spk and not any(s in speakers.split(",") for s in spk):
-            continue
-        txt = conn.execute("SELECT text FROM passages WHERE id = ?", (int(arch._p_ids[int(i)]),)).fetchone()
-        out.append({"similarity": round(float(sims[i]), 3), "at": clock_fn(st) if clock_fn else st,
+        txt = conn.execute("SELECT text FROM passages WHERE id = ?", (int(arch._p_ids[gi]),)).fetchone()
+        out.append({"similarity": round(sim_v, 3), "at": clock_fn(st) if clock_fn else st,
                     "link": link_fn(vid, st - 2) if link_fn else "", "text": str(txt[0] if txt else "")[:260]})
     return out

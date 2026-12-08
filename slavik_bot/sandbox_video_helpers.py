@@ -10,6 +10,7 @@ burn_subtitles, mix_or_replace_audio, make_video_sticker, convert_media).
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -1597,7 +1598,7 @@ class TavilySandboxClient:
             "- tavily.raw('search'|'extract'|'crawl'|'map', payload_dict) — сырой POST в Tavily REST API"
         )
 
-_FONT_DIRS = ("/usr/share/fonts", "/usr/local/share/fonts", "/usr/local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts")
+_FONT_DIRS = ("/usr/share/fonts", "/usr/local/share/fonts")
 _FONT_PREF = {
     "serif_italic": ("noto/NotoSerif-Italic.ttf", "liberation/LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf"),
     "serif_bold": ("noto/NotoSerif-Bold.ttf", "dejavu/DejaVuSerif-Bold.ttf", "liberation/LiberationSerif-Bold.ttf"),
@@ -1609,12 +1610,21 @@ _FONT_PREF = {
 }
 
 
-def _font_files() -> list[str]:
+@functools.lru_cache(maxsize=1)
+def _font_files() -> tuple[str, ...]:
+    dirs = list(_FONT_DIRS)
+    try:
+        import matplotlib as _mpl  # type: ignore[import-not-found]
+        mpl_fonts = os.path.join(_mpl.get_data_path(), "fonts")
+        if os.path.isdir(mpl_fonts):
+            dirs.append(mpl_fonts)
+    except Exception:
+        pass
     out: list[str] = []
-    for root in _FONT_DIRS:
+    for root in dirs:
         for dp, _dn, fns in os.walk(root):
             out.extend(os.path.join(dp, fn) for fn in fns if fn.lower().endswith((".ttf", ".otf", ".ttc")))
-    return out
+    return tuple(out)
 
 
 def font_fallback(path: str) -> str:
