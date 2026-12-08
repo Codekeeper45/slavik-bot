@@ -403,3 +403,177 @@ def test_director_fallback_refuses_short_single_phrase_stump_during_edit(tmp_pat
     assert any("FALLBACK_REFUSED_STUMP" in line for line in printed)
 
 
+def test_close_matches_cyrillic_latin_brands():
+    from slavik_bot import archive_clips as ac
+
+    assert ac._close("чатгпт", "chatgpt") is True
+    assert ac._close("chatgpt", "чатгпт") is True
+    assert ac._close("гемини", "gemini") is True
+    assert ac._close("дом", "том") is False
+
+
+def test_hear_candidate_second_opinion_rescues_located_rare_word(monkeypatch):
+    import asyncio
+    import io
+    import wave
+    from slavik_bot import archive_clips as ac
+
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x01" * 16000 * 3)
+    fake_win = bio.getvalue()
+
+    async def fake_cut_audio_wav(vid, st, en, pad=True):
+        return fake_win
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_cut_audio_wav)
+
+    locator_calls: list[int] = []
+
+    async def fake_scribe(wav_bytes: bytes):
+        locator_calls.append(len(wav_bytes))
+        return [{"word": "Паштет", "start": 1.0, "end": 1.46}]
+
+    async def flaky_gemini(_wav_bytes: bytes) -> str:
+        return "пожрет"
+
+    cd = {"video_id": "KVxLUhXhLIw", "start_sec": 12323.2, "end_sec": 12323.66, "aligned": False}
+    res = asyncio.run(ac.pick_clip("паштет", [cd], flaky_gemini, asyncio.Semaphore(2), [(fake_scribe, 0.02, 0.02)]))
+    assert res["check"] == "exact"
+    assert res["heard"] == "Паштет"
+    assert len(locator_calls) == 2  # 1 locate + 1 second-opinion rescue on the cut
+
+
+def test_prepare_word_clips_never_starves_rare_word_on_poisoned_miss_cache(tmp_path, monkeypatch):
+    import asyncio
+    import io
+    import wave
+    from slavik_bot import archive_clips as ac
+
+    # Poison picks.json with legacy miss (no ts) — exact #4794 reproduction!
+    (tmp_path / "picks.json").write_text(
+        json.dumps({"паштет|KVxLUhXhLIw|12323.199": {"cut": [12323.219, 12323.639], "heard": "пожрет", "check": "miss"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x01" * 16000)
+    fake_wav = bio.getvalue()
+
+    async def fake_resolve(_vid):
+        return ("http://v", "http://a")
+
+    async def fake_cut_audio_wav(_vid, _st, _en, pad=True):
+        return fake_wav
+
+    async def fake_cut_video(_vid, _st, _en, dst):
+        Path(dst).write_bytes(b"\x00" * 4096)
+        return True
+
+    monkeypatch.setattr(ac, "resolve_streams", fake_resolve)
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_cut_audio_wav)
+    monkeypatch.setattr(ac, "cut_video", fake_cut_video)
+
+    class _FakeArch:
+        def words(self, text, speaker="", limit=10):
+            return {
+                "words": {
+                    "паштет": [{"video_id": "KVxLUhXhLIw", "video": "Test", "at": "3:25:23", "start_sec": 12323.199, "end_sec": 12323.66, "aligned": True, "quality": 1.0}]
+                },
+                "near_forms": {},
+            }
+
+        def phrases(self, text, speaker="", limit=10):
+            return {"chunks": []}
+
+    written: dict[str, bytes] = {}
+
+    def fake_write(name: str, data: bytes) -> str:
+        written[name] = data
+        return f"/workspace/{name}"
+
+    async def good_stt(_wav: bytes) -> str:
+        return "паштет"
+
+    res = asyncio.run(
+        ac.prepare_word_clips(
+            _FakeArch(),
+            [{"speaker": "Гемини", "text": "Паштет"}],
+            write=fake_write,
+            cache_dir=tmp_path,
+            stt=good_stt,
+            tts=None,
+            tts_fill=False,
+        )
+    )
+    assert res["ok"] is True
+    assert res["not_made"] == []
+    assert len(res["clips"]) == 1
+    assert res["clips"][0]["word"] == "Паштет"
+    assert res["clips"][0]["check"] == "exact"
+
+
+def test_word_splice_trim_plans_finds_inflected_superstrings():
+    from collections import Counter
+    from slavik_bot.word_splice import trim_plans
+
+    own = Counter({"паштета": 5, "паштетом": 2, "паштет": 1, "паштетница": 4, "привет": 100})
+    assert trim_plans("Паштет", own) == ["паштета", "паштетом"]
+    assert trim_plans("кот", Counter({"кота": 5})) == []  # <4 chars ignored
+
+
+def test_video_describe_timeout_skips_second_attempt_and_falls_back(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import httpx
+    from slavik_bot.llm import LLMClient
+
+    calls = 0
+
+    class _TimeoutHTTP:
+        async def post(self, *a, **kw):
+            nonlocal calls
+            calls += 1
+            raise httpx.ReadTimeout("timed out")
+
+    st = SimpleNamespace(
+        default_video_model="openrouter/stealth/tinsel-alpha",
+        default_aux_model="fake-aux",
+        default_audio_model="fake-audio",
+        openrouter_api_key="sk-test",
+        openrouter_base_url="https://openrouter.ai/api/v1",
+    )
+    client = LLMClient.__new__(LLMClient)
+    client.settings = st
+    client._http = _TimeoutHTTP()
+    client._openrouter_headers = lambda: {}
+    client._dispatch_usage = lambda **kw: None
+
+    async def fake_prep(video_bytes, **kw):
+        return (b"0" * 1024, "video/mp4", {"duration": 7.0, "width": 1280, "height": 720, "vcodec": "h264", "has_audio": False})
+
+    async def fake_sheet(video_bytes, **kw):
+        return b"\xff\xd8\xff" + b"\x00" * 512
+
+    async def fake_vision(*a, **kw):
+        return "Раскадровка: Гемини у стола"
+
+    client._prepare_video_for_tinsel = fake_prep
+    client._build_timestamped_contact_sheet = fake_sheet
+    client.vision_describe = fake_vision
+
+    out = asyncio.run(client.video_describe(b"x" * 1024, include_audio=False, video_timeout_sec=42.0))
+    assert calls == 1  # NEVER wastes a second full timeout!
+    assert out["ok"] is True
+    assert out["engine"] == "fallback_contact_sheet"
+    assert "Гемини" in out["visual"]
+
+
+

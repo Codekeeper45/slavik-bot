@@ -97,13 +97,14 @@ class VideoInspectMixin:
         )
         aud_mdl = self.ctx.chat.get("audio_model_override") or self.ctx.settings.default_audio_model
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        in_director = bool(getattr(self.ctx, "_in_video_director", False))
         q = (question or "").strip()
         prompt = (
-            f"Ответь подробно и точно на русском по этому видео в динамике (с таймкодами ключевых моментов, "
-            f"видимым текстом, персонажами, действиями и качеством картинки): {q}"
+            f"Ответь сжато и точно по фактам на русском по этому видео (таймкоды ключевых моментов, "
+            f"видимый текст/таблички, персонажи, действия и качество картинки, без воды): {q}"
             if q else
-            "Подробно опиши на русском всё, что происходит в этом видео по ходу времени (таймкоды сцен, персонажи, "
-            "действия, эмоции, видимый текст/субтитры, визуальные эффекты и главный смысл/панчлайн)."
+            "Кратко и точно опиши на русском, что происходит в этом видео по ходу времени (таймкоды сцен, персонажи, "
+            "действия, видимый текст/субтитры и главный смысл)."
         )
         res = await self.ctx.llm.video_describe(
             raw_video,
@@ -116,6 +117,7 @@ class VideoInspectMixin:
             audio_model=aud_mdl,
             vision_fallback_model=vis_mdl,
             allow_nsfw=allow_nsfw,
+            video_timeout_sec=(42.0 if in_director else 55.0),
         )
         if not res.get("ok"):
             return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('fallback_reason') or 'ошибка модели'}."

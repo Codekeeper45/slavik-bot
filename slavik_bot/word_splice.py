@@ -30,12 +30,28 @@ log = logging.getLogger("slavik.word_splice")
 CONTINUANT = set("аеиоуыэюяйлмнрсшщжзфвх")
 GRID = (-0.04, 0.0, 0.04)
 MIN_LEN = 3
-HEADS = 3
-TAILS = 5
+HEADS = 2
+TAILS = 3
+TRIM_GRID = (0.0, -0.04, 0.04, -0.08)
 
 
 def _norm(s: str) -> str:
     return (s or "").lower().replace("ё", "е")
+
+
+def trim_plans(target: str, own: Counter) -> list[str]:
+    """Speaker words that are `target` + 1-2 trailing inflected letters (e.g. «паштета» -> «паштет»).
+    A single-take tail trim beats a 2-word splice in both speed and audio naturalness (#4794)."""
+    t = _norm(target)
+    if len(t) < 4:
+        return []
+    cands = [
+        (len(w) - len(t), -int(own[w]), w)
+        for w in own
+        if w != t and w.startswith(t) and 1 <= len(w) - len(t) <= 2
+    ]
+    cands.sort()
+    return [w for _, _, w in cands[:3]]
 
 
 def plans(target: str, own: Counter) -> list[tuple[str, int, str, list[str]]]:
@@ -168,6 +184,63 @@ async def splice_word(
             return None
         return pk, _pcm(raw_w)
 
+    # 0. Fast single-take tail-trim when the speaker already said an inflected superstring (e.g. «паштета» -> «паштет»)
+    for donor_w in trim_plans(t, own):
+        got_d = await _audio(donor_w)
+        if not got_d:
+            continue
+        hp, h_audio = got_d
+        hd = len(h_audio) / 16000
+        if hd < 0.16:
+            continue
+        base_cut = (len(t) / len(donor_w)) * hd
+
+        async def _trim_trial(dt: float) -> Optional[tuple[float, str, str]]:
+            clen = base_cut + dt
+            if not (0.12 <= clen <= hd - 0.03):
+                return None
+            seg = h_audio[: int(clen * 16000)].copy()
+            fade_n = min(192, len(seg))
+            if fade_n > 0:
+                seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+            async with trial_sem:
+                heard = await stt(_wav(seg, 0.12))
+            return clen, heard, ac.heard_verdict(t, heard)
+
+        tr_raw = await asyncio.gather(*(_trim_trial(dt) for dt in TRIM_GRID), return_exceptions=True)
+        tr_ok = [r for r in tr_raw if isinstance(r, tuple) and r[2] == "exact"]
+        log.info("trim %s/%s: %s %d/%d exact", speaker, t, donor_w, len(tr_ok), len(TRIM_GRID))
+        for clen, _heard, _v in tr_ok[:2]:
+            seg = h_audio[: int(clen * 16000)].copy()
+            fade_n = min(192, len(seg))
+            if fade_n > 0:
+                seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+            if confirm is not None:
+                try:
+                    async with trial_sem:
+                        second = await confirm(_wav(seg, 0.25))
+                except Exception:  # noqa: BLE001
+                    second = ""
+                if second and ac.heard_verdict(t, second) != "exact":
+                    continue
+                if not second and len(tr_ok) < 2:
+                    continue
+            elif len(tr_ok) < 2:
+                continue
+            out = await _render_trim(hp, clen, cache)
+            if not out:
+                break
+            w16 = await _wav16(out)
+            if not w16 or len(w16) < 200:
+                continue
+            async with trial_sem:
+                final = await stt(_wav(_pcm(w16), 0.10))
+            if ac.heard_verdict(t, final) != "exact":
+                log.info("trim %s: final clip heard as %r", t, final)
+                continue
+            return {"path": out, "heard": final, "head": {**hp, "word": donor_w, "keep": t},
+                    "tail": {**hp, "word": donor_w, "from": ""}}
+
     for head, p, suffix, tails in plans(t, own):
         got = await asyncio.gather(_audio(head), *(_audio(w) for w in tails), return_exceptions=True)
         if not got[0] or isinstance(got[0], BaseException):
@@ -239,6 +312,30 @@ async def _wav16(mp4: Path) -> bytes:
             pass
         return b""
     return out or b""
+
+
+async def _render_trim(hp: dict[str, Any], cut_len: float, cache: Path) -> Optional[Path]:
+    """Clean single-source trim of an inflected superstring word (zero splice seam)."""
+    from . import archive_clips as ac
+
+    hst = max(0.0, float(hp["cut"][0]))
+    dur = max(0.10, float(cut_len))
+    src_clip = cache / f"splh_{hp['video_id']}_{int(hst * 1000)}_{int(dur * 1000)}.mp4"
+    if not (src_clip.is_file() and src_clip.stat().st_size > 1000):
+        src_clip.unlink(missing_ok=True)
+        if not await ac.cut_video(hp["video_id"], hst, hst + dur + 0.04, src_clip):
+            return None
+    out = cache / f"spl_{uuid.uuid4().hex[:10]}.mp4"
+    fade_st = max(0.0, dur - 0.015)
+    ok = await ac._run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src_clip),
+        "-vf", f"trim=0:{dur:.3f},setpts=PTS-STARTPTS",
+        "-af", f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,afade=t=out:st={fade_st:.3f}:d=0.015",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
+        str(out),
+    ], timeout=45)
+    return out if ok and out.is_file() and out.stat().st_size > 1000 else None
 
 
 async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, td: float,

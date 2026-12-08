@@ -149,6 +149,15 @@ def _close(a: str, b: str) -> bool:
     if len(a) >= 5 and len(b) >= 5 and abs(len(a) - len(b)) <= 1:
         if a.translate(_RU_VOWEL_FOLD) == b.translate(_RU_VOWEL_FOLD):
             return True
+    # Cyrillic <-> ASCII Latin brand/name match (e.g. «чатгпт» == «ChatGPT», «гемини» == «Gemini»)
+    if _CYR_RE.search(a) and _LATIN_RE.match(b):
+        if any(c == a or (len(a) >= 4 and difflib.SequenceMatcher(None, a, c).ratio() >= 0.85)
+               for c in _latin_to_cyrillic_candidates(b)):
+            return True
+    if _CYR_RE.search(b) and _LATIN_RE.match(a):
+        if any(c == b or (len(b) >= 4 and difflib.SequenceMatcher(None, b, c).ratio() >= 0.85)
+               for c in _latin_to_cyrillic_candidates(a)):
+            return True
     return False
 
 
@@ -511,8 +520,8 @@ LOCATE_LEN = 2.4
 TAIL_EXTEND = True     # energy-based end extension after the STT end (08.12)
 PHRASES = True         # runs of words said together are cut as one clip (08.12)
 SPLICE = True          # a missing word built from two of the speaker's words before TTS (08.12)
-SPLICE_BUDGET_S = 75.0  # all splices of one mashup run in parallel within this; real voice is worth ~30 s more (Owner:
-                        # quality over speed), and the deadline still leaves 45 s for the TTS fallback
+SPLICE_BUDGET_S = 30.0  # bounded so one unfindable word never burns 60+ s (#4794)
+MISS_CACHE_TTL_S = 1800.0  # transient STT misses expire after 30 min; exact hits stay cached permanently
 
 
 # A locator: (word-timestamp STT call, trim into its start, trim into its end). Measured 08.12 on 30 words by ear
@@ -682,6 +691,23 @@ def _lost_letters(word: str, heard: str, verdict: str) -> int:
     return max(1, len(edge) - kept)
 
 
+async def _locator_hear(wav: bytes, locate: Any) -> str:
+    """Independent second-opinion STT using the word-timestamp locator (e.g. Scribe v2) when primary STT
+    mishears an isolated rare/proper noun that the locator already confirmed in sentence context (#4794)."""
+    if not wav or locate is None:
+        return ""
+    locs = [(locate, 0.0, 0.0)] if callable(locate) else ([locate] if isinstance(locate, tuple) else list(locate or ()))
+    for fn, _, _ in locs[:1]:
+        try:
+            words = await fn(wav)
+            txt = " ".join(str(w.get("word") or "").strip() for w in (words or []) if str(w.get("word") or "").strip())
+            if txt:
+                return txt
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
 async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], Awaitable[str]],
                           sem: asyncio.Semaphore, locate: Any,
                           located: "Optional[asyncio.Task[tuple[Optional[tuple[float, float]], float, bytes]]]" = None,
@@ -739,7 +765,28 @@ async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], 
     if tried:            # a trim that made it worse is undone
         verdict, heard, st, en = min(tried, key=lambda x: _RANK[x[0]])
     return {**cd, "cut": [round(st, 3), round(en, 3)], "heard": heard, "check": verdict,
+            **({"_located": True} if (located_hit or cd.get("aligned")) else {}),
             **({"error": True} if failed and not tried else {})}
+
+
+async def _second_opinion_rescue(word: str, cand: dict[str, Any], sem: asyncio.Semaphore, locate: Any) -> dict[str, Any]:
+    """Only when ALL archive candidates missed on primary LLM-STT (e.g. Gemini heard «пожрет» on the only
+    «паштет» clip in the archive, #4794), ask the independent word-timestamp locator STT on the exact cut."""
+    if locate is None or len(_TOKEN_RE.findall(_norm(word))) != 1 or not cand.get("_located"):
+        return cand
+    st, en = float(cand["cut"][0]), float(cand["cut"][1])
+    async with sem:
+        try:
+            wav = await cut_audio_wav(cand["video_id"], st, en)
+            alt_heard = await _locator_hear(wav, locate) if wav else ""
+        except Exception:  # noqa: BLE001
+            return cand
+    if not alt_heard:
+        return cand
+    alt_v = heard_verdict(word, alt_heard)
+    if alt_v not in ("miss", "silent"):
+        return {**cand, "heard": alt_heard, "check": alt_v}
+    return cand
 
 
 async def pick_clip(word: str, cands: list[dict[str, Any]], stt: Optional[Callable[[bytes], Awaitable[str]]],
@@ -767,15 +814,26 @@ async def pick_clip(word: str, cands: list[dict[str, Any]], stt: Optional[Callab
         spec = asyncio.create_task(_locate(word, cands[1], locate, sem))
     try:
         first = await _hear_candidate(word, cands[0], stt, sem, locate)
-        if first["check"] == "exact" or len(pool) == 1:
+        if first["check"] == "exact":
+            return first
+        if len(pool) == 1:
+            if first["check"] == "miss":
+                return await _second_opinion_rescue(word, first, sem, locate)
             return first
         rest = await asyncio.gather(_hear_candidate(word, cands[1], stt, sem, locate, located=spec),
                                     *(_hear_candidate(word, cd, stt, sem, locate) for cd in cands[2:]))
         spec = None
-        best = min([first, *rest], key=lambda g: _RANK[g["check"]])     # stable: earlier (better ranked) wins ties
+        all_heard = [first, *rest]
+        best = min(all_heard, key=lambda g: _RANK[g["check"]])     # stable: earlier (better ranked) wins ties
         if best["check"] in ("miss", "silent") and len(pool) > CANDIDATES:
             extra = await asyncio.gather(*(_hear_candidate(word, cd, stt, sem, locate) for cd in pool[CANDIDATES:]))
-            best = min([best, *extra], key=lambda g: _RANK[g["check"]])
+            all_heard.extend(extra)
+            best = min(all_heard, key=lambda g: _RANK[g["check"]])
+        if best["check"] == "miss" and locate is not None:
+            for cand in all_heard[:3]:
+                rescued = await _second_opinion_rescue(word, cand, sem, locate)
+                if rescued["check"] not in ("miss", "silent"):
+                    return rescued
         return best
     finally:
         if spec is not None and not spec.done():
@@ -1135,26 +1193,33 @@ async def prepare_word_clips(
 
     # 2-4 as a pipeline: each clip is cut as soon as it is chosen; the missing words are voiced while the cuts run
     # (08.12: hear -> cut -> TTS one after another cost ~30-60 s of waiting)
+    def _is_fresh_cached_miss(word_s: str, k: Optional[dict[str, Any]], now_ts: float) -> bool:
+        if not k or k.get("check") != "miss":
+            return False
+        if _phonetic_located_match(word_s, str(k.get("heard") or "")):
+            return False
+        ts_val = float(k.get("ts") or 0.0)
+        # Legacy entries without `ts` or older than MISS_CACHE_TTL_S expire so rare words never stay poisoned (#4794)
+        return ts_val > 0.0 and (now_ts - ts_val) < MISS_CACHE_TTL_S
+
     async def _choose(u: dict[str, Any]) -> None:
+        orig_cand_count = len(u["cands"])
         if stt is not None and u["cands"]:
-            # heard before (any mashup since): an exact clip is reused at once, a known miss is not heard again
+            # heard before (any mashup since): an exact clip is reused at once, a fresh miss is deprioritized
             known = [(cd, picks.get(_pick_key(u["word"], cd))) for cd in u["cands"]]
             hit = next(((cd, k) for cd, k in known[:CANDIDATES] if k and k.get("check") == "exact"
                         and not (avoid and _used(cd))), None)
             if hit:
                 u["pick"] = {**hit[0], **hit[1], "cached": True}
                 return
-            # «silent» is often the STT giving up (or a 429 answered with nothing): only a hard heard «miss» is skipped
-            # (never skip a cached miss that was just a 1-consonant phonetic near-twin like «ношу» -> «прошу»)
-            u["cands"] = [
-                cd for cd, k in known
-                if not (k and k.get("check") == "miss" and not _phonetic_located_match(u["word"], str(k.get("heard") or "")))
-            ]
+            now_ts = time.time()
+            fresh_cands = [cd for cd, k in known if not _is_fresh_cached_miss(u["word"], k, now_ts)]
+            # Never starve a rare word whose only 1-2 archive occurrences had a transient STT miss (#4794 «Паштет»)
+            u["cands"] = fresh_cands if fresh_cands else [cd for cd, _ in known[:2]]
         u["pick"] = await pick_clip(u["word"], u["cands"], stt, hear_sem, locate) if u["cands"] else None
         p = u["pick"]
         if p and stt is not None and p.get("check") != "unchecked" and not p.get("error"):
-            # Do not permanently poison picks.json when a Cyrillic target was misheard as ASCII English
-            # (08.12 #4708: fallback STT heard «мяу» as «Now» and cached a permanent miss)
+            # Do not permanently poison picks.json on ASCII hallucinations or rare 1-2 occurrence words (#4708, #4794)
             heard_s = str(p.get("heard") or "").strip()
             ascii_hallucination = (
                 p["check"] == "miss"
@@ -1162,8 +1227,11 @@ async def prepare_word_clips(
                 and bool(heard_s)
                 and not _CYR_RE.search(heard_s)
             )
-            if not ascii_hallucination:
-                entry = {"cut": p["cut"], "heard": heard_s, "check": p["check"]}
+            skip_rare_miss = p["check"] == "miss" and orig_cand_count <= 2
+            if not ascii_hallucination and not skip_rare_miss:
+                entry: dict[str, Any] = {"cut": p["cut"], "heard": heard_s, "check": p["check"]}
+                if p["check"] == "miss":
+                    entry["ts"] = round(time.time(), 1)
                 picks[_pick_key(u["word"], p)] = entry
                 new_picks[_pick_key(u["word"], p)] = entry
         # «miss» on every occurrence: the character's voice via TTS. An empty hearing («silent») is far more often the
@@ -1347,8 +1415,9 @@ async def prepare_word_clips(
             got = None
         if got:
             hp = got["head"]
+            src_words = [hp["word"]] if not got["tail"].get("from") else [hp["word"], got["tail"]["word"]]
             tk["pick"] = {**hp, "check": "exact", "heard": got["heard"], "spliced": True,
-                          "spliced_from": [hp["word"], got["tail"]["word"]]}
+                          "spliced_from": src_words}
             tk["file"] = write(f"aw_{i:02d}_spl_{uuid.uuid4().hex[:4]}.mp4", Path(got["path"]).read_bytes())
             spliced.append(tk["word"])
 
