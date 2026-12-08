@@ -1448,16 +1448,17 @@ class SandboxBridgeMixin:
 
         if method == "send_dice":
             from telethon.tl.types import InputMediaDice
-            em = str(args.get("emoji") or "🎲").strip()
-            if em not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
-                em = "🎲"
+            from ..context_enrichment import format_dice_desc, resolve_dice_emoji
+            em = resolve_dice_emoji(str(args.get("emoji") or "🎲"))
             self._consume_media_send()
-            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=c.msg_id))
+            _rt = c.msg_id or (int(c.thread_id) if getattr(c, "thread_id", 0) else None)
+            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=_rt))
             val = getattr(getattr(sent, "media", None), "value", None)
             sent_id = sent.id if sent else None
-            await self._record_bot_media(sent_id, "dice", f"{em} выпало {val}", caption="")
+            desc = format_dice_desc(em, val)
+            await self._record_bot_media(sent_id, "кубик", desc, caption="")
             c.sent_media_in_turn = True
-            return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val}
+            return {"ok": True, "sent_msg_id": sent_id, "emoji": em, "value": val, "result": desc}
 
         if method == "chat_sql":
             from .primitives import exec_chat_sql

@@ -245,6 +245,64 @@ def format_poll_media_desc(snap: dict[str, Any]) -> str:
     return f"{kind}: «{snap.get('question', '')}»" + (f" [{opts_s}]" if opts_s else "")
 
 
+DICE_EMOJIS = ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰")
+_DICE_ALIAS_MAP = (
+    ("🎯", ("🎯", "дартс", "мишен", "dart")),
+    ("🏀", ("🏀", "баскет", "кольц", "basket")),
+    ("⚽", ("⚽", "футбол", "мяч", "гол", "football", "soccer")),
+    ("🎳", ("🎳", "боулинг", "кегл", "страйк", "bowl")),
+    ("🎰", ("🎰", "слот", "автомат", "казино", "рулет", "джекпот", "slot")),
+    ("🎲", ("🎲", "кубик", "кост", "dice", "roll")),
+)
+_SLOT_SYMBOLS = ("BAR", "🍇", "🍋", "7️⃣")
+
+
+def resolve_dice_emoji(raw: str = "") -> str:
+    """Resolve Telegram interactive dice emoticon from raw emoji or RU/EN alias (default 🎲)."""
+    s = str(raw or "").strip()
+    if s in DICE_EMOJIS:
+        return s
+    for em in DICE_EMOJIS:
+        if em in s:
+            return em
+    low = s.lower()
+    for em, keys in _DICE_ALIAS_MAP:
+        if any(k in low for k in keys):
+            return em
+    return "🎲"
+
+
+def format_dice_desc(emoticon: str, value: Optional[int]) -> str:
+    """Format Telegram MessageMediaDice (🎲🎯🏀⚽🎳🎰) with exact decoded result."""
+    em = str(emoticon or "🎲").strip() or "🎲"
+    if value is None:
+        return em
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return f"{em} выпало {value}"
+    if em == "🎲":
+        return f"🎲 выпало {v}/6"
+    if em == "🎯":
+        tag = " (в яблочко!)" if v == 6 else (" (мимо)" if v == 1 else "")
+        return f"🎯 бросок {v}/6{tag}"
+    if em == "🏀":
+        tag = " (чисто в кольцо!)" if v == 5 else (" (попал!)" if v == 4 else " (мимо)")
+        return f"🏀 бросок {v}/5{tag}"
+    if em == "⚽":
+        tag = " (в девятку!)" if v == 5 else (" (гол!)" if v >= 3 else " (мимо)")
+        return f"⚽ удар {v}/5{tag}"
+    if em == "🎳":
+        tag = " (страйк!)" if v == 6 else (" (мимо)" if v == 1 else "")
+        return f"🎳 бросок {v}/6{tag}"
+    if em == "🎰" and 1 <= v <= 64:
+        b = v - 1
+        r1, r2, r3 = _SLOT_SYMBOLS[b & 3], _SLOT_SYMBOLS[(b >> 2) & 3], _SLOT_SYMBOLS[(b >> 4) & 3]
+        tag = " (джекпот!)" if v == 64 else (" (три в ряд!)" if r1 == r2 == r3 else "")
+        return f"🎰 {r1} {r2} {r3}{tag} ({v}/64)"
+    return f"{em} выпало {v}"
+
+
 def extract_poll_update_snapshot(
     upd: Any,
     *,

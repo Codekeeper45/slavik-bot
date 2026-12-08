@@ -244,6 +244,10 @@ class ToolDispatchMixin:
                 name = _rem_map[act]
             elif name == "chat_game":
                 act = str(args.get("action") or "").strip().lower()
+                if act == "dice":
+                    from .primitives import exec_send_dice
+                    em_arg = str(args.get("emoji") or args.get("topic") or args.get("target") or "🎲")
+                    return await exec_send_dice(c, emoji=em_arg, record_fn=self._record_bot_media)
                 if act == "start":
                     name = "game_start"
                 elif act == "action":
@@ -255,7 +259,7 @@ class ToolDispatchMixin:
                 elif act == "leaderboard":
                     name = "game_leaderboard"
                 else:
-                    return "Неизвестное action для chat_game (start|action|status|leaderboard)."
+                    return "Неизвестное action для chat_game (start|action|status|leaderboard|dice)."
             elif name == "pinterest":
                 act = str(args.get("action") or "").strip().lower()
                 if act == "search":

@@ -46,6 +46,7 @@ from telethon.tl.types import (
     DocumentAttributeVideo,
     InputStickerSetID,
     InputStickerSetShortName,
+    MessageMediaDice,
     MessageMediaDocument,
     MessageMediaPhoto,
     PeerChannel,
@@ -71,6 +72,7 @@ from .context_enrichment import (
     extract_custom_emojis_hint,
     extract_poll_snapshot,
     extract_webpage_preview,
+    format_dice_desc,
     format_poll_media_desc,
     is_meaningful_edit,
 )
@@ -1197,6 +1199,11 @@ class SlavikUserbot:
         psnap = extract_poll_snapshot(msg, 0, 0)
         if psnap:
             return "опрос", format_poll_media_desc(psnap)
+        if isinstance(media, MessageMediaDice) or type(media).__name__ == "MessageMediaDice":
+            return "кубик", format_dice_desc(
+                str(getattr(media, "emoticon", "") or "🎲"),
+                getattr(media, "value", None),
+            )
         return type(media).__name__, ""
 
     @staticmethod

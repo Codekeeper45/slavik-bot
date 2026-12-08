@@ -34,6 +34,8 @@ _MEDIA_LABELS = {
     "video_note": "кружок",
     "audio": "аудио",
     "document": "файл",
+    "dice": "кубик",
+    "MessageMediaDice": "кубик",
 }
 
 

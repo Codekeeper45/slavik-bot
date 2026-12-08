@@ -684,11 +684,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_game",
-            "description": "КОГДА: ведущий чат-игр (clocktower «Башня», spy, danetki, quiz, crop_guess, custom_show): start, action, status, leaderboard. Для «Башни» читай read_skill('clocktower_snv').",
+            "description": "КОГДА: чат-игры (clocktower → read_skill('clocktower_snv'), spy, danetki, quiz, crop_guess, custom_show) и TG-эмодзи action='dice' (topic='🎲|🎯|🏀|⚽|🎳|🎰').",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "action", "status", "leaderboard"]},
+                    "action": {"type": "string", "enum": ["start", "action", "status", "leaderboard", "dice"]},
                     "game_type": {"type": "string", "enum": ["danetki", "spy", "quiz", "crop_guess", "custom_show", "clocktower"]},
                     "topic": {"type": "string"},
                     "players": {"type": "array", "items": {"type": "string"}},
@@ -908,7 +908,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: без Docker прочитать плейбуки `skills/*.md` (`video_studio`, `art_and_references`, `stream_moments` и др.) и/или SDK (`include_api_help`).",
+            "description": "КОГДА: без Docker прочитать `skills/*.md` (`video_studio`, `art_and_references`, `chat_games_and_polls`, `stream_moments` и др.) и SDK (`include_api_help`).",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -1195,3 +1195,28 @@ async def exec_telegram_poll(
     ctx.sent_media_in_turn = True
     kind_lbl = "викторина" if is_quiz else "опрос"
     return f"Нативный {kind_lbl} отправлен в чат (#{mid}): «{q}» ({len(opts)} вариантов)."
+
+
+async def exec_send_dice(ctx: Any, *, emoji: str = "🎲", record_fn: Any = None) -> str:
+    """Host-side zero-Docker Telegram interactive dice sender (🎲🎯🏀⚽🎳🎰)."""
+    if ctx.client is None:
+        return "Telegram-клиент недоступен."
+    from telethon.tl.types import InputMediaDice
+    from ..context_enrichment import format_dice_desc, resolve_dice_emoji
+
+    em = resolve_dice_emoji(emoji)
+    reply_target = ctx.msg_id or (int(ctx.thread_id) if getattr(ctx, "thread_id", 0) else None)
+    sent = await ctx.sender.run_action_safe(
+        ctx.chat_id,
+        lambda: ctx.client.send_file(ctx.chat_id, InputMediaDice(emoticon=em), reply_to=reply_target),
+    )
+    mid = int(getattr(sent, "id", 0) or 0)
+    val = getattr(getattr(sent, "media", None), "value", None)
+    desc = format_dice_desc(em, val)
+    if mid:
+        ctx.sent_msg_ids_in_turn.append(mid)
+    if callable(record_fn):
+        await record_fn(mid or None, "кубик", desc, caption="")
+    ctx.sent_media_in_turn = True
+    ctx.media_sends_in_turn = int(getattr(ctx, "media_sends_in_turn", 0) or 0) + 1
+    return f"Интерактивный эмодзи отправлен в чат (#{mid}): {desc} (value={val})."

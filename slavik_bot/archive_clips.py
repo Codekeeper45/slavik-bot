@@ -152,6 +152,30 @@ def _close(a: str, b: str) -> bool:
     return False
 
 
+def _phonetic_located_match(target: str, heard: str) -> str:
+    """When a word-timestamp locator ALREADY confirmed `target` in full sentence context, short isolated clips
+    (0.25-0.4s) occasionally suffer 1-onset/offset consonant confusion (e.g. «ношу» -> «прошу», shared «ошу»).
+    Return 'cut_head' or 'cut_tail' if `heard` is a single Cyrillic phonetic twin, else ''."""
+    tt = _TOKEN_RE.findall(_norm(target))
+    hs = _TOKEN_RE.findall(_norm(heard))
+    if len(tt) != 1 or len(hs) != 1:
+        return ""
+    t, h = tt[0], hs[0]
+    if len(t) < 4 or len(h) < 4 or abs(len(t) - len(h)) > 1:
+        return ""
+    if not (_CYR_RE.search(t) and _CYR_RE.search(h)):
+        return ""
+    tf, hf = t.translate(_RU_VOWEL_FOLD), h.translate(_RU_VOWEL_FOLD)
+    if difflib.SequenceMatcher(None, tf, hf).ratio() < 0.65:
+        return ""
+    need = max(3, min(len(t), len(h)) - 1)
+    if tf[-need:] == hf[-need:]:
+        return "cut_head"
+    if tf[:need] == hf[:need]:
+        return "cut_tail"
+    return ""
+
+
 def _phrase_verdict(tt: list[str], heard: str) -> str:
     """heard_verdict for a run of words: the same verdicts, judged on the run's edges. One misheard word inside a
     run of 3+ is the STT, not the clip (fast speech): it still counts as heard."""
@@ -662,10 +686,12 @@ async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], 
                           ) -> dict[str, Any]:
     st, en = float(cd["start_sec"]), float(cd["end_sec"])
     window, a = b"", 0.0
+    located_hit = False
     if located is not None or (locate is not None and not cd.get("aligned")):
         bounds, a, window = await (located if located is not None else _locate(word, cd, locate, sem))
         if bounds:
             st, en = bounds
+            located_hit = True
     verdict, heard = "miss", ""
     failed = False
     tried: list[tuple[str, str, float, float]] = []
@@ -689,6 +715,10 @@ async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], 
             failed = True        # not heard at all (network, 429): never remembered as a bad occurrence
             break
         verdict = heard_verdict(word, heard)
+        if verdict == "miss" and not is_run and (located_hit or cd.get("aligned")):
+            ph_v = _phonetic_located_match(word, heard)
+            if ph_v:
+                verdict = ph_v
         tried.append((verdict, heard, st, en))
         if verdict == "exact" or attempt == 1:
             break
@@ -1112,8 +1142,12 @@ async def prepare_word_clips(
             if hit:
                 u["pick"] = {**hit[0], **hit[1], "cached": True}
                 return
-            # «silent» is often the STT giving up (or a 429 answered with nothing): only a heard «miss» is skipped
-            u["cands"] = [cd for cd, k in known if not (k and k.get("check") == "miss")]
+            # «silent» is often the STT giving up (or a 429 answered with nothing): only a hard heard «miss» is skipped
+            # (never skip a cached miss that was just a 1-consonant phonetic near-twin like «ношу» -> «прошу»)
+            u["cands"] = [
+                cd for cd, k in known
+                if not (k and k.get("check") == "miss" and not _phonetic_located_match(u["word"], str(k.get("heard") or "")))
+            ]
         u["pick"] = await pick_clip(u["word"], u["cands"], stt, hear_sem, locate) if u["cands"] else None
         p = u["pick"]
         if p and stt is not None and p.get("check") != "unchecked" and not p.get("error"):

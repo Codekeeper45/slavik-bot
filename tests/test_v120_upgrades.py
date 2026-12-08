@@ -374,7 +374,7 @@ def test_21_archive_mashup_auto_qa_marks_bad_speaker_and_rebuilds_once(tmp_path)
     assert calls == ["fetch", "qa_speakers", "mark_bad", "fetch", "build:vidKIMI_GOOD", "verify", "send"]
     assert marked == [("vidMIMO_BAD", 12.3, "Кими", "mashup_visual_qa")]
     rep = am.parse_report(printed[-1])
-    assert rep["speaker_qa"] == {"checked": True, "bad_indices": [0]}
+    assert rep["speaker_qa"] == {"checked": True, "replaced_bad": [0], "bad_indices": []}
 
 
 def test_21_routing_and_constitution_budgets():
@@ -951,6 +951,139 @@ async def test_v1205_sllimit_appends_chat_budget_summary_in_groups(tmp_path):
         assert "Лимит всего чата" not in sent[2]
     finally:
         await db.close()
+
+
+def test_v1206_mashup_phonetic_rescue_and_tts_honesty(monkeypatch):
+    import asyncio
+    import io
+    import wave
+    from slavik_bot import archive_clips as ac
+
+    # 1. _phonetic_located_match catches 1-onset consonant confusion on context-located words («ношу» -> «прошу»)
+    #    without falsely matching unrelated words.
+    assert ac._phonetic_located_match("ношу", "прошу") == "cut_head"
+    assert ac._phonetic_located_match("прошу", "ношу") == "cut_head"
+    assert ac._phonetic_located_match("кот", "рот") == ""
+    assert ac._phonetic_located_match("мама", "папа") == ""
+    assert ac._phonetic_located_match("суп", "прошу") == ""
+
+    # 2. _hear_candidate rescues a context-located word when isolated 0.3s STT mishears onset «н» as «пр»
+    def _wav(sec: float) -> bytes:
+        b = io.BytesIO()
+        with wave.open(b, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x01\x00" * int(16000 * sec))
+        return b.getvalue()
+
+    async def fake_wav(vid, st, en, pad=True):
+        return _wav(max(0.2, en - st))
+
+    async def fake_loc(wav):
+        return [{"word": "не", "start": 0.7, "end": 0.9}, {"word": "ношу", "start": 1.0, "end": 1.32}]
+
+    calls = {"n": 0}
+
+    async def fake_stt(wav: bytes) -> str:
+        calls["n"] += 1
+        return "прошу" if calls["n"] == 1 else "ношу"
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    cd = {"video_id": "E4woSF-cuM0", "start_sec": 5065.48, "end_sec": 5065.92, "aligned": False}
+    got = asyncio.run(ac._hear_candidate("ношу", cd, fake_stt, asyncio.Semaphore(2), [(fake_loc, 0.04, 0.04)]))
+    assert calls["n"] == 2
+    assert got["check"] == "exact"
+    assert got["heard"] == "ношу"
+
+
+@pytest.mark.asyncio
+async def test_v1206_archive_mashup_answer_rule_names_all_tts_words_without_ban():
+    fake_out = am.MARK + json.dumps({
+        "file": "m.mp4",
+        "built": True,
+        "sent": True,
+        "words_total": 10,
+        "from_archive": 7,
+        "voiced_by_tts": ["ношу кандибобер", "женщина", "балерина"],
+        "verify": {"score": 0.95, "missing": [], "extra": []},
+    }, ensure_ascii=False)
+
+    class _FakeExec:
+        ctx = None
+
+        async def execute(self, name, args):
+            return fake_out
+
+    res = await am.exec_archive_mashup(_FakeExec(), {"lines": [{"speaker": "Гигачат", "text": "тест"}]})
+    assert res["ok"] is True
+    assert "ношу кандибобер, женщина, балерина" in res["answer_rule"]
+    assert "Без пометок «фан-монтаж»" in res["answer_rule"]
+
+
+@pytest.mark.asyncio
+async def test_v1206_dice_media_label_slot_decoder_and_zero_docker_tool():
+    from telethon.tl.types import InputMediaDice, MessageMediaDice
+    from slavik_bot.context_enrichment import format_dice_desc, resolve_dice_emoji
+    from slavik_bot.tg_client import SlavikUserbot
+    from slavik_bot.tool_domains.primitives import exec_send_dice
+
+    # 1. Alias resolution & exact decoding for all 6 Telegram dice emojis
+    assert resolve_dice_emoji("кубик") == "🎲"
+    assert resolve_dice_emoji("дартс") == "🎯"
+    assert resolve_dice_emoji("баскетбол") == "🏀"
+    assert resolve_dice_emoji("футбол") == "⚽"
+    assert resolve_dice_emoji("боулинг") == "🎳"
+    assert resolve_dice_emoji("слоты") == "🎰"
+    assert format_dice_desc("🎲", 5) == "🎲 выпало 5/6"
+    assert format_dice_desc("🎯", 6) == "🎯 бросок 6/6 (в яблочко!)"
+    assert format_dice_desc("🏀", 5) == "🏀 бросок 5/5 (чисто в кольцо!)"
+    assert format_dice_desc("⚽", 4) == "⚽ удар 4/5 (гол!)"
+    assert format_dice_desc("🎳", 6) == "🎳 бросок 6/6 (страйк!)"
+    assert format_dice_desc("🎰", 64) == "🎰 7️⃣ 7️⃣ 7️⃣ (джекпот!) (64/64)"
+    assert format_dice_desc("🎰", 1) == "🎰 BAR BAR BAR (три в ряд!) (1/64)"
+
+    # 2. SlavikUserbot._media_label parses incoming MessageMediaDice with emoticon + value (never empty media_desc!)
+    m_dice = SimpleNamespace(media=MessageMediaDice(value=6, emoticon="🎲"))
+    lbl, desc = SlavikUserbot._media_label(m_dice)
+    assert lbl == "кубик"
+    assert desc == "🎲 выпало 6/6"
+
+    # 3. Host-side exec_send_dice sends InputMediaDice with zero Docker and records DB media_desc
+    sent_calls = []
+    rec_calls = []
+
+    class _FakeClient:
+        async def send_file(self, chat_id, media, reply_to=None):
+            sent_calls.append((chat_id, media, reply_to))
+            return SimpleNamespace(id=7777, media=MessageMediaDice(value=4, emoticon=media.emoticon))
+
+    class _FakeSender:
+        async def run_action_safe(self, chat_id, fn):
+            return await fn()
+
+    async def _rec(mid, mtype, mdesc, caption=""):
+        rec_calls.append((mid, mtype, mdesc))
+
+    ctx = SimpleNamespace(
+        client=_FakeClient(),
+        sender=_FakeSender(),
+        chat_id=-100123,
+        msg_id=555,
+        thread_id=0,
+        sent_msg_ids_in_turn=[],
+        sent_media_in_turn=False,
+        media_sends_in_turn=0,
+    )
+    out = await exec_send_dice(ctx, emoji="кубик", record_fn=_rec)
+    assert "🎲 выпало 4/6" in out
+    assert len(sent_calls) == 1 and isinstance(sent_calls[0][1], InputMediaDice) and sent_calls[0][1].emoticon == "🎲"
+    assert sent_calls[0][2] == 555
+    assert rec_calls == [(7777, "кубик", "🎲 выпало 4/6")]
+    assert ctx.sent_media_in_turn is True
+    assert ctx.media_sends_in_turn == 1
+    assert ctx.sent_msg_ids_in_turn == [7777]
+
 
 
 
