@@ -91,6 +91,9 @@ _SPEAKER_ALIASES: dict[str, str] = {
 }
 
 
+
+WORDS_UTT_CAP = 160      # lines heard per word in words(): enough for 5-12 good clips
+
 def _norm(s: str) -> str:
     return (s or "").lower().replace("ё", "е")
 
@@ -688,6 +691,13 @@ class TosterArchive:
     def _has_cuts(conn: sqlite3.Connection) -> bool:
         return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'word_cuts'").fetchone())
 
+    def _aligned_videos(self, conn: sqlite3.Connection) -> set[str]:
+        try:
+            return {str(r[0]) for r in conn.execute(
+                "SELECT DISTINCT video_id FROM word_cuts WHERE score IS NOT NULL").fetchall()}
+        except sqlite3.OperationalError:
+            return set()
+
     def words(
         self,
         query: str,
@@ -758,10 +768,25 @@ class TosterArchive:
 
             for raw_w, norm_w in unique_pairs:
                 utts = utts_for(" OR ".join(f'"{v}"' for v in self._fts_word_variants(raw_w)))
+                # 08.12: «в» or «это» of Тостер is in ~3000 lines, one words-query per line took 13 s (50 s on
+                # Kubik). Only the best few clips are used: hear the likeliest lines (aligned videos, speech bubbles,
+                # no music, spread over videos), at most WORDS_UTT_CAP of them.
+                utts = [u for u in utts if norm_w in _TOKEN_RE.findall(_norm(u["text"]))]
+                if len(utts) > WORDS_UTT_CAP:
+                    aligned_v = self._aligned_videos(conn) if has_cuts else set()
+                    per_vid: dict[str, int] = {}
+
+                    def _prio(u: sqlite3.Row) -> tuple[int, int, int, int]:
+                        v = str(u["video_id"])
+                        per_vid[v] = per_vid.get(v, 0) + 1
+                        txt = _norm(u["text"])
+                        return (0 if v in aligned_v else 1,
+                                0 if str(u["source"] or "") in ("bubble", "voice") else 1,
+                                1 if ("[музыка]" in txt or "[music]" in txt) else 0,
+                                per_vid[v])
+                    utts = sorted(utts, key=_prio)[:WORDS_UTT_CAP]
                 cands: list[tuple[float, dict[str, Any]]] = []
                 for u in utts:
-                    if norm_w not in _TOKEN_RE.findall(_norm(u["text"])):
-                        continue
                     vid = str(u["video_id"])
                     u_st, u_en = float(u["start"]), float(u["end"])
                     cut_cols = ", c.cut_start, c.cut_end, c.clean_before, c.clean_after, c.score" if has_cuts else ""

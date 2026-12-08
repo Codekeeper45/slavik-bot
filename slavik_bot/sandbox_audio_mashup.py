@@ -150,6 +150,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         crossfade_ms: float = 40.0,
         audio_glue: bool = True,
         fade_out: float = 0.6,
+        edge_fade_ms: float = 28.0,
     ) -> dict[str, Any]:
         """Assemble a smooth, visible-cut Sentence-Mixing Musical Mashup ("character sings a song"
         from out-of-context word clips across different videos WITHOUT hiding the original video!).
@@ -184,6 +185,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             v_segs: list[Path] = []
             a_segs: list[Path] = []
             seg_durs: list[float] = []
+            seg_gaps: list[float] = []
 
             for idx, cl in enumerate(used_clips):
                 if not isinstance(cl, dict) or not cl.get("src"):
@@ -214,7 +216,9 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 if cl.get("pause_after") is not None:
                     gap = max(0.0, min(1.5, float(cl["pause_after"])))
                 elif idx == n_total - 1:
-                    gap = max(0.12, def_gap)
+                    # the closing fade lives in this tail only: over the last word it ate it (08.12 bench:
+                    # «…но вы мафия» heard as «…но»)
+                    gap = max(0.12, def_gap, min(1.0, float(fade_out or 0.0)))
                 else:
                     cur_ln = str(cl.get("line") or "").strip().lower()
                     nxt_ln = str(used_clips[idx + 1].get("line") or "").strip().lower()
@@ -255,7 +259,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                     v_chain += f",trim=0:{total_seg_v:.3f},setpts=PTS-STARTPTS,format=yuv420p[vout]"
 
                 # Smooth audio segment: gentle edge fade-in/out + silence tail for breathing pause
-                ed_fade = min(0.028, spoken_dur * 0.20)
+                ed_fade = min(max(0.002, float(edge_fade_ms or 0.0) / 1000.0), spoken_dur * 0.20)
                 fade_out_st = max(0.0, spoken_dur - ed_fade)
                 has_aud = bool(s_info.get("has_audio", True))
                 if has_aud:
@@ -319,6 +323,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 v_segs.append(vseg_p)
                 a_segs.append(aseg_p)
                 seg_durs.append(total_seg_a)
+                seg_gaps.append(gap)
 
             # 1. Lossless video concat (crisp visible cuts + smooth frame holds during breathing pauses)
             list_p = td_p / "vconcat.txt"
@@ -383,7 +388,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
 
             v_info = self.probe_media(vid_only)
             total_dur = max(0.5, float(v_info.get("duration") or sum(seg_durs)))
-            fo = max(0.0, min(total_dur * 0.25, float(fade_out or 0.0)))
+            fo = max(0.0, min(seg_gaps[-1] if seg_gaps else 0.0, float(fade_out or 0.0)))
             fo_st = max(0.0, total_dur - fo)
             afade_s = f",afade=t=out:st={fo_st:.3f}:d={fo:.3f}" if fo >= 0.1 else ""
 
