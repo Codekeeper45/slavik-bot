@@ -799,3 +799,110 @@ def test_v1201_contact_sheet_uses_720px_cells_for_small_batches():
     with Image.open(io.BytesIO(sheet4)) as im4:
         assert im4.width < 1450  # 3 * 460 + padding
 
+
+# ==============================================================================
+# v12.0.4: Decision-1 active dialogue detection, forum topic root fix & per-thread cooldown
+# ==============================================================================
+@pytest.mark.asyncio
+async def test_v1204_forum_topic_root_is_not_treated_as_reply_or_parallel_thread(tmp_path):
+    from slavik_bot.context_threads import build_decision1_thread_state
+
+    db = Database(tmp_path / "forum_d1.db")
+    await db.connect()
+    cid = -1001000001516
+    now = time.time() - 60
+    try:
+        await db.upsert_chat(cid, "Forum")
+        await db.save_message(cid, 26369, 10, "Макс", "max", reply_to_msg_id=None, text="Топик артов", is_bot=False, ts=now - 5000, thread_id=26369)
+        await db.save_message(cid, 29370, 20, "MrOwO", "uwu", reply_to_msg_id=26369, text="Славик сделай фото", is_bot=False, ts=now, thread_id=26369)
+        await db.save_message(cid, 29375, 999, "Славик", "slavik", reply_to_msg_id=29370, text="Ладно, принимаю оплату китами", is_bot=True, ts=now + 10, thread_id=26369)
+        recent = await db.get_recent_messages(cid, limit=10, thread_id=26369)
+
+        state_str, _ = await build_decision1_thread_state(
+            db, chat_id=cid, chat_title="Forum", thread_id=26369, cur_mid=29376,
+            sender_name="Макс", latest_body="Он работает за мои пайки",
+            reply_to_id=26369, recent_msgs=recent,
+        )
+        assert "[ПАРАЛЛЕЛЬНАЯ ТЕМА" not in state_str
+        assert "параллельные темы" not in state_str.lower()
+        assert "-> #26369" not in state_str
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v1204_decision1_addressed_promotes_to_direct_and_respects_per_thread_cooldown(tmp_path):
+    import asyncio
+    from slavik_bot.tg_client import SlavikUserbot
+
+    db = Database(tmp_path / "d1_addr.db")
+    await db.connect()
+    cid = -1001000001516
+    now = time.time()
+    try:
+        await db.upsert_chat(cid, "Forum")
+        await db.update_chat(cid, enabled=1, allow_mentions=1, allow_context_ai=1, context_reply_threshold=0.68, context_reply_cooldown_sec=45)
+        await db.save_message(cid, 29386, 111, "Макс", "max", reply_to_msg_id=None, text="найди арт с танками", is_bot=False, ts=now - 50, thread_id=26369)
+        await db.save_message(cid, 29390, 999, "Славик", "slavik", reply_to_msg_id=29386, text="Нашёл САУ, не уверен что то", is_bot=True, ts=now - 20, thread_id=26369)
+
+        seen_q: list[dict] = []
+
+        class _FakeLLM:
+            def __init__(self, ans_map):
+                self.ans_map = ans_map
+
+            async def decision_evaluate(self, state, questions, **kw):
+                seen_q.append({"state": state, "questions": questions})
+                return {"answers": self.ans_map, "model": "gemini-decision-1", "usage": {"input_tokens": 120}}
+
+        bot = SlavikUserbot.__new__(SlavikUserbot)
+        bot.db = db
+        bot.settings = SimpleNamespace(default_aliases=("славик",), owner_id=1000000001)
+        bot.me = SimpleNamespace(id=999, username="slavik_userbot")
+        bot.games = None
+        bot._last_ctx_decision_ts = {(cid, 0): now - 5.0, (cid, 26369): now - 10.0}  # Topic 0 AND topic 26369 in 45s interjection cooldown!
+        bot._ctx_decision_inflight = set()
+        bot._trigger_meta = {}
+        bot._write_blocked_until = {}
+        bot.llm = _FakeLLM({"addressed_to_slavik": {"noul": 0.92}, "should_reply": {"noul": 0.42}})
+
+        # Message in forum topic #26369 without real reply (Telethon sets reply_to_msg_id=26369, forum_topic=True, reply_to_top_id=None)
+        rt_topic = SimpleNamespace(reply_to_msg_id=26369, forum_topic=True, reply_to_top_id=None)
+        ev = SimpleNamespace(
+            chat_id=cid, id=29391, sender_id=111, is_reply=False, reply_to=rt_topic,
+            message=SimpleNamespace(media=None, reply_to=rt_topic, reply_to_msg_id=26369),
+            get_sender=lambda: asyncio.sleep(0, result=SimpleNamespace(id=111, first_name="Макс", last_name="", username="max", bot=False)),
+        )
+        chat = await db.get_chat(cid)
+        kind = await bot._classify_trigger(ev, "Спасибо, но были ещё варианты с лёгкими танками", chat, is_dm=False)
+        assert kind == "direct", f"Expected direct promotion on addressed_to_slavik, got {kind}"
+        assert seen_q and "addressed_to_slavik" in seen_q[0]["questions"]
+        assert "should_reply" in seen_q[0]["questions"]
+        assert "[ПАРАЛЛЕЛЬНАЯ ТЕМА" not in seen_q[0]["state"]
+
+        # During interjection cooldown in active dialogue, low addressed_to_slavik + high should_reply MUST NOT interject!
+        bot._last_ctx_decision_ts = {(cid, 26369): now - 10.0}
+        bot.llm = _FakeLLM({"addressed_to_slavik": {"noul": 0.15}, "should_reply": {"noul": 0.90}})
+        ev2 = SimpleNamespace(
+            chat_id=cid, id=29392, sender_id=111, is_reply=False, reply_to=rt_topic,
+            message=SimpleNamespace(media=None, reply_to=rt_topic, reply_to_msg_id=26369),
+            get_sender=lambda: asyncio.sleep(0, result=SimpleNamespace(id=111, first_name="Макс", last_name="", username="max", bot=False)),
+        )
+        ok2 = await bot._decide_context_reply(ev2, "Хехе, ну ладно тогда", chat)
+        assert ok2 is False
+
+        # Cooldown in topic #0 MUST NOT block topic #7931!
+        bot._last_ctx_decision_ts = {(cid, 0): now - 2.0}
+        bot.llm = _FakeLLM({"addressed_to_slavik": {"noul": 0.10}, "should_reply": {"noul": 0.85}})
+        rt_7931 = SimpleNamespace(reply_to_msg_id=7931, forum_topic=True, reply_to_top_id=None)
+        ev3 = SimpleNamespace(
+            chat_id=cid, id=29393, sender_id=222, is_reply=False, reply_to=rt_7931,
+            message=SimpleNamespace(media=None, reply_to=rt_7931, reply_to_msg_id=7931),
+            get_sender=lambda: asyncio.sleep(0, result=SimpleNamespace(id=222, first_name="Петя", last_name="", username="petya", bot=False)),
+        )
+        ok3 = await bot._decide_context_reply(ev3, "Ребята, а какой движок сейчас лучший?", chat)
+        assert ok3 is True
+    finally:
+        await db.close()
+
+

@@ -65,9 +65,14 @@ async def build_decision1_thread_state(
                 recent_mids.append(mid)
 
     # 1. Walk UP the trigger message's reply chain (up to 4 hops) from local DB
+    # In Telegram forum supergroups, ordinary non-reply messages carry reply_to_msg_id == thread_id (topic root);
+    # NEVER treat the topic root as an actual reply target or mark the whole topic as [ПАРАЛЛЕЛЬНАЯ ТЕМА]!
+    tid = int(thread_id or 0)
     active_chain_ids: set[int] = set()
     chain_ancestors: list[dict[str, Any]] = []
     walk_id = int(reply_to_id or 0)
+    if tid > 0 and walk_id == tid:
+        walk_id = 0
     hops = 0
     while walk_id > 0 and walk_id not in active_chain_ids and hops < 4:
         active_chain_ids.add(walk_id)
@@ -82,7 +87,8 @@ async def build_decision1_thread_state(
             break
         by_mid[walk_id] = row
         chain_ancestors.append(row)
-        walk_id = int(row.get("reply_to_msg_id") or 0)
+        next_rep = int(row.get("reply_to_msg_id") or 0)
+        walk_id = 0 if (tid > 0 and next_rep == tid) else next_rep
     chain_ancestors.reverse()
 
     # Also mark any recent message replying directly into this chain (siblings/same thread)
@@ -90,6 +96,8 @@ async def build_decision1_thread_state(
         for r in recent:
             rmid = int(r.get("msg_id") or 0)
             r_rep = int(r.get("reply_to_msg_id") or 0)
+            if tid > 0 and r_rep == tid:
+                r_rep = 0
             if rmid > 0 and r_rep in active_chain_ids:
                 active_chain_ids.add(rmid)
 
@@ -97,7 +105,9 @@ async def build_decision1_thread_state(
     missing_reps = {
         int(r.get("reply_to_msg_id") or 0)
         for r in recent[-10:]
-        if int(r.get("reply_to_msg_id") or 0) > 0 and int(r.get("reply_to_msg_id") or 0) not in by_mid
+        if int(r.get("reply_to_msg_id") or 0) > 0
+        and not (tid > 0 and int(r.get("reply_to_msg_id") or 0) == tid)
+        and int(r.get("reply_to_msg_id") or 0) not in by_mid
     }
     if missing_reps and db is not None and hasattr(db, "get_message_by_id"):
         for miss_id in list(missing_reps)[:6]:
@@ -129,6 +139,8 @@ async def build_decision1_thread_state(
             continue
         who = _who_label(r)
         rep_mid = int(r.get("reply_to_msg_id") or 0)
+        if tid > 0 and rep_mid == tid:
+            rep_mid = 0
         rep_tag = ""
         if rep_mid > 0:
             tgt_r = by_mid.get(rep_mid)

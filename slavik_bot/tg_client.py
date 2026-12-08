@@ -2150,6 +2150,9 @@ class SlavikUserbot:
 
         if allow_ctx_ai:
             if await self._decide_context_reply(event, text, chat):
+                _tm = (getattr(self, "_trigger_meta", None) or {}).get((cid, mid)) or {}
+                if str(_tm.get("reason") or "").startswith("context_ai:addressed("):
+                    return "direct"
                 return "context_ai"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
@@ -2222,7 +2225,8 @@ class SlavikUserbot:
             cur = await self.db.conn.execute(
                 """SELECT actor_name, preview FROM chat_feedback
                    WHERE chat_id = ? AND ts >= ? AND trigger_kind IN ('context_ai', 'spontaneous')
-                     AND feedback_kind IN ('reply_to_bot', 'post_autonomous_followup') AND preview != ''
+                     AND feedback_kind IN ('reply_to_bot', 'post_autonomous_followup')
+                     AND length(trim(preview)) >= 3
                    ORDER BY id DESC LIMIT 4""",
                 (int(chat_id), time.time() - hours * 3600.0),
             )
@@ -2282,33 +2286,37 @@ class SlavikUserbot:
             sender_name = "Участник"
 
         now = time.time()
+        thread_id = self._extract_thread_id(getattr(event, "message", None))
+        _msg_obj = getattr(event, "message", None)
+        _rt_obj = getattr(_msg_obj, "reply_to", None)
+        _raw_rep_id = int(
+            getattr(_rt_obj, "reply_to_msg_id", 0)
+            or getattr(_msg_obj, "reply_to_msg_id", 0)
+            or 0
+        )
+        if _rt_obj and getattr(_rt_obj, "forum_topic", False) and getattr(_rt_obj, "reply_to_top_id", None) is None:
+            cur_reply_to_id = 0
+        elif thread_id > 0 and _raw_rep_id == thread_id:
+            cur_reply_to_id = 0
+        else:
+            cur_reply_to_id = _raw_rep_id
+
         try:
             cooldown_sec = max(5, min(3600, int(chat.get("context_reply_cooldown_sec") or 25)))
         except (TypeError, ValueError):
             cooldown_sec = 25
+        cd_key = (chat_id, thread_id)
         last_ts_map = getattr(self, "_last_ctx_decision_ts", None)
         if last_ts_map is None:
             last_ts_map = {}
             self._last_ctx_decision_ts = last_ts_map
-        elapsed_cd = now - last_ts_map.get(chat_id, 0.0)
-        if elapsed_cd < cooldown_sec:
-            rem_cd = round(cooldown_sec - elapsed_cd, 1)
-            self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_skip:cooldown({rem_cd}s)")
-            emit_event(
-                "context_decision_skip",
-                chat_id=chat_id,
-                user_id=sender_uid,
-                msg_id=cur_mid,
-                ok=True,
-                echo_info=False,
-                data={"reason": "cooldown", "remaining_sec": rem_cd, "cooldown_sec": cooldown_sec},
-            )
-            return False
+        elapsed_cd = now - float(last_ts_map.get(cd_key, last_ts_map.get(chat_id, 0.0)) or 0.0)
+
         inflight_set = getattr(self, "_ctx_decision_inflight", None)
         if inflight_set is None:
             inflight_set = set()
             self._ctx_decision_inflight = inflight_set
-        if chat_id in inflight_set:
+        if cd_key in inflight_set:
             self._record_trigger_meta(chat_id, cur_mid, reason="ctx_skip:inflight")
             emit_event(
                 "context_decision_skip",
@@ -2317,7 +2325,34 @@ class SlavikUserbot:
                 msg_id=cur_mid,
                 ok=True,
                 echo_info=False,
-                data={"reason": "inflight"},
+                data={"reason": "inflight", "thread_id": thread_id},
+            )
+            return False
+
+        recent = await self.db.get_recent_messages(
+            chat_id, limit=12, thread_id=thread_id if thread_id > 0 else None
+        )
+        prior_recent = [r for r in recent if int(r.get("msg_id") or 0) != cur_mid]
+        active_slavik_dialogue = False
+        if cur_reply_to_id == 0 and prior_recent:
+            for _rr in prior_recent[-3:]:
+                if _rr.get("is_bot") and (now - float(_rr.get("ts") or 0.0)) <= 180.0:
+                    active_slavik_dialogue = True
+                    break
+
+        interject_in_cooldown = elapsed_cd < cooldown_sec
+        eff_min_cd = 3.0 if active_slavik_dialogue else float(cooldown_sec)
+        if elapsed_cd < eff_min_cd:
+            rem_cd = round(eff_min_cd - elapsed_cd, 1)
+            self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_skip:cooldown({rem_cd}s)")
+            emit_event(
+                "context_decision_skip",
+                chat_id=chat_id,
+                user_id=sender_uid,
+                msg_id=cur_mid,
+                ok=True,
+                echo_info=False,
+                data={"reason": "cooldown", "remaining_sec": rem_cd, "cooldown_sec": cooldown_sec, "thread_id": thread_id},
             )
             return False
 
@@ -2326,16 +2361,11 @@ class SlavikUserbot:
         except (TypeError, ValueError):
             threshold = 0.68
 
-        inflight_set.add(chat_id)
+        inflight_set.add(cd_key)
         t0_dec = time.monotonic()
         state_str = ""
-        thread_id = 0
         recent_mids: list[int] = []
         try:
-            thread_id = self._extract_thread_id(getattr(event, "message", None))
-            recent = await self.db.get_recent_messages(
-                chat_id, limit=12, thread_id=thread_id if thread_id > 0 else None
-            )
             reply_note = await self._ctx_decision_reply_note(event, chat_id)
             feedback_note = await self._ctx_decision_feedback_note(chat_id)
             cur_media_desc = ""
@@ -2365,7 +2395,6 @@ class SlavikUserbot:
                     return False
             latest_body = raw_txt[:400] or cur_media_desc
             from .context_threads import build_decision1_thread_state
-            cur_reply_to_id = int(getattr(getattr(event, "message", None), "reply_to_msg_id", 0) or 0)
             state_str, recent_mids = await build_decision1_thread_state(
                 self.db,
                 chat_id=chat_id,
@@ -2401,28 +2430,49 @@ class SlavikUserbot:
                 }
             else:
                 q_map = {
+                    "addressed_to_slavik": {
+                        "type": "noul",
+                        "instructions": (
+                            "Обращается ли автор [НОВОЕ СООБЩЕНИЕ] прямо к Славику (продолжает активный диалог со Славиком, "
+                            "даёт новую задачу, просьбу, уточнение или правку к его недавнему ответу, либо задаёт ему прямой вопрос — "
+                            "даже без слова «Славик» и без кнопки Reply)?"
+                        ),
+                        "criteria": {
+                            "true": (
+                                "По контексту последних сообщений в этой ветке автор явно пишет именно Славику: "
+                                "отвечает на его недавнюю реплику по существу, уточняет задачу/поиск/арт/перевод "
+                                "(например «другой стиль», «убери ватермарку», «были ещё варианты», «вместо X изобрази Y», "
+                                "«следующая задача»), просит продолжить или задаёт вопрос по его ответу — даже если Славик только что говорил."
+                            ),
+                            "false": (
+                                "Реплика адресована другому человеку или другому боту (по имени/реплаю), это разговор участников "
+                                "между собой, чисто эмоциональное междометие или закрывающая реакция без новой мысли/просьбы "
+                                "(«ок», «спасибо», «хехе», «круто», «ахах», «понятно»), либо вброс не к Славику."
+                            ),
+                        },
+                    },
                     "should_reply": {
                         "type": "noul",
                         "instructions": (
                             "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
-                            "вклиниться прямо сейчас и реально усилить момент (фактом, контраргументом, историей/анекдотом, "
+                            "вклиниться в общую беседу прямо сейчас и реально усилить момент (фактом, контраргументом, историей/анекдотом, "
                             "острой или чёрной шуткой, воспоминанием из чата, стикером/мемом или неожиданным поворотом)?"
                         ),
                         "criteria": {
                             "true": (
-                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость, смешную/абсурдную "
-                                "ситуацию или продолжает недавний диалог со Славиком — и Славик может реально усилить момент "
-                                "новой мыслью, фактом, историей/анекдотом, острой или чёрной шуткой, мемом/стикером или неожиданным углом."
+                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость или смешную/абсурдную "
+                                "ситуацию — и Славик может реально усилить момент новой мыслью, фактом, историей/анекдотом, "
+                                "острой или чёрной шуткой, мемом/стикером или неожиданным углом."
                             ),
                             "false": (
                                 "Участники общаются строго 1-на-1 между собой (или реплика явно адресована другому конкретному "
                                 "участнику по имени/реплаю — например, [НОВОЕ СООБЩЕНИЕ] является ответом не Славику, а другому человеку), "
                                 "по контексту непонятно, о чём речь, чат недавно был недоволен вмешательствами Славика, это разорванный фрагмент мысли из серии коротких сообщений подряд, "
-                                "односложная реакция / хэштег-арт-дамп без темы для развития, Славик только что говорил или "
+                                "односложная реакция / хэштег-арт-дамп без темы для развития, Славик только что говорил в общей беседе или "
                                 "единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
                             ),
                         },
-                    }
+                    },
                 }
             res = await self.llm.decision_evaluate(
                 state=state_str,
@@ -2432,14 +2482,33 @@ class SlavikUserbot:
                 timeout=8.0,
             )
             lat_ms = int((time.monotonic() - t0_dec) * 1000)
-            ans = (res.get("answers") or {}).get("should_reply") or {}
-            score = float(ans.get("noul") or 0.0)
-            ok = score >= threshold
+            answers_all = res.get("answers") or {}
+            ans = answers_all.get("should_reply") or {}
+            ans_addr = answers_all.get("addressed_to_slavik") or {}
+            interject_score = float(ans.get("noul") or 0.0)
+            addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
+            addr_threshold = min(threshold, 0.65)
+            addr_ok = (not use_custom_cond) and bool(ans_addr) and (cur_reply_to_id == 0) and (addr_score >= addr_threshold)
+            interject_ok = (not interject_in_cooldown) and (interject_score >= threshold)
+            ok = addr_ok or interject_ok
+            score = max(addr_score, interject_score) if addr_ok else interject_score
             used_mdl = str(res.get("model") or "gemini-decision-1")
             in_tok = int((res.get("usage") or {}).get("input_tokens") or 0)
-            # Record cooldown on every completed decision (slightly shorter when silent so busy chats still breathe)
-            last_ts_map[chat_id] = time.time() if ok else (time.time() - cooldown_sec * 0.5)
-            reason_s = f"score={score:.3f} {'>=' if ok else '<'} threshold={threshold:.2f}"
+            # Full cooldown after an actual reply; short <=8s anti-burst window after skip so real follow-ups aren't muted.
+            if ok:
+                last_ts_map[cd_key] = time.time()
+            else:
+                skip_cd = min(8.0, cooldown_sec * 0.25)
+                last_ts_map[cd_key] = time.time() - max(0.0, cooldown_sec - skip_cd)
+            if addr_ok:
+                reason_s = f"addressed={addr_score:.3f} >= {addr_threshold:.2f} (interject={interject_score:.3f}/{threshold:.2f})"
+                trig_reason = f"context_ai:addressed({addr_score:.3f}>={addr_threshold:.2f})"
+            else:
+                reason_s = (
+                    f"score={interject_score:.3f} {'>=' if interject_ok else '<'} threshold={threshold:.2f}"
+                    + (f" (addressed={addr_score:.3f}/{addr_threshold:.2f})" if ans_addr else "")
+                )
+                trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_ok else '<'}{threshold:.2f})"
             dec_id = 0
             if hasattr(self.db, "log_decision"):
                 try:
@@ -2451,7 +2520,7 @@ class SlavikUserbot:
                         msg_id=cur_mid,
                         user_id=sender_uid,
                         score=round(score, 4),
-                        threshold=round(threshold, 4),
+                        threshold=round(addr_threshold if addr_ok else threshold, 4),
                         model=used_mdl,
                         latency_ms=lat_ms,
                         reason=reason_s,
@@ -2461,6 +2530,11 @@ class SlavikUserbot:
                             "cooldown_sec": cooldown_sec,
                             "sender_name": sender_name[:60],
                             "raw_ans": ans,
+                            "addressed_score": round(addr_score, 4) if ans_addr else None,
+                            "interject_score": round(interject_score, 4),
+                            "addressed_triggered": addr_ok,
+                            "active_slavik_dialogue": active_slavik_dialogue,
+                            "interject_in_cooldown": interject_in_cooldown,
                             "input_tokens": in_tok,
                             "custom_condition_used": use_custom_cond,
                         },
@@ -2470,9 +2544,9 @@ class SlavikUserbot:
             self._record_trigger_meta(
                 chat_id,
                 cur_mid,
-                reason=f"context_ai({score:.3f}{'>=' if ok else '<'}{threshold:.2f})",
+                reason=trig_reason,
                 decision_score=round(score, 4),
-                decision_threshold=round(threshold, 4),
+                decision_threshold=round(addr_threshold if addr_ok else threshold, 4),
                 decision_log_id=dec_id,
             )
             emit_event(
@@ -2483,10 +2557,17 @@ class SlavikUserbot:
                 ok=True,
                 ms=lat_ms,
                 max_str=3500,
-                state={"triggered": ok, "mode": "context_ai", "thread_id": thread_id},
+                state={
+                    "triggered": ok,
+                    "mode": "context_ai",
+                    "thread_id": thread_id,
+                    "addressed": addr_ok,
+                },
                 data={
                     "score": round(score, 4),
-                    "threshold": round(threshold, 2),
+                    "addressed_score": round(addr_score, 4) if ans_addr else None,
+                    "interject_score": round(interject_score, 4),
+                    "threshold": round(addr_threshold if addr_ok else threshold, 2),
                     "model": used_mdl,
                     "sender": sender_name[:50],
                     "reason": reason_s,
@@ -2563,7 +2644,7 @@ class SlavikUserbot:
             )
             return False
         finally:
-            inflight_set.discard(chat_id)
+            inflight_set.discard(cd_key)
 
     async def _handle_deleted(self, event) -> None:
         chat_id = event.chat_id  # None for private chats / basic groups (Telegram doesn't say where)
