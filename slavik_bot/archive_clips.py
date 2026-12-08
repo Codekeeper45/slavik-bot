@@ -79,6 +79,12 @@ def heard_verdict(target: str, heard: str) -> str:
                 return "head"        # «задонат» for «донат»: the previous word's end glued on
             if len(x) >= len(t) + 2 and x.startswith(t):
                 return "tail"
+            # «горяч» for «горячий», «чина» for «мужчина»: the word itself is clipped, not exact (08.12, #763064:
+            # unstressed endings went quiet and the clip still passed)
+            if len(x) <= len(t) - 2 and t.startswith(x):
+                return "cut_tail"
+            if len(x) <= len(t) - 2 and t.endswith(x):
+                return "cut_head"
             return "exact"
         return "both" if before and after else ("head" if before else "tail")
     if len(t) <= 2 and toks[0].startswith(t) and len(toks[0]) > len(t):
@@ -88,6 +94,11 @@ def heard_verdict(target: str, heard: str) -> str:
         if len(core) >= 2 and x.startswith("-") and (t.endswith(core) or _close(core, t[-len(core):])):
             return "cut_head"
         if len(core) >= 2 and x.endswith("-") and (t.startswith(core) or _close(core, t[:len(core)])):
+            return "cut_tail"
+    if len(toks) == 1 and len(toks[0]) >= 3:       # no hyphen, but plainly a piece of the word
+        if t.endswith(toks[0]):
+            return "cut_head"
+        if t.startswith(toks[0]):
             return "cut_tail"
     return "miss"
 
@@ -253,7 +264,9 @@ async def _locate(word: str, cd: dict[str, Any], locators: Any,
         if not hits:
             continue
         w = min(hits, key=lambda x: abs(float(x["start"]) - near))
-        s0, e0 = a + float(w["start"]) + trim_s, a + float(w["end"]) - trim_e
+        w_s, w_e = float(w["start"]), float(w["end"])
+        k = min(1.0, 0.15 * (w_e - w_s) / max(1e-3, trim_s, trim_e))   # «я», «в»: 2x40 ms ate half the word (08.12)
+        s0, e0 = a + w_s + trim_s * k, a + w_e - trim_e * k
         if 0.05 <= e0 - s0 <= 2.5:
             return (s0, e0), a, wav
     return None, a, wav
@@ -289,11 +302,13 @@ def _slice_wav(window: bytes, a: float, st: float, en: float) -> bytes:
 
 
 async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], Awaitable[str]],
-                          sem: asyncio.Semaphore, locate: Any) -> dict[str, Any]:
+                          sem: asyncio.Semaphore, locate: Any,
+                          located: "Optional[asyncio.Task[tuple[Optional[tuple[float, float]], float, bytes]]]" = None,
+                          ) -> dict[str, Any]:
     st, en = float(cd["start_sec"]), float(cd["end_sec"])
     window, a = b"", 0.0
-    if locate is not None and not cd.get("aligned"):
-        bounds, a, window = await _locate(word, cd, locate, sem)
+    if located is not None or (locate is not None and not cd.get("aligned")):
+        bounds, a, window = await (located if located is not None else _locate(word, cd, locate, sem))
         if bounds:
             st, en = bounds
     verdict, heard = "miss", ""
@@ -320,10 +335,12 @@ async def _hear_candidate(word: str, cd: dict[str, Any], stt: Callable[[bytes], 
             en -= 0.07
         if verdict in ("head", "both"):
             st += 0.05
+        # a clipped word is widened by about as many letters as were not heard (0.065 s a letter, as guessed)
+        lost = max(1, len(_norm(word)) - max((len(x) for x in re.findall(r"[0-9a-zа-яё]+", _norm(heard))), default=0))
         if verdict == "cut_tail":
-            en += 0.07
+            en += min(0.25, 0.02 + 0.065 * lost)
         if verdict == "cut_head":
-            st -= 0.05
+            st -= min(0.2, 0.02 + 0.05 * lost)
         if verdict in ("miss", "silent") or en - st < 0.08:
             break
     if tried:            # a trim that made it worse is undone
@@ -347,11 +364,22 @@ async def pick_clip(word: str, cands: list[dict[str, Any]], stt: Optional[Callab
             if got_loc:
                 st, en = got_loc
         return {**cd, "cut": [st, en], "heard": "", "check": "unchecked"}
-    first = await _hear_candidate(word, cands[0], stt, sem, locate)
-    if first["check"] == "exact" or len(cands) == 1:
-        return first
-    rest = await asyncio.gather(*(_hear_candidate(word, cd, stt, sem, locate) for cd in cands[1:]))
-    return min([first, *rest], key=lambda g: _RANK[g["check"]])     # stable: earlier (better ranked) wins ties
+    # the runner-up's window is cut and located while the first one is heard (YouTube + a free STT, no ear
+    # check yet): a miss then costs one ear check instead of cut + locate + ear check (08.12, ~5 s per word)
+    spec: Optional[asyncio.Task[Any]] = None
+    if len(cands) > 1 and locate is not None and not cands[1].get("aligned"):
+        spec = asyncio.create_task(_locate(word, cands[1], locate, sem))
+    try:
+        first = await _hear_candidate(word, cands[0], stt, sem, locate)
+        if first["check"] == "exact" or len(cands) == 1:
+            return first
+        rest = await asyncio.gather(_hear_candidate(word, cands[1], stt, sem, locate, located=spec),
+                                    *(_hear_candidate(word, cd, stt, sem, locate) for cd in cands[2:]))
+        spec = None
+        return min([first, *rest], key=lambda g: _RANK[g["check"]])     # stable: earlier (better ranked) wins ties
+    finally:
+        if spec is not None and not spec.done():
+            spec.cancel()
 
 
 def _plan_tokens(lines: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -453,8 +481,8 @@ async def prepare_word_clips(
                 await resolve_streams(v)
             except Exception as e:  # noqa: BLE001
                 log.info("resolve %s: %s", v, e)
-    await asyncio.gather(*(_warm(v) for v in vids))
-    _phase("streams")
+    # no barrier: the word checks start at once and wait only for their own video's lookup (shared, locked)
+    warm = [asyncio.create_task(_warm(v)) for v in vids]
 
     # 2-4 as a pipeline: each word's video is cut as soon as it is chosen; the missing words are voiced while the
     # cuts run (08.12: hear -> cut -> TTS one after another cost ~30-60 s of waiting)
@@ -491,7 +519,8 @@ async def prepare_word_clips(
     chose = [asyncio.create_task(_choose(tk)) for tk in toks]
     cuts = [asyncio.create_task(_cut(i, tk, chose[i])) for i, tk in enumerate(toks)]
     await asyncio.gather(*chose)
-    _phase("hear")
+    await asyncio.gather(*warm)
+    _phase("streams_hear")
 
     tts_used: list[str] = []
 
@@ -576,7 +605,7 @@ async def prepare_word_clips(
         clips.append({
             "src": tk["file"], "word": tk["word"], "line": tk["line_text"], "speaker": tk["speaker"], "kind": "archive",
             "video_id": p["video_id"], "video": p.get("video", ""), "at": p.get("at", ""), "link": p.get("link", ""),
-            "heard": p.get("heard", ""), "check": p.get("check", ""),
+            "heard": p.get("heard", ""), "check": p.get("check", ""), "cut": p.get("cut"),
             "source_label": f"{str(p.get('video') or '')[:26]} · {p.get('at', '')}",
         })
     checks: dict[str, int] = {}

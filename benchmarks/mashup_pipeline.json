@@ -1,13 +1,77 @@
 {
-  "description": "Замер сборки мешапа без LLM-режиссёра (scripts/mashup_bench.py): подготовка слов, сборка, что слышно в готовом ролике. Owner 08.12: ускорять, Kubik не нагружать.",
-  "cases": [
-    {"id": "gemini_morning", "lines": [{"speaker": "Гемини", "text": "Всем в чате доброе утро"}], "max_prep_sec": 60, "min_recall": 0.8},
-    {"id": "gemma_phrase", "lines": [{"speaker": "Гемма", "text": "Мужчина, вы мне нравитесь, но вы мафия"}], "max_prep_sec": 60, "min_recall": 0.8},
-    {"id": "dialog", "lines": [{"speaker": "Мистраль", "text": "Хризоблеск крутая?"},
-                                {"speaker": "Тостер", "text": "Чего? Мистраль, это мафия, а не донат почта"}],
-     "max_prep_sec": 75, "min_recall": 0.7},
-    {"id": "devstral_rare", "lines": [{"speaker": "Девстраль", "text": "Я в моей спальне, а сестру не видела"}], "max_prep_sec": 60, "min_recall": 0.7},
-    {"id": "song_nervy", "song": {"title": "Счастье", "artist": "Нервы", "from": 3, "to": 13, "speaker": "Гемма"},
-     "max_prep_sec": 120, "min_recall": 0.7, "slow": true}
-  ]
+ "description": "Замер сборки мешапа без LLM-режиссёра (scripts/mashup_bench.py): подготовка слов, сборка, что слышно в готовом ролике. Owner 08.12: ускорять, Kubik не нагружать.",
+ "cases": [
+  {
+   "id": "gemini_morning",
+   "lines": [
+    {
+     "speaker": "Гемини",
+     "text": "Всем в чате доброе утро"
+    }
+   ],
+   "max_prep_sec": 60,
+   "min_recall": 0.8
+  },
+  {
+   "id": "zaya_hot",
+   "lines": [
+    {
+     "speaker": "Зая",
+     "text": "ЧатГПТ самый горячий мужчина в мире"
+    }
+   ],
+   "max_prep_sec": 60,
+   "min_recall": 0.8
+  },
+  {
+   "id": "gemma_phrase",
+   "lines": [
+    {
+     "speaker": "Гемма",
+     "text": "Мужчина, вы мне нравитесь, но вы мафия"
+    }
+   ],
+   "max_prep_sec": 60,
+   "min_recall": 0.8
+  },
+  {
+   "id": "dialog",
+   "lines": [
+    {
+     "speaker": "Мистраль",
+     "text": "Хризоблеск крутая?"
+    },
+    {
+     "speaker": "Тостер",
+     "text": "Чего? Мистраль, это мафия, а не донат почта"
+    }
+   ],
+   "max_prep_sec": 75,
+   "min_recall": 0.7
+  },
+  {
+   "id": "devstral_rare",
+   "lines": [
+    {
+     "speaker": "Девстраль",
+     "text": "Я в моей спальне, а сестру не видела"
+    }
+   ],
+   "max_prep_sec": 60,
+   "min_recall": 0.7
+  },
+  {
+   "id": "song_nervy",
+   "song": {
+    "title": "Счастье",
+    "artist": "Нервы",
+    "from": 3,
+    "to": 13,
+    "speaker": "Гемма"
+   },
+   "max_prep_sec": 120,
+   "min_recall": 0.7,
+   "slow": true
+  }
+ ]
 }

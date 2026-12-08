@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT))
 
 
 def _tok(s: str) -> list[str]:
-    return re.findall(r"[0-9a-zа-яё]+", s.lower().replace("ё", "е"))
+    s = re.sub(r"ч[ао]т\s*(gpt|гпт|джипити|жпт)", "чатгпт", s.lower().replace("ё", "е"))
+    return re.findall(r"[0-9a-zа-яё]+", s)
 
 
 def recall(expected: str, heard: str) -> float:
@@ -86,7 +87,9 @@ async def run_case(case: dict, out: Path, llm, fish, arch) -> dict:
         "id": case["id"], "ok": bool(built.get("ok")), "prep_sec": round(prep, 1), "build_sec": round(build, 1),
         "phases_sec": res.get("phases_sec", {}), "words": res.get("words_total"), "from_archive": len(arch_clips),
         "exact": sum(1 for c in arch_clips if c.get("check") == "exact"), "tts": res.get("voiced_by_tts"),
-        "not_made": res.get("not_made"), "recall": rc, "heard": heard, "expected": text,
+        "not_made": res.get("not_made"), "recall": rc,
+        "per_word": [{k: c.get(k) for k in ("word", "kind", "check", "heard", "video_id", "cut", "aligned")}
+                     for c in res.get("clips", [])], "heard": heard, "expected": text,
         "pass": bool(built.get("ok")) and prep <= case.get("max_prep_sec", 1e9) and rc >= case.get("min_recall", 0),
     }
     return row

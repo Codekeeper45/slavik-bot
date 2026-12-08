@@ -350,6 +350,7 @@ def test_pick_hears_slices_of_the_located_window_and_tries_others_only_on_a_miss
     net.clear()
     got = asyncio.run(ac.pick_clip("мафия", cands, stt2, asyncio.Semaphore(4), [(locate, 0.04, 0.04)]))
     assert got["video_id"] == "B" * 11 and got["check"] == "exact"
+    assert [x[0] for x in net].count("B" * 11) == 1          # the runner-up's window: located once, ahead of time
 
 
 def test_closing_fade_stays_in_the_tail_not_on_the_last_word():
@@ -357,3 +358,10 @@ def test_closing_fade_stays_in_the_tail_not_on_the_last_word():
     from slavik_bot.sandbox_audio_mashup import SandboxAudioMashupMixin as M
     src = inspect.getsource(M.build_sentence_mashup)
     assert "seg_gaps[-1]" in src and "min(1.0, float(fade_out" in src
+
+
+@pytest.mark.parametrize("target,heard,want", [
+    ("горячий", "горяч", "cut_tail"), ("мужчина", "чина", "cut_head"), ("мужчина", "муж", "cut_tail"),
+    ("самый", "самые", "exact"), ("мире", "мире.", "exact")])
+def test_heard_verdict_catches_clipped_endings(target, heard, want):
+    assert ac.heard_verdict(target, heard) == want
