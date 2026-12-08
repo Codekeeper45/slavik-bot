@@ -3605,7 +3605,9 @@ class MemoryEngine:
 
             cur_old = await self.conn.execute("SELECT snapshot_ver, content_hash FROM memory_snapshots WHERE chat_id = ?", (cid,))
             old = await cur_old.fetchone()
-            if old and old["content_hash"] == new_hash and not force:
+            # force only skips the interval: an unchanged world is not republished (08.12: a global lesson change
+            # re-forced every chat, 590 of 748 publishes were byte-identical — a log and DB-write storm)
+            if old and old["content_hash"] == new_hash:
                 await self.conn.commit()
                 snap_res = {"ok": True, "changed": False, "snapshot_ver": int(old["snapshot_ver"]), "content_hash": new_hash}
             else:

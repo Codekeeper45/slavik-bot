@@ -68,6 +68,27 @@ def _user_facing_error(e: BaseException) -> str:
     return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
 
 
+def qa_defect_note(verdict: str, limit: int = 260) -> str:
+    """One honest caption line when the art's self-check left a defect unfixed; '' when it is fine."""
+    v = str(verdict or "")
+    for prefix in ("ПЕРЕГЕНЕРИРОВАНО, но осталось:", "НАЙДЕНО, перегенерация не удалась:", "НАЙДЕНО:"):
+        if v.startswith(prefix):
+            hint = v[len(prefix):].strip()
+            break
+    else:
+        return ""
+    if not hint:
+        return ""
+    out = ""
+    for sent in re.split(r"(?<=[.!?…])\s+", hint):
+        if out and len(out) + 1 + len(sent) > limit:
+            break
+        out = f"{out} {sent}".strip()
+    if len(out) > limit:
+        out = out[:limit].rsplit(" ", 1)[0].rstrip(",;:—-") + "…"
+    return f"Самопроверка: не всё вышло. {out}"
+
+
 def _vision_part(raw: bytes, mime: str, max_side: int = 1280) -> dict[str, Any]:
     """Image content part for a vision LLM call: downscales and JPEG-compresses oversized PNGs to keep payload bounded."""
     data, out_mime = raw, (mime or "image/jpeg")
@@ -2111,6 +2132,11 @@ class ArtPipeline:
                     allow_tg_links=art_allow_links,
                     as_html=False,
                 )
+                defect = qa_defect_note(job.qa_verdict)
+                if defect:
+                    # the self-check found a defect the redraw did not fix: say so instead of passing it off as
+                    # done (08.12 review: 5 of 15 arts went out with a known defect and no word about it)
+                    art_caption = ((art_caption or "").rstrip() + "\n\n" + defect).strip()[:1000]
                 job.delivered = True
                 if album is not None and album_slot >= 0:
                     # Part of this turn's album: wait until every picture of the turn is ready, go out together.

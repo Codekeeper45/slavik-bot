@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import signal
+import threading
+from typing import Iterator
+
 import uvicorn
 
 from .config import settings
@@ -22,6 +26,26 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("slavik.main")
+
+
+class _Server(uvicorn.Server):
+    """uvicorn re-raises the SIGTERM it caught once serve() returns (0.29+), and the default handler killed the
+    process before run()'s finally: bot.stop() never ran, so art jobs in flight were neither drained nor saved
+    for resume, and the DB was never closed (08.12: a restart at 07:41 lost three manga pages; systemd «Stopping»
+    to «Stopped» took 1 s). The signal is still handled — it ends serve() — just not re-raised."""
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        handled = (signal.SIGINT, signal.SIGTERM)
+        original = {sig: signal.signal(sig, self.handle_exit) for sig in handled}
+        try:
+            yield
+        finally:
+            for sig, handler in original.items():
+                signal.signal(sig, handler)
 
 
 async def maintenance_loop(bot: SlavikUserbot) -> None:
@@ -84,7 +108,7 @@ async def run() -> None:
             log_level="info",
             access_log=False,
         )
-        server = uvicorn.Server(uv_cfg)
+        server = _Server(uv_cfg)
 
         maint = asyncio.create_task(maintenance_loop(bot))
         log.info("Slavik Control Panel starting on http://%s:%s", settings.web_host, settings.web_port)
