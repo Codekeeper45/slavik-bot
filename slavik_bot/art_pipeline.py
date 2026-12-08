@@ -1291,9 +1291,12 @@ class ArtPipeline:
         ref_mode_rule = (
             "- РЕЖИМ РЕДАКТИРОВАНИЯ СУЩЕСТВУЮЩЕЙ КАРТИНКИ (edit_mode=true): сначала САМ внимательно осмотри пиксели РЕФЕРЕНС #1 — "
             "если в запросе указан дефект (лишняя рука/палец, артефакт, ошибка анатомии или объекта), найди его ТОЧНОЕ место прямо на картинке "
-            "(проследи каждую руку от плеча/рукава, не верь вслепую ошибочному описанию). "
-            "В самом начале `prompt` чётко и однозначно укажи конкретное визуальное изменение и прямо разреши чисто перерисовать затронутую область "
-            "(плечо/рукав/торс/фон/позу) так, чтобы дефект исчез наглядно. "
+            "(проследи каждую руку от плеча/рукава, не верь вслепую ошибочному описанию или старым метаданным). "
+            "Выбери ПРОСТЕЙШУЮ и анатомически чистую правку: если лишняя конечность или объект торчит неестественно / оторван от тела "
+            "(например, рука из-за головы без плеча) — ПОЛНОСТЬЮ СТЕРЕТЬ именно эту оторванную лишнюю часть и прямо описать, каким чистым фоном/поверхностью "
+            "заполнить освободившееся место (окно, стена, волосы и т.п.), сохранив естественные руки от плеч; НИКОГДА не пытайся «переподключить» "
+            "висящую конечность через голову/тело. "
+            "В самом начале `prompt` чётко и однозначно укажи конкретное визуальное изменение и прямо разреши чисто перерисовать затронутую область. "
             "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
             "вернуть исходник без изменений; про сохранность напиши коротко в конце (сохрани персонажей, стиль, реплики и общую сцену).\n"
             if edit_mode
@@ -1326,7 +1329,7 @@ class ArtPipeline:
             "- НАДПИСИ В КАДРЕ: в новой сцене — только если нужны по смыслу, коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке). "
             "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
             "Сверь с рефом: сколько текстовых мест на исходнике, столько и элементов — ничего не склеивай, мелкие подписи и звуки отдельными пунктами; если в запросе реплик меньше, чем мест на исходнике, недостающие переведи сам по смыслу. Ни одно место не оставляй пустым. Надписи, которые не переводятся (подписи авторов, ники, ссылки, водяные знаки), перечисли дословно как «оставить без изменений, символ в символ».\n"
-            "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке перечисли, что меняется, и прямо скажи, что всё остальное сохраняется как на исходнике.\n"
+            "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи коротко в конце (без 'Change nothing else').\n"
             "- CHECKLIST (6–20 пунктов, по-русски): конкретные проверяемые требования к результату — каждый запрошенный элемент, каждый реф и что с него должно быть узнаваемо, каждый текстовый элемент с точным текстом и местом, что при правке должно остаться без изменений. Без общих слов про «красиво».\n"
             "- ТОЧНОСТЬ ПЕРСОНАЖЕЙ И РЕФЕРЕНСОВ: если упомянуты конкретные персонажи (из чата, фандома или аватарок), явно пропиши для КАЖДОГО пол, ключевые черты/одежду и привязку к референсу, чтобы генератор НЕ путал и НЕ смешивал персонажей.\n"
             "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
@@ -1444,7 +1447,8 @@ class ArtPipeline:
             + (
                 "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
                 "РЕАЛЬНО и наглядно применено! Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
-                "и в repair_hint прямо укажи, какую именно область/деталь нужно перерисовать. Остальные элементы, которые менять не просили, не должны сломаться.\n"
+                "и в repair_hint выбери простейшую анатомически чистую правку: прямо укажи, какую лишнюю/оторванную деталь ПОЛНОСТЬЮ СТЕРЕТЬ "
+                "и каким чистым фоном/поверхностью заполнить это место. Остальные элементы, которые менять не просили, не должны сломаться.\n"
                 if edit_mode
                 else ""
             )
@@ -1787,7 +1791,7 @@ class ArtPipeline:
 
             # 1. Explicit agent-selected visual refs FIRST (NEVER evicted by auto-avatars out of the 6-image cap!)
             if edit_mode:
-                _ref_directive = "BASE IMAGE TO EDIT — keep its overall layout/characters and apply ONLY the requested edits."
+                _ref_directive = "BASE IMAGE TO EDIT — visibly apply the requested edits cleanly, redrawing affected regions/backgrounds as needed while keeping the rest consistent."
             elif ref_notes_clean:
                 _ref_directive = "REFERENCE IMAGE — follow EXPLICIT REFERENCE USAGE DIRECTIVES below for exactly what to keep vs ignore (by default preserve character identity/design in a fresh scene)."
             else:
@@ -1814,7 +1818,11 @@ class ArtPipeline:
                                 "label": str((mr_db or {}).get("sender_name") or "")[:24],
                             })
                             art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
-                            if art_gen_m:
+                            if edit_mode and len(ref_images) == 1:
+                                # Do NOT prepend the outdated pre-edit scene prompt above the edit prompt in the image
+                                # generator — it contradicts removals/fixes and anchors gpt-image-2.6 to broken pixels.
+                                desc_part = ""
+                            elif art_gen_m:
                                 orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
                                 orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
                                 desc_part = f" [ORIGINAL GENERATION METADATA — request: {orig_req_m} | scene: {orig_prm_m}]"
@@ -1845,7 +1853,7 @@ class ArtPipeline:
                             "source_msg_id": int(item.get("source_msg_id") or 0),
                             "title": v_title[:35],
                         })
-                        desc_part = f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]"
+                        desc_part = "" if (edit_mode and len(ref_images) == 1) else (f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]")
                         ref_labels.append(f"Reference image #{len(ref_images)} (vault #{int(mv_id)}{desc_part}) — {_ref_directive}")
 
             for rurl in (ref_urls or [])[:4]:
@@ -2933,7 +2941,7 @@ class ArtPipeline:
         ref_ctx: list[str] = []
         ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
         _directive = (
-            "BASE IMAGE TO EDIT — preserve layout/characters and apply requested edits."
+            "BASE IMAGE TO EDIT — visibly apply the requested edits cleanly, redrawing affected regions/backgrounds as needed while keeping the rest consistent."
             if edit_mode
             else ("REFERENCE IMAGE — follow EXPLICIT REFERENCE USAGE DIRECTIVES." if ref_notes_clean else "CHARACTER/STYLE REFERENCE ONLY.")
         )
