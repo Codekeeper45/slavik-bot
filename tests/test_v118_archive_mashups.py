@@ -303,3 +303,50 @@ def test_locate_word_takes_exact_bounds_from_word_timestamps(monkeypatch):
     assert windows == [(49.0, 51.4, False)]                                    # one window for both
     assert got == pytest.approx((49.0 + 1.12 + 0.02, 49.0 + 1.58 - 0.02))     # the hit nearest the caption start
     assert asyncio.run(ac.locate_word("спальне", cd, nothing, asyncio.Semaphore(2))) is None
+
+
+def test_pick_hears_slices_of_the_located_window_and_tries_others_only_on_a_miss(monkeypatch):
+    import io
+    import wave
+    net: list[tuple[str, float, float]] = []
+
+    def window_wav(seconds: float) -> bytes:
+        b = io.BytesIO()
+        with wave.open(b, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x01\x00" * int(16000 * seconds))
+        return b.getvalue()
+
+    async def fake_wav(vid, st, en, pad=True):
+        net.append((vid, round(st, 2), round(en, 2)))
+        return window_wav(en - st)
+
+    async def locate(wav):
+        return [{"word": "мафия", "start": 1.0, "end": 1.5}]
+
+    heard_by_len: list[float] = []
+
+    async def stt(wav: bytes) -> str:
+        with wave.open(io.BytesIO(wav), "rb") as w:
+            heard_by_len.append(round(w.getnframes() / 16000 - 0.6, 2))
+        return "мафия"
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    cands = [{"video_id": v, "start_sec": 20.0, "end_sec": 20.5, "aligned": False} for v in ("A" * 11, "B" * 11)]
+    got = asyncio.run(ac.pick_clip("мафия", cands, stt, asyncio.Semaphore(4), [(locate, 0.04, 0.04)]))
+    assert got["check"] == "exact" and got["video_id"] == "A" * 11
+    assert net == [("A" * 11, 19.0, 21.4)]                 # one trip: the window; the word was heard from it
+    assert heard_by_len == [pytest.approx(0.42, abs=0.01)]  # 1.04-1.46 s of the window
+    assert got["cut"] == pytest.approx([20.04, 20.46])
+
+    # first occurrence misses -> the others are heard (together), the clean one wins
+    calls = {"n": 0}
+
+    async def stt2(wav: bytes) -> str:
+        calls["n"] += 1
+        return "корова" if calls["n"] == 1 else "мафия"
+    net.clear()
+    got = asyncio.run(ac.pick_clip("мафия", cands, stt2, asyncio.Semaphore(4), [(locate, 0.04, 0.04)]))
+    assert got["video_id"] == "B" * 11 and got["check"] == "exact"

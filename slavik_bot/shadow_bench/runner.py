@@ -168,6 +168,15 @@ def evaluate_shadow_case_checks(
         else:
             failed_rules.append(f"tool_budget_exceeded({tcount}>{max_tc})")
 
+    # 6b. Turn latency cap (mashups: the whole request, director included)
+    max_turn_ms = checks.get("max_turn_ms")
+    if max_turn_ms is not None:
+        worst = max((int(t.get("total_ms") or 0) for t in turn_records), default=0)
+        if worst <= int(max_turn_ms):
+            passed_rules.append(f"turn_time_ok({worst}<={max_turn_ms}ms)")
+        else:
+            failed_rules.append(f"turn_too_slow({worst}>{max_turn_ms}ms)")
+
     # 7. Outbox delivery checks
     if checks.get("expect_file_sent"):
         if outbox.get("files"):

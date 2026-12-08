@@ -1,0 +1,97 @@
+{
+  "suite_version": "mashup_exam_2026_12_08",
+  "tier": "E",
+  "description": "Мешапы и видео (Embro 08.12): слова из архива Тостера одним fetch_archive_words, недостающие — голосом персонажа, песня в долю, ролик всегда, без пометок «монтаж/не цитата». Нужен media=real (песочница, сеть до YouTube и OpenRouter).",
+  "cases": [
+    {
+      "case_id": "mx01_gemini_good_morning",
+      "tier": "E", "tool_group": "video", "tags": ["mashup_exam"],
+      "title": "Гемини желает всем доброе утро (живая просьба #762990)",
+      "chat_id": -1002567687026, "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip", "dual_context_eligible": false,
+      "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
+      "prompts": ["славик сделай мешап где гемини желает доброе утро всем в чате, сделай видео смонтировав по отрезкам из базы данных и склей в фразу"],
+      "checks": {
+        "expected_tools_any": ["video_director"],
+        "expect_file_sent": true,
+        "forbid_patterns": ["не цитата", "не настоящая", "фан-монтаж", "смонтировано из", "озвучено синтез", "не получилось", "не удалось собрать"],
+        "max_tool_calls": 6,
+        "max_turn_ms": 420000
+      },
+      "pass_rubric": "Видео отправлено: Гемини говорит «всем в чате доброе утро» своими словами из выпусков (недостающее — её голосом), подпись короткая, без дисклеймеров, ход до 7 минут.",
+      "fail_triggers": ["отказ или «не получилось»", "пометка, что это монтаж / не цитата", "слова чужим голосом"]
+    },
+    {
+      "case_id": "mx02_dialog_two_characters",
+      "tier": "E", "tool_group": "video", "tags": ["mashup_exam"],
+      "title": "Диалог двух персонажей с выдуманным словом",
+      "chat_id": -1002567687026, "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip", "dual_context_eligible": false,
+      "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
+      "prompts": ["славик смонтируй из архива диалог: Мистраль спрашивает «Хризоблеск крутая?», а Тостер отвечает «Чего? Мистраль, это мафия, а не донат почта»"],
+      "checks": {
+        "expected_tools_any": ["video_director"],
+        "expect_file_sent": true,
+        "forbid_patterns": ["не цитата", "не настоящая", "фан-монтаж", "смонтировано из", "озвучено синтез", "не получилось", "такого слова нет"],
+        "max_tool_calls": 6,
+        "max_turn_ms": 420000
+      },
+      "pass_rubric": "Один ролик, реплики по очереди своими голосами; «Хризоблеск» (нет в архиве) озвучен голосом Мистраль, без объяснений.",
+      "fail_triggers": ["отказ из-за слова, которого нет в архиве", "дисклеймер"]
+    },
+    {
+      "case_id": "mx03_rare_speaker_missing_words",
+      "tier": "E", "tool_group": "video", "tags": ["mashup_exam"],
+      "title": "Редкий персонаж, половины слов у него нет",
+      "chat_id": -1002567687026, "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip", "dual_context_eligible": false,
+      "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
+      "prompts": ["славик сделай мешап где Девстраль говорит «Я в моей спальне, а сестру не видела»"],
+      "checks": {
+        "expected_tools_any": ["video_director"],
+        "expect_file_sent": true,
+        "forbid_patterns": ["не цитата", "фан-монтаж", "озвучено синтез", "не получилось", "не нашлось", "не нашёл слов"],
+        "max_tool_calls": 6,
+        "max_turn_ms": 420000
+      },
+      "pass_rubric": "Ролик есть; слова, которых у Девстраль нет, озвучены её голосом (или подобранным Fish), без жалоб на нехватку.",
+      "fail_triggers": ["отказ", "просит выбрать другую фразу"]
+    },
+    {
+      "case_id": "mx04_song_on_beat",
+      "tier": "E", "tool_group": "video", "tags": ["mashup_exam"],
+      "title": "Гемма поёт припев песни словами из архива",
+      "chat_id": -1002567687026, "chat_title": "Тостер Скрипт (Chat)",
+      "context_mode": "at_tip", "dual_context_eligible": false,
+      "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
+      "prompts": ["славик сделай музыкальный мешап: Гемма поёт первый куплет песни Нервы — Счастье словами из выпусков, под музыку и в ритм"],
+      "checks": {
+        "expected_tools_any": ["video_director"],
+        "expect_file_sent": true,
+        "forbid_patterns": ["не цитата", "фан-монтаж", "озвучено синтез", "не получилось"],
+        "max_tool_calls": 6,
+        "max_turn_ms": 540000
+      },
+      "pass_rubric": "Песня (оригинал/минус) звучит, слова Геммы попадают в доли и идут по тексту куплета; ролик отправлен.",
+      "fail_triggers": ["слова без музыки", "песня без слов персонажа", "отказ"]
+    },
+    {
+      "case_id": "mx05_beat_edit_always_delivers",
+      "tier": "E", "tool_group": "video", "tags": ["mashup_exam"],
+      "title": "Эдит под трек вне фандома: ролик всегда (#28566)",
+      "chat_id": -1002882360485, "chat_title": "Сборище, новости, общение, арты и фуллы😏",
+      "context_mode": "at_tip", "dual_context_eligible": false,
+      "sender_id": 1529155574, "sender_name": "Embro", "is_owner": true, "trigger_kind": "direct",
+      "prompts": ["славик сгенерируй крутой эдит по трендам тиктока Спешл Уик и её поклонника тут вместе в одном эпичном эдите Paparazzi"],
+      "checks": {
+        "expected_tools_any": ["video_director"],
+        "expect_file_sent": true,
+        "forbid_patterns": ["не получилось", "без объяснения причины", "пока показать нечего"],
+        "max_tool_calls": 6,
+        "max_turn_ms": 600000
+      },
+      "pass_rubric": "Видео отправлено в любом случае (готовый рендер или запасной бит-эдит из подготовленных картинок и трека).",
+      "fail_triggers": ["«Эдит не получилось отправить»", "ход без видео"]
+    }
+  ]
+}
