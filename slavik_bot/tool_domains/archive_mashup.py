@@ -9,10 +9,16 @@ video_director can edit the result afterwards.
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
+import logging
 import re
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+log = logging.getLogger("slavik.archive_mashup")
 
 MARK = "__MASHUP__"
 MAX_LINES = 12
@@ -197,3 +203,188 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
     if rep["ok"] and score < 0.75:
         rep["quality_note"] = f"проверка на слух {score}: не расслышаны {(rep.get('verify') or {}).get('missing')}"
     return rep
+
+
+async def _grab_clip_frame_png(fp_c: Path) -> bytes:
+    """Extract one crisp RGB PNG frame (avoids ffmpeg mjpeg TV-range YUV failures on archive .mp4s)."""
+    for ss_args in (["-ss", "0.12"], []):
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-nostdin", "-v", "error", *ss_args, "-i", str(fp_c),
+            "-frames:v", "1", "-vf", "scale=960:-2,format=rgb24",
+            "-f", "image2pipe", "-vcodec", "png", "-",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            out_b = b""
+        if out_b:
+            return out_b
+    return b""
+
+
+def _crop_speaker_zone(im: Any, tw: int = 640, th: int = 240) -> Any:
+    """Crop the lower 65% of widescreen frames where speech-bubble tails and character nameplates sit,
+    magnifying small Donate-Post nameplates ~2.2x without aspect distortion."""
+    from PIL import Image as _PilImg
+
+    fw, fh = im.size
+    if fw > fh and fh >= 180:
+        crop_im = im.crop((0, int(fh * 0.35), fw, fh))
+        return crop_im.resize((tw, th), _PilImg.Resampling.LANCZOS)
+    return im.resize((tw, th), _PilImg.Resampling.LANCZOS)
+
+
+async def verify_mashup_speakers_async(
+    raw_clips: Any,
+    *,
+    read_ws_file: Callable[..., tuple[Path, bytes]],
+    llm: Any,
+    db: Any,
+    chat: dict[str, Any],
+    settings: Any,
+    max_clips: int = 24,
+    batch_size: int = 6,
+) -> dict[str, Any]:
+    """Visually verify speaker nameplates under speech-bubble tails across ALL archive clips (up to 24),
+    using lossless PNG frame extraction, magnified lower-65% nameplate crops, and parallel 6-tile sheets."""
+    from PIL import Image as _PilImg, ImageDraw as _PilDraw
+
+    if not isinstance(raw_clips, list) or not raw_clips or llm is None:
+        return {"ok": True, "checked": False, "bad_indices": [], "checked_clips": 0, "skipped_clips": 0}
+
+    # Collect up to max_clips archive clips, deduplicating identical ~2s source moments so we check once & map all
+    groups: list[tuple[list[int], dict[str, Any], Path]] = []
+    dedup_idx: dict[tuple[str, int, str], int] = {}
+    total_archive = 0
+    for idx, cl in enumerate(raw_clips):
+        if not isinstance(cl, dict) or cl.get("kind") != "archive" or not cl.get("src") or not cl.get("speaker"):
+            continue
+        if total_archive >= max_clips:
+            break
+        total_archive += 1
+        vid = str(cl.get("video_id") or "").strip()
+        cut = cl.get("cut")
+        spk_k = str(cl.get("speaker") or "").strip().lower()
+        if vid and isinstance(cut, (list, tuple)) and cut:
+            try:
+                gkey = (vid, int(float(cut[0]) // 2.0), spk_k)
+            except (TypeError, ValueError):
+                gkey = None
+        else:
+            gkey = None
+        if gkey is not None and gkey in dedup_idx:
+            groups[dedup_idx[gkey]][0].append(idx)
+            continue
+        try:
+            fp_c, _ = read_ws_file(str(cl["src"]), max_bytes=25 * 1024 * 1024)
+        except Exception:
+            continue
+        if gkey is not None:
+            dedup_idx[gkey] = len(groups)
+        groups.append(([idx], cl, fp_c))
+
+    if not groups:
+        return {"ok": True, "checked": False, "bad_indices": [], "checked_clips": 0, "skipped_clips": total_archive}
+
+    frames_b = await asyncio.gather(*(_grab_clip_frame_png(fp_c) for _, _, fp_c in groups))
+    tiles: list[tuple[list[int], dict[str, Any], Any]] = []
+    skipped_clips = 0
+    for (orig_ids, cl, _), fb in zip(groups, frames_b):
+        if not fb:
+            skipped_clips += len(orig_ids)
+            continue
+        try:
+            im = _PilImg.open(io.BytesIO(fb)).convert("RGB")
+            tiles.append((orig_ids, cl, _crop_speaker_zone(im)))
+        except Exception:
+            skipped_clips += len(orig_ids)
+            continue
+
+    if not tiles:
+        return {
+            "ok": True, "checked": False, "bad_indices": [],
+            "checked_clips": 0, "skipped_clips": skipped_clips, "total_archive": total_archive,
+        }
+
+    vis_mdl = chat.get("vision_model_override") or (
+        await db.get_setting("vision_model", "") if db else ""
+    ) or (
+        await db.get_setting("aux_model", settings.default_aux_model) if db else settings.default_aux_model
+    )
+
+    tw, th = 640, 240
+    batches = [tiles[i:i + batch_size] for i in range(0, len(tiles), batch_size)]
+
+    async def _check_batch(batch: list[tuple[list[int], dict[str, Any], Any]]) -> tuple[bool, list[int], str]:
+        cols = min(3, len(batch))
+        rows = (len(batch) + cols - 1) // cols
+        sheet = _PilImg.new("RGB", (cols * tw, rows * th), (18, 18, 22))
+        dr = _PilDraw.Draw(sheet)
+        desc_lines: list[str] = []
+        for ti, (_orig_ids, cl, im_r) in enumerate(batch):
+            r_i, c_i = divmod(ti, cols)
+            ox, oy = c_i * tw, r_i * th
+            sheet.paste(im_r, (ox, oy))
+            dr.rectangle((ox + 6, oy + 6, ox + 66, oy + 34), fill=(0, 0, 0), outline=(255, 220, 60), width=1)
+            dr.text((ox + 14, oy + 12), f"#{ti + 1}", fill=(255, 224, 68))
+            desc_lines.append(f"#{ti + 1}: ожидаемый говорящий = «{cl.get('speaker')}» (слово «{cl.get('word', '')}»)")
+        buf = io.BytesIO()
+        sheet.save(buf, format="JPEG", quality=92, subsampling=0)
+        prompt_v = (
+            "На контакт-листе пронумерованы увеличенные нижние части кадров (#1..#N) из нейрошоу ТостерСкрипт.\n"
+            + "\n".join(desc_lines)
+            + "\nДля каждого кадра найди белое речевое облако, проследи его острый ХВОСТИК вниз и прочитай ТАБЛИЧКУ С ИМЕНЕМ "
+            "ПЕРСОНАЖА ровно под хвостиком (внимательно на крайнем левом краю, где Клод Опус сидит рядом с Гемини!).\n"
+            "Если хвостик облака явно указывает на ДРУГОГО персонажа (напр. Клод Опус вместо Гемини, Мимо вместо Кими, "
+            "Минимакс вместо Гемини) ИЛИ в облаке читается «Донат-письмо»/«Письмо доната» вместо ответа персонажа — укажи номера этих кадров.\n"
+            "Если табличка совпадает с ожидаемым говорящим или речевого облака нет — НЕ помечай кадр.\n"
+            'Ответь СТРОГО JSON без пояснений: {"bad": [номера_кадров_с_1]} (если все верны — {"bad": []}).'
+        )
+        try:
+            ans = await asyncio.wait_for(
+                llm.vision_describe(buf.getvalue(), prompt=prompt_v, model=vis_mdl, mime_type="image/jpeg"),
+                timeout=22.0,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.debug("verify_mashup_speakers vision batch skipped: %s", type(e).__name__)
+            return False, [], ""
+        m_js = re.search(r"\{[^{}]*\"bad\"[^{}]*\}", str(ans or ""), flags=re.S)
+        bad_ids: list[int] = []
+        if m_js:
+            try:
+                parsed = json.loads(m_js.group(0))
+                for num in parsed.get("bad") or []:
+                    k = int(num) - 1
+                    if 0 <= k < len(batch):
+                        bad_ids.extend(batch[k][0])
+            except Exception:
+                pass
+        return True, bad_ids, str(ans or "")[:160]
+
+    batch_res = await asyncio.gather(*(_check_batch(b) for b in batches))
+    any_ok = any(ok for ok, _, _ in batch_res)
+    bad_orig: set[int] = set()
+    raw_parts: list[str] = []
+    checked_clips = 0
+    for (ok, b_ids, r_txt), b in zip(batch_res, batches):
+        if ok:
+            checked_clips += sum(len(orig_ids) for orig_ids, _, _ in b)
+            bad_orig.update(b_ids)
+            if r_txt:
+                raw_parts.append(r_txt)
+        else:
+            skipped_clips += sum(len(orig_ids) for orig_ids, _, _ in b)
+    return {
+        "ok": True,
+        "checked": any_ok,
+        "bad_indices": sorted(bad_orig),
+        "checked_clips": checked_clips,
+        "skipped_clips": skipped_clips,
+        "total_archive": total_archive,
+        "raw": " | ".join(raw_parts)[:240],
+    }

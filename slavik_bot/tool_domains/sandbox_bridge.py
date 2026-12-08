@@ -554,102 +554,15 @@ class SandboxBridgeMixin:
             )
 
         if method == "verify_mashup_speakers":
-            import io as _io
-            from PIL import Image as _PilImg, ImageDraw as _PilDraw
-            raw_clips = args.get("clips")
-            if not isinstance(raw_clips, list) or not raw_clips or c.llm is None:
-                return {"ok": True, "checked": False, "bad_indices": []}
-            arch_items: list[tuple[int, dict[str, Any], Path]] = []
-            for idx, cl in enumerate(raw_clips):
-                if not isinstance(cl, dict) or cl.get("kind") != "archive" or not cl.get("src") or not cl.get("speaker"):
-                    continue
-                try:
-                    fp_c, _ = self._read_ws_file(str(cl["src"]), max_bytes=25 * 1024 * 1024)
-                except Exception:
-                    continue
-                arch_items.append((idx, cl, fp_c))
-                if len(arch_items) >= 6:
-                    break
-            if not arch_items:
-                return {"ok": True, "checked": False, "bad_indices": []}
-
-            async def _grab_mid_frame(fp_c: Path) -> bytes:
-                proc = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-nostdin", "-v", "error", "-i", str(fp_c),
-                    "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                )
-                try:
-                    out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
-                    return out_b or b""
-                except asyncio.TimeoutError:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    return b""
-
-            frames_b = await asyncio.gather(*(_grab_mid_frame(fp_c) for _, _, fp_c in arch_items))
-            tiles: list[tuple[int, dict[str, Any], Any]] = []
-            for (orig_i, cl, _), fb in zip(arch_items, frames_b):
-                if not fb:
-                    continue
-                try:
-                    im = _PilImg.open(_io.BytesIO(fb)).convert("RGB")
-                    tiles.append((orig_i, cl, im))
-                except Exception:
-                    continue
-            if not tiles:
-                return {"ok": True, "checked": False, "bad_indices": []}
-            tw, th = 480, 270
-            cols = min(3, len(tiles))
-            rows = (len(tiles) + cols - 1) // cols
-            sheet = _PilImg.new("RGB", (cols * tw, rows * th), (18, 18, 22))
-            dr = _PilDraw.Draw(sheet)
-            desc_lines: list[str] = []
-            for ti, (orig_i, cl, im) in enumerate(tiles):
-                im_r = im.resize((tw, th))
-                r_i, c_i = divmod(ti, cols)
-                ox, oy = c_i * tw, r_i * th
-                sheet.paste(im_r, (ox, oy))
-                dr.rectangle((ox + 6, oy + 6, ox + 58, oy + 32), fill=(0, 0, 0))
-                dr.text((ox + 12, oy + 11), f"#{ti + 1}", fill=(255, 220, 60))
-                desc_lines.append(f"#{ti + 1}: ожидаемый говорящий = «{cl.get('speaker')}» (слово «{cl.get('word', '')}»)")
-            buf = _io.BytesIO()
-            sheet.save(buf, format="JPEG", quality=82)
-            prompt_v = (
-                "На контакт-листе пронумерованы кадры (#1..#N) из нейрошоу ТостерСкрипт.\n"
-                + "\n".join(desc_lines)
-                + "\nДля каждого кадра посмотри ТОЛЬКО на ТАБЛИЧКУ С ИМЕНЕМ ПЕРСОНАЖА под хвостом белого речевого облака. "
-                "Если на каком-то кадре говорит ЯВНО ДРУГОЙ персонаж (например Мимо вместо Кими, Клод вместо Гемини) "
-                "или показано «Письмо доната» / донат-окошко вместо нужного спикера — укажи номера этих кадров.\n"
-                'Ответь СТРОГО JSON без пояснений: {"bad": [номера_кадров_с_1]} (если все верны или облака нет — {"bad": []}).'
+            from .archive_mashup import verify_mashup_speakers_async
+            return await verify_mashup_speakers_async(
+                args.get("clips"),
+                read_ws_file=self._read_ws_file,
+                llm=c.llm,
+                db=c.db,
+                chat=c.chat,
+                settings=c.settings,
             )
-            try:
-                vis_mdl = c.chat.get("vision_model_override") or (
-                    await c.db.get_setting("vision_model", "") if c.db else ""
-                ) or (
-                    await c.db.get_setting("aux_model", c.settings.default_aux_model) if c.db else c.settings.default_aux_model
-                )
-                ans = await asyncio.wait_for(
-                    c.llm.vision_describe(buf.getvalue(), prompt=prompt_v, model=vis_mdl, mime_type="image/jpeg"),
-                    timeout=18.0,
-                )
-            except Exception as e:  # noqa: BLE001
-                log.debug("verify_mashup_speakers vision skipped: %s", type(e).__name__)
-                return {"ok": True, "checked": False, "bad_indices": []}
-            m_js = re.search(r"\{[^{}]*\"bad\"[^{}]*\}", str(ans or ""), flags=re.S)
-            bad_orig: list[int] = []
-            if m_js:
-                try:
-                    parsed = json.loads(m_js.group(0))
-                    for num in parsed.get("bad") or []:
-                        k = int(num) - 1
-                        if 0 <= k < len(tiles):
-                            bad_orig.append(tiles[k][0])
-                except Exception:
-                    pass
-            return {"ok": True, "checked": True, "bad_indices": sorted(set(bad_orig)), "raw": str(ans or "")[:240]}
 
         if method == "toster_archive_query":
             from .toster_archive import exec_toster_archive
