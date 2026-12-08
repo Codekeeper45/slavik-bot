@@ -612,3 +612,89 @@ def test_23_restart_guard_clears_stale_entries_on_lifecycle_restart():
     ]
     busy = mod.scan(active_lines, since=now - 600)
     assert len(busy) == 1 and "t_live" in busy[0]
+
+
+# ==============================================================================
+# v12.0.1: Direct art edit prompts, low-effort Vision/QA & front-loaded qa_repair
+# ==============================================================================
+def test_v1201_qa_repair_prompt_front_loads_fix_and_strips_noop_hedges():
+    from slavik_bot.art_pipeline import _build_qa_repair_prompt
+
+    base = (
+        "Edit reference image #1 directly. Remove the girl's extra sleeve on the left, if present. "
+        "Keep the hallway and bubbles. Change nothing else."
+    )
+    rep = _build_qa_repair_prompt(
+        base,
+        "Осталась третья рука слева || FIX: Erase the extra left sleeve completely and redraw the window",
+        edit_mode=True,
+    )
+    assert rep.startswith("PRIORITY EDIT FIX")
+    assert rep.index("Erase the extra left sleeve") < rep.index("Edit reference image #1")
+    assert "if present" not in rep.lower()
+    assert "change nothing else" not in rep.lower()
+    assert "previous attempt" not in rep.lower()
+
+
+@pytest.mark.asyncio
+async def test_v1201_prompt_master_and_qa_use_low_effort_and_edit_diff_check(tmp_path):
+    import io
+    from PIL import Image
+    from slavik_bot.art_pipeline import ArtPipeline
+
+    db = Database(tmp_path / "art_v1201.db")
+    await db.connect()
+    seen_calls: list[dict] = []
+
+    class _FakeLLM:
+        async def chat_complete(self, messages, **kw):
+            seen_calls.append({"messages": messages, **kw})
+            if kw.get("session_key") == "prompt_master":
+                return {"content": json.dumps({"idea": "fix", "prompt": "Remove extra sleeve cleanly", "checklist": ["Ровно 2 руки"]})}
+            return {"content": json.dumps({"ok": True, "problems": [], "repair_hint": ""})}
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (80, 90, 120)).save(buf, "JPEG")
+    img_b = buf.getvalue()
+    settings = SimpleNamespace(default_aux_model="gpt-6.1-terra", default_image_model="gpt-image-2.6", db_path=tmp_path / "art_v1201.db")
+    pipe = ArtPipeline(db=db, llm=_FakeLLM(), sender=None, quotas=None, settings=settings)
+
+    try:
+        plan = await pipe.run_prompt_master(
+            "убери лишнюю руку", {"chat_id": -1}, "Макс", [],
+            edit_mode=True, ref_images=[(img_b, "image/jpeg")], ref_image_labels=["Ref #1"],
+        )
+        assert plan["prompt"] == "Remove extra sleeve cleanly"
+        assert seen_calls[0]["reasoning_effort"] == "low"
+        sys_txt = seen_calls[0]["messages"][0]["content"]
+        assert "if present" in sys_txt and "Change nothing else" in sys_txt
+
+        ok, _ = await pipe.visual_qa_check(
+            img_b, "image/jpeg", "Remove extra sleeve", "gpt-6.1-terra", True,
+            ref_images=[(img_b, "image/jpeg")], edit_mode=True,
+        )
+        assert ok is True
+        assert seen_calls[1]["reasoning_effort"] == "low"
+        qa_txt = seen_calls[1]["messages"][0]["content"][0]["text"]
+        assert "РЕЗУЛЬТАТ с РЕФЕРЕНС 1" in qa_txt
+    finally:
+        await db.close()
+
+
+def test_v1201_contact_sheet_uses_720px_cells_for_small_batches():
+    import io
+    from PIL import Image
+    from slavik_bot.tool_domains.batch_helpers import build_labeled_contact_sheet
+
+    b = io.BytesIO()
+    Image.new("RGB", (1000, 1000), (50, 60, 70)).save(b, "JPEG")
+    raw = b.getvalue()
+    sheet2 = build_labeled_contact_sheet([("[#1]", raw), ("[#2]", raw)])
+    assert sheet2
+    with Image.open(io.BytesIO(sheet2)) as im2:
+        assert im2.width >= 1400  # 2 * 720 + padding
+    sheet4 = build_labeled_contact_sheet([("[#1]", raw), ("[#2]", raw), ("[#3]", raw), ("[#4]", raw)])
+    assert sheet4
+    with Image.open(io.BytesIO(sheet4)) as im4:
+        assert im4.width < 1450  # 3 * 460 + padding
+
