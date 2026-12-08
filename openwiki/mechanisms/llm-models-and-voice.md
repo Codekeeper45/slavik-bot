@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "LLM-шлюз, роутинг моделей, Decision-1 и голос"
-description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy, OpenRouter), субагент video_director (gpt-6.2-sol), Decision-1, Vision, видео-зрение stealth/tinsel-alpha + прямой gemini-2.5-flash STT с кэшем 404-ключей и таймкодами, Fish Audio s3-pro-free с кастом ТостерСкрипт и многоголосием (v11.7.1)."
+description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy, OpenRouter), субагент video_director (gpt-6.2-sol, 420 с), Decision-1, Vision, видео-зрение stealth/tinsel-alpha, STT-контур (прямой Google GenAI с эскалируемым 429-кулдауном + OpenRouter word_times/hear_clip fallback + кэш неподдерживаемых аудио-моделей), Fish Audio s3-pro-free с 20 верифицированными голосами ТостерСкрипт и защитой неозвученных персонажей (v11.9.3)."
 tags:
   - llm
   - decision-1
@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T17:30:42.010Z
+    at: 2026-12-08T08:41:15.500Z
 sources:
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
@@ -30,7 +30,7 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-generated: { by: "antigravity", at: "2026-12-07T17:30:42.010Z" }
+generated: { by: "antigravity", at: "2026-12-08T08:41:15.500Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -59,10 +59,11 @@ flowchart LR
     CLIENT -->|"decision_evaluate / score_chat_chunks / image safety"| S1["OpenCode Go SystemOne (/systemone)"]
     CLIENT -->|"embed_texts (768d)"| EMB["OpenCode Go Embeddings (/openai/v1/embeddings)"]
 
-    CLIENT -->|"STT primary (Google keys)"| GG_STT["Google GenAI Direct STT (gemini-2.5-flash / 2.5-flash-lite + таймкоды)"]
-    GG_STT -.->|"fallback (при отсутствии 403/503 cooldown)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
+    CLIENT -->|"STT primary (Google keys)"| GG_STT["Google GenAI Direct STT (sem=2, escalating 429 cooldown)"]
+    GG_STT -.->|"fallback (без bad_audio_models и 30м cooldown)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
+    CP_AUD -.->|"OpenRouter STT fallback"| OR_STT["OpenRouter word_times (fish transcribe-2-pro:free / elevenlabs/scribe-v2)"]
 
-    CLIENT -->|"TTS primary (fish + multi-voice)"| FISH["Fish Audio s3-pro-free (48kHz Opus + каст ТостерСкрипт)"]
+    CLIENT -->|"TTS primary (fish + multi-voice)"| FISH["Fish Audio s3-pro-free (48kHz Opus + 20 голосов ТостерСкрипт)"]
     FISH -.->|"auto-fallback"| FISH21["Fish Audio s2.1-pro-free"]
     CLIENT -->|"TTS gemini / fallback"| GTTS["GeminiTTSClient (30 голосов, ротация ключей)"]
     CLIENT -->|"TTS grok"| CP_TTS["CliProxy /audio/speech (grok-voice-tts-1.0)"]
@@ -79,15 +80,15 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | Основной чат и тул-луп | `LLMClient.chat_complete()` (`llm.py#L905`) | `opencode-go/deepseek-v4.1-flash` (живой override на Kubik: `gpt-6.1-terra`) | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
 | Вспомогательные задачи и Vision | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy / Google GenAI (`gemini-2.5-flash` → `2.5-flash-lite` → `3-flash-preview`, с кэшем `_gemini_dead_km` для 404 «new users» ключей) | Для Vision: `vision_model → default_aux_model → default_chat_model → FALLBACK_VISION_MODELS` |
-| Субагент-режиссёр монтажа (`v11.7`) | `run_video_director()` (`video_director.py#L150-L360`) | `gpt-6.2-sol` (`Settings.default_video_director_model` в `config.py#L64`, `effort="medium"`) | Local CliProxy (`video_director_model` live-редактируется в веб-панели) | Автономный цикл до 18 раундов (`DIRECTOR_WALL_BUDGET_SEC=540s`, внешний лимит в `tg_client.py` `600s`) + обязательный QA-гейт глазами и ушами (`inspect_video`) перед `send_video` |
+| Субагент-режиссёр монтажа (`v11.7–v11.9`) | `run_video_director()` (`video_director.py#L236-L495`) | `gpt-6.2-sol` (`Settings.default_video_director_model` в `config.py#L64`, `effort="medium"`) | Local CliProxy (`video_director_model` live-редактируется в веб-панели) | Автономный цикл до 18 раундов (`DIRECTOR_WALL_BUDGET_SEC=420s`, резерв на запасную сборку `60s`, nudge к рендеру за `100s` до дедлайна, чистый выход при `rem<=30s` после успешного `send_video`) + обязательный QA глазами (сверка табличек говорящего под хвостом облака!) и ушами (`inspect_video` / `verify_mashup`) |
 | Нативное видео-зрение (`v11.4–v11.6`) | `video_describe()` (`llm.py#L1425-L1660`) | `openrouter/stealth/tinsel-alpha` (`$0/$0` в `pricing.py`) | OpenRouter (`OPENROUTER_BASE_URL`, `video_url` base64 MP4/MOV, `max_tokens=64000`) + параллельный STT с таймкодами (`timestamps=True`, `timeout=25s`) | Авто-конвертация WebM/MKV/крупных клипов в компактный MP4 (`<=12 МБ`) через `_prepare_video_for_tinsel()` (аудио-файлы без `vcodec` пропускают видео-подготовку без ошибки `rc=234`); при ошибке OpenRouter — автоматический fallback на 8-кадровый контакт-лист с таймкодами + `vision_describe()` |
 | Режиссёр стиля (`StyleCoach`) | `generate_style_coach_hint()` (`style_coach.py#L255`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`, не подменяется) | OpenCode Go / CliProxy (fail-open, транспортный `timeout=12s` в `llm.chat_complete`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; управляется глобальным тумблером Owner |
 | Быстрый классификатор и скоринг чанков | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L585`, `#L755`) | `gemini-decision-1` | OpenCode Go SystemOne | `gpt-6-luna-decision` (для текста); в `score_chat_chunks` — fallback на LLM JSON-ранжировщик `_score_batch_llm_fallback` |
 | Модерация веб/песочница-медиа (fail-closed) | `check_image_safety()` (`llm.py#L1255`) | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra` и резервы) → прямой Google GenAI Vision → при полном отказе `safe=False` (`fail_closed`) |
 | Семантические эмбеддинги | `embed_texts()` (`llm.py#L539`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
-| Распознавание речи (STT, `v11.6–v11.7`) | `transcribe_audio()` (`llm.py#L2078-L2230`) | Прямой Google GenAI (`gemini-2.5-flash → gemini-2.5-flash-lite → gemini-3-flash-preview`) | Ротация `GOOGLE_GENAI_API_KEYS` с кэшированием мёртвых пар `_gemini_dead_km` при `HTTP 404 ("new users")` + режим `timestamps=True` (`[MM:SS]` + спикеры) + фильтр `is_stt_refusal()` (`llm.py#L187`) | Резерв CliProxy `input_audio` с 30-мин circuit-breaker; удалена выведенная из эксплуатации `gemini-2.0-flash` (404) |
-| Генерация и правка изображений | `generate_image()` (`llm.py#L2217`) | `gpt-image-2.6` | CliProxy (`/chat/completions` для Gemini с рефами, `/images/edits`, `/images/generations`) | По Ст. 6 Конституции действует встроенный фильтр самой модели-генератора (локальные арт-фильтры не добавляются; ошибки модели возвращаются честно) |
-| Синтез речи и многоголосие (TTS, `v11.6`) | `synthesize_voice_ogg()` (`llm.py#L2499-L2680`) | `fish` (**`s3-pro-free`**, `config.py#L47`) | Fish Audio (`api.fish.audio/v1/tts`) + авто-резолв 15 верифицированных голосов нейрошоу `TOSTERSCRIPT_FISH_VOICES` + многоголосая сборка диалогов `speakers=[...]` | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` (или `Grok → Gemini → edge-tts`) |
+| Распознавание речи (STT, `v11.6–v11.9`) | `transcribe_audio()` / `word_times()` / `hear_clip()` (`llm.py#L2078-L2356`) | Прямой Google GenAI (`gemini-2.5-flash → gemini-2.5-flash-lite → gemini-3-flash-preview`) + OpenRouter пословный STT (`fish-audio/transcribe-2-pro:free → elevenlabs/scribe-v2`) | Ротация `GOOGLE_GENAI_API_KEYS` под семафором `Semaphore(2)`, кэш мёртвых пар `_gemini_dead_km` (`400/401/403/404`), эскалируемый 429-кулдаун `_gemini_429_until`/`_gemini_429_strikes` (`120→360→1080→1800с`) с мгновенным обходом при истощении всех ключей + учёт usage через `_dispatch_usage` | Резерв CliProxy `input_audio` (30-мин circuit-breaker на `403/503` + кэш неподдерживающих аудио моделей `_audio_proxy_bad_models` при `400 audio_input_unavailable`) → финальный fallback на OpenRouter `word_times` (вкл. `[MM:SS]`-таймкоды при `timestamps=True` и `elevenlabs/scribe-v2` вторым ухом в `hear_clip`) |
+| Генерация и правка изображений | `generate_image()` (`llm.py#L2357`) | `gpt-image-2.6` | CliProxy (`/chat/completions` для Gemini с рефами, `/images/edits`, `/images/generations`) | По Ст. 6 Конституции действует встроенный фильтр самой модели-генератора (локальные арт-фильтры не добавляются; ошибки модели возвращаются честно) |
+| Синтез речи и многоголосие (TTS, `v11.6–v11.9`) | `synthesize_voice_ogg()` (`llm.py#L2639-L2820`) | `fish` (**`s3-pro-free`**, `config.py#L47`) | Fish Audio (`api.fish.audio/v1/tts`) + авто-резолв **20** верифицированных голосов нейрошоу `TOSTERSCRIPT_FISH_VOICES` + защита неозвученных персонажей `UNVOICED_TOSTER_CHARACTERS` + многоголосая сборка `speakers=[...]` | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` (или `Grok → Gemini → edge-tts`) |
 
 ---
 
@@ -124,12 +125,15 @@ flowchart LR
 
 ---
 
-## Голосовой контур `v11.6`: Fish Audio `s3-pro-free`, каст нейрошоу ТостерСкрипт и многоголосие
+## Голосовой контур `v11.6–v11.9`: Fish Audio `s3-pro-free`, 20 голосов ТостерСкрипт, защита неозвученных персонажей и отказоустойчивый STT
 
-- **STT (`transcribe_audio()`, `llm.py#L2078-L2230`):** приоритетно идёт напрямую в Google GenAI по цепочке `("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")` с ротацией `GOOGLE_GENAI_API_KEYS`, кэшированием недоступных для новых проектов ключей в `_gemini_dead_km` при `HTTP 404 ("new users")` (чтобы не прерывать цикл до рабочих ключей), фильтром отказов `is_stt_refusal()` и опциональным режимом `timestamps=True` (`[MM:SS]` + разделение спикеров для анализа видео и дубляжа). Резерв — CliProxy `input_audio` с 30-минутным circuit-breaker.
-- **Fish Audio `s3-pro-free` (`config.py#L47`, `llm.py#L2517-L2650`):** основная бесплатная модель TTS (нативный 48 kHz `OggS` Opus + перевод русских эмо-тегов `[смеётся]` → `[laugh]`, `[поёт]` → `[singing]`), с автоматическим резервом на `s2.1-pro-free`, затем `GeminiTTSClient` и `edge-tts`.
-- **Верифицированный каст голосов нейрошоу ТостерСкрипт (`slavik_bot/fish_voice.py#L33-L105`):** содержит 15 проверенных на Fish Audio голосов персонажей (`TOSTERSCRIPT_FISH_VOICES`: Тостер, Гемини, Гемма, Клод/Опус, Дипсик, Мистраль, ЧатГПТ, Грок, Кодекс, Чат Твича, ГигаЧат, Перплексити, ЯндексГПТ, Минимакс, Алиса). Функция `resolve_fish_character_voice()` автоматически переводит имя персонажа (в т.ч. падежные формы вроде «голос геммы») в точный hex `voice_id`, а `search_toster_cast_voices()` поднимает фандомный каст наверх выдачи в чатах ТостерСкрипт и при поиске по имени (как в `voice_settings`, так и в `search_voices()` песочницы).
-- **Многоголосая озвучка на Fish Audio `s3-pro-free`:** поддерживается напрямую в `synthesize_voice_ogg(..., speakers=[...])` (разбирает диалог `Спикер: реплика`, синтезирует каждую строку отдельным голосом Fish `s3-pro-free` и плавно склеивает через `ffmpeg` с паузой `0.20с` и выравниванием `dynaudnorm`), а также через студийные хелперы `build_multivoice_track()` и `dub_video()` в `slavik_bot/sandbox_audio_mashup.py` (см. [Инструменты, Docker-песочница, видео-студия, Kimo MCP и навыки](./tools-sandbox-and-skills.md)).
+- **STT (`_transcribe_gemini_direct`, `word_times`, `hear_clip`, `transcribe_audio`, `llm.py#L2078-L2356`):**
+  - Прямой Google GenAI (`gemini-2.5-flash → gemini-2.5-flash-lite → gemini-3-flash-preview`) ограничен семафором `asyncio.Semaphore(2)` (исключает параллельный шторм 429 при пакетной проверке клипов), кэширует мёртвые пары `(model, key_idx)` в `_gemini_dead_km` (`400/401/403/404`), ведёт **эскалируемый 429-кулдаун** (`_gemini_429_until`/`_gemini_429_strikes`: `120 → 360 → 1080 → 1800 с`) с быстрым выходом `<0.01 мс`, если все ключи на кулдауне.
+  - В `transcribe_audio()` модели прокси, вернувшие `400 audio_input_unavailable`, попадают в `_audio_proxy_bad_models` и больше не дёргаются; `403/503` включают 30-минутный circuit-breaker `_audio_proxy_cooldown_until`.
+  - Если и прямой Google STT, и прокси недоступны, `transcribe_audio()` автоматически переключается на **OpenRouter STT (`word_times()`)** (`fish-audio/transcribe-2-pro:free` → `elevenlabs/scribe-v2`, с биллингом в `_dispatch_usage` и разбивкой по `[MM:SS]` при `timestamps=True`). `hear_clip()` при пустом ответе прямого Gemini STT аналогично уходит в OpenRouter (`elevenlabs/scribe-v2` как независимое второе ухо).
+- **Fish Audio `s3-pro-free` (`config.py#L47`, `llm.py#L2639-L2820`):** основная бесплатная модель TTS (нативный 48 kHz `OggS` Opus + перевод русских эмо-тегов `[смеётся]` → `[laugh]`, `[поёт]` → `[singing]`), с автоматическим резервом на `s2.1-pro-free`, затем `GeminiTTSClient` и `edge-tts`.
+- **Верифицированный каст голосов нейрошоу ТостерСкрипт (`slavik_bot/fish_voice.py#L33-L122`):** содержит **20** проверенных на Fish Audio голосов персонажей (`TOSTERSCRIPT_FISH_VOICES`: Тостер, Гемини, Гемма, Клод/Опус, Дипсик, Мистраль, ЧатГПТ, Грок, Кодекс, Чат Твича, ГигаЧат, Перплексити, ЯндексГПТ, Минимакс, Алиса, а также добавленные в `v11.9` от тех же авторов сообщества `Зая`, `Мимо`, `Девстраль`, `Хайку`, `Фэйбл`). `resolve_fish_character_voice()` резолвит имя/падеж в точный hex `voice_id`, а `UNVOICED_TOSTER_CHARACTERS` + `is_unvoiced_toster_character()` (`fish_voice.py#L68-L83`) жёстко блокируют тихую подмену персонажей без верифицированного голоса (`Кими`, `Квен`, `Флэш`, `Пикстраль`, `Солар`, `Астра` и др.) случайным голосом из общего каталога Fish Audio (регрессия `#4708`).
+- **Многоголосая озвучка на Fish Audio `s3-pro-free`:** поддерживается напрямую в `synthesize_voice_ogg(..., speakers=[...])` (разбирает диалог `Спикер: реплика`, синтезирует каждую строку отдельным голосом Fish `s3-pro-free` и плавно склеивает через `ffmpeg` с паузой `0.20с` и выравниванием `dynaudnorm`), а также через студийные хелперы `build_multivoice_track()` и `dub_video()` в `slavik_bot/sandbox_audio_mashup.py` (см. [Инструменты, видео-режиссёр (GPT 6.2 Sol), Docker-песочница и навыки](./tools-sandbox-and-skills.md)).
 
 ---
 

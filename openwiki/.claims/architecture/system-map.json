@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:037e26b83b290a218e6df4049556966a9aaf153064f7b7df6d707785735aa2c1",
+  "pageVersion": "sha256:c9df97093b71ebc4860d25dc00659d05bab62436a420337b64678b5b5429259f",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
-      "statement": "Slavik Bot and its FastAPI/Uvicorn Control Panel execute inside a single asyncio process started by slavik_bot/main.py:run(), which initializes telemetry, SQLite Database, LLMClient, SlavikUserbot, FastAPI app, and maintenance_loop, and shuts down each component independently in finally.",
+      "statement": "Slavik Bot and its FastAPI/Uvicorn Control Panel execute inside a single asyncio process started by slavik_bot/main.py:run(), using a custom _Server(uvicorn.Server) subclass that captures SIGINT/SIGTERM without re-raising so the finally block reliably cancels maintenance_loop and shuts down bot.stop(), llm.close(), and db.close() independently.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/main.py#L66-L109",
-          "version": "repo-lines-v1:sha256:635c02ee199b8d1fb77576f31192ca733943666ca50ff5841e4c2bc84e3b3fbf:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkYTFlZDk1N2M4ZGY1MzIwNDcxZGQ1ZmY3MGJiNzRmMjhiZWFhNjc3YjAwN2I4NGIyNWI1NTQ0OGVmMDQwNTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI1ZjI5MDdhMTQwOGU2NTY4MTBjZDA3NGQ5MmRmMjZhMGJkOTI2NjAwYjljOTkxNDBiYzE2NzllNzJiMGU0YmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhhOGNhNWZlNDQ0MmJjNDE1NmFmNGU4OWJhMmJlOGMwYzAxNDQ0YTdhODIwNTZjYWE5NWNhYzc1YzFlMDQwNjEifQ"
+          "resource": "repo://slavik_bot/main.py#L31-L133",
+          "version": "repo-lines-v1:sha256:74574f8397d3e55b6e9e6cbc116523e1818eb00d67946cf5cdbfd8468c7b192e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiNDRiNmEyMDNmYjgyYWY1YTRmZGY4Zjg0NTViZWZhOTM1NWEyNTc2MTcwMDI2NjZlYzUyNzFmMjlmYjBhYTA2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzYjFiNDQ2M2NmODVhZmUyNTAyMDVkYTQxMTY1YjMwYjc4NzczOGU3N2E5ZjZmOTgwYWZkZmEzZGFjZmFjODE0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI4YThjYTVmZTQ0NDJiYzQxNTZhZjRlODliYTJiZThjMGMwMTQ0NGE3YTgyMDU2Y2FhOTVjYWM3NWMxZTA0MDYxIn0"
         }
       ]
     },
@@ -17,7 +17,7 @@
       "statement": "maintenance_loop records a global startup benchmark snapshot (chat_id=None) when missing or after a bot_version change, purges expired (>24h) shadow benchmark branches on boot and hourly via gc_expired_shadow_branches, triggers history compression for enabled chats every 15 minutes, and saves hourly global benchmark snapshots alongside db.prune_old_records().",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/main.py#L27-L63",
+          "resource": "repo://slavik_bot/main.py#L51-L87",
           "version": "repo-lines-v1:sha256:c2a31f2e9e284ad2cfe75fadc0ff91f7d3bd56ac518c49199b8a0dfd3766885b:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYWEzY2FjMDRhMmVkZWE4ZTE4ZTZhYmY5MGZlOWIyYWQzNTc5YjYzN2ZjNjhlZGZkMDU4YWRkODAyYTE4MmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyYTVmNjljMjgyNTlhNTY1MzZkMDYzYzk3YzYxMWFiOThkMTMzNmViMjU2NjVkMmMwZjMwZjEyYjAyYTMyNzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiMWI0NDYzY2Y4NWFmZTI1MDIwNWRhNDExNjViMzBiNzg3NzM4ZTc3YTlmNmY5ODBhZmRmYTNkYWNmYWM4MTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjN2I4ZTNiMzk1OGQ3NThjZDUxZjg1OTlhMWI3Zjc4ZDdkYjgwZWQwM2UxMTgzNWVjYWY4MTQ2NWRjY2M3ZmYifQ"
         }
       ]
@@ -58,17 +58,17 @@
     },
     {
       "id": "claim_644ffc7ae78b41dda0288025998216da",
-      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints, owner identity, toster_archive_db/toster_archive_chats paths, anti-ban thresholds, and default chat/aux/audio/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
+      "statement": "Centralized runtime configuration lives in Settings (slavik_bot/config.py), loading provider endpoints (OpenCode Go, OpenRouter, CliProxy, Fish Audio s3-pro-free, Google GenAI), owner identity, toster_archive_db/toster_archive_chats, anti-ban limits, and default chat/aux/audio/video/video_director/image/TTS models from environment variables while allowing live overrides via SQLite settings.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L23-L74",
-          "version": "repo-lines-v1:sha256:d6b2095d56349ae46f239f3c762ddff2d3df58ef6d890f5e530ad26e5ed2fd44:eyJzZWxlY3RlZExpbmVDb3VudCI6NTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://slavik_bot/config.py#L23-L79",
+          "version": "repo-lines-v1:sha256:c9a3006c2edc436873aec1c6493e9eceb4a943cfd58f97e1b341443c258ff877:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
     },
     {
       "id": "claim_de3644de07a74aaf9f3e07548d8d5c3c",
-      "statement": "ToolExecutor defines 52 orthogonal tools modularized under slavik_bot/tool_domains/ (including schemas.py, dispatch.py, chat_info.py, analytics.py, chat_history.py, memory_agency.py, primitives.py, sandbox_bridge.py) while natural Russian reminder time parsing lives in slavik_bot/time_parser.py.",
+      "statement": "ToolExecutor exposes 54 global orthogonal tools modularized under slavik_bot/tool_domains/ (plus chat-scoped toster_archive with action='mashup', archive_find.py, archive_mashup.py, sandbox_bridge.py, chat_info.py, analytics.py, chat_history.py, memory_agency.py, primitives.py) while natural Russian reminder time parsing lives in slavik_bot/time_parser.py.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/time_parser.py#L1-L35",
@@ -79,8 +79,8 @@
           "version": "repo-lines-v1:sha256:ba83094e21dd9ef4f27efa4f374c0bab58cce186fcde706534663763402c4b03:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRhNjU5ZWJmYjJlNjQwN2JmMDhhZmEzMzRjZTM4NDhlZDg4MjYxZDg1NDRkNjgyYjlmYmQ4YmFkNzdjYWRmMWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE3N2YwYzE3MTMzMmQyZWU1YzhlMTU0NGZiZTcwZTk4NTUwNmJkZGVlOGM4NjU4ZTExOGE2NTIzZDhkODE2NzciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg0YzJlMTQ1YmQwMTE4NjE3NzU0NjFkNzZjMDQ1N2VkZTQxMmVlYTZhOWYyOGEwNTY4ZjJhOTdhOWIzNjI2MDEifQ"
         },
         {
-          "resource": "repo://slavik_bot/tool_domains/schemas.py#L1-L35",
-          "version": "repo-lines-v1:sha256:772da410a2348199df22ea088f0e327124fc178e9586a4969fabd28be3468ccd:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ5Zjc4ZmViZGQ2YjNhZGQyOGYwZGFiNjM5M2VjZmI3YmNmYzk3ZWQxOGNkMWUzNjU2OTc2MTA4NDZiZDE3MmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2MDk1MTNiMGUyYzY3Y2JkOGJkNDkyOGIzZjZiODdkZTQ0ZTMzNTBiOGYzZWQ1NmFiYzY1YmVjMjgwYmVmOWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0YmM5NmM1NzU5MGY1NmMyOTY3ZDkxNTlkYjc0ZjQ5MGRmY2U4YjlmZTM5ZjRjZjEzYTU1ODU5M2E5NzUzMWEifQ"
+          "resource": "repo://slavik_bot/tool_domains/schemas.py#L1-L40",
+          "version": "repo-lines-v1:sha256:b12211ad92bf368a0e67ada7b513c6408544b708937ed9363146db3c744e1903:eyJzZWxlY3RlZExpbmVDb3VudCI6NDAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyMDkxMTk4ZGIxZmIxN2MwMzJhNDA4YTRmNWY0NjY4M2QwNDNkOGE1YTg4Y2MyOWM0OGY4MGJkZjY5NDZiYjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhOTQ1YTIxOWU2YTY4YzdlNjhkZjIwYWVmY2QzZTIxZDdlMDYxM2M3NDFmOGQ4ZjdkZDdiZGUyOTgxYTk1OWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ1MTljOTAzNDZmOWQzMGU2YWQzNDg5NzMxY2IxM2RhZDJjMTZjNWE2MmYwYTY2MzkzZGRlMDAzNmYwMjBhNDkifQ"
         }
       ]
     },
@@ -119,6 +119,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-07T04:04:00.416Z"
+    "at": "2026-12-08T08:41:15.500Z"
   }
 }
