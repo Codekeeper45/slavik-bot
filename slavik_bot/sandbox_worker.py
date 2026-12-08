@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
-    from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient
+    from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback
     from .sandbox_audio_mashup import SandboxAudioMashupMixin
 except ImportError:  # standalone container execution: python3 /app/sandbox_worker.py
-    from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient  # type: ignore[no-redef]
+    from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback  # type: ignore[no-redef]
     from sandbox_audio_mashup import SandboxAudioMashupMixin  # type: ignore[no-redef]
 
 WORKSPACE = Path("/workspace")
@@ -1650,6 +1650,7 @@ def _workspace_listing() -> list[str]:
     return out
 
 
+
 def main() -> None:
     global PROTO_IN, PROTO_OUT
     if PROTO_IN is None or PROTO_OUT is None:
@@ -1657,6 +1658,7 @@ def main() -> None:
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     os.umask(0o000)
     os.chdir(WORKSPACE)
+    install_font_fallback()
 
     from IPython.core.interactiveshell import InteractiveShell
 

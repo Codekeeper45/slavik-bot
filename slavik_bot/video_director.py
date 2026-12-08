@@ -45,8 +45,12 @@ import glob as _g, os as _os
 _t0 = {t0!r}
 _fs = [f for f in _g.glob('/workspace/*') if _os.path.isfile(f) and _os.path.getmtime(f) >= _t0
        and not _os.path.basename(f).startswith(('tmp_', '.', 'aw_'))]
-_vid = sorted([f for f in _fs if f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(f) > 60000],
-              key=_os.path.getmtime)
+def _whole(f):
+    # a render killed mid-write has no moov atom / no duration: never send half a file
+    _pi = probe_media(f) or {{}}
+    return bool(_pi.get('ok')) and float(_pi.get('duration') or 0) >= 1.0 and bool(_pi.get('vcodec') or _pi.get('width'))
+_vid = sorted([f for f in _fs if f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(f) > 60000
+               and _whole(f)], key=_os.path.getmtime)
 _img = sorted([f for f in _fs if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and _os.path.getsize(f) > 30000],
               key=_os.path.getmtime)
 _aud = sorted([f for f in _fs if f.lower().endswith(('.m4a', '.mp3', '.ogg', '.opus', '.wav', '.aac', '.flac'))],
@@ -66,7 +70,8 @@ elif _img and _aud:
     if _r.get('ok'):
         _out = _r.get('path') or '/workspace/director_fallback.mp4'
 if _out:
-    print('FALLBACK_SENT', _out, send_video(_out))
+    _sr = send_video(_out) or {{}}
+    print('FALLBACK_SENT' if _sr.get('ok') else 'FALLBACK_SEND_FAILED', _out, _sr)
 else:
     print('FALLBACK_NOTHING', len(_fs), 'files')
 """
@@ -437,7 +442,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 timeout=max(30.0, t0 + DIRECTOR_WALL_BUDGET_SEC + 40.0 - time.monotonic()),
             )
             fb_s = str(fb or "")
-            delivered_now = _delivered_now() or "FALLBACK_SENT" in fb_s
+            # only a confirmed Telegram send counts: printing a marker is not delivery
+            delivered_now = _delivered_now()
             fallback_note = ("собран и отправлен запасной ролик из подготовленных материалов" if delivered_now
                              else "запасная сборка: " + fb_s[-300:])
         except Exception as e:  # noqa: BLE001

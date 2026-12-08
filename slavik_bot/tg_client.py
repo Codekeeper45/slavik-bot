@@ -511,6 +511,8 @@ class SlavikUserbot:
         if not getattr(self, "_agenda_started", False):
             self._agenda_started = True
             self._spawn_bg(self._agenda_ticker())
+            from .media_outbox import run_outbox_ticker
+            self._spawn_bg(run_outbox_ticker(self))
         # Sandbox hygiene: kill containers orphaned by a previous crash/restart and start the idle reaper
         try:
             await self.sandbox.cleanup_orphans()
