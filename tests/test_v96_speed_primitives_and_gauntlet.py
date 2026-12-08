@@ -362,7 +362,7 @@ def test_v96_batching_anomaly_and_tools_decomposition():
 # 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
 def test_v96_omni_gauntlet_catalog_integrity():
     meta = catalog_summary()
-    assert meta["total_cases"] == 245   # +12 toster_archive exam (v11.3)
+    assert meta["total_cases"] == 250   # +12 toster_archive exam (v11.3), +5 mashup exam (v11.8.2)
     assert meta["suite_counts"]["gauntlet"] == 16
     g_cases = load_benchmark_cases(suite="gauntlet")
     assert len(g_cases) == 16
