@@ -70,7 +70,7 @@ async def run_case(case: dict, out: Path, llm, fish, arch) -> dict:
                         "-o", str(sp), f"ytsearch1:{case['song'].get('artist', '')} {case['song']['title']}"], timeout=300)
         built = api.build_song_mashup(clips, "song.m4a", "mashup.mp4", lyrics=chorus, melody=True)
     else:
-        built = api.build_sentence_mashup(clips=clips, dst="mashup.mp4", word_gap=0.06, phrase_pause=0.30,
+        built = api.build_sentence_mashup(clips=clips, dst="mashup.mp4", word_gap=0.10, phrase_pause=0.30,
                                           crossfade_ms=25, audio_glue=True, show_source_badge=False, show_lyric=True)
     build = time.monotonic() - t1
     heard = ""

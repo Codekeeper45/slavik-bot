@@ -46,6 +46,11 @@ TOSTERSCRIPT_FISH_VOICES: list[dict[str, Any]] = [
     {"id": "4b7bf896169e4da8b29d8dc7535d10b3", "name": "ЯндексГПТ", "label": "ЯндексГПТ (TosterScript нейрошоу)", "gender": "male", "aliases": ("яндексгпт", "yandexgpt")},
     {"id": "960866789d0d45d4816ae509262836ab", "name": "Минимакс", "label": "Минимакс (TosterScript нейрошоу)", "gender": "male", "aliases": ("минимакс", "minimax")},
     {"id": "1b8230d39edb4342a719f0f68742adf7", "name": "Алиса", "label": "Алиса (TosterScript нейрошоу · жен.)", "gender": "female", "aliases": ("алиса", "alice")},
+    {"id": "86938edde9ca44a78f094f164d775ed5", "name": "Зая", "label": "Зая (TosterScript нейрошоу · жен.)", "gender": "female", "aliases": ("зая", "зея", "зэя", "zaya")},
+    {"id": "862edfcbe0454fcf9e232b1fc7f1608e", "name": "Мимо", "label": "Мимо (TosterScript нейрошоу)", "gender": "male", "aliases": ("мимо", "mimo")},
+    {"id": "d26f44dcc7f4487a891ec636e2f1126f", "name": "Девстраль", "label": "Девстраль (TosterScript нейрошоу · жен.)", "gender": "female", "aliases": ("девстраль", "devstral")},
+    {"id": "056b39e82e8c45849aaa07931925bc85", "name": "Хайку", "label": "Хайку (TosterScript нейрошоу)", "gender": "male", "aliases": ("хайку", "хаику", "haiku")},
+    {"id": "9baf15484dbd4d369d36f190fd4f0863", "name": "Фэйбл", "label": "Фэйбл (TosterScript нейрошоу)", "gender": "male", "aliases": ("фэйбл", "фейбл", "fable")},
 ]
 
 _CURATED_MAP: dict[str, str] = {
@@ -57,6 +62,24 @@ _CHARACTER_ALIAS_MAP: dict[str, str] = {
     for v in TOSTERSCRIPT_FISH_VOICES
     for alias in v["aliases"]
 }
+
+# TosterScript Neuroshow characters that do NOT have a genuine voice uploaded on Fish Audio yet:
+# never silently dub them with a random catalog stranger (08.12 #4708: 'Кими' -> male voice, 'Квен' -> Влад А4).
+UNVOICED_TOSTER_CHARACTERS: frozenset[str] = frozenset({
+    "кими", "kimi", "квен", "квэн", "qwen", "флэш", "флеш", "flash",
+    "пикстраль", "pixtral", "солар", "solar", "астра", "astra", "тостергпт", "tostergpt",
+    "анон", "маска", "долк", "инимег", "корг", "невк", "глэм",
+})
+
+
+def is_unvoiced_toster_character(name: str) -> bool:
+    """True when `name` refers to a known TosterScript show character with no verified Fish Audio voice."""
+    raw = (name or "").strip()
+    if not raw or FISH_VOICE_ID_RE.fullmatch(raw) or resolve_fish_character_voice(raw):
+        return False
+    norm = re.sub(r"[^a-zа-яё0-9]+", " ", raw.lower().replace("ё", "е")).strip()
+    toks = norm.split()
+    return bool(norm in UNVOICED_TOSTER_CHARACTERS or (len(toks) <= 2 and any(t in UNVOICED_TOSTER_CHARACTERS for t in toks)))
 
 
 def resolve_fish_character_voice(name_or_id: str) -> str:

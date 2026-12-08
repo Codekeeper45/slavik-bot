@@ -226,13 +226,17 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
 
                 # Compensate segment video duration by crossfade overlap so A/V stays 100% locked across all clips
                 xf_trim = xf_sec if (xf_sec >= 0.008 and idx < n_total - 1) else 0.0
-                v_pad = max(0.0, gap - xf_trim)
+                v_delta = gap - xf_trim
+                v_pad = max(0.0, v_delta)
                 if idx == n_total - 1:
                     # the last picture outlasts the sound: the final mux is -shortest, and a video a crossfade and
                     # a few frames shorter cut the last word off (08.12, «…у нас будет свадь» with fade_out=0)
                     v_pad = gap + 0.25
+                    total_seg_v = max(0.14, spoken_dur + v_pad)
+                else:
+                    # When gap < xf_trim, audio shortens by xf_trim: trim video to match so A/V never drifts
+                    total_seg_v = max(0.12, spoken_dur + v_delta)
                 total_seg_a = spoken_dur + gap
-                total_seg_v = max(0.14, spoken_dur + v_pad)
 
                 ov_p = td_p / f"ov_{idx:02d}.png"
                 has_ov = bool(show_source_badge or show_lyric)
@@ -391,9 +395,12 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 return {**rc_a, "error": f"Ошибка сглаживания аудио мешапа: {rc_a.get('stderr_tail', '')[:220]}"}
 
             v_info = self.probe_media(vid_only)
+            a_info = self.probe_media(aud_joined)
             total_dur = max(0.5, float(v_info.get("duration") or sum(seg_durs)))
+            aud_dur = max(0.5, float(a_info.get("duration") or total_dur))
             fo = max(0.0, min(seg_gaps[-1] if seg_gaps else 0.0, float(fade_out or 0.0)))
-            fo_st = max(0.0, total_dur - fo)
+            fade_ref_dur = total_dur if bg_p is not None else min(total_dur, aud_dur)
+            fo_st = max(0.0, fade_ref_dur - fo)
             afade_s = f",afade=t=out:st={fo_st:.3f}:d={fo:.3f}" if fo >= 0.1 else ""
 
             # 3. Mix cohesive vocal bus smoothly over instrumental backing track (gentle sidechain ducking)
@@ -814,6 +821,8 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         t0 = time.monotonic()
         clips = [c for c in clips if isinstance(c, dict) and c.get("src")][:64]
         n = len(clips)
+        if not n:
+            return {"ok": False, "error": "Нет валидных клипов с полем 'src'"}
         song_info = self.probe_media(sp)
         song_dur = float(song_info.get("duration") or 0.0)
 
@@ -961,7 +970,10 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                     ra, ma = env(ref), env(mm)
                     ra, ma = ra - ra.mean(), ma - ma.mean()
                     k = min(len(ra), len(ma))
-                    cc = np.correlate(ra[:k], ma[:k], mode="full")
+                    # O(N log N) FFT cross-correlation (replaces O(N^2) np.correlate on 24k samples)
+                    n_fft = 1 << (2 * k - 1).bit_length()
+                    cc_circ = np.fft.irfft(np.fft.rfft(ra[:k], n_fft) * np.conj(np.fft.rfft(ma[:k], n_fft)), n_fft)
+                    cc = np.concatenate([cc_circ[-(k - 1):], cc_circ[:k]])
                     lag = int(np.argmax(cc)) - (k - 1)
                     if abs(lag) <= 2000:               # ±20 s at 100 Hz envelope
                         off = lag / 100.0
@@ -988,11 +1000,14 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             mix[: len(duck)] *= duck[:, None]
             mix[: len(vox)] += vox[:, None]
             mix = np.tanh(mix * 1.1) / np.tanh(1.1)
-            fo = int(min(0.8, total * 0.2) * sr)
-            mix[-fo:] *= np.linspace(1, 0, fo)[:, None]
+            out_n = max(1, min(mix.shape[0], int(total * sr)))
+            mix_out = mix[:out_n].copy()
+            fo = min(out_n, int(min(0.8, total * 0.2) * sr))
+            if fo > 0:
+                mix_out[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
             wav_p = tdp / "mix.wav"
             import wave as _wave
-            pcm16 = (np.clip(mix[: int(total * sr)], -1.0, 1.0) * 32767).astype("<i2")
+            pcm16 = (np.clip(mix_out, -1.0, 1.0) * 32767).astype("<i2")
             with _wave.open(str(wav_p), "wb") as wf:
                 wf.setnchannels(2)
                 wf.setsampwidth(2)
@@ -1027,8 +1042,9 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 rr = self.ffmpeg_run(["-i", str(src), *(["-i", str(ov)] if has_ov else []), "-filter_complex", vf,
                                       "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                                       "-r", "30", str(out)], timeout=90)
-                if rr["ok"]:
-                    segs.append(out)
+                if not rr["ok"]:
+                    return {"ok": False, "error": f"сбой видеосегмента #{i + 1}: {rr.get('stderr_tail', '')[-220:]}"}
+                segs.append(out)
             if not segs:
                 return {"ok": False, "error": "не удалось отрисовать видео ни одного слова"}
             lst = tdp / "list.txt"
@@ -1051,9 +1067,15 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         import re as _re
         p = self._ws_resolve(path)
         aud = self._ws_resolve(f"tmp_verify_{uuid.uuid4().hex[:6]}.ogg")
-        rr = self.ffmpeg_run(["-i", str(p), "-vn", "-ac", "1", "-ar", "24000", "-c:a", "libopus", "-b:a", "48k", str(aud)],
-                             timeout=60)
-        heard = str(self._rpc_invoke("transcribe_audio", target=str(aud)) or "") if rr["ok"] else ""
+        try:
+            rr = self.ffmpeg_run(["-i", str(p), "-vn", "-ac", "1", "-ar", "24000", "-c:a", "libopus", "-b:a", "48k", str(aud)],
+                                 timeout=60)
+            heard = str(self._rpc_invoke("transcribe_audio", target=str(aud)) or "") if rr["ok"] else ""
+        finally:
+            try:
+                aud.unlink(missing_ok=True)
+            except OSError:
+                pass
         tok = lambda s: _re.findall(r"[0-9a-zа-яё]+", s.lower().replace("ё", "е"))  # noqa: E731
         exp, got = tok(expected_text), tok(heard)
         sm = _dl.SequenceMatcher(None, exp, got)

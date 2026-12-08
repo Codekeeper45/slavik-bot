@@ -2107,11 +2107,15 @@ class LLMClient:
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()
+        cd_km = getattr(self, "_gemini_429_until", None)
+        if cd_km is None:
+            cd_km = self._gemini_429_until = {}
+        now_m = time.monotonic()
         for gm in stt_models:
             for _ in range(len(keys)):
                 k_idx = self._stt_key_idx % len(keys)
                 self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
-                if (gm, k_idx) in dead_km:
+                if (gm, k_idx) in dead_km or now_m < float(cd_km.get((gm, k_idx), 0.0)):
                     continue
                 key = keys[k_idx]
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
@@ -2147,6 +2151,10 @@ class LLMClient:
                     elif r.status_code in (401, 403, 429, 503) or (
                         r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
                     ):
+                        if r.status_code == 429:
+                            cd_km[(gm, k_idx)] = time.monotonic() + 60.0
+                        elif r.status_code in (400, 401, 403):
+                            dead_km.add((gm, k_idx))
                         log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
                         continue
                     else:
@@ -2159,29 +2167,48 @@ class LLMClient:
 
     WORD_TIME_MODELS = ("fish-audio/transcribe-2-pro:free", "elevenlabs/scribe-v2")
 
-    async def word_times(self, wav_bytes: bytes, language: str = "ru", model: str = "") -> list[dict[str, Any]]:
+    async def word_times(
+        self,
+        wav_bytes: bytes,
+        language: str = "ru",
+        model: str = "",
+        *,
+        mime_type: str = "audio/wav",
+    ) -> list[dict[str, Any]]:
         """Word-level timestamps of a short clip from OpenRouter speech-to-text: [{"word", "start", "end"}].
         Exact word boundaries for archive mashups without any local model (07.12: the laptop is not always on,
         and Kubik must not run models). Free Fish model first, ElevenLabs Scribe as the fallback."""
         if not (wav_bytes and self.settings.openrouter_api_key):
             return []
+        m_low = (mime_type or "audio/wav").split(";")[0].strip().lower()
+        ext = "ogg" if ("ogg" in m_low or "opus" in m_low) else ("mp3" if "mpeg" in m_low or "mp3" in m_low else ("m4a" if "mp4" in m_low or "m4a" in m_low else "wav"))
         url = f"{self.settings.openrouter_base_url}/audio/transcriptions"
-        for model in ((model,) if model else self.WORD_TIME_MODELS):
+        for mdl_i in ((model,) if model else self.WORD_TIME_MODELS):
             try:
                 r = await self._http.post(
                     url, headers={"Authorization": f"Bearer {self.settings.openrouter_api_key}"},
-                    files={"file": ("w.wav", wav_bytes, "audio/wav")},
-                    data={"model": model, "language": language, "response_format": "verbose_json",
+                    files={"file": (f"w.{ext}", wav_bytes, m_low)},
+                    data={"model": mdl_i, "language": language, "response_format": "verbose_json",
                           "timestamp_granularities[]": "word"},
                     timeout=25.0,
                 )
-                words = (r.json() or {}).get("words") if r.status_code == 200 else None
+                body = r.json() if r.status_code == 200 else None
+                words = (body or {}).get("words") if isinstance(body, dict) else None
             except Exception as e:  # noqa: BLE001 - next model
-                log.info("word_times %s: %s", model, type(e).__name__)
+                log.info("word_times %s: %s", mdl_i, type(e).__name__)
                 continue
             if words:
-                return [{"word": str(w.get("word") or ""), "start": float(w.get("start") or 0.0),
-                         "end": float(w.get("end") or 0.0)} for w in words if isinstance(w, dict)]
+                out_w = [{"word": str(w.get("word") or ""), "start": float(w.get("start") or 0.0),
+                          "end": float(w.get("end") or 0.0)} for w in words if isinstance(w, dict)]
+                if out_w:
+                    self._dispatch_usage(
+                        subsystem="audio",
+                        model=f"openrouter/{mdl_i}",
+                        input_tokens=max(1, len(wav_bytes) // 1600),
+                        output_tokens=len(out_w),
+                        ok=True,
+                    )
+                    return out_w
         return []
 
     async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
@@ -2210,50 +2237,49 @@ class LLMClient:
             )
             if direct_txt and not is_stt_refusal(direct_txt):
                 return direct_txt
-        if now < float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
-            return ""
-        b64 = base64.b64encode(audio_bytes).decode("ascii")
-        m_low = (mime_type or "audio/ogg").lower()
-        if "ogg" in m_low or "opus" in m_low:
-            fmt = "ogg"
-        elif "mpeg" in m_low or "mp3" in m_low:
-            fmt = "mp3"
-        elif "mp4" in m_low or "m4a" in m_low:
-            fmt = "mp4"
-        else:
-            fmt = "wav"
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."},
-                    {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
-                ],
-            }
-        ]
-        try:
-            # Never fall back to text-only chat models (grok-4.6 / gpt-6-luna reject input_audio with 400/422)
-            res = await self.chat_complete(
-                messages,
-                model=mdl,
-                temperature=0.1,
-                reasoning_effort="none",
-                max_tokens=1024,
-                session_key="audio",
-                allow_fallback=False,
-            )
-            txt = (res.get("content") or "").strip()
-            if txt and not is_stt_refusal(txt):
-                return txt
-            if txt and is_stt_refusal(txt):
-                log.warning("Proxy STT %s returned refusal boilerplate, rejecting: %s", mdl, txt[:100])
-        except Exception as e:
-            err_s = str(e)
-            if any(code in err_s for code in ("403", "503", "auth_unavailable", "disabled")):
-                self._audio_proxy_cooldown_until = time.monotonic() + 1800.0
-                log.warning("Audio proxy %s failed (%s) — cooling down 30m", mdl, err_s[:120])
+        if now >= float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
+            b64 = base64.b64encode(audio_bytes).decode("ascii")
+            m_low = (mime_type or "audio/ogg").lower()
+            if "ogg" in m_low or "opus" in m_low:
+                fmt = "ogg"
+            elif "mpeg" in m_low or "mp3" in m_low:
+                fmt = "mp3"
+            elif "mp4" in m_low or "m4a" in m_low:
+                fmt = "mp4"
             else:
-                log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
+                fmt = "wav"
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."},
+                        {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
+                    ],
+                }
+            ]
+            try:
+                # Never fall back to text-only chat models (grok-4.6 / gpt-6-luna reject input_audio with 400/422)
+                res = await self.chat_complete(
+                    messages,
+                    model=mdl,
+                    temperature=0.1,
+                    reasoning_effort="none",
+                    max_tokens=1024,
+                    session_key="audio",
+                    allow_fallback=False,
+                )
+                txt = (res.get("content") or "").strip()
+                if txt and not is_stt_refusal(txt):
+                    return txt
+                if txt and is_stt_refusal(txt):
+                    log.warning("Proxy STT %s returned refusal boilerplate, rejecting: %s", mdl, txt[:100])
+            except Exception as e:
+                err_s = str(e)
+                if any(code in err_s for code in ("403", "503", "auth_unavailable", "disabled")):
+                    self._audio_proxy_cooldown_until = time.monotonic() + 1800.0
+                    log.warning("Audio proxy %s failed (%s) — cooling down 30m", mdl, err_s[:120])
+                else:
+                    log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
         if not prefer_direct and has_direct_keys:
             direct_txt = (
                 await self._transcribe_gemini_direct(audio_bytes, mime_type=mime_type, timestamps=True)
@@ -2262,6 +2288,38 @@ class LLMClient:
             )
             if direct_txt and not is_stt_refusal(direct_txt):
                 return direct_txt
+        # OpenRouter STT fallback when direct Gemini keys hit 429 and proxy audio is unavailable/cooling down
+        if self.settings.openrouter_api_key:
+            try:
+                wt = await self.word_times(audio_bytes, mime_type=mime_type)
+                if wt:
+                    if timestamps:
+                        # Group words into ~3 s timestamped chunks so inspect_video keeps [MM:SS] markers
+                        parts_t: list[str] = []
+                        cur_t = -10.0
+                        buf_w: list[str] = []
+                        for w in wt:
+                            st_w = float(w.get("start") or 0.0)
+                            wd = str(w.get("word") or "").strip()
+                            if not wd:
+                                continue
+                            if st_w - cur_t >= 3.0:
+                                if buf_w:
+                                    parts_t.append(" ".join(buf_w))
+                                cur_t = st_w
+                                m_i, s_i = divmod(int(max(0.0, st_w)), 60)
+                                buf_w = [f"[{m_i:02d}:{s_i:02d}]", wd]
+                            else:
+                                buf_w.append(wd)
+                        if buf_w:
+                            parts_t.append(" ".join(buf_w))
+                        txt_or = "\n".join(parts_t).strip()
+                    else:
+                        txt_or = " ".join(str(w.get("word") or "").strip() for w in wt if str(w.get("word") or "").strip())
+                    if txt_or and not is_stt_refusal(txt_or):
+                        return txt_or
+            except Exception as e:
+                log.debug("OpenRouter STT fallback skipped: %s", type(e).__name__)
         return ""
 
     async def generate_image(

@@ -29,7 +29,7 @@ log = logging.getLogger("slavik.word_splice")
 # a join inside these is not heard; inside a stop (п, т, к, б, д, г) or ц/ч it clicks
 CONTINUANT = set("аеиоуыэюяйлмнрсшщжзфвх")
 GRID = (-0.04, 0.0, 0.04)
-MIN_LEN = 4
+MIN_LEN = 3
 HEADS = 3
 TAILS = 5
 
@@ -101,11 +101,13 @@ async def splice_word(
     stt: Callable[[bytes], Awaitable[str]],
     confirm: Optional[Callable[[bytes], Awaitable[str]]],
     cache: Path,
+    sem: Optional[asyncio.Semaphore] = None,
 ) -> Optional[dict[str, Any]]:
     """An mp4 of `word` in `speaker`'s voice spliced from two of their words, or None."""
     from . import archive_clips as ac
 
     t = _norm(word)
+    trial_sem = sem or asyncio.Semaphore(4)
 
     async def _audio(w: str) -> Optional[tuple[dict[str, Any], np.ndarray]]:
         # pick + cut of one donor word; all donors of a word are fetched at once (one by one it was 13 s each)
@@ -114,7 +116,10 @@ async def splice_word(
         if not pk or pk["check"] not in ("exact", "tail", "head"):
             return None
         st, en = pk["cut"]
-        return pk, _pcm(await ac.cut_audio_wav(pk["video_id"], st, en, pad=False))
+        raw_w = await ac.cut_audio_wav(pk["video_id"], st, en, pad=False)
+        if not raw_w or len(raw_w) < 200:
+            return None
+        return pk, _pcm(raw_w)
 
     for head, p, suffix, tails in plans(t, own):
         got = await asyncio.gather(_audio(head), *(_audio(w) for w in tails), return_exceptions=True)
@@ -135,17 +140,20 @@ async def splice_word(
                 ch, ct = h_pos + dh, t_pos + dt
                 if not (0.05 < ch < hd - 0.01 and 0.0 < ct < td - 0.03):
                     return None
-                heard = await stt(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):])))
+                async with trial_sem:
+                    heard = await stt(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):])))
                 return ch, ct, heard, ac.heard_verdict(t, heard)
 
             grid = sorted(((dh, dt) for dh in GRID for dt in GRID), key=lambda g: abs(g[0]) + abs(g[1]))
-            res = [r for r in await asyncio.gather(*(trial(*g) for g in grid)) if r]
+            raw_res = await asyncio.gather(*(trial(*g) for g in grid), return_exceptions=True)
+            res = [r for r in raw_res if isinstance(r, tuple)]
             exact = [r for r in res if r[3] == "exact"]
             log.info("splice %s/%s: %s+%s %d/%d exact", speaker, t, head, tail, len(exact), len(res))
             for ch, ct, _heard, _v in exact[:3]:
                 if confirm is not None:
                     try:
-                        second = await confirm(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):]), 0.3))
+                        async with trial_sem:
+                            second = await confirm(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):]), 0.3))
                     except Exception:  # noqa: BLE001
                         second = ""
                     if second and ac.heard_verdict(t, second) != "exact":
@@ -157,7 +165,11 @@ async def splice_word(
                 out = await _render(hp, tp, ch, ct, td, cache)
                 if not out:
                     break
-                final = await stt(_wav(_pcm(await _wav16(out)), 0.05))
+                w16 = await _wav16(out)
+                if not w16 or len(w16) < 200:
+                    continue
+                async with trial_sem:
+                    final = await stt(_wav(_pcm(w16), 0.05))
                 if ac.heard_verdict(t, final) != "exact":
                     log.info("splice %s: final clip heard as %r", t, final)
                     continue
@@ -170,7 +182,14 @@ async def _wav16(mp4: Path) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-nostdin", "-v", "error", "-i", str(mp4), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return b""
     return out or b""
 
 
@@ -179,23 +198,29 @@ async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, 
     """Head video runs on under the whole word; the audio switches to the tail donor at the join (8 ms crossfade)."""
     from . import archive_clips as ac
 
-    hst = float(hp["cut"][0])
-    tst = float(tp["cut"][0])
+    hst = max(0.0, float(hp["cut"][0]))
+    tst = max(0.0, float(tp["cut"][0]))
     tail_len = max(0.03, td - ct)
     dur = ch + tail_len
     pre = 0.02
+    t_cut_start = max(0.0, tst + ct - pre)
+    actual_pre = max(0.0, (tst + ct) - t_cut_start)
     with_h = cache / f"splh_{hp['video_id']}_{int(hst * 1000)}_{int(dur * 1000)}.mp4"
-    with_t = cache / f"splt_{tp['video_id']}_{int((tst + ct - pre) * 1000)}_{int(tail_len * 1000)}.mp4"
+    with_t = cache / f"splt_{tp['video_id']}_{int(t_cut_start * 1000)}_{int(tail_len * 1000)}.mp4"
+
     async def _cut(vid: str, a: float, b: float, dst: Path) -> bool:
-        return dst.is_file() or await ac.cut_video(vid, a, b, dst)
+        if dst.is_file() and dst.stat().st_size > 1000:
+            return True
+        dst.unlink(missing_ok=True)
+        return await ac.cut_video(vid, a, b, dst)
 
     oks = await asyncio.gather(_cut(hp["video_id"], hst, hst + dur + 0.05, with_h),
-                               _cut(tp["video_id"], tst + ct - pre, tst + ct + tail_len, with_t))
+                               _cut(tp["video_id"], t_cut_start, tst + ct + tail_len, with_t))
     if not all(oks):
         return None
     out = cache / f"spl_{uuid.uuid4().hex[:10]}.mp4"
     fc = (f"[0:a]atrim=0:{ch + 0.004:.3f},asetpts=PTS-STARTPTS[a0];"
-          f"[1:a]atrim=start={pre - 0.004:.3f},asetpts=PTS-STARTPTS[a1];"
+          f"[1:a]atrim=start={max(0.0, actual_pre - 0.004):.3f},asetpts=PTS-STARTPTS[a1];"
           "[a0][a1]acrossfade=d=0.008:c1=tri:c2=tri[a];"
           f"[0:v]trim=0:{dur:.3f},setpts=PTS-STARTPTS[v]")
     ok = await ac._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(with_h), "-i", str(with_t),

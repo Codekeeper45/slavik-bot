@@ -245,7 +245,7 @@ class SandboxBridgeMixin:
             txt = str(args.get("text") or "").strip()
             if not txt:
                 raise ValueError("Пустой текст для tts_to_file")
-            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id, resolve_fish_character_voice
+            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id, is_unvoiced_toster_character, resolve_fish_character_voice
             from ..gemini_tts import is_gemini_voice, resolve_gemini_voice
             from ..video_meme import probe_video_info
 
@@ -255,6 +255,16 @@ class SandboxBridgeMixin:
                 _cast_id = resolve_fish_character_voice(explicit_v)
                 if _cast_id:
                     explicit_v = _cast_id
+                elif is_unvoiced_toster_character(explicit_v):
+                    return {
+                        "ok": False,
+                        "no_verified_voice": True,
+                        "error": (
+                            f"У персонажа «{explicit_v}» нет верифицированного голоса на Fish Audio — "
+                            "чужим голосом не подменяю. Используй реальные слова персонажа из архива "
+                            "или передай явный hex voice_id из search_voices()."
+                        ),
+                    }
             chat_v = str(c.chat.get("voice_override") or "").split("|", 1)[0].strip()
             p_voice = str((c.persona or {}).get("voice_id") or "").strip()
             global_prov = (await c.db.get_setting("tts_provider", c.settings.default_tts_provider) or "fish").strip().lower()
@@ -472,7 +482,12 @@ class SandboxBridgeMixin:
             # any clip cut to exactly the given words by OpenRouter word timestamps (08.12, #4695)
             from ..archive_clips import make_hooks, trim_to_words
             fp, _raw = self._read_ws_file(str(args.get("path") or ""), max_bytes=48 * 1024 * 1024)
-            fname = _safe_fname(args.get("dst"), f"{fp.stem}_trim.mp4")
+            raw_dst = str(args.get("dst") or "").strip()
+            if raw_dst.startswith("/workspace/"):
+                raw_dst = raw_dst[len("/workspace/"):]
+            elif "/" in raw_dst:
+                raw_dst = Path(raw_dst).name
+            fname = _safe_fname(raw_dst, f"{fp.stem}_trim.mp4")
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             hooks = make_hooks(c.llm)
             res = await trim_to_words(fp, str(args.get("text") or ""), dest, word_times=c.llm.word_times,
@@ -685,7 +700,7 @@ class SandboxBridgeMixin:
 
             _send_kw: dict[str, Any] = {
                 "caption": (None if as_circle else cap),
-                "reply_to": c.msg_id,
+                "reply_to": (c.msg_id or None),
                 "action": ("record-round" if as_circle else ("document" if is_doc_upload else "video")),
                 "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
                 "thread_id": c.thread_id,
@@ -784,7 +799,7 @@ class SandboxBridgeMixin:
             try:
                 _send_kw: dict[str, Any] = {
                     "caption": cap,
-                    "reply_to": c.msg_id,
+                    "reply_to": (c.msg_id or None),
                     "voice_note": is_voice,
                     "action": act,
                     "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),

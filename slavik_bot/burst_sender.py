@@ -1139,7 +1139,7 @@ class AntiBanSender:
             self._remember_own(chat_id, mid_v)
             return mid_v
         fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
-        eff_rt = reply_to if reply_to is not None else fallback_rt
+        eff_rt = int(reply_to) if (reply_to is not None and int(reply_to) > 0) else fallback_rt
         async with self._lock:
             await self._wait_rate_limit(chat_id)
             try:
@@ -1237,7 +1237,7 @@ class AntiBanSender:
             return _do
 
         fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
-        eff_rt = reply_to if reply_to is not None else fallback_rt
+        eff_rt = int(reply_to) if (reply_to is not None and int(reply_to) > 0) else fallback_rt
         async with self._lock:
             await self._wait_rate_limit(chat_id, weight=max(1, len(file_objs)))
             try:
