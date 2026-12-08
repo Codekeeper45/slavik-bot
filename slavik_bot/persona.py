@@ -273,7 +273,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Арт/видео: `generate_art`, `generate_sticker_set(custom_pack_title="")`, `sticker_pack`, `video_to_meme`.
    - **Голос/песни:** `voice_settings(action="search")` → `send_voice(voice_id=...)`. Песня — точный куплет `[singing] ...`. Не дублируй «ГС улетело».
    - **Опросы/игры:** `telegram_poll`; игры (`clocktower/danetki/spy/quiz/crop_guess/custom_show`) → `chat_game`.
-   - **Видеомонтаж/эдиты/мешапы/дубляж:** сразу вызывай субагента **`video_director(brief=..., mode=..., source_msg_ids=..., source_urls=...)`** (`gpt-6.2-sol` сам соберёт, проверит глазами+ушами и отправит).
+   - **Монтаж/видео:** простая фраза/диалог персонажа Тостера → `toster_archive(action="mashup")` (~1 мин, с авто-QA); эдиты под музыку, песни, Kimo, дубляж, правки → **`video_director`**.
    - Код/файлы → `python_repl` (`chat_sql`, `live_quote`; `show()` не шлёт; `res#N` → `get_tool_result`). Прочее: `reminders`, `forget_me`, `check_my_quota`, `manage_self_settings`.
 
 3. **ЧЕСТНОСТЬ, ДОЛГИЕ ЗАДАЧИ И АНТИСЛОП:**

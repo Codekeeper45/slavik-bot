@@ -31,6 +31,12 @@ def scan(lines: list[str], since: float) -> list[str]:
         if float(e.get("ts") or 0) < since:
             continue
         ev, tid, d = e.get("event"), str(e.get("turn_id") or ""), e.get("data") or {}
+        if ev == "lifecycle" and str(d.get("phase") or "") in ("starting", "ready"):
+            # A newer process started after older unclosed turns/jobs: drop stale entries from the dead process.
+            turns.clear()
+            arts.clear()
+            directors.clear()
+            continue
         where = f"{str(e.get('dt') or '')[11:19]} chat {e.get('chat_id')} msg #{e.get('msg_id')}"
         if ev == "turn_start":
             turns[tid] = where

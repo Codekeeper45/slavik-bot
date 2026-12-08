@@ -27,7 +27,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Onest:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="/static/panel/base.css?v=109">
+<link rel="stylesheet" href="/static/panel/base.css?v=120">
 <link rel="stylesheet" href="/static/panel/panel.css?v=109">
 </head>
 <body>
@@ -185,6 +185,39 @@
           <div id="dashRuntimeStrip" class="ax-runtime-strip">
             <div class="ax-runtime-tile"><span class="ax-runtime-tile-k">SQLite WAL</span><span class="ax-runtime-tile-v">Загрузка...</span></div>
           </div>
+        </div>
+
+        <div class="ax-surface" id="providersHealthCard">
+          <div class="ax-surface-head">
+            <div>
+              <h2 class="ax-surface-title">Здоровье провайдеров и лимиты CliProxy</h2>
+              <p class="ax-surface-desc">Живой статус CliProxy (аккаунты и квоты), OpenCode Go, OpenRouter, Fish Audio, Google STT (429-кулдауны) и видео-студии</p>
+            </div>
+            <div class="ax-prov-actions">
+              <span id="providersStatusMsg" class="ax-prov-status-msg" role="status" aria-live="polite"></span>
+              <button type="button" class="ax-btn secondary sm" id="btnRefreshProviders" onclick="loadProvidersHealth(false, true)">Обновить</button>
+              <button type="button" class="ax-btn primary sm" id="btnProbeCliproxy" onclick="loadProvidersHealth(true, true)">Лимиты CliProxy</button>
+            </div>
+          </div>
+          <div id="providersGrid" class="ax-prov-grid">
+            <article class="ax-prov-card">
+              <header><h3>Загрузка провайдеров…</h3><span class="ax-badge">…</span></header>
+              <dl><dt>Статус</dt><dd>Опрос эндпоинтов</dd></dl>
+            </article>
+          </div>
+          <div id="cliproxyAccountsBlock" class="ax-prov-accounts-block" hidden></div>
+          <details class="ax-cliproxy-cfg" id="cliproxyMgmtDetails">
+            <summary>Настройка доступа к лимитам аккаунтов CliProxy (Management API)</summary>
+            <p class="ax-surface-desc" style="margin-top:6px">
+              Для отображения остатка квот аккаунтов Antigravity, Codex и xAI укажите пароль CliProxy Management API (<span class="mono">CLIPROXY_MANAGEMENT_PASSWORD</span>). Пароль хранится в SQLite панели и никогда не возвращается в браузер.
+            </p>
+            <div class="ax-cliproxy-cfg-row">
+              <label class="sr-only" for="cliproxyMgmtPw">Пароль CliProxy Management API</label>
+              <input type="password" id="cliproxyMgmtPw" class="ax-input sm" autocomplete="new-password" placeholder="Management secret-key…" />
+              <button type="button" class="ax-btn primary sm" onclick="saveCliproxyMgmtPassword(false)">Сохранить и проверить</button>
+              <button type="button" class="ax-btn ghost sm" onclick="saveCliproxyMgmtPassword(true)">Сбросить</button>
+            </div>
+          </details>
         </div>
 
         <div class="ax-surface" id="livingCard">
@@ -1702,6 +1735,7 @@ async function loadAll(notify = false) {
     api('/api/skills/drafts'),
     api('/api/tiers'),
     api('/api/health'),
+    api('/api/v2/providers/health'),
   ]);
   const val = (i, def) => (settled[i] && settled[i].status === 'fulfilled' && settled[i].value) ? settled[i].value : def;
   const md = val(0, { models: [] }), ch = val(1, { chats: [] }), ps = val(2, { personas: [] });
@@ -1710,6 +1744,7 @@ async function loadAll(notify = false) {
   const ig = val(8, { ignored: [] }), trc = val(9, { traces: [] }), skd = val(10, { drafts: [], published: [] });
   const tr = val(11, { tiers: sb.tiers || {} });
   const hlt = val(12, {});
+  const provHlt = val(13, null);
   MODELS = md.models || [];
   VOICES = md.voices || { gemini: [], edge: [], grok: [] };
   PERSONAS = ps.personas || [];
@@ -1771,6 +1806,8 @@ async function loadAll(notify = false) {
       </div>
     `;
   }
+
+  if (provHlt) renderProvidersHealth(provHlt);
 
   // KPI strip
   const upM = Math.floor((st.uptime_sec || 0) / 60);
@@ -2971,6 +3008,257 @@ async function rejectSkillDraft(did) {
     toast(`Черновик #${did} отклонён`);
     loadAll();
   } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+}
+
+// ---- Providers Health & CliProxy Account Quotas (v12.0) ----
+function _provStatusBadge(st) {
+  const s = String(st || '').toLowerCase();
+  if (s === 'ok' || s === 'active') return '<span class="ax-badge green">OK</span>';
+  if (s === 'warn' || s === 'quota') return '<span class="ax-badge yellow">Лимит / 429</span>';
+  if (s === 'unconfigured' || s === 'disabled') return '<span class="ax-badge">Выкл</span>';
+  return `<span class="ax-badge red">${esc(st || 'Ошибка')}</span>`;
+}
+
+function _fmtResetShort(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 22);
+  const diffMin = Math.round((d.getTime() - Date.now()) / 60000);
+  const hhmm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (diffMin > 0 && diffMin < 1440) {
+    const h = Math.floor(diffMin / 60);
+    const m = diffMin % 60;
+    return `${hhmm} (через ${h ? h + 'ч ' : ''}${m}м)`;
+  }
+  return d.toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function renderProvidersHealth(data) {
+  const grid = document.getElementById('providersGrid');
+  const acctsEl = document.getElementById('cliproxyAccountsBlock');
+  const statusEl = document.getElementById('providersStatusMsg');
+  if (!grid || !data || !data.providers) return;
+
+  const p = data.providers;
+  const cp = p.cliproxy || {};
+  const og = p.opencode_go || {};
+  const orp = p.openrouter || {};
+  const fi = p.fish_audio || {};
+  const gs = p.google_stt || {};
+  const st = p.studio || {};
+
+  const cpProvSummary = Object.entries(cp.by_provider || {})
+    .map(([k, v]) => `${k}: ${v.active ?? 0}/${v.total ?? 0}${v.limited ? ` (лимит ${v.limited})` : ''}`)
+    .join(' · ');
+
+  const gsModelsHtml = Object.entries(gs.models || {})
+    .map(([m, c]) => {
+      const short = m.replace(/^gemini-/, '');
+      const tone = c.active > 0 ? 'green' : (c.cooling_429 > 0 ? 'yellow' : 'red');
+      return `<span class="ax-badge ${tone}" style="margin:1px 2px 1px 0;font-size:11.5px">${esc(short)}: ${c.active}/${gs.keys_total || 0}${c.cooling_429 ? ` · 429:${c.cooling_429}` : ''}${c.dead ? ` · dead:${c.dead}` : ''}</span>`;
+    }).join('') || '—';
+
+  const ta = st.toster_archive || {};
+  const studioStatus = (ta.available && st.kimo_mcp_available) ? 'ok' : (ta.available ? 'warn' : 'down');
+
+  grid.innerHTML = `
+    <article class="ax-prov-card">
+      <header>
+        <h3>CliProxy</h3>
+        ${_provStatusBadge(cp.status)}
+      </header>
+      <dl>
+        <dt>Модели / пинг</dt>
+        <dd>${cp.reachable ? `${Number(cp.models_count || 0)} шт · ${Number(cp.latency_ms || 0)} мс` : esc(cp.error || 'Недоступен')}</dd>
+        <dt>Аккаунты</dt>
+        <dd>${cp.management_ok ? `${Number(cp.accounts_active || 0)}/${Number(cp.accounts_total || 0)} акт.${cp.accounts_limited ? ` · лимит ${cp.accounts_limited}` : ''}` : (cp.management_configured ? esc(cp.error || 'Нет доступа') : 'Пароль не задан')}</dd>
+        ${cpProvSummary ? `<dt>Пул</dt><dd>${esc(cpProvSummary)}</dd>` : ''}
+        <dt>За 1ч (ошибки)</dt>
+        <dd>${Number(cp.calls_1h || 0)} (${Number(cp.errors_1h || 0)})</dd>
+      </dl>
+    </article>
+
+    <article class="ax-prov-card">
+      <header>
+        <h3>OpenCode Go</h3>
+        ${_provStatusBadge(og.status)}
+      </header>
+      <dl>
+        <dt>Статус</dt>
+        <dd>${og.configured ? 'Подключён' : 'Нет ключа'}</dd>
+        <dt>Decision-1 кулдаун</dt>
+        <dd>${Number(og.decision_cooldown_sec || 0) > 0 ? `${Number(og.decision_cooldown_sec)} с` : 'Нет'}</dd>
+        <dt>За 1ч (ошибки)</dt>
+        <dd>${Number(og.calls_1h || 0)} (${Number(og.errors_1h || 0)})</dd>
+      </dl>
+    </article>
+
+    <article class="ax-prov-card">
+      <header>
+        <h3>OpenRouter</h3>
+        ${_provStatusBadge(orp.status)}
+      </header>
+      <dl>
+        <dt>Видео-модель</dt>
+        <dd class="mono">${esc(shortModelLabel(orp.video_model || '—'))}</dd>
+        <dt>STT-резерв</dt>
+        <dd>${(orp.word_time_models || []).length} модел.</dd>
+        <dt>За 1ч (ошибки)</dt>
+        <dd>${Number(orp.calls_1h || 0)} (${Number(orp.errors_1h || 0)})</dd>
+      </dl>
+    </article>
+
+    <article class="ax-prov-card">
+      <header>
+        <h3>Fish Audio</h3>
+        ${_provStatusBadge(fi.status)}
+      </header>
+      <dl>
+        <dt>Движок</dt>
+        <dd class="mono">${esc(fi.model || 's3-pro-free')}</dd>
+        <dt>Каст Тостера</dt>
+        <dd>${Number(fi.verified_cast_count || 0)} вер. · ${Number(fi.unvoiced_guarded_count || 0)} блок.</dd>
+        <dt>За 1ч (ошибки)</dt>
+        <dd>${Number(fi.calls_1h || 0)} (${Number(fi.errors_1h || 0)})</dd>
+      </dl>
+    </article>
+
+    <article class="ax-prov-card">
+      <header>
+        <h3>Google Direct STT</h3>
+        ${_provStatusBadge(gs.status)}
+      </header>
+      <dl>
+        <dt>Ключей / 429 макс</dt>
+        <dd>${Number(gs.keys_total || 0)} шт${Number(gs.max_429_cooldown_sec || 0) > 0 ? ` · 429: ${Number(gs.max_429_cooldown_sec)} с` : ' · чисто'}</dd>
+        <dt>Модели</dt>
+        <dd>${gsModelsHtml}</dd>
+        <dt>Прокси-аудио</dt>
+        <dd>${Number(gs.audio_proxy_cooldown_sec || 0) > 0 ? `кулдаун ${Number(gs.audio_proxy_cooldown_sec)} с` : 'OK'}${(gs.bad_audio_models || []).length ? ` · skip ${(gs.bad_audio_models || []).length}` : ''}</dd>
+      </dl>
+    </article>
+
+    <article class="ax-prov-card">
+      <header>
+        <h3>Видео-студия и Архив</h3>
+        ${_provStatusBadge(studioStatus)}
+      </header>
+      <dl>
+        <dt>Архив Тостера</dt>
+        <dd>${ta.available ? `${Number(ta.videos_done || 0)} видео · ${Number(ta.utterances || 0).toLocaleString()} фраз` : 'Недоступен'}</dd>
+        <dt>Кэш брака спикеров</dt>
+        <dd>${Number(st.bad_speakers_cached || 0)} записей</dd>
+        <dt>Kimo / yt-dlp</dt>
+        <dd>${st.kimo_mcp_available ? 'Kimo ON' : 'Kimo off'} · ${esc(st.yt_dlp_version || '—')} (${esc((st.js_runtimes || []).join(', ') || 'no-js')})</dd>
+      </dl>
+    </article>
+  `;
+
+  if (acctsEl) {
+    const accounts = cp.accounts || [];
+    if (cp.management_ok && accounts.length) {
+      acctsEl.hidden = false;
+      const rowsHtml = accounts.map(a => {
+        const hasPct = a.remaining_pct !== undefined && a.remaining_pct !== null && !Number.isNaN(Number(a.remaining_pct));
+        const pct = hasPct ? Math.max(0, Math.min(100, Number(a.remaining_pct))) : null;
+        const fillColor = pct === null ? 'var(--accent)' : (pct >= 40 ? 'var(--ok)' : (pct >= 15 ? 'var(--warn)' : 'var(--danger)'));
+        const badgeCls = (a.disabled) ? '' : ((a.quota_exceeded || a.unavailable || String(a.status).startsWith('auth_')) ? 'red' : (pct !== null && pct < 20 ? 'yellow' : 'green'));
+        const quotaHtml = hasPct
+          ? `<div class="ax-quota-cell"><progress class="ax-quota-bar" max="100" value="${pct}" style="--quota-fill:${fillColor}" aria-label="Остаток лимита ${esc(a.account)} ${pct}%"></progress><span class="ax-quota-pct">${pct}%</span></div>`
+          : (cp.probed_limits ? '<span style="color:var(--ink-3)">Нет метрики</span>' : '<span style="color:var(--ink-3)">Нажми «Лимиты CliProxy»</span>');
+        const detailParts = [];
+        if (a.plan_type) detailParts.push(a.plan_type);
+        if (a.secondary_used_pct !== undefined) detailParts.push(`неделя: ${Math.round(100 - Number(a.secondary_used_pct))}% ост.`);
+        if (Array.isArray(a.top_limits) && a.top_limits.length) {
+          detailParts.push(a.top_limits.slice(0, 2).map(t => `${t.model}: ${t.remaining_pct}%`).join(', '));
+        }
+        if (a.reset_at) detailParts.push('сброс ' + _fmtResetShort(a.reset_at));
+        else if (a.next_retry_after) detailParts.push('retry ' + _fmtResetShort(a.next_retry_after));
+        if (a.status_message) detailParts.push(a.status_message);
+        return `<tr>
+          <th scope="row" class="mono">${esc(a.account)}</th>
+          <td><span class="ax-badge">${esc(a.provider)}</span></td>
+          <td><span class="ax-badge ${badgeCls}">${esc(a.status)}</span></td>
+          <td>${quotaHtml}</td>
+          <td style="font-size:12.5px;color:var(--ink-2)">${esc(detailParts.join(' · ') || '—')}</td>
+        </tr>`;
+      }).join('');
+      acctsEl.innerHTML = `
+        <div class="ax-prov-accounts-head">
+          <h3>Аккаунты и лимиты CliProxy (${accounts.length})</h3>
+          <span class="ax-surface-desc" style="margin:0">${cp.probed_limits ? 'Квоты опрошены в реальном времени (кэш 3 мин)' : 'Базовый список auth-files · нажмите «Лимиты CliProxy» для живого опроса квот'}</span>
+        </div>
+        <div class="ax-table-wrap ax-prov-table-wrap" tabindex="0" role="region" aria-labelledby="cliproxyTableCaption">
+          <table class="ax-table ax-prov-table">
+            <caption id="cliproxyTableCaption" class="sr-only">Лимиты и состояние аккаунтов CliProxy</caption>
+            <thead>
+              <tr>
+                <th>Аккаунт</th>
+                <th>Провайдер</th>
+                <th>Статус</th>
+                <th>Остаток лимита</th>
+                <th>Сброс / детали</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+    } else if (cp.management_configured && !cp.management_ok) {
+      acctsEl.hidden = false;
+      acctsEl.innerHTML = `<p class="ax-surface-desc" style="color:var(--danger);margin:0">CliProxy Management API: ${esc(cp.error || 'ошибка авторизации')}. Проверьте пароль ниже.</p>`;
+    } else {
+      acctsEl.hidden = true;
+      acctsEl.innerHTML = '';
+    }
+  }
+
+  if (statusEl) {
+    const tStr = data.ts ? new Date(data.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+    statusEl.textContent = tStr ? `Обновлено ${tStr}${data.cached ? ' (кэш)' : ''}` : '';
+  }
+}
+
+async function loadProvidersHealth(probeLimits = false, force = true) {
+  const statusEl = document.getElementById('providersStatusMsg');
+  const btnProbe = document.getElementById('btnProbeCliproxy');
+  const btnRef = document.getElementById('btnRefreshProviders');
+  if (btnProbe) btnProbe.disabled = true;
+  if (btnRef) btnRef.disabled = true;
+  if (statusEl) statusEl.textContent = probeLimits ? 'Опрос лимитов CliProxy…' : 'Обновление провайдеров…';
+  try {
+    const qs = `?probe_limits=${probeLimits ? 1 : 0}&force=${force ? 1 : 0}`;
+    const data = await api('/api/v2/providers/health' + qs);
+    renderProvidersHealth(data);
+    if (probeLimits) toast('Лимиты аккаунтов CliProxy обновлены', 'success');
+  } catch (e) {
+    if (statusEl) statusEl.textContent = 'Ошибка обновления';
+    if (e && e.message !== 'Unauthorized') toast('Ошибка статуса провайдеров: ' + e.message, 'error');
+  } finally {
+    if (btnProbe) btnProbe.disabled = false;
+    if (btnRef) btnRef.disabled = false;
+  }
+}
+
+async function saveCliproxyMgmtPassword(clear = false) {
+  const inp = document.getElementById('cliproxyMgmtPw');
+  const pw = clear ? '' : String(inp?.value || '').trim();
+  if (!clear && !pw) {
+    toast('Введите пароль CliProxy Management API', 'warning');
+    return;
+  }
+  try {
+    const r = await api('/api/v2/providers/cliproxy-password', {
+      method: 'POST',
+      body: JSON.stringify({ password: pw }),
+    });
+    if (inp) inp.value = '';
+    toast(clear ? 'Пароль CliProxy Management сброшен' : 'Пароль сохранён, проверяю лимиты…', 'success');
+    await loadProvidersHealth(Boolean(r.configured), true);
+  } catch (e) {
+    toast('Ошибка сохранения пароля: ' + e.message, 'error');
+  }
 }
 
 syncThemeBtn();

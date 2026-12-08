@@ -741,6 +741,67 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         Times are for the original release: check them against your downloaded track (durations should match)."""
         return self._rpc_invoke("fetch_synced_lyrics", title=str(title or ""), artist=str(artist or ""))
 
+    def mark_bad_archive_clip(self, video_id: str, start_sec: float, speaker: str, reason: str = "") -> dict[str, Any]:
+        """Persist a verified mislabeled toster.db bubble (e.g. Mimo under Kimi's label) into bad_speakers.json
+        so neither fast mashups nor video_director pick it again."""
+        return self._rpc_invoke(
+            "mark_bad_archive_clip",
+            video_id=str(video_id or ""),
+            start_sec=float(start_sec or 0.0),
+            speaker=str(speaker or ""),
+            reason=str(reason or ""),
+        )
+
+    def verify_mashup_speakers(self, clips: list[dict[str, Any]]) -> dict[str, Any]:
+        """Fast 1-sheet visual check of archive clip speaker nameplates under speech bubble tails."""
+        return self._rpc_invoke("verify_mashup_speakers", clips=list(clips or []))
+
+    def load_mashup_clips(self, msg_id: int = 0) -> dict[str, Any]:
+        """Load saved *_clips.json of a previously sent mashup in /workspace for 15-second targeted edits
+        (replacing one clip, changing music/gaps, etc.) without re-searching the entire archive."""
+        import json as _js
+        ws = self._ws_resolve(".")
+        mf_p = ws / "mashup_manifest.json"
+        chosen: Optional[dict[str, Any]] = None
+        if mf_p.is_file():
+            try:
+                rows = _js.loads(mf_p.read_text(encoding="utf-8"))
+                if isinstance(rows, list) and rows:
+                    if int(msg_id or 0) > 0:
+                        chosen = next((r for r in reversed(rows) if isinstance(r, dict) and int(r.get("sent_msg_id") or 0) == int(msg_id)), None)
+                    if chosen is None:
+                        chosen = next((r for r in reversed(rows) if isinstance(r, dict) and r.get("clips_json")), None)
+            except Exception:
+                chosen = None
+        cj_path: Optional[Path] = None
+        if chosen and chosen.get("clips_json"):
+            cand = self._ws_resolve(str(chosen["clips_json"]))
+            if cand.is_file():
+                cj_path = cand
+        if cj_path is None:
+            cands = sorted((p for p in ws.glob("*_clips.json") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                cj_path = cands[0]
+        if cj_path is None:
+            return {"ok": False, "error": "в /workspace нет сохранённого *_clips.json для правки"}
+        try:
+            clips = _js.loads(cj_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return {"ok": False, "error": f"не удалось прочитать {cj_path.name}: {e}"}
+        if not isinstance(clips, list):
+            return {"ok": False, "error": f"повреждён формат {cj_path.name}"}
+        # Report which clip files still exist on disk so the director replaces only missing/edited ones
+        live_clips = [c for c in clips if isinstance(c, dict)]
+        missing_files = [i for i, c in enumerate(live_clips) if not c.get("src") or not self._ws_resolve(str(c["src"])).is_file()]
+        return {
+            "ok": True,
+            "clips_json": f"/workspace/{cj_path.name}",
+            "video": f"/workspace/{chosen['video']}" if (chosen and chosen.get("video")) else "",
+            "sent_msg_id": int((chosen or {}).get("sent_msg_id") or 0),
+            "clips": live_clips,
+            "missing_files": missing_files,
+        }
+
     @staticmethod
     def _decode_f32(path: Any, sr: int = 48000, ch: int = 1, start: float = 0.0, dur: float = 0.0) -> Any:
         import numpy as np
@@ -792,6 +853,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         height: int = 720,
         show_lyric: bool = True,
         show_source_badge: bool = False,
+        beat_zoom: bool = True,
     ) -> dict[str, Any]:
         """A character SINGS: archive word clips (fetch_archive_words) placed ON THE SONG'S RHYTHM.
 
@@ -932,13 +994,18 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                         semis = 12 * float(np.log2(f_song / f_word))
                         semis -= 12 * round(semis / 12) if abs(semis) > 7 else 0
                         semis = max(-7.0, min(7.0, semis))
-                af = []
+                af = ["highpass=f=85"]
                 if abs(stretch - 1.0) > 0.02 or abs(semis) > 0.3:
                     af.append(f"rubberband=tempo={1.0 / stretch:.4f}:pitch={2 ** (semis / 12):.4f}:transients=crisp:formant=preserved")
                 proc = tdp / f"w{i:02d}.f32"
                 rr = self.ffmpeg_run(["-ss", f"{max(0.0, onset - 0.015):.3f}", "-i", str(src), "-vn",
-                                      *(["-af", ",".join(af)] if af else []),
+                                      "-af", ",".join(af),
                                       "-ac", "1", "-ar", str(sr), "-f", "f32le", str(proc)], timeout=60)
+                if (not rr["ok"] or not proc.is_file()) and len(af) > 1:
+                    # Fallback if librubberband isn't available: still keep clean highpass vocal cut
+                    rr = self.ffmpeg_run(["-ss", f"{max(0.0, onset - 0.015):.3f}", "-i", str(src), "-vn",
+                                          "-af", "highpass=f=85",
+                                          "-ac", "1", "-ar", str(sr), "-f", "f32le", str(proc)], timeout=60)
                 if not rr["ok"] or not proc.is_file():
                     continue
                 y = np.fromfile(proc, dtype=np.float32)
@@ -1034,7 +1101,12 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                         img.save(ov)
                     else:
                         has_ov = False
-                vf = (f"[0:v]fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,"
+                zoom_expr = (
+                    f",scale=w=trunc({w}*(1+0.07*exp(-t*10)+0.02)/2)*2:h=trunc({h}*(1+0.07*exp(-t*10)+0.02)/2)*2:eval=frame,"
+                    f"crop={w}:{h}"
+                    if beat_zoom else ""
+                )
+                vf = (f"[0:v]fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{zoom_expr},setsar=1,"
                       f"tpad=stop_mode=clone:stop_duration={seg_len + 1:.3f}")
                 vf += (f"[b];[b][1:v]overlay=0:0,trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]" if has_ov
                        else f",trim=0:{seg_len:.3f},setpts=PTS-STARTPTS,format=yuv420p[v]")

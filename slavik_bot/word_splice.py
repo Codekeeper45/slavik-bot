@@ -83,12 +83,59 @@ def _wav(x: np.ndarray, pad: float = 0.05) -> bytes:
     return b.getvalue()
 
 
+def _rms_active(x: np.ndarray) -> float:
+    if x.size == 0:
+        return 0.0
+    peak = float(np.max(np.abs(x)))
+    if peak < 1e-6:
+        return 0.0
+    act = x[np.abs(x) >= peak * 0.08]
+    arr = act if act.size >= 32 else x
+    return float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+
+
+def _f0_median_16k(x: np.ndarray, sr: int = 16000) -> float:
+    """Fast YIN median pitch (Hz) on 16 kHz mono PCM for prosody-matched word splicing; 0 if unvoiced."""
+    w, hop = int(0.035 * sr), int(0.01 * sr)
+    tmin, tmax = int(sr / 650), int(sr / 75)
+    if x.size < w + tmax + 1:
+        return 0.0
+    xf = x.astype(np.float64) / 32768.0
+    f0s: list[float] = []
+    for i in range(0, len(xf) - w - tmax, hop):
+        fr = xf[i: i + w + tmax]
+        if float(np.sqrt(np.mean(fr[:w] ** 2))) < 0.012:
+            continue
+        d = np.array([np.sum((fr[:w] - fr[t: t + w]) ** 2) for t in range(1, tmax)])
+        cmnd = d * np.arange(1, tmax) / (np.cumsum(d) + 1e-12)
+        cand = np.flatnonzero(cmnd[tmin:] < 0.16)
+        if cand.size:
+            f0s.append(sr / float(tmin + cand[0] + 1))
+    return float(np.median(f0s)) if len(f0s) >= 2 else 0.0
+
+
+def _match_gain_pitch(head_seg: np.ndarray, tail_seg: np.ndarray) -> tuple[float, float]:
+    """Return safe (tail_gain, tail_pitch_ratio) to blend tail seamlessly into head."""
+    ra, rb = _rms_active(head_seg), _rms_active(tail_seg)
+    gain = float(np.clip(ra / rb, 0.55, 1.80)) if (ra > 1e-3 and rb > 1e-3) else 1.0
+    fa, fb = _f0_median_16k(head_seg), _f0_median_16k(tail_seg)
+    pitch = 1.0
+    if fa > 0.0 and fb > 0.0:
+        ratio = fa / fb
+        # Only nudge genuine moderate pitch gaps (within ±3.5 semitones) so timbre stays natural
+        if 0.65 <= ratio <= 1.55:
+            pitch = float(np.clip(ratio, 0.82, 1.22))
+    return round(gain, 3), round(pitch, 4)
+
+
 def _join(a: np.ndarray, b: np.ndarray, n: int = 128) -> np.ndarray:
-    n = min(n, len(a), len(b))
+    gain, _ = _match_gain_pitch(a, b)
+    b_bal = np.clip(b * gain, -32768.0, 32767.0).astype(np.float32) if abs(gain - 1.0) > 0.05 else b
+    n = min(n, len(a), len(b_bal))
     if n <= 0:
-        return np.concatenate([a, b])
+        return np.concatenate([a, b_bal])
     r = np.linspace(1.0, 0.0, n, dtype=np.float32)
-    return np.concatenate([a[:-n], a[-n:] * r + b[:n] * (1.0 - r), b[n:]])
+    return np.concatenate([a[:-n], a[-n:] * r + b_bal[:n] * (1.0 - r), b_bal[n:]])
 
 
 async def splice_word(
@@ -162,7 +209,8 @@ async def splice_word(
                         continue
                 elif len(exact) < 3:
                     continue
-                out = await _render(hp, tp, ch, ct, td, cache)
+                t_gain, t_pitch = _match_gain_pitch(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):])
+                out = await _render(hp, tp, ch, ct, td, cache, tail_gain=t_gain, tail_pitch=t_pitch)
                 if not out:
                     break
                 w16 = await _wav16(out)
@@ -194,8 +242,9 @@ async def _wav16(mp4: Path) -> bytes:
 
 
 async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, td: float,
-                  cache: Path) -> Optional[Path]:
-    """Head video runs on under the whole word; the audio switches to the tail donor at the join (8 ms crossfade)."""
+                  cache: Path, *, tail_gain: float = 1.0, tail_pitch: float = 1.0) -> Optional[Path]:
+    """Head video runs on under the whole word; the audio switches to the tail donor at the join (8 ms crossfade),
+    with RMS loudness and gentle formant-preserving pitch matching so the splice sounds cohesive."""
     from . import archive_clips as ac
 
     hst = max(0.0, float(hp["cut"][0]))
@@ -219,13 +268,30 @@ async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, 
     if not all(oks):
         return None
     out = cache / f"spl_{uuid.uuid4().hex[:10]}.mp4"
-    fc = (f"[0:a]atrim=0:{ch + 0.004:.3f},asetpts=PTS-STARTPTS[a0];"
-          f"[1:a]atrim=start={max(0.0, actual_pre - 0.004):.3f},asetpts=PTS-STARTPTS[a1];"
-          "[a0][a1]acrossfade=d=0.008:c1=tri:c2=tri[a];"
-          f"[0:v]trim=0:{dur:.3f},setpts=PTS-STARTPTS[v]")
+    t_flt_extra: list[str] = []
+    if abs(tail_gain - 1.0) > 0.05:
+        t_flt_extra.append(f"volume={max(0.55, min(1.80, float(tail_gain))):.3f}")
+    if abs(tail_pitch - 1.0) > 0.025:
+        t_flt_extra.append(f"rubberband=pitch={max(0.82, min(1.22, float(tail_pitch))):.4f}:transients=crisp:formant=preserved")
+
+    def _build_fc(use_pitch: bool) -> str:
+        t_extra = [f for f in t_flt_extra if use_pitch or not f.startswith("rubberband")]
+        t_chain = ("," + ",".join(t_extra)) if t_extra else ""
+        return (f"[0:a]atrim=0:{ch + 0.004:.3f},asetpts=PTS-STARTPTS[a0];"
+                f"[1:a]atrim=start={max(0.0, actual_pre - 0.004):.3f},asetpts=PTS-STARTPTS{t_chain}[a1];"
+                "[a0][a1]acrossfade=d=0.008:c1=tri:c2=tri[a];"
+                f"[0:v]trim=0:{dur:.3f},setpts=PTS-STARTPTS[v]")
+
     ok = await ac._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(with_h), "-i", str(with_t),
-                        "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+                        "-filter_complex", _build_fc(True), "-map", "[v]", "-map", "[a]",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
                         str(out)], timeout=60)
+    if not ok and any(f.startswith("rubberband") for f in t_flt_extra):
+        # Fallback if host ffmpeg was built without librubberband: keep volume balance without pitch shift
+        ok = await ac._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(with_h), "-i", str(with_t),
+                            "-filter_complex", _build_fc(False), "-map", "[v]", "-map", "[a]",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
+                            str(out)], timeout=60)
     return out if ok and out.is_file() and out.stat().st_size > 1000 else None
