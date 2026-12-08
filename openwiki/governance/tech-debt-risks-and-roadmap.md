@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Технический долг, архитектурные риски и дорожная карта"
-description: "Уровень 5: актуальный аудит монолитов Slavik Bot v10.7 (arch score 11.3/15), закрытые риски аудитов, матрица blast radius, расширенная Конституция 10 статей (свободный обучаемый агент, 4 рычага, анти-хардкод) и приоритеты развития."
+description: "Уровень 5: актуальный аудит монолитов Slavik Bot v12.0 (arch score 11.6/15, 71 тестовый файл, 45 модульных файлов), закрытые риски v10.3–v12.0, матрица blast radius, Конституция 10 статей и 6 правил регламента (вкл. restart_guard.py) и приоритеты развития."
 tags:
   - governance
   - tech-debt
@@ -10,7 +10,7 @@ tags:
   - architecture-audit
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-06T17:51:59.289Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -36,39 +36,38 @@ sources:
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
   - id: openwiki-source-498f2316aad080cb291fdedd
     resource: repo://tests/test_v90_root_cause_upgrades.py
-generated: { by: "antigravity", at: "2026-12-06T17:51:59.289Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # Технический долг, архитектурные риски и дорожная карта
 
-> **Зачем нужна эта страница:** когда проект быстро растёт руками ИИ-агентов, главный риск — «тихое усложнение»: файлы превращаются в монолиты, а неосторожная правка открывает уязвимости или ломает скрытые контракты. Эта страница даёт **Owner** актуальную карту технического долга, закрытых рисков и приоритетов на версии **v10.3**.
+> **Зачем нужна эта страница:** когда проект быстро растёт руками ИИ-агентов, главный риск — «тихое усложнение»: файлы превращаются в монолиты, а неосторожная правка открывает уязвимости или ломает скрытые контракты. Эта страница даёт **Owner** актуальную карту технического долга, закрытых рисков и приоритетов на версии **v12.0**.
 
 ---
 
-## 1. Подтверждённые факты: аудит монолитов (`v10.3`, балл архитектуры `11.3 / 15`)
+## 1. Подтверждённые факты: аудит монолитов (`v12.0`, балл архитектуры `11.6 / 15`)
 
-`slavik_bot/tools.py` (**`1 741` строк**) остаётся компактным фасадом вне списка монолитов `>2 000` строк (`inspect_codebase_architecture()` в `slavik_bot/evolution_scoring.py`): его доменная логика разнесена по 14 модулям в `slavik_bot/tool_domains/` (включая `chat_info.py`, `chat_history_digest.py`, `dispatch.py`, `sandbox_bridge.py`, `schemas.py`, `primitives.py`, `web_dispatch.py`, `web_suite.py`, `media_social.py`, `memory_agency.py`, `analytics.py`, `batch_helpers.py`, `_shared.py`).
+`slavik_bot/tools.py` (**`1 752` строк**), `slavik_bot/tool_domains/sandbox_bridge.py` (**`1 973` строк**) и `slavik_bot/sandbox_worker.py` (**`1 947` строк**) удерживаются ниже порога монолита `2 000` строк (`inspect_codebase_architecture()` в `slavik_bot/evolution_scoring.py`: `45` модульных файлов и `71` тестовый файл). Доменная логика инструментов разнесена по модулям в `slavik_bot/tool_domains/` (`archive_find.py`, `archive_mashup.py`, `toster_archive.py`, `chat_info.py`, `chat_history_digest.py`, `dispatch.py`, `sandbox_bridge.py`, `schemas.py`, `primitives.py`, `web_dispatch.py`, `web_suite.py`, `media_social.py`, `memory_agency.py`, `video_inspect.py`, `batch_helpers.py`, `_shared.py`).
 
-Оставшиеся **7 монолитов >2 000 строк** (актуальный замер `v10.3`):
+Оставшиеся **7 монолитов >2 000 строк** (фактический замер `v12.0`):
 
 | Файл | Строк | Что смешано внутри | Риск изменений |
 |---|---:|---|---|
-| `slavik_bot/tg_client.py` | 5 443 | Приём событий Telethon, игнор-лист, альбомы, Decision-1, `StyleCoach`, `_generate_and_send_reply`, on-demand STT, 6-фазная телеметрия, Sleep Cycle. | **Критический** — главный оркестратор системы. |
-| `slavik_bot/db.py` | 5 310 | Схема `SCHEMA_SQL`, `MIGRATIONS`, `_write_lock`, RO WAL-пул, CRUD чатов/сообщений/квот/медиа/телеметрии, атомарный бэкап `export_chat_context`. | **Критический** — единая точка хранения состояния. |
-| `slavik_bot/web_ui.html` | 4 314 | Разметка админки, встроенные стили и inline-JS классических вкладок рядом с ES-модулями `static/panel/`. | **Высокий** — трудно ревьюить без дальнейшего выноса в `static/panel/views/`. |
-| `slavik_bot/memory_engine/engine.py` | 3 997 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms (stale-while-revalidate для плотной матрицы), Eq.1/Eq.2 граф и локальная семантика по умолчанию, федерация, System 2 и GDPR `forget_user`. Вынос таймлайна отношений в `relationships.py`, ночного сна в `dream.py` и ассоциаций в `associations.py` удерживает файл ниже порога 4 000 строк. | **Высокий** — влияет на точность контекста и latency каждого хода. |
-| `slavik_bot/art_pipeline.py` | 2 662 | Подготовка промптов (Prompt Master + Vision), референсы, мульти-арт батчинг с `TurnAlbum`, Visual QA без локальной NSFW-цензуры и доставка. | **Средний/Высокий** — чувствителен к контрактам референсов и Ст. 6 Конституции. |
-| `slavik_bot/commands.py` | 2 434 | Все текстовые команды владельца и участников в Telegram (вкл. `/славик сброс` с двухшаговым кодом и бэкапом). | **Средний** — пересекается с частью операций веб-панели. |
-| `slavik_bot/llm.py` | 2 242 | Роутинг OpenCode Go / CliProxy / Google GenAI / Fish Audio, адаптивный `reasoning_effort`, KV-cache affinity, Decision-1, Vision и STT. | **Критический** — общая шина всех ИИ-вызовов. |
+| `slavik_bot/tg_client.py` | 5 734 | Приём событий Telethon, игнор-лист, альбомы, Decision-1, `StyleCoach`, `_generate_and_send_reply`, on-demand STT, 6-фазная телеметрия, тикер `media_outbox`, Sleep Cycle. | **Критический** — главный оркестратор системы. |
+| `slavik_bot/db.py` | 5 576 | Схема `SCHEMA_SQL`, `MIGRATIONS`, `_write_lock`, RO WAL-пул, CRUD чатов/сообщений/квот/медиа/игр/телеметрии, атомарный бэкап `export_chat_context`. | **Критический** — единая точка хранения состояния. |
+| `slavik_bot/memory_engine/engine.py` | 3 705 | Запись фактов/портретов, lock-free RO System 1 recall с RAM-кэшем ≤50ms, Eq.1/Eq.2 граф и локальная семантика, федерация, System 2 и GDPR `forget_user` (ниже 4 000 строк после выноса `relationships.py`, `dream.py`, `associations.py`, `maintenance.py`). | **Высокий** — влияет на точность контекста и latency каждого хода. |
+| `slavik_bot/web_ui.html` | 3 284 | Разметка админки (вкл. виджет «Здоровье провайдеров и лимиты CliProxy» v12.0) и inline-JS классических вкладок рядом с вынесенным `base.css` и ES-модулями `static/panel/`. | **Высокий** — сократился более чем на 1 000 строк после выноса `base.css`, но остаётся монолитом. |
+| `slavik_bot/art_pipeline.py` | 2 986 | Подготовка промптов (Prompt Master + Vision), референсы, мульти-арт батчинг с `TurnAlbum`, Visual QA без локальной NSFW-цензуры и доставка. | **Средний/Высокий** — чувствителен к контрактам референсов и Ст. 6 Конституции. |
+| `slavik_bot/llm.py` | 2 931 | Роутинг OpenCode Go / CliProxy / OpenRouter / Google GenAI / Fish Audio, адаптивный `reasoning_effort`, KV-cache affinity, Decision-1, Vision, видео-зрение и STT с эскалируемым 429-кулдауном. | **Критический** — общая шина всех ИИ-вызовов. |
+| `slavik_bot/commands.py` | 2 582 | Все текстовые команды владельца и участников в Telegram (вкл. `/славик сброс` с двухшаговым кодом и бэкапом). | **Средний** — пересекается с частью операций веб-панели. |
 
-### Закрытый пакет критических и архитектурных рисков (`v10.3`, аудит 06.12.2026)
+### Закрытые пакеты рисков (`v10.3` → `v12.0`)
 
-По результатам полного ревью 15 коммитов (`56b4662..019c76c`) и инцидента `sharysteam18/1/26955` в **v10.3** устранены и покрыты реальными контрактными тестами (`tests/test_v103_review_hardening.py`):
-1. **Безопасность `StreamMoments` и `sandbox_bridge`:** закрыты SSRF (проверка `assert_public_url` / `check_url_static`, запрет `generic`/`file:` в `yt-dlp`), утечка кросс-чатовых `source_key`, symlink TOCTOU при нарезке (`write_fn`), отсутствие таймаутов/LRU-лимита диска (`1.5 ГБ`), незащищённые записи в SQLite без `db._write_lock`, а также дыра в `send_album` песочницы (удалён сломанный `_video_frame_png`, весь альбом идёт через `sniff_media_kind` + `MediaEgressGate`).
-2. **Сохранность истории и бэкапов (`history_sync.py`, `db.py`, `commands.py`, `web_panel.py`):** историческая дозагрузка больше не обрезает старые строки (`save_messages_batch` / `prune=False`), учитывает `end_ts`, закрывает хвостовые провалы при простое бота (`tail_until=None`), кэширует пустые «дыры» удалённых сообщений (6 ч TTL) и ставит circuit-breaker на `FloodWaitError`. `export_chat_context()` вынесен в `asyncio.to_thread()` с правами `0600` и вызывается также перед сбросом из веб-панели (`POST /api/chats/{id}/reset`).
-3. **Игнор-лист и личность владельца:** закрыты все 4 обхода ЧС (включая ЛС, команды, корреляцию follow-up и некэшированный `reply_to_message`); метка `Owner (с аккаунта Славика)` сохраняется во всех форматтерах (`prompt_assembler`, `memory`, `style_coach`).
-4. **Честность `TurnAlbum`, квот, Visual QA и реакций:** устранена гонка double-send в `TurnAlbum`, добавлен `skip_cooldown` для мульти-арт батча в одном ходе при строгом соблюдении дневных лимитов, убран локальный визуальный NSFW-пункт в Visual QA по Ст. 6 Конституции, `qa_skipped` честно маркируется ошибкой, а `_do_react` проверяет реальный ответ Telegram перед записью в БД.
-5. **Нулевой Docker-доступ к участникам и группам (`chat_info` + `tg://user?id=`):** добавлен 52-й инструмент `chat_info` (`slavik_bot/tool_domains/chat_info.py`) с приватным барьером по ЛС для не-владельцев и нативный рендер `[Имя](tg://user?id=ID)` в `burst_sender.py` даже при `allow_tg_links=False`.
+В серии релизов `v10.3–v12.0` закрыты и закреплены реальными контрактными тестами (`test_v103_review_hardening.py` … `test_v120_upgrades.py`):
+1. **Безопасность `StreamMoments`, `sandbox_bridge` и админки:** закрыты SSRF (`assert_public_url`, запрет `generic`/`file:` в `yt-dlp`), утечка кросс-чатовых `source_key`, symlink TOCTOU, обход `MediaEgressGate` в `send_album`, fail-closed CSRF (`Origin`/`Referer`) и маскировка секрета `cliproxy_management_password` из `/api/status` и `/api/settings` (v12.0).
+2. **Надёжность релизов, доставки и длинных задач (`v11.9–v12.0`):** добавлен `media_outbox.py` для отложенных рендеров, перехват `SIGTERM` в `_Server` (`main.py`), и исправлены ложные `ЗАНЯТО` после рестарта в `scripts/restart_guard.py` (сброс старых незакрытых записей на событии `lifecycle` `starting`/`ready`).
+3. **Качество видеомонтажа и архивных мешапов (`v11.8–v12.0`):** закрыты STT 429-штормы (`Semaphore(2)` + эскалируемый кулдаун + OpenRouter fallback), троттлинг `yt-dlp`/`deno` (`Semaphore(2)` + отказ от сломанного `["web"]`), перепутанные спикеры в `toster.db` (персистентный кэш `bad_speakers.json` + авто-QA `verify_mashup_speakers`), статичные кадры на TTS (`live_video_clip`) и скачки громкости/тона при склейке слов (`word_splice`).
+4. **Сохранность истории, ЧС, Visual QA и Zero-Docker интроспекция:** безопасная дозагрузка `history_sync`, закрытые 4 обхода игнор-листа, честный `TurnAlbum` и `chat_info` + `tg://user?id=`.
 
 ---
 
@@ -104,16 +103,16 @@ flowchart LR
 
 ### Жёсткие контракты, о которых обязан знать каждый агент
 
-1. **Конституция разработки (`AGENTS.md#L18-L41`):** 10 статей, дополненных принципами свободного обучаемого агента (Преамбула, ст. 1–3, ст. 5): прямой запрет хардкода сценариев, `if`-подпорок и самовольных искусственных ограничений; единственные 4 законных рычага улучшений — поведение/обучение, среда, инструменты и контекст/память; закрепление речевой ДНК (`slavik_bot/persona.py`), 6 человеческих регистров, анти-морализаторства и защиты канона/аватарки/памяти; уважение настроек Owner и отказ от локальной цензуры артов (ст. 6); фактчекинг, происхождение медиа, субъектная память и приёмка по наблюдаемому результату + 6 правил операционного регламента.
+1. **Конституция разработки (`AGENTS.md#L18-L41`):** 10 статей свободного обучаемого агента (Преамбула, ст. 1–10: прямой запрет хардкода сценариев и самовольных ограничений, 4 рычага улучшений — поведение/среда/инструменты/память, речевая ДНК `persona.py`, провайдерная фильтрация артов в ст. 6, фактчекинг и приёмка по наблюдаемому результату) + 6 правил операционного регламента (включая обязательный `python scripts/restart_guard.py` перед рестартом на Kubik в п. 4).
 2. **Статический AST-анализ сигнатур (`tests/test_audit_fixes.py#L69-L145`):** парсит AST всех `slavik_bot/*.py` и через `inspect.signature` проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов `ToolExecutor`) и кросс-модульные вызовы по **20 ключевым атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
-3. **Инспекция исходного кода (`tests/test_v78_perf_and_timeouts.py`):** фиксирует сохранение бюджетов (`DEFAULT_EXEC_TIMEOUT_SEC == 150.0`, `RPC_EXTRA_BUDGET_SEC == 360.0`, `MAX_RPC_PER_EXEC == 80`, `MAX_TURN_WALL_SEC == 600.0`) и наличие `ro_sem = asyncio.Semaphore(6)` в `_generate_and_send_reply`.
-4. **Контракты бюджетов и каталога (`test_v80`, `test_v93_shadow_bench`, `test_v96`, `test_v106`, `test_v107`):** `build_static_system_prompt(...)` с 12 стикерами `≤ 18 500` символов (факт v10.7: SFW `17 923`, NSFW `18 259`), все **52** схемы в `TOOL_SCHEMAS` начинаются с `КОГДА:` и суммарно `< 31 100` символов, каталог Shadow Bench содержит **233 кейса**, а `memory_engine/engine.py` удерживается `< 4 000` строк (`3 997`).
+3. **Инспекция исходного кода (`tests/test_v78_perf_and_timeouts.py#L33-L51`):** фиксирует сохранение бюджетов (`DEFAULT_EXEC_TIMEOUT_SEC == 150.0`, `RPC_EXTRA_BUDGET_SEC == 540.0`, `MAX_RPC_PER_EXEC == 80`, `MAX_TURN_WALL_SEC == 900.0`), таймаутов в `_generate_and_send_reply` (`600.0` для `video_director`, `420.0` для `python_repl`, `150.0` для прочих), `ro_sem = asyncio.Semaphore(6)` и отсутствие удалённого regex-роутера `_match_skill_hint`.
+4. **Контракты бюджетов и каталога (`test_v80`, `test_v93_shadow_bench`, `test_v96`, `test_v120_upgrades`):** `build_static_system_prompt(...)` `≤ 18 500` символов, все **54** глобальные схемы в `TOOL_SCHEMAS` начинаются с `КОГДА:` и суммарно `< 31 100` символов (`31 088`), `sandbox_bridge.py` `< 2 000` строк (`1 973`), а `memory_engine/engine.py` `< 4 000` строк (`3 705`).
 
 ---
 
 ## 3. Гипотезы и наблюдения
 
-- **Рост `tg_client.py` (5 443 строк) и `db.py` (5 310 строк):** после успешного разбиения `tools.py` именно эти два файла накопили наибольшую связность (за счёт новых фич `StyleCoach`, `TurnAlbum`, `context_enrichment`, `history_sync` и телеметрии).
+- **Рост `tg_client.py` (5 734 строк), `db.py` (5 576 строк) и приближение `sandbox_bridge.py` (1 973) / `sandbox_worker.py` (1 947) к 2 000:** при следующем расширении RPC-песочницы стоит вынести медиа- и архивные RPC из `sandbox_bridge.py` в отдельный доменный модуль, чтобы не пробить порог 2 000 строк.
 - **Узкое место `db._write_lock`:** при активном бэкфилле `history_sync` и параллельном `StreamMoments` все записи корректно сериализуются через `_write_lock` (батчами `save_messages_batch`), но при дальнейшем росте числа чатов выделение репозиториев и профилирование длительности транзакций станет следующим логичным шагом.
 
 ---
@@ -122,9 +121,9 @@ flowchart LR
 
 | Приоритет | Направление | Конкретное действие | Ожидаемый эффект |
 |---|---|---|---|
-| **P1** | Декомпозиция `tg_client.py` и `db.py` | Вынести из `tg_client.py` модули обработки реакций/игнор-листа/STT и разбить `db.py` на репозитории (`chats`, `messages`, `telemetry`, `evals`), сохраняя инварианты `test_v78` и `test_h1`. | Поднятие архитектурного балла с `11.3` к `13.5+ / 15`. |
-| **P2** | Миграция `web_ui.html` и классического `/api/*` | Постепенно перенести оставшиеся вкладки `web_ui.html` (`4 314` строк) в ES-модули `static/panel/views/*.js` и `panel/routers/`. | Устранение фронтенд-монолита и дублирования слоёв API. |
-| **P3** | Декомпозиция `llm.py` (`2 242` строк) | Вынести адаптеры TTS/STT и отдельные провайдеры из `llm.py`, оставив чистый роутинг и fallback-цепочку. | Вывод `llm.py` ниже порога 2 000 строк. |
+| **P1** | Декомпозиция `tg_client.py` и `db.py` | Вынести из `tg_client.py` модули обработки реакций/игнор-листа/STT и разбить `db.py` на репозитории (`chats`, `messages`, `telemetry`, `evals`), сохраняя инварианты `test_v78` и `test_h1`. | Поднятие архитектурного балла с `11.6` к `13.5+ / 15`. |
+| **P2** | Миграция `web_ui.html` и классического `/api/*` | Постепенно перенести оставшиеся вкладки `web_ui.html` (`3 284` строк) в ES-модули `static/panel/views/*.js` и `panel/routers/`. | Устранение фронтенд-монолита и дублирования слоёв API. |
+| **P3** | Декомпозиция `llm.py` (`2 931` строк) и удержание `sandbox_bridge.py` `< 2 000` | Вынести адаптеры TTS/STT из `llm.py` и архивные/видео RPC из `sandbox_bridge.py` (`1 973` строк). | Вывод `llm.py` ниже порога 2 000 строк и запас роста для студии. |
 | **P3** | Регулярный прогон Shadow Bench и Экзамена | Запускать детерминированный `benchmark_suite` (20/20), полный `pytest` и выборочные live-прогоны `run_shadow_bench.py` перед крупными сменами моделей или промпта. | Непрерывный контроль качества и отсутствие скрытых регрессий. |
 
 ---

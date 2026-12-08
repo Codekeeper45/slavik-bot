@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:68a3dedb8f18731bbdbe307d645eafc3581ce019855228d64898b63e5401dc92",
+  "pageVersion": "sha256:66707c13bc8fb91312088b0e5030edc7d4dbfb29d18c986c828c4dbd6d6eb921",
   "claims": [
     {
       "id": "claim_e86a91e2be32414caf3d6afe4bcd00e7",
@@ -49,7 +49,7 @@
       "statement": "Voice synthesis prioritizes Fish Audio s3-pro-free (with fallback to s2.1-pro-free, GeminiTTSClient, and edge-tts), resolves 20 verified TosterScript character voices in TOSTERSCRIPT_FISH_VOICES while blocking unverified catalog substitution for UNVOICED_TOSTER_CHARACTERS via is_unvoiced_toster_character(), and supports native multi-speaker Fish dialogue stitching; STT combines Semaphore(2)-bounded direct Google GenAI with dead-key caching and escalating 429 cooldowns, bad proxy audio model caching (_audio_proxy_bad_models), and OpenRouter word_times()/hear_clip() fallback (fish-audio/transcribe-2-pro:free and elevenlabs/scribe-v2).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L45-L50",
+          "resource": "repo://slavik_bot/config.py#L46-L51",
           "version": "repo-lines-v1:sha256:e0b44918db3df69b764da55fb5e7d4ff4b67656c6e3207aab180576093b437cd:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOTMwOTA2YTM2ZDI0MmM2MDc5YzU4MDdjYmJjNWQ3M2M2MDEyMmM4NDkwZDIxZmIyZGJlMWY2OWIwYmYxMjNmMSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODA5ZDBmMTNiNzU0NmM1NDYxODZlYzc1ZDE2NjMyZTRiZDQ1N2E1Mjg4NzYyOWRiZTA0MzI1YzY0MGRmNWE4NCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2U5ZWZlMDE1MmUyNjc0MjQ2NDFhM2ViYmJkNzM5ODg4YjU1NTRjYWQwYTZmNjdmYmI1ZWNhNTRmMTMzODlhYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjJjN2MxYzM0MmM2NWY1OGIwOWI2ZTg2OWYwZjFmYTBhMDgzY2JlYmNhNzdhOTg3NThmYTI4MTMyMmM1MGQyNCJ9"
         },
         {
@@ -153,8 +153,8 @@
       "statement": "LLMClient.video_describe() sends MP4/MOV clips (<=12MB, auto-transcoding MKV/WebM/large clips via _prepare_video_for_tinsel while cleanly skipping audio-only inputs without vcodec) to OpenRouter stealth/tinsel-alpha with max_tokens=64000, runs parallel timestamped audio STT (timestamps=True, timeout=25s) via gemini-2.5-flash, detects HTTP-200 embedded error objects, and falls back to an 8-frame timestamped contact sheet through vision_describe().",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L20-L66",
-          "version": "repo-lines-v1:sha256:0bfc7eaec7c6e008cdce97476b5a49ca50c28f2132c6a5af93e8ca82669cb813:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRjMmQ5MjRmZTBjMjgxMjczMGU1ZWYxMzQzOGVjOWYyOTYzNWJiYTQ1OWUyNmZhNjczZTdiMjI2Yzk4ZTNkZTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkYzUwNjY1NTcwOTA1MDk4MWEyN2EwMGFmZWFhOGUwYzc5NmRjOGU0MmMwNmZhMDljZjJjNTU5ZWExY2Y5NmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkyYzZjODgzY2E1YWNkYjFmNjk4N2RmMjk1ODBlYTNmMjQ5YjE3NDMxNGU0ODk3ODI1ODI0ZjMwNmFhOTZlY2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI0NzBlMjA4MzYxMTQ5YWZlNTUxNmUwZTNmZTc5YWQwNWJjOTMyODNjOTM1ZWYwYWE4OTJkMjRjODljOTA2YjUifQ"
+          "resource": "repo://slavik_bot/config.py#L23-L67",
+          "version": "repo-lines-v1:sha256:86a39b118b2b3cf0ec5a83f308db941c2115017fdd18a688f95868ba73b6c9a8:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkYzUwNjY1NTcwOTA1MDk4MWEyN2EwMGFmZWFhOGUwYzc5NmRjOGU0MmMwNmZhMDljZjJjNTU5ZWExY2Y5NmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxMzNjYTA0NTQyYjdjNzJiYWE5NzZlZjA4Mzc2YmU1MWI0YWJmN2VkMGVmNjE5YWRhYTcxMmM4NDNjNzY2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI0NzBlMjA4MzYxMTQ5YWZlNTUxNmUwZTNmZTc5YWQwNWJjOTMyODNjOTM1ZWYwYWE4OTJkMjRjODljOTA2YjUifQ"
         },
         {
           "resource": "repo://slavik_bot/llm.py#L1270-L1660",
@@ -167,11 +167,11 @@
       "statement": "Settings.default_video_director_model defaults to gpt-6.2-sol (editable live via SQLite/Web Panel setting video_director_model) and drives run_video_director() with reasoning_effort=medium, up to 18 rounds, a 420s wall budget (60s fallback reserve, 100s render nudge), and clean early exit once send_video delivers near deadline.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/config.py#L60-L68",
+          "resource": "repo://slavik_bot/config.py#L61-L69",
           "version": "repo-lines-v1:sha256:77d72357d26c499f86eab930de228d7d89545261bb5c79162857451e256e5ec5:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzAzYTI1OGQ0YWVlODE1NTZjZTFiNWVlYTkxNWExNTg3N2RmMmY0YWU4NmI3NWNlNGVkNTliMTllMTU3Y2RmNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDdjNGFhMzViYzNiNjlhOTRlMGJiMDA0YmM4MjMzMTI4OWZlMmRkZmRhMzQxYzI4OGUyNTg4MGQ0YWVkMTBiNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzAxY2Y2NDdiNzlkOGUzZTdjODJkZTU0M2Q4NDM3NDhiMDY1ZWYxMGJlZmNkNzE2NTE3YjVkNGIwYmNhYmJkOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZmNlMDE0ZTRiYzdiM2MyYjIyNGE5NDY5YWU0ZWNlMjc4Mzk1YzBiMDgyNTM4NzdiYmVhYzZlM2Q4OWRlNGJhNyJ9"
         },
         {
-          "resource": "repo://slavik_bot/video_director.py#L236-L360",
+          "resource": "repo://slavik_bot/video_director.py#L240-L364",
           "version": "repo-lines-v1:sha256:f4ee2e168726a63e9d485cad3fec2e5729907a8e82327c8cd065699eeb9d879d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTI1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJjM2NjZjVlNGRhNTg1OWRjNmIwMDYwYTU2MmEzOTZhOTFjMTU4MDJhMmQwYWIwZGI4MWJlOTZiMTZmMjM0MDk1IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJmNmU5YzBmMTNmZTRiM2JkNTgwMzY4NDQwMTNjNjIwNTkwOGRhOTBiYjU1MjE5ZTg5ZTZlYjdhYzRkZTU2ZThiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiYTBiMTg2MzZhZjFkNTMzMjgzMThlOTYzNWExYTgxM2NkNjkzY2Y1ZGRjOGZjNzkxMWY2ZTM4ZjliMTBiZWQzIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkNTA3YWQyZDViNzQ1N2U5MDZmMTc3ODYwOTM3Mzg1OTdjZWE3MDNmYTQxYzNiY2FiMWRlZDMxMTJlOGE1YWNlIn0"
         },
         {
@@ -179,10 +179,24 @@
           "version": "repo-lines-v1:sha256:53f598f6a1ac86669ec2637de3d839ba5c0345b87ea89efaa407d3d9e0de92cf:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2YzMjlkMDBiZDJmOWRiZTVhMGEyY2FkMzg4ZjAwMzIxMGY2OTBiN2Q2N2MxYzgxODBhNWU5N2RhY2I4N2I2ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTFmODhlYWY4N2YwNGIwNTkwYTRmNWVhMzFkYjkwMmExNzg5YzUzZDc0NGRmZTllYTdiNDlhYzYzMWNkNWNkZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjFiNWZkZmZmNjk4MjhhNjc4NmIxNzdmMjM5ODQzZjM1ZmQ3MTUyNGYwMzIxZmVjNzJlNjljZDM1YmI2MDY4NyJ9"
         }
       ]
+    },
+    {
+      "id": "claim_a62d307980b24b4db91cd534cb81d021",
+      "statement": "slavik_bot/providers_health.py exposes read-only provider diagnostics (CliProxy /v1/models and optional official /v0/management/auth-files + /v0/management/api-call quota probes for Antigravity/Codex/xAI, OpenCode Go cooldown, OpenRouter, Fish Audio cast counts, Google Direct STT per-model 429 cooldowns, and Studio/Archive status) with masked account labels and zero credential leakage.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/config.py#L41-L50",
+          "version": "repo-lines-v1:sha256:7d39ff10a3c3e8b7f1354c3f2aed050948b4a6f111727d9a1c77c9423a098344:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1NTY5ZGEwOWYyZmRmYmMxNzBhOGZiYzJmM2M3N2FmZTUxOTcxMTk2MGEwN2UzMzZkNzQ0YTM0NzViZTFlOTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE0ZDI5YmUyNGJjZTQ4NTRkMTcxY2NmMWNiMjQ1MzQ1OGY4ZTBmMjgwMjc0YjQyZGMwNTliMjYzY2MxMmY0MDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQyZWNiODM0ZGQ0NmVmYTg0N2U5OTRjMTA0MDhlMDUxNjJlNmUyNDIwYmExMWE5MWE1ODEzMWU0ZWM0MTlkZGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFiNDE5YmIxYzcxMWI2ODlkMTBkMDhkY2ZhMDA1OWY3MTg0NDc4ZDNmMWYyOTVmMjc0ODM3Yzc1ZGQ5YjUzZDIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/providers_health.py#L36-L514",
+          "version": "repo-lines-v1:sha256:a2589cc062c13772f6c2842631f2ac3cfc4a3dd99093c67493ca73c7c953b835:eyJzZWxlY3RlZExpbmVDb3VudCI6NDc5LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxMGM3YzcwOTZhN2RlZjAzNDEwYjhlYmI5MDA0N2Q4MTBjODk2ZTY1ZTUyZmI4NDdiZjkxYTQ3NWU5Y2ZlNGQyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiNzc2ZGY5YjY0NjFhN2YwZjhjZmU5OWQ4N2Y2NzY0MDI0MzExMTc3YzVhODY1MDhmMzYwMTUwZTViZDJlZjQ0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-08T08:41:15.500Z"
+    "at": "2026-12-08T09:51:05.742Z"
   }
 }

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:b8f480378dc0218840e2e264217c1e91b46c22e843bd140047c154a194ca4dcf",
+  "pageVersion": "sha256:e72ae46542e5face0c35450717937237ea02c14c39ba80959789d5ec2cde0ae6",
   "claims": [
     {
       "id": "claim_044cb0b7b9a74142bddf6c47ea66ca0f",
@@ -216,21 +216,31 @@
     },
     {
       "id": "claim_8084a5a90e3e40069d4b93e73153f05f",
-      "statement": "Deferred media delivery in slavik_bot/media_outbox.py queues finished renders atomically in data/outbox/<id>.json, recovers stale .sending items after 300s, validates bot.authorized, chat.enabled, and chat.allow_media, routes delivery through ToolExecutor._sandbox_rpc(\"send_video\") (preflight QA and MediaEgressGate) with up to 3 attempts on transient failures, and pairs with scripts/restart_guard.py for safe restarts.",
+      "statement": "Deferred media delivery in slavik_bot/media_outbox.py queues finished renders atomically in data/outbox/<id>.json, recovers stale .sending items after 300s, validates bot.authorized, chat.enabled, and chat.allow_media, routes delivery through ToolExecutor._sandbox_rpc(\"send_video\") with up to 3 attempts, and pairs with scripts/restart_guard.py whose scan() clears stale pre-restart turns/arts/directors on lifecycle starting/ready events so restarts never trigger false ЗАНЯТО.",
       "evidence": [
         {
-          "resource": "repo://scripts/restart_guard.py#L1-L69",
-          "version": "repo-lines-v1:sha256:cee0ddaa047c8601a0e0ffeb513d381a8185638b063c5211dc0f12faf7c5a5d1:eyJzZWxlY3RlZExpbmVDb3VudCI6NjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ2ODJjYmRiNGM4YjA3NTE4YmY0ODZjNTg5OTBmYzM5MTc4M2FhMjBhOTE2YmZiMjdhZDIxMWViMWQ1YzM2NDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2MzcyNmIwNWQzODllYjA5NzM5NTBhMDk0OWMzZTA4YjA5YWNmZjRiNjg4NzExYzA1YzIyMjMyMDg0YjJjNGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://scripts/restart_guard.py#L1-L75",
+          "version": "repo-lines-v1:sha256:f425d7ca63eeb21b9fca2e7d651c98042796f482ca0994a851b10c3c874e37b8:eyJzZWxlY3RlZExpbmVDb3VudCI6NzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ2ODJjYmRiNGM4YjA3NTE4YmY0ODZjNTg5OTBmYzM5MTc4M2FhMjBhOTE2YmZiMjdhZDIxMWViMWQ1YzM2NDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2MzcyNmIwNWQzODllYjA5NzM5NTBhMDk0OWMzZTA4YjA5YWNmZjRiNjg4NzExYzA1YzIyMjMyMDg0YjJjNGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         },
         {
           "resource": "repo://slavik_bot/media_outbox.py#L31-L164",
           "version": "repo-lines-v1:sha256:99823198a865c49faa1f84c464ac3ed9efe28d13a743d846ac49251cd85d2ab0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwYmE4MmQ2MThkYjg3NTM3ZDFiZTM3NzQ3YzE0Mjg1MGQ5ZDA2MmZjOWJjYjFlMWY1YWIxZDE5NzUxNGZmNGJlIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlYWI4OGI5YWZmMWM0ZmE1YzRlNDllMDhlNjIyZTgyODExOTY3YmQyYjU0NmU3ZDQ4YmZlZTJiZjBiYmQwNWZjIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI4M2Q1MzJlOTQ3ODZhZTIwYTA5MDZkODNiNzQ3OTRlM2RlYjRjNmRhODA5ZDRhMjkwOTVmNDNlNDM3NTcxMjU5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
+    },
+    {
+      "id": "claim_ac79ed1f896e4a77a80afa6afdf544e4",
+      "statement": "AUTONOMOUS_SKILLS_RULES in slavik_bot/persona.py routes simple TosterScript phrase/dialogue requests to fast toster_archive(action=\"mashup\") (~1 min with auto speaker QA) and complex music edits, songs, Kimo, dubbing, and follow-up tweaks to video_director.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/persona.py#L270-L280",
+          "version": "repo-lines-v1:sha256:558a65380bc1b32ff770a8e34428ccd67530893bb82a8fcf3f555ce8ff91be56:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQwYTFmOGEyMDM3NTA2YTE4YmYxZmY5YjgyM2NiYmIzM2ZkNWUzYjI2MzkxY2M0NmY2N2E3MTUzODg1YjJmNTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYxMWE0NWNjZmM5NTJlNmYxZjc3Y2ZhODZjMDhkNmY2YzZhNmI3MTg1ZmFlODY5NWRhMzg0MzVmNWRmMmQzODkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVjY2ViMTE3OTI1OWU3NDE0OTM3NGJhZTk3MWMxZWQ3MTg2MzYxZTcwOTE0Y2Y0YmI5NThmMzdlMDQ5YzZlMzgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1NjZiYjAzNjVhMjE2M2ZhYjNmYjBlNjdhYTcyNjdmNjViMWRlNmQ0ZTdkNTdlZjY3YTVlZmYwNzdkMWU3MWUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-08T08:41:15.500Z"
+    "at": "2026-12-08T09:51:05.742Z"
   }
 }

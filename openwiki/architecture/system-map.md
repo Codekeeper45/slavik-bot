@@ -1,14 +1,14 @@
 ---
 type: "Справочник"
 title: "Глобальная архитектура и карта подсистем Slavik Bot"
-description: "Уровень 2: общая карта 9 подсистем Slavik Bot v11.9.3 внутри единого процесса Python, 54 глобальных инструмента + чат-скоуп toster_archive, видео-режиссёр GPT 6.2 Sol, конвейер архивных мешапов, отложенная доставка media_outbox и graceful SIGTERM."
+description: "Уровень 2: общая карта 9 подсистем Slavik Bot v12.0 внутри единого процесса Python, 54 глобальных инструмента + чат-скоуп toster_archive (с умной маршрутизацией мешапов и авто-QA), видео-режиссёр GPT 6.2 Sol, диагностика провайдеров и лимитов CliProxy (providers_health.py), отложенная доставка media_outbox и graceful SIGTERM."
 tags:
   - architecture
   - system-map
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T08:41:15.500Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -26,6 +26,8 @@ sources:
     resource: repo://slavik_bot/panel/__init__.py
   - id: openwiki-source-f79f0f8bb17ea00735b070b5
     resource: repo://slavik_bot/panel/deps.py
+  - id: openwiki-source-f06a85792b1b4065435c6587
+    resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-dfd9270c3c67733eef9cdb15
     resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-6073f7d77755812a5dc07983
@@ -38,7 +40,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-08T08:41:15.500Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -73,7 +75,7 @@ flowchart TB
         VIS["Визуальный контур (ref_engine.py, art_pipeline.py, album_batch.py, media_gate.py, sticker_pack.py)"]
         QUOTA["QuotaManager (quotas.py)"]
         OBS["Наблюдаемость и оценка (telemetry.py, pricing.py, benchmark_suite.py, shadow_bench/*, diagnostics.py)"]
-        WEBUI["Slavik Control Panel (web_panel.py, panel/routers/*, web_ui.html, static/panel/*)"]
+        WEBUI["Slavik Control Panel (web_panel.py, providers_health.py, panel/routers/*, web_ui.html, static/panel/*)"]
     end
 
     subgraph Storage["Локальное хранилище (data/)"]
@@ -124,11 +126,11 @@ flowchart TB
 | 2 | **Telegram-ядро, обогащение и доставка** | `tg_client.py`, `burst_sender.py`, `media_outbox.py`, `commands.py`, `context_enrichment.py`, `history_sync.py`, `typos.py`, `harness.py` | Слушает живые чаты через `Telethon`, дозагружает пробелы истории (`history_sync`), доставляет ответы через `AntiBanSender` (с корректным `thread_id` при `reply_to=0`) и досылает отложенные рендеры из `data/outbox/` через тикер `media_outbox.py`. | Вызывает квоты, память, LLM, инструменты, визуальный контур и телеметрию. | Центральный узел системы; см. [Жизненный цикл хода в Telegram](../mechanisms/telegram-turn-lifecycle.md). |
 | 3 | **LLM-шлюз, Decision-1, Video Director и голос** | `llm.py`, `video_director.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Скрывает различия между OpenCode Go, CliProxy, OpenRouter (видео `stealth/tinsel-alpha` и пословный STT `word_times`), Google GenAI (с эскалируемым 429-кулдауном) и Fish Audio (`s3-pro-free` с 20 верифицированными голосами шоу ТостерСкрипт), запускает субагента `video_director` (`gpt-6.2-sol`). | Используется ботом, памятью, архивным мешап-конвейером, визуальным контуром и экзаменами. | Сбой роутинга, KV-кэша или STT-фолбеков ломает ответы, видео-QA и биллинг; см. [LLM-шлюз, роутинг моделей, Decision-1 и голос](../mechanisms/llm-models-and-voice.md). |
 | 4 | **Память 3.0 и гибридный поиск** | `memory_engine/*`, `memory.py`, `vector_memory.py`, `living_engine.py` | Хранит долговременные факты, портреты людей, ассоциативный граф, векторные эмбеддинги (`gemini-embedding-2`) и поддерживает федерацию между чатами. | Читается перед каждым ходом (System 1 ≤50ms) и обновляется в фоне (System 2). | Изменения схемы или recall влияют на качество всех ответов и KV-cache; см. [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md). |
-| 5 | **Инструменты (54 + `toster_archive`), видео-студия, архивные мешапы и игры** | `tools.py`, `tool_domains/*` (вкл. `schemas.py`, `dispatch.py`, `sandbox_bridge.py`, `toster_archive.py`, `archive_find.py`, `archive_mashup.py`, `chat_info.py`, `chat_history.py`, `primitives.py`), `archive_clips.py`, `word_splice.py`, `sandbox_repl.py`, `sandbox_worker.py`, `sandbox_audio_mashup.py`, `sandbox_video_helpers.py`, `video_director.py`, `kimo_mcp.py`, `stream_moments.py`, `skills_forge.py`, `games.py`, `clocktower/*`, `video_meme.py` | Даёт Славику 54 глобальных инструмента + чат-скоуп `toster_archive` (в т.ч. `action='mashup'`), конвейер пословной нарезки и склейки речи из архива (`archive_clips`, `word_splice`), видео- и аудио-студию (`sandbox_audio_mashup`, `sandbox_video_helpers`, `kimo_mcp`), Host Runtime v2 для 6 чат-игр («Башня: Секты и Фиалки») и `StreamMoments`. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `video_director` работает в том же `/workspace` и `ToolExecutor`. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`, бюджет `TOOL_SCHEMAS < 31 100` симв.; см. [Инструменты, видео-режиссёр, песочница и навыки](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
+| 5 | **Инструменты (54 + `toster_archive`), видео-студия, архивные мешапы и игры** | `tools.py`, `tool_domains/*` (вкл. `schemas.py`, `dispatch.py`, `sandbox_bridge.py`, `toster_archive.py`, `archive_find.py`, `archive_mashup.py`, `chat_info.py`, `chat_history.py`, `primitives.py`), `archive_clips.py`, `word_splice.py`, `sandbox_repl.py`, `sandbox_worker.py`, `sandbox_audio_mashup.py`, `sandbox_video_helpers.py`, `video_director.py`, `kimo_mcp.py`, `stream_moments.py`, `skills_forge.py`, `games.py`, `clocktower/*`, `video_meme.py` | Даёт Славику 54 глобальных инструмента + чат-скоуп `toster_archive` (умная маршрутизация: простые фразы → быстрый `action='mashup'` с 1-листовым авто-QA спикеров, сложные эдиты/песни/правки → `video_director`), живые фоны на редкий TTS-фолбек, кэш брака `bad_speakers.json`, быстрые правки через `mashup_manifest.json`, выравнивание RMS/F0 в `word_splice` и бит-зум в `build_song_mashup`. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `video_director` работает в том же `/workspace` и `ToolExecutor`. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`, бюджет `TOOL_SCHEMAS < 31 100` симв.; см. [Инструменты, видео-режиссёр, песочница и навыки](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы персонажей, генерирует арты (до 6 за ход с Visual QA) и склеивает арты + веб-картинки хода в единый Telegram-альбом (`TurnAlbum`), а `MediaEgressGate` проверяет исходящие медиа (включая `send_album` песочницы). | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели-генератора (без локальных NSFW-цензоров); см. [Визуальный контур](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход токенов и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` по просьбе админов и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот либо заблокирует чат, либо откроет неограниченный расход API; см. [Квоты, тарифные планы, управление активностью и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Shadow Bench (229) и ИИ-Экзаменатор** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, честный 5-столповый скоринг, гоняет 20/20 детерминированных экзаменов и 229-кейсовый изолированный Shadow Bench со 100% покрытием всех 52 тулов. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
-| 9 | **Веб-панель управления** | `web_panel.py`, `panel/*` (8 роутеров, включая `games.py` и `games_sim.py`), `web_ui.html`, `static/panel/*` (`base.css`, `panel.css`, `views/games.js`, `views/telemetry_*.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, консоль «Игры и Башня» с живым Гримуаром, инспектор Памяти 3.0, Runtime/SQLite Health и дашборд телеметрии/экзаменов. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient` и `MemoryEngine` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
+| 9 | **Веб-панель управления и здоровье провайдеров** | `web_panel.py`, `providers_health.py`, `panel/*` (8 роутеров, включая `engine.py`, `games.py`, `games_sim.py`), `web_ui.html`, `static/panel/*` (`base.css`, `panel.css`, `views/games.js`, `views/telemetry_*.js`) | Единый интерфейс оператора (Owner) поверх Tailscale: настройка чатов, консоль «Игры и Башня» с живым Гримуаром, инспектор Памяти 3.0, Runtime/SQLite Health, виджет «Здоровье провайдеров и лимиты CliProxy» (`/api/v2/providers/health` с маскировкой аккаунтов/секретов и опросом квот Antigravity/Codex/xAI через Management API) и дашборд телеметрии/экзаменов. | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient`, `MemoryEngine` и локальному `CliProxy` через `PanelContext`. | Несовпадение контрактов `/api/v2/*` ломает фронтенд без этапа сборки; секрет `cliproxy_management_password` фильтруется из `/api/status` и `/api/settings`; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
 
 ---
 

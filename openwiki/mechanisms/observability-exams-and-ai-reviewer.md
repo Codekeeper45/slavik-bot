@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик"
-description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v10.3 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, KV-кэш по моделям, детектор unbatched_serial_calls, 20/20 детерминированный Экзамен, 229-кейсовый Shadow Bench со 100% покрытием 52 тулов и ИИ-Экзаменатор."
+title: "Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик"
+description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v12.0 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, биллинг pricing.py (вкл. gpt-6.2-sol и stealth/tinsel-alpha), KV-кэш по моделям, 20/20 детерминированный Экзамен, 252-кейсовый каталог Shadow Bench (вкл. toster_archive_exam и mashup_exam), scripts/mashup_bench.py и ИИ-Экзаменатор."
 tags:
   - telemetry
   - observability
@@ -14,7 +14,7 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-04T08:26:56.603Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-8610a9e6344cc53b9dbe4b92
     resource: repo://scripts/ai_review_cli.py
@@ -54,12 +54,12 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "antigravity", at: "2026-12-04T08:26:56.603Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
-# Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик
+# Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик
 
-> **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **229** реальных, регрессионных и стрессовых сценариев (с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
+> **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **252** кейса (включая архив Тостера и мешапы `mashup_exam` / `scripts/mashup_bench.py`, с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
 
 ---
 
@@ -80,7 +80,7 @@ flowchart TB
     MAIN["main.py maintenance_loop (старт + каждый час)"] --> SNAP["take_benchmark_snapshot() → benchmark_snapshots"]
     BENCH --> SNAP
     EXAM["«Экзамен Славика» (benchmark_suite.py: 20 det + 6 live)"] --> EVALDB[("eval_runs + eval_cases")]
-    SB["Shadow Bench v10.3 (229 кейсов: A/B/C/D/F + 16 Tier G Gauntlet + artifact_qa)"] --> EVALDB
+    SB["Shadow Bench v12.0 (252 кейса: A/B/C/D/F + Tier G Gauntlet + toster_archive + mashup_exam + artifact_qa)"] --> EVALDB
 
     TRACES --> WM{"Watermark: ≥25 ходов или ≥6 аномалий?"}
     WM -->|"да"| PACK["build_review_pack()"]
@@ -97,56 +97,55 @@ flowchart TB
 
 1. **`telemetry_scope` (`telemetry.py`):** использует `contextvars` (`_CV_TURN_ID`, `_CV_CHAT_ID`, `_CV_USER_ID`, `_CV_MSG_ID`), чтобы сквозным образом склеивать события и биллинг всех подсистем с активным ходом. События пишутся в gzip-ротируемый JSONL (`25 МБ × 10`), кольцевой буфер `deque(maxlen=1500)` и `journald` с автоматическим редактированием секретов (`_REDACT_PATTERNS`).
 2. **6-фазный Waterfall (`turn_traces.phases_json`):** в **v9.6** каждый завершённый ход сохраняет точный профиль времени в колонке `phases_json` (`db.py`): `pre_turn_db_ms`, `recall_ms`, `llm_ms`, `tools_ms`, `sandbox_boot_ms`, `sender_pacing_ms` и выбранный адаптивный `effort` (`none`/`low`/`medium`).
-3. **Структурная сериализация шагов (`_serialize_steps_json`, `db.py#L723-L760`):** безопасно сжимает `steps_json` в пределах 24 КБ без обрыва JSON.
+3. **Структурная сериализация шагов (`_serialize_steps_json`, `db.py#L725-L760`):** безопасно сжимает `steps_json` в пределах 24 КБ без обрыва JSON.
 4. **Самодиагностика (`diagnostics.py:20-151`) и парсер расписаний (`time_parser.py:25-161`):** `DiagnosticsMonitor` пишет `turn_traces` (включая `phases_json`) и шлёт Owner DM-алерты (кулдаун 30 мин) при 3 подряд сбоях LLM или 3 ошибках Docker за 15 мин; русский парсер `UTC+5` вынесен в `time_parser.py` с реэкспортом.
 
 ---
 
 ## Слой 2: Биллинг и детектор «нерациональности без ошибок» (`slavik_bot/pricing.py`)
 
-- **`estimate_usage_cost` (`pricing.py:12-210`):** считает USD/RUB по `DEFAULT_MODEL_PRICING` (включая `gpt-6.1-terra`, курс по умолчанию `95 ₽/$`, настраивается через `pricing_config_json`).
-- **`evaluate_turn_anomalies()` (`pricing.py:213-334`):** помимо `error`, `tool_error`, `duplicate_tool_call`, `high_steps`, кэш-калиброванного `token_burn`, `slow_turn`, `cache_drop`, `grounding_retry`, `broken_link`, `wasted_autonomy` и `heavy_tools_short_reply` (с исключением для асинхронных `generate_art`/`generate_sticker_set`), в **v9.6** добавлены:
+- **`estimate_usage_cost` (`pricing.py:12-215`):** считает USD/RUB по `DEFAULT_MODEL_PRICING` (включая `gpt-6.1-terra`, `gpt-6.2-sol` для `video_director` и `$0/$0` для `openrouter/stealth/tinsel-alpha`, курс по умолчанию `95 ₽/$`, настраивается через `pricing_config_json`).
+- **`evaluate_turn_anomalies()` (`pricing.py:218-339`):** помимо `error`, `tool_error`, `duplicate_tool_call`, `high_steps`, кэш-калиброванного `token_burn`, `slow_turn`, `cache_drop`, `grounding_retry`, `broken_link`, `wasted_autonomy` и `heavy_tools_short_reply` (с исключением для асинхронных `generate_art`/`generate_sticker_set`), детектирует:
   - **`unbatched_serial_calls`** (`+12` к `anomaly_score`): ловит случаи, когда агент вызвал один и тот же батч-совместимый инструмент (`chat_inspect_image`, `web_inspect_image`, `web_search`, `web_image_search`, `chat_read_context`, `fetch_url`, `send_web_image`, `memory_open`) ≥2 раз подряд вместо одного батч-вызова;
   - **`batching_efficiency_pct` (`0..100%`)**: процент эффективности батчинга за окно.
 
 ---
 
-## Слой 3: Аналитика дашборда v9.6 и 5-столповая эволюция (`telemetry_analytics.py`, `evolution_scoring.py`)
+## Слой 3: Аналитика дашборда и 5-столповая эволюция (`telemetry_analytics.py`, `evolution_scoring.py`)
 
-### Новые метрики `compute_benchmark_payload()` (`telemetry_analytics.py:570-780`)
+### Метрики `compute_benchmark_payload()` (`telemetry_analytics.py#L640-L820`)
 - **`waterfall_avg_ms`:** среднее время по 6 фазам хода для стекового графика на дашборде `telemetry.js`.
 - **`sla_tiers`:** раздельные `p50 / p90 / p95` (с масштабом `0.50 / 0.90 / 0.95`) и средняя стоимость `₽` по трём классам сложности: `banter_0tool` (цель ≤3.5с), `lookup_light` (цель ≤9с), `heavy_sandbox` (цель ≤28с).
-- **`cache_by_model`:** реальный `cache_hit_pct`, `avg_llm_ms` и расходы `₽` в разрезе каждой модели (`gpt-6.1-terra`, `deepseek-v4.1-flash` и др.).
+- **`cache_by_model`:** реальный `cache_hit_pct`, `avg_llm_ms` и расходы `₽` в разрезе каждой модели (`gpt-6.1-terra`, `deepseek-v4.1-flash`, `gpt-6.2-sol` и др.).
 - **`memory_precision` и `chat_vibe`:** среднее число принятых фактов System 1 и пульс живого отклика (реакции/реплаи/удаления) по каждому чату.
-- **Runtime Health и 1-клик промоушен (`panel/routers/telemetry.py:667-745`):** `GET /api/v2/telemetry/runtime-health` отдаёт состояние `SandboxWarmPool` (`warm_ready`, `warm_hits`, `avg_boot_ms`), свободное место на eMMC и объём `shadow_branches`; `POST /api/v2/telemetry/traces/{turn_id}/promote-case` в 1 клик превращает проблемный трейс из UI в постоянный кейс Shadow Bench.
+- **Runtime Health и 1-клик промоушен (`panel/routers/telemetry.py#L724-L845`):** `GET /api/v2/telemetry/runtime-health` отдаёт состояние `SandboxWarmPool` (`warm_ready`, `warm_hits`, `avg_boot_ms`), свободное место на eMMC и объём `shadow_branches`; `POST /api/v2/telemetry/traces/{turn_id}/promote-case` в 1 клик превращает проблемный трейс из UI в постоянный кейс Shadow Bench; рядом на дашборде работает виджет «Здоровье провайдеров и лимиты CliProxy» (`GET /api/v2/providers/health`).
 - **Examiner-якорь:** при наличии вердикта в `ai_reviews` итоговый `overall_index = 0.50 * runtime_index + 0.50 * examiner_score`; глобальные снапшоты (`chat_id=None`) пишутся при старте и каждый час в `main.py` с авто-GC просроченных >24ч shadow-веток.
 
 ### 5-столповая эволюция (`slavik_bot/evolution_scoring.py:1-406`)
-Архивирован этап **`v9.5 (85.8)`**, текущий релиз — **`v9.6`** (цель `v10.0 · 100`) по пяти честным столпам:
+Отслеживает эволюцию по пяти честным столпам (`0..100`):
 1. **ИИ-Экзаменатор (`/30`)** — из `ai_reviews.overall_score`;
 2. **Полигон и Тесты (`/25`)** — `10` от детерминированного Экзамена 20/20 + `15` от `shadow_bench`/`polygon`/`live` (с пропорциональным масштабированием покрытия для прогонов <10 кейсов);
 3. **Память / Поиск (`/15`)** — живой `memory_graph`;
-4. **Архитектура (`/15`)** — динамический скан `inspect_codebase_architecture()` (в `v9.6` поднялся до **`11.3/15`** после выведения `tools.py` из монолитов);
+4. **Архитектура (`/15`)** — динамический скан `inspect_codebase_architecture()` (в `v12.0`: **`11.6/15`**, `71` тестовый файл, `45` модульных файлов);
 5. **Надёжность / Опс (`/15`)** — живые `0.65 * core_llm + 0.35 * tools_grounding`.
 
 ---
 
-## Слой 4: «Экзамен Славика» (20/20) и Shadow Bench (229 кейсов, 52/52 тулов)
+## Слой 4: «Экзамен Славика» (20/20) и Shadow Bench (252 кейса)
 
-### Детерминированный Экзамен (`benchmark_suite.py#L76-L685` + `scripts/run_slavik_exam.py`)
+### Детерминированный Экзамен (`benchmark_suite.py#L76-L860` + `scripts/run_slavik_exam.py`)
 Выполняет **20** нуль-токеновых проверок (плюс 6 опциональных `--live`) в изолированной временной SQLite:
-1. `v96_50_tools_and_host_read_skill` — ровно **52/52** тулов (включая `style_consult` и `chat_info`), классификация read-only и хостовый `read_skill` `<250мс` без Docker;
+1. `v96_50_tools_and_host_read_skill` — арсенал глобальных инструментов, классификация read-only и хостовый `read_skill` `<250мс` без Docker;
 2. `v96_chat_sql_redteam_isolation` — строгий read-only `SELECT` по текущему чату и блокировка 4/4 атак (`settings`, `ATTACH`, `PRAGMA`, `WITH RECURSIVE`);
 3. `v96_concurrent_wal_ro_recall_sla` — lock-free `recall_system1` через RO WAL-пул под конкурентной записью (`<80мс`);
 4. `v96_batch_sheet_adaptive_effort_and_artifact_qa` — сборка контакт-листа Vision, `choose_adaptive_reasoning_effort` и детекция пустых/битых артефактов в `artifact_qa.py`.
 
-### Shadow Branch Benchmark Engine v10.3 (`slavik_bot/shadow_bench/*`, **229 кейсов**, 52/52 тулов)
-1. **Каталог из 229 кейсов (`shadow_bench/suite.py`, `benchmarks/cases/*.json`):**
-   - `74` Tier A (`tier_a_regressions.json` + регрессии из живого ревью `review_regressions_2026_12.json`), `58` Tier F (`field_trials_golden.json`), `10` Tier B (`tier_b_transfer.json`), `28` Tier C (`tier_c_frontier.json`), `43` Tier D (`implicit_tools.json`, включая `imp_43_chat_info_members_and_groups`),
-   - **+`16` Tier G (`omni_gauntlet_v2.json`, профиль `--suite gauntlet`)**: проверка примитивов (`read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll`), батч-Vision, многоходовый марафон, `dynamic_seed` и чистый negative control.
-2. **Изоляция, ускорение и исправления `v10.3`:**
+### Shadow Branch Benchmark Engine v12.0 (`slavik_bot/shadow_bench/*`, **252 кейса** + `scripts/mashup_bench.py`)
+1. **Каталог из 252 кейсов (`benchmarks/cases/*.json`):**
+   - `16` `tier_a_regressions.json` + `62` `review_regressions_2026_12.json` (живые регрессии), `58` `field_trials_golden.json`, `10` `tier_b_transfer.json`, `28` `tier_c_frontier.json`, `43` `implicit_tools.json`, `16` `omni_gauntlet_v2.json` (`--suite gauntlet`), `14` `toster_archive_exam.json` (архив стримов Тостера) и `5` `mashup_exam.json` (конвейер архивных мешапов + отдельный прогон `scripts/mashup_bench.py` с конфигурацией `benchmarks/mashup_pipeline.json`).
+2. **Изоляция и пересылка артефактов:**
    - `shadow_bench/branch.py` использует CoW-клонирование `cp --reflink=auto` (с fallback на `shutil.copy2`) и schema-safe автосоздание чата;
-   - `shadow_bench/mocks.py` перехватывает `InputMediaPoll` как `kind="poll"`, корректно фильтрует русские метки `media_type` (`'фото'`, `'голосовое'`, `'файл:%'`) и ищет файлы в `media_vault/chat_{chat_id}/`;
+   - `shadow_bench/mocks.py` перехватывает `InputMediaPoll` как `kind="poll"`, фильтрует русские метки `media_type` и поддерживает пересылку shadow-артефактов в AI Lab (`POST /api/v2/telemetry/shadow/branches/{branch_id}/forward`);
    - `shadow_bench/runner.py` отключает живой `bot.stream_moments = None` в shadow-ветках, передаёт `reply_to_msg_id` только на первом ходе (`turn_idx == 0`) и прокидывает `trigger_media` в `_shadow_gate_event`;
    - `shadow_bench/artifact_qa.py` проверяет доставленные PNG/JPG/GIF/MP4/OGG/PDF/DOCX/XLSX на структурную целостность.
 

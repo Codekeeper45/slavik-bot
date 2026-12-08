@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:cf60ba22b4875376034e3ecd135fb331796048cb08e7528afbb7efc045ecc5d2",
+  "pageVersion": "sha256:01d69576db4b16f9ffb09c2be1d090aca9824726d86cba0df08a50469067f324",
   "claims": [
     {
       "id": "claim_670c373e813c489789bd4656f78e62b1",
@@ -14,11 +14,11 @@
     },
     {
       "id": "claim_93fc8b6119e1446999269bc4d4641bc6",
-      "statement": "tests/test_v78_perf_and_timeouts.py enforces source-level invariants inside SlavikUserbot._generate_and_send_reply via inspect.getsource (including ro_sem=asyncio.Semaphore(6) and python_repl timeout 420.0) and asserts the legacy _match_skill_hint regex router remains removed.",
+      "statement": "tests/test_v78_perf_and_timeouts.py enforces runtime timeout constants (DEFAULT_EXEC_TIMEOUT_SEC == 150.0, RPC_EXTRA_BUDGET_SEC == 540.0, MAX_RPC_PER_EXEC == 80, MAX_TURN_WALL_SEC == 900.0) and source-level invariants inside SlavikUserbot._generate_and_send_reply via inspect.getsource (ro_sem = asyncio.Semaphore(6), video_director timeout 600.0, python_repl timeout 420.0) while asserting _match_skill_hint remains removed.",
       "evidence": [
         {
-          "resource": "repo://tests/test_v78_perf_and_timeouts.py#L33-L50",
-          "version": "repo-lines-v1:sha256:5c43830048f3b9823333ed686e668fb2a2bd8dbb379fa8342fb438e30f69c697:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY4MzNhNDk1ZjUxMDJhYWEyMjQ4NTI3ZDgxYzVjOGIzNmVlZTI3YWMwM2M4MzJjYTNhMjNkOTZiMjRmNDhmMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUyMmUzMDcyYzM5OGYxNWI2NWZiMGQ0N2M4ZWRkMzg0MDJjMTk3MzZhOTQ2YjI1MjczNDlhM2FiNzJiMmI4ZWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3MDQ2MjI3MWE0YzVmN2RlYTU1MWJmMTI4MGM4ZWQzNDU5Y2I5ZTNkYjZiOGMzYWEzODIwODU2Zjg0NDA5OGIifQ"
+          "resource": "repo://tests/test_v78_perf_and_timeouts.py#L33-L51",
+          "version": "repo-lines-v1:sha256:6917693c41395701b1ea8396857f9d332ca6da21819af1a37259b2016dab383f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY4MzNhNDk1ZjUxMDJhYWEyMjQ4NTI3ZDgxYzVjOGIzNmVlZTI3YWMwM2M4MzJjYTNhMjNkOTZiMjRmNDhmMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUyMmUzMDcyYzM5OGYxNWI2NWZiMGQ0N2M4ZWRkMzg0MDJjMTk3MzZhOTQ2YjI1MjczNDlhM2FiNzJiMmI4ZWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3MDQ2MjI3MWE0YzVmN2RlYTU1MWJmMTI4MGM4ZWQzNDU5Y2I5ZTNkYjZiOGMzYWEzODIwODU2Zjg0NDA5OGIifQ"
         }
       ]
     },
@@ -62,11 +62,11 @@
     },
     {
       "id": "claim_665904e4c275431db93996fc47e82141",
-      "statement": "AGENTS.md codifies the 10-article Slavik Bot Development Constitution and 6-rule operational reglament, explicitly establishing Slavik as a free trainable agent improved strictly via four levers (behavior/learning, environment, tools, context/memory), forbidding hardcoded scenario crutches and unrequested artificial restrictions, enshrining persona.py speech DNA and anti-moralizing (Art. 5), provider-delegated image safety (Art. 6), honest verification, and safe Kubik releases.",
+      "statement": "AGENTS.md codifies the 10-article Slavik Bot Development Constitution and 6-rule operational reglament, establishing Slavik as a free trainable agent improved via four levers (behavior/learning, environment, tools, context/memory), forbidding hardcoded crutches, enshrining persona.py speech DNA (Art. 5), provider-delegated image safety (Art. 6), and mandatory pre-restart checks with scripts/restart_guard.py on Kubik (Reg 4).",
       "evidence": [
         {
           "resource": "repo://AGENTS.md#L18-L41",
-          "version": "repo-lines-v1:sha256:47cb2de4f158770fdc502fc9beb83cc3777068b0e1007305aff2ccfa6d65a314:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
+          "version": "repo-lines-v1:sha256:736bf0e40fce807f5f10f69d820a2f7a280debfb6ab8a9ad83fc0f78cbd45335:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
         },
         {
           "resource": "repo://tests/test_v90_root_cause_upgrades.py#L1-L40",
@@ -83,7 +83,7 @@
           "version": "repo-lines-v1:sha256:bf8d7041511bd99de78c575151bf748da63abcef98cbde97e14d40cba7e3c375:eyJzZWxlY3RlZExpbmVDb3VudCI6OTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3NWQyNjcxY2RlNWIxMmE4NDQ3NDJmNGY4ZmRiMGY4YzU2MzZlOWM4ZWM2NjlhMjA1MTliYzUwZTFjMjZkNzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFkMDc2MDcwZTVlOTkyOWJjOWZkMzNkMGQ1ZWVkYTRiYTU3ZmJhZmI5ZmU0ZWVmYmEzNjQ4MzUzYTUyMDQ0YzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA1YzFmZTY5ZDY5ZTk1Nzc1NTNkNWNmODRkYmI3ZWM2NjM3NmRmZmE5ODhkNDhiM2NjOGJiMmQ4NjAwOTk4OGIifQ"
         },
         {
-          "resource": "repo://slavik_bot/tools.py#L25-L65",
+          "resource": "repo://slavik_bot/tools.py#L26-L66",
           "version": "repo-lines-v1:sha256:07df0d9979b03912fd96652221af6bbc530058f0b484d467fc52085945bdcf8b:eyJzZWxlY3RlZExpbmVDb3VudCI6NDEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ZmJhZTBiOTFkNDRmYzBkNDlmNWRlNjkxZGE2ZmM0MzFmMjYwMTM0YmY3MzFlMGUyMWY3NjQ4MDk0MzM0Y2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY1NTAzZWYxZDFlNjY2NjU1NDI5YTk0YzkwYWUzN2YxYTg5MzUyMDZmYTRlMTY2MWM4ZjZiN2Y5OTQyNDlhZjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM1ZmMwZmVkNTgwYzQ5NGMxMWVlNzAyMTNiNjY5NzdhYjA4OWRiZWQ5YmZlYTM3NDUxMzE2ZmI4OWQwOWJkYTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFjMjkyOGUzMjc5NzE1Y2EwMjIxNjZkM2VhNzkwZDNiZWU2ZDU2NGMzNjQ1ODg0NWU1NzlmOTE2OTg4ZjBmNjQifQ"
         }
       ]
@@ -101,6 +101,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-06T17:51:59.289Z"
+    "at": "2026-12-08T09:51:05.742Z"
   }
 }

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:99a386c5570c1da3d9b16fa5a06c486f631ee3c91b0f854c003962c8bc1039e7",
+  "pageVersion": "sha256:f5924175110a405a3cefd86a43b9cfaf0a0bc0d1570ffd0cdcc92f231db8c178",
   "claims": [
     {
       "id": "claim_faf22c47edc346db91ead4aaaf253075",
@@ -25,14 +25,14 @@
           "version": "repo-lines-v1:sha256:bc1927e78decf1d5c5ac06b627a1454e2b6d93a6a08e6c5e2baac26cedcc3b2b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2YjNiZTdmMmZhZDJmNDEwZGYzODVlYTdkODRjZWY4ZTU2MzVmZTRmZDcxOTM5YmM1MDgwN2I1ZmM4M2ZjYWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA1ZjA1MTk5NTBlYTRjYTgxZTFjYWU0MmQ5ZjJlNjc5YzBiZDVmZTQ4OTdjYmQ1ZTBhOGZkYTRlOGRiMWNjZTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI0YzRmYjQ4YjliMzkxMGY3M2M5MmM1NDM3ZmMzZDczY2QxYTA2MTMxYWVjYjQxYzdhMWEwNDQ3YjE5NTVkYzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk0ODkxYmJlNzExNGNkNDBiMTA0NjRkZTc2MGE0ZmMyZDc5ZThhOGJhMGVmYjdlMTRiYWZmZTY2YTE4ZDM5YmMifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L582-L662",
+          "resource": "repo://slavik_bot/web_panel.py#L592-L672",
           "version": "repo-lines-v1:sha256:5c2c5391a601210990d7efc82ccceecbe53b23ea8fae927e5ba72f14a97b1fe2:eyJzZWxlY3RlZExpbmVDb3VudCI6ODEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OGY0MTQxZDQwZmYyMzE0Y2YzNDQzMWEyNDMxMjBlMzg3NjJhMmMzMTg5YTk3NTkwODY3ZTBmOGE1ZGFjZTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg5YTAwNGUxYmRmMTAxNDliY2ZjY2Y4NmRiY2E3NzZiNGM2ZjI5YmE2NjExMDYxNjU3N2NhNjU3Njg4YWFlYmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZmYmU3NzgxYmE3MzEzMDc5ZTAzZmIxZDA5OTY3NzlmMjA5Yzk3NTBmYTExYTQxODYxYWQyMWZlZDYwNGRhNTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY5MjE1MzExNjg0NzQ5N2NjZDY1ZGZjMmZlZDRiY2ZhNDM2NTE0MDVlYzdjM2VhMjgyNTY3NjYyZjJlMzEwN2QifQ"
         }
       ]
     },
     {
       "id": "claim_b74c96506bbf4fb19c0d7eecded33d3e",
-      "statement": "Eight modular /api/v2 routers (recall, participants, world, graph, engine, telemetry, games, games_sim) share PanelContext to expose dry-run System 1 recall previews, 360 participant dossiers with relationship timeline and GDPR forget, world/visual-entities, Eq. 2 graph suppression, policy PATCH/DELETE reset and Dream logs/dry-run, Examiner-First 5-pillar evolution scoring, SQLite/Runtime/Toster-Archive health, Shadow Branch Benchmark, live Games & Clocktower Grimoire/PNG controls, and an authenticated virtual-player sim harness.",
+      "statement": "Eight modular /api/v2 routers (recall, participants, world, graph, engine, telemetry, games, games_sim) share PanelContext to expose System 1 recall previews, 360 participant dossiers, world/visual-entities, Eq. 2 graph controls, policy/dreams/backups/federation plus live providers health & CliProxy management password storage (/api/v2/providers/health and /api/v2/providers/cliproxy-password), telemetry/Shadow Bench, and live Games & Clocktower Grimoire controls.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/evolution_scoring.py#L1-L406",
@@ -43,8 +43,8 @@
           "version": "repo-lines-v1:sha256:f604abc91d4365fc0f74b9aaa43c249959070fe5792fe8782b35abedb6c07655:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjU3M2NiM2Y1OGMyZThkODliNmZlMGZjZTBhMDJhMzEzYTFhMGVjZjg3MjNiYTU0MWFmZTZlZGI5NDhlM2IyYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGU1NzNhNGY5ZDA2ZWQ5NjgzZDdkODE4NWViMjU0NWFkNGMzNWNhNzI4NjI1MGRlMDRhMDZhNTU4YzAwNzljYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjk0Yjk2ODc5NjNlMDBmZjBhNDFlNzU5YTYxYjJiZjQ5MGRmZjZkNzY5ZTYwZTVhZmQ3NzliYWI3NTZiNzUzMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
         },
         {
-          "resource": "repo://slavik_bot/panel/routers/engine.py#L44-L156",
-          "version": "repo-lines-v1:sha256:394dbc977a9d5f2c5c7992437785747f64b2c88683daaafac40d2e2cd108bf56:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjMTY0YjJlZmMwOWE3MDE0OGQ0YTFhMjY2NDlmN2IwY2JjMjMxZWQzZmJmYzE5ODlhZDVjOTYzMDcxNmIzNzRkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI2ZDcyZjljOWJlMWUyNTgxNWFjYThkYTcwYzE2MGQ5ZWNjZTA1MzY3Y2UwOTM0Mzg1Y2IxOTdiYjA4ODExNDA3IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/panel/routers/engine.py#L45-L182",
+          "version": "repo-lines-v1:sha256:03512d8a16bca5a75c821dbd94d7971e31b5c856d8d4c997f3d57886957bc08d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJjZjNiMWQxZWVjMjVkOWJlNTc3MDg3ZjE4NzYyOTkzYjgyMWM3NDljNGEyOGE0YjVlZGEwMmRkY2JkOGQ5NjQwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjMTY0YjJlZmMwOWE3MDE0OGQ0YTFhMjY2NDlmN2IwY2JjMjMxZWQzZmJmYzE5ODlhZDVjOTYzMDcxNmIzNzRkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzZDgyMGEwMTRkYWVjN2ZlMzUzZjE3YTU2MTEwM2FhMjBlYjEzM2UyODY2YWRmYWJlZjIwZWNmMjdiMjViYzZlIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
           "resource": "repo://slavik_bot/panel/routers/games.py#L1-L195",
@@ -55,8 +55,8 @@
           "version": "repo-lines-v1:sha256:30d9c917da3f7740f3b684ef9a91743050ee79bd340bb6fef352e63cc11327e0:eyJzZWxlY3RlZExpbmVDb3VudCI6NjA5LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1ODJjZjg2ZjUxMjU2NGZlMWRjY2E0NDQ0NzhjZmIyNzg0MGNjZGExYWU1ZjU3MTJiYjFmMmQxMDkwOGI3NjIwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjMTY0YjJlZmMwOWE3MDE0OGQ0YTFhMjY2NDlmN2IwY2JjMjMxZWQzZmJmYzE5ODlhZDVjOTYzMDcxNmIzNzRkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MCwicHJlY2VkaW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         },
         {
-          "resource": "repo://slavik_bot/panel/routers/telemetry.py#L67-L802",
-          "version": "repo-lines-v1:sha256:5cb5ff064a7635750e2cfbf1586167a2105ab7f21e5de1ddf62dfd2613a97e7c:eyJzZWxlY3RlZExpbmVDb3VudCI6NzM2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1OTNhYzZhMzRmODQyYzRmOTMzN2E0ODY0NzE4NDJmMDQ5ZmU4NDBkMzE3ZjYyNDZiYzRkZjE1NDIyOGI5NzgzIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjMTY0YjJlZmMwOWE3MDE0OGQ0YTFhMjY2NDlmN2IwY2JjMjMxZWQzZmJmYzE5ODlhZDVjOTYzMDcxNmIzNzRkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIyYjViOTI2NTEyYzEyMjgxYzZkMGIyZjE3NzBjZjA2NTcyNzQ2Mzc4YTVjZDMzMDE3YmJmZjQxMmVlODhmZjAxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/panel/routers/telemetry.py#L67-L857",
+          "version": "repo-lines-v1:sha256:6e62e3c98acad5f5f08bb4a7ac42804e08acd7c8d9a5724dc050a5c370ca3e75:eyJzZWxlY3RlZExpbmVDb3VudCI6NzkxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1OTNhYzZhMzRmODQyYzRmOTMzN2E0ODY0NzE4NDJmMDQ5ZmU4NDBkMzE3ZjYyNDZiYzRkZjE1NDIyOGI5NzgzIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJjMTY0YjJlZmMwOWE3MDE0OGQ0YTFhMjY2NDlmN2IwY2JjMjMxZWQzZmJmYzE5ODlhZDVjOTYzMDcxNmIzNzRkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIyYjViOTI2NTEyYzEyMjgxYzZkMGIyZjE3NzBjZjA2NTcyNzQ2Mzc4YTVjZDMzMDE3YmJmZjQxMmVlODhmZjAxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     },
@@ -115,18 +115,44 @@
           "version": "repo-lines-v1:sha256:34552202190dfa5db2f56aacc63fa29a73c7397511f10e0308956897a35c4963:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkMWRhZDdlY2FhNGYxYjg0YjU4MmVmOTMyYTRiYzlkMGQ5OTRmMmQ5YjZjMjljYmFkOTViNjA3YWY4NzUxYWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxM2Q2NGI5ZDNlNzg2NDI2NmVkMjY2ZGNlOWRmZWI5ZDdkNzA5MTQ0MWNkZjc3NzVkNGQ2YWNhNDE0MjNiNGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVkMjhmMGE1NTMxYTY5NDA5ZWQzZjkxNzNjM2E5MTRmMjU4YzgzMjkyOGU0OGE4NWM0MGEwYWU2MGE2MjgwYzMifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_ui.html#L2280-L2290",
+          "resource": "repo://slavik_bot/web_ui.html#L2322-L2332",
           "version": "repo-lines-v1:sha256:0446c00830328385612f266b28e1b59d03a5311fc9479f719d85414f492a3f65:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0YTRkNTM3YmM1Nzk1ZDg3ZDAyODFiMTExOGQ2MDA2NWVjNGY0ZGJmNDY2MWMwZDZlYTMzMGY3YjE2Yzc3OTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNiZjcyMjE4YmE1ZDc5YTExZjYxOTQ0MzBmMDcxNzAyMzFhMjgwZjM0ZWNkYjdhYzY3NjI2NjEzM2RkOWE2ZGIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEwYWIwZDcxODU3ZDY0ZmMzNGM3Zjk5MmNlZTMyOWFiYzEzZTkzZGRmYjQ1OTU1Mzk4NmNiY2NkYjA5YjU4NzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZkZTAzYWJjMjM3OWQ3NmVhNTdkMWM0ODYxYTIxZjVlY2EyMDA2ODBjOTRiMGVhZDk5MTU0NzYwNGFiY2YzNWEifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_ui.html#L2544-L2615",
+          "resource": "repo://slavik_bot/web_ui.html#L2586-L2657",
           "version": "repo-lines-v1:sha256:3b2f00b6dd8ed62bd99839855cb1706e1c1f5d6e2277a747ee541a7d809d8bbd:eyJzZWxlY3RlZExpbmVDb3VudCI6NzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM4MmE2ZTIzMGNlYTM2OGMyODZhZmE0YTI3YjE2OTU3OTRmZWM4N2Q3ZGRiYTUxNzhlYTJhNDkzYzg2OTAxM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiY2NhY2IzZTMyOWNhZWVlYzIwNTUyNDE5MWFhMDk4MzYyODEyMWI2MTgxNzkyNDhjMDZkNDVlMzA2OGZmZDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc2MGI5ZWU4ZjUyY2I1YTE0NTBlYTJkNjg4M2YxNTRmMGVlMGQ1OTExMWM1YmY2MTEwMGE1NjAyZDVjZmRmN2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk1ZDUzMjU4N2JlYTA0ZmZkYWI1ZjczNTBhOTc1OGZlYWFiMTIyNDIzNWMwZWM1ZjhjZjdjMDFhM2UzN2Q2NTIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1ec6dc5cccbc4d5ea5e241a47e13c09f",
+      "statement": "Slavik Control Panel v12.0 renders the #providersHealthCard dashboard widget backed by /api/v2/providers/health (6 semantic provider cards plus responsive CliProxy quota table with native progress bars and separate vendor pseudo-element rules) while filtering cliproxy_management_password out of /api/status and /api/settings.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/panel/routers/engine.py#L156-L182",
+          "version": "repo-lines-v1:sha256:7c695452c802cc27cfcafe4f752541f5d66e7c47f5e48b2046e281dea94e5050:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3MTU4MTVkY2UwMzcwOGZlZGVlODAyODQxN2VkYWE4ODgwYjUyODlhZDUyMzBlMzg5OWNlM2IzMmUwN2Q3N2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMxNjRiMmVmYzA5YTcwMTQ4ZDRhMWEyNjY0OWY3YjBjYmMyMzFlZDNmYmZjMTk4OWFkNWM5NjMwNzE2YjM3NGQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlmM2ZkNjM0NDZmZDRhZWU1OGM3OGE3MDA2YTc3MTUzN2U5ZjdmODZkMjdlYjdjZjhlZWMwZDhlOWZjYzAwOTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/providers_health.py#L416-L514",
+          "version": "repo-lines-v1:sha256:41e9eff8cefe1a967a1e1a70f02787f52095c462c2354b53227a48350788cbce:eyJzZWxlY3RlZExpbmVDb3VudCI6OTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4ZjU1YWM0NWEzMmFlNTVjYjc0MTA2NjU5N2ExZjMzNDM1YjhjNmQxYmRmZWZiNzJkMjFkYzRhZTcxZTI1NjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEwYzdjNzA5NmE3ZGVmMDM0MTBiOGViYjkwMDQ3ZDgxMGM4OTZlNjVlNTJmYjg0N2JmOTFhNDc1ZTljZmU0ZDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA0YTRlZmZmOTY3YTYxZDgxZDIxZWI4YjRmZmFjZWM2YTBlOGY3OTJkNDU0Njk1OTUwNGQ0NWM5OGJiM2M2NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/static/panel/base.css#L1685-L1930",
+          "version": "repo-lines-v1:sha256:06efdc178a5c94f7590b12515760293ce7eb2bb72aa102aa076a6eb82de3d420:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQ2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJlNjIzNWZiMzA5N2U0MjFiMzE3NWZiODJlOTQzMmM5NGRhMTYwNWY0ZTllZmRjZjdhZTRkN2FhYTFkYmI0YmRhIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI0MTJjYTM0NWNjZjc1YmY5YzA4MDZiY2U2OTViZThkZTgwOGI3OTk4NDI1MWE3YTU0ZDIwMmNmNjEwMWRkNDUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjNDAxNzczOWY4OWYyMWMwZjllZmFhM2RlZjEzNGI3MWVkZWRlNmUzZTAxZmNkZDZjZjAxYjA1YzRmZmY4MWEyIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+        },
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L345-L360",
+          "version": "repo-lines-v1:sha256:ffd54ef88b2e33874fe4692ca4714e52c489e440daacc6cf96623d08f1b96c77:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg0Mjg2ZGZmZWRiNjcyZjcwODE0MzQ0NjQxOGNmZDA2ODJkMzBiNThjMTJiNGJlYjRjZTU2Y2U2ZWFmZTM2MDMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkMzBhM2Y2MTUzMTdlODk5ZmI3OGRkMTAxOWU4MmU0MzA4Y2E4NTZmODczOGQ2YTQ4ZTQ0MzAyOGFjNzk3ODIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZmNTcyZDNjNzAyZDMyZDgwZGQ4Y2Y2NjY0MjA4NzE4NzVmZTljNmM0ZTdiZGI4ZjAzNjBkNjc3ZDYxNzI0NjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEzYTViNGI2MmY4MGNkYWJjOWU4MzI1ZWUxNTYxZDUyM2Y5MWQwNjc3N2M0ZDJlZmY4Y2UzMGE4MzM2YzI5MjMifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L520-L530",
+          "version": "repo-lines-v1:sha256:b97ea61246413b4825e53bfb6464ada3fdc7a804b86901d0846eb7e42910ee16:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY5YmY0MzJhZjlhMzc5YWMwNThhZmJjZTFmNmFmYzBlZGJiNmZkMjhiOTUwYjZkMDg1ZDgzYTBlZmZmNGFhODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2Y2VhYzg3Njg4YTJkY2RkYjU0NzQxZDIzNTY4MGJkNjk4MzEwOThhMTlhOTY4YzlkYWEzMDEwODllMzhjN2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZhODFkNjFkZmY1YjFmMzNkMWNlY2RhMTI4Y2ZiYmI2YWMzMTE5MDEzOGQ1OTk0YzU1NWNmOWUxMzMyYzg5OTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIxMzMwNjZjOWM4N2UwYjAzNGNjZWYzMTc1ZGZkM2IyZGUwN2NhZTRjYzc3YWYxYTcxMDRlNjZiOWU1NWYwMWUifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-07T04:04:00.416Z"
+    "at": "2026-12-08T09:51:05.742Z"
   }
 }

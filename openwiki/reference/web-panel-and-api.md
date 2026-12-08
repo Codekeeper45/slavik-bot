@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Веб-панель управления и REST API"
-description: "Уровень 4: архитектура Slavik Control Panel v10.9 (FastAPI, fail-closed CSRF, 8 модульных роутеров /api/v2 включая Игры и Башню, вынесенный base.css, нативные <dialog>, views/games.js, Runtime/SQLite Health и DESIGN.md)."
+description: "Уровень 4: архитектура Slavik Control Panel v12.0 (FastAPI, fail-closed CSRF, 8 модульных роутеров /api/v2, виджет «Здоровье провайдеров и лимиты CliProxy» на /api/v2/providers/health + маскировка секретов, вынесенный base.css?v=120, нативные <dialog>/<progress>, views/games.js и DESIGN.md)."
 tags:
   - reference
   - web-panel
@@ -11,7 +11,7 @@ tags:
   - frontend
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T04:04:00.416Z
+    at: 2026-12-08T09:51:05.742Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -29,6 +29,8 @@ sources:
     resource: repo://slavik_bot/panel/routers/games.py
   - id: openwiki-source-86ded913ea398d770e1ad6b0
     resource: repo://slavik_bot/panel/routers/telemetry.py
+  - id: openwiki-source-f06a85792b1b4065435c6587
+    resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-4c7484a82c3fd798959c62a5
     resource: repo://slavik_bot/static/panel/api.js
   - id: openwiki-source-cd66c3543cebf9750da1249a
@@ -51,7 +53,7 @@ sources:
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-ce0a64f38957502ff6155fe3
     resource: repo://slavik_bot/web_ui.html
-generated: { by: "antigravity", at: "2026-12-07T04:04:00.416Z" }
+generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 ---
 
 # Веб-панель управления и REST API
@@ -101,7 +103,7 @@ flowchart LR
 | Группа | Методы и пути | Назначение |
 | :--- | :--- | :--- |
 | **UI и сессия** | `GET /`, `GET /panel` (`302 -> /#mem_workbench`), `POST /api/login`, `POST /api/logout` | Загрузка единой SPA-панели и управление сессией оператора |
-| **Статус и диагностика** | `GET /api/status`, `GET /api/health`, `GET /api/traces`, `GET /api/events`, `GET /api/audit`, `DELETE /api/agenda/{item_id}` | Живые метрики бота, Runtime Health (SQLite/WAL, RO-пул, архив Тостера, WarmPool), трейсы, события JSONL, аудит и отмена напоминаний |
+| **Статус и диагностика** | `GET /api/status`, `GET /api/health`, `GET /api/traces`, `GET /api/events`, `GET /api/audit`, `DELETE /api/agenda/{item_id}` | Живые метрики бота (`settings` в `/api/status` и `/api/settings` фильтрует секрет `cliproxy_management_password`), Runtime Health (SQLite/WAL, RO-пул, архив Тостера, Kimo MCP, WarmPool), трейсы, события JSONL, аудит и отмена напоминаний |
 | **Модели, голос и настройки** | `GET /api/models`, `GET /api/fish/search`, `POST /api/settings`, `GET /api/personas`, `POST /api/personas` | Список моделей OpenCode Go/CliProxy, поиск голосов Fish Audio, глобальные настройки (`vision_model`, `dream_model`, `history_keep_days` и др.), CRUD персон |
 | **Чаты и активность** | `GET /api/chats`, `POST /api/chats/sync`, `PATCH /api/chats/{chat_id}`, `POST /api/chats/{chat_id}/sync_history`, `POST /api/chats/{chat_id}/backfill`, `POST /api/chats/{chat_id}/reindex`, `GET/POST /api/chats/{chat_id}/activity`, `POST /api/chats/{chat_id}/reset_budget`, `POST /api/chats/{chat_id}/reset`, `POST /api/chats/{chat_id}/pulse` | Управление 40+ параметрами чата через `ChatUpdateReq` (включая тумблер **`dream_enabled` — «Ночной сон (память)»** `id="cdrm_${cid}"` в `.chat-switch-grid`, `cross_chat_visible`, бейдж активной игры + кнопку остановки, синхронизацию 7 дней истории и сохранение состояния вкладок карточки), бэкфилл, переиндексация векторов и сброс `/reset` с автобэкапом |
 | **Тарифы, подписки и ЧС** | `GET /api/tiers`, `PUT /api/tiers`, `POST /api/tiers/reset`, `GET/POST /api/subscriptions`, `GET/POST /api/ignore`, `DELETE /api/ignore/{item_id}` | Редактирование 5 тарифных множителей (`FREE..MAX`), выдача подписок/бонусов, управление игнор-листом |
@@ -120,16 +122,31 @@ flowchart LR
 | **`participants.py`** | `GET /chats/{chat_id}/people`, `GET /chats/{chat_id}/people/{user_id}`, `PATCH .../portrait`, `POST .../facts`, `POST .../aliases`, `POST /memory/{item_id}/changes`, `POST .../forget` | Карточка участника 360° (включая `stage_label` и таймлайн `relationship_events`), ручная правка с оптимистичной версией (`expected_version` -> `409 Conflict`) и GDPR `forget_user` |
 | **`world.py`** | `GET /chats/{chat_id}/world`, `POST .../situations`, `POST .../culture`, `POST .../culture/publish`, `POST .../visual-entities`, `DELETE .../visual-entities/{slug}` | Культура L3, ситуации с Eq. 3 heat, принудительная публикация `memory_snapshots` и реестр `visual_entities` RefEngine 2.0 |
 | **`graph.py`** | `GET /chats/{chat_id}/neighborhood`, `POST /edges`, `POST /edges/{edge_id}/suppress`, `POST /edges/{edge_id}/restore` | Интерактивная окрестность ассоциативного графа Eq. 2, ручное добавление рёбер, подавление шума (`suppressed_by_admin=1`) и восстановление |
-| **`engine.py`** | `GET/PATCH/DELETE /policy/{scope_chat_id}`, `GET/POST /jobs`, `DELETE /jobs/{job_id}`, `GET /dream/logs`, `POST /dream/dry-run`, `POST /exports`, `POST /backups`, `GET /chats/{chat_id}/federation`, `POST /federation/links`, `POST /federation/recompute`, `GET /chats/{chat_id}/artifacts` | Наследуемые политики Памяти 3.0 (dirty-only PATCH и `DELETE` сброс к глобальной), логи и dry-run Ночного сна, джобы System 2, экспорт, онлайн WAL-бэкапы и федерация Eq. 5 |
+| **`engine.py`** | `GET/PATCH/DELETE /policy/{scope_chat_id}`, `GET/POST /jobs`, `DELETE /jobs/{job_id}`, `GET /dreams`, `POST /dreams/{chat_id}/run`, `POST /exports`, `POST /backups`, `GET /chats/{chat_id}/federation`, `POST /federation/links`, `POST /federation/recompute`, `GET /chats/{chat_id}/artifacts`, **`GET /providers/health`**, **`POST /providers/cliproxy-password`** | Наследуемые политики Памяти 3.0, логи и dry-run Ночного сна, джобы System 2, экспорт, онлайн WAL-бэкапы, федерация Eq. 5 и **`v12.0` диагностика провайдеров + лимиты CliProxy** (`collect_providers_health` в `providers_health.py` + сохранение/сброс пароля Management API в SQLite без возврата в браузер) |
 | **`telemetry.py`** (`/telemetry/*`) | `GET /summary`, `/turns`, `/turn/{turn_ref}`, `/decisions`, `/feedback`, `/events`, `/benchmark`, `/usage`, `/evolution`, `/runtime-health`, `POST /traces/{turn_id}/promote-case`, `GET /polygon`, `POST /polygon/verdict`, `GET /shadow/*`, `POST /pricing`, `GET/POST /snapshots`, `GET /evals*`, `GET/POST /reviews*` | Полный стек наблюдаемости: Examiner-First эволюция по 5 столпам, **Shadow Branch Benchmark**, 6-фазный Waterfall (включая `style_coach_ms`), `runtime-health` (SQLite/WAL, RO-пул, `toster_archive`, WarmPool), фильтры `style_coach`/`dream_completed`/`memory_initiative_scheduled` и биллинг ₽/$ |
 | **`games.py`** (`/games/*`) | `GET /games/active`, `GET /games/{chat_id}/grimoire`, `GET /games/{chat_id}/board.png`, `POST /games/{chat_id}/timeout`, `POST /games/{chat_id}/stop`, `GET /games/{chat_id}/leaderboard` | Консоль «Игры и Башня»: список активных партий, полный Гримуар Рассказчика для Owner, живые PNG-рендеры Площади/Гримуара, смена тайм-аута ночи (`60..600с`), остановка и лидерборд |
 | **`games_sim.py`** (`/games/sim/*`) | `POST /create-forum`, `POST /create-topics`, `POST /register-players`, `POST /inject`, `POST /poll-vote`, `POST /seed-vault-image`, `GET /inbox/{uid}`, `POST /clear` | Авторизованный (`require_auth`) многопользовательский тест-мост для виртуальных UID `999_000_000..999_000_999` с перехватом ЛС в `AntiBanSender._virtual_dm_inbox` |
 
 ---
 
+## Виджет дашборда «Здоровье провайдеров и лимиты CliProxy» (`v12.0`)
+
+На главной вкладке `#tab-dash` (`web_ui.html`, `#providersHealthCard`) под полосой `Runtime Health` добавлен живой диагностический виджет (`GET /api/v2/providers/health?probe_limits=0|1&force=0|1`, бэкенд `slavik_bot/providers_health.py`):
+- **6 семантических карточек `<article class="ax-prov-card">` (`container-type: inline-size`):**
+  1. **CliProxy:** доступность `/v1/models`, пинг (мс), число моделей, сводка аккаунтов (`active/total/limited` по провайдерам `codex`, `antigravity`, `xai`), вызовы/ошибки за 1 ч;
+  2. **OpenCode Go:** статус ключа, кулдаун Decision-1 (`decision_cooldown_sec`), вызовы/ошибки за 1 ч;
+  3. **OpenRouter:** активная видео-модель (`video_model`), число резервных STT-моделей (`WORD_TIME_MODELS`), вызовы/ошибки за 1 ч;
+  4. **Fish Audio:** модель (`s3-pro-free`), счётчик верифицированных голосов ТостерСкрипт (`20`) и заблокированных неозвученных персонажей (`23`), вызовы/ошибки за 1 ч;
+  5. **Google Direct STT:** число ключей, бейджи по моделям (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-3-flash-preview` — `active / 429 / dead`), максимальный остаток 429-кулдауна и статус аудио-прокси;
+  6. **Видео-студия и Архив:** доступность `Kimo MCP`, объём `toster.db` (видео и фразы), число записей в `bad_speakers.json`, версия `yt-dlp` и JS-рантаймы (`deno`, `node`).
+- **Таблица аккаунтов и лимитов CliProxy:** адаптивная семантическая таблица (`<div role="region" tabindex="0">` + `<table>` + `<th scope="row">` + `@container (width < 600px)` стекинг) с нативной полосой остатка квоты `<progress class="ax-quota-bar" max="100" value="...">` (раздельные правила `::-webkit-progress-value` и `::-moz-progress-bar` в `base.css`) и временем сброса. По кнопке «Лимиты CliProxy» опрашиваются живые квоты (кэш 180 с).
+- **Безопасная настройка пароля Management API:** нативный `<details class="ax-cliproxy-cfg">` отправляет `CLIPROXY_MANAGEMENT_PASSWORD` на `POST /api/v2/providers/cliproxy-password` (хранится в SQLite `settings`, очищает поле ввода, никогда не возвращается в `/api/status`, `/api/settings` или `/api/v2/providers/health`; email и токены в ответах маскируются через `mask_account_label` / `_sanitize_status_message`).
+
+---
+
 ## Zero-Bundler фронтенд и дизайн-система (`DESIGN.md`, `web_ui.html`, `static/panel/`)
 
-- **Отсутствие сборки и модульность:** браузер загружает `slavik_bot/web_ui.html` (`2 990` строк после выноса базового CSS), дизайн-слои `static/panel/base.css` (`1 682` строки, включая `dialog:modal`/`dialog::backdrop` и `.ax-switch:focus-visible`) + `static/panel/panel.css?v=109` (`@container (width < 560px)` стекинг таблиц, `.evo-rank-pill`, No-Cage `.reviewer-banner`) и нативные ES-модули `static/panel/app.js?v=109` + `api.js` (нативные `<dialog>` `openModalConfirm`/`openModalPrompt`, `makeNumRow`, `makeSwitchRow`, `wrapResponsiveTable`, `AbortController`, `rawText`) + 7 экранов в `static/panel/views/`:
+- **Отсутствие сборки и модульность:** браузер загружает `slavik_bot/web_ui.html` (`3 284` строк), дизайн-слои `static/panel/base.css?v=120` (`1 930` строк, включая стили карточек провайдеров, `<progress class="ax-quota-bar">`, `dialog:modal`/`dialog::backdrop` и `.ax-switch:focus-visible`) + `static/panel/panel.css?v=109` и нативные ES-модули `static/panel/app.js?v=109` + `api.js` + 7 экранов в `static/panel/views/`:
   1. `games.js` (Игры и Башня — живой Гримуар, PNG-рендер, тайм-аут, стоп, лидерборд);
   2. `telemetry.js` + `telemetry_charts.js` + `telemetry_exams.js` + `telemetry_reviewer.js`;
   3. `workbench.js` (Recall Lab — dry-run System 1 и KV-кэш);
@@ -158,7 +175,7 @@ flowchart LR
 ### Подтверждённые факты
 - Все маршруты `/api/*` и все 8 роутеров `/api/v2/*` используют единую зависимость `require_auth`, которая для мутирующих cookie-запросов вызывает fail-closed `verify_same_origin` (`web_panel.py:245-265`, `panel/deps.py:21-42`); дополнительно `verify_same_origin` вызывается в `/api/login` и `/api/logout`.
 - Авторизация по cookie использует случайные отзываемые `sid` в памяти процесса; при рестарте сервиса `_active_sessions` очищается, и браузер запрашивает повторный ввод токена.
-- Вынос `static/panel/base.css` (`1 682` строки) уменьшил `web_ui.html` с `4 316` до `2 990` строк без нарушения zero-bundler архитектуры; в карточке чата сохраняется `.ax-switch` переключатель `cdrm_${cid}` (`web_ui.html#L2283`, `saveChat()` `#L2544-L2615`).
+- `web_ui.html` (`3 284` строк) и вынесенный `static/panel/base.css?v=120` (`1 930` строк) сохраняют zero-bundler архитектуру, дополненную в `v12.0` виджетом `#providersHealthCard` и фильтрацией `cliproxy_management_password` из `/api/status` и `/api/settings` (`web_panel.py#L349`, `#L528`).
 
 ### Рекомендации
 - Продолжать поэтапный вынос оставшихся классических вкладок (тарифы, лор, стикеры, медиа-сейф) из `web_ui.html` в компактные ES-модули `static/panel/views/`, следуя образцу `games.js` и `telemetry.js`.
