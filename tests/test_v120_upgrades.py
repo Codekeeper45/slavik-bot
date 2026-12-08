@@ -668,6 +668,8 @@ async def test_v1201_prompt_master_and_qa_use_low_effort_and_edit_diff_check(tmp
         assert seen_calls[0]["reasoning_effort"] == "low"
         sys_txt = seen_calls[0]["messages"][0]["content"]
         assert "if present" in sys_txt and "Change nothing else" in sys_txt
+        assert "ПОЛНОСТЬЮ СТЕРЕТЬ" in sys_txt
+        assert "всё остальное сохраняется как на исходнике" not in sys_txt
 
         ok, _ = await pipe.visual_qa_check(
             img_b, "image/jpeg", "Remove extra sleeve", "gpt-6.1-terra", True,
@@ -677,6 +679,105 @@ async def test_v1201_prompt_master_and_qa_use_low_effort_and_edit_diff_check(tmp
         assert seen_calls[1]["reasoning_effort"] == "low"
         qa_txt = seen_calls[1]["messages"][0]["content"][0]["text"]
         assert "РЕЗУЛЬТАТ с РЕФЕРЕНС 1" in qa_txt
+        assert "ПОЛНОСТЬЮ СТЕРЕТЬ" in qa_txt
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v1201_edit_mode_does_not_prepend_old_scene_metadata_to_generator(tmp_path):
+    import io
+    from PIL import Image
+    from slavik_bot.art_pipeline import ArtJob, ArtPipeline
+
+    db = Database(tmp_path / "art_edit_meta.db")
+    await db.connect()
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (80, 90, 120)).save(buf, "JPEG")
+    img_b = buf.getvalue()
+
+    gen_prompts: list[str] = []
+
+    class _FakeLLM:
+        async def chat_complete(self, messages, **kw):
+            if kw.get("session_key") == "prompt_master":
+                return {"content": json.dumps({
+                    "idea": "erase floating arm",
+                    "prompt": "COMPLETELY ERASE the floating arm behind her head and restore the sunlit window.",
+                    "checklist": ["У девушки ровно две руки"],
+                })}
+            return {"content": json.dumps({"ok": True, "problems": [], "repair_hint": ""})}
+
+        async def generate_image(self, prompt, **kw):
+            gen_prompts.append(str(prompt))
+            return img_b, "image/png"
+
+    class _FakeMsg:
+        media = object()
+        raw_text = ""
+
+    class _FakeClient:
+        async def get_messages(self, chat_id, ids=None):
+            return _FakeMsg()
+
+        async def get_me(self):
+            return SimpleNamespace(id=1, username="slavik_bot")
+
+    class _FakeSender:
+        async def send_file(self, *a, **kw):
+            return [SimpleNamespace(id=777)]
+
+    try:
+        await db.upsert_chat(-1001, "Test")
+        await db.save_art_generation(
+            chat_id=-1001, msg_id=29341, job_id="old1", kind="photo", model="gpt-image-2.6",
+            edit_mode=False, raw_request="нарисуй девочку с линейкой",
+            scene_prompt="OLD_BROKEN_POSE_FINGER_POINTING_ABOVE_HEAD",
+            ref_notes="", refs=[], participants=[], qa_verdict="OK",
+        )
+        settings = SimpleNamespace(
+            default_aux_model="gpt-6.1-terra",
+            default_image_model="gpt-image-2.6",
+            db_path=tmp_path / "art_edit_meta.db",
+            bot_name="Славик",
+            max_stored_msgs_per_chat=500,
+        )
+        pipe = ArtPipeline(db=db, llm=_FakeLLM(), sender=_FakeSender(), quotas=None, settings=settings)
+
+        import slavik_bot.art_pipeline as ap_mod
+        orig_dl = ap_mod.download_best_visual
+
+        async def _fake_dl(_client, _msg, max_bytes=16_000_000):
+            return img_b, "image/jpeg"
+
+        ap_mod.download_best_visual = _fake_dl
+        try:
+            job = ArtJob(
+                job_id="edit_test_1", chat_id=-1001, user_id=42, user_name="Owner",
+                raw_request="убери лишнюю руку на #29341", reply_to_msg_id=29341,
+            )
+            await pipe._run_job(
+                job=job,
+                client=_FakeClient(),
+                chat={"chat_id": -1001, "allow_nsfw": 1},
+                reply_to_msg_id=29341,
+                direct_prompt="",
+                participant_names=[],
+                include_sender_avatar=False,
+                ref_msg_ids=[29341],
+                ref_media_ids=[],
+                extra_ref_paths=[],
+                use_prompt_master=True,
+                as_sticker=False,
+                edit_mode=True,
+            )
+        finally:
+            ap_mod.download_best_visual = orig_dl
+
+        assert len(gen_prompts) == 1
+        assert "OLD_BROKEN_POSE_FINGER_POINTING_ABOVE_HEAD" not in gen_prompts[0]
+        assert "ORIGINAL GENERATION METADATA" not in gen_prompts[0]
+        assert "COMPLETELY ERASE the floating arm" in gen_prompts[0]
     finally:
         await db.close()
 
