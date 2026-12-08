@@ -634,8 +634,9 @@ async def _locate(word: str, cd: dict[str, Any], locators: Any,
                 return (s0, e0), a, wav
             continue
         # «я», «в»: 2x40 ms ate half the word (08.12): trims scale with the edge word's length.
-        # Quiet voiceless fricative/sibilant onsets («сказки» -> «каски», #4744): don't trim 40 ms into the start.
-        eff_trim_s = (0.01 if trim_s > 0.02 else trim_s) if (t and t[0] in "сшщфхцч") else trim_s
+        # Quiet voiceless fricative/sibilant/plosive onsets («сказки» -> «каски» #4744, «паштет» -> «омлет» #4794):
+        # never trim 40 ms into a quiet consonant burst!
+        eff_trim_s = (0.01 if trim_s > 0.02 else trim_s) if (t and t[0] in "пктсшщфхцч") else trim_s
         k_s = min(1.0, 0.15 * (float(w0["end"]) - w_s) / max(1e-3, eff_trim_s, trim_e))
         k_e = min(1.0, 0.15 * (w_e - float(w1["start"])) / max(1e-3, trim_s, trim_e))
         later = [float(x["start"]) for x in words if float(x.get("start") or 0) > float(w1["start"]) + 0.02]
@@ -697,7 +698,7 @@ async def _locator_hear(wav: bytes, locate: Any) -> str:
     if not wav or locate is None:
         return ""
     locs = [(locate, 0.0, 0.0)] if callable(locate) else ([locate] if isinstance(locate, tuple) else list(locate or ()))
-    for fn, _, _ in locs[:1]:
+    for fn, _, _ in locs:
         try:
             words = await fn(wav)
             txt = " ".join(str(w.get("word") or "").strip() for w in (words or []) if str(w.get("word") or "").strip())
@@ -774,7 +775,7 @@ async def _second_opinion_rescue(word: str, cand: dict[str, Any], sem: asyncio.S
     «паштет» clip in the archive, #4794), ask the independent word-timestamp locator STT on the exact cut."""
     if locate is None or len(_TOKEN_RE.findall(_norm(word))) != 1 or not cand.get("_located"):
         return cand
-    st, en = float(cand["cut"][0]), float(cand["cut"][1])
+    st, en = max(0.0, float(cand["cut"][0]) - 0.02), float(cand["cut"][1]) + 0.02
     async with sem:
         try:
             wav = await cut_audio_wav(cand["video_id"], st, en)
@@ -785,7 +786,7 @@ async def _second_opinion_rescue(word: str, cand: dict[str, Any], sem: asyncio.S
         return cand
     alt_v = heard_verdict(word, alt_heard)
     if alt_v not in ("miss", "silent"):
-        return {**cand, "heard": alt_heard, "check": alt_v}
+        return {**cand, "cut": [round(st, 3), round(en, 3)], "heard": alt_heard, "check": alt_v}
     return cand
 
 

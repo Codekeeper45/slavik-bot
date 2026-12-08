@@ -433,18 +433,29 @@ def test_hear_candidate_second_opinion_rescues_located_rare_word(monkeypatch):
 
     locator_calls: list[int] = []
 
+    async def rate_limited_fish(_wav_bytes: bytes):
+        raise RuntimeError("HTTP 429 Too Many Requests")
+
     async def fake_scribe(wav_bytes: bytes):
         locator_calls.append(len(wav_bytes))
         return [{"word": "Паштет", "start": 1.0, "end": 1.46}]
 
     async def flaky_gemini(_wav_bytes: bytes) -> str:
-        return "пожрет"
+        return "омлет"
 
     cd = {"video_id": "KVxLUhXhLIw", "start_sec": 12323.2, "end_sec": 12323.66, "aligned": False}
-    res = asyncio.run(ac.pick_clip("паштет", [cd], flaky_gemini, asyncio.Semaphore(2), [(fake_scribe, 0.02, 0.02)]))
+    res = asyncio.run(
+        ac.pick_clip(
+            "паштет",
+            [cd],
+            flaky_gemini,
+            asyncio.Semaphore(2),
+            [(rate_limited_fish, 0.04, 0.04), (fake_scribe, 0.02, 0.02)],
+        )
+    )
     assert res["check"] == "exact"
     assert res["heard"] == "Паштет"
-    assert len(locator_calls) == 2  # 1 locate + 1 second-opinion rescue on the cut
+    assert len(locator_calls) == 2  # 1 locate + 1 second-opinion rescue via fallback locator after 429
 
 
 def test_prepare_word_clips_never_starves_rare_word_on_poisoned_miss_cache(tmp_path, monkeypatch):
