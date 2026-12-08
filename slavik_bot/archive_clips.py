@@ -129,6 +129,7 @@ def _pick_name_near_form(raw_word: str, near_forms: list[str]) -> str:
     return ""
 _streams: dict[str, tuple[float, dict[str, Any]]] = {}
 _resolve_locks: dict[str, asyncio.Lock] = {}
+_resolve_sems: dict[int, asyncio.Semaphore] = {}
 _CACHE_IO_LOCK = threading.Lock()
 
 
@@ -296,14 +297,24 @@ async def resolve_streams(video_id: str) -> dict[str, Any]:
                     "audio": {"url": a["url"], "http_headers": a.get("http_headers") or {}}}
 
         last: Exception | None = None
-        # (android/ios give only progressive itag 18, which is rejected above: no point asking them)
-        for clients in (None, None, ["web"]):
-            try:
-                got = await asyncio.wait_for(asyncio.to_thread(_sync, clients), timeout=20.0)
-                _streams[video_id] = (time.monotonic() + STREAM_TTL, got)
-                return got
-            except Exception as e:  # noqa: BLE001 - next client profile
-                last = e
+        # Bound concurrent yt-dlp + deno JS-challenge solves per loop (4-core ARM64 Kubik thrashes and hits
+        # timeout=20s when 10+ resolve_streams run at once, falling into broken 'web' profile).
+        lid = id(asyncio.get_running_loop())
+        rsem = _resolve_sems.get(lid)
+        if rsem is None:
+            rsem = _resolve_sems[lid] = asyncio.Semaphore(2)
+        async with rsem:
+            hit = _streams.get(video_id)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+            # (android/ios give only progressive itag 18; plain 'web' fails with 'Requested format is not available')
+            for clients in (None, None):
+                try:
+                    got = await asyncio.wait_for(asyncio.to_thread(_sync, clients), timeout=35.0)
+                    _streams[video_id] = (time.monotonic() + STREAM_TTL, got)
+                    return got
+                except Exception as e:  # noqa: BLE001 - retry once
+                    last = e
         raise RuntimeError(f"YouTube {video_id}: {type(last).__name__}: {str(last)[:160]}")
 
 
@@ -896,6 +907,7 @@ async def prepare_word_clips(
                     if hit_cyr:
                         disp = hit_cyr.capitalize() if tk["word"][:1].isupper() else hit_cyr
                         resolved_forms[tk["word"]] = disp
+                        tk["orig_word"] = tk["word"]
                         tk["norm"] = hit_cyr
                         tk["word"] = disp
                         line_changed = True
@@ -1071,7 +1083,7 @@ async def prepare_word_clips(
 
     async def _voice(run: list[int]) -> None:
         tk0 = toks[run[0]]
-        phrase = " ".join(toks[i]["word"] for i in run)
+        phrase = " ".join(toks[i].get("orig_word") or toks[i]["word"] for i in run)
         if not (tts_fill and tts):       # no deadline here: a voiced word beats a hole (always a result, 07.12)
             return
         try:
