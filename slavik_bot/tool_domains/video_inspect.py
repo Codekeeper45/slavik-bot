@@ -1,4 +1,4 @@
-"""Native multimodal video inspection mixin (stealth/tinsel-alpha + parallel audio STT)."""
+"""Native multimodal video inspection mixin (Meta Muse Ember 1.1 fused video+audio + parallel audio STT)."""
 from __future__ import annotations
 
 import asyncio
@@ -88,8 +88,8 @@ class VideoInspectMixin:
             return f"Не удалось прочитать байты видео ({source_label})."
 
         vid_mdl = (
-            await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "openrouter/stealth/tinsel-alpha"))
-            if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "openrouter/stealth/tinsel-alpha")
+            await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free"))
+            if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free")
         )
         vis_mdl = self.ctx.chat.get("vision_model_override") or (
             await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)

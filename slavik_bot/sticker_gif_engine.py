@@ -359,8 +359,9 @@ async def _describe_sheet_batch(
     *,
     kind: str,
     model: str,
+    fallback_models: Optional[list[str]] = None,
 ) -> dict[str, dict[str, str]]:
-    """Run 1 Vision call over a numbered 1..N contact sheet and return {index_str: {desc, tags}}."""
+    """Run 1 Vision+OCR call over a numbered 1..N contact sheet and return {index_str: {desc, tags, ocr}}."""
     if not sheet_jpg or not items_meta or llm is None:
         return {}
     n = len(items_meta)
@@ -373,12 +374,16 @@ async def _describe_sheet_batch(
         f"На картинке контакт-лист из {n} {noun} с жёлтыми номерами [1]..[{n}] в левом верхнем углу.\n"
         f"Подсказки (эмодзи/пак/OCR):\n{hints}\n\n"
         "Верни ТОЛЬКО валидный JSON-объект без markdown-блоков, где ключи — строки \"1\"..\"N\", а значения:\n"
-        "{\"desc\": \"кратко по-русски (6-14 слов): кто/что изображено, эмоция/выражение, точный текст на картинке (если есть), для какой реакции в чате подходит\", "
+        "{\"desc\": \"кратко по-русски (6-14 слов): кто/что изображено, эмоция/выражение, для какой реакции в чате подходит\", "
+        "\"ocr\": \"точный видимый текст на картинке (или пустая строка если текста нет)\", "
         "\"tags\": \"5-8 русских ключевых слов/эмоций через пробел\"}\n"
         "Опиши каждый номер честно и конкретно (не копируй название пака вместо описания!)."
     )
     try:
-        txt = await llm.vision_describe(sheet_jpg, mime_type="image/jpeg", prompt=prompt, model=model)
+        kw_vis: dict[str, Any] = {"mime_type": "image/jpeg", "prompt": prompt, "model": model}
+        if fallback_models:
+            kw_vis["fallback_models"] = fallback_models
+        txt = await llm.vision_describe(sheet_jpg, **kw_vis)
     except Exception as e:
         log.warning("Sticker/GIF batch Vision failed (%s, n=%d): %s", kind, n, e)
         return {}
@@ -389,10 +394,11 @@ async def _describe_sheet_batch(
         if isinstance(val, dict):
             d = re.sub(r"\s+", " ", str(val.get("desc") or val.get("description") or "")).strip()[:200]
             t = re.sub(r"\s+", " ", str(val.get("tags") or val.get("mood_tags") or "")).strip()[:160]
+            o = re.sub(r"\s+", " ", str(val.get("ocr") or "")).strip()[:140]
             if d:
-                out[str(i)] = {"desc": d, "tags": t}
+                out[str(i)] = {"desc": d, "tags": t, "ocr": o}
         elif isinstance(val, str) and len(val.strip()) >= 5:
-            out[str(i)] = {"desc": re.sub(r"\s+", " ", val).strip()[:200], "tags": ""}
+            out[str(i)] = {"desc": re.sub(r"\s+", " ", val).strip()[:200], "tags": "", "ocr": ""}
     return out
 
 
@@ -617,11 +623,15 @@ async def sync_all_account_stickers_and_gifs(
     described_gifs = 0
 
     # 4. Batch 4x4 Vision + OCR describing for all blind stickers & GIFs
+    # Prefer Meta Muse Ember 1.1 (:free -> paid $0.10/$0.50 fallback) for ultra-crisp Russian OCR + Vision!
     if describe_with_vision and llm is not None:
-        vis_mdl = (
+        base_vis_mdl = (
             await db.get_setting("vision_model", "")
             or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
         )
+        use_ember = bool(getattr(settings, "openrouter_api_key", ""))
+        vis_mdl = "openrouter/meta/muse-ember-1.1:free" if use_ember else base_vis_mdl
+        vis_fb = ["openrouter/meta/muse-ember", base_vis_mdl] if use_ember else None
         all_st_rows = await db.list_stickers(approved_only=True)
         blind_st = [r for r in all_st_rows if is_blind_sticker_desc(r) and int(r["doc_id"]) in doc_objects]
         batches_budget = int(max_vision_batches) if int(max_vision_batches) > 0 else 10_000
@@ -660,14 +670,15 @@ async def sync_all_account_stickers_and_gifs(
                 continue
             sheet = await asyncio.to_thread(build_labeled_contact_sheet, imgs, cols=4, tile_size=192)
             batches_used += 1
-            res_map = await _describe_sheet_batch(llm, sheet, metas, kind="sticker", model=vis_mdl)
+            res_map = await _describe_sheet_batch(llm, sheet, metas, kind="sticker", model=vis_mdl, fallback_models=vis_fb)
             for idx_1, meta in enumerate(metas, 1):
                 got = res_map.get(str(idx_1))
                 if not got or not got.get("desc"):
                     continue
                 row = meta["row"]
                 did_i = int(row["doc_id"])
-                ocr_s = meta["ocr"]
+                # Prefer Vision OCR over noisy Tesseract when Vision read stylized meme text cleanly!
+                ocr_s = got.get("ocr") or meta["ocr"]
                 merged_tags = " ".join(dict.fromkeys((
                     f"{row.get('alt_emoji') or ''} {got.get('tags') or ''} {row.get('mood_tags') or ''}"
                 ).split()))[:200]
@@ -707,7 +718,7 @@ async def sync_all_account_stickers_and_gifs(
                 continue
             sheet_g = await asyncio.to_thread(build_labeled_contact_sheet, imgs_g, cols=4, tile_size=192)
             batches_used += 1
-            res_g = await _describe_sheet_batch(llm, sheet_g, metas_g, kind="gif", model=vis_mdl)
+            res_g = await _describe_sheet_batch(llm, sheet_g, metas_g, kind="gif", model=vis_mdl, fallback_models=vis_fb)
             for idx_1, meta in enumerate(metas_g, 1):
                 got = res_g.get(str(idx_1))
                 if not got or not got.get("desc"):

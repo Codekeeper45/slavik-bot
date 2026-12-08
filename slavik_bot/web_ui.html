@@ -2911,10 +2911,14 @@ async function saveSub() {
 }
 
 async function syncStickersVision() {
-  toast('Индексирую все стикерпаки и GIF через Vision + векторный поиск...');
+  toast('Запускаю фоновую индексацию всех паков и GIF (Muse Ember Vision + OCR + векторы)...');
   return runAction(async () => {
     const r = await api('/api/stickers/sync-vision', { method: 'POST' });
-    toast(`Паков: ${r.packs || 0} · Стикеров: ${r.stickers || 0} (Vision +${r.described_stickers || 0}) · GIF: ${r.gifs || 0} (Vision +${r.described_gifs || 0})`, 'success');
+    if (r.started) {
+      toast('Фоновая индексация запущена — обновляй вкладку через 1-2 минуты', 'success');
+    } else {
+      toast(`Паков: ${r.packs || 0} · Стикеров: ${r.stickers || 0} (Vision +${r.described_stickers || 0}) · GIF: ${r.gifs || 0}`, 'success');
+    }
     loadAll();
   }, 'Ошибка индексации стикеров и GIF');
 }
