@@ -1572,14 +1572,19 @@ class SlavikUserbot:
                     if not verdict_g.get("safe"):
                         return
                 gdesc = (existing_desc or "").strip()
+                allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
                 if not gdesc or len(gdesc) < 12:
                     vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    use_muse_g = (not allow_nsfw_g) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
                     try:
                         gdesc = (
                             await self.llm.vision_describe(
                                 raw, mime_type=mime or "image/jpeg",
                                 prompt="Кратко (8-14 слов на русском) опиши эту GIF-анимацию: кто/что, эмоция, текст на картинке и для какой реакции в чате подходит.",
-                                model=vis_mdl, allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                                model=("openrouter/meta/muse-ember-1.1:free" if use_muse_g else vis_mdl),
+                                fallback_models=(["openrouter/meta/muse-ember", vis_mdl] if use_muse_g else None),
+                                allow_nsfw=allow_nsfw_g,
+                                reasoning_effort=("minimal" if use_muse_g else "none"),
                             ) or ""
                         ).strip()
                     except Exception:
@@ -1666,6 +1671,7 @@ class SlavikUserbot:
             allow_nsfw = bool(chat.get("allow_nsfw", 0))
             if not desc or len(desc) < 12:
                 vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                use_muse_ag = (not allow_nsfw) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
                 v_prompt = (
                     "Кратко (1-2 предложения на русском) опиши стиль, персонажа, эмоции и текст этого стикера для базы референсов чата."
                     if is_sticker else
@@ -1674,7 +1680,13 @@ class SlavikUserbot:
                 try:
                     desc = (
                         await self.llm.vision_describe(
-                            comp_bytes, mime_type=comp_mime, prompt=v_prompt, model=vis_mdl, allow_nsfw=allow_nsfw
+                            comp_bytes,
+                            mime_type=comp_mime,
+                            prompt=v_prompt,
+                            model=("openrouter/meta/muse-ember-1.1:free" if use_muse_ag else vis_mdl),
+                            fallback_models=(["openrouter/meta/muse-ember", vis_mdl] if use_muse_ag else None),
+                            allow_nsfw=allow_nsfw,
+                            reasoning_effort=("minimal" if use_muse_ag else "none"),
                         ) or ""
                     ).strip()
                 except Exception:
@@ -1726,9 +1738,10 @@ class SlavikUserbot:
                     "author": f"галерея #{vid} [{media_label} от {sender_name}]",
                     "text": f"{title} {tags_str} {desc} {caption}".strip(),
                 }])
-                # Ref Engine 2.0: separate caption_text, local Tesseract ocr_text (pixels!) & visual_desc
+                # Ref Engine 2.0: separate caption_text, local Tesseract + VLM OCR (pixels!) & visual_desc
+                ref_ocr_text = ""
                 try:
-                    await self.ref_engine.index_media_record(
+                    ref_res = await self.ref_engine.index_media_record(
                         chat_id=chat_id,
                         source_kind="vault",
                         source_ref=str(vid),
@@ -1736,7 +1749,10 @@ class SlavikUserbot:
                         file_path=str(fp),
                         caption_text=str(caption or ""),
                         visual_desc=str(desc or ""),
+                        img_bytes=comp_bytes,
+                        allow_nsfw=allow_nsfw,
                     )
+                    ref_ocr_text = str((ref_res or {}).get("ocr_text") or "").strip()
                 except Exception as ocr_e:
                     log.debug("RefEngine OCR index skipped: %s", ocr_e)
                 # Also save native Telegram sticker doc_id (chat-scoped) so Slavik can reuse chat's favorite stickers natively!
@@ -1745,12 +1761,13 @@ class SlavikUserbot:
                         from .sticker_gif_engine import ocr_sticker_pil
                         from .tool_domains.batch_helpers import enrich_sticker_mood_tags
 
-                        st_ocr = ""
-                        try:
-                            with Image.open(io.BytesIO(comp_bytes)) as _im_st:
-                                st_ocr = await asyncio.to_thread(ocr_sticker_pil, _im_st.copy())
-                        except Exception:
-                            st_ocr = ""
+                        st_ocr = ref_ocr_text
+                        if not st_ocr:
+                            try:
+                                with Image.open(io.BytesIO(comp_bytes)) as _im_st:
+                                    st_ocr = await asyncio.to_thread(ocr_sticker_pil, _im_st.copy())
+                            except Exception:
+                                st_ocr = ""
                         sdid = int(msg_doc.id)
                         st_tags = enrich_sticker_mood_tags(st_emoji, f"{pack_short} {caption}".strip())
                         await self.db.upsert_sticker(

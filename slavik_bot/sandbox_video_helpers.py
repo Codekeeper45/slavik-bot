@@ -128,6 +128,16 @@ class SandboxVideoHelpersMixin:
             )
         )
 
+    def ocr_vlm(self, target: Any, hint: str = "") -> str:
+        """Multimodal VLM OCR via Meta Muse Ember (reads stylized Russian/Latin text, memes, stickers,
+        tiny nameplates & screenshots where local Tesseract struggles). `target`: /workspace path or #msg_id."""
+        return str(self._rpc_invoke("ocr_vlm", target=target, hint=str(hint or "")))
+
+    def inspect_pdf(self, target: Any, question: str = "") -> str:
+        """Native PDF / document inspection via Meta Muse Ember (reads scanned PDFs, tables, charts & diagrams
+        without losing layout). `target`: /workspace/*.pdf path or chat #msg_id with a PDF attachment."""
+        return str(self._rpc_invoke("inspect_pdf", target=target, question=str(question or "")))
+
     def generate_art_to_file(
         self,
         prompt: str,

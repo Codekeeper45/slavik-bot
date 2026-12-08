@@ -434,6 +434,7 @@ class RefEngine:
         ocr_text: Optional[str] = None,
         visual_desc: str = "",
         img_bytes: Optional[bytes] = None,
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
         """Store & FTS-index caption_text, ocr_text (pixels!), and visual_desc as 3 strictly separate fields."""
         await self._ensure_schema()
@@ -445,6 +446,32 @@ class RefEngine:
                 except Exception:
                     raw = None
             ocr_text = await extract_ocr_text_local(raw) if raw else ""
+            # Multimodal VLM OCR fallback (Meta Muse Ember) when Tesseract misses stylized Russian meme/sticker text
+            llm_ref = getattr(self, "llm", None)
+            if (
+                raw
+                and (not allow_nsfw)
+                and len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]", ocr_text or "")) < 4
+                and llm_ref is not None
+                and hasattr(llm_ref, "ocr_image")
+                and getattr(getattr(llm_ref, "settings", None), "openrouter_api_key", "")
+            ):
+                mk_l = str(media_kind or "").strip().lower()
+                vd_l = str(visual_desc or "").lower()
+                has_text_cue = (
+                    mk_l in ("стикер", "sticker")
+                    or bool(re.search(r"надпис|текст|подпис|мем|афиш|таблич|скрин|обложк|цитат|букв|слово|«|\"", vd_l))
+                )
+                if has_text_cue:
+                    try:
+                        vlm_ocr = await asyncio.wait_for(
+                            llm_ref.ocr_image(raw, allow_nsfw=False),
+                            timeout=16.0,
+                        )
+                        if vlm_ocr and len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]", vlm_ocr)) >= 2:
+                            ocr_text = vlm_ocr
+                    except Exception:
+                        pass
         now = time.time()
         cid = int(chat_id)
         sk = str(source_kind)[:24]
