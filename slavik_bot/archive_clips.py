@@ -275,6 +275,7 @@ LOCATE_BEFORE = 1.0      # s of audio before the caption start sent to the word-
 LOCATE_LEN = 2.4
 TAIL_EXTEND = True     # energy-based end extension after the STT end (08.12)
 PHRASES = True         # runs of words said together are cut as one clip (08.12)
+SPLICE = True          # a missing word built from two of the speaker's words before TTS (08.12)
 
 
 # A locator: (word-timestamp STT call, trim into its start, trim into its end). Measured 08.12 on 30 words by ear
@@ -538,7 +539,15 @@ def make_hooks(llm: Any, fish: Any = None) -> dict[str, Any]:
     from .fish_voice import resolve_fish_character_voice
 
     async def stt(wav: bytes) -> str:
-        return await llm.hear_clip(wav, CHECK_PROMPT)
+        heard = await llm.hear_clip(wav, CHECK_PROMPT)
+        if heard.strip():
+            return heard
+        # the direct Gemini keys answer 429 for the rest of the minute/day (08.12): the ear check then fell to
+        # «silent» and kept unchecked clips. A second, independent STT hears the clip instead.
+        try:
+            return " ".join(str(w.get("word") or "") for w in await llm.word_times(wav))
+        except Exception:  # noqa: BLE001
+            return ""
 
     async def tts(text: str, speaker: str) -> bytes:
         vid = resolve_fish_character_voice(speaker)
@@ -551,7 +560,12 @@ def make_hooks(llm: Any, fish: Any = None) -> dict[str, Any]:
         return lambda w: llm.word_times(w, model=model)
 
     locate = [(_loc(m), trim, trim) for m, trim in WORD_TIME_LOCATORS]
-    return {"stt": stt, "tts": tts, "locate": locate}
+
+    async def confirm(wav: bytes) -> str:
+        # a second, different STT for spliced words: one model's «yes» is not enough for a made-up join
+        return " ".join(str(w.get("word") or "") for w in await llm.word_times(wav))
+
+    return {"stt": stt, "tts": tts, "locate": locate, "confirm": confirm}
 
 
 PICKS_MAX = 20000
@@ -594,6 +608,7 @@ async def prepare_word_clips(
     locate: Any = None,
     tts_fill: bool = True,
     deadline_s: float = 150.0,
+    confirm: Optional[Callable[[bytes], Awaitable[str]]] = None,
 ) -> dict[str, Any]:
     """lines: [{"speaker": "Мистраль", "text": "Хризоблеск крутая?"}, ...] -> ordered clips in /workspace.
 
@@ -809,6 +824,31 @@ async def prepare_word_clips(
             toks[i]["merged_into"] = run[0]
         tts_used.append(phrase)
 
+    # a word the character never said: first built from two words they did say (their real voice), then TTS
+    spliced: list[str] = []
+
+    async def _splice(i: int) -> None:
+        from .tool_domains.archive_find import speaker_counts
+        from .word_splice import splice_word
+        tk = toks[i]
+        try:
+            own = await asyncio.to_thread(speaker_counts, arch, tk["speaker"])
+            got = await splice_word(arch, tk["word"], tk["speaker"], own,
+                                    pick=lambda w, c: pick_clip(w, c, stt, hear_sem, locate),
+                                    stt=stt, confirm=confirm, cache=cache)  # type: ignore[arg-type]
+        except Exception as e:  # noqa: BLE001 - a splice is a bonus: TTS still covers the word
+            log.info("splice %s: %s", tk["word"], e)
+            got = None
+        if got:
+            hp = got["head"]
+            tk["pick"] = {**hp, "check": "exact", "heard": got["heard"], "spliced": True,
+                          "spliced_from": [hp["word"], got["tail"]["word"]]}
+            tk["file"] = write(f"aw_{i:02d}_spl_{uuid.uuid4().hex[:4]}.mp4", Path(got["path"]).read_bytes())
+            spliced.append(tk["word"])
+
+    if SPLICE and stt is not None and locate is not None:
+        await asyncio.gather(*(_splice(i) for i, tk in enumerate(toks)
+                               if not tk.get("pick") and tk.get("merged_into") is None and len(tk["norm"]) >= 4))
     # words with no usable occurrence are known now: voice them while the chosen ones are being cut
     await asyncio.gather(*(_voice(r) for r in _runs(lambda tk: not tk.get("pick"))), *list(cuts))
     # a cut that failed after the pick leaves a hole: voice those too
@@ -838,6 +878,7 @@ async def prepare_word_clips(
             "speaker": tk["speaker"], "kind": "archive", "words_in_clip": len(tk.get("run_word", "x").split()),
             "video_id": p["video_id"], "video": p.get("video", ""), "at": p.get("at", ""), "link": p.get("link", ""),
             "heard": p.get("heard", ""), "check": p.get("check", ""), "cut": p.get("cut"),
+            **({"spliced_from": p["spliced_from"]} if p.get("spliced") else {}),
             "source_label": f"{str(p.get('video') or '')[:26]} · {p.get('at', '')}",
         })
     checks: dict[str, int] = {}
@@ -850,6 +891,7 @@ async def prepare_word_clips(
         "words_total": len(toks),
         "from_archive": sum(int(c.get("words_in_clip") or 1) for c in clips if c["kind"] == "archive"),
         "phrase_clips": [c["word"] for c in clips if int(c.get("words_in_clip") or 1) > 1],
+        "spliced_words": spliced,
         "voiced_by_tts": tts_used,
         "not_made": missing,
         "ear_check": checks,

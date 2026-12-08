@@ -1,0 +1,198 @@
+"""A word a character never said, built from two words they did say (v11.9, Owner 08.12).
+
+«мужчина» by Зая: the archive has only «мужчины». Keep «мужчин» of «мужчины» up to the middle of its «н» and add
+«на» of her «она» from the middle of ITS «н»: a join inside a sustained sound (vowel, н, м, л, р, с…) is what
+concatenative speech has always done, and it is not heard. The cut points are searched on a small grid around the
+letter-proportional guess and every variant is heard by the STT; a variant counts only when the STT hears exactly
+the target word, and a second, different STT confirms it. Prototype 08.12: «мужчина» heard exactly at 8 of 9 cut
+points, «завоевал» (Гемма: «завоевать» + «узнал») at the centre.
+
+Real voice beats a TTS voice: this runs before the TTS fallback, only for words of 4+ letters.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import uuid
+import wave
+from collections import Counter
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+import numpy as np
+
+log = logging.getLogger("slavik.word_splice")
+
+# a join inside these is not heard; inside a stop (п, т, к, б, д, г) or ц/ч it clicks
+CONTINUANT = set("аеиоуыэюяйлмнрсшщжзфвх")
+GRID = (-0.04, 0.0, 0.04)
+MIN_LEN = 4
+HEADS = 3
+TAILS = 4
+
+
+def _norm(s: str) -> str:
+    return (s or "").lower().replace("ё", "е")
+
+
+def plans(target: str, own: Counter) -> list[tuple[str, int, str, list[str]]]:
+    """(head word, letters kept from it, suffix incl. the join letter, tail donor words), best first."""
+    t = _norm(target)
+    n = len(t)
+    if n < MIN_LEN:
+        return []
+    min_p = max(2, -(-n * 55 // 100))
+    heads = []
+    for w in own:
+        cp = len(os.path.commonprefix([w, t]))
+        if cp >= min_p and w != t:
+            heads.append((cp, own[w], w))
+    heads.sort(key=lambda x: (-x[0], -x[1]))
+    out: list[tuple[str, int, str, list[str]]] = []
+    for cp, _cnt, head in heads[:HEADS * 3]:
+        for p in range(min(cp, n - 1), min_p - 1, -1):
+            if t[p - 1] not in CONTINUANT:
+                continue
+            suffix = t[p - 1:]
+            tails = sorted((w for w in own if w.endswith(suffix) and w != head and w != t),
+                           key=lambda w: (len(w) - len(suffix) > 6, -own[w], len(w)))
+            if tails:
+                out.append((head, p, suffix, tails[:TAILS]))
+                break
+        if len(out) >= HEADS:
+            break
+    return out
+
+
+def _pcm(w: bytes) -> np.ndarray:
+    with wave.open(io.BytesIO(w), "rb") as f:
+        return np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.float32)
+
+
+def _wav(x: np.ndarray, pad: float = 0.05) -> bytes:
+    z = np.zeros(int(16000 * pad), dtype=np.float32)
+    b = io.BytesIO()
+    with wave.open(b, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(16000)
+        f.writeframes(np.clip(np.concatenate([z, x, z]), -32768, 32767).astype("<i2").tobytes())
+    return b.getvalue()
+
+
+def _join(a: np.ndarray, b: np.ndarray, n: int = 128) -> np.ndarray:
+    n = min(n, len(a), len(b))
+    if n <= 0:
+        return np.concatenate([a, b])
+    r = np.linspace(1.0, 0.0, n, dtype=np.float32)
+    return np.concatenate([a[:-n], a[-n:] * r + b[:n] * (1.0 - r), b[n:]])
+
+
+async def splice_word(
+    arch: Any,
+    word: str,
+    speaker: str,
+    own: Counter,
+    *,
+    pick: Callable[[str, list[dict[str, Any]]], Awaitable[Optional[dict[str, Any]]]],
+    stt: Callable[[bytes], Awaitable[str]],
+    confirm: Optional[Callable[[bytes], Awaitable[str]]],
+    cache: Path,
+) -> Optional[dict[str, Any]]:
+    """An mp4 of `word` in `speaker`'s voice spliced from two of their words, or None."""
+    from . import archive_clips as ac
+
+    t = _norm(word)
+    for head, p, suffix, tails in plans(t, own):
+        hw = (await asyncio.to_thread(arch.words, head, speaker=speaker, limit=3)).get("words", {}).get(head) or []
+        hp = await pick(head, hw) if hw else None
+        if not hp or hp["check"] not in ("exact", "tail", "head"):
+            continue
+        hst, hen = hp["cut"]
+        h_audio = _pcm(await ac.cut_audio_wav(hp["video_id"], hst, hen, pad=False))
+        for tail in tails:
+            tw = (await asyncio.to_thread(arch.words, tail, speaker=speaker, limit=3)).get("words", {}).get(tail) or []
+            tp = await pick(tail, tw) if tw else None
+            if not tp or tp["check"] not in ("exact", "tail", "head"):
+                continue
+            tst, ten = tp["cut"]
+            t_audio = _pcm(await ac.cut_audio_wav(tp["video_id"], tst, ten, pad=False))
+            hd, td = len(h_audio) / 16000, len(t_audio) / 16000
+            if hd < 0.1 or td < 0.06:
+                continue
+            h_pos = (p - 0.5) / len(head) * hd                     # middle of the join letter in the head word
+            t_pos = (len(tail) - len(suffix) + 0.5) / len(tail) * td
+
+            async def trial(dh: float, dt: float) -> Optional[tuple[float, float, str, str]]:
+                ch, ct = h_pos + dh, t_pos + dt
+                if not (0.05 < ch < hd - 0.01 and 0.0 < ct < td - 0.03):
+                    return None
+                heard = await stt(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):])))
+                return ch, ct, heard, ac.heard_verdict(t, heard)
+
+            grid = sorted(((dh, dt) for dh in GRID for dt in GRID), key=lambda g: abs(g[0]) + abs(g[1]))
+            res = [r for r in await asyncio.gather(*(trial(*g) for g in grid)) if r]
+            exact = [r for r in res if r[3] == "exact"]
+            log.info("splice %s/%s: %s+%s %d/%d exact", speaker, t, head, tail, len(exact), len(res))
+            for ch, ct, heard, _v in exact[:3]:
+                if confirm is not None:
+                    try:
+                        second = await confirm(_wav(_join(h_audio[: int(ch * 16000)], t_audio[int(ct * 16000):]), 0.3))
+                    except Exception:  # noqa: BLE001
+                        second = ""
+                    if second and ac.heard_verdict(t, second) != "exact":
+                        continue
+                    if not second and len(exact) < 3:
+                        continue
+                elif len(exact) < 3:
+                    continue
+                out = await _render(hp, tp, ch, ct, td, cache)
+                if not out:
+                    break
+                final = await stt(_wav(_pcm(await _wav16(out)), 0.05))
+                if ac.heard_verdict(t, final) != "exact":
+                    log.info("splice %s: final clip heard as %r", t, final)
+                    continue
+                return {"path": out, "heard": final, "head": {**hp, "word": head, "keep": t[:p]},
+                        "tail": {**tp, "word": tail, "from": suffix}}
+    return None
+
+
+async def _wav16(mp4: Path) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(mp4), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    return out or b""
+
+
+async def _render(hp: dict[str, Any], tp: dict[str, Any], ch: float, ct: float, td: float,
+                  cache: Path) -> Optional[Path]:
+    """Head video runs on under the whole word; the audio switches to the tail donor at the join (8 ms crossfade)."""
+    from . import archive_clips as ac
+
+    hst = float(hp["cut"][0])
+    tst = float(tp["cut"][0])
+    tail_len = max(0.03, td - ct)
+    dur = ch + tail_len
+    pre = 0.02
+    with_h = cache / f"splh_{hp['video_id']}_{int(hst * 1000)}_{int(dur * 1000)}.mp4"
+    with_t = cache / f"splt_{tp['video_id']}_{int((tst + ct - pre) * 1000)}_{int(tail_len * 1000)}.mp4"
+    if not with_h.is_file() and not await ac.cut_video(hp["video_id"], hst, hst + dur + 0.05, with_h):
+        return None
+    if not with_t.is_file() and not await ac.cut_video(tp["video_id"], tst + ct - pre, tst + ct + tail_len, with_t):
+        return None
+    out = cache / f"spl_{uuid.uuid4().hex[:10]}.mp4"
+    fc = (f"[0:a]atrim=0:{ch + 0.004:.3f},asetpts=PTS-STARTPTS[a0];"
+          f"[1:a]atrim=start={pre - 0.004:.3f},asetpts=PTS-STARTPTS[a1];"
+          "[a0][a1]acrossfade=d=0.008:c1=tri:c2=tri[a];"
+          f"[0:v]trim=0:{dur:.3f},setpts=PTS-STARTPTS[v]")
+    ok = await ac._run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(with_h), "-i", str(with_t),
+                        "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
+                        str(out)], timeout=60)
+    return out if ok and out.is_file() and out.stat().st_size > 1000 else None

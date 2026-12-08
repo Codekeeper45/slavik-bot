@@ -584,3 +584,22 @@ def test_heard_clips_are_remembered_across_mashups(tmp_path, monkeypatch):
     assert n_first >= 2 and len(heard) == n_first                 # nothing heard again
     assert [c["word"] for c in second["clips"]] == [c["word"] for c in first["clips"]]
     assert [c["cut"] for c in second["clips"]] == [c["cut"] for c in first["clips"]]
+
+
+# ---- a word built from two words the speaker did say (08.12: Зая «мужчина» = «мужчины» + «на») ----
+
+def test_splice_plans_join_inside_a_sustained_sound():
+    from collections import Counter
+    from slavik_bot.word_splice import plans
+    own = Counter({"мужчины": 1, "она": 40, "на": 90, "квена": 3, "мама": 2})
+    head, keep, suffix, tails = plans("мужчина", own)[0]
+    assert (head, keep, suffix) == ("мужчины", 6, "на") and tails[0] in ("на", "она")
+    own2 = Counter({"завоевать": 1, "знал": 5, "указал": 2})
+    head, keep, suffix, tails = plans("завоевал", own2)[0]
+    assert (head, keep, suffix) == ("завоевать", 7, "ал") and set(tails) == {"знал", "указал"}
+    # never a join inside a stop consonant: «кот|ик» would join inside «т», so no splice at all
+    assert plans("котик", Counter({"кот": 3, "отик": 1, "мотик": 1})) == []
+    # ... but a longer shared start moves the join back to a sustained sound: «мама|ша» -> join in «а»
+    head, keep, suffix, _ = plans("мамаша", Counter({"мамам": 2, "ваша": 4}))[0]
+    assert suffix == "аша" and keep == 4
+    assert plans("кит", Counter({"кит": 1})) == []          # short words are not spliced
