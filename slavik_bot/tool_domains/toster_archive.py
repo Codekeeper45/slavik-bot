@@ -35,6 +35,10 @@ TOOL_SCHEMA: dict[str, Any] = {
             "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
+            "find: ВСЕ места, где слово/фраза прозвучали (+speaker): ищет и искажённые субтитрами написания "
+            "(формы, опечатки, похожее звучание, склейки), отдаёт полный счёт по персонажам и видео, все формы с числом "
+            "(ложные вычти), строки страницами (offset) и by_meaning — пересказы по смыслу; для «найди все», «сколько раз» "
+            "бери find, не search/sql; "
             "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order), all_words_by_speaker — все говорящие со всеми словами запроса; "
             "videos: список видео; read: стенограмма с секунды t; words: точные таймкоды слов у speaker для нарезки; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
@@ -46,7 +50,9 @@ TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "action": {"type": "string", "enum": ["find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "offset": {"type": "integer", "description": "для find: с какой строки показывать дальше"},
+                "exact_only": {"type": "boolean", "description": "для find: только точные формы, без опечаток"},
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
                     "speaker": {"type": "string"}, "text": {"type": "string"}}},
                     "description": "для mashup: реплики по порядку"},
@@ -1164,6 +1170,23 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             out = await asyncio.to_thread(
                 arch.sql, str(args.get("sql") or args.get("query") or ""),
                 list(raw_params) if isinstance(raw_params, (list, tuple)) else [], _safe_int(args.get("limit"), 50))
+            return {"ok": not bool(out.get("error")), **out}
+        if action == "find":
+            from .archive_find import find as _find
+            fq = str(args.get("query") or "").strip()[:200]
+            fvec: Optional[list[float]] = None
+            if fq and ctx.llm is not None and bool(args.get("meaning", True)):
+                try:
+                    fv = await ctx.llm.embed_texts([fq])
+                    fvec = fv[0] if fv else None
+                except Exception:  # noqa: BLE001 - meaning is a bonus; the word layer is the answer
+                    fvec = None
+            out = await asyncio.to_thread(
+                _find, arch, fq, fvec, speaker=str(args.get("speaker") or "").strip(),
+                video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
+                date_to=str(args.get("date_to") or ""), exact_only=bool(args.get("exact_only", False)),
+                offset=_safe_int(args.get("offset"), 0), show=_safe_int(args.get("limit"), 40),
+                link_fn=_link, clock_fn=_clock, date_fn=_date_h)
             return {"ok": not bool(out.get("error")), **out}
         query = str(args.get("query") or "").strip()[:300]
         qvec: Optional[list[float]] = None
