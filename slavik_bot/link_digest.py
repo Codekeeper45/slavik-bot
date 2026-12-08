@@ -259,6 +259,7 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
             "meta": f"PDF, {n_pages} стр., {len(r.content) // 1024} КБ",
             "text": pdf_txt,
             "has_source_text": bool(pdf_txt.strip()),
+            "raw_bytes": (r.content if (not pdf_txt.strip() and len(r.content) <= 15_000_000) else b""),
         }
 
     # 4. Article HTML (with optional Tavily extract for JS-heavy pages if plain HTML is sparse)
@@ -303,10 +304,29 @@ async def digest_link(
 ) -> str:
     """Fetch YouTube/TikTok/X/Instagram/GitHub/PDF/Article and generate 5 crisp bullet points + verdict.
     For subtitle-less YouTube Shorts / TikTok / Instagram Reels / X videos, falls back to native video
-    understanding (`stealth/tinsel-alpha` + parallel audio STT)."""
+    understanding (`meta/muse-ember-1.1:free` + parallel audio STT); for scanned PDFs without a text layer,
+    falls back to native PDF file analysis via Meta Muse Ember."""
     info = await fetch_link_content(url, tavily_api_key=tavily_api_key)
     body = (info.get("text") or "").strip()
     kind = str(info.get("kind") or "")
+    if kind == "pdf" and (not body or info.get("has_source_text") is False) and info.get("raw_bytes") and hasattr(llm, "describe_file"):
+        try:
+            pdf_prompt = (
+                f"Подробно извлеки содержимое этого PDF-документа ({info.get('title') or 'document.pdf'}): "
+                "ключевые тезисы, текст со сканов, таблицы, графики, точные цифры и выводы."
+                + (f" Особый фокус: {focus.strip()}" if focus.strip() else "")
+            )
+            df = await llm.describe_file(
+                info["raw_bytes"],
+                filename=str(info.get("title") or "document.pdf"),
+                mime_type="application/pdf",
+                prompt=pdf_prompt,
+            )
+            if df.get("ok") and df.get("text"):
+                body = f"Нативный разбор PDF ({df.get('engine')}):\n{df['text']}"
+                info["has_source_text"] = True
+        except Exception as pe:
+            log.debug("link_digest native PDF fallback skipped for %s: %s", url[:80], pe)
     has_video_candidate = (
         kind in ("tiktok", "instagram", "x")
         and ("🎬 Видео" in body or "/reel/" in url or "tiktok.com" in url or not body)

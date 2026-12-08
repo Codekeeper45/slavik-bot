@@ -311,11 +311,13 @@ async def verify_mashup_speakers_async(
             "checked_clips": 0, "skipped_clips": skipped_clips, "total_archive": total_archive,
         }
 
-    vis_mdl = chat.get("vision_model_override") or (
+    base_vis_mdl = chat.get("vision_model_override") or (
         await db.get_setting("vision_model", "") if db else ""
     ) or (
         await db.get_setting("aux_model", settings.default_aux_model) if db else settings.default_aux_model
     )
+    use_muse = (not chat.get("vision_model_override")) and bool(getattr(settings, "openrouter_api_key", ""))
+    vis_mdl = "openrouter/meta/muse-ember-1.1:free" if use_muse else base_vis_mdl
 
     tw, th = 640, 240
     batches = [tiles[i:i + batch_size] for i in range(0, len(tiles), batch_size)]
@@ -346,9 +348,13 @@ async def verify_mashup_speakers_async(
             'Ответь СТРОГО JSON без пояснений: {"seen": {"1": "имя_с_таблички", ...}, "bad": [номера_с_1]}.'
         )
         try:
+            vis_kw: dict[str, Any] = {"prompt": prompt_v, "model": vis_mdl, "mime_type": "image/jpeg"}
+            if use_muse:
+                vis_kw["fallback_models"] = ["openrouter/meta/muse-ember", base_vis_mdl]
+                vis_kw["reasoning_effort"] = "minimal"
             ans = await asyncio.wait_for(
-                llm.vision_describe(buf.getvalue(), prompt=prompt_v, model=vis_mdl, mime_type="image/jpeg"),
-                timeout=22.0,
+                llm.vision_describe(buf.getvalue(), **vis_kw),
+                timeout=26.0,
             )
         except Exception as e:  # noqa: BLE001
             log.debug("verify_mashup_speakers vision batch skipped: %s", type(e).__name__)

@@ -1180,6 +1180,7 @@ class LLMClient:
         fallback_models: Optional[list[str]] = None,
         allow_nsfw: bool = False,
         reasoning_effort: str = "none",
+        session_key: str = "vision",
     ) -> str:
         mdl = model or self.settings.default_aux_model
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -1223,7 +1224,7 @@ class LLMClient:
                     temperature=0.2,
                     reasoning_effort=(reasoning_effort or "none"),
                     max_tokens=2048,
-                    session_key="vision",
+                    session_key=session_key or "vision",
                     allow_fallback=(allow_fallback and idx_c == len(cands) - 1),
                 )
                 txt = (res.get("content") or "").strip()
@@ -1242,6 +1243,195 @@ class LLMClient:
         if last_txt:
             return last_txt
         raise last_err or RuntimeError("Vision models unavailable")
+
+    async def ocr_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        *,
+        hint: str = "",
+        allow_nsfw: bool = False,
+        fallback_model: Optional[str] = None,
+    ) -> str:
+        """High-accuracy multimodal VLM OCR via Meta Muse Ember (`:free` -> paid `meta/muse-ember` -> aux vision).
+        Reads stylized fonts, Russian meme captions, tilted text, tiny nameplates, and screenshots cleanly.
+        In `allow_nsfw=True` chats, routes directly to the non-moderated vision model."""
+        if not image_bytes or len(image_bytes) < 64:
+            return ""
+        fb_m = (fallback_model or "").strip() or self.settings.default_aux_model
+        use_muse = (not allow_nsfw) and bool(self.settings.openrouter_api_key)
+        mdl = "openrouter/meta/muse-ember-1.1:free" if use_muse else fb_m
+        fb_list = [fb_m] if use_muse and fb_m else None
+        prompt = (
+            "Дословно и точно перепиши ВЕСЬ видимый текст с этого изображения "
+            "(кириллица, латиница, цифры, мемы, таблички, надписи, подписи, стикеры, скриншоты). "
+            "Сохраняй естественный порядок сверху вниз. Не добавляй никаких пояснений или описаний картинки. "
+            "Если текста на изображении нет вообще — ответь строго словом NONE."
+        )
+        if hint and hint.strip():
+            prompt += f"\nФокус/подсказка: {hint.strip()[:240]}"
+        try:
+            raw = await self.vision_describe(
+                image_bytes,
+                mime_type=(mime_type or "image/jpeg"),
+                prompt=prompt,
+                model=mdl,
+                fallback_models=fb_list,
+                allow_nsfw=allow_nsfw,
+                reasoning_effort="minimal",
+                session_key="vision_ocr",
+            )
+        except Exception as e:
+            log.debug("ocr_image failed: %s", str(e)[:160])
+            return ""
+        txt = (raw or "").strip().strip("`").strip()
+        low = re.sub(r"[\s.!?,:;«»\"'()—–-]+", " ", txt.lower()).strip()
+        if not low or low in (
+            "none", "null", "empty", "no text", "no visible text",
+            "нет текста", "текста нет", "текст отсутствует", "пусто",
+            "на изображении нет текста", "на картинке нет текста",
+        ):
+            return ""
+        return txt[:3000]
+
+    async def describe_file(
+        self,
+        file_bytes: bytes,
+        *,
+        filename: str = "document.pdf",
+        mime_type: str = "application/pdf",
+        prompt: str = "",
+        max_mb: float = 15.0,
+        timeout_sec: float = 65.0,
+    ) -> dict[str, Any]:
+        """Native PDF / document understanding via OpenRouter `file` modality on Meta Muse Ember
+        (`meta/muse-ember-1.1:free` -> paid `meta/muse-ember` on 429/404). Reads scanned PDFs, tables,
+        charts, diagrams, and multi-column layouts that plain pypdf/fitz text extraction misses."""
+        if not file_bytes or len(file_bytes) < 32:
+            return {"ok": False, "text": "", "engine": "none", "error": "Пустой файл"}
+        max_bytes = max(1_000_000, int(float(max_mb or 15.0) * 1024 * 1024))
+        if len(file_bytes) > max_bytes:
+            return {
+                "ok": False,
+                "text": "",
+                "engine": "none",
+                "error": f"Файл слишком большой ({len(file_bytes) / 1_048_576:.1f} МБ > {max_mb:.0f} МБ)",
+            }
+        if not self.settings.openrouter_api_key:
+            return {"ok": False, "text": "", "engine": "none", "error": "OPENROUTER_API_KEY не задан"}
+
+        safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or "document.pdf").name)[:120] or "document.pdf"
+        m_low = (mime_type or "application/pdf").split(";")[0].strip().lower()
+        if not m_low or "/" not in m_low:
+            m_low = "application/pdf"
+        eff_prompt = (prompt or "").strip() or (
+            "Внимательно изучи этот документ (включая отсканированные страницы, таблицы, схемы, графики и мелкий текст). "
+            "Дай структурированный, точный и фактический пересказ на русском: тема/заголовок, ключевые разделы, "
+            "точные цифры/даты/имена, содержимое таблиц и диаграмм. Ничего не выдумывай."
+        )
+        b64 = base64.b64encode(file_bytes).decode("ascii")
+        url = f"{self.settings.openrouter_base_url}/chat/completions"
+        headers = self._openrouter_headers()
+        req_timeout = max(15.0, min(120.0, float(timeout_sec or 65.0)))
+        cand_ids = ("meta/muse-ember-1.1:free", "meta/muse-ember")
+        last_err = ""
+
+        for mdl_id in cand_ids:
+            payload: dict[str, Any] = {
+                "model": mdl_id,
+                "max_tokens": 4096,
+                "reasoning": {"effort": "low"},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": eff_prompt},
+                            {
+                                "type": "file",
+                                "file": {
+                                    "filename": safe_fn,
+                                    "file_data": f"data:{m_low};base64,{b64}",
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+            for attempt in range(2):
+                t_req = time.monotonic()
+                try:
+                    resp = await self._http.post(url, headers=headers, json=payload, timeout=req_timeout)
+                except Exception as e:
+                    lat_ms = int((time.monotonic() - t_req) * 1000)
+                    last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
+                    is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
+                    self._dispatch_usage(
+                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=lat_ms, ok=False, error=last_err,
+                    )
+                    if attempt == 0 and not is_to and lat_ms < 12000:
+                        await asyncio.sleep(1.5)
+                        continue
+                    if is_to:
+                        return {"ok": False, "text": "", "engine": "none", "error": last_err}
+                    break
+                lat_ms = int((time.monotonic() - t_req) * 1000)
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                    self._dispatch_usage(
+                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=lat_ms, ok=False, error=last_err,
+                    )
+                    if resp.status_code in (404, 429):
+                        break
+                    if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
+                        await asyncio.sleep(2.0)
+                        continue
+                    break
+                try:
+                    data = resp.json()
+                except Exception as e:
+                    last_err = f"bad json: {e}"
+                    continue
+                top_err = data.get("error")
+                if isinstance(top_err, dict) and top_err:
+                    last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
+                    self._dispatch_usage(
+                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        latency_ms=lat_ms, ok=False, error=last_err,
+                    )
+                    if str(top_err.get("code")) in ("404", "429"):
+                        break
+                    if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
+                        await asyncio.sleep(1.5)
+                        continue
+                    break
+                usage = data.get("usage") or {}
+                ch = (data.get("choices") or [{}])[0]
+                msg_obj = ch.get("message") or {}
+                txt = (msg_obj.get("content") or "").strip()
+                self._dispatch_usage(
+                    subsystem="document_vision",
+                    model=f"openrouter/{mdl_id}",
+                    input_tokens=int(usage.get("prompt_tokens") or 0),
+                    output_tokens=int(usage.get("completion_tokens") or 0),
+                    latency_ms=lat_ms,
+                    ok=bool(txt),
+                    error=("" if txt else f"empty content finish={ch.get('finish_reason')}"),
+                )
+                if txt and not is_policy_refusal(txt, is_error=False):
+                    return {
+                        "ok": True,
+                        "text": txt,
+                        "engine": f"openrouter/{mdl_id}",
+                        "filename": safe_fn,
+                        "size_bytes": len(file_bytes),
+                        "latency_ms": lat_ms,
+                    }
+                last_err = f"empty/refused (finish={ch.get('finish_reason')})"
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+        return {"ok": False, "text": "", "engine": "none", "error": last_err or "document_vision unavailable"}
 
     @staticmethod
     async def _prepare_video_for_tinsel(
@@ -2293,6 +2483,120 @@ class LLMClient:
                     return out_w
         return []
 
+    async def _transcribe_muse_ember_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+        *,
+        timestamps: bool = False,
+        prompt: str = "",
+    ) -> str:
+        """Fast OpenRouter multimodal audio STT fallback via Meta Muse Ember (`:free` -> paid `meta/muse-ember`).
+        Converts OGG/OPUS/MP3/M4A to compact 16kHz mono WAV (<=90s) when needed, and runs with minimal reasoning."""
+        if not (audio_bytes and self.settings.openrouter_api_key):
+            return ""
+        m_low = (mime_type or "audio/ogg").split(";")[0].strip().lower()
+        wav_bytes = b""
+        audio_fmt = "wav"
+        if audio_bytes[:4] == b"RIFF" and len(audio_bytes) <= 2_600_000:
+            wav_bytes = audio_bytes
+        else:
+            try:
+                with tempfile.TemporaryDirectory(prefix="slavik_mstt_") as td:
+                    inp = Path(td) / "in.bin"
+                    out_wav = Path(td) / "out.wav"
+                    inp.write_bytes(audio_bytes)
+                    p = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", str(inp), "-t", "90", "-vn", "-ac", "1", "-ar", "16000", str(out_wav),
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    try:
+                        await asyncio.wait_for(p.wait(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                    if out_wav.is_file() and 400 <= out_wav.stat().st_size <= 2_950_000:
+                        wav_bytes = out_wav.read_bytes()
+            except Exception:
+                wav_bytes = b""
+        if not wav_bytes:
+            if len(audio_bytes) > 2_950_000:
+                return ""
+            wav_bytes = audio_bytes
+            if "mp3" in m_low or "mpeg" in m_low:
+                audio_fmt = "mp3"
+            elif "wav" in m_low:
+                audio_fmt = "wav"
+            else:
+                return ""
+
+        stt_prompt = (prompt or "").strip() or (
+            "Дословно расшифруй всю речь из аудиодорожки на языке оригинала с таймкодами [MM:SS]. "
+            "Без лишних комментариев."
+            if timestamps
+            else "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."
+        )
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        url = f"{self.settings.openrouter_base_url}/chat/completions"
+        headers = self._openrouter_headers()
+        for mdl_id in ("meta/muse-ember-1.1:free", "meta/muse-ember"):
+            payload = {
+                "model": mdl_id,
+                "max_tokens": (2048 if timestamps else 1024),
+                "reasoning": {"effort": "minimal"},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": stt_prompt},
+                            {"type": "input_audio", "input_audio": {"data": b64, "format": audio_fmt}},
+                        ],
+                    }
+                ],
+            }
+            t_req = time.monotonic()
+            try:
+                resp = await self._http.post(url, headers=headers, json=payload, timeout=28.0)
+            except Exception as e:
+                log.debug("Muse Ember STT %s error: %s", mdl_id, type(e).__name__)
+                continue
+            lat_ms = int((time.monotonic() - t_req) * 1000)
+            if resp.status_code != 200:
+                self._dispatch_usage(
+                    subsystem="audio", model=f"openrouter/{mdl_id}",
+                    latency_ms=lat_ms, ok=False, error=f"HTTP {resp.status_code}",
+                )
+                if resp.status_code in (404, 429):
+                    continue
+                break
+            try:
+                data = resp.json()
+            except Exception:
+                continue
+            top_err = data.get("error")
+            if isinstance(top_err, dict) and top_err:
+                if str(top_err.get("code")) in ("404", "429"):
+                    continue
+                break
+            usage = data.get("usage") or {}
+            ch = (data.get("choices") or [{}])[0]
+            txt = ((ch.get("message") or {}).get("content") or "").strip()
+            if txt and not is_stt_refusal(txt) and not is_policy_refusal(txt, is_error=False):
+                self._dispatch_usage(
+                    subsystem="audio",
+                    model=f"openrouter/{mdl_id}",
+                    input_tokens=int(usage.get("prompt_tokens") or 0),
+                    output_tokens=int(usage.get("completion_tokens") or 0),
+                    latency_ms=lat_ms,
+                    ok=True,
+                )
+                log.info("Muse Ember STT OK via %s (%d chars, %dms)", mdl_id, len(txt), lat_ms)
+                return txt
+        return ""
+
     async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
         """Short-clip transcription with a caller's prompt (word mashup ear check); '' when STT is unavailable."""
         txt = await self._transcribe_gemini_direct(wav_bytes, mime_type="audio/wav", prompt=prompt)
@@ -2308,6 +2612,12 @@ class LLMClient:
                     return " ".join(str(w.get("word") or "").strip() for w in wt if str(w.get("word") or "").strip())
             except Exception as e:  # noqa: BLE001
                 log.debug("hear_clip OpenRouter fallback failed: %s", type(e).__name__)
+            try:
+                muse_txt = await self._transcribe_muse_ember_audio(wav_bytes, mime_type="audio/wav", prompt=prompt)
+                if muse_txt:
+                    return muse_txt
+            except Exception as e:  # noqa: BLE001
+                log.debug("hear_clip Muse Ember fallback failed: %s", type(e).__name__)
         return ""
 
     async def transcribe_audio(
@@ -2421,6 +2731,14 @@ class LLMClient:
                         return txt_or
             except Exception as e:
                 log.debug("OpenRouter STT fallback skipped: %s", type(e).__name__)
+            try:
+                muse_txt = await self._transcribe_muse_ember_audio(
+                    audio_bytes, mime_type=mime_type, timestamps=timestamps
+                )
+                if muse_txt and not is_stt_refusal(muse_txt):
+                    return muse_txt
+            except Exception as e:
+                log.debug("OpenRouter Muse Ember STT fallback skipped: %s", type(e).__name__)
         return ""
 
     async def generate_image(

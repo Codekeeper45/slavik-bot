@@ -388,7 +388,30 @@ async def exec_inspect_attachment(
         raw = bytes(raw)
     ctx.verified_msg_ids.add(mid)
     lim = max(500, min(14000, int(max_chars or 6000)))
-    return await asyncio.to_thread(parse_attachment_bytes, raw, fname, mime, lim)
+    parsed = await asyncio.to_thread(parse_attachment_bytes, raw, fname, mime, lim)
+    is_pdf = Path(fname or "").suffix.lower() == ".pdf" or "pdf" in (mime or "").lower() or raw[:4] == b"%PDF"
+    if is_pdf and ctx.llm is not None and hasattr(ctx.llm, "describe_file"):
+        # Check if local PDF text extraction yielded little/no text (scanned PDF, diagrams, or missing fitz/pypdf)
+        lines_p = parsed.splitlines()
+        body_after_hdr = "\n".join(lines_p[2:]).strip() if len(lines_p) > 2 else ""
+        needs_vlm_pdf = (
+            len(body_after_hdr) < 80
+            or "на хосте нет fitz/pypdf" in parsed
+        )
+        if needs_vlm_pdf and getattr(getattr(ctx.llm, "settings", None), "openrouter_api_key", ""):
+            try:
+                pdf_ai = await ctx.llm.describe_file(
+                    raw,
+                    filename=fname or "document.pdf",
+                    mime_type="application/pdf",
+                )
+                if pdf_ai.get("ok") and pdf_ai.get("text"):
+                    hdr = lines_p[0] if lines_p else f"📎 Файл: `{fname or 'document.pdf'}`"
+                    eng = str(pdf_ai.get("engine") or "openrouter/meta/muse-ember")
+                    return f"{hdr}\n[Нативный PDF-анализ ({eng})]\n{pdf_ai['text']}"[:lim]
+            except Exception as e:
+                log.debug("read_attachment native PDF fallback failed: %s", e)
+    return parsed
 
 
 # ==============================================================================

@@ -162,6 +162,75 @@ class SandboxBridgeMixin:
             self._consume_rpc_budget("vision", non_owner_max=5)
             return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
 
+        if method == "ocr_vlm":
+            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            tgt = args.get("target")
+            raw_b, mime_o = b"", "image/jpeg"
+            mid_o = 0
+            if isinstance(tgt, int):
+                mid_o = tgt
+            elif isinstance(tgt, str) and tgt.strip().lstrip("#").isdigit():
+                mid_o = int(tgt.strip().lstrip("#"))
+            if mid_o > 0:
+                if c.client is None:
+                    return ""
+                m_o = await c.client.get_messages(c.chat_id, ids=mid_o)
+                if m_o:
+                    raw_b, mime_o = await download_best_visual(c.client, m_o, max_bytes=12_000_000)
+                    c.verified_msg_ids.add(mid_o)
+            elif tgt:
+                fp_o, raw_b = self._read_ws_file(str(tgt), max_bytes=12 * 1024 * 1024)
+                ext_o = fp_o.suffix.lower()
+                mime_o = {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}.get(ext_o, "image/jpeg")
+            if not raw_b:
+                return ""
+            vis_fb = c.chat.get("vision_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            return await c.llm.ocr_image(
+                raw_b,
+                mime_type=mime_o or "image/jpeg",
+                hint=str(args.get("hint") or ""),
+                allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                fallback_model=vis_fb,
+            )
+
+        if method == "inspect_pdf":
+            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            tgt_p = args.get("target")
+            raw_p, fname_p = b"", "document.pdf"
+            mid_p = 0
+            if isinstance(tgt_p, int):
+                mid_p = tgt_p
+            elif isinstance(tgt_p, str) and tgt_p.strip().lstrip("#").isdigit():
+                mid_p = int(tgt_p.strip().lstrip("#"))
+            if mid_p > 0:
+                if c.client is None:
+                    return "Telegram-клиент недоступен."
+                m_p = await c.client.get_messages(c.chat_id, ids=mid_p)
+                if not m_p or not getattr(m_p, "media", None):
+                    return f"В сообщении #{mid_p} нет PDF-документа."
+                doc_p = getattr(m_p.media, "document", None)
+                if doc_p is not None:
+                    for a_p in getattr(doc_p, "attributes", None) or ():
+                        if getattr(a_p, "file_name", None):
+                            fname_p = str(a_p.file_name)
+                            break
+                dl_p = await c.client.download_media(m_p, file=bytes)
+                raw_p = bytes(dl_p) if dl_p else b""
+                c.verified_msg_ids.add(mid_p)
+            elif tgt_p:
+                fp_p, raw_p = self._read_ws_file(str(tgt_p), max_bytes=15 * 1024 * 1024)
+                fname_p = fp_p.name
+            if not raw_p:
+                return "Не удалось прочитать PDF-файл."
+            pdf_res = await c.llm.describe_file(
+                raw_p, filename=fname_p, mime_type="application/pdf", prompt=str(args.get("question") or "")
+            )
+            if pdf_res.get("ok") and pdf_res.get("text"):
+                return str(pdf_res["text"])
+            from .primitives import parse_attachment_bytes
+            fb_txt = await asyncio.to_thread(parse_attachment_bytes, raw_p, fname_p, "application/pdf", 8000)
+            return fb_txt or str(pdf_res.get("error") or "Не удалось разобрать PDF.")
+
         if method == "llm":
             self._consume_rpc_budget("llm", non_owner_max=5)
             # Never honor arbitrary model selection from sandbox code (defense-in-depth cost/privilege control)
