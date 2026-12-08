@@ -472,8 +472,7 @@ class SandboxBridgeMixin:
             # One RPC for a whole phrase/dialogue (not one download_media per word: those cap at 8 a turn)
             self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
             from .toster_archive import TosterArchive, chat_allowed as _ta_ok
-            from ..archive_clips import CHECK_PROMPT, prepare_word_clips
-            from ..fish_voice import resolve_fish_character_voice
+            from ..archive_clips import make_hooks, prepare_word_clips
 
             extra = ""
             try:
@@ -497,26 +496,13 @@ class SandboxBridgeMixin:
                 safe_write_workspace(dest, data, root=ws_root)
                 return f"/workspace/{dest.name}"
 
-            async def _stt(wav: bytes) -> str:
-                return await c.llm.hear_clip(wav, CHECK_PROMPT)
-
-            fish_ok = bool(c.fish and getattr(c.fish, "available", False))
-
-            async def _tts(text: str, speaker: str) -> bytes:
-                vid_f = resolve_fish_character_voice(speaker)
-                if not vid_f and fish_ok:
-                    hits = await c.fish.search(query=speaker, language="ru", limit=1)
-                    vid_f = hits[0]["voice_id"] if hits else ""
-                if not vid_f or not fish_ok:
-                    return b""
-                return await c.llm.synthesize_voice_ogg(text, provider="fish", voice=vid_f)
+            hooks = make_hooks(c.llm, c.fish if (c.fish and getattr(c.fish, "available", False)) else None)
 
             allow_tts = bool(args.get("tts_fill", True)) and bool(c.chat.get("allow_voice", 1))
             return await prepare_word_clips(
-                arch, lines, write=_write, stt=_stt if args.get("verify", True) else None,
-                tts=_tts if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
-                locate=[(lambda w: c.llm.word_times(w, model="fish-audio/transcribe-2-pro:free"), 0.04, 0.04),
-                        (lambda w: c.llm.word_times(w, model="elevenlabs/scribe-v2"), 0.02, 0.02)],
+                arch, lines, write=_write, stt=hooks["stt"] if args.get("verify", True) else None,
+                tts=hooks["tts"] if allow_tts else None, cache_dir=Path(c.settings.cache_dir), tts_fill=allow_tts,
+                locate=hooks["locate"],
             )
 
         if method == "toster_archive_query":
