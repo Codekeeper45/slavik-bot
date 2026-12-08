@@ -1440,6 +1440,7 @@ class LLMClient:
         vision_fallback_model: Optional[str] = None,
         allow_nsfw: bool = False,
         max_mb: float = 12.0,
+        video_timeout_sec: float = 55.0,
     ) -> dict[str, Any]:
         """Native multimodal video understanding via OpenRouter stealth/tinsel-alpha + parallel audio STT.
 
@@ -1540,19 +1541,23 @@ class LLMClient:
             }
             url = f"{self.settings.openrouter_base_url}/chat/completions"
             headers = self._openrouter_headers()
+            req_timeout = max(15.0, min(120.0, float(video_timeout_sec or 55.0)))
             last_err = ""
             for attempt in range(2):
                 t_req = time.monotonic()
                 try:
-                    resp = await self._http.post(url, headers=headers, json=payload, timeout=180.0)
+                    resp = await self._http.post(url, headers=headers, json=payload, timeout=req_timeout)
                 except Exception as e:
+                    lat_ms = int((time.monotonic() - t_req) * 1000)
                     last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
-                    if attempt == 0:
+                    is_timeout = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
+                    # Never retry a full timeout: fall straight through to fast 8-frame contact-sheet + STT fallback (#4794)
+                    if attempt == 0 and not is_timeout and lat_ms < 12000:
                         await asyncio.sleep(2.0)
                         continue
                     self._dispatch_usage(
                         subsystem="video_vision", model=f"openrouter/{mdl_id}",
-                        latency_ms=int((time.monotonic() - t_req) * 1000), ok=False, error=last_err,
+                        latency_ms=lat_ms, ok=False, error=last_err,
                     )
                     return "", "", last_err
                 lat_ms = int((time.monotonic() - t_req) * 1000)
@@ -1562,7 +1567,7 @@ class LLMClient:
                         subsystem="video_vision", model=f"openrouter/{mdl_id}",
                         latency_ms=lat_ms, ok=False, error=last_err,
                     )
-                    if resp.status_code >= 500 and attempt == 0:
+                    if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
                         await asyncio.sleep(2.5)
                         continue
                     return "", "", last_err
@@ -1579,7 +1584,7 @@ class LLMClient:
                         subsystem="video_vision", model=f"openrouter/{mdl_id}",
                         latency_ms=lat_ms, ok=False, error=last_err,
                     )
-                    if attempt == 0 and str(top_err.get("code")) != "400":
+                    if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
                         await asyncio.sleep(2.0)
                         continue
                     return "", "", last_err

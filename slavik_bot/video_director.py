@@ -49,7 +49,7 @@ _SKIP_SUF = ('_clean.mp4', '_trim.mp4', '_part.mp4', '_cut.mp4', '_raw.mp4')
 _fs = [f for f in _g.glob('/workspace/*') if _os.path.isfile(f) and _os.path.getmtime(f) >= _t0
        and not _os.path.basename(f).lower().startswith(_SKIP_PREF)
        and not _os.path.basename(f).lower().endswith(_SKIP_SUF)]
-def _score_vid(f):
+def _whole(f):
     _pi = probe_media(f) or {{}}
     _dur = float(_pi.get('duration') or 0)
     if not (_pi.get('ok') and _dur >= 1.0 and bool(_pi.get('vcodec') or _pi.get('width'))):
@@ -66,7 +66,7 @@ def _score_vid(f):
 _cands = []
 for _f in _fs:
     if _f.lower().endswith(('.mp4', '.mov', '.mkv', '.webm')) and _os.path.getsize(_f) > 60000:
-        _sc = _score_vid(_f)
+        _sc = _whole(_f)
         if _sc is not None:
             _cands.append(_sc)
 _img = sorted([f for f in _fs if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) and _os.path.getsize(f) > 30000],
@@ -195,8 +195,9 @@ def _build_director_system_prompt(
         "остаются огрызки соседних слов (#4695). Речь/диалог → `build_sentence_mashup(clips=res['clips'], dst=..., word_gap=0.10, "
         "phrase_pause=0.30, crossfade_ms=25)`, не concat; песня → `fetch_synced_lyrics(title, artist)` + `download_audio(...)` "
         "→ `build_song_mashup(clips=res['clips'], song_path=..., lyrics=..., minus_path=..., melody=True)`. "
-        "Затем `verify_mashup(dst, текст)` + визуальная сверка ТАБЛИЧКИ ГОВОРЯЩЕГО на каждом фрагменте через `inspect_video` "
-        "(если в кадре говорит «Письмо доната» или другой персонаж вроде Мимо вместо Кими из-за ошибки разметки архива — "
+        "Затем `verify_mashup(dst, текст)` + `verify_mashup_speakers(clips)` (быстрая 5–10 с точная проверка речи и таблички "
+        "говорящего на каждом архивном клипе; НЕ трать 2 минуты на лишние `inspect_video` по уже известным архивным клипам! "
+        "Если в кадре говорит «Письмо доната» или другой персонаж вроде Мимо/Клода из-за ошибки разметки архива — "
         "СНАЧАЛА вызови `mark_bad_archive_clip(video_id, start_sec, speaker, reason='...')`, чтобы эта ошибка запомнилась навсегда, "
         "затем замени этот кусок другим вхождением!). "
         "ПРАВКА ПРОШЛОГО РОЛИКА (ЖЕЛЕЗНОЕ ПРАВИЛО НЕПРЕРЫВНОСТИ, #4778–#4787): когда просят заменить/добавить/убрать отдельные фразы "
@@ -228,9 +229,10 @@ def _build_director_system_prompt(
         "не обрезай лица и плашки, в эдитах под бит — настоящая динамика (`shake_hit`, `zoom_punch`, `whip_pan`, `rgb_split`, вспышки) в точный `drop_sec`.\n"
         "4. ТЕКСТЫ ПЕСЕН И ТРЕНДЫ: если нужен точный текст припева — найди его сам через `web_search`, НИКОГДА не проси пользователя прислать слова. "
         "Тренды и исходники в TikTok и X ищи через `web_search(platform='tiktok'|'x')` → `download_media` → `inspect_video`.\n"
-        "5. ОБЯЗАТЕЛЬНАЯ ДВОЙНАЯ САМОПРОВЕРКА (ГЛАЗА + УШИ): перед финалом ОБЯЗАТЕЛЬНО вызови `preflight_verify_media(dst, expect_audio=True)` "
-        "и `inspect_video('/workspace/<dst>', question='Проверь покадрово картинку, читаемость субтитров, ТАБЛИЧКУ ГОВОРЯЩЕГО под хвостом облака на каждом клипе (не письмо доната и не другой персонаж!) и ДОСЛОВНО сверь распознанную речь с таймкодами: звучат ли ВСЕ запрошенные имена/слова, нет ли каши, чужого голоса или обрывов!')`; "
-        "для мешапа по словам — `verify_mashup(dst, expected_text)`. "
+        "5. ОБЯЗАТЕЛЬНАЯ ДВОЙНАЯ САМОПРОВЕРКА (ГЛАЗА + УШИ): перед финалом ОБЯЗАТЕЛЬНО вызови `preflight_verify_media(dst, expect_audio=True)`. "
+        "Для мешапа из архива Тостера используй быстрые `verify_mashup(dst, expected_text)` + `verify_mashup_speakers(clips)` (~5–10 с, уши + таблички говорящего); "
+        "для остальных монтажей/эдитов/дубляжей — `inspect_video('/workspace/<dst>', question='Проверь картинку, читаемость субтитров и дословно сверь речь с таймкодами')`. "
+        "Не вызывай `inspect_video` повторно на уже описанных видео из чата. "
         "Если виден брак (не тот персонаж на табличке, донат-письмо, пропали имена/реплики, чужой голос, каша, обрыв) — исправь и пересобери ОДИН раз, дальше отправляй лучшее, что есть.\n"
         f"6. ДОСТАВКА: {delivery_rule} РЕЗУЛЬТАТ ЕСТЬ ВСЕГДА: неидеальный ролик лучше отказа. Не нашлись слова — их уже озвучил TTS "
         "голосом персонажа; не прошла проверка — отправь лучший вариант. Без видео заканчивай только если собрать нечего совсем.\n"
@@ -414,7 +416,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         data={"model": director_model, "effort": director_effort, "mode": mode, "deliver": deliver, "brief": brief[:220]},
     )
 
-    for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
+    prev_in_dir = getattr(ctx, "_in_video_director", False)
+    setattr(ctx, "_in_video_director", True)
+    try:
+      for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
         rem = deadline - time.monotonic()
         if deliver and _delivered_now() and rem <= 30.0:
             break
@@ -499,7 +504,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                         for k in ("build_sentence_mashup", "build_song_mashup", "build_beat_edit", "dub_video", "ffmpeg", "send_video")
                     )
                 )
-                tc_budget = min(240.0, max(90.0 if is_final_render else 20.0, raw_rem))
+                if tname == "inspect_video":
+                    tc_budget = min(75.0, max(25.0, raw_rem))
+                else:
+                    tc_budget = min(240.0, max(90.0 if is_final_render else 20.0, raw_rem))
                 out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
             except asyncio.TimeoutError:
                 out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."
@@ -520,8 +528,14 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             if tname == "python_repl":
                 did_repl = True
                 tc_args_s = str((tc.get("function") or {}).get("arguments") or "")
-                # If inspect_video / verify_mashup ran inside python_repl output, capture factual QA too
-                if "[ВИДЕО:" in out_str or "Речь/аудиодорожка:" in out_str or "verify_mashup" in tc_args_s or '"score":' in out_str:
+                # If inspect_video / verify_mashup / verify_mashup_speakers ran inside python_repl output, capture factual QA too
+                if (
+                    "[ВИДЕО:" in out_str
+                    or "Речь/аудиодорожка:" in out_str
+                    or "verify_mashup" in tc_args_s
+                    or '"score":' in out_str
+                    or '"bad_indices":' in out_str
+                ):
                     qa_checked_after_repl = True
                     last_qa_snippet = out_str.strip()[-900:]
                 elif "send_video" not in tc_args_s:
@@ -541,6 +555,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 "name": tname,
                 "content": clipped,
             })
+    finally:
+        setattr(ctx, "_in_video_director", prev_in_dir)
 
     delivered_now = _delivered_now()
     fallback_note = ""
@@ -560,10 +576,11 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 timeout=max(30.0, t0 + DIRECTOR_WALL_BUDGET_SEC + 40.0 - time.monotonic()),
             )
             fb_s = str(fb or "")
+            fb_core = fb_s.split("\n[ФАЙЛЫ /workspace:", 1)[0].split("\n[СРЕДА КОНТЕЙНЕРА:", 1)[0].strip()
             # only a confirmed Telegram send counts: printing a marker is not delivery
             delivered_now = _delivered_now()
             fallback_note = ("собран и отправлен запасной ролик из подготовленных материалов" if delivered_now
-                             else "запасная сборка: " + fb_s[-300:])
+                             else "запасная сборка: " + (fb_core or fb_s)[-300:])
         except Exception as e:  # noqa: BLE001
             fallback_note = f"запасная сборка не удалась: {type(e).__name__}"
         log.info("video_director fallback: %s", fallback_note[:200])
