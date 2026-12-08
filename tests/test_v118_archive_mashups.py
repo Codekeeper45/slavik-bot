@@ -603,3 +603,72 @@ def test_splice_plans_join_inside_a_sustained_sound():
     head, keep, suffix, _ = plans("мамаша", Counter({"мамам": 2, "ваша": 4}))[0]
     assert suffix == "аша" and keep == 4
     assert plans("кит", Counter({"кит": 1})) == []          # short words are not spliced
+
+
+def test_fresh_takes_other_moments_but_keeps_an_only_clip(tmp_path, monkeypatch):
+    a = _db(tmp_path / "t.db")
+    _fake_media(monkeypatch, [])
+
+    async def stt(wav: bytes) -> str:
+        return "в"
+
+    def run(avoid=None):
+        return asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "в"}],
+                                                 write=lambda n, d: f"/workspace/{n}", stt=stt, tts=None,
+                                                 cache_dir=tmp_path / "cache", avoid=avoid))
+    first = run()["clips"][0]
+    ac.save_used_clips(tmp_path / "cache", -5, [first])
+    used = ac.load_used_clips(tmp_path / "cache", -5)
+    assert used == [[first["video_id"], first["cut"][0]]]
+    again = run(avoid=used)["clips"][0]
+    assert (again["video_id"], again["cut"]) != (first["video_id"], first["cut"])     # another moment, not the cache
+    # «видела» is said once in the whole archive: avoiding it still keeps its only clip
+    one = asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "видела"}],
+                                            write=lambda n, d: f"/workspace/{n}", stt=lambda w: _said("видела"),
+                                            tts=None, cache_dir=tmp_path / "c2"))["clips"][0]
+    kept = asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "видела"}],
+                                             write=lambda n, d: f"/workspace/{n}", stt=lambda w: _said("видела"),
+                                             tts=None, cache_dir=tmp_path / "c2",
+                                             avoid=[[one["video_id"], one["cut"][0]]]))["clips"][0]
+    assert kept["kind"] == "archive" and kept["cut"] == one["cut"]
+
+
+async def _said(w: str) -> str:
+    return w
+
+
+def test_trim_to_words_cuts_by_word_timestamps_not_into_neighbours(tmp_path, monkeypatch):
+    import io as _io
+    import wave as _wave
+    b = _io.BytesIO()
+    with _wave.open(b, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\x00\x00" * 16000 * 3)
+    silent3s = b.getvalue()
+
+    async def fake_wav(src):
+        return silent3s
+    cmds: list[list[str]] = []
+
+    async def fake_run(cmd, timeout=60.0):
+        cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mp4")
+        return True
+    monkeypatch.setattr(ac, "_file_wav", fake_wav)
+    monkeypatch.setattr(ac, "_run", fake_run)
+
+    async def word_times(wav, model=""):
+        return [{"word": "под", "start": 0.20, "end": 0.48}, {"word": "контролем", "start": 0.50, "end": 1.05},
+                {"word": "мужчины.", "start": 1.10, "end": 1.62}, {"word": "Флеш", "start": 1.70, "end": 1.95}]
+
+    async def stt(wav):
+        return "мужчины"
+    res = asyncio.run(ac.trim_to_words(tmp_path / "zy.mp4", "мужчины", tmp_path / "out.mp4",
+                                       word_times=word_times, stt=stt))
+    st, en = res["cut"]
+    assert res["ok"] and res["check"] == "exact"
+    assert 1.065 <= st < 1.10                  # 50 ms before, never into «контролем» (ends 1.05)
+    assert 1.62 < en <= 1.685                  # 60 ms after, stops 15 ms before «Флеш»
+    assert "afade=t=in:d=0.012" in " ".join(cmds[0])
+    miss = asyncio.run(ac.trim_to_words(tmp_path / "zy.mp4", "женщина", tmp_path / "o2.mp4",
+                                        word_times=word_times, stt=stt))
+    assert not miss["ok"] and "мужчины." in miss["heard_words"]

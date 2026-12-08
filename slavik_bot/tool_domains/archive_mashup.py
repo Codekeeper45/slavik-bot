@@ -23,7 +23,7 @@ import json as _j
 _lines = _j.loads({lines})
 _dst = {dst}
 _rep = {{'file': _dst}}
-_res = fetch_archive_words(lines=_lines) or {{}}
+_res = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
 for _k in ('words_total', 'from_archive', 'phrase_clips', 'voiced_by_tts', 'not_made', 'ear_check', 'error'):
     _rep[_k] = _res.get(_k)
 _rep['prep_sec'] = _res.get('elapsed_sec')
@@ -70,13 +70,13 @@ def _lines_from_args(args: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def build_code(lines: list[dict[str, str]], *, dst: str, deliver: bool = True, caption: str = "",
-               vertical: bool = False) -> str:
+               vertical: bool = False, fresh: bool = False) -> str:
     build_kw: dict[str, Any] = {"show_source_badge": True, "fade_out": 0.6}
     if vertical:
         build_kw.update({"width": 720, "height": 1280})
     expected = " ".join(ln["text"] for ln in lines)
     return _CODE.format(lines=repr(json.dumps(lines, ensure_ascii=False)), dst=repr(dst),
-                        build_kw=repr(json.dumps(build_kw)), expected=repr(expected), deliver=bool(deliver),
+                        build_kw=repr(json.dumps(build_kw)), expected=repr(expected), deliver=bool(deliver), fresh=bool(fresh),
                         caption=repr(caption[:300]), mark=repr(MARK))
 
 
@@ -96,7 +96,7 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
         return {"ok": False, "error": "mashup: передай lines=[{speaker, text}] (или query + speaker) — кто что говорит"}
     dst = f"mashup_{int(time.time())}.mp4"
     code = build_code(lines, dst=dst, deliver=bool(args.get("deliver", True)), caption=str(args.get("caption") or ""),
-                      vertical=bool(args.get("vertical", False)))
+                      vertical=bool(args.get("vertical", False)), fresh=bool(args.get("fresh", False)))
     t0 = time.monotonic()
     out = await executor.execute("python_repl", {"code": code})
     rep = parse_report(str(out))

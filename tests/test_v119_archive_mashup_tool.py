@@ -29,7 +29,7 @@ def test_code_runs_the_whole_chain_and_reports(tmp_path):
     code = am.build_code(lines, dst=str(tmp_path / "m.mp4"), caption="", vertical=True)
     calls: list[str] = []
 
-    def fetch_archive_words(lines):
+    def fetch_archive_words(lines, fresh=False):
         calls.append("fetch")
         assert lines[0]["speaker"] == "Гемма"
         return {"clips": [{"src": "/workspace/a.mp4", "word": "у нас будет"}], "words_total": 4, "from_archive": 3,

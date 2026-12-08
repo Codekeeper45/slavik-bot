@@ -45,7 +45,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "sql: аналитический SELECT по базе, только чтение; "
             "mashup: готовый видеомешап «персонаж говорит текст» из реплик шоу (lines=[{speaker,text}] или query+speaker; "
             "сначала целые фразы, потом слова, недостающее его голосом), ~1-2 мин, сам отправляет ролик; правки — python_repl по "
-            "файлам из ответа или video_director. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
+            "файлам из ответа или video_director. Факт из архива подтверждай ссылкой link (YouTube с таймкодом момента)."
         ),
         "parameters": {
             "type": "object",
@@ -56,7 +56,8 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
                     "speaker": {"type": "string"}, "text": {"type": "string"}}},
                     "description": "для mashup: реплики по порядку"},
-                "vertical": {"type": "boolean", "description": "для mashup: 720x1280 вместо 1280x720"},
+                "vertical": {"type": "boolean", "description": "для mashup: вертикально 720x1280"},
+                "fresh": {"type": "boolean", "description": "для mashup: «другие моменты» — не те вырезки, что в прошлый раз"},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},

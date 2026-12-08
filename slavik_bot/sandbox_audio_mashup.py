@@ -145,7 +145,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         cut_flash: bool = True,
         show_source_badge: bool = True,
         show_lyric: bool = True,
-        word_gap: float = 0.08,
+        word_gap: float = 0.10,
         phrase_pause: float = 0.30,
         crossfade_ms: float = 40.0,
         audio_glue: bool = True,
@@ -156,7 +156,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         from out-of-context word clips across different videos WITHOUT hiding the original video!).
 
         Musical phrasing & audio smoothness:
-        - `word_gap` (default 0.08s): natural breathing space after each cut word (holds final video frame
+        - `word_gap` (default 0.10s, Owner 08.12: words must not sound abrupt): natural breathing space after each cut word (holds final video frame
           cleanly while letting the backing melody breathe). Overridable per clip via `pause_after`.
         - `phrase_pause` (default 0.30s): automatic musical phrase pause whenever `line` changes between clips.
         - `crossfade_ms` (default 40ms): true overlapping audio `acrossfade` across adjacent word cuts so
@@ -702,6 +702,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         lines: Optional[list[dict[str, str]]] = None,
         tts_fill: bool = True,
         verify: bool = True,
+        fresh: bool = False,
     ) -> dict[str, Any]:
         """ONE call for a whole phrase or dialogue from the TosterScript archive: every word as its own MP4 clip in
         /workspace, in order, cut on exact word boundaries, HEARD by STT (a clip with a piece of a neighbour word is
@@ -709,7 +710,8 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         character's Fish voice over their still frame. ~30-60 s for a phrase.
         text+speaker for one character, or lines=[{"speaker": "Мистраль", "text": "..."}, {"speaker": "Тостер", ...}].
         Result: {"clips": [{src, word, line, speaker, kind: 'archive'|'tts', link, heard, check, source_label}],
-        "voiced_by_tts", "not_made", "ear_check"} — pass clips straight to build_sentence_mashup / build_song_mashup."""
+        "voiced_by_tts", "not_made", "ear_check"} — pass clips straight to build_sentence_mashup / build_song_mashup.
+        fresh=True: «другие моменты» — skips the clips of this chat's previous mashup where a word has others."""
         return self._rpc_invoke(
             "fetch_archive_words",
             text=str(text or ""),
@@ -718,7 +720,14 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                    for x in (lines or []) if isinstance(x, dict)],
             tts_fill=bool(tts_fill),
             verify=bool(verify),
+            fresh=bool(fresh),
         )
+
+    def trim_to_words(self, path: str, text: str, dst: str = "") -> dict[str, Any]:
+        """Cut ANY clip (a download_media piece, a phrase you cut yourself) to exactly the words `text` by speech
+        recognition word timestamps: no pieces of neighbour words, quiet endings kept, soft edges, heard again.
+        Use it on every hand-cut word or phrase before concat. -> {"ok", "path", "cut", "heard", "check"}."""
+        return self._rpc_invoke("trim_to_words", path=str(path), text=str(text or ""), dst=str(dst or ""))
 
     def fetch_synced_lyrics(self, title: str, artist: str = "") -> dict[str, Any]:
         """Line-timed lyrics (LRC) of a song from LRCLIB: {"lines": [{"t": sec, "text": ...}], "duration": sec}.

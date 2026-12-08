@@ -573,6 +573,91 @@ def make_hooks(llm: Any, fish: Any = None) -> dict[str, Any]:
 PICKS_MAX = 20000
 
 
+async def _file_wav(src: Path) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    return out or b""
+
+
+async def trim_to_words(src: Path, text: str, dst: Path, *, word_times: Callable[..., Awaitable[list[dict[str, Any]]]],
+                        stt: Optional[Callable[[bytes], Awaitable[str]]] = None,
+                        pad_head: float = 0.05, pad_tail: float = 0.06) -> dict[str, Any]:
+    """Any clip cut to exactly the words `text` by STT word timestamps (OpenRouter), never into a neighbour word,
+    quiet endings kept, 12/20 ms fades on the edges, then heard again (08.12: the director cut Зая's words by
+    subtitle times and left pieces of the neighbour words in #4695)."""
+    tt = _TOKEN_RE.findall(_norm(text))
+    wav = await _file_wav(src)
+    if not tt or len(wav) < 3200:
+        return {"ok": False, "error": "пустой текст или в клипе нет звука"}
+    heard_words: list[str] = []
+    for model, _trim in WORD_TIME_LOCATORS:
+        try:
+            words = await word_times(wav, model=model)
+        except Exception as e:  # noqa: BLE001
+            log.info("trim_to_words %s: %s", model, e)
+            continue
+        heard_words = [str(w.get("word") or "") for w in words]
+        run = _find_run(words, tt, 0.0)
+        if not run:
+            continue
+        first, last = run
+        i0, i1 = words.index(first), words.index(last)
+        prev_end = float(words[i0 - 1]["end"]) if i0 > 0 else None
+        nxt = float(words[i1 + 1]["start"]) if i1 + 1 < len(words) else None
+        st = float(first["start"]) - pad_head
+        if prev_end is not None:
+            st = max(st, prev_end + 0.015)
+        en = float(last["end"]) + pad_tail
+        if nxt is not None:
+            en = min(en, nxt - 0.015)
+        en = _tail_extend(wav, en, nxt, max_ext=0.10)
+        st = max(0.0, st)
+        if en - st < 0.08:
+            continue
+        ok = await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{st:.3f}", "-to", f"{en:.3f}", "-i", str(src),
+                         "-af", "afade=t=in:d=0.012,areverse,afade=t=in:d=0.02,areverse",
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart",
+                         str(dst)], timeout=60)
+        if not ok or not dst.is_file():
+            return {"ok": False, "error": "ffmpeg не смог вырезать"}
+        res: dict[str, Any] = {"ok": True, "cut": [round(st, 3), round(en, 3)], "by": model}
+        if stt is not None:
+            heard = await stt(await _file_wav(dst))
+            res.update(heard=heard, check=heard_verdict(text, heard))
+        return res
+    return {"ok": False, "error": f"в клипе не нашлись слова «{text}»", "heard_words": heard_words[:40]}
+
+
+USED_MAX = 60
+
+
+def load_used_clips(cache_dir: Path, chat_id: int) -> list[list[Any]]:
+    """[[video_id, start_sec], ...] of this chat's recent mashups (for fresh=True: «другие моменты»)."""
+    try:
+        d = json.loads((Path(cache_dir) / "archive_words" / f"used_{int(chat_id)}.json").read_text(encoding="utf-8"))
+        return [[str(v), float(t)] for v, t in d if v][-USED_MAX:]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def save_used_clips(cache_dir: Path, chat_id: int, clips: list[dict[str, Any]], keep: Optional[list] = None) -> None:
+    used = [list(x) for x in (keep or [])]
+    for c in clips:
+        if c.get("kind") == "archive" and c.get("video_id") and c.get("cut"):
+            used.append([str(c["video_id"]), float(c["cut"][0])])
+    try:
+        d = Path(cache_dir) / "archive_words"
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f".used_{int(chat_id)}.{uuid.uuid4().hex[:6]}.tmp"
+        tmp.write_text(json.dumps(used[-USED_MAX:], ensure_ascii=False), encoding="utf-8")
+        tmp.replace(d / f"used_{int(chat_id)}.json")
+    except Exception as e:  # noqa: BLE001
+        log.info("used clips: %s", e)
+
+
 def _pick_key(word: str, cd: dict[str, Any]) -> str:
     return f"{' '.join(_TOKEN_RE.findall(_norm(word)))}|{cd['video_id']}|{float(cd['start_sec']):.3f}"
 
@@ -611,6 +696,7 @@ async def prepare_word_clips(
     tts_fill: bool = True,
     deadline_s: float = 150.0,
     confirm: Optional[Callable[[bytes], Awaitable[str]]] = None,
+    avoid: Optional[list[list[Any]]] = None,
 ) -> dict[str, Any]:
     """lines: [{"speaker": "Мистраль", "text": "Хризоблеск крутая?"}, ...] -> ordered clips in /workspace.
 
@@ -666,6 +752,20 @@ async def prepare_word_clips(
         tk["cands"].sort(key=lambda c: -(float(c.get("quality") or 0.0)
                                          + 0.35 * min(3, len(vid_words.get(c["video_id"], set()) - {i}))))
 
+    if avoid:
+        # «возьми другие моменты» (Owner 08.12): the previous mashup's occurrences go last, never vanish — a word
+        # said once in the whole archive keeps its only clip
+        bad = {(str(v), int(round(float(t)))) for v, t in avoid if v}
+
+        def _used(c: dict[str, Any]) -> bool:
+            t = float(c.get("start_sec") or 0.0)
+            return any((c.get("video_id"), int(round(t)) + d) in bad for d in (-1, 0, 1))
+        for tk in toks:
+            tk["cands"].sort(key=_used)
+        for chunks in runs_by_line.values():
+            for ch in chunks:
+                ch["cands"] = sorted(ch.get("cands") or [], key=_used)
+
     picks = _load_picks(cache)
     # units: a run of words said together is one clip; every other word is its own clip
     line_first: dict[int, int] = {}
@@ -701,7 +801,8 @@ async def prepare_word_clips(
         if stt is not None and u["cands"]:
             # heard before (any mashup since): an exact clip is reused at once, a known miss is not heard again
             known = [(cd, picks.get(_pick_key(u["word"], cd))) for cd in u["cands"]]
-            hit = next(((cd, k) for cd, k in known[:CANDIDATES] if k and k.get("check") == "exact"), None)
+            hit = next(((cd, k) for cd, k in known[:CANDIDATES] if k and k.get("check") == "exact"
+                        and not (avoid and _used(cd))), None)
             if hit:
                 u["pick"] = {**hit[0], **hit[1], "cached": True}
                 return
