@@ -1,0 +1,221 @@
+"""v12.0.9: Mashup white-flash removal, windowed karaoke subtitles, zero-drift A/V sync,
+optional use_tts flag, and video_director render timeout floor."""
+from __future__ import annotations
+
+import inspect
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from slavik_bot import sandbox_worker
+from slavik_bot.sandbox_audio_mashup import SandboxAudioMashupMixin
+from slavik_bot.tool_domains import archive_mashup as am
+from slavik_bot.tool_domains.toster_archive import TOOL_SCHEMA
+
+
+def test_cut_flash_defaults_false_everywhere():
+    sig = inspect.signature(SandboxAudioMashupMixin.build_sentence_mashup)
+    assert sig.parameters["cut_flash"].default is False
+    code = am.build_code([{"speaker": "Гемини", "text": "привет чат"}], dst="out.mp4")
+    assert '"cut_flash": false' in code
+
+
+def test_karaoke_windows_chunk_monologue_and_highlight_phrases_and_repeats():
+    line = (
+        "Мелони, ты самая лучшая девушка в моей жизни. "
+        "Я счастлив, когда ты рядом. "
+        "Я люблю тебя всей душой и сердцем, Мелони!"
+    )
+    words = [
+        "Мелони", "ты", "самая", "лучшая", "девушка", "в моей", "жизни Я",
+        "счастлив", "когда ты", "рядом", "Я люблю", "тебя", "всей", "душой", "и", "сердцем", "Мелони",
+    ]
+    clips = [{"word": w, "line": line, "speaker": "Гемини"} for w in words]
+
+    plan = SandboxAudioMashupMixin._plan_karaoke_windows(clips)
+    assert len(plan) == len(clips)
+
+    # Every window stays concise (<= 8 words, never cramming all 21 words on one strip)
+    for win_txt, (a0, a1) in plan:
+        toks = win_txt.split()
+        assert 1 <= len(toks) <= 8, f"window too long: {win_txt!r}"
+        assert 0 <= a0 < a1 <= len(toks), f"invalid active span {(a0, a1)} for {win_txt!r}"
+
+    # Multi-word phrase clips highlight ALL their words together
+    w5, r5 = plan[5]  # "в моей"
+    assert w5.split()[r5[0]:r5[1]] == ["в", "моей"]
+
+    w6, r6 = plan[6]  # cross-sentence "жизни Я"
+    assert w6.split()[r6[0]:r6[1]] == ["жизни.", "Я"]
+
+    w8, r8 = plan[8]  # "когда ты"
+    assert w8.split()[r8[0]:r8[1]] == ["когда", "ты"]
+
+    w10, r10 = plan[10]  # "Я люблю"
+    assert w10.split()[r10[0]:r10[1]] == ["Я", "люблю"]
+
+    # Repeated word "Мелони": clip #0 lights up the opening, clip #16 lights up the final occurrence
+    w0, r0 = plan[0]
+    w_last, r_last = plan[-1]
+    assert w0 != w_last
+    assert r0 == (0, 1) and w0.split()[0] == "Мелони,"
+    assert r_last == (7, 8) and w_last.split()[7] == "Мелони!"
+
+    # Long punctuation-free line is also cleanly chunked into <= 8 word windows
+    no_punct_line = " ".join(f"слово{i}" for i in range(18))
+    np_clips = [{"word": f"слово{i}", "line": no_punct_line, "speaker": "Тостер"} for i in range(18)]
+    np_plan = SandboxAudioMashupMixin._plan_karaoke_windows(np_clips)
+    assert all(len(wt.split()) <= 8 for wt, _ in np_plan)
+    assert all(wt.split()[a0:a1] == [f"слово{i}"] for i, (wt, (a0, a1)) in enumerate(np_plan))
+
+
+def test_render_mashup_overlay_supports_16x9_and_9x16_with_gold_highlight():
+    api = sandbox_worker.SlavikSandboxAPI()
+    for w, h in ((1280, 720), (720, 1280)):
+        img = api._render_mashup_overlay_rgba(
+            w, h,
+            word="в моей",
+            line="Мелони, ты самая лучшая девушка в моей жизни.",
+            source_label="НейроМафия #6 · 05:15",
+            clip_num=6,
+            total_clips=17,
+            show_source_badge=True,
+            show_lyric=True,
+            active_range=(5, 7),
+        )
+        assert img.size == (w, h)
+        arr = np.asarray(img)
+        bottom = arr[int(h * 0.78):, :, :]
+        # Active glowing gold pixels (high R, high G, low B, visible alpha) must be present in bottom strip
+        gold_mask = (bottom[:, :, 0] > 230) & (bottom[:, :, 1] > 190) & (bottom[:, :, 2] < 110) & (bottom[:, :, 3] > 200)
+        assert int(gold_mask.sum()) > 100
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg missing")
+def test_sentence_mashup_zero_drift_15_clips_no_flash_and_keeps_final_word(tmp_path, monkeypatch):
+    # Create 15 fractional-duration clips (0.33s each) where naive floor-rounded 30fps trim drifts ~0.35s
+    clips = []
+    for i in range(15):
+        hz = 440 + (i % 5) * 80 if i < 14 else 980  # distinct loud final tone on clip #15
+        p = tmp_path / f"c{i:02d}.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-y",
+                "-f", "lavfi", "-i", f"color=c=0x{20 + i * 10:02x}3050:s=320x180:r=30:d=0.33",
+                "-f", "lavfi", "-i", f"sine=frequency={hz}:duration=0.33",
+                "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(p),
+            ],
+            check=True,
+        )
+        clips.append({"src": p.name, "word": f"слово{i}", "line": " ".join(f"слово{k}" for k in range(15))})
+
+    monkeypatch.setattr(sandbox_worker, "WORKSPACE", tmp_path)
+    api = sandbox_worker.SlavikSandboxAPI()
+    seen_cmds: list[list[str]] = []
+    orig_ffmpeg = api.ffmpeg_run
+
+    def _spy_ffmpeg(args, timeout=120):
+        seen_cmds.append([str(a) for a in args])
+        return orig_ffmpeg(args, timeout=timeout)
+
+    monkeypatch.setattr(api, "ffmpeg_run", _spy_ffmpeg)
+    res = api.build_sentence_mashup(
+        clips=clips,
+        dst="drift_test.mp4",
+        width=320,
+        height=180,
+        fps=30,
+        word_gap=0.10,
+        crossfade_ms=40.0,
+        fade_out=0.5,
+        show_source_badge=False,
+        show_lyric=True,
+    )
+    assert res["ok"] is True, res
+    # Default cut_flash=False: zero white-flash eq=brightness filters anywhere
+    assert not any("eq=brightness" in " ".join(cmd) for cmd in seen_cmds)
+
+    # Decode final audio and verify the 15th word is fully present BEFORE the 0.5s fade tail!
+    out_p = tmp_path / "drift_test.mp4"
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(out_p), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    total_audio_sec = len(x) / 16000.0
+    # Expected ~15 * 0.33 + 14 * 0.10 + 0.50 - 14 * 0.04 ≈ 6.29s
+    assert 5.8 <= total_audio_sec <= 6.8, f"unexpected total duration {total_audio_sec:.3f}s"
+    loud = np.flatnonzero(np.abs(x) > 0.05)
+    last_loud_sec = loud[-1] / 16000.0
+    # Final spoken tone must end inside the video with >= 0.35s clean tail after it (never chopped by -shortest!)
+    assert total_audio_sec - last_loud_sec >= 0.35, (
+        f"final word tail too short ({total_audio_sec - last_loud_sec:.3f}s)"
+    )
+    # Check that clip #15 (980 Hz) is genuinely present in the final spoken window before the tail
+    win = x[int((last_loud_sec - 0.30) * 16000):int(last_loud_sec * 16000)]
+    spec = np.abs(np.fft.rfft(win))
+    freqs = np.fft.rfftfreq(len(win), 1.0 / 16000.0)
+    peak_hz = float(freqs[int(np.argmax(spec))])
+    assert 930.0 <= peak_hz <= 1030.0, f"expected 980Hz final word tone, got {peak_hz:.1f}Hz"
+
+
+def test_archive_mashup_use_tts_option_default_true_and_false_mode(tmp_path):
+    props = TOOL_SCHEMA["function"]["parameters"]["properties"]
+    assert "use_tts" in props and props["use_tts"]["type"] == "boolean"
+
+    # Default use_tts=True keeps backwards compatibility (no forced tts_fill=False, no agent bans)
+    code_default = am.build_code([{"speaker": "Гемини", "text": "привет Мелони"}], dst=str(tmp_path / "d.mp4"))
+    assert "tts_fill=False" not in code_default
+
+    # Explicit use_tts=False passes tts_fill=False and holds delivery if words are missing
+    code_no_tts = am.build_code(
+        [{"speaker": "Гемини", "text": "привет Мелони"}],
+        dst=str(tmp_path / "n.mp4"),
+        use_tts=False,
+    )
+    assert "tts_fill=False" in code_no_tts
+    seen_tts_fill: list[bool] = []
+
+    def fetch_archive_words(lines, fresh=False, tts_fill=True):
+        seen_tts_fill.append(bool(tts_fill))
+        return {
+            "clips": [{"src": "/workspace/a.mp4", "word": "привет"}],
+            "words_total": 2,
+            "from_archive": 1,
+            "voiced_by_tts": [],
+            "not_made": ["мелони"],
+            "near_forms": {"мелони": ["мелоди"]},
+            "elapsed_sec": 3.0,
+        }
+
+    printed: list[str] = []
+    sent_calls: list[str] = []
+    exec(
+        code_no_tts,
+        {
+            "fetch_archive_words": fetch_archive_words,
+            "build_sentence_mashup": lambda clips, dst, **kw: {"ok": True},
+            "verify_mashup": lambda path, expected: {"score": 0.5, "missing": ["мелони"], "extra": []},
+            "send_video": lambda path, caption="": sent_calls.append(path) or {"ok": True},
+            "print": printed.append,
+        },
+    )
+    assert seen_tts_fill == [False]
+    assert sent_calls == []
+    rep = am.parse_report(printed[-1])
+    assert rep["sent"] is False
+    assert "use_tts=False" in str(rep.get("send_error") or "")
+
+
+def test_video_director_grants_render_step_timeout_floor():
+    from slavik_bot import video_director as vd
+
+    src = inspect.getsource(vd.run_video_director)
+    assert "is_final_render" in src
+    assert "90.0 if is_final_render else 20.0" in src

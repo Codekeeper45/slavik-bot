@@ -61,6 +61,7 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "caption": {"type": "string", "description": "для mashup: короткая подпись к ролику"},
                 "vertical": {"type": "boolean", "description": "для mashup: вертикально 720x1280"},
                 "fresh": {"type": "boolean", "description": "для mashup: «другие моменты» — не те вырезки, что в прошлый раз"},
+                "use_tts": {"type": "boolean", "description": "для mashup: доозвучивать отсутствующие в архиве слова голосом персонажа (default true; false — только живые вырезки из шоу)"},
                 "meaning": {"type": "boolean", "description": "для find: добавить by_meaning (default true)"},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},

@@ -417,7 +417,15 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 return tc, f"Инструмент `{tname}` недоступен внутри субагента video_director."
             tools_used.append(tname)
             try:
-                tc_budget = min(240.0, max(20.0, deadline - time.monotonic()))
+                raw_rem = deadline - time.monotonic()
+                is_final_render = (
+                    tname == "python_repl"
+                    and any(
+                        k in str(raw_arg_s)
+                        for k in ("build_sentence_mashup", "build_song_mashup", "build_beat_edit", "dub_video", "ffmpeg", "send_video")
+                    )
+                )
+                tc_budget = min(240.0, max(90.0 if is_final_render else 20.0, raw_rem))
                 out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
             except asyncio.TimeoutError:
                 out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."
