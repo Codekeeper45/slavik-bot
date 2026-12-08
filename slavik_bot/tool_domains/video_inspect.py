@@ -127,7 +127,11 @@ class VideoInspectMixin:
         out_txt = f"{hdr}\n{res.get('text') or ''}".strip()
         if mid_inspected > 0 and self.ctx.db is not None and res.get("text"):
             try:
-                await self.ctx.db.update_message_media_desc(self.ctx.chat_id, mid_inspected, str(res["text"])[:500])
+                existing_row = await self.ctx.db.get_message_by_id(self.ctx.chat_id, mid_inspected) if hasattr(self.ctx.db, "get_message_by_id") else None
+                existing_desc = str((existing_row or {}).get("media_desc") or "").strip()
+                # Preserve exact factual mashup spoken script header so follow-up edits never lose context
+                if not existing_desc.startswith("Мешап ("):
+                    await self.ctx.db.update_message_media_desc(self.ctx.chat_id, mid_inspected, str(res["text"])[:500])
             except Exception:
                 pass
         return out_txt

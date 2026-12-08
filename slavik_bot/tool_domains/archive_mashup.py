@@ -418,3 +418,129 @@ async def verify_mashup_speakers_async(
         "total_archive": total_archive,
         "raw": " | ".join(raw_parts)[:240],
     }
+
+
+def record_sent_mashup_manifest(
+    fp: Path,
+    *,
+    sent_id: int,
+    out_fname: str,
+    dur_i: int,
+    w_i: int,
+    h_i: int,
+    cap: str,
+    ws_root: Path,
+    safe_write_fn: Callable[[Path, bytes], Any],
+) -> str:
+    """Record sent mashup into `mashup_manifest.json` with exact spoken script & TTS info, and return
+    a compact factual `media_desc` so both main Slavik and video_director remember every sent mashup."""
+    default_desc = f"Видео из python_repl ({out_fname}, {dur_i}с, {w_i}x{h_i})"
+    try:
+        ws_dir = fp.parent
+        comp = ws_dir / f"{fp.stem}_clips.json"
+        if not comp.is_file() and dur_i >= 3:
+            recent_cj = sorted(
+                (p for p in ws_dir.glob("*_clips.json") if p.is_file() and (time.time() - p.stat().st_mtime) <= 600),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if recent_cj:
+                comp = recent_cj[0]
+        if not comp.is_file():
+            return default_desc
+        clips_raw = json.loads(comp.read_text(encoding="utf-8"))
+        clips_list = [x for x in clips_raw if isinstance(x, dict)] if isinstance(clips_raw, list) else []
+        spoken_script = " ".join(str(x.get("word") or "").strip() for x in clips_list if str(x.get("word") or "").strip())
+        speakers = list(dict.fromkeys(str(x.get("speaker") or "").strip() for x in clips_list if str(x.get("speaker") or "").strip()))
+        tts_words = [str(x.get("word") or "").strip() for x in clips_list if x.get("kind") == "tts" and str(x.get("word") or "").strip()]
+
+        mf_p = ws_dir / "mashup_manifest.json"
+        entries = json.loads(mf_p.read_text(encoding="utf-8")) if mf_p.is_file() else []
+        if not isinstance(entries, list):
+            entries = []
+        entries = [e for e in entries if isinstance(e, dict) and int(e.get("sent_msg_id") or 0) != int(sent_id or 0)]
+        entries.append({
+            "sent_msg_id": int(sent_id or 0),
+            "video": fp.name,
+            "clips_json": comp.name,
+            "caption": str(cap or "")[:160],
+            "duration": int(dur_i or 0),
+            "clips_count": len(clips_list),
+            "speakers": speakers,
+            "spoken_script": spoken_script[:400],
+            "tts_words": tts_words[:20],
+            "ts": round(time.time(), 1),
+        })
+        safe_write_fn(mf_p, json.dumps(entries[-12:], ensure_ascii=False, indent=2).encode("utf-8"))
+
+        if spoken_script:
+            spk_s = ", ".join(speakers[:3]) if speakers else "архив"
+            tts_s = ", ".join(tts_words[:4]) if tts_words else "нет"
+            return f"Мешап ({out_fname}, {dur_i}с, {spk_s}, {len(clips_list)} кл., TTS: {tts_s}): «{spoken_script[:180]}»"
+        return default_desc
+    except Exception:
+        return default_desc
+
+
+def build_workspace_mashup_context(ws_root: Path, *, target_msg_ids: list[int]) -> tuple[str, float]:
+    """Read `mashup_manifest.json` + exact clip list for the mashup being edited so `video_director`
+    starts with 100% visibility into existing clips on disk instead of rebuilding blindly from scratch."""
+    try:
+        mf_p = ws_root / "mashup_manifest.json"
+        rows = json.loads(mf_p.read_text(encoding="utf-8")) if mf_p.is_file() else []
+        if not isinstance(rows, list):
+            rows = []
+        rows = [r for r in rows if isinstance(r, dict) and r.get("clips_json")]
+        chosen: dict[str, Any] | None = None
+        if target_msg_ids:
+            tset = {int(x) for x in target_msg_ids if int(x) > 0}
+            chosen = next((r for r in reversed(rows) if int(r.get("sent_msg_id") or 0) in tset), None)
+        if chosen is None and rows:
+            chosen = rows[-1]
+        cj_path: Path | None = None
+        if chosen and chosen.get("clips_json"):
+            cand = ws_root / Path(str(chosen["clips_json"])).name
+            if cand.is_file():
+                cj_path = cand
+        if cj_path is None:
+            cands = sorted(
+                (p for p in ws_root.glob("*_clips.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if cands:
+                cj_path = cands[0]
+        if cj_path is None:
+            return "", 0.0
+
+        clips_raw = json.loads(cj_path.read_text(encoding="utf-8"))
+        clips_list = [x for x in clips_raw if isinstance(x, dict)] if isinstance(clips_raw, list) else []
+        if not clips_list:
+            return "", 0.0
+
+        mid_s = f"msg #{chosen['sent_msg_id']}" if (chosen and chosen.get("sent_msg_id")) else "последний"
+        vid_s = f"/workspace/{chosen['video']}" if (chosen and chosen.get("video")) else "(файл видео)"
+        base_dur = float((chosen or {}).get("duration") or 0.0)
+        lines_out = [
+            "=== ТЕКУЩИЙ МЕШАП В /workspace (используй load_mashup_clips для точечной правки за 20-40 с!) ===",
+            f"Активный ролик ({mid_s}): {vid_s} | JSON: /workspace/{cj_path.name} ({len(clips_list)} клипов)",
+        ]
+        for idx, cl in enumerate(clips_list[:28]):
+            src_name = Path(str(cl.get("src") or "")).name
+            exists_tag = "OK" if (src_name and (ws_root / src_name).is_file()) else "НЕТ_НА_ДИСКЕ"
+            kind_s = str(cl.get("kind") or "clip")
+            spk_s = str(cl.get("speaker") or "?")
+            wd_s = str(cl.get("word") or "")
+            vid_id = str(cl.get("video_id") or "")
+            cut = cl.get("cut")
+            loc_s = f", {vid_id}@{round(float(cut[0]), 1)}" if (vid_id and isinstance(cut, (list, tuple)) and cut) else ""
+            lines_out.append(f"  #{idx:02d} [{kind_s}] {spk_s}: «{wd_s}» -> /workspace/{src_name} ({exists_tag}{loc_s})")
+        if len(rows) > 1:
+            hist_s = " | ".join(
+                f"#{r.get('sent_msg_id')} {r.get('video')} («{str(r.get('spoken_script') or '')[:55]}»)"
+                for r in rows[-4:]
+            )
+            lines_out.append(f"История мешапов в manifest: {hist_s}")
+        return "\n".join(lines_out), base_dur
+    except Exception:
+        return "", 0.0

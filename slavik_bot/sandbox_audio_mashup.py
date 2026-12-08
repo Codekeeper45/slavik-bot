@@ -748,9 +748,11 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 return {**rr_fin, "error": f"Ошибка финального сведения мешапа: {rr_fin.get('stderr_tail', '')[:220]}"}
 
         qa = self.preflight_verify_media(d_p, expect_audio=True)
+        cj_str = self._save_clips_sidecar(d_p, used_clips)
         return {
             "ok": True,
             "path": str(d_p),
+            "clips_json": cj_str,
             "clips_count": len(v_segs),
             "word_gap": def_gap,
             "phrase_pause": phr_gap,
@@ -759,6 +761,37 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             "preflight": qa,
             "info": qa.get("info") or self.probe_media(d_p),
         }
+
+    def _save_clips_sidecar(self, dst_path: Path, clips_list: list[dict[str, Any]]) -> str:
+        """Auto-save `<dst_stem>_clips.json` beside every rendered mashup so follow-up edit turns
+        (even after video_director / manual python_repl builds) always know exact clips & spoken words."""
+        import json as _js
+
+        try:
+            ws_root = self._ws_resolve(".")
+            cj_p = dst_path.with_name(f"{dst_path.stem}_clips.json")
+            clean_clips: list[dict[str, Any]] = []
+            for cl in clips_list:
+                if not isinstance(cl, dict):
+                    continue
+                item = dict(cl)
+                src_val = item.get("src")
+                if src_val is not None:
+                    sp = self._ws_resolve(src_val)
+                    try:
+                        rel = sp.resolve().relative_to(ws_root.resolve())
+                        item["src"] = f"/workspace/{rel.as_posix()}"
+                    except Exception:
+                        item["src"] = str(src_val)
+                clean_clips.append(item)
+            cj_p.write_text(_js.dumps(clean_clips, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                rel_cj = cj_p.resolve().relative_to(ws_root.resolve())
+                return f"/workspace/{rel_cj.as_posix()}"
+            except Exception:
+                return str(cj_p)
+        except Exception:
+            return ""
 
     def build_multivoice_track(
         self,
@@ -1104,13 +1137,31 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         # Report which clip files still exist on disk so the director replaces only missing/edited ones
         live_clips = [c for c in clips if isinstance(c, dict)]
         missing_files = [i for i, c in enumerate(live_clips) if not c.get("src") or not self._ws_resolve(str(c["src"])).is_file()]
+        spoken_script = " ".join(str(c.get("word") or "").strip() for c in live_clips if str(c.get("word") or "").strip())
+        avail_mf: list[dict[str, Any]] = []
+        if mf_p.is_file():
+            try:
+                mrows = _js.loads(mf_p.read_text(encoding="utf-8"))
+                if isinstance(mrows, list):
+                    for r in mrows[-6:]:
+                        if isinstance(r, dict):
+                            avail_mf.append({
+                                "sent_msg_id": int(r.get("sent_msg_id") or 0),
+                                "video": str(r.get("video") or ""),
+                                "clips_json": str(r.get("clips_json") or ""),
+                                "spoken_script": str(r.get("spoken_script") or "")[:160],
+                            })
+            except Exception:
+                pass
         return {
             "ok": True,
             "clips_json": f"/workspace/{cj_path.name}",
             "video": f"/workspace/{chosen['video']}" if (chosen and chosen.get("video")) else "",
             "sent_msg_id": int((chosen or {}).get("sent_msg_id") or 0),
+            "spoken_script": spoken_script,
             "clips": live_clips,
             "missing_files": missing_files,
+            "available_mashups": avail_mf,
         }
 
     @staticmethod
@@ -1446,7 +1497,8 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             if not rr["ok"]:
                 return {"ok": False, "error": f"сведение: {rr.get('stderr_tail', '')[-300:]}"}
         qa = self.preflight_verify_media(d_p, expect_audio=True)
-        return {"ok": True, "path": str(d_p), "bpm": round(bpm, 1), "grid_step": round(step, 3),
+        cj_str = self._save_clips_sidecar(d_p, clips)
+        return {"ok": True, "path": str(d_p), "clips_json": cj_str, "bpm": round(bpm, 1), "grid_step": round(step, 3),
                 "slots": report, "duration": round(total, 2), "elapsed_sec": round(time.monotonic() - t0, 1),
                 "preflight": qa}
 
