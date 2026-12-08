@@ -25,7 +25,7 @@ _dst = {dst}
 _rep = {{'file': _dst}}
 _res = fetch_archive_words(lines=_lines, fresh={fresh}) or {{}}
 for _k in ('words_total', 'from_archive', 'phrase_clips', 'spliced_words', 'voiced_by_tts', 'not_made',
-           'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
+           'resolved_forms', 'near_forms', 'tts_skipped_no_voice', 'ear_check', 'error'):
     if _res.get(_k) is not None:
         _rep[_k] = _res.get(_k)
 _rep['prep_sec'] = _res.get('elapsed_sec')

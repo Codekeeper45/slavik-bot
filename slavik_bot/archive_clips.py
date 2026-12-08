@@ -51,6 +51,82 @@ CHECK_PROMPT = ("Это короткий кусок русской речи. З�
                 "Если речи нет, верни пустую строку.")
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 _CYR_RE = re.compile(r"[а-яё]", re.I)
+_LATIN_RE = re.compile(r"^[a-z]{3,}$")
+_COMMON_OPENERS = frozenset({
+    "я", "ты", "он", "она", "оно", "мы", "вы", "они", "но", "не", "ни", "да", "нет", "это", "вот", "как", "что",
+    "кто", "где", "все", "так", "там", "тут", "тоже", "просто", "очень", "тебя", "меня", "себя", "его", "ему",
+    "ее", "их", "нам", "вам", "мне", "тебе", "если", "когда", "или", "для", "про", "при", "под", "над", "без",
+})
+_LAT_DIGRAPHS = (
+    ("shch", "щ"), ("sch", "щ"), ("sh", "ш"), ("ch", "ч"), ("zh", "ж"), ("kh", "х"), ("ph", "ф"),
+    ("th", "т"), ("ck", "к"), ("qu", "кв"), ("oo", "у"), ("ee", "и"), ("ea", "и"), ("ou", "ау"),
+    ("ay", "ей"), ("ey", "ей"), ("yu", "ю"), ("ya", "я"), ("yo", "е"), ("ts", "ц"),
+)
+_LAT_MAP = str.maketrans({
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г", "h": "х", "i": "и",
+    "j": "дж", "k": "к", "l": "л", "m": "м", "n": "н", "o": "о", "p": "п", "q": "к", "r": "р",
+    "s": "с", "t": "т", "u": "у", "v": "в", "w": "в", "x": "кс", "y": "и", "z": "з",
+})
+
+
+def _latin_to_cyrillic_candidates(word: str) -> list[str]:
+    """Phonetic Russian Cyrillic transliterations of an ASCII Latin token (e.g. Gemini->гемини, Hurt->харт, Alone->алон)."""
+    w = (word or "").strip().lower()
+    if not _LATIN_RE.match(w):
+        return []
+    out: list[str] = []
+
+    def _tr(src: str, *, ur_ar: bool = False, soft_c: bool = False) -> str:
+        s = src
+        if ur_ar:
+            s = s.replace("ur", "ar")
+        if soft_c:
+            s = re.sub(r"c(?=[eiy])", "s", s)
+        for dg, rep in _LAT_DIGRAPHS:
+            s = s.replace(dg, rep)
+        # Letter-by-letter for remaining ASCII chars
+        return s.translate(_LAT_MAP)
+
+    bases = [w]
+    if len(w) >= 4 and w.endswith("e") and w[-2] not in "aeiouy":
+        bases.append(w[:-1])  # silent English final 'e' (alone -> alon -> алон/элон)
+    for b in bases:
+        for ur_ar, soft_c in ((False, False), (True, True)):
+            c = _tr(b, ur_ar=ur_ar, soft_c=soft_c)
+            if c and c not in out:
+                out.append(c)
+            if c.startswith("а") and ("э" + c[1:]) not in out:
+                out.append("э" + c[1:])
+    return out[:4]
+
+
+def _pick_name_near_form(raw_word: str, near_forms: list[str]) -> str:
+    """Resolve an inflected/typo proper name (e.g. 'Зафирия'->'зафирий', 'Тае'->'тая') to an exact archive form
+    before falling back to TTS, without altering common Russian words or unrelated stems."""
+    if not raw_word or not raw_word[0].isupper() or not near_forms:
+        return ""
+    w = _norm(raw_word)
+    if len(w) < 3 or w in _COMMON_OPENERS or not _CYR_RE.search(w):
+        return ""
+    cands = [_norm(str(nf)) for nf in near_forms if nf]
+    if len(w) == 3 and w[2] in "аяеуюиы":
+        sibs = [nf for nf in cands if len(nf) == 3 and nf[:2] == w[:2] and nf[2] in "аяеуюиы" and nf != w]
+        if sibs:
+            # Prefer nominative (-а/-я) when picking a 3-letter name case variant (Тае -> Тая)
+            nom = [nf for nf in sibs if nf[2] in "ая"]
+            return nom[0] if nom else sibs[0]
+        return ""
+    if len(w) >= 4:
+        for nf in cands:
+            if len(nf) < 4 or nf == w or abs(len(nf) - len(w)) > 1:
+                continue
+            min_l = min(len(w), len(nf))
+            pref = 0
+            while pref < min_l and w[pref] == nf[pref]:
+                pref += 1
+            if pref >= max(3, min_l - 2) and difflib.SequenceMatcher(None, w, nf).ratio() >= 0.80:
+                return nf
+    return ""
 _streams: dict[str, tuple[float, dict[str, Any]]] = {}
 _resolve_locks: dict[str, asyncio.Lock] = {}
 _CACHE_IO_LOCK = threading.Lock()
@@ -779,18 +855,60 @@ async def prepare_word_clips(
     # in one line (phrase clips: their own intonation and room, Owner 08.12)
     by_line: dict[int, dict[str, Any]] = {}
     runs_by_line: dict[int, list[dict[str, Any]]] = {}
+    resolved_forms: dict[str, str] = {}
     for li, ln in enumerate(lines):
-        if not str(ln.get("text") or "").strip():
+        raw_line_txt = str(ln.get("text") or "").strip()
+        if not raw_line_txt:
             continue
-        by_line[li] = await asyncio.to_thread(arch.words, str(ln.get("text")), speaker=str(ln.get("speaker") or ""),
-                                              limit=CANDIDATES_WIDE + 2)
+        spk_l = str(ln.get("speaker") or "")
+        by_line[li] = await asyncio.to_thread(arch.words, raw_line_txt, speaker=spk_l, limit=CANDIDATES_WIDE + 2)
+        line_toks = [tk for tk in toks if tk["line"] == li]
+        r_words = dict((by_line[li] or {}).get("words") or {})
+        r_near = dict((by_line[li] or {}).get("near_forms") or {})
+        extra_lookup: list[str] = []
+        lat_map: dict[int, list[str]] = {}
+        line_changed = False
+        for tk in line_toks:
+            if r_words.get(tk["norm"]):
+                continue
+            nf_list = [f.get("form") for f in (r_near.get(tk["norm"]) or []) if isinstance(f, dict) and f.get("form")]
+            picked_nf = _pick_name_near_form(tk["word"], nf_list)
+            if picked_nf:
+                resolved_forms[tk["word"]] = picked_nf.capitalize() if tk["word"][:1].isupper() else picked_nf
+                tk["norm"] = picked_nf
+                tk["word"] = picked_nf.capitalize() if tk["word"][:1].isupper() else picked_nf
+                extra_lookup.append(picked_nf)
+                line_changed = True
+            elif _LATIN_RE.match(tk["norm"]):
+                lat_cands = _latin_to_cyrillic_candidates(tk["norm"])
+                if lat_cands:
+                    lat_map[id(tk)] = lat_cands
+                    extra_lookup.extend(lat_cands)
+        if extra_lookup:
+            extra_res = await asyncio.to_thread(
+                arch.words, " ".join(dict.fromkeys(extra_lookup)), speaker=spk_l, limit=CANDIDATES_WIDE + 2
+            )
+            ex_words = (extra_res or {}).get("words") or {}
+            r_words.update(ex_words)
+            for tk in line_toks:
+                if id(tk) in lat_map:
+                    hit_cyr = next((c for c in lat_map[id(tk)] if ex_words.get(c)), "")
+                    if hit_cyr:
+                        disp = hit_cyr.capitalize() if tk["word"][:1].isupper() else hit_cyr
+                        resolved_forms[tk["word"]] = disp
+                        tk["norm"] = hit_cyr
+                        tk["word"] = disp
+                        line_changed = True
+            if isinstance(by_line[li], dict):
+                by_line[li]["words"] = r_words
+        phrase_text = " ".join(tk["word"] for tk in line_toks) if line_changed else raw_line_txt
         if PHRASES and hasattr(arch, "phrases"):
             try:
                 runs_by_line[li] = (await asyncio.to_thread(
-                    arch.phrases, str(ln.get("text")), speaker=str(ln.get("speaker") or ""), limit=CANDIDATES_WIDE)
+                    arch.phrases, phrase_text, speaker=spk_l, limit=CANDIDATES_WIDE)
                 ).get("chunks") or []
             except Exception as e:  # noqa: BLE001 - phrases are a bonus: words still cover everything
-                log.info("phrases %s: %s", ln.get("text"), e)
+                log.info("phrases %s: %s", phrase_text, e)
     for tk in toks:
         r = by_line.get(tk["line"]) or {}
         tk["cands"] = list((r.get("words") or {}).get(tk["norm"]) or [])
@@ -1078,6 +1196,7 @@ async def prepare_word_clips(
         "spliced_words": spliced,
         "voiced_by_tts": tts_used,
         "not_made": missing,
+        **({"resolved_forms": resolved_forms} if resolved_forms else {}),
         **({"near_forms": near_missing} if near_missing else {}),
         **({"tts_skipped_no_voice": sorted(tts_no_voice_speakers)} if tts_no_voice_speakers else {}),
         "ear_check": checks,

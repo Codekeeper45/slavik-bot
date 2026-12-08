@@ -516,3 +516,76 @@ async def test_llm_stt_escalating_429_hear_clip_fallback_and_bad_audio_model_cac
     assert t1 == "Гемини" and t2 == "Гемини"
     assert proxy_calls == 1
 
+
+@pytest.mark.asyncio
+async def test_archive_clips_proper_name_near_form_and_latin_translit_before_tts(tmp_path, monkeypatch):
+    from slavik_bot import archive_clips as ac
+    from slavik_bot.tool_domains.toster_archive import TosterArchive
+
+    # 1. Pure helpers
+    assert ac._pick_name_near_form("Зафирия", ["зафирий"]) == "зафирий"
+    assert ac._pick_name_near_form("Тае", ["таю", "тая"]) == "тая"
+    assert ac._pick_name_near_form("Красавчик", ["красава"]) == ""
+    assert ac._pick_name_near_form("зафирия", ["зафирий"]) == ""
+    assert "гемини" in ac._latin_to_cyrillic_candidates("Gemini")
+    assert "харт" in ac._latin_to_cyrillic_candidates("Hurt")
+    assert "алон" in ac._latin_to_cyrillic_candidates("Alone")
+
+    # 2. End-to-end prepare_word_clips recovers 'Ринат Зафирия' -> continuous phrase 'Ринат Зафирий',
+    #    'Тае Буран' -> continuous phrase 'Тая Буран', and 'Rinat' -> 'Ринат' with ZERO TTS calls!
+    dbp = _make_archive_db(
+        tmp_path / "names.db",
+        utts=[
+            (1, "v1", 10.0, 15.0, "Гемини", "bubble", 0.99, "В левом углу Ринат Зафирий и Тая Буран"),
+        ],
+        words=[
+            ("v1", 0, 10.0, 10.3, "В"),
+            ("v1", 1, 10.3, 10.7, "левом"),
+            ("v1", 2, 10.7, 11.1, "углу"),
+            ("v1", 3, 11.2, 11.7, "Ринат"),
+            ("v1", 4, 11.7, 12.3, "Зафирий"),
+            ("v1", 5, 12.4, 12.6, "и"),
+            ("v1", 6, 12.7, 13.1, "Тая"),
+            ("v1", 7, 13.1, 13.7, "Буран"),
+        ],
+    )
+    ta = TosterArchive(dbp)
+
+    async def _fake_resolve(vid):
+        return {"video": {"url": "v"}, "audio": {"url": "a"}}
+
+    async def _fake_cut_video(vid, st, en, dst):
+        dst.write_bytes(b"MP4" + b"0" * 1024)
+        return True
+
+    tts_called: list[str] = []
+
+    async def _fake_tts(text, speaker):
+        tts_called.append(text)
+        return b"OGG"
+
+    monkeypatch.setattr(ac, "resolve_streams", _fake_resolve)
+    monkeypatch.setattr(ac, "cut_video", _fake_cut_video)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    res = await ac.prepare_word_clips(
+        ta,
+        [
+            {"speaker": "Гемини", "text": "Ринат Зафирия"},
+            {"speaker": "Гемини", "text": "Тае Буран"},
+            {"speaker": "Гемини", "text": "Rinat"},
+        ],
+        write=lambda n, b: (ws / n).write_bytes(b) and f"/workspace/{n}",
+        stt=None,
+        tts=_fake_tts,
+        cache_dir=tmp_path / "cache",
+        tts_fill=True,
+    )
+    assert res["ok"] is True
+    assert tts_called == [] and res["voiced_by_tts"] == []
+    assert res["from_archive"] == 5
+    assert "Ринат Зафирий" in res["phrase_clips"]
+    assert "Тая Буран" in res["phrase_clips"]
+    assert res["resolved_forms"] == {"Зафирия": "Зафирий", "Тае": "Тая", "Rinat": "Ринат"}
+
+
