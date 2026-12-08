@@ -32,11 +32,11 @@ log = logging.getLogger("slavik.video_director")
 DEFAULT_VIDEO_DIRECTOR_MODEL = "gpt-6.2-sol"
 DEFAULT_VIDEO_DIRECTOR_EFFORT = "medium"
 DIRECTOR_MAX_ROUNDS = 18
-DIRECTOR_WALL_BUDGET_SEC = 540.0
+DIRECTOR_WALL_BUDGET_SEC = 420.0
 # The director's own loop stops this early; the rest is for the fallback assembly (07.12, #28566: three AI images at
 # ~2 min each ate all 540 s, nothing was rendered and the chat got «без объяснения причины»).
-DIRECTOR_FALLBACK_RESERVE_SEC = 75.0
-DIRECTOR_RENDER_NUDGE_SEC = 120.0
+DIRECTOR_FALLBACK_RESERVE_SEC = 60.0
+DIRECTOR_RENDER_NUDGE_SEC = 100.0
 
 # Runs in the chat sandbox when the director ends without sending: the newest video made in this run, else a beat
 # edit from the pictures and the track it already prepared. A result is always better than «не получилось».
@@ -160,7 +160,8 @@ def _build_director_system_prompt(
         "моменты» → `fresh=True`): ищет цельные фразы (в т.ч. имена в именительном падеже вроде «Тая Буран», а не «Тае»!), точные "
         "границы слов, прослушивает каждое слово, склеивает недостающее из двух слов персонажа или озвучивает его верифицированным "
         "голосом. Если `res.get('tts_skipped_no_voice')` (у персонажа нет верифицированного голоса, напр. Кими) и есть `not_made` — "
-        "НЕ озвучивай чужим голосом: подбери реальные слова персонажа (`toster_archive` action=words/find) и пересоберёшь чисто! "
+        "НЕ озвучивай чужим голосом и НЕ качай 5 клипов вручную по одному: подбери реальную перефразированную реплику персонажа "
+        "(`toster_archive` action=words/find) и сразу передай её целиком в ОДИН вызов `fetch_archive_words(lines=[...])` → `build_sentence_mashup`! "
         "Свои куски (download_media, ручная нарезка) НЕ склеивай как есть: каждый сначала `trim_to_words(path, текст)` — иначе "
         "остаются огрызки соседних слов (#4695). Речь/диалог → `build_sentence_mashup(clips=res['clips'], dst=..., word_gap=0.10, "
         "phrase_pause=0.30, crossfade_ms=25)`, не concat; песня → `fetch_synced_lyrics(title, artist)` + `download_audio(...)` "
@@ -331,6 +332,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
     for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
         rem = deadline - time.monotonic()
+        if deliver and _delivered_now() and rem <= 30.0:
+            break
         if rem <= 12.0:
             log.warning("video_director reached wall budget (%ds) on round %d", int(DIRECTOR_WALL_BUDGET_SEC), r_idx)
             stop_reason = f"кончилось время ({int(time.monotonic() - t0)} с, раунд {r_idx})"
@@ -486,7 +489,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         f"QA={'OK' if qa_checked_after_repl else 'не подтверждён'}]\n"
         f"Статус доставки: {status_tag}\n"
         + ("В ответе чату без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил» — это мем-формат, "
-           "пометки ломают шутку (решение Owner).\n" if is_mashup else "")
+           "пометки ломают шутку (решение Owner).\n" if (is_mashup or is_toster) else "")
         + "\n"
         + (f"{final_report}\n" if final_report else "")
         + (f"Причина остановки: {stop_reason}.\n" if stop_reason else "")

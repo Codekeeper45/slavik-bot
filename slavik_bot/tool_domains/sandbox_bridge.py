@@ -1557,7 +1557,7 @@ class SandboxBridgeMixin:
             sm = getattr(c, "stream_moments", None)
             if sm is None:
                 raise RuntimeError("нарезатор моментов недоступен")
-            aud_mdl = c.chat.get("audio_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            aud_mdl = c.chat.get("audio_model_override") or c.settings.default_audio_model
             if method == "media_index":
                 self._consume_rpc_budget("media_index", non_owner_max=1, owner_max=3)
                 running = sum(1 for t in sm._tasks.values() if not t.done())
@@ -1618,7 +1618,7 @@ class SandboxBridgeMixin:
             else:
                 fp, raw = self._read_ws_file(str(tgt or ""), max_bytes=8 * 1024 * 1024)
                 mime = mimetypes.guess_type(fp.name)[0] or "audio/ogg"
-            aud_mdl = c.chat.get("audio_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            aud_mdl = c.chat.get("audio_model_override") or c.settings.default_audio_model
             return await c.llm.transcribe_audio(raw, mime_type=mime, model=aud_mdl)
 
         if method == "list_stickers":

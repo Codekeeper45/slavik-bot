@@ -2110,59 +2110,72 @@ class LLMClient:
         cd_km = getattr(self, "_gemini_429_until", None)
         if cd_km is None:
             cd_km = self._gemini_429_until = {}
-        now_m = time.monotonic()
-        for gm in stt_models:
-            for _ in range(len(keys)):
-                k_idx = self._stt_key_idx % len(keys)
-                self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
-                if (gm, k_idx) in dead_km or now_m < float(cd_km.get((gm, k_idx), 0.0)):
-                    continue
-                key = keys[k_idx]
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
-                try:
-                    r = await self._http.post(
-                        url,
-                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                        json=payload,
-                        timeout=25.0,
-                    )
-                    if r.status_code == 200:
-                        data = r.json()
-                        parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-                        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                        if txt and not is_stt_refusal(txt):
-                            um = data.get("usageMetadata") or {}
-                            self._dispatch_usage(
-                                subsystem="audio",
-                                model=gm,
-                                input_tokens=int(um.get("promptTokenCount") or 0),
-                                output_tokens=int(um.get("candidatesTokenCount") or 0),
-                                ok=True,
-                            )
-                            log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
-                            return txt
-                        if txt and is_stt_refusal(txt):
-                            log.warning("Gemini STT %s returned refusal boilerplate, skipping: %s", gm, txt[:100])
-                            continue
-                    elif r.status_code == 404 and "new users" in r.text.lower():
-                        dead_km.add((gm, k_idx))
-                        log.debug("Gemini STT %s key#%d unavailable for new users (cached skip)", gm, k_idx + 1)
+        strikes_km = getattr(self, "_gemini_429_strikes", None)
+        if strikes_km is None:
+            strikes_km = self._gemini_429_strikes = {}
+        stt_sem = getattr(self, "_gemini_stt_sem", None)
+        if stt_sem is None:
+            stt_sem = self._gemini_stt_sem = asyncio.Semaphore(2)
+        # Fast-path exit (<0.01ms) when every (model, key) pair is currently dead or cooling down
+        now_pre = time.monotonic()
+        if all((gm, ki) in dead_km or now_pre < float(cd_km.get((gm, ki), 0.0)) for gm in stt_models for ki in range(len(keys))):
+            return ""
+        async with stt_sem:
+            for gm in stt_models:
+                for _ in range(len(keys)):
+                    k_idx = self._stt_key_idx % len(keys)
+                    self._stt_key_idx = (self._stt_key_idx + 1) % len(keys)
+                    if (gm, k_idx) in dead_km or time.monotonic() < float(cd_km.get((gm, k_idx), 0.0)):
                         continue
-                    elif r.status_code in (401, 403, 429, 503) or (
-                        r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
-                    ):
-                        if r.status_code == 429:
-                            cd_km[(gm, k_idx)] = time.monotonic() + 60.0
-                        elif r.status_code in (400, 401, 403):
+                    key = keys[k_idx]
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
+                    try:
+                        r = await self._http.post(
+                            url,
+                            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                            json=payload,
+                            timeout=25.0,
+                        )
+                        if r.status_code == 200:
+                            strikes_km.pop((gm, k_idx), None)
+                            data = r.json()
+                            parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                            txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                            if txt and not is_stt_refusal(txt):
+                                um = data.get("usageMetadata") or {}
+                                self._dispatch_usage(
+                                    subsystem="audio",
+                                    model=gm,
+                                    input_tokens=int(um.get("promptTokenCount") or 0),
+                                    output_tokens=int(um.get("candidatesTokenCount") or 0),
+                                    ok=True,
+                                )
+                                log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
+                                return txt
+                            if txt and is_stt_refusal(txt):
+                                log.warning("Gemini STT %s returned refusal boilerplate, skipping: %s", gm, txt[:100])
+                                continue
+                        elif r.status_code == 404 and "new users" in r.text.lower():
                             dead_km.add((gm, k_idx))
-                        log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
+                            log.debug("Gemini STT %s key#%d unavailable for new users (cached skip)", gm, k_idx + 1)
+                            continue
+                        elif r.status_code in (401, 403, 429, 503) or (
+                            r.status_code == 400 and ("api key not valid" in r.text.lower() or "api_key_invalid" in r.text.lower())
+                        ):
+                            if r.status_code == 429:
+                                st = int(strikes_km.get((gm, k_idx), 0)) + 1
+                                strikes_km[(gm, k_idx)] = st
+                                cd_km[(gm, k_idx)] = time.monotonic() + min(1800.0, 120.0 * (3 ** (st - 1)))
+                            elif r.status_code in (400, 401, 403):
+                                dead_km.add((gm, k_idx))
+                            log.warning("Gemini STT %s key#%d HTTP %s, rotating...", gm, k_idx + 1, r.status_code)
+                            continue
+                        else:
+                            log.warning("Gemini STT %s HTTP %s: %s", gm, r.status_code, r.text[:160])
+                            break
+                    except Exception as e:
+                        log.warning("Gemini STT %s key#%d error: %s", gm, k_idx + 1, type(e).__name__)
                         continue
-                    else:
-                        log.warning("Gemini STT %s HTTP %s: %s", gm, r.status_code, r.text[:160])
-                        break
-                except Exception as e:
-                    log.warning("Gemini STT %s key#%d error: %s", gm, k_idx + 1, type(e).__name__)
-                    continue
         return ""
 
     WORD_TIME_MODELS = ("fish-audio/transcribe-2-pro:free", "elevenlabs/scribe-v2")
@@ -2213,7 +2226,20 @@ class LLMClient:
 
     async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
         """Short-clip transcription with a caller's prompt (word mashup ear check); '' when STT is unavailable."""
-        return await self._transcribe_gemini_direct(wav_bytes, mime_type="audio/wav", prompt=prompt)
+        txt = await self._transcribe_gemini_direct(wav_bytes, mime_type="audio/wav", prompt=prompt)
+        if txt:
+            return txt
+        if wav_bytes and self.settings.openrouter_api_key:
+            try:
+                # Independent OpenRouter STT fallback when all direct Gemini keys hit 429 (prefer Scribe as 2nd ear)
+                wt = await self.word_times(wav_bytes, language="ru", model="elevenlabs/scribe-v2")
+                if not wt:
+                    wt = await self.word_times(wav_bytes, language="ru")
+                if wt:
+                    return " ".join(str(w.get("word") or "").strip() for w in wt if str(w.get("word") or "").strip())
+            except Exception as e:  # noqa: BLE001
+                log.debug("hear_clip OpenRouter fallback failed: %s", type(e).__name__)
+        return ""
 
     async def transcribe_audio(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg", model: Optional[str] = None, *, timestamps: bool = False
@@ -2237,7 +2263,10 @@ class LLMClient:
             )
             if direct_txt and not is_stt_refusal(direct_txt):
                 return direct_txt
-        if now >= float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
+        bad_audio_models = getattr(self, "_audio_proxy_bad_models", None)
+        if bad_audio_models is None:
+            bad_audio_models = self._audio_proxy_bad_models = set()
+        if mdl not in bad_audio_models and now >= float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
             b64 = base64.b64encode(audio_bytes).decode("ascii")
             m_low = (mime_type or "audio/ogg").lower()
             if "ogg" in m_low or "opus" in m_low:
@@ -2278,6 +2307,9 @@ class LLMClient:
                 if any(code in err_s for code in ("403", "503", "auth_unavailable", "disabled")):
                     self._audio_proxy_cooldown_until = time.monotonic() + 1800.0
                     log.warning("Audio proxy %s failed (%s) — cooling down 30m", mdl, err_s[:120])
+                elif "audio_input_unavailable" in err_s.lower() or ("400" in err_s and "audio" in err_s.lower()):
+                    bad_audio_models.add(mdl)
+                    log.warning("Audio proxy model %s does not accept audio input (cached skip)", mdl)
                 else:
                     log.warning("Audio transcription via %s failed: %s — trying Gemini direct STT fallback", mdl, e)
         if not prefer_direct and has_direct_keys:

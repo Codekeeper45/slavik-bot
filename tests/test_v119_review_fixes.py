@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -441,3 +442,74 @@ async def test_sandbox_bridge_trim_dst_strip_and_unvoiced_kimi_guard(tmp_path, m
     assert r_tr["ok"] is True
     assert seen_dest["name"] == "gem_b_cut.mp4"
     assert r_tr["path"] == "/workspace/gem_b_cut.mp4"
+
+    # 3. transcribe_audio RPC must use default_audio_model, NEVER text-only aux_model
+    aud_file = ws / "clip.ogg"
+    aud_file.write_bytes(b"OggS" + b"0" * 64)
+    seen_aud = {}
+
+    async def _fake_transcribe(raw, *, mime_type="audio/ogg", model=None):
+        seen_aud["model"] = model
+        return "привет мир"
+
+    ctx.llm = SimpleNamespace(transcribe_audio=_fake_transcribe)
+    ctx.db = SimpleNamespace(get_setting=AsyncMock(return_value="gpt-6.1-terra"))
+    txt = await ex._sandbox_rpc("transcribe_audio", {"target": "/workspace/clip.ogg"})
+    assert txt == "привет мир"
+    assert seen_aud["model"] == ctx.settings.default_audio_model
+
+
+@pytest.mark.asyncio
+async def test_llm_stt_escalating_429_hear_clip_fallback_and_bad_audio_model_cache(tmp_path):
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    s = Settings(
+        db_path=tmp_path / "s.db",
+        google_genai_api_keys=("k1",),
+        openrouter_api_key="or-key",
+        default_audio_model="gemini-3.8-flash",
+    )
+    llm = LLMClient(s)
+    gemini_calls = 0
+    or_models: list[str] = []
+
+    async def _fake_post(url, **kw):
+        nonlocal gemini_calls
+        if "generativelanguage.googleapis.com" in url:
+            gemini_calls += 1
+            return SimpleNamespace(status_code=429, text="quota exceeded", json=lambda: {})
+        if "/audio/transcriptions" in url:
+            mdl = (kw.get("data") or {}).get("model", "")
+            or_models.append(mdl)
+            return SimpleNamespace(
+                status_code=200, text="{}",
+                json=lambda: {"words": [{"word": "Гемини", "start": 0.1, "end": 0.4}]},
+            )
+        raise AssertionError(f"unexpected URL {url}")
+
+    llm._http = SimpleNamespace(post=_fake_post)
+    # 1. Parallel hear_clip calls: Gemini direct 429s once per model, then cools down fast and falls back to Scribe
+    res = await asyncio.gather(*(llm.hear_clip(b"RIFF" + b"0" * 120, "check") for _ in range(4)))
+    assert all(r == "Гемини" for r in res)
+    assert gemini_calls <= 6  # bounded by Semaphore(2) and live cooldown, NOT 4*3=12
+    assert "elevenlabs/scribe-v2" in or_models
+    # Subsequent call hits 0 Gemini endpoints (instant fast-path exit during escalating cooldown)
+    before = gemini_calls
+    assert await llm.hear_clip(b"RIFF" + b"0" * 120, "check") == "Гемини"
+    assert gemini_calls == before
+
+    # 2. transcribe_audio caches HTTP 400 audio_input_unavailable models so they are never retried
+    proxy_calls = 0
+
+    async def _bad_proxy(*a, **kw):
+        nonlocal proxy_calls
+        proxy_calls += 1
+        raise RuntimeError('400: {"error":{"code":"audio_input_unavailable"}}')
+
+    llm.chat_complete = _bad_proxy
+    t1 = await llm.transcribe_audio(b"OggS" + b"0" * 120, model="gpt-6.1-terra")
+    t2 = await llm.transcribe_audio(b"OggS" + b"0" * 120, model="gpt-6.1-terra")
+    assert t1 == "Гемини" and t2 == "Гемини"
+    assert proxy_calls == 1
+
