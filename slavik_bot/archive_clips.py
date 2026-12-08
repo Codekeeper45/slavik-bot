@@ -60,8 +60,19 @@ def _norm(s: str) -> str:
     return (s or "").lower().replace("ё", "е")
 
 
+_RU_VOWEL_FOLD = str.maketrans("ое", "аи")
+
+
 def _close(a: str, b: str) -> bool:
-    return a == b or (len(a) >= 3 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.8)
+    if a == b:
+        return True
+    if len(a) >= 3 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.8:
+        return True
+    # Russian unstressed vowel reduction (аканье о~а, иканье е~и): «Гимене» == «Гемини», «харашо» == «хорошо»
+    if len(a) >= 5 and len(b) >= 5 and abs(len(a) - len(b)) <= 1:
+        if a.translate(_RU_VOWEL_FOLD) == b.translate(_RU_VOWEL_FOLD):
+            return True
+    return False
 
 
 def _phrase_verdict(tt: list[str], heard: str) -> str:
@@ -145,9 +156,10 @@ def heard_verdict(target: str, heard: str) -> str:
         if len(core) >= 2 and x.endswith("-") and (t.startswith(core) or _close(core, t[:len(core)])):
             return "cut_tail"
     if len(toks) == 1 and len(toks[0]) >= 3:       # no hyphen, but plainly a piece of the word
-        if t.endswith(toks[0]):
+        tok0 = toks[0]
+        if t.endswith(tok0) or (len(tok0) >= 4 and len(tok0) < len(t) and _close(tok0, t[-len(tok0):])):
             return "cut_head"
-        if t.startswith(toks[0]):
+        if t.startswith(tok0) or (len(tok0) >= 4 and len(tok0) < len(t) and _close(tok0, t[:len(tok0)])):
             return "cut_tail"
     return "miss"
 
