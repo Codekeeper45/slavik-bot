@@ -1,14 +1,14 @@
 ---
 type: "Справочник"
 title: "Глобальная архитектура и карта подсистем Slavik Bot"
-description: "Уровень 2: общая карта 9 подсистем Slavik Bot v10.9 внутри единого процесса Python, 52 агентных инструмента, 6 чат-игр с «Башней», 8 модульных роутеров /api/v2, связи, хранилища и последствия изменений."
+description: "Уровень 2: общая карта 9 подсистем Slavik Bot v11.9.3 внутри единого процесса Python, 54 глобальных инструмента + чат-скоуп toster_archive, видео-режиссёр GPT 6.2 Sol, конвейер архивных мешапов, отложенная доставка media_outbox и graceful SIGTERM."
 tags:
   - architecture
   - system-map
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T04:04:00.416Z
+    at: 2026-12-08T08:41:15.500Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -38,7 +38,7 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-07T04:04:00.416Z" }
+generated: { by: "antigravity", at: "2026-12-08T08:41:15.500Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -54,20 +54,22 @@ flowchart TB
     subgraph External["Внешний мир и провайдеры"]
         TG["Telegram MTProto"]
         OG["OpenCode Go (LLM, Decision-1, Embeddings)"]
-        CP["Local CliProxy (Chat/Vision/Image)"]
-        GG["Google GenAI (Gemini TTS / STT)"]
-        FA["Fish Audio (TTS)"]
-        WEB["Интернет / Tavily / Pinterest / yt-dlp"]
-        DK["Docker Daemon (Python песочница)"]
+        CP["Local CliProxy (Chat/Vision/Image/Video Director)"]
+        OR["OpenRouter (Video stealth/tinsel-alpha, STT word_times)"]
+        GG["Google GenAI (Gemini TTS / direct STT)"]
+        FA["Fish Audio (s3-pro-free TTS)"]
+        TA[("toster.db (RO архив шоу)")]
+        WEB["Интернет / Tavily / Pinterest / yt-dlp / LRCLIB"]
+        DK["Docker Daemon (Python песочница + Kimo MCP)"]
     end
 
     subgraph Runtime["Единый asyncio-процесс (slavik_bot/main.py)"]
-        MAIN["main.py (запуск, Uvicorn, maintenance_loop)"]
+        MAIN["main.py (запуск, _Server SIGTERM, maintenance_loop)"]
         BOT["SlavikUserbot (tg_client.py, context_enrichment.py, history_sync.py)"]
-        SEND["AntiBanSender (burst_sender.py)"]
-        LLM["LLMClient (llm.py, style_coach.py, gemini_tts.py, fish_voice.py)"]
+        SEND["Доставка (burst_sender.py, media_outbox.py)"]
+        LLM["LLMClient (llm.py, style_coach.py, video_director.py, gemini_tts.py, fish_voice.py)"]
         MEM["Память 3.0 (memory_engine/, memory.py, vector_memory.py, living_engine.py)"]
-        TOOLS["ToolExecutor (tools.py, tool_domains/*, stream_moments.py, sandbox_repl.py, skills_forge.py, netguard.py)"]
+        TOOLS["ToolExecutor (tools.py, tool_domains/*, archive_clips.py, word_splice.py, sandbox_repl.py, sandbox_audio_mashup.py)"]
         VIS["Визуальный контур (ref_engine.py, art_pipeline.py, album_batch.py, media_gate.py, sticker_pack.py)"]
         QUOTA["QuotaManager (quotas.py)"]
         OBS["Наблюдаемость и оценка (telemetry.py, pricing.py, benchmark_suite.py, shadow_bench/*, diagnostics.py)"]
@@ -93,9 +95,11 @@ flowchart TB
 
     LLM --> OG
     LLM --> CP
+    LLM --> OR
     LLM --> GG
     LLM --> FA
     TOOLS --> DK
+    TOOLS --> TA
     TOOLS --> WEB
     TOOLS --> VIS
     TOOLS --> MEM
@@ -116,11 +120,11 @@ flowchart TB
 
 | # | Подсистема | Ключевые файлы | Зачем существует (роль) | Главные связи | Последствия изменений (blast radius) |
 |---|---|---|---|---|---|
-| 1 | **Точка входа и жизненный цикл** | `slavik_bot/main.py`, `slavik_bot/config.py` | Собирает единый `asyncio`-процесс: инициализирует телеметрию, SQLite, `LLMClient`, `SlavikUserbot`, `FastAPI/Uvicorn` и фоновый `maintenance_loop`. | Создаёт и соединяет все верхнеуровневые объекты. | Ошибка в `main.py` или `Settings` ломает старт всего сервиса и панели одновременно. |
-| 2 | **Telegram-ядро, обогащение и доставка** | `tg_client.py`, `burst_sender.py`, `commands.py`, `context_enrichment.py`, `history_sync.py`, `typos.py`, `harness.py` | Слушает живые чаты через `Telethon`, дозагружает пробелы истории из Telegram (`history_sync`), обогащает контекст реплаев, контролирует игнор-лист и доставляет ответы с нативным HTML и упоминаниями `tg://user?id=`. | Вызывает квоты, память, LLM, инструменты, визуальный контур и телеметрию. | Центральный узел системы; см. [Жизненный цикл хода в Telegram, контекст и антибан-доставка](../mechanisms/telegram-turn-lifecycle.md). |
-| 3 | **LLM-шлюз, Decision-1, StyleCoach и голос** | `llm.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Скрывает различия между OpenCode Go, CliProxy, Google GenAI и Fish Audio (`s2.1-pro-free`), держит fallback-цепочки, оценивает вклинивания Decision-1, даёт опционального режиссёра стиля `StyleCoach` и синтезирует голос. | Используется ботом, памятью, визуальным контуром и live-экзаменами. | Сбой роутинга, KV-кэша или формата usage ломает ответы и биллинг; см. [LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур](../mechanisms/llm-models-and-voice.md). |
+| 1 | **Точка входа и жизненный цикл** | `slavik_bot/main.py`, `slavik_bot/config.py`, `scripts/restart_guard.py` | Собирает единый `asyncio`-процесс: инициализирует телеметрию, SQLite, `LLMClient`, `SlavikUserbot`, `FastAPI/Uvicorn` (подкласс `_Server`, не перебрасывающий `SIGTERM` до `finally`) и `maintenance_loop`. | Создаёт и соединяет все верхнеуровневые объекты; гарантирует штатный `bot.stop()` и сохранение незавершённых артов. | Ошибка в `main.py` или `Settings` ломает старт сервиса и панели, а обход `_Server` обрывает незавершённые ходы при рестарте. |
+| 2 | **Telegram-ядро, обогащение и доставка** | `tg_client.py`, `burst_sender.py`, `media_outbox.py`, `commands.py`, `context_enrichment.py`, `history_sync.py`, `typos.py`, `harness.py` | Слушает живые чаты через `Telethon`, дозагружает пробелы истории (`history_sync`), доставляет ответы через `AntiBanSender` (с корректным `thread_id` при `reply_to=0`) и досылает отложенные рендеры из `data/outbox/` через тикер `media_outbox.py`. | Вызывает квоты, память, LLM, инструменты, визуальный контур и телеметрию. | Центральный узел системы; см. [Жизненный цикл хода в Telegram](../mechanisms/telegram-turn-lifecycle.md). |
+| 3 | **LLM-шлюз, Decision-1, Video Director и голос** | `llm.py`, `video_director.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Скрывает различия между OpenCode Go, CliProxy, OpenRouter (видео `stealth/tinsel-alpha` и пословный STT `word_times`), Google GenAI (с эскалируемым 429-кулдауном) и Fish Audio (`s3-pro-free` с 20 верифицированными голосами шоу ТостерСкрипт), запускает субагента `video_director` (`gpt-6.2-sol`). | Используется ботом, памятью, архивным мешап-конвейером, визуальным контуром и экзаменами. | Сбой роутинга, KV-кэша или STT-фолбеков ломает ответы, видео-QA и биллинг; см. [LLM-шлюз, роутинг моделей, Decision-1 и голос](../mechanisms/llm-models-and-voice.md). |
 | 4 | **Память 3.0 и гибридный поиск** | `memory_engine/*`, `memory.py`, `vector_memory.py`, `living_engine.py` | Хранит долговременные факты, портреты людей, ассоциативный граф, векторные эмбеддинги (`gemini-embedding-2`) и поддерживает федерацию между чатами. | Читается перед каждым ходом (System 1 ≤50ms) и обновляется в фоне (System 2). | Изменения схемы или recall влияют на качество всех ответов и KV-cache; см. [Память 3.0, ассоциативный граф и гибридный поиск](../mechanisms/memory-3-and-graph.md). |
-| 5 | **Инструменты (52), игры («Башня»), StreamMoments, песочница и навыки** | `tools.py`, `tool_domains/*` (вкл. `chat_info.py`, `dispatch.py`, `sandbox_bridge.py`, `primitives.py`, `chat_history.py`, `schemas.py`), `stream_moments.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `netguard.py`, `games.py`, `clocktower/*` (`roles_snv.py`, `grimoire.py`, `night_order.py`, `day_voting.py`, `board_render.py`, `tg_bridge.py`), `video_meme.py` | Даёт Славику 52 ортогональных инструмента за фасадом `ToolExecutor` (включая прямой zero-Docker `chat_info`, `style_consult`, `telegram_poll`, локальный SQL/аналитику), а также Host Runtime v2 для 6 живых чат-игр с ЛС-мостом и полным движком **«Башня: Секты и Фиалки»** (30 ролей) и хостовый нарезатор видео `StreamMoments`. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `tg_bridge.py` связывает `ChatGameManager` с Telethon DM/опросами/картами. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`; см. [Агентные инструменты](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
+| 5 | **Инструменты (54 + `toster_archive`), видео-студия, архивные мешапы и игры** | `tools.py`, `tool_domains/*` (вкл. `schemas.py`, `dispatch.py`, `sandbox_bridge.py`, `toster_archive.py`, `archive_find.py`, `archive_mashup.py`, `chat_info.py`, `chat_history.py`, `primitives.py`), `archive_clips.py`, `word_splice.py`, `sandbox_repl.py`, `sandbox_worker.py`, `sandbox_audio_mashup.py`, `sandbox_video_helpers.py`, `video_director.py`, `kimo_mcp.py`, `stream_moments.py`, `skills_forge.py`, `games.py`, `clocktower/*`, `video_meme.py` | Даёт Славику 54 глобальных инструмента + чат-скоуп `toster_archive` (в т.ч. `action='mashup'`), конвейер пословной нарезки и склейки речи из архива (`archive_clips`, `word_splice`), видео- и аудио-студию (`sandbox_audio_mashup`, `sandbox_video_helpers`, `kimo_mcp`), Host Runtime v2 для 6 чат-игр («Башня: Секты и Фиалки») и `StreamMoments`. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `video_director` работает в том же `/workspace` и `ToolExecutor`. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`, бюджет `TOOL_SCHEMAS < 31 100` симв.; см. [Инструменты, видео-режиссёр, песочница и навыки](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `media_utils.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы персонажей, генерирует арты (до 6 за ход с Visual QA) и склеивает арты + веб-картинки хода в единый Telegram-альбом (`TurnAlbum`), а `MediaEgressGate` проверяет исходящие медиа (включая `send_album` песочницы). | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели-генератора (без локальных NSFW-цензоров); см. [Визуальный контур](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход токенов и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` по просьбе админов и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот либо заблокирует чат, либо откроет неограниченный расход API; см. [Квоты, тарифные планы, управление активностью и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Shadow Bench (229) и ИИ-Экзаменатор** | `telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`, `time_parser.py`, `scripts/*` | Записывает каждое действие в JSONL и SQLite, считает расход ₽/$, честный 5-столповый скоринг, гоняет 20/20 детерминированных экзаменов и 229-кейсовый изолированный Shadow Bench со 100% покрытием всех 52 тулов. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
@@ -173,7 +177,7 @@ sequenceDiagram
 1. **Единый процесс + локальный SQLite (`data/slavik.db`):** в `main.py` и `db.py` бот, панель, полнотекстовый поиск FTS5, векторный индекс, индекс `StreamMoments` и вся телеметрия работают на одном локальном файле SQLite без Redis, Postgres и внешних очередей. Запись сериализуется через `asyncio.Lock` (`_write_lock`, `_vec_lock`).
 2. **Zero-bundler фронтенд для ARM64 (`Kubik`):** согласно `PRODUCT.md`, веб-панель состоит из `web_ui.html`, вынесенного дизайн-слоя `slavik_bot/static/panel/base.css` + `panel.css` и нативных ES-модулей в `slavik_bot/static/panel/`, чтобы не требовать Node/Webpack-сборки на сервере.
 3. **Fail-closed защита веб-панели:** в `web_panel.py` пустой `WEB_PANEL_TOKEN` полностью блокирует API (`401`), браузерная сессия хранит серверный отзываемый токен вместо сырого мастер-ключа, `security_headers` выставляет `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` и `Cache-Control: no-store`, а `verify_same_origin()` в `panel/deps.py` fail-closed отклоняет мутирующие cookie-запросы без валидного `Origin`/`Referer` (`/api/*`, `/api/v2/*`, `/api/login`, `/api/logout`).
-4. **Независимая живучесть при остановке:** блок `finally` в `main.py` последовательно останавливает `maintenance_loop`, `bot.stop()` (с отменой задач `StreamMoments`), `llm.close()` и `db.close()`, перехватывая ошибки каждого шага отдельно.
+4. **Независимая живучесть и graceful SIGTERM при остановке:** подкласс `_Server(uvicorn.Server)` в `slavik_bot/main.py` перехватывает `SIGINT`/`SIGTERM` для выхода из `server.serve()`, но не перебрасывает сигнал повторно (иначе `uvicorn` 0.29+ убивал процесс до `finally`), поэтому блок `finally` гарантированно отменяет `maintenance_loop`, вызывает `bot.stop()` (дренируя активные задачи, арты и `StreamMoments`), `llm.close()` и `db.close()`. Перед рестартом на Kubik запускается `scripts/restart_guard.py`.
 5. **Очистка и авто-снапшоты по расписанию:** `maintenance_loop` в `slavik_bot/main.py` снимает глобальный начальный снапшот индекса (`chat_id=None`) при старте или смене `bot_version`, каждые 15 минут запускает сжатие истории активных чатов, а каждый час записывает глобальный снапшот в `benchmark_snapshots` и вызывает `db.prune_old_records()`.
 6. **Конституция разработки (`AGENTS.md`):** в корневом `AGENTS.md` закреплены 10 статей Конституции Славика (включая Ст. 6 о передаче фильтрации генерации фото самой модели, Ст. 7 об ИИ-осознанности параметров, Ст. 8–10 о реальных контрактах тестов, безопасности промптов и чистой диагностике) и 6 правил операционного регламента.
 
