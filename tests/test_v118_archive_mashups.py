@@ -451,3 +451,136 @@ def test_restart_guard_sees_running_art_jobs_and_turns():
     ev.append({"ts": 110, "event": "art_job_result", "data": {"job_id": "2cd317c2"}})
     ev.append({"ts": 111, "event": "turn_end", "turn_id": "t2"})
     assert rg.scan([_j.dumps(e, ensure_ascii=False) for e in ev], since=0) == []
+
+
+# ---- phrase clips (08.12, Owner: «не только отдельные слова, а целые подходящие фразы») ----
+
+def test_phrases_finds_the_longest_runs_a_speaker_said_in_one_line(tmp_path):
+    a = _db(tmp_path / "t.db")
+    r = a.phrases("я в спальне а сестру видела", speaker="Девстраль")
+    got = [(c["start"], c["len"], c["phrase"]) for c in r["chunks"]]
+    # «Я в спальне, а сестру не видела»: «я в спальне а сестру» is one run, «видела» is a lone word (no run)
+    assert got == [(0, 5, "я в спальне а сестру")]
+    cd = r["chunks"][0]["cands"][0]
+    assert cd["aligned"] and cd["start_sec"] == pytest.approx(100.02, abs=0.005)       # cut of «Я»
+    assert cd["end_sec"] == pytest.approx(101.6 + 0.33, abs=0.005)                     # cut end of «сестру»
+    assert a.phrases("в игре", speaker="Девстраль")["chunks"] == []                   # Тостер said it, not her
+    assert a.phrases("я в игре", speaker="Тостер")["chunks"] == []          # his lines have no word timings
+
+
+@pytest.mark.parametrize("target,heard,verdict", [
+    ("у нас будет", "у нас будет", "exact"),
+    ("у нас будет", "у нас бу-", "cut_tail"),
+    ("у нас будет", "нас будет", "cut_head"),
+    ("у нас будет", "у нас будет свадьба", "tail"),
+    ("у нас будет", "ну у нас будет", "head"),
+    ("у нас будет", "у вас будет", "exact"),           # one misheard word inside a 3-run: an STT slip
+    ("я люблю свету", "я люблю конфеты", "miss"),      # the last word is not a piece of «свету»
+    ("у нас", "у вас", "miss"),                        # a 2-run allows no slip
+    ("у нас", "", "silent"),
+    ("просыпается мафия", "сыпается мафия", "cut_head"),    # fuzzy-close, but the «про» is gone
+    ("город засыпает", "город засыпа", "cut_tail"),
+])
+def test_phrase_verdict(target, heard, verdict):
+    assert ac.heard_verdict(target, heard) == verdict
+
+
+def test_locate_finds_a_run_in_word_timestamps(monkeypatch):
+    windows: list[tuple[float, float]] = []
+
+    async def fake_wav(vid, st, en, pad=True):
+        windows.append((round(st, 3), round(en, 3)))
+        return b"w"
+
+    async def loc(wav):
+        return [{"word": "ну", "start": 0.6, "end": 0.8}, {"word": "у", "start": 1.0, "end": 1.08},
+                {"word": "нас", "start": 1.1, "end": 1.35}, {"word": "будет!", "start": 1.4, "end": 1.8},
+                {"word": "свадьба", "start": 1.9, "end": 2.4}]
+
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    monkeypatch.setattr(ac, "TAIL_EXTEND", False)
+    cd = {"video_id": "v", "start_sec": 50.0, "end_sec": 51.0}
+    got = asyncio.run(ac.locate_word("у нас будет", cd, [(loc, 0.0, 0.0)], asyncio.Semaphore(2)))
+    # widened to the neighbours, never trimmed in: «ну» ends at 0.8, «свадьба» starts at 1.9
+    assert got == (pytest.approx(49.93), pytest.approx(50.86))
+    assert windows[0][1] - windows[0][0] == pytest.approx(ac.LOCATE_LEN + 0.5, abs=0.01)   # longer window
+
+
+def _fake_media(monkeypatch, cuts_heard):
+    async def fake_resolve(vid):
+        return {}
+
+    async def fake_wav(vid, st, en, pad=True):
+        cuts_heard.append((round(st, 3), round(en, 3)))
+        return f"{vid}|{st:.3f}|{en:.3f}".encode()
+
+    async def fake_cut_video(vid, st, en, dst):
+        Path(dst).write_bytes(b"m" * 4000)
+        return True
+
+    async def fake_run(cmd, timeout=60.0):
+        Path(cmd[-1]).write_bytes(b"mp4")
+        return True
+
+    async def fake_still(vid, at, dst):
+        return False
+
+    monkeypatch.setattr(ac, "resolve_streams", fake_resolve)
+    monkeypatch.setattr(ac, "cut_audio_wav", fake_wav)
+    monkeypatch.setattr(ac, "cut_video", fake_cut_video)
+    monkeypatch.setattr(ac, "_run", fake_run)
+    monkeypatch.setattr(ac, "still_frame", fake_still)
+
+
+def test_prepare_takes_a_whole_run_as_one_clip(tmp_path, monkeypatch):
+    a = _db(tmp_path / "t.db")
+    _fake_media(monkeypatch, [])
+
+    async def stt(wav: bytes) -> str:
+        st, en = (float(x) for x in wav.decode().split("|")[1:])
+        return "я в спальне" if en - st > 0.6 else "видела"
+
+    res = asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "Я в спальне видела"}],
+                                            write=lambda n, d: f"/workspace/{n}", stt=stt, tts=None,
+                                            cache_dir=tmp_path / "cache"))
+    assert [(c["word"], c["kind"], c["words_in_clip"]) for c in res["clips"]] == [
+        ("Я в спальне", "archive", 3), ("видела", "archive", 1)]
+    assert res["phrase_clips"] == ["Я в спальне"] and res["from_archive"] == 4
+
+
+def test_a_clipped_run_falls_back_to_single_words(tmp_path, monkeypatch):
+    a = _db(tmp_path / "t.db")
+    _fake_media(monkeypatch, [])
+
+    async def stt(wav: bytes) -> str:
+        st, en = (float(x) for x in wav.decode().split("|")[1:])
+        if en - st > 0.6:
+            return "я в спаль-"        # the run is clipped on every try and occurrence
+        return {100.02: "я", 100.42: "в", 100.82: "спальне"}.get(round(st, 2), "мимо")
+
+    res = asyncio.run(ac.prepare_word_clips(a, [{"speaker": "Девстраль", "text": "я в спальне"}],
+                                            write=lambda n, d: f"/workspace/{n}", stt=stt, tts=None,
+                                            cache_dir=tmp_path / "cache"))
+    assert [c["word"] for c in res["clips"]] == ["я", "в", "спальне"]
+    assert res["phrase_clips"] == []
+
+
+def test_heard_clips_are_remembered_across_mashups(tmp_path, monkeypatch):
+    a = _db(tmp_path / "t.db")
+    _fake_media(monkeypatch, [])
+    heard: list[str] = []
+
+    async def stt(wav: bytes) -> str:
+        heard.append(wav.decode())
+        st, en = (float(x) for x in wav.decode().split("|")[1:])
+        return "я в спальне" if en - st > 0.6 else "видела"
+
+    run = lambda: asyncio.run(ac.prepare_word_clips(  # noqa: E731
+        a, [{"speaker": "Девстраль", "text": "Я в спальне видела"}], write=lambda n, d: f"/workspace/{n}",
+        stt=stt, tts=None, cache_dir=tmp_path / "cache"))
+    first = run()
+    n_first = len(heard)
+    second = run()
+    assert n_first >= 2 and len(heard) == n_first                 # nothing heard again
+    assert [c["word"] for c in second["clips"]] == [c["word"] for c in first["clips"]]
+    assert [c["cut"] for c in second["clips"]] == [c["cut"] for c in first["clips"]]

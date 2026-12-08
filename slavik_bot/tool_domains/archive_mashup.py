@@ -1,0 +1,119 @@
+"""toster_archive(action="mashup"): a character says a given text in clips from the show, in one call (v11.9).
+
+A shortcut, not a new engine (Owner 08.12): the same sandbox helpers the director calls, in one python_repl run:
+fetch_archive_words (phrase runs first, then single words, TTS for the rest) -> build_sentence_mashup ->
+verify_mashup -> send_video. No 10-15 director rounds (6-8 min) for a plain «X says Y»: ~1-2 min.
+Everything stays in the chat's /workspace (clips, the video, <name>_clips.json), so python_repl or
+video_director can edit the result afterwards.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+
+MARK = "__MASHUP__"
+MAX_LINES = 12
+MAX_CHARS = 600
+
+_CODE = """
+import json as _j
+_lines = _j.loads({lines})
+_dst = {dst}
+_rep = {{'file': _dst}}
+_res = fetch_archive_words(lines=_lines) or {{}}
+for _k in ('words_total', 'from_archive', 'phrase_clips', 'voiced_by_tts', 'not_made', 'ear_check', 'error'):
+    _rep[_k] = _res.get(_k)
+_rep['prep_sec'] = _res.get('elapsed_sec')
+if _res.get('clips'):
+    _j.dump(_res['clips'], open(_dst.rsplit('.', 1)[0] + '_clips.json', 'w'), ensure_ascii=False)
+    _rep['clips_json'] = _dst.rsplit('.', 1)[0] + '_clips.json'
+    _b = build_sentence_mashup(clips=_res['clips'], dst=_dst, **_j.loads({build_kw})) or {{}}
+    _rep['built'] = bool(_b.get('ok'))
+    _rep['build_error'] = _b.get('error')
+    if _b.get('ok'):
+        _v = verify_mashup(_dst, {expected}) or {{}}
+        _rep['verify'] = {{k: _v.get(k) for k in ('score', 'missing', 'extra')}}
+        if {deliver}:
+            _s = send_video(_dst, caption={caption}) or {{}}
+            _rep['sent'] = bool(_s.get('ok'))
+            _rep['send_error'] = _s.get('error')
+print({mark} + _j.dumps(_rep, ensure_ascii=False, default=str))
+"""
+
+
+def _lines_from_args(args: dict[str, Any]) -> list[dict[str, str]]:
+    raw = args.get("lines")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    out: list[dict[str, str]] = []
+    if isinstance(raw, list):
+        for x in raw[:MAX_LINES]:
+            if isinstance(x, dict) and str(x.get("text") or "").strip():
+                out.append({"speaker": str(x.get("speaker") or args.get("speaker") or "").strip(),
+                            "text": str(x.get("text") or "").strip()})
+    if not out and str(args.get("query") or "").strip():
+        out = [{"speaker": str(args.get("speaker") or "").strip(), "text": str(args.get("query")).strip()}]
+    total = 0
+    kept: list[dict[str, str]] = []
+    for ln in out:
+        total += len(ln["text"])
+        if total > MAX_CHARS:
+            break
+        kept.append(ln)
+    return kept
+
+
+def build_code(lines: list[dict[str, str]], *, dst: str, deliver: bool = True, caption: str = "",
+               vertical: bool = False) -> str:
+    build_kw: dict[str, Any] = {"show_source_badge": True, "fade_out": 0.6}
+    if vertical:
+        build_kw.update({"width": 720, "height": 1280})
+    expected = " ".join(ln["text"] for ln in lines)
+    return _CODE.format(lines=repr(json.dumps(lines, ensure_ascii=False)), dst=repr(dst),
+                        build_kw=repr(json.dumps(build_kw)), expected=repr(expected), deliver=bool(deliver),
+                        caption=repr(caption[:300]), mark=repr(MARK))
+
+
+def parse_report(out: str) -> dict[str, Any]:
+    m = re.search(re.escape(MARK) + r"(\{.*\})", str(out or ""))
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return {}
+
+
+async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, Any]:
+    lines = _lines_from_args(args)
+    if not lines or not all(ln["speaker"] for ln in lines):
+        return {"ok": False, "error": "mashup: передай lines=[{speaker, text}] (или query + speaker) — кто что говорит"}
+    dst = f"mashup_{int(time.time())}.mp4"
+    code = build_code(lines, dst=dst, deliver=bool(args.get("deliver", True)), caption=str(args.get("caption") or ""),
+                      vertical=bool(args.get("vertical", False)))
+    t0 = time.monotonic()
+    out = await executor.execute("python_repl", {"code": code})
+    rep = parse_report(str(out))
+    if not rep:
+        return {"ok": False, "error": "монтаж не дошёл до конца", "repl_tail": str(out)[-900:],
+                "next": "собери вручную через python_repl (fetch_archive_words → build_sentence_mashup) или video_director"}
+    rep["elapsed_sec"] = round(time.monotonic() - t0, 1)
+    sent = bool(rep.get("sent"))
+    score = float((rep.get("verify") or {}).get("score") or 0.0)
+    rep["ok"] = bool(rep.get("built"))
+    rep["status"] = ("ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ — не дублируй, ответь живо от лица Славика" if sent
+                     else "видео НЕ отправлено: " + str(rep.get("send_error") or rep.get("build_error") or rep.get("error") or "сборка не удалась"))
+    rep["answer_rule"] = ("Без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил»: "
+                          "это мем-формат, пометки ломают шутку (решение Owner).")
+    rep["edit_hint"] = (f"правки: python_repl по /workspace/{dst} и {rep.get('clips_json', '')} "
+                        "(build_sentence_mashup с другими параметрами, музыка backing_audio_path) или "
+                        "video_director(brief=..., mode='mashup') для творческой обработки")
+    if rep["ok"] and score < 0.75:
+        rep["quality_note"] = f"проверка на слух {score}: не расслышаны {(rep.get('verify') or {}).get('missing')}"
+    return rep

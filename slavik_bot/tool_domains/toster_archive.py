@@ -38,12 +38,19 @@ TOOL_SCHEMA: dict[str, Any] = {
             "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order), all_words_by_speaker — все говорящие со всеми словами запроса; "
             "videos: список видео; read: стенограмма с секунды t; words: точные таймкоды слов у speaker для нарезки; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
-            "sql: аналитический SELECT по базе, только чтение. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
+            "sql: аналитический SELECT по базе, только чтение; "
+            "mashup: готовый видеомешап «персонаж говорит текст» из реплик шоу (lines=[{speaker,text}] или query+speaker; "
+            "сначала целые фразы, потом слова, недостающее его голосом), ~1-2 мин, сам отправляет ролик; правки — python_repl по "
+            "файлам из ответа или video_director. Факт из архива подтверждай в ответе ссылкой на YouTube с таймкодом момента (поле link), чтобы было видно, откуда он взят."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql", "words"]},
+                "action": {"type": "string", "enum": ["search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "lines": {"type": "array", "items": {"type": "object", "properties": {
+                    "speaker": {"type": "string"}, "text": {"type": "string"}}},
+                    "description": "для mashup: реплики по порядку"},
+                "vertical": {"type": "boolean", "description": "для mashup: 720x1280 вместо 1280x720"},
                 "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},
@@ -63,6 +70,7 @@ RRF_K = 60.0
 SQL_MAX_ROWS = 200
 SQL_MAX_CELL = 600
 SQL_MAX_CHARS = 14000
+SQL_COUNT_CAP = 2000     # rows counted past the shown ones, so a partial list is never taken for all
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 
 
@@ -92,6 +100,7 @@ _SPEAKER_ALIASES: dict[str, str] = {
 
 
 
+PHRASE_MAX = 6          # longest run of words looked up as one clip in phrases()
 WORDS_UTT_CAP = 160      # lines heard per word in words(): enough for 5-12 good clips
 
 def _norm(s: str) -> str:
@@ -878,6 +887,115 @@ class TosterArchive:
                                        "озвучь слово его голосом (fetch_archive_words делает это сам, tts_fill=True)")
             return out
 
+    def phrases(self, text: str, *, speaker: str, limit: int = 3, max_len: int = PHRASE_MAX) -> dict[str, Any]:
+        """Runs of 2+ consecutive words of `text` that `speaker` said in ONE line, longest first, left to right.
+
+        A run is cut as one clip: the character's own intonation, one room and one loudness instead of a hop
+        between videos on every word (Owner 08.12: «не только отдельные слова, а целые подходящие фразы»).
+        chunks: [{"start": token index in text, "len", "phrase", "cands": [same fields as words()]}]."""
+        toks = [_norm(t) for t in _TOKEN_RE.findall((text or "").lower())]
+        if len(toks) < 2 or not speaker:
+            return {"chunks": []}
+        lim = max(1, min(8, int(limit or 3)))
+        with self._lock, closing(self._conn()) as conn:
+            vids = self._videos(conn)
+            allowed = {v for v, row in vids.items() if row["stage"] == "done"}
+            spk = self._speaker_names(conn, speaker)
+            if not spk or not allowed:
+                return {"chunks": []}
+            has_cuts = self._has_cuts(conn)
+            chunks: list[dict[str, Any]] = []
+            i = 0
+            while i < len(toks) - 1:
+                found = None
+                for n in range(min(max_len, len(toks) - i), 1, -1):
+                    cands = self._phrase_cands(conn, toks[i:i + n], spk, allowed, vids, has_cuts, lim)
+                    if cands:
+                        found = (n, cands)
+                        break
+                if found:
+                    chunks.append({"start": i, "len": found[0], "phrase": " ".join(toks[i:i + found[0]]),
+                                   "cands": found[1]})
+                    i += found[0]
+                else:
+                    i += 1
+            return {"chunks": chunks}
+
+    def _phrase_cands(self, conn: sqlite3.Connection, seq: list[str], spk: list[str], allowed: set[str],
+                      vids: dict[str, dict[str, Any]], has_cuts: bool, lim: int) -> list[dict[str, Any]]:
+        n = len(seq)
+        # FTS5 does not fold ё into е: every spelling of the run, capped (most words have no е at all)
+        combos: list[list[str]] = [[]]
+        for t in seq:
+            vs = self._fts_word_variants(t) if "е" in t else [t]
+            combos = [c + [v] for c in combos for v in vs][:24]
+        q = " OR ".join('"' + " ".join(c) + '"' for c in combos)
+        sph = ",".join("?" for _ in spk)
+        try:
+            utts = conn.execute(
+                "SELECT u.id, u.video_id, u.start, u.end, u.speaker, u.source, u.text "
+                "FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id "
+                f"WHERE utterances_fts MATCH ? AND u.speaker IN ({sph}) LIMIT 80", (q, *spk)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        cut_cols = ", c.cut_start, c.cut_end, c.clean_before, c.clean_after, c.score" if has_cuts else ""
+        cut_join = " LEFT JOIN word_cuts c USING(video_id, idx)" if has_cuts else ""
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for u in utts:
+            vid = str(u["video_id"])
+            if vid not in allowed:
+                continue
+            u_toks = _TOKEN_RE.findall(_norm(u["text"]))
+            pos = next((p for p in range(len(u_toks) - n + 1) if u_toks[p:p + n] == seq), -1)
+            if pos < 0:
+                continue
+            u_st, u_en = float(u["start"]), float(u["end"])
+            rows = conn.execute(
+                f"SELECT w.idx, w.start, w.end, w.text{cut_cols} FROM words w{cut_join} "
+                "WHERE w.video_id = ? AND w.start >= ? AND w.start <= ? ORDER BY w.idx",
+                (vid, u_st - 0.35, u_en + 0.05)).fetchall()
+            flat = [(r, t) for r in rows for t in _TOKEN_RE.findall(_norm(str(r["text"] or "")))]
+            k = next((p for p in range(len(flat) - n + 1) if [t for _r, t in flat[p:p + n]] == seq), -1)
+            if k < 0:
+                continue
+            r0, r1 = flat[k][0], flat[k + n - 1][0]
+            aligned = bool(has_cuts and r0["score"] is not None and r1["score"] is not None
+                           and r0["cut_start"] is not None and r1["cut_end"] is not None)
+            if aligned:
+                st, en = float(r0["cut_start"]), float(r1["cut_end"])
+            else:
+                st = float(r0["start"])
+                en = min(float(r1["end"]), float(r1["start"]) + 0.18 + 0.065 * len(seq[-1]))
+            dur = en - st
+            if not (0.12 * n <= dur <= 0.75 * n + 0.6):
+                continue
+            music = "[музыка]" in _norm(u["text"]) or "[music]" in _norm(u["text"])
+            last_txt = str(r1["text"] or "").strip()
+            score = 1.0 * aligned + 0.3 * bool(re.search(r"[.,!?;:…]$", last_txt))
+            score += 0.5 * (str(u["source"] or "") in ("bubble", "voice")) - 0.8 * music
+            score += 0.2 * (pos == 0) + 0.2 * (pos + n == len(u_toks))      # a whole sentence edge: natural intonation
+            scored.append((score, {
+                "video_id": vid, "video": str(vids.get(vid, {}).get("title") or ""),
+                "date": _date_h(str(vids.get(vid, {}).get("upload_date") or "")), "at": _clock(st),
+                "start_sec": round(st, 3), "end_sec": round(en, 3), "duration_sec": round(dur, 3),
+                "word": " ".join(str(r["text"] or "").strip() for r, _t in flat[k:k + n]),
+                "speaker": str(u["speaker"] or ""), "aligned": aligned, "clean": False, "music_under": music,
+                "quality": round(score, 2), "context": str(u["text"] or "")[:140], "link": _link(vid, st),
+                "phrase_len": n,
+            }))
+        scored.sort(key=lambda x: -x[0])
+        picked: list[dict[str, Any]] = []
+        used: set[str] = set()
+        for pass_i in (0, 1):
+            for _sc, cd in scored:
+                if len(picked) >= lim:
+                    break
+                if cd in picked or (pass_i == 0 and cd["video_id"] in used):
+                    continue
+                picked.append(cd)
+                used.add(cd["video_id"])
+        return picked
+
     def schema(self) -> dict[str, Any]:
         with self._lock, closing(self._conn()) as conn:
             vids = self._videos(conn)
@@ -926,7 +1044,7 @@ class TosterArchive:
             try:
                 cur = conn.execute(q, [str(p) for p in (params or [])])
                 cols = [d[0] for d in (cur.description or ())]
-                fetched = cur.fetchmany(lim + 1)
+                fetched = cur.fetchmany(max(lim + 1, SQL_COUNT_CAP + 1))   # count them all, show `lim`
             except sqlite3.DatabaseError as e:
                 msg = str(e)
                 if "interrupted" in msg.lower():
@@ -939,30 +1057,54 @@ class TosterArchive:
             finally:
                 conn.set_progress_handler(None, 0)
                 conn.set_authorizer(None)
-            rows_out: list[dict[str, Any]] = []
-            size = 0
-            cut = len(fetched) > lim
-            for r in fetched[:lim]:
-                row: dict[str, Any] = {}
-                for c, v in zip(cols, tuple(r)):
-                    if isinstance(v, (bytes, bytearray, memoryview)):
-                        v = f"<blob {len(bytes(v))} байт>"
-                    elif isinstance(v, str) and len(v) > SQL_MAX_CELL:
-                        v = v[:SQL_MAX_CELL] + "…"
-                    row[c] = v
-                vid_v = row.get("video_id")
-                t_v = next((row[k] for k in ("start", "t", "at", "sec") if isinstance(row.get(k), (int, float))), None)
-                if isinstance(vid_v, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid_v) and "link" not in row:
-                    row["link"] = _link(vid_v, (t_v or 0) - 2 if t_v else 0)
-                size += len(json.dumps(row, ensure_ascii=False))
-                if size > SQL_MAX_CHARS:
-                    cut = True
+            total = len(fetched)
+            needles = [m.lower().replace("ё", "е") for m in re.findall(r"(?i)like\s+'%([^%'_]{2,40})%'", q)]
+            needles += [m.lower().replace("ё", "е").rstrip("*") for m in re.findall(r"(?i)match\s+'([^'\s\"]{2,40})'", q)]
+
+            def _cell(v: str, cap: int) -> str:
+                if len(v) <= cap:
+                    return v
+                low = v.lower().replace("ё", "е")
+                pos = min((i for i in (low.find(n) for n in needles if n) if i >= 0), default=-1)
+                if pos < 0:
+                    return v[:cap] + "…"
+                a0 = max(0, pos - cap // 3)
+                return ("…" if a0 else "") + v[a0:a0 + cap] + "…"
+
+            def _rows(cap: int) -> tuple[list[dict[str, Any]], int]:
+                out_rows: list[dict[str, Any]] = []
+                used = 0
+                for r in fetched[:lim]:
+                    row: dict[str, Any] = {}
+                    for c, v in zip(cols, tuple(r)):
+                        if isinstance(v, (bytes, bytearray, memoryview)):
+                            v = f"<blob {len(bytes(v))} байт>"
+                        elif isinstance(v, str):
+                            v = _cell(v, cap)
+                        row[c] = v
+                    vid_v = row.get("video_id")
+                    t_v = next((row[k] for k in ("start", "t", "at", "sec") if isinstance(row.get(k), (int, float))), None)
+                    if isinstance(vid_v, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid_v) and "link" not in row:
+                        row["link"] = _link(vid_v, (t_v or 0) - 2 if t_v else 0)
+                    used += len(json.dumps(row, ensure_ascii=False))
+                    if used > SQL_MAX_CHARS:
+                        break
+                    out_rows.append(row)
+                return out_rows, used
+
+            # 08.12 (#763225): Gemma's 400-char lines filled the budget at 8 of 24 rows and the answer called the 8
+            # «all». Long texts shrink to a snippet around the searched word until every row fits.
+            for cap in (SQL_MAX_CELL, 260, 160, 90):
+                rows_out, _used = _rows(cap)
+                if len(rows_out) >= min(lim, total):
                     break
-                rows_out.append(row)
-            out = {**base, "columns": cols, "row_count": len(rows_out), "truncated": cut,
-                   "elapsed_ms": int((time.monotonic() - t0) * 1000), "rows": rows_out}
-            if cut:
-                out["note"] = "показана часть строк: агрегируй (GROUP BY, COUNT) или добавь LIMIT/фильтр"
+            shown = len(rows_out)
+            out = {**base, "columns": cols, "row_count": shown,
+                   "rows_total": (f"{SQL_COUNT_CAP}+" if total > SQL_COUNT_CAP else total),
+                   "truncated": shown < total, "elapsed_ms": int((time.monotonic() - t0) * 1000), "rows": rows_out}
+            if shown < total:
+                out["note"] = (f"показано {shown} из {out['rows_total']} строк — это НЕ полный список: не называй показанное "
+                               "«всеми»; дочитай остальное (LIMIT/OFFSET, узкий фильтр) или посчитай COUNT/GROUP BY")
             return out
 
 
