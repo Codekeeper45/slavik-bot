@@ -945,6 +945,54 @@ def extract_inline_reactions(text: str, default_msg_id: int) -> tuple[str, list[
     return cleaned, found
 
 
+_INLINE_STICKER_RE = re.compile(
+    r"\[\s*(sticker|gif|стикер|гифка|гиф)\s*:\s*([^\[\]\r\n]{1,90}?)\s*\]",
+    flags=re.I,
+)
+_CODE_SPAN_SPLIT_RE = re.compile(r"(```[\s\S]*?```|`[^`\r\n]+`)")
+
+
+def extract_inline_stickers(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Strip inline `[sticker: <doc_id or query>]` and `[gif: <doc_id or query>]` tags from LLM reply.
+
+    Allows Slavik to send a sticker or GIF naturally in a single LLM pass (zero extra tool roundtrips),
+    either solo (empty remaining text) or paired with a short quip. Leaves fenced/inline code untouched.
+    Returns `(clean_text, [(kind, value)])` capped at 1 media tag per turn to prevent sticker spam.
+    """
+    if not text:
+        return "", []
+    low = text.lower()
+    if not any(k in low for k in ("sticker", "gif", "стикер", "гиф")):
+        return text, []
+
+    found: list[tuple[str, str]] = []
+
+    def _sub(m: re.Match[str]) -> str:
+        raw_k = (m.group(1) or "").strip().lower()
+        val = re.sub(r"\s+", " ", (m.group(2) or "")).strip().strip("«»\"'")
+        if not val or len(val) > 85:
+            return m.group(0)
+        # Never mistake copied chat history labels like "[стикер: Стикер 🐈 из пака ...]" for an outgoing tag
+        if val.lower().startswith("стикер ") and "из пака" in val.lower():
+            return m.group(0)
+        kind = "gif" if raw_k in ("gif", "гиф", "гифка") else "sticker"
+        # Accept doc_id=12345 syntax gracefully too
+        m_id = re.fullmatch(r"(?:doc_?id|id)\s*=\s*(\d{5,22})", val, flags=re.I)
+        if m_id:
+            val = m_id.group(1)
+        if not found:
+            found.append((kind, val))
+        return " "
+
+    parts = _CODE_SPAN_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _INLINE_STICKER_RE.sub(_sub, parts[i])
+    cleaned = "".join(parts)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, found
+
+
 def enrich_sticker_mood_tags(alt_emoji: str, pack_title: str = "") -> str:
     """Build rich searchable mood tags for any installed Telegram sticker from its emoji + pack title."""
     em = (alt_emoji or "").strip()

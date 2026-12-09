@@ -1092,31 +1092,40 @@ async def search_live_telegram_sticker(
                 seen_ids.add(did)
                 docs.append(d)
 
-    if emoji.strip():
+    if query.strip():
+        q_tries: list[str] = [query.strip()[:64]]
+        en_tr = _translate_ru_gif_query(query)
+        if en_tr and en_tr.lower() != q_tries[0].lower():
+            q_tries.append(en_tr[:64])
+        for q_cur in q_tries:
+            if len(docs) >= 6:
+                break
+            try:
+                # Never over-constrain SearchStickersRequest with a strict emoticons=[emoji] filter:
+                # Telegram often returns 0 results for (RU keyword + rare emoji) pairs like ("рулетка", "🎲")!
+                r_q = await asyncio.wait_for(
+                    client(
+                        SearchStickersRequest(
+                            q=q_cur,
+                            emoticons=[],
+                            lang_code=["ru", "en"],
+                            offset=0,
+                            limit=12,
+                            hash=0,
+                        )
+                    ),
+                    timeout=8.0,
+                )
+                _add_docs(getattr(r_q, "stickers", None) or [])
+            except Exception as e:
+                log.debug("SearchStickersRequest(%r) failed: %s", q_cur, e)
+
+    if emoji.strip() and len(docs) < 6:
         try:
             r_em = await asyncio.wait_for(client(GetStickersRequest(emoticon=emoji.strip()[:8], hash=0)), timeout=8.0)
             _add_docs(getattr(r_em, "stickers", None) or [])
         except Exception as e:
             log.debug("GetStickersRequest failed: %s", e)
-
-    if query.strip() and len(docs) < 6:
-        try:
-            r_q = await asyncio.wait_for(
-                client(
-                    SearchStickersRequest(
-                        q=query.strip()[:64],
-                        emoticons=([emoji.strip()[:8]] if emoji.strip() else []),
-                        lang_code=["ru", "en"],
-                        offset=0,
-                        limit=12,
-                        hash=0,
-                    )
-                ),
-                timeout=8.0,
-            )
-            _add_docs(getattr(r_q, "stickers", None) or [])
-        except Exception as e:
-            log.debug("SearchStickersRequest failed: %s", e)
 
     if not docs:
         return {"ok": False, "error": f"В Telegram не нашлось стикеров по запросу «{query or emoji}»."}

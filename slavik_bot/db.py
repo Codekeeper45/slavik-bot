@@ -738,6 +738,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("turn_traces", "phases_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("chat_feedback", "actor_name", "TEXT NOT NULL DEFAULT ''"),
     ("messages", "reactions_json", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "buttons_json", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
@@ -1048,6 +1049,7 @@ class Database:
         commit: bool = True,
         thread_id: int = 0,
         prune: bool = True,
+        buttons_json: str = "",
     ) -> None:
         now = ts or time.time()
         # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
@@ -1058,20 +1060,21 @@ class Database:
             await self.conn.execute(
                 """
                 INSERT INTO messages
-                (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id, buttons_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                     sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
                     sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
                     reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
                     text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
                     media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
-                    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END
+                    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END,
+                    buttons_json = CASE WHEN excluded.buttons_json != '' THEN excluded.buttons_json ELSE messages.buttons_json END
                 """,
                 (
                     chat_id, msg_id, sender_id, sender_name or "", sender_username or "",
                     reply_to_msg_id, text or "", media_type or "", media_desc or "",
-                    1 if is_bot else 0, now, int(thread_id or 0),
+                    1 if is_bot else 0, now, int(thread_id or 0), buttons_json or "",
                 ),
             )
             if prune and msg_id % 100 == 0:
@@ -1431,14 +1434,32 @@ class Database:
                 out[int(row["msg_id"])] = str(row["media_desc"] or "")
         return out
 
-    async def update_message_text(self, chat_id: int, msg_id: int, text: str) -> bool:
+    async def update_message_buttons(self, chat_id: int, msg_id: int, buttons_json: str) -> bool:
+        """Persist refreshed inline/reply keyboard buttons for an existing message."""
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE messages SET buttons_json = ? WHERE chat_id = ? AND msg_id = ?",
+                (buttons_json or "", int(chat_id), int(msg_id)),
+            )
+            await self.conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def update_message_text(
+        self, chat_id: int, msg_id: int, text: str, *, buttons_json: Optional[str] = None
+    ) -> bool:
         """Apply a Telegram edit to the stored copy and invalidate/sync its hybrid search index."""
         new_text = text or ""
         async with self._vec_lock:
             async with self._write_lock:
-                cur = await self.conn.execute(
-                    "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (new_text, chat_id, msg_id)
-                )
+                if buttons_json is not None:
+                    cur = await self.conn.execute(
+                        "UPDATE messages SET text = ?, buttons_json = ? WHERE chat_id = ? AND msg_id = ?",
+                        (new_text, buttons_json or "", chat_id, msg_id),
+                    )
+                else:
+                    cur = await self.conn.execute(
+                        "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (new_text, chat_id, msg_id)
+                    )
                 updated = (cur.rowcount or 0) > 0
                 if updated:
                     vcur = await self.conn.execute(

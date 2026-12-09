@@ -815,6 +815,7 @@ class ChatHistoryMixin:
             # In forum topics, a top-level message has reply_to_msg_id == topic_id (not a human reply)
             if mtid > 0 and rep_id and int(rep_id) == mtid:
                 rep_id = None
+            from ..bot_buttons import extract_buttons_from_message, serialize_buttons_json
             return {
                 "msg_id": int(m.id),
                 "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
@@ -825,6 +826,7 @@ class ChatHistoryMixin:
                 "text": (m.raw_text or "")[:420],
                 "has_media": bool(m.media),
                 "media_type": type(m.media).__name__ if m.media else "",
+                "buttons_json": serialize_buttons_json(extract_buttons_from_message(m)),
                 "is_target": (int(m.id) == mid),
             }
 
@@ -855,6 +857,7 @@ class ChatHistoryMixin:
                 "text": txt,
                 "has_media": bool(mt),
                 "media_type": mt,
+                "buttons_json": str(r["buttons_json"] or "") if (isinstance(r, dict) or (hasattr(r, "keys") and "buttons_json" in r.keys())) else "",
                 "is_target": (rid == mid),
             }
 
@@ -880,15 +883,15 @@ class ChatHistoryMixin:
         if not by_id and self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
             try:
                 async with self.ctx.db.conn.execute(
-                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
+                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
                        FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
                          FROM messages WHERE chat_id=? AND msg_id <= ? ORDER BY msg_id DESC LIMIT ?
                        )
                        UNION
-                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
+                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
                        FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
                          FROM messages WHERE chat_id=? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?
                        )
                        ORDER BY msg_id ASC""",
@@ -1842,6 +1845,7 @@ class ChatHistoryMixin:
                 is_own = False
                 sid = int(c.settings.owner_id or sid)
                 sname = "Owner (с аккаунта Славика)"
+            from ..bot_buttons import extract_buttons_from_message, serialize_buttons_json
             mtid = msg_topic_hint.get(int(m.id)) or self._msg_topic_id(m)
             rows.append({
                 "msg_id": int(m.id),
@@ -1857,6 +1861,7 @@ class ChatHistoryMixin:
                 "media_type": mk,
                 "media_kind": mk,
                 "media_desc": media_descs.get(int(m.id), ""),
+                "buttons_json": serialize_buttons_json(extract_buttons_from_message(m)),
                 "is_bot": is_own,
                 "is_self": is_own,
                 "is_tg_bot": is_tg_bot,

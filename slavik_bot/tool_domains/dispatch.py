@@ -1027,6 +1027,16 @@ class ToolDispatchMixin:
                         return f"Картинка персонажа «{h['title']}» отправлена."
                 return f"В Фандом-БД нет картинки по запросу '{q}'."
 
+            if name == "click_bot_button":
+                from ..bot_buttons import click_message_button
+                return await click_message_button(
+                    c,
+                    message_id=int(args.get("message_id") or 0),
+                    button_text=str(args.get("button_text") or ""),
+                    row=int(args.get("row") if args.get("row") is not None else -1),
+                    col=int(args.get("col") if args.get("col") is not None else -1),
+                )
+
             if name == "send_sticker":
                 return await self._send_sticker_by_id(
                     int(args.get("doc_id") or 0),

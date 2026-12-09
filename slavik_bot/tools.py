@@ -1607,7 +1607,39 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 if sent_sid_l:
                     await self._record_bot_media(sent_sid_l, "sticker", f"Стикер {lalt} (Telegram live): {ldesc[:120]}")
                 c.sent_media_in_turn = True
-                return f"Стикер найден в Telegram и отправлен (msg_id=#{sent_sid_l or 0} | doc_id={ldid} | {lalt} | описание: «{ldesc[:90]}»)."
+                cap_note_l = ""
+                if caption.strip():
+                    cap_txt_l = caption.strip()[:900]
+                    cap_ids_l = await c.sender.send_burst(
+                        c.client, c.chat_id, cap_txt_l, reply_to=c.msg_id, burst_enabled=False, max_burst=1, thread_id=c.thread_id
+                    )
+                    cap_mid_l = int(cap_ids_l[0]) if cap_ids_l else 0
+                    if cap_mid_l:
+                        await c.db.save_message(
+                            chat_id=c.chat_id, msg_id=int(cap_mid_l), sender_id=int(getattr(c, "bot_id", 0) or 0),
+                            sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
+                            sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt_l, is_bot=True, thread_id=c.thread_id,
+                        )
+                        c.sent_msg_ids.append(int(cap_mid_l))
+                    c.sent_texts_in_turn.append(cap_txt_l)
+                    cap_note_l = f" Подпись отправлена следом (#{cap_mid_l or 0})."
+                return f"Стикер найден в Telegram и отправлен (msg_id=#{sent_sid_l or 0} | doc_id={ldid} | {lalt} | описание: «{ldesc[:90]}»).{cap_note_l}"
+
+        # Always fall back to local 800+ installed/chat stickers when live_search returned nothing (fixes #3352!)
+        if not match and (query.strip() or emoji.strip() or pack.strip()) and hasattr(c.db, "search_stickers"):
+            for _q_fb, _em_fb in (
+                (query, emoji),
+                (query, ""),
+                ("", emoji),
+            ):
+                if not (_q_fb.strip() or _em_fb.strip() or pack.strip()):
+                    continue
+                cands_fb, _ = await search_stickers_hybrid(
+                    c.db, c.vec_mem, query=_q_fb, emoji=_em_fb, pack=pack, chat_id=int(c.chat_id), limit=6,
+                )
+                if cands_fb:
+                    match = cands_fb[0]
+                    break
 
         if not match:
             if int(doc_id or 0) > 0:
@@ -1642,10 +1674,27 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 f"Стикер {match.get('alt_emoji','')} из пака «{match.get('pack_title') or match.get('pack_short') or ''}»: {str(match.get('description') or '')[:120]}",
             )
         c.sent_media_in_turn = True
+        cap_note = ""
+        if caption.strip():
+            # Telegram stickers do not support native captions — send the caption as a follow-up text message (#3345 fix!)
+            cap_txt = caption.strip()[:900]
+            cap_ids = await c.sender.send_burst(
+                c.client, c.chat_id, cap_txt, reply_to=c.msg_id, burst_enabled=False, max_burst=1, thread_id=c.thread_id
+            )
+            cap_mid = int(cap_ids[0]) if cap_ids else 0
+            if cap_mid:
+                await c.db.save_message(
+                    chat_id=c.chat_id, msg_id=int(cap_mid), sender_id=int(getattr(c, "bot_id", 0) or 0),
+                    sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
+                    sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt, is_bot=True, thread_id=c.thread_id,
+                )
+                c.sent_msg_ids.append(int(cap_mid))
+            c.sent_texts_in_turn.append(cap_txt)
+            cap_note = f" Подпись отправлена следом (#{cap_mid or 0})."
         st_desc = str(match.get("description") or match.get("mood_tags") or "")[:90]
         return (
             f"Стикер отправлен (msg_id=#{sent_sid or 0} | doc_id={eff_doc_id} | {match['alt_emoji']} | "
-            f"пак=«{match.get('pack_title') or match.get('pack_short')}» | описание: «{st_desc}»)."
+            f"пак=«{match.get('pack_title') or match.get('pack_short')}» | описание: «{st_desc}»).{cap_note}"
         )
 
     # ---------- Main Direct Tool Dispatcher ----------

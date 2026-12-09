@@ -1017,7 +1017,9 @@ class SlavikUserbot:
                                 )
                             except Exception:
                                 pass
-                    await self.db.update_message_text(cid_e, mid_e, new_txt)
+                    from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
+                    new_btns_e = serialize_buttons_json(extract_buttons_from_message(event.message))
+                    await self.db.update_message_text(cid_e, mid_e, new_txt, buttons_json=new_btns_e)
                     row_e = await self.db.get_message_by_id(cid_e, mid_e)
                     if row_e and (new_txt.strip() or (row_e.get("media_desc") or "").strip()):
                         self._spawn_bg(
@@ -1361,7 +1363,7 @@ class SlavikUserbot:
         d = (draft_text or "").strip()
         if not d or "[SILENT]" in d:
             return ""
-        if re.fullmatch(r"(?:\[\s*react\b[^\]]*\]\s*)+", d, flags=re.I):
+        if re.fullmatch(r"(?:\[\s*(?:react|sticker|gif|стикер|гифка|гиф)\b[^\]]*\]\s*)+", d, flags=re.I):
             return ""
         if ok_tool_names & (cls.CONTEXT_RECON_TOOLS | cls.CONTEXT_EXPRESSIVE_TOOLS):
             return ""
@@ -3105,9 +3107,12 @@ class SlavikUserbot:
         if is_other_bot:
             if not chat.get("enabled") or is_dm:
                 return
+            from .bot_buttons import extract_buttons_from_message, format_buttons_tag, serialize_buttons_json
             bot_disp = f"{sender_name} [бот]" if "[бот]" not in sender_name else sender_name
             stored_bot_txt = self._format_forwarded_text(event.message, text)
             b_ml, b_mc = self._media_label(event.message) if event.media else ("", "")
+            b_btns = extract_buttons_from_message(event.message)
+            b_btns_json = serialize_buttons_json(b_btns)
             await self.db.save_message(
                 chat_id=chat_id,
                 msg_id=event.id,
@@ -3121,6 +3126,7 @@ class SlavikUserbot:
                 is_bot=False,
                 max_keep=self.settings.max_stored_msgs_per_chat,
                 thread_id=thread_id,
+                buttons_json=b_btns_json,
             )
             if stored_bot_txt.strip() or b_mc.strip():
                 self._spawn_bg(
@@ -3129,6 +3135,47 @@ class SlavikUserbot:
                         text=stored_bot_txt, media_desc=b_mc, thread_id=thread_id,
                     )
                 )
+            # Safe interactive wake-up: if this bot replied directly to Slavik's recent message (<=180s)
+            # WITH clickable buttons (e.g. Iris duel/roulette/game turn), let Slavik decide to click or stay [SILENT]!
+            # Strictly bounded against bot-to-bot loops (max 3 per 180s per chat, >=10s cooldown).
+            if b_btns and reply_to_id and not self._is_write_blocked(chat_id):
+                try:
+                    _rep_row = await self.db.get_message_by_id(chat_id, int(reply_to_id))
+                    _now_b = time.time()
+                    if (
+                        _rep_row
+                        and _rep_row.get("is_bot")
+                        and (_now_b - float(_rep_row.get("ts") or 0.0)) <= 180.0
+                    ):
+                        _b_hist = getattr(self, "_bot_button_wake_hist", None)
+                        if _b_hist is None:
+                            _b_hist = self._bot_button_wake_hist = {}
+                        _ts_list = [t_v for t_v in _b_hist.get(int(chat_id), []) if _now_b - t_v <= 180.0]
+                        if len(_ts_list) < 3 and (not _ts_list or (_now_b - _ts_list[-1]) >= 10.0):
+                            _ts_list.append(_now_b)
+                            _b_hist[int(chat_id)] = _ts_list
+                            _b_trig = f"{stored_bot_txt} {format_buttons_tag(b_btns)}".strip()
+                            async def _run_bot_btn_wake() -> None:
+                                async with self._chat_lock(chat_id):
+                                    await self._generate_and_send_reply(
+                                        chat=chat,
+                                        chat_id=chat_id,
+                                        msg_id=int(event.id),
+                                        sender_id=sender_id,
+                                        sender_name=bot_disp,
+                                        sender_username=sender_username,
+                                        trigger_text=_b_trig,
+                                        is_dm=False,
+                                        is_owner=False,
+                                        reply_to_id=int(reply_to_id),
+                                        quote_text="",
+                                        thread_id=thread_id,
+                                        trigger_kind="bot_callback_prompt",
+                                        trigger_reason="bot_replied_with_buttons",
+                                    )
+                            self._spawn_bg(_run_bot_btn_wake(), name=f"bot_btn_wake_{chat_id}_{event.id}")
+                except Exception as _bw_e:
+                    log.debug("bot_button wake-up skipped: %s", _bw_e)
             return
 
         is_ignored_sender = bool(
@@ -3195,6 +3242,8 @@ class SlavikUserbot:
         _ce_hint = extract_custom_emojis_hint(event.message)
         if _ce_hint:
             m_cheap = f"{m_cheap} {_ce_hint}".strip() if m_cheap else _ce_hint
+        from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
+        _msg_btns_json = serialize_buttons_json(extract_buttons_from_message(event.message))
         await self.db.save_message(
             chat_id=chat_id,
             msg_id=event.id,
@@ -3208,6 +3257,7 @@ class SlavikUserbot:
             is_bot=False,
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
+            buttons_json=_msg_btns_json,
         )
         if stored_text and hasattr(self, "associations") and not is_scoped_game_dm:
             try:
@@ -3993,6 +4043,7 @@ class SlavikUserbot:
             matched_stickers=matched_stickers,
             matched_gifs=matched_gifs,
             sticker_packs_summary=sticker_packs_summary,
+            media_turns_ago=media_turns_ago,
             enrichment_bundle=enrichment_bundle,
             reply_to_msg_id=reply_to_id,
             active_game_dm_brief=(
@@ -4049,6 +4100,27 @@ class SlavikUserbot:
                                     await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_saved)
                         except Exception as _ae:
                             log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
+                # On-demand button refresh when replying to an older bot message whose buttons_json wasn't stored yet
+                _tgt_sn = str(tgt.get("sender_name") or "")
+                _tgt_su = str(tgt.get("sender_username") or "").lower()
+                if (
+                    not tgt.get("buttons_json")
+                    and self.client is not None
+                    and ("[бот]" in _tgt_sn or _tgt_su.endswith("bot"))
+                ):
+                    try:
+                        from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
+                        _rb_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=int(reply_to_id)), timeout=4.0)
+                        if isinstance(_rb_msg, list):
+                            _rb_msg = _rb_msg[0] if _rb_msg else None
+                        _rb_bj = serialize_buttons_json(extract_buttons_from_message(_rb_msg))
+                        if _rb_bj:
+                            tgt = dict(tgt)
+                            tgt["buttons_json"] = _rb_bj
+                            if hasattr(self.db, "update_message_buttons"):
+                                await self.db.update_message_buttons(chat_id, int(reply_to_id), _rb_bj)
+                    except Exception:
+                        pass
                 from .context_threads import build_reply_thread_and_artifact_block
                 reply_block = await build_reply_thread_and_artifact_block(
                     self.db,
@@ -4469,6 +4541,10 @@ class SlavikUserbot:
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
         if _ta.offered(self.settings, chat_id, extra_chats=_ta_extra_turn):
             turn_tools = list(turn_tools) + [_ta.TOOL_SCHEMA]
+        # Context-specific capability: clicking Telegram bot inline/reply buttons when bots/buttons are in chat
+        from . import bot_buttons as _bb
+        if _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
+            turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False
@@ -4953,8 +5029,10 @@ class SlavikUserbot:
             self._spawn_bg(tctx.turn_album.seal())
 
         final_text = self._clean_final_text(final_text)
-        from .tool_domains.batch_helpers import extract_inline_reactions
+        from .tool_domains.batch_helpers import extract_inline_reactions, extract_inline_stickers
         final_text, inline_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+        final_text, inline_media_tags = extract_inline_stickers(final_text)
+        has_inline_media = bool(inline_media_tags and bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
         _ir_known_ids = {int(msg_id or 0)} | {int(m.get("msg_id") or 0) for m in (recent or []) if m.get("msg_id")} | set(tctx.verified_msg_ids)
         if reply_to_id and int(reply_to_id) > 0:
             _ir_known_ids.add(int(reply_to_id))
@@ -5048,7 +5126,7 @@ class SlavikUserbot:
             else (ok_tool_names <= self.CONTEXT_RECON_TOOLS)
         )
         _is_silent_opt_out = bool(
-            trigger_kind in ("context_ai", "spontaneous")
+            trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
             and _all_ok_read_only
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
@@ -5089,7 +5167,7 @@ class SlavikUserbot:
             final_text = ""
             _chose_silent = True
         _autonomous_no_tool_silent = bool(
-            trigger_kind in ("context_ai", "spontaneous")
+            trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
             and _all_ok_read_only
             and (bool(inline_reacts) or bool(err_txt))
         )
@@ -5098,6 +5176,7 @@ class SlavikUserbot:
             and not _is_silent_opt_out
             and not _autonomous_no_tool_silent
             and not sent_inline_reaction
+            and not has_inline_media
             and not tctx.ledger.has_reaction()
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
@@ -5132,6 +5211,10 @@ class SlavikUserbot:
                     total_ms += int(res_fix.get("latency_ms") or 0)
                     final_text = self._clean_final_text(res_fix.get("content") or "")
                     final_text, fix_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+                    final_text, fix_media = extract_inline_stickers(final_text)
+                    if fix_media and not inline_media_tags:
+                        inline_media_tags = fix_media
+                        has_inline_media = bool(bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
                     if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
                         for fr_mid, fr_em in fix_reacts[:2]:
                             try:
@@ -5155,7 +5238,7 @@ class SlavikUserbot:
                 suppressed_reason = "silent_twice"
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id,
                            data={"reason": suppressed_reason, "trigger_kind": trigger_kind})
-            elif not final_text and not sent_inline_reaction and trigger_kind not in ("context_ai", "spontaneous"):
+            elif not final_text and not sent_inline_reaction and not has_inline_media and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt"):
                 final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!
@@ -5386,6 +5469,49 @@ class SlavikUserbot:
                     rc.get("reply_to"),
                     thread_id=thread_id,
                 )
+
+        # Zero-roundtrip inline `[sticker: ...]` / `[gif: ...]` delivery (autonomous expressive stickers/GIFs!)
+        if has_inline_media and inline_media_tags and not tctx.sent_media_in_turn:
+            im_kind, im_val = inline_media_tags[0]
+            if sent_receipts:
+                await asyncio.sleep(0.35)
+            _im_t0 = time.monotonic()
+            _im_doc_id = int(im_val) if (im_val.isdigit() and len(im_val) >= 5) else 0
+            _im_is_em = bool(not _im_doc_id and len(im_val) <= 8 and not re.search(r"[A-Za-zА-Яа-яЁё0-9]", im_val))
+            _im_query = "" if (_im_doc_id or _im_is_em) else im_val
+            _im_emoji = im_val if _im_is_em else ""
+            try:
+                _im_out = await executor._send_sticker_by_id(
+                    doc_id=_im_doc_id,
+                    query=_im_query,
+                    emoji=_im_emoji,
+                    kind=im_kind,
+                )
+                if not tctx.sent_media_in_turn and not _im_doc_id and (_im_query or _im_emoji):
+                    _im_out = await executor._send_sticker_by_id(
+                        query=_im_query,
+                        emoji=_im_emoji,
+                        kind=im_kind,
+                        live_search=True,
+                    )
+                trace_steps.append({
+                    "step": len(trace_steps) + 1,
+                    "tool": f"inline_{im_kind}",
+                    "args": im_val[:80],
+                    "out": str(_im_out or "")[:160],
+                    "ms": int((time.monotonic() - _im_t0) * 1000),
+                    "ok": bool(tctx.sent_media_in_turn),
+                })
+            except Exception as _im_err:
+                log.warning("Inline %s delivery failed chat=%s val=%r: %s", im_kind, chat_id, im_val[:40], _im_err)
+                trace_steps.append({
+                    "step": len(trace_steps) + 1,
+                    "tool": f"inline_{im_kind}",
+                    "args": im_val[:80],
+                    "out": f"error: {_im_err}"[:160],
+                    "ms": int((time.monotonic() - _im_t0) * 1000),
+                    "ok": False,
+                })
 
         # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:

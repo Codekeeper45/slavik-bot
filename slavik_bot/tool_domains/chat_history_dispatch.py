@@ -101,7 +101,13 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             md = f" ({r['media_desc'][:120]})" if r.get("media_desc") else ""
             rx = format_reactions_inline(r.get("reactions"), owner_id=int(c.settings.owner_id or 0))
             rx_s = f" [реакции: {rx}]" if rx else ""
-            lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}{rx_s}".strip())
+            bt_s = ""
+            if r.get("buttons_json"):
+                from ..bot_buttons import format_buttons_tag
+                _bt_h = format_buttons_tag(r.get("buttons_json"))
+                if _bt_h:
+                    bt_s = f" {_bt_h}"
+            lines.append(f"[#{r['msg_id']} {r['date_local']}]{tt}{rep} {who}{un}{mk}: {txt}{md}{bt_s}{rx_s}".strip())
         uniq_n = len({int(r["msg_id"]) for r in rows})
         cursor_hint = (
             f"next_cursor: after_id={rows[-1]['msg_id']}"
@@ -319,9 +325,15 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         for r in rows:
             rl = rel_labels.get(str(r.get("relation") or "neighbor"), "СОСЕД")
             rep_to = f" ->#{r['reply_to']}" + (f" ({r['reply_to_sender']})" if r.get("reply_to_sender") else "") if r.get("reply_to") else ""
+            bt_c = ""
+            if r.get("buttons_json"):
+                from ..bot_buttons import format_buttons_tag
+                _bt_c = format_buttons_tag(r.get("buttons_json"))
+                if _bt_c:
+                    bt_c = f" {_bt_c}"
             fmt_lines.append(
                 f"[{rl}] [#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{rep_to} {r['sender']}: {r['text']}"
-                f"{(' ['+r['media_type']+']') if r['has_media'] else ''}"
+                f"{(' ['+r['media_type']+']') if r['has_media'] else ''}{bt_c}"
             )
         return wrap_untrusted("контекст чата", link_hdr + hdr_ctx + "\n".join(fmt_lines))
 
