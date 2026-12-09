@@ -326,10 +326,15 @@ class ChatHistoryMixin:
         async def _get_sender_fast(m_obj: Any) -> tuple[int, str, str]:
             return await self._extract_tg_sender(m_obj, sender_cache)
 
-        # 1. Local SQLite search (fast supplement for cached vision/voice media_desc — NEVER blocks live Telegram search!)
-        if mf == "all" and q_list and not regex and not exact and not reverse:
-            for q_sub in q_list:
-                db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim, 80))
+        # 1. Local SQLite search (fast supplement for cached vision/voice media_desc & offline media_filter fallback!)
+        if (q_list or mf != "all" or from_user_id) and not regex and not exact and not reverse:
+            from ..search_notebook import local_media_filter_ok
+            local_terms = q_list if q_list else [""]
+            for q_sub in local_terms:
+                if q_sub:
+                    db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim, 80))
+                else:
+                    db_hits = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=min(max(lim * 3, 180), 400))
                 for h in db_hits:
                     mid = int(h["msg_id"])
                     if mid in seen_ids or (bid and mid >= bid) or (mid_floor and mid <= mid_floor):
@@ -344,29 +349,20 @@ class ChatHistoryMixin:
                     sn_h = "Админ чата" if sid_h == 0 or str(h.get("sender_name") or "").strip() == "0" else (h.get("sender_name") or str(sid_h))
                     if not _sender_ok(sid_h, sn_h, h.get("sender_username") or ""):
                         continue
-                    hay = f"{h.get('text') or ''} {h.get('media_desc') or ''}"
-                    if not self._text_matches(hay, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                    raw_h = h.get("text") or ""
+                    if mf != "all" and not local_media_filter_ok(mf, h.get("media_type") or "", raw_h):
+                        continue
+                    hay = f"{raw_h} {h.get('media_desc') or ''}"
+                    if q_sub and not self._text_matches(hay, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive):
                         continue
                     seen_ids.add(mid)
                     dt_str = datetime.fromtimestamp(ts_val, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_val else ""
-                    raw_h = h.get("text") or ""
-                    results.append(
-                        {
-                            "msg_id": mid,
-                            "sender_id": sid_h,
-                            "sender": sn_h,
-                            "username": h.get("sender_username") or "",
-                            "text": raw_h[:320],
-                            "text_len": len(raw_h),
-                            "reply_to_id": int(h.get("reply_to_msg_id") or 0),
-                            "media_type": h.get("media_type") or "",
-                            "media_desc": (h.get("media_desc") or "")[:160],
-                            "ts": int(ts_val),
-                            "date_local": dt_str,
-                            "topic_id": h_tid,
-                            "topic_title": topic_title_map.get(h_tid, ""),
-                        }
-                    )
+                    results.append({
+                        "msg_id": mid, "sender_id": sid_h, "sender": sn_h, "username": h.get("sender_username") or "",
+                        "text": raw_h[:320], "text_len": len(raw_h), "reply_to_id": int(h.get("reply_to_msg_id") or 0),
+                        "media_type": h.get("media_type") or "", "media_desc": (h.get("media_desc") or "")[:160],
+                        "ts": int(ts_val), "date_local": dt_str, "topic_id": h_tid, "topic_title": topic_title_map.get(h_tid, ""),
+                    })
 
         # 2. Live Telegram server-side search (ALWAYS runs! Scans ENTIRE chat history across months/years!)
         # Even if regex=True was passed with a plain literal word (e.g. "мурк"), use it as Telegram server prefix search first!
@@ -470,23 +466,13 @@ class ChatHistoryMixin:
                             mtid = _tid_hint or self._msg_topic_id(m)
                             from ..context_enrichment import real_reply_to_msg_id
                             rto_m = int(real_reply_to_msg_id(m) or 0)
-                            results.append(
-                                {
-                                    "msg_id": m.id,
-                                    "sender_id": sid,
-                                    "sender": sname,
-                                    "username": suname,
-                                    "text": raw_t[:320],
-                                    "text_len": len(raw_t),
-                                    "reply_to_id": rto_m,
-                                    "media_type": type(m.media).__name__ if m.media else "",
-                                    "media_desc": "",
-                                    "ts": int(ts_val),
-                                    "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
-                                    "topic_id": mtid,
-                                    "topic_title": topic_title_map.get(mtid, ""),
-                                }
-                            )
+                            results.append({
+                                "msg_id": m.id, "sender_id": sid, "sender": sname, "username": suname,
+                                "text": raw_t[:320], "text_len": len(raw_t), "reply_to_id": rto_m,
+                                "media_type": type(m.media).__name__ if m.media else "", "media_desc": "",
+                                "ts": int(ts_val), "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
+                                "topic_id": mtid, "topic_title": topic_title_map.get(mtid, ""),
+                            })
                             added_here += 1
                             if not deep and not reverse and not timeline and min_ch == 0 and len(search_terms) == 1 and len(iter_topic_targets) == 1 and added_here >= lim:
                                 hit_server_cap = True
@@ -499,6 +485,8 @@ class ChatHistoryMixin:
                         return added_here
 
                     try:
+                        from ..history_sync import ensure_tg_connected, is_tg_tl_or_disconnect_error
+                        await ensure_tg_connected(self.ctx.client)
                         await _run_iter(iter_kwargs, local_media_filter=False)
                     except FloodWaitError as fw:
                         log.warning("Telegram chat_search FloodWait %ss (q=%r), keeping %d results", fw.seconds, q_term, len(results))
@@ -516,6 +504,8 @@ class ChatHistoryMixin:
                                 log.debug("Live Telegram chat_search retry error (q=%r): %s", q_term, e2)
                         else:
                             log.debug("Live Telegram chat_search partial error (q=%r): %s", q_term, e)
+                            if is_tg_tl_or_disconnect_error(e):
+                                await ensure_tg_connected(self.ctx.client, force_reconnect=True)
 
         # 3. Local exact/regex scan over real Telegram range (now honors before_id, min_id, reverse, topic_ids & deeper limit!)
         if len(results) < scan_cap and (exact or (regex and not regex_is_plain_words) or case_sensitive or (has_time_filter and len(results) == 0)):
@@ -550,19 +540,13 @@ class ChatHistoryMixin:
                         ):
                             continue
                         seen_ids.add(mid)
-                        found_local.append(
-                            {
-                                "msg_id": mid,
-                                "sender_id": int(r.get("sender_id") or 0),
-                                "sender": r.get("sender_name") or str(r.get("sender_id")),
-                                "username": r.get("sender_username") or "",
-                                "text": (r.get("text") or "")[:320],
-                                "media_type": r.get("media_kind") or r.get("media_type") or "",
-                                "media_desc": (r.get("media_desc") or "")[:180],
-                                "ts": int(r.get("ts") or 0),
-                                "date_local": r.get("date_local") or "",
-                            }
-                        )
+                        found_local.append({
+                            "msg_id": mid, "sender_id": int(r.get("sender_id") or 0),
+                            "sender": r.get("sender_name") or str(r.get("sender_id")), "username": r.get("sender_username") or "",
+                            "text": (r.get("text") or "")[:320], "media_type": r.get("media_kind") or r.get("media_type") or "",
+                            "media_desc": (r.get("media_desc") or "")[:180], "ts": int(r.get("ts") or 0),
+                            "date_local": r.get("date_local") or "",
+                        })
                         if len(results) + len(found_local) >= scan_cap:
                             break
                     return found_local
@@ -1793,10 +1777,17 @@ class ChatHistoryMixin:
                     if from_user_id:
                         kwargs["from_user"] = from_user_id
                     try:
-                        batch = list(await c.client.get_messages(c.chat_id, **kwargs) or [])
+                        from ..history_sync import safe_fetch_tg_batch
+                        batch, skip_oid, fatal_stop = await safe_fetch_tg_batch(c.client, c.chat_id, kwargs)
                     except FloodWaitError as fw:
                         log.warning("Sequential history FloodWait %ss, keeping %d msgs", fw.seconds, len(collected_map))
                         break
+                    if fatal_stop:
+                        break
+                    if skip_oid is not None:
+                        cur_off_id_seq = skip_oid
+                        cur_off_date_seq = None
+                        continue
                     if not batch:
                         break
                     reached_before = False

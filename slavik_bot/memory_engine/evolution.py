@@ -27,7 +27,9 @@ VALID_EVOLUTION_CATEGORIES: frozenset[str] = frozenset({
     "habit",          # прижившаяся локальная привычка/интонация в чате
     "community_note", # знание о комьюнити, ключевых людях и истории чата из расследований
     "lesson",         # практический вывод из прожитого опыта/ошибок
-    "taste",          # вкус/предпочтение, сформированное в общении
+    "taste",          # субъективный вкус/предпочтение, сформированное в общении
+    "pet_peeve",      # личная зацепка — что слегка раздражает или задевает без токсичности
+    "curiosity",      # личная читательская/наблюдательская зарубка из веба, видео или чата
 })
 
 _EVOLUTION_DDL = """
@@ -327,8 +329,8 @@ async def change_evolution_entry(
         return {"ok": False, "error": str(e)[:140]}
 
 
-def format_self_evolution_block(entries: Sequence[dict[str, Any]], *, max_chars: int = 620) -> str:
-    """Render compact lived-experience block for `dyn_ctx` (0% KV-cache impact, never overwrites core)."""
+def format_self_evolution_block(entries: Sequence[dict[str, Any]], *, max_chars: int = 720) -> str:
+    """Render compact unified autobiographical trajectory for `dyn_ctx` (0% KV-cache impact, never overwrites core)."""
     if not entries:
         return ""
     lines: list[str] = []
@@ -336,13 +338,122 @@ def format_self_evolution_block(entries: Sequence[dict[str, Any]], *, max_chars:
     for e in entries:
         eid = int(e.get("id") or 0)
         cat = str(e.get("category") or "view")
+        ver = int(e.get("version_num") or 1)
         topic = str(e.get("topic") or "").strip()[:42]
-        stmt = str(e.get("statement") or "").replace("\n", " ").strip()[:140]
+        stmt = str(e.get("statement") or "").replace("\n", " ").strip()[:145]
         prev = str(e.get("prev_statement") or "").strip()
-        shift = f" (раньше: {prev[:60]})" if prev else ""
-        line = f"• [E-{eid} {cat}] {topic}: {stmt}{shift}"
+        ver_tag = f" v{ver}" if ver > 1 else ""
+        shift = f" (раньше: {prev[:65]})" if prev else ""
+        line = f"• [E-{eid} {cat}{ver_tag}] {topic}: {stmt}{shift}"
         if used + len(line) + 1 > max_chars and lines:
             break
         lines.append(line)
         used += len(line) + 1
     return "\n".join(lines)
+
+
+async def migrate_self_notes_to_evolution(db: Any) -> dict[str, int]:
+    """Idempotently unify legacy `self_note_*` lore rows into `self_evolution` (single source of truth).
+
+    Preserves `prev_statement` trajectory from 'Раньше думал:' while keeping legacy `self_*` canon lore untouched.
+    """
+    if db is None or getattr(db, "conn", None) is None or not hasattr(db, "list_lore"):
+        return {"scanned": 0, "migrated": 0, "skipped": 0}
+    await ensure_evolution_table(db)
+    try:
+        all_lore = await db.list_lore()
+    except Exception:
+        return {"scanned": 0, "migrated": 0, "skipped": 0}
+    scanned = 0
+    migrated = 0
+    skipped = 0
+    for row in all_lore or ():
+        slug = str(row.get("slug") or "")
+        if not slug.startswith("self_note_"):
+            continue
+        scanned += 1
+        scope_raw = str(row.get("scope") or "global").strip()
+        if scope_raw == "global":
+            scid = 0
+        elif scope_raw.startswith("chat_"):
+            try:
+                scid = int(scope_raw.split("_", 1)[1])
+            except Exception:
+                scid = 0
+        else:
+            scid = 0
+        topic = str(row.get("title") or "").strip()[:75]
+        content = str(row.get("content") or "").strip()
+        if not topic or not content:
+            skipped += 1
+            continue
+        cur_part = content.split(" Раньше думал:")[0].strip()
+        prev_part = content.split(" Раньше думал:", 1)[1].strip()[:220] if " Раньше думал:" in content else ""
+        m_ref = re.search(r"#(\d+)", cur_part)
+        ev_ref = f"#{m_ref.group(1)}" if m_ref else slug
+        clean_stmt = re.sub(r"\s*\(сам сказал[^)]*\)\s*$", "", cur_part).strip()[:260]
+        if not clean_stmt:
+            skipped += 1
+            continue
+        existing = await list_evolution_entries(db, scid, include_global=False, status="all", limit=50)
+        tkey = _norm_topic(topic)
+        if any(_norm_topic(e.get("topic") or "") == tkey for e in existing):
+            skipped += 1
+            continue
+        res = await upsert_evolution_entry(
+            db,
+            scope_chat_id=scid,
+            topic=topic,
+            statement=clean_stmt,
+            category="view",
+            evidence_ref=ev_ref,
+            origin="dream",
+            salience=6,
+            max_active_per_scope=10,
+        )
+        if res.get("ok"):
+            if prev_part and res.get("id"):
+                try:
+                    lock = getattr(db, "_write_lock", None)
+                    if lock is not None:
+                        async with lock:
+                            await db.conn.execute(
+                                "UPDATE self_evolution SET prev_statement=?, version_num=MAX(version_num, 2) WHERE id=? AND prev_statement=''",
+                                (prev_part, int(res["id"])),
+                            )
+                            await db.conn.commit()
+                    else:
+                        await db.conn.execute(
+                            "UPDATE self_evolution SET prev_statement=?, version_num=MAX(version_num, 2) WHERE id=? AND prev_statement=''",
+                            (prev_part, int(res["id"])),
+                        )
+                        await db.conn.commit()
+                except Exception:
+                    pass
+            migrated += 1
+        else:
+            skipped += 1
+    return {"scanned": scanned, "migrated": migrated, "skipped": skipped}
+
+
+async def list_curiosity_bookmarks(db: Any, *, chat_id: int = 0, limit: int = 4) -> list[dict[str, Any]]:
+    """Return Slavik's latest genuine curiosity/taste/view evolution notes to feed LivingEngine & associations."""
+    if db is None or _ro_conn(db) is None:
+        return []
+    await ensure_evolution_table(db)
+    scopes = [int(chat_id), 0] if int(chat_id or 0) != 0 else [0]
+    ph = ",".join("?" for _ in scopes)
+    try:
+        cur = await _ro_conn(db).execute(
+            f"""SELECT id, scope_chat_id, category, topic, statement, prev_statement, evidence_ref, updated_at
+                FROM self_evolution
+                WHERE scope_chat_id IN ({ph}) AND status = 'active'
+                  AND category IN ('curiosity', 'taste', 'view', 'pet_peeve')
+                ORDER BY CASE WHEN category = 'curiosity' THEN 0 WHEN category = 'taste' THEN 1 ELSE 2 END,
+                         salience DESC, updated_at DESC
+                LIMIT ?""",
+            (*scopes, max(1, min(12, int(limit or 4)))),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+    except Exception:
+        return []

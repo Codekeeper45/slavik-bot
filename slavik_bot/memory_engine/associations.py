@@ -657,6 +657,38 @@ class AssociationEngine:
             except Exception as _tae:
                 log.debug("Association toster_archive scan skipped: %s", _tae)
 
+        # --- Source 5: Cross-domain associative bridge from Slavik's self_evolution (curiosity / tastes / community notes) ---
+        if include_self_lore and db is not None and len(focus_terms) >= 1:
+            try:
+                from .evolution import list_curiosity_bookmarks
+                evo_marks = await list_curiosity_bookmarks(db, chat_id=cid, limit=6)
+                for evm in evo_marks:
+                    ev_key = f"evo:{int(evm.get('id') or 0)}"
+                    if ev_key in cooldowns:
+                        continue
+                    ev_txt = _norm(f"{evm.get('topic') or ''} {evm.get('statement') or ''}")
+                    ev_terms = set(extract_focus_terms(ev_txt, max_terms=14))
+                    ev_sc = 0.0
+                    for ft, fw in ranked_terms:
+                        if ft in ev_terms or (len(ft) >= 4 and ft in ev_txt):
+                            ev_sc += fw
+                    # Cross-domain bridge: even a subtle conceptual spark (1 shared focus term) can surface a curiosity note
+                    if ev_sc >= 0.75:
+                        cat_e = str(evm.get("category") or "curiosity")
+                        top_e = str(evm.get("topic") or "").strip()[:36]
+                        st_e = re.sub(r"\s+", " ", str(evm.get("statement") or "")).strip()[:135]
+                        if st_e:
+                            cands.append((
+                                min(1.35, ev_sc + 0.15),
+                                ev_key,
+                                "self_evolution",
+                                f"• (параллель из твоего опыта · {cat_e}: {top_e}) {st_e}",
+                                "",
+                                0,
+                            ))
+            except Exception as _eve:
+                log.debug("Association self_evolution scan skipped: %s", _eve)
+
         if not cands:
             return AssociationResult(focus_terms=focus_terms[:8])
 

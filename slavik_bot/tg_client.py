@@ -217,6 +217,10 @@ class SlavikUserbot:
         self.vec_mem = HybridVectorMemory(db, llm)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
+        from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker, SessionMoodTracker
+        self.mood_tracker = SessionMoodTracker()
+        self.meme_tracker = MemeLifecycleTracker()
+        self.loop_tracker = OpenLoopCallbackTracker()
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
@@ -543,6 +547,13 @@ class SlavikUserbot:
             log.info("Startup cross-chat federation scan: %s", fed_res)
         except Exception as e:
             log.debug("Startup cross-chat federation skipped: %s", e)
+        try:
+            from .memory_engine.evolution import migrate_self_notes_to_evolution
+            mig_res = await migrate_self_notes_to_evolution(self.db)
+            if mig_res.get("migrated"):
+                log.info("Unified legacy self_notes into self_evolution: %s", mig_res)
+        except Exception as e:
+            log.debug("self_notes migration skipped: %s", e)
         await self._warm_active_channels()
         try:
             if self.client and self.authorized:
@@ -2909,6 +2920,8 @@ class SlavikUserbot:
             try:
                 if hasattr(self, "living") and hasattr(self.living, "classify_reaction"):
                     raw_cat = self.living.classify_reaction(em)[0]
+                if raw_cat != "neutral" and hasattr(self, "mood_tracker"):
+                    self.mood_tracker.update(chat_id, reaction_cat=raw_cat)
             except Exception:
                 raw_cat = "neutral"
             sent_lbl = "negative" if raw_cat == "toxic" else raw_cat
@@ -4056,6 +4069,9 @@ class SlavikUserbot:
         _search_nb_blk = ""
         _self_evo_blk = ""
         _fresh_nudge = ""
+        _pers_guidance = None
+        _pers_dyn_blk = ""
+        _planned_model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         try:
             from .search_notebook import format_search_notebook_block, list_recent_findings
             _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=6)
@@ -4064,19 +4080,71 @@ class SlavikUserbot:
             _search_nb_blk = ""
         if _is_slavik_persona:
             try:
-                from .memory_engine.evolution import format_self_evolution_block, list_evolution_entries
+                from .memory_engine.evolution import _norm_topic, format_self_evolution_block, list_evolution_entries
                 _evo_rows = await list_evolution_entries(self.db, chat_id, include_global=True, status="active", limit=10)
-                _self_evo_blk = format_self_evolution_block(_evo_rows, max_chars=620)
+                _self_evo_blk = format_self_evolution_block(_evo_rows, max_chars=720)
+                if _evo_rows and self_lore_hits:
+                    _evo_topics = {_norm_topic(r.get("topic") or "") for r in _evo_rows if r.get("topic")}
+                    self_lore_hits = [
+                        sl for sl in self_lore_hits
+                        if not (
+                            str(sl.get("slug") or "").startswith("self_note_")
+                            and _norm_topic(sl.get("title") or "") in _evo_topics
+                        )
+                    ]
             except Exception:
                 _self_evo_blk = ""
+        _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-10:]
         try:
-            from .style_coach import detect_speech_cliche_repetition
-            _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-10:]
+            from .style_coach import detect_dynamic_level, detect_speech_cliche_repetition
             _cl_warns = detect_speech_cliche_repetition(_bot_reps_f)
             if _cl_warns:
                 _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_cl_warns)
+            _cur_dyn_lvl, _ = detect_dynamic_level(
+                trigger_text,
+                trigger_kind,
+                has_media=bool(
+                    "[Альбом из " in (trigger_text or "")
+                    or any(int(m.get("msg_id") or 0) == int(msg_id or 0) and (m.get("media_type") or m.get("media_desc")) for m in reversed(recent or ()))
+                ),
+                recent_msgs=recent,
+            )
         except Exception:
             _fresh_nudge = ""
+            _cur_dyn_lvl = "AMBIENT"
+        if _is_slavik_persona:
+            try:
+                from .personality_engine import compose_personality_guidance
+                _ripe_loops: list[dict[str, Any]] = []
+                if _cur_dyn_lvl != "HIGH-IMPACT" and hasattr(self.memory_engine, "list_ripe_open_loops"):
+                    try:
+                        _ripe_loops = await self.memory_engine.list_ripe_open_loops(chat_id, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=4)
+                    except Exception:
+                        _ripe_loops = []
+                _is_rep_bot = bool(tgt_for_recall and tgt_for_recall.get("is_bot"))
+                _pers_guidance, meme_hits = compose_personality_guidance(
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                    trigger_text=trigger_text,
+                    recent_msgs=recent,
+                    dynamic_level=_cur_dyn_lvl,
+                    active_model=str(_planned_model or ""),
+                    bot_id=int(getattr(self.me, "id", 0) or 0),
+                    is_reply_to_bot=_is_rep_bot,
+                    style_coach_ok=True,
+                    golden_replies=golden_replies,
+                    recent_bot_replies=_bot_reps_f,
+                    meme_hits=meme_hits,
+                    ripe_open_loops=_ripe_loops,
+                    mood_tracker=getattr(self, "mood_tracker", None),
+                    meme_tracker=getattr(self, "meme_tracker", None),
+                    loop_tracker=getattr(self, "loop_tracker", None),
+                )
+                _pers_dyn_blk = _pers_guidance.render_dyn_block(max_chars=580)
+            except Exception as _pe:
+                log.debug("PersonalityEngine guidance skipped: %s", _pe)
+                _pers_guidance = None
+                _pers_dyn_blk = ""
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -4116,6 +4184,7 @@ class SlavikUserbot:
             search_notebook_block=_search_nb_blk,
             self_evolution_block=_self_evo_blk,
             freshness_nudge=_fresh_nudge,
+            personality_guidance_block=_pers_dyn_blk,
         )
 
         reply_block = ""
@@ -4372,6 +4441,7 @@ class SlavikUserbot:
                         matched_gifs=matched_gifs,
                         media_turns_ago=media_turns_ago,
                         capabilities_hint=", ".join(_cap_bits),
+                        personality_hint=(_pers_guidance.render_style_coach_snippet() if _pers_guidance else ""),
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
@@ -4438,6 +4508,15 @@ class SlavikUserbot:
             raise
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
+
+        if _is_slavik_persona and not style_coach_block and not (_pers_guidance and _pers_guidance.voice_parity_block):
+            try:
+                from .personality_engine import build_voice_parity_block
+                _vp_fb = build_voice_parity_block(str(_planned_model or ""), golden_replies, style_coach_ok=False)
+                if _vp_fb:
+                    dyn_ctx = dyn_ctx + "\n\n" + _vp_fb
+            except Exception:
+                pass
 
         assembled = assemble_chat_messages(
             static_sys=static_sys,
@@ -4870,6 +4949,13 @@ class SlavikUserbot:
                             )
                         out_val = str(out_val)
                         raw_val = str(raw_val or out_val)
+                        if tc_ok and hasattr(self, "meme_tracker"):
+                            _fn_m = str(item.get("fn") or "")
+                            _pa_m = item.get("parsed_args") or {}
+                            if _fn_m == "send_saved_media" or (_fn_m == "media_vault" and str(_pa_m.get("action") or "").lower() == "send"):
+                                _sent_mid_v = int(_pa_m.get("media_id") or 0)
+                                if _sent_mid_v > 0:
+                                    self.meme_tracker.record_use(chat_id, f"vault:{_sent_mid_v}")
                     except asyncio.TimeoutError:
                         out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения ({int(_tc_to)}с)."
                         if item["fn"] == "python_repl":
@@ -5103,7 +5189,7 @@ class SlavikUserbot:
             # Turn is over: no more pictures will join, the album leaves as soon as its arts are ready.
             self._spawn_bg(tctx.turn_album.seal())
 
-        final_text = self._clean_final_text(final_text)
+        final_text = self._clean_final_text(final_text, trigger_text=trigger_text)
         from .tool_domains.batch_helpers import extract_inline_reactions, extract_inline_stickers
         final_text, inline_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
         final_text, inline_media_tags = extract_inline_stickers(final_text)
@@ -5285,7 +5371,7 @@ class SlavikUserbot:
                     total_cat += int(res_fix.get("cached_tokens") or 0)
                     total_ct += int(res_fix.get("completion_tokens") or 0)
                     total_ms += int(res_fix.get("latency_ms") or 0)
-                    final_text = self._clean_final_text(res_fix.get("content") or "")
+                    final_text = self._clean_final_text(res_fix.get("content") or "", trigger_text=trigger_text)
                     final_text, fix_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
                     final_text, fix_media = extract_inline_stickers(final_text)
                     if fix_media and not inline_media_tags:
@@ -6056,7 +6142,7 @@ class SlavikUserbot:
         return False
 
     @staticmethod
-    def _clean_final_text(text: str) -> str:
+    def _clean_final_text(text: str, *, trigger_text: str = "") -> str:
         t = (text or "").strip()
         if not t:
             return ""
@@ -6075,7 +6161,11 @@ class SlavikUserbot:
         t = t.strip()
         # 3. Strip echoed chat-log prefix ("Славик (ты) [ответ на #123]: ")
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
-        # 4. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
+        # 4. Strip spurious EOS CJK/Hangul token leaks (e.g. gpt-6-luna appending '国产成人' to Russian replies)
+        if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]", trigger_text or ""):
+            if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) >= 8:
+                t = re.sub(r"(?:[\s,.:;!?-]+[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\s]*)+$", "", t).strip()
+        # 5. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
         if not re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t):
             return ""
         return t

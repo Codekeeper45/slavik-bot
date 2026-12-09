@@ -347,6 +347,24 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             parts.append(f"═══ {p['url']} ═══\n{p.get('content') or p.get('error', '')}{cut}")
         for f_ in (data.get("failed") or []):
             parts.append(f"⚠️ Не удалось извлечь: {f_.get('url')} ({f_.get('error', '')})")
+        if parts:
+            try:
+                from ..search_notebook import record_search_finding
+                ok_pages = [p for p in (data.get("pages") or []) if p.get("content")]
+                if ok_pages:
+                    u0 = str(ok_pages[0].get("url") or "")[:90]
+                    snip0 = re.sub(r"\s+", " ", str(ok_pages[0].get("content") or "")).strip()[:220]
+                    await record_search_finding(
+                        c.db,
+                        chat_id=c.chat_id,
+                        thread_id=int(c.thread_id or 0),
+                        tool_name="web_extract",
+                        query_summary=u0,
+                        compact_digest=f"статья {u0}: {snip0}"[:360],
+                        full_payload="\n\n".join(parts),
+                    )
+            except Exception:
+                pass
         return wrap_untrusted("содержимое веб-страниц", "\n\n".join(parts)) if parts else "Не удалось извлечь ни одной страницы."
 
     if name == "web_crawl":

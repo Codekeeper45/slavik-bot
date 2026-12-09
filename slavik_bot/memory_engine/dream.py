@@ -31,7 +31,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
 Ищи РЕАЛЬНЫЕ СДВИГИ ОПЫТА (`experiential_shifts`): пересмотр своего мнения, закрытый вопрос/обещание, разрешённое недопонимание, найденный общий интерес. Если за день ничего по-настоящему не сдвинулось — оставь `experiential_shifts: []` и `self_notes: []`, НЕ раздувай биографию искусственно!
 В `portrait_diffs` по возможности фиксируй 3 опоры эпизода: `slavik_action` (что сделал Славик), `human_reaction` (как отреагировал человек), `unresolved_note` (что осталось незавершённым, если есть), и `reaction_msg_id` (#id реакции).
 В `self_notes` записывай ТОЛЬКО те новые/пересмотренные мнения или вкусы, которые САМ Славик (строки «Славик (ты)») чётко сформулировал за день.
-Если сегодня были НАХОДКИ ИЗ ПОИСКА (`[F-id]`), можешь (строго по делу, не мусор!) перенести 1–3 реально ценных факта/лора/вклада участника в `discoveries` (с ссылкой `finding_id`) и/или зафиксировать в `self_evolution` (макс. 2, иначе `[]`), как этот опыт реально сдвинул взгляд/привычку Славика.
+Если сегодня были НАХОДКИ ИЗ ПОИСКА/ВЕБА/ВИДЕО (`[F-id]`), можешь (строго по делу, не мусор!) перенести 1–3 реально ценных факта/лора/вклада участника в `discoveries` (с ссылкой `finding_id`) и/или зафиксировать в `self_evolution` (макс. 2, иначе `[]`), как этот опыт реально сдвинул взгляд/привычку/вкус/зацепку (`pet_peeve`) или оставил личную зарубку интереса (`curiosity`) Славика.
 
 Верни СТРОГО JSON:
 {
@@ -40,7 +40,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "portrait_diffs": [{"user_id": 123, "kind": "debate|inside_joke|help|art|praise|conflict|reconciliation|promise|moment", "changed": "что произошло", "why": "почему", "slavik_action": "...", "human_reaction": "...", "unresolved_note": "", "reaction_msg_id": 0, "evidence_kind": "observation|impression", "src": [id]}],
  "experiential_shifts": [{"kind": "opinion_shift|closed_question|resolved_misunderstanding|shared_interest", "topic": "тема", "before": "как было раньше (если применимо)", "after": "как стало теперь", "user_id": 0, "src": [id]}],
  "discoveries": [{"topic": "короткая тема", "statement": "что ценного Славик сам раскопал в поиске/истории", "finding_id": 12, "src_msg_id": 0}],
- "self_evolution": [{"category": "view|habit|community_note|lesson|taste", "topic": "тема", "statement": "реальный сдвиг взгляда/опыта Славика (1 фраза)", "src": [id], "finding_id": 0}],
+ "self_evolution": [{"category": "view|habit|community_note|lesson|taste|pet_peeve|curiosity", "topic": "тема", "statement": "реальный сдвиг взгляда/вкуса/зацепки/интереса Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
    "resolved_loops": [{"item_id": 1, "how": "чем закрылась", "src": [id]}],
    "duplicates": [{"keep": 1, "drop": [2], "why": "..."}],
@@ -311,7 +311,7 @@ def verify_dream_output(
         else:
             dropped += 1
 
-    _VALID_EVO_CATS = {"view", "habit", "community_note", "lesson", "taste"}
+    _VALID_EVO_CATS = {"view", "habit", "community_note", "lesson", "taste", "pet_peeve", "curiosity"}
     for ev in (data.get("self_evolution") or [])[:3]:
         if not isinstance(ev, dict):
             dropped += 1
@@ -824,18 +824,24 @@ async def run_chat_dream(
             kw_toks = [k for k in re.findall(r"[a-zа-яё0-9]+", str(sn.get("keywords") or "").lower()) if len(k) >= 3]
             aliases = ", ".join(dict.fromkeys([topic.lower()] + prev_al + kw_toks))
             await db.upsert_lore(slug, topic, aliases[:240], content[:700], "", note_scope)
+            # Mirror into unified `self_evolution` autobiography with exact privacy scope gate
+            try:
+                from .evolution import upsert_evolution_entry
+                await upsert_evolution_entry(
+                    db,
+                    scope_chat_id=(0 if is_pub_slavik else cid),
+                    topic=topic,
+                    statement=quote[:260],
+                    category="view",
+                    evidence_ref=f"#{first_mid}",
+                    origin="dream",
+                    salience=6,
+                )
+            except Exception:
+                pass
             applied["self_notes"] += 1
 
     # 7. Save self_day -> feeds LivingEngine tomorrow (privacy-gated!)
-    if verified.get("discoveries"):
-        lines.append("\n## Находки из поисков и расследований")
-        for dc in verified["discoveries"]:
-            lines.append(f"- **{dc['topic']}**: {dc['statement']} (F-{dc['finding_id']})")
-    if verified.get("self_evolution"):
-        lines.append("\n## Эволюция взглядов и опыта")
-        for ev in verified["self_evolution"]:
-            ref_e = f"F-{ev['finding_id']}" if ev.get("finding_id") else ", ".join(f"#{i}" for i in ev.get("src") or ())
-            lines.append(f"- [{ev['category']}] **{ev['topic']}**: {ev['statement']} ({ref_e})")
     sd = verified.get("self_day") or {}
     if sd:
         echo_bits = [str(sd.get(k) or "").strip() for k in ("did", "worked", "think_of_chat") if str(sd.get(k) or "").strip()]

@@ -424,6 +424,7 @@ def build_dynamic_context_block(
     search_notebook_block: str = "",
     self_evolution_block: str = "",
     freshness_nudge: str = "",
+    personality_guidance_block: str = "",
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached.
 
@@ -514,6 +515,11 @@ def build_dynamic_context_block(
         )
     if freshness_nudge and freshness_nudge.strip():
         parts.append(f"\n### СВЕЖЕСТЬ РЕЧИ\n{freshness_nudge.strip()}")
+    if personality_guidance_block and personality_guidance_block.strip():
+        parts.append(
+            "\n### ЖИВАЯ КАЛИБРОВКА МОМЕНТА (внутренний ориентир, никогда не озвучивай вслух)\n"
+            + personality_guidance_block.strip()
+        )
     if associations_block and associations_block.strip():
         parts.append(
             "\n### ВСПЛЫЛО В ГОЛОВЕ (мимолётные ассоциации памяти — не пересказывай в лоб, вплетай только если реально к месту)\n"

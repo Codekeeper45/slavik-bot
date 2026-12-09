@@ -66,19 +66,49 @@ def phonetic_lat(text: str) -> str:
     lat = re.sub(r"[^a-z0-9]+", "", lat)
     if not lat:
         return ""
-    # Apply deterministic English-to-Russian-phonetic digraph collapses
+    # Apply deterministic English-to-Russian-phonetic digraph collapses (BEFORE w->v so aw/ow/ew match!)
     lat = lat.replace("eau", "o").replace("ough", "o").replace("ight", "ait")
     lat = lat.replace("dzh", "j").replace("dj", "j")
     lat = lat.replace("ph", "f").replace("ck", "k").replace("qu", "kv").replace("q", "k")
     lat = re.sub(r"c(?=[eiy])", "s", lat)
     lat = lat.replace("c", "k")
-    lat = lat.replace("w", "v").replace("x", "ks")
     lat = lat.replace("ea", "i").replace("ee", "i").replace("ie", "i").replace("ey", "i").replace("ei", "i")
     lat = lat.replace("oo", "u").replace("ou", "u").replace("ew", "u")
-    lat = lat.replace("au", "o").replace("aw", "o")
+    lat = lat.replace("au", "o").replace("aw", "o").replace("ow", "o")
+    lat = lat.replace("w", "v").replace("x", "ks")
     lat = lat.replace("y", "i")
     # Russian 'э' -> 'e' vs English 'a' in loanwords like Flash/Флэш is handled via token variant below
     return _squeeze_rep(lat)
+
+
+def _add_diphthong_alt(out: set[str], raw_str: str, base_key: str) -> None:
+    """Bridge RU '-оу' ('Годлоу' -> 'godlu') with EN '-aw'/'-ow' ('godlaw' -> 'godlo')."""
+    if len(base_key) < 4:
+        return
+    low = str(raw_str or "").lower()
+    if ("оу" in low or "ou" in low) and base_key.endswith("u"):
+        out.add(base_key[:-1] + "o")
+    elif ("оу" in low or "ou" in low) and "u" in base_key:
+        out.add(base_key.replace("u", "o"))
+
+
+def local_media_filter_ok(media_filter: str, media_type: str = "", text: str = "") -> bool:
+    """Match local SQLite message rows against `chat_search(media_filter=...)` when TG server search is unavailable."""
+    mf = str(media_filter or "all").strip().lower()
+    if mf in ("", "all"):
+        return True
+    mt = str(media_type or "").strip().lower()
+    if mf == "url":
+        return bool(re.search(r"https?://|t\.me/|www\.", str(text or ""), flags=re.I)) or "webpage" in mt
+    if mf == "photo":
+        return any(k in mt for k in ("photo", "фото", "картинк"))
+    if mf == "document":
+        return any(k in mt for k in ("document", "файл", "pdf", "doc", "zip"))
+    if mf == "voice":
+        return any(k in mt for k in ("voice", "голосо"))
+    if mf == "video":
+        return any(k in mt for k in ("video", "видео", "кружок"))
+    return mf in mt
 
 
 def _phonetic_variants(raw: str) -> set[str]:
@@ -89,6 +119,7 @@ def _phonetic_variants(raw: str) -> set[str]:
     full = phonetic_lat(raw)
     if len(full) >= 3:
         out.add(full)
+        _add_diphthong_alt(out, raw, full)
         # Also strip trailing Russian case endings on Cyrillic inputs (e.g. 'МрДилера' -> 'mrdilera' -> 'mrdiler')
         if re.search(r"[а-яё]", str(raw or "").lower()) and len(full) >= 5:
             for suf in ("a", "u", "e", "i", "om", "em", "ov", "ev"):

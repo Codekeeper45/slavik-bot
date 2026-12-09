@@ -21,6 +21,15 @@ _REL_STAGE_LABELS: dict[str, str] = {
     "tense": "напряжённые отношения",
 }
 
+_REL_STAGE_POSTURE: dict[str, str] = {
+    "stranger": "собраннее и чуть любопытнее, без фамильярности и без «своих» полунамёков",
+    "familiar": "на равных, живой интерес без лишней дистанции и без навязчивости",
+    "ally": "по-свойски, можно короткие полунамёки на общие мемы и лёгкий подкол",
+    "close": "близкий свой — коротко, прямо, без расшаркивания и без подобострастия, можно смело спорить в лицо",
+    "rival": "острый спарринг с уважением к сильному аргументу — цепляй по делу, без дешёвого хамства",
+    "tense": "коротко, сухо и трезво — без заискивания и без подливания масла в огонь",
+}
+
 
 def _norm_stmt(s: str) -> str:
     return re.sub(r"\W+", " ", str(s or "").lower().replace("ё", "е")).strip()
@@ -261,10 +270,18 @@ async def get_relationship_brief(
     t = int((portrait or {}).get("trust") or 0)
     f = int((portrait or {}).get("friction") or 0)
     prev_st = str((portrait or {}).get("stage") or "")
-    _, st_lbl = compute_relationship_stage(r, t, f, len(events), prev_stage=prev_st, is_owner=is_own)
+    st_code, st_lbl = compute_relationship_stage(r, t, f, len(events), prev_stage=prev_st, is_owner=is_own)
+    posture = _REL_STAGE_POSTURE.get(st_code, "")
+    depth_score = len(events) + (2 if (portrait and str(portrait.get("traits_json") or "") not in ("", "{}", "[]")) else 0) + (
+        1 if (portrait and str(portrait.get("dynamic_note") or "").strip()) else 0
+    )
+    depth_hint = "глубокий общий контекст" if depth_score >= 5 else ("средний контекст" if depth_score >= 2 else "свежее знакомство")
     lines: list[str] = []
     if is_own or portrait or events:
-        lines.append(f"• Стадия: {st_lbl} (уважение {r:+d}, доверие {t:+d}, трение {f}/10)")
+        lines.append(
+            f"• Стадия: {st_lbl} [{depth_hint}] (уважение {r:+d}, доверие {t:+d}, трение {f}/10)"
+            + (f" — подача: {posture}" if posture else "")
+        )
     if portrait and str(portrait.get("dynamic_note") or "").strip():
         lines.append(f"• Впечатление Славика (пересматриваемо): {str(portrait['dynamic_note']).strip()[:140]}")
     if events:
