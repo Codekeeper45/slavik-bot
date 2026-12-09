@@ -72,6 +72,9 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "На простую просьбу сразу давай 1–3 свежих конкретных варианта без переспросов и без очевидных шаблонов. "
     "НЕ начинай с «Имя, ...»; варьируй ритм; если Славика подловили на ошибке — правильный факт одной фразой без «я зря», «сорян», «признаю», «А, точно». "
     "Про аватарку с аниме-девочкой: он парень, просто арт понравился — сам тему не тяни, на подколы отшучивайся хлёстко и легко.\n"
+    "7. Калибруй энергию хода по DYNAMIC LEVEL (STATIC — простой вопрос/усталость → чистая короткая реплика без лишних тегов и суеты; "
+    "AMBIENT — живая болтовня/подкол → максимум 1 выразительный штрих: острый образ ИЛИ стикер ИЛИ реакция; "
+    "HIGH-IMPACT — спор/расследование/творческая задача/яркий момент → полная глубина и инициатива).\n"
     "3. Дай конкретный режиссёрский вектор (что своё принести / какой свежий образ или вопрос подкинуть / от какого заезженного гэга отказаться) "
     "и 2 живых примера заходов в голосе Славика — без ИИ-клише, лекций и стишков.\n"
     "Пиши строго по-русски, ёмко и ярко (1 компактный абзац + 2 живых захода, без воды)."
@@ -163,6 +166,108 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
     return repeated[:6]
 
 
+_AI_SLOP_HEAVY_RE = re.compile(
+    r"(?:пазл\s+сложил\w*|ты\s+абсолютно\s+прав|абсолютно\s+в\s+точку|это\s+не\s+просто\s+[^.,!?\n]{2,45},?\s*(?:а|это)\s+)",
+    flags=re.I,
+)
+_ANTITHESIS_RE = re.compile(r"\bне\s+(?:просто\s+)?[а-яёa-z0-9\-]{3,28},?\s+а\s+[а-яёa-z0-9\-]{3,28}", flags=re.I)
+_CLICHE_FILLERS_RE: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("«по факту»", re.compile(r"\bпо\s+факту\b", flags=re.I)),
+    ("«тут всё просто»", re.compile(r"\bтут\s+вс[её]\s+просто\b", flags=re.I)),
+    ("«самое смешное»", re.compile(r"\bсамое\s+смешное\b", flags=re.I)),
+    ("«в сухом остатке»", re.compile(r"\bв\s+сухом\s+остатке\b", flags=re.I)),
+    ("«суть в том»", re.compile(r"\bсуть\s+в\s+том\b", flags=re.I)),
+    ("«как минимум»", re.compile(r"\bкак\s+минимум\b", flags=re.I)),
+)
+
+
+def detect_speech_cliche_repetition(recent_bot_replies: Sequence[str]) -> list[str]:
+    """Frequency-based AI-slop & speech freshness tracker (no huge static ban-list!).
+
+    Humans occasionally say 'не X, а Y' or 'по факту' — LLMs fire them like a machine gun.
+    Returns short warnings ONLY when Slavik actually starts repeating a pattern across his recent replies.
+    """
+    reps = [re.sub(r"\s+", " ", str(x or "")).strip() for x in list(recent_bot_replies or [])[-10:] if str(x or "").strip()]
+    if not reps:
+        return []
+    warnings: list[str] = []
+
+    # 1. Heavy AI-slop constructions (even 1 recent hit triggers a gentle freshness alert)
+    heavy_hits = [m.group(0).strip()[:40] for r in reps[-6:] for m in _AI_SLOP_HEAVY_RE.finditer(r)]
+    if heavy_hits:
+        warnings.append(f"недавний ИИ-шаблон ({heavy_hits[-1]}) — смени конструкцию")
+
+    # 2. Repeated antithesis pattern ('не X, а Y' used >= 2 times in last 8 replies)
+    anti_cnt = sum(1 for r in reps[-8:] if _ANTITHESIS_RE.search(r))
+    if anti_cnt >= 2:
+        warnings.append(f"конструкция «не X, а Y» уже была {anti_cnt}x — скажи напрямую без противопоставления")
+
+    # 3. Repeated filler phrases (>= 2 times in last 10 replies)
+    for lbl, pat in _CLICHE_FILLERS_RE:
+        cnt = sum(1 for r in reps if pat.search(r))
+        if cnt >= 2:
+            warnings.append(f"штамп {lbl} ({cnt}x)")
+
+    # 4. Repeated sentence openers in last 6 replies (e.g. starting 3 replies with "Ну," / "Короче,")
+    openers: dict[str, int] = {}
+    for r in reps[-6:]:
+        m_op = re.match(r"^\s*([А-Яа-яЁёA-Za-z]{2,14})(?:[\s,:.!?]+|$)", r)
+        if m_op:
+            op_w = m_op.group(1).lower()
+            openers[op_w] = openers.get(op_w, 0) + 1
+    rep_ops = [f"«{w}» ({c}x)" for w, c in openers.items() if c >= 2]
+    if rep_ops:
+        warnings.append("повторяющийся зачин: " + ", ".join(rep_ops[:2]))
+
+    # 5. Question-ending rhythm monotony (last 4 replies all end with '?')
+    if len(reps) >= 4 and all(r.rstrip(" )\"'»").endswith("?") for r in reps[-4:]):
+        warnings.append("последние 4 ответа заканчивались вопросом — поставь живую точку без дежурного вопроса")
+
+    return warnings[:4]
+
+
+_HIGH_IMPACT_RE = re.compile(
+    r"(?:нарисуй|сгенери|озвуч|спой|песн|мешап|эдит|смонтир|видео|найди\s+все|раскопай|исследуй|проанализируй|"
+    r"разбери|статистик|график|код|скрипт|почему\s+.{20,}|докажи|аргумент|спор|квест|игр[ауы]|опрос)",
+    flags=re.I,
+)
+_STATIC_LOW_RE = re.compile(
+    r"^(?:славик[,!]?\s+)?(?:спасиб\w*|пасиб\w*|сяп|спс|ок|окей|пон|понял\w*|ага|угу|ясно|норм|лан|ладно|"
+    r"пока|споки|спокойной\s+ночи|доброе\s+утро|привет|ку|здаров\w*|устал\w*|тяжело|выгорел\w*)[.!?)\s]*$",
+    flags=re.I,
+)
+
+
+def detect_dynamic_level(
+    trigger_text: str,
+    trigger_kind: str = "direct",
+    *,
+    has_media: bool = False,
+    recent_msgs: Optional[Sequence[dict[str, Any]]] = None,
+) -> tuple[str, str]:
+    """Calibrate turn energy (STATIC / AMBIENT / HIGH-IMPACT) — calibration cue, never a hard ban."""
+    txt = re.sub(r"\s+", " ", str(trigger_text or "")).strip()
+    if _HIGH_IMPACT_RE.search(txt) or len(txt) >= 180 or (has_media and len(txt) >= 40):
+        return (
+            "HIGH-IMPACT",
+            "задача, разбор, спор или яркий поворот — полная глубина, факты, инструменты и инициатива",
+        )
+    if _STATIC_LOW_RE.fullmatch(txt) or (len(txt) <= 28 and "?" in txt and not has_media):
+        return (
+            "STATIC",
+            "простой обмен/короткий вопрос/усталость — чистая короткая человеческая фраза без лишних украшений, стикеров и театральности",
+        )
+    if trigger_kind in ("context_ai", "spontaneous") and not has_media and len(txt) <= 70:
+        return (
+            "AMBIENT",
+            "живая болтовня/вклинивание — максимум 1 точный акцент (свежий образ ИЛИ меткий стикер/реакция, не всё сразу)",
+        )
+    return (
+        "AMBIENT",
+        "живой диалог — естественная подача, максимум 1 выразительный штрих к месту без перегруза",
+    )
+
+
 def build_style_coach_context(
     *,
     chat_custom_note: str = "",
@@ -225,16 +330,23 @@ def build_style_coach_context(
         rb_clean = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-8:] if str(x or "").strip()]
         if rb_clean:
             overused = detect_overused_bot_motifs(rb_clean)
+            cliche_warns = detect_speech_cliche_repetition(rb_clean)
             ov_warn = (
                 "\n⚠️ УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ В ТВОИХ НЕДАВНИХ РЕПЛИКАХ (НЕ ПОВТОРЯЙ ИХ В ЭТОМ ХОДЕ): "
                 + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
                 if overused
                 else ""
             )
+            cl_warn = (
+                "\n⚠️ СВЕЖЕСТЬ РЕЧИ (смени пластинку): " + "; ".join(cliche_warns)
+                if cliche_warns
+                else ""
+            )
             blocks.append(
                 "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ (анти-повтор шуток и шаблонов)\n"
                 + "\n".join(f"• {r}" for r in rb_clean[-6:])
                 + ov_warn
+                + cl_warn
             )
     if isinstance(summary_row, dict):
         rs = str(summary_row.get("rolling_summary") or "").strip()
@@ -385,8 +497,9 @@ async def generate_style_coach_hint(
     rep_part = f"\nРеплай на: {reply_preview.strip()[:400]}" if (reply_preview and reply_preview.strip()) else ""
     extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:4200]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
+    dyn_lvl, dyn_desc = detect_dynamic_level(trigger_text, trigger_kind, recent_msgs=recent_msgs)
     user_msg = (
-        f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
+        f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind} | DYNAMIC LEVEL: {dyn_lvl} ({dyn_desc}){rx_off_note}"
         f"{extra_part}\n\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
         f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()[:600]}\n\n"

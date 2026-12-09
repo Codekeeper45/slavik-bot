@@ -82,6 +82,28 @@ def build_router(pctx: PanelContext) -> APIRouter:
             raise HTTPException(status_code=503, detail="LLM client unavailable")
         return await run_chat_dream(pctx.db, eng, pctx.llm, int(chat_id), dry_run=bool(int(dry_run)))
 
+    @router.get("/evolution")
+    async def list_self_evolution(chat_id: int = 0, status: str = "all", limit: int = 30) -> dict[str, Any]:
+        from ...memory_engine.evolution import list_evolution_entries
+        rows = await list_evolution_entries(pctx.db, int(chat_id), include_global=True, status=status, limit=limit)
+        return {"count": len(rows), "entries": rows}
+
+    @router.post("/evolution/{evo_id}/archive")
+    async def archive_self_evolution(evo_id: int, chat_id: int = 0) -> dict[str, Any]:
+        from ...memory_engine.evolution import change_evolution_entry
+        return await change_evolution_entry(pctx.db, chat_id=int(chat_id), ref=f"E-{int(evo_id)}", op="archive", is_owner=True)
+
+    @router.post("/evolution/{evo_id}/restore")
+    async def restore_self_evolution(evo_id: int, chat_id: int = 0) -> dict[str, Any]:
+        from ...memory_engine.evolution import change_evolution_entry
+        return await change_evolution_entry(pctx.db, chat_id=int(chat_id), ref=f"E-{int(evo_id)}", op="restore", is_owner=True)
+
+    @router.get("/search-findings")
+    async def list_search_findings(chat_id: int, hours: float = 24.0, limit: int = 15) -> dict[str, Any]:
+        from ...search_notebook import list_recent_findings
+        rows = await list_recent_findings(pctx.db, int(chat_id), max_age_sec=float(hours) * 3600.0, limit=limit)
+        return {"count": len(rows), "findings": rows}
+
     @router.get("/jobs")
     async def list_jobs(limit: int = 30) -> dict[str, Any]:
         eng = _get_engine(pctx)

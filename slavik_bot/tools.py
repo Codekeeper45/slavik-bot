@@ -581,7 +581,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 best_score = sc
                 best_hit = (uid, name or str(uid), uname or "")
 
-        # 1. Search recent messages in THIS chat (always chat-scoped!)
+        # 1. Fast check on recent messages in THIS chat (also works on lightweight mock DBs)
         recent = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=300)
         seen_uids: set[int] = set()
         for m in reversed(recent):
@@ -591,55 +591,24 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             seen_uids.add(uid)
             _consider(uid, m.get("sender_name") or "", m.get("sender_username") or "")
         if best_score >= 0.86 and best_hit:
+            self._last_resolve_candidates = []
             return best_hit
 
-        # 2. Live search among Telegram participants of THIS chat (original + Latin translit + top-120 fuzzy scan!)
+        # 2. Unified ChatPeopleDirectory (ALL distinct chat senders, ALL entity_aliases, portraits,
+        #    parenthetical memory nicknames + live Telegram get_participants with phonetic queries!)
         try:
-            q_strip = t_str.lstrip("@")
-            for sq in dict.fromkeys([q_strip, ru_to_lat(q_strip)]):
-                if not sq:
-                    continue
-                parts = await self.ctx.client.get_participants(self.ctx.chat_id, search=sq, limit=15)
-                for u in (parts or []):
-                    fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
-                    _consider(int(u.id), fn, getattr(u, "username", "") or "")
-            if best_score < 0.80:
-                parts_all = await self.ctx.client.get_participants(self.ctx.chat_id, limit=120)
-                for u in (parts_all or []):
-                    fn = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
-                    _consider(int(u.id), fn, getattr(u, "username", "") or "")
+            from .search_notebook import resolve_chat_person
+            res_p = await resolve_chat_person(self.ctx.db, self.ctx.client, self.ctx.chat_id, t_str)
+            self._last_resolve_candidates = list(res_p.get("candidates") or [])
+            m_p = res_p.get("match")
+            if m_p and float(m_p[3]) > best_score:
+                best_score = float(m_p[3])
+                best_hit = (int(m_p[0]), str(m_p[1] or m_p[0]), str(m_p[2] or ""))
         except Exception:
-            pass
+            self._last_resolve_candidates = []
 
         if best_score >= 0.72 and best_hit:
             return best_hit
-
-        # 3. Entity alias lookup strictly scoped to THIS chat (normalized, LIKE-escaped, validity-checked)
-        try:
-            from .memory_engine.engine import _norm_alias
-            ql = _norm_alias(t_str)
-            if ql and self.ctx.db.conn is not None:
-                esc_ql = ql.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                cur_a = await self.ctx.db.conn.execute(
-                    """SELECT user_id, display, alias_norm FROM entity_aliases
-                       WHERE chat_id = ? AND (valid_to IS NULL OR valid_to > ?)
-                         AND alias_norm LIKE ? ESCAPE '\\'
-                       LIMIT 20""",
-                    (int(self.ctx.chat_id), time.time(), f"%{esc_ql}%"),
-                )
-                best_al: Optional[tuple[float, int, str]] = None
-                for row_a in await cur_a.fetchall():
-                    uid_a = int(row_a["user_id"] or 0)
-                    if uid_a <= 0:
-                        continue
-                    disp_a = str(row_a["display"] or row_a["alias_norm"] or t_str)
-                    sc_a = max(name_match_score(t_str, disp_a), name_match_score(t_str, str(row_a["alias_norm"] or "")))
-                    if sc_a >= 0.72 and (best_al is None or sc_a > best_al[0]):
-                        best_al = (sc_a, uid_a, disp_a)
-                if best_al is not None:
-                    return best_al[1], best_al[2], ""
-        except Exception:
-            pass
 
         raise ValueError(f"Участник '{target}' не найден в этом чате")
 

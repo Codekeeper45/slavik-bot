@@ -507,24 +507,33 @@ async def handle_memory_tool(
         if ref_single and ref_single not in refs_in:
             refs_in.insert(0, ref_single)
         view_s = str(args.get("view") or "summary").strip().lower()
+
+        async def _open_one(rf_one: str) -> dict[str, Any]:
+            r_clean = str(rf_one or "").strip()
+            if re.fullmatch(r"(?:F-|find[_-]?|#?F)\d+", r_clean, flags=re.I):
+                from ..search_notebook import open_search_finding
+                return await open_search_finding(c.db, c.chat_id, r_clean)
+            if re.fullmatch(r"E-?\d+", r_clean, flags=re.I):
+                from ..memory_engine.evolution import open_evolution_entry
+                return await open_evolution_entry(c.db, c.chat_id, r_clean)
+            return await c.memory_engine.memory_open(chat_id=c.chat_id, ref=r_clean, view=view_s)
+
         if len(refs_in) >= 2:
             import asyncio as _asyncio
             results_o = list(
-                await _asyncio.gather(
-                    *(c.memory_engine.memory_open(chat_id=c.chat_id, ref=rf, view=view_s) for rf in refs_in[:6])
-                )
+                await _asyncio.gather(*(_open_one(rf) for rf in refs_in[:6]))
             )
             read_r: list[str] = []
             for rf, res_o in zip(refs_in[:6], results_o):
                 if isinstance(res_o, dict) and res_o.get("ok"):
-                    read_r.extend([rf, str(res_o.get("id") or "")])
+                    read_r.extend([rf, str(res_o.get("id") or res_o.get("ref") or "")])
             if read_r:
                 record_call_effect("read_refs", read_r)
             return wrap_untrusted("детали записей памяти (batch)", json.dumps({"ok": True, "items": results_o}, ensure_ascii=False))
         ref_s = refs_in[0] if refs_in else ""
-        res_o = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=ref_s, view=view_s)
+        res_o = await _open_one(ref_s)
         if res_o.get("ok"):
-            record_call_effect("read_refs", [ref_s, str(res_o.get("id") or "")])
+            record_call_effect("read_refs", [ref_s, str(res_o.get("id") or res_o.get("ref") or "")])
         return wrap_untrusted("детали записи памяти", json.dumps(res_o, ensure_ascii=False))
 
     if name == "remember":
@@ -535,13 +544,42 @@ async def handle_memory_tool(
         if not stmt:
             return "Ошибка: нужен непустой statement."
         fam = str(args.get("family") or "atomic").strip().lower()
-        if fam not in ("atomic", "situation", "culture", "experience", "portrait"):
+        if fam not in ("atomic", "situation", "culture", "experience", "portrait", "self_evolution"):
             fam = "atomic"
-        kind = str(args.get("kind") or ("portrait_note" if fam == "portrait" else ("situation" if fam == "situation" else ("lesson" if fam == "experience" else "fact")))).strip().lower()
+        kind = str(args.get("kind") or ("self_evolution" if fam == "self_evolution" else ("portrait_note" if fam == "portrait" else ("situation" if fam == "situation" else ("lesson" if fam == "experience" else "fact"))))).strip().lower()
         scope_raw = str(args.get("scope") or "chat").strip().lower()
         target_cid = 0 if (scope_raw == "global" and c.is_owner) else int(c.chat_id)
         sub_uid = c.sender_id if fam in ("atomic", "portrait") else 0
         cues = [str(x) for x in (args.get("cues") if isinstance(args.get("cues"), list) else [])]
+        src_mid_arg = int(args.get("source_msg_id") or 0)
+        # Controlled Self-Evolution: Slavik's voluntary sparse shift of views/habits/discoveries (never overwrites core!)
+        if fam == "self_evolution" or kind in ("self_evolution", "evolution", "view_shift", "habit", "community_note"):
+            from ..memory_engine.evolution import upsert_evolution_entry
+            cat_evo = kind if kind in ("view", "habit", "community_note", "lesson", "taste") else (
+                "view" if kind in ("self_evolution", "evolution", "view_shift") else "community_note"
+            )
+            ev_ref = f"#{src_mid_arg}" if src_mid_arg > 0 else (f"#{c.msg_id}" if int(c.msg_id or 0) > 0 else "")
+            for cue_x in cues:
+                if re.fullmatch(r"F-\d+", str(cue_x or "").strip(), flags=re.I):
+                    ev_ref = f"{ev_ref},{cue_x}".strip(",")
+            res_evo = await upsert_evolution_entry(
+                c.db,
+                scope_chat_id=target_cid,
+                topic=str(args.get("title") or args.get("slot_key") or "").strip(),
+                statement=stmt,
+                category=cat_evo,
+                evidence_ref=ev_ref,
+                origin="finding" if (src_mid_arg > 0 and src_mid_arg != int(c.msg_id or 0)) else "self",
+                salience=7,
+            )
+            if res_evo.get("ok") and res_evo.get("ref"):
+                record_call_effect("written_refs", [str(res_evo["ref"])])
+                try:
+                    from ..search_notebook import mark_finding_promoted
+                    await mark_finding_promoted(c.db, c.chat_id, msg_id=src_mid_arg)
+                except Exception:
+                    pass
+            return json.dumps(res_evo, ensure_ascii=False)
         target_u = str(args.get("target_user") or "").strip()
         t_name_res = c.sender_name or ""
         t_uname_res = ""
@@ -554,6 +592,13 @@ async def handle_memory_tool(
                 for x in (t_name, t_uname):
                     if x and x not in cues:
                         cues.append(x)
+                # Keep ChatPeopleDirectory synced with nicknames/aliases Slavik learns!
+                try:
+                    from ..search_notebook import upsert_person
+                    al_extra = [target_u] + [str(cx) for cx in cues if 2 <= len(str(cx or "").strip()) <= 36]
+                    await upsert_person(c.db, c.chat_id, sub_uid, t_name_res, t_uname_res, aliases=al_extra)
+                except Exception:
+                    pass
             except Exception:
                 cues.append(target_u[:48])
         if fam == "portrait" or kind in ("portrait_note", "portrait_trait", "portrait"):
@@ -587,6 +632,18 @@ async def handle_memory_tool(
         )
         if res_r.get("ok") and res_r.get("id"):
             record_call_effect("written_refs", [f"M-{res_r['id']}"])
+            try:
+                from ..search_notebook import mark_finding_promoted
+                f_explicit = 0
+                for cx in cues:
+                    m_f = re.fullmatch(r"F-(\d+)", str(cx or "").strip(), flags=re.I)
+                    if m_f:
+                        f_explicit = int(m_f.group(1))
+                        break
+                if f_explicit or src_mid_arg > 0:
+                    await mark_finding_promoted(c.db, c.chat_id, finding_id=f_explicit, msg_id=src_mid_arg)
+            except Exception:
+                pass
         if res_r.get("ok") and fam in ("culture", "situation", "experience"):
             try:
                 if target_cid == 0:
@@ -603,6 +660,20 @@ async def handle_memory_tool(
         from ..memory_engine import AuthorityTier, VersionConflictError
         ref_s = str(args.get("ref") or "").strip()
         op_s = str(args.get("op") or "").strip().lower()
+        # Controlled Self-Evolution: edit or roll back `E-<id>` entries directly via memory_change
+        if re.fullmatch(r"E-?\d+", ref_s, flags=re.I):
+            from ..memory_engine.evolution import change_evolution_entry
+            res_ec = await change_evolution_entry(
+                c.db,
+                chat_id=c.chat_id,
+                ref=ref_s,
+                op=op_s,
+                statement=normalize_owner_name(str(args.get("statement") or "")),
+                is_owner=bool(c.is_owner),
+            )
+            if res_ec.get("ok"):
+                record_call_effect("written_refs", [str(res_ec.get("ref") or ref_s)])
+            return json.dumps(res_ec, ensure_ascii=False)
         # Constitution Art. 9: allow editing/deleting Slavik's self_note_* lore entries directly via memory_change
         if ref_s.lower().startswith("self_"):
             slug = ref_s.strip()

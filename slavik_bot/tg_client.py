@@ -4053,6 +4053,30 @@ class SlavikUserbot:
                 except Exception:
                     sbx_status = ""
         _is_slavik_persona = str(persona.get("id") or "slavik") == "slavik"
+        _search_nb_blk = ""
+        _self_evo_blk = ""
+        _fresh_nudge = ""
+        try:
+            from .search_notebook import format_search_notebook_block, list_recent_findings
+            _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=6)
+            _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=1350)
+        except Exception:
+            _search_nb_blk = ""
+        if _is_slavik_persona:
+            try:
+                from .memory_engine.evolution import format_self_evolution_block, list_evolution_entries
+                _evo_rows = await list_evolution_entries(self.db, chat_id, include_global=True, status="active", limit=10)
+                _self_evo_blk = format_self_evolution_block(_evo_rows, max_chars=620)
+            except Exception:
+                _self_evo_blk = ""
+        try:
+            from .style_coach import detect_speech_cliche_repetition
+            _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-10:]
+            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f)
+            if _cl_warns:
+                _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_cl_warns)
+        except Exception:
+            _fresh_nudge = ""
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -4089,6 +4113,9 @@ class SlavikUserbot:
                 if (is_dm and active_game and hasattr(self.games, "format_dm_context_summary"))
                 else ""
             ),
+            search_notebook_block=_search_nb_blk,
+            self_evolution_block=_self_evo_blk,
+            freshness_nudge=_fresh_nudge,
         )
 
         reply_block = ""

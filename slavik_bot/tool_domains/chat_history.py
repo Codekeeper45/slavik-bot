@@ -216,11 +216,20 @@ class ChatHistoryMixin:
         case_sensitive: bool = False,
         regex: bool = False,
         topic_ids: Any = None,
+        min_chars: int = 0,
+        timeline: bool = False,
+        include_reply_parents: bool = True,
         _return_stats: bool = False,
     ) -> Any:
-        hard_cap = 2000 if (deep or max_return > 150) else 200
+        from ..search_notebook import (
+            build_day_clusters,
+            fetch_telegram_search_overview,
+            hydrate_reply_parents,
+        )
+        hard_cap = 2000 if (deep or timeline or max_return > 150) else 200
         lim = max(1, min(hard_cap, int(limit or 40)))
-        scan_cap = max(lim, 1500) if deep else lim
+        min_ch = max(0, int(min_chars or 0))
+        scan_cap = max(lim, 1500) if (deep or timeline) else (max(lim * 4, 400) if min_ch > 0 else lim)
         mf = (media_filter or "all").lower()
         q_clean = (query or "").strip()
         bid = max(0, int(before_id or 0))
@@ -261,15 +270,22 @@ class ChatHistoryMixin:
         end_ts = end_dt.timestamp() if end_dt else None
         has_time_filter = start_dt is not None or end_dt is not None
 
-        # Resolve sender (supports Cyrillic translit & Russian declensions like "Ареле" -> Arele!)
+        # Resolve sender (supports phonetic Cyrillic<->Latin, nicknames, aliases & full chat people directory!)
         from_user_id: Optional[int] = None
+        resolved_sender_info: Optional[dict[str, Any]] = None
+        unresolved_sender: str = ""
+        sender_candidates: list[dict[str, Any]] = []
         if sender.strip():
+            self._last_resolve_candidates = []
             try:
-                uid_res, _, _ = await self._resolve_user(sender.strip())
+                uid_res, dn_res, un_res = await self._resolve_user(sender.strip())
                 if uid_res:
                     from_user_id = int(uid_res)
+                    resolved_sender_info = {"user_id": from_user_id, "name": dn_res, "username": un_res}
             except Exception:
                 from_user_id = None
+                unresolved_sender = sender.strip()
+                sender_candidates = list(getattr(self, "_last_resolve_candidates", None) or [])
 
         results: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
@@ -301,6 +317,10 @@ class ChatHistoryMixin:
                     return bool(getattr(m_obj, "video", None))
                 if mf == "document":
                     return bool(getattr(m_obj, "document", None))
+                if mf == "url":
+                    return bool(re.search(r"https?://|t\.me/", str(getattr(m_obj, "raw_text", "") or ""), flags=re.I))
+                if mf == "pinned":
+                    return bool(getattr(m_obj, "pinned", False))
             return mf in (mk or "").lower()
 
         async def _get_sender_fast(m_obj: Any) -> tuple[int, str, str]:
@@ -329,13 +349,16 @@ class ChatHistoryMixin:
                         continue
                     seen_ids.add(mid)
                     dt_str = datetime.fromtimestamp(ts_val, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_val else ""
+                    raw_h = h.get("text") or ""
                     results.append(
                         {
                             "msg_id": mid,
                             "sender_id": sid_h,
                             "sender": sn_h,
                             "username": h.get("sender_username") or "",
-                            "text": (h.get("text") or "")[:320],
+                            "text": raw_h[:320],
+                            "text_len": len(raw_h),
+                            "reply_to_id": int(h.get("reply_to_msg_id") or 0),
                             "media_type": h.get("media_type") or "",
                             "media_desc": (h.get("media_desc") or "")[:160],
                             "ts": int(ts_val),
@@ -351,15 +374,20 @@ class ChatHistoryMixin:
         can_server_search = bool(self.ctx.client and (not regex or regex_is_plain_words))
         hit_server_cap = False
         if can_server_search:
+            from telethon.tl.types import InputMessagesFilterPinned, InputMessagesFilterUrl
             tl_filter = {
                 "photo": InputMessagesFilterPhotos(),
                 "document": InputMessagesFilterDocument(),
                 "voice": InputMessagesFilterVoice(),
                 "video": InputMessagesFilterVideo(),
+                "url": InputMessagesFilterUrl(),
+                "pinned": InputMessagesFilterPinned(),
             }.get(mf)
             search_terms = q_list if q_list else [""]
-            if deep or reverse:
+            if deep or reverse or timeline:
                 per_term_lim = max(scan_cap, 1500) if len(search_terms) == 1 else max(350, 1600 // len(search_terms))
+            elif min_ch > 0:
+                per_term_lim = max(scan_cap, 450)
             else:
                 per_term_lim = max(lim, 120) if (len(search_terms) > 1 or mf != "all") else (
                     max(lim * 3, 180) if (has_time_filter or exact or case_sensitive or (sender and not from_user_id)) else max(lim * 2, 100)
@@ -440,6 +468,8 @@ class ChatHistoryMixin:
                             self.ctx.verified_msg_ids.add(int(m.id))
                             dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else None
                             mtid = _tid_hint or self._msg_topic_id(m)
+                            from ..context_enrichment import real_reply_to_msg_id
+                            rto_m = int(real_reply_to_msg_id(m) or 0)
                             results.append(
                                 {
                                     "msg_id": m.id,
@@ -447,6 +477,8 @@ class ChatHistoryMixin:
                                     "sender": sname,
                                     "username": suname,
                                     "text": raw_t[:320],
+                                    "text_len": len(raw_t),
+                                    "reply_to_id": rto_m,
                                     "media_type": type(m.media).__name__ if m.media else "",
                                     "media_desc": "",
                                     "ts": int(ts_val),
@@ -456,7 +488,7 @@ class ChatHistoryMixin:
                                 }
                             )
                             added_here += 1
-                            if not deep and not reverse and len(search_terms) == 1 and len(iter_topic_targets) == 1 and added_here >= lim:
+                            if not deep and not reverse and not timeline and min_ch == 0 and len(search_terms) == 1 and len(iter_topic_targets) == 1 and added_here >= lim:
                                 hit_server_cap = True
                                 break
                             if added_here >= _elim:
@@ -540,7 +572,27 @@ class ChatHistoryMixin:
             except Exception as e:
                 log.debug("Range exact scan partial error: %s", e)
 
+        total_before_min_chars = len(results)
+        if min_ch > 0:
+            results = [r for r in results if int(r.get("text_len", len(str(r.get("text") or "")))) >= min_ch]
+
         results.sort(key=lambda x: x["msg_id"])
+
+        # Compute day-clusters & native Telegram server overview when requested or on multi-day author overviews
+        want_timeline = bool(timeline or (from_user_id and not q_list and len(results) >= 4))
+        day_clusters = build_day_clusters(results) if (want_timeline or len(results) >= 8) else []
+        tg_overview: dict[str, Any] = {}
+        if want_timeline and self.ctx.client is not None:
+            try:
+                tg_overview = await fetch_telegram_search_overview(
+                    self.ctx.client,
+                    self.ctx.chat_id,
+                    from_user_id=from_user_id,
+                    media_filter=mf,
+                    thread_id=int(self.ctx.thread_id or 0),
+                )
+            except Exception:
+                tg_overview = {}
 
         # Compute full aggregate stats BEFORE truncating for LLM display (crucial for "сколько людей за всё время"!)
         sender_counts: dict[str, int] = {}
@@ -550,6 +602,8 @@ class ChatHistoryMixin:
         top_senders = sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
         search_stats = {
             "total_matched": len(results),
+            "total_before_min_chars": total_before_min_chars,
+            "min_chars": min_ch,
             "unique_senders": len(sender_counts),
             "top_senders": top_senders,
             "oldest_id": results[0]["msg_id"] if results else 0,
@@ -559,6 +613,12 @@ class ChatHistoryMixin:
             "hit_cap": hit_server_cap or len(results) >= scan_cap,
             "deep": deep,
             "reverse": reverse,
+            "timeline": want_timeline,
+            "day_clusters": day_clusters,
+            "server_overview": tg_overview,
+            "resolved_sender": resolved_sender_info,
+            "unresolved_sender": unresolved_sender,
+            "sender_candidates": sender_candidates,
         }
         self._last_search_stats = search_stats
 
@@ -570,6 +630,12 @@ class ChatHistoryMixin:
                 # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
                 half = ret_cap // 2
                 results = results[:half] + results[-(ret_cap - half):]
+        # Pocket_bitik-style batched reply_to parent hydration (1 RPC max, auto-learns parent authors!)
+        if include_reply_parents and results and len(results) <= 35 and self.ctx.client is not None:
+            try:
+                await hydrate_reply_parents(self.ctx.client, self.ctx.db, self.ctx.chat_id, results, max_parents=20)
+            except Exception:
+                pass
         if _return_stats:
             return results, search_stats
         return results

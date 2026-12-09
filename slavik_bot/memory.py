@@ -369,6 +369,14 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
                 # Strict fuzzy threshold >= 0.80 so Марина/Мария (0.67) and Лика/Виктор (0.60) never collide
                 if (len(qv) >= 5 and len(cv) >= 5 and sim >= 0.84) or (cv in cands_un and len(qv) >= 4 and sim >= 0.86):
                     best = max(best, round(sim * 0.92, 4))
+    if best < 0.88:
+        try:
+            from .search_notebook import phonetic_match_score
+            ph_sc = phonetic_match_score(query, display_name, username)
+            if ph_sc > best:
+                best = ph_sc
+        except Exception:
+            pass
     return round(best, 4)
 
 

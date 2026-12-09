@@ -414,7 +414,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_search",
-            "description": "КОГДА: найти упоминания/цитаты/мемы/ники/медиа по словам во всей истории до #1 (queries=[...] до 5 синонимов, deep=true, sender, даты, topic_ids).",
+            "description": "КОГДА: поиск по всей истории чата до #1 (queries до 5, deep, sender, даты, min_chars длиннопосты, timeline карта по дням, topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -428,10 +428,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "period": {"type": "string"},
+                    "min_chars": {"type": "integer"},
+                    "timeline": {"type": "boolean", "default": False},
                     "exact": {"type": "boolean", "default": False},
                     "regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
-                    "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video"]},
+                    "media_filter": {"type": "string", "enum": ["all", "photo", "document", "voice", "video", "url", "pinned"]},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"},
                 },
@@ -611,12 +613,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "КОГДА: раскрыть одну или сразу несколько (refs до 6) записей памяти по ref (#id): summary, sources (#msg_id), versions или related.",
+            "description": "КОГДА: раскрыть записи памяти (#id), находки рабочей тетради (F-id) или сдвиги опыта (E-id); refs до 6 за вызов.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ref": {"type": "string"},
-                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Список ref (до 6) за один вызов."},
+                    "refs": {"type": "array", "items": {"type": "string"}},
                     "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"], "default": "summary"},
                 },
                 "required": [],
@@ -627,12 +629,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо зафиксировать важный факт/мем/ситуацию/обещание/урок или заметку в портрет участника (kind='portrait_note' + target_user). Без отчёта в чат.",
+            "description": "КОГДА: тихо запомнить факт/находку/портрет (family='portrait'+target_user) или свой сдвиг взглядов/опыта (family='self_evolution'). Без отчёта.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "statement": {"type": "string"},
-                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait"], "default": "atomic"},
+                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution"], "default": "atomic"},
                     "kind": {"type": "string", "default": "fact"},
                     "target_user": {"type": "string"},
                     "scope": {"type": "string", "enum": ["chat", "global"], "default": "chat"},
@@ -649,7 +651,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_change",
-            "description": "КОГДА: обновить свою память по ref ([M-id]/[O-id]/[P-id]): supersede (исправить), resolve_loop (закрыть обещание), merge (+merge_refs), archive (забыть), pin/unpin.",
+            "description": "КОГДА: обновить память по ref ([M-id]/[O-id]/[P-id]/[E-id]/self_note_*): supersede, resolve_loop, merge, archive, pin/unpin.",
             "parameters": {
                 "type": "object",
                 "properties": {

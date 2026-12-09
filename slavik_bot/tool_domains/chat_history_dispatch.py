@@ -187,14 +187,19 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         qs_arg = [str(x).strip() for x in (args.get("queries") or []) if str(x).strip()] if isinstance(args.get("queries"), list) else []
         snd_arg = str(args.get("sender") or "").strip()
         mf_arg = str(args.get("media_filter") or "all").strip().lower()
-        has_filter = bool(q_arg or qs_arg or snd_arg or mf_arg != "all" or args.get("date_from") or args.get("date_to") or args.get("period"))
+        min_ch_arg = max(0, int(args.get("min_chars") or 0))
+        is_timeline = bool(args.get("timeline", False))
+        has_filter = bool(
+            q_arg or qs_arg or snd_arg or mf_arg != "all" or min_ch_arg > 0 or is_timeline
+            or args.get("date_from") or args.get("date_to") or args.get("period")
+        )
         if not has_filter and (is_deep or is_exact):
             return (
                 "Ошибка: chat_search вызван с deep=true/exact=true БЕЗ поискового запроса (query/queries пустые)! "
                 "Передай конкретные слова в query='...' или queries=['...'] (или используй count_mentions(query='...', topic_ids=['all']) для подсчёта упоминаний, "
                 "а chat_read_history — для чтения ленты без фильтра)."
             )
-        req_lim = max(1, min(150, int(args.get("limit") or (60 if is_deep else 40))))
+        req_lim = max(1, min(150, int(args.get("limit") or (60 if (is_deep or is_timeline) else 40))))
         hits, stats = await executor._do_chat_search(
             query=str(args.get("query") or ""),
             queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
@@ -213,14 +218,38 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             case_sensitive=bool(args.get("case_sensitive", False)),
             regex=bool(args.get("regex", False)),
             topic_ids=args.get("topic_ids"),
+            min_chars=min_ch_arg,
+            timeline=is_timeline,
             _return_stats=True,
         )
         if not hits:
+            unres = str((stats or {}).get("unresolved_sender") or "").strip()
+            if unres:
+                cands = list((stats or {}).get("sender_candidates") or [])
+                cand_s = (
+                    " Похожие участники в чате: "
+                    + ", ".join(
+                        f"{x['name']}" + (f" (@{x['username']})" if x.get("username") else "") + f" [id={x['user_id']}]"
+                        for x in cands[:5]
+                    )
+                    + " — повтори `chat_search` с точным `sender` или `user_id` из списка!"
+                    if cands
+                    else " Поищи упоминания этого имени БЕЗ `sender` (`chat_search(queries=[...], deep=True)`): автоподтяжка реплаев покажет его настоящий аккаунт/id!"
+                )
+                return f"⚠️ Автор «{unres}» не найден точно среди участников этого чата (поиск по автору не выполнился).{cand_s}"
+            bef_mc = int((stats or {}).get("total_before_min_chars") or 0)
+            if min_ch_arg > 0 and bef_mc > 0:
+                return (
+                    f"По фильтру min_chars={min_ch_arg} длинных сообщений не найдено (хотя коротких совпадений было {bef_mc}). "
+                    f"Повтори `chat_search` с меньшим `min_chars` (например, 80 или 0) или с `timeline=True`."
+                )
             return (
                 "По этому запросу в ленте чата точных совпадений не найдено. "
                 "Если искал по смыслу, локальный мем, лор или медиа-сейф — проверь через `hybrid_search(query=...)` "
                 "(либо повтори `chat_search` с синонимами в `queries=[...]`, а если термин внешний — проверь через `web_search`)."
             )
+        from ..search_notebook import format_day_clusters_block, record_search_finding
+
         allow_links = bool(c.chat.get("allow_tg_links", 1))
         sample_link = (
             build_tg_msg_url(
@@ -233,40 +262,97 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             else ""
         )
         link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
-        stats_hdr = ""
-        if stats and (is_deep or stats.get("total_matched", 0) > len(hits)):
+        hdr_bits: list[str] = []
+        res_snd = (stats or {}).get("resolved_sender")
+        if isinstance(res_snd, dict) and res_snd.get("user_id"):
+            rs_un = f" (@{res_snd['username']})" if res_snd.get("username") else ""
+            srv_tot = ((stats or {}).get("server_overview") or {}).get("server_total")
+            srv_note = f" | всего на сервере Telegram: {srv_tot}" if srv_tot is not None else ""
+            hdr_bits.append(f"👤 Автор: {res_snd.get('name','')}{rs_un} [id={res_snd['user_id']}]{srv_note}")
+        srv_cnts = ((stats or {}).get("server_overview") or {}).get("counters") or {}
+        if srv_cnts:
+            cnt_s = ", ".join(f"{k}={v}" for k, v in srv_cnts.items() if v)
+            if cnt_s:
+                hdr_bits.append(f"📦 Счётчики чата (Telegram): {cnt_s}")
+        if stats and (is_deep or is_timeline or stats.get("total_matched", 0) > len(hits)):
             top_s = ", ".join(f"{nm}: {cnt}" for nm, cnt in (stats.get("top_senders") or [])[:12])
-            stats_hdr = (
+            hdr_bits.append(
                 f"📊 СВОДКА ПО ВСЕМ НАЙДЕННЫМ ({stats.get('oldest_date','?')} #{stats.get('oldest_id',0)} … "
                 f"{stats.get('newest_date','?')} #{stats.get('newest_id',0)}): "
                 f"всего совпадений={stats.get('total_matched', len(hits))}, "
                 f"уникальных авторов={stats.get('unique_senders', 0)}. "
-                f"Топ авторов: {top_s}.\n"
+                f"Топ авторов: {top_s}."
             )
+        clusters = list((stats or {}).get("day_clusters") or [])
+        if clusters and (is_timeline or (res_snd and len(clusters) >= 2)):
+            cl_blk = format_day_clusters_block(clusters)
+            if cl_blk:
+                hdr_bits.append(cl_blk)
+        stats_hdr = ("\n".join(hdr_bits) + "\n") if hdr_bits else ""
         snip_len = 130 if len(hits) > 40 else 280
-        body_lines = [
-            f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}]"
-            f"{(' [Раздел: '+h['topic_title']+']') if h.get('topic_title') else ''} "
-            f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
-            f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: {(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}"
-            for h in hits
-        ]
+        body_lines: list[str] = []
+        for h in hits:
+            rep_bit = ""
+            if h.get("reply_to_id") and h.get("reply_to_snippet"):
+                rp_un = f" (@{h['reply_to_username']})" if h.get("reply_to_username") else ""
+                rep_bit = f" [↳ #{h['reply_to_id']} {h.get('reply_to_sender','')}{rp_un}: «{str(h['reply_to_snippet'])[:95]}»]"
+            body_lines.append(
+                f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}]"
+                f"{(' [Раздел: '+h['topic_title']+']') if h.get('topic_title') else ''} "
+                f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
+                f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: "
+                f"{(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}{rep_bit}"
+            )
         min_id_all = stats.get("oldest_id") or hits[0]["msg_id"]
         min_dt_all = stats.get("oldest_date") or hits[0].get("date_local", "?")
         max_id_all = stats.get("newest_id") or hits[-1]["msg_id"]
         max_dt_all = stats.get("newest_date") or hits[-1].get("date_local", "?")
         total_all = stats.get("total_matched") or len(hits)
         uniq_shown = len({int(h["msg_id"]) for h in hits})
+        # Persist finding into Search Working Memory sliding window across turns!
+        q_desc_parts = [x for x in (
+            f"q={q_arg}" if q_arg else (f"qs={','.join(qs_arg[:3])}" if qs_arg else ""),
+            f"sender={res_snd['name'] if isinstance(res_snd, dict) and res_snd.get('name') else snd_arg}" if snd_arg else "",
+            f"{args.get('date_from') or ''}..{args.get('date_to') or ''}".strip(".") if (args.get("date_from") or args.get("date_to")) else (str(args.get("period") or "")),
+            f"min_chars={min_ch_arg}" if min_ch_arg else "",
+        ) if x]
+        q_summary = " ".join(q_desc_parts) or "поиск по чату"
+        key_mids = [int(h["msg_id"]) for h in hits[:25]]
+        key_people = list(dict.fromkeys(
+            ([f"{res_snd['name']} (@{res_snd.get('username','')})"] if isinstance(res_snd, dict) and res_snd.get("name") else [])
+            + [f"{h['sender']}" + (f" (@{h['username']})" if h.get("username") else "") for h in hits[:8]]
+            + [f"{h['reply_to_sender']}" for h in hits[:8] if h.get("reply_to_sender")]
+        ))[:10]
+        day_hint = (
+            f" пики: {', '.join(cl['date'] for cl in clusters[:5])};"
+            if clusters and len(clusters) >= 2
+            else ""
+        )
+        sample_snips = "; ".join(f"#{h['msg_id']}: {(h.get('text') or '')[:55]}" for h in hits[:3])
+        compact_dig = f"{total_all} совп. ({min_dt_all[:10]}..{max_dt_all[:10]});{day_hint} {sample_snips}"[:380]
+        raw_out_body = stats_hdr + "\n".join(body_lines)
+        fid = await record_search_finding(
+            c.db,
+            chat_id=c.chat_id,
+            thread_id=int(c.thread_id or 0),
+            tool_name="chat_search",
+            query_summary=q_summary,
+            compact_digest=compact_dig,
+            full_payload=raw_out_body,
+            msg_ids=key_mids,
+            people=key_people,
+        )
+        f_tag = f" | рабочая тетрадь: F-{fid} (memory_open)" if fid else ""
         footer = (
             f"\n— Охват: {min_dt_all} (#{min_id_all}) … {max_dt_all} (#{max_id_all}), "
-            f"показано уникальных={uniq_shown} из {total_all} | next_cursor: before_id={min_id_all}."
+            f"показано уникальных={uniq_shown} из {total_all} | next_cursor: before_id={min_id_all}{f_tag}."
         )
         if stats.get("hit_cap") or len(hits) >= req_lim:
             footer += (
                 f" ⚠️ Достигнут потолок сканирования — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! "
                 f"Чтобы докопаться ещё глубже, вызови chat_search(..., before_id={min_id_all}, deep=True)."
             )
-        return wrap_untrusted("поиск по чату", link_hdr + stats_hdr + "\n".join(body_lines) + footer)
+        return wrap_untrusted("поиск по чату", link_hdr + raw_out_body + footer)
 
     if name == "chat_read_context":
         before_n = int(args.get("before") or 8)
@@ -335,6 +421,27 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
                 f"[{rl}] [#{r['msg_id']}{(' '+r['date_local']) if r.get('date_local') else ''}]{rep_to} {r['sender']}: {r['text']}"
                 f"{(' ['+r['media_type']+']') if r['has_media'] else ''}{bt_c}"
             )
-        return wrap_untrusted("контекст чата", link_hdr + hdr_ctx + "\n".join(fmt_lines))
+        ctx_body = hdr_ctx + "\n".join(fmt_lines)
+        # Save historical/multi-msg context reads into Search Working Memory sliding window
+        try:
+            from ..search_notebook import record_search_finding
+            if rows and (len(mids_ctx) >= 2 or (int(c.msg_id or 0) - int(mids_ctx[0])) > 60):
+                tgt_preview = next((f"#{r['msg_id']} {r['sender']}: {str(r.get('text') or '')[:90]}" for r in rows if r.get("is_target")), "")
+                fid_c = await record_search_finding(
+                    c.db,
+                    chat_id=c.chat_id,
+                    thread_id=int(c.thread_id or 0),
+                    tool_name="chat_read_context",
+                    query_summary=",".join(f"#{x}" for x in mids_ctx[:4]),
+                    compact_digest=f"{len(rows)} сообщ. вокруг {','.join(f'#{x}' for x in mids_ctx[:3])}; {tgt_preview}"[:360],
+                    full_payload=ctx_body,
+                    msg_ids=[int(r["msg_id"]) for r in rows[:30]],
+                    people=thread_parts[:10],
+                )
+                if fid_c:
+                    ctx_body += f"\n(Сохранено в рабочую тетрадь: F-{fid_c})"
+        except Exception:
+            pass
+        return wrap_untrusted("контекст чата", link_hdr + ctx_body)
 
     return None
