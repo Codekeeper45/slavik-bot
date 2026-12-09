@@ -2357,10 +2357,24 @@ class ArtPipeline:
                 model=job.model, summary=job.raw_request[:120], error=str(e),
             )
             try:
-                await self.sender.send_burst(
-                    client, job.chat_id, f"Не вышло с картинкой, сорян ({_user_facing_error(e)})",
-                    reply_to=reply_to_msg_id, burst_enabled=False,
+                err_txt_u = f"Не вышло с картинкой, сорян ({_user_facing_error(e)})"
+                err_ids = await self.sender.send_burst(
+                    client, job.chat_id, err_txt_u,
+                    reply_to=reply_to_msg_id, burst_enabled=False, max_burst=1,
+                    thread_id=int(thread_id or 0), allow_tg_links=bool(chat.get("allow_tg_links", 1)),
                 )
+                if err_ids and self.db is not None:
+                    await self.db.save_message(
+                        chat_id=job.chat_id,
+                        msg_id=int(err_ids[0]),
+                        sender_id=int(getattr(self.settings, "bot_id", 0) or 0),
+                        sender_name=str(getattr(self.settings, "bot_name", "Славик") or "Славик"),
+                        sender_username="",
+                        reply_to_msg_id=(None if (int(thread_id or 0) > 0 and reply_to_msg_id == int(thread_id)) else reply_to_msg_id),
+                        text=err_txt_u,
+                        is_bot=True,
+                        thread_id=int(thread_id or 0),
+                    )
             except Exception:
                 pass
 

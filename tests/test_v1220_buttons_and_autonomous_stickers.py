@@ -302,7 +302,7 @@ async def test_send_sticker_bugfixes_3345_caption_and_3352_live_fallback(tmp_pat
         settings=SimpleNamespace(bot_name="Славик", default_aux_model="aux", owner_id=1, db_path=tmp_path / "st.db"),
         sent_media_in_turn=False,
         sent_texts_in_turn=[],
-        sent_msg_ids=[],
+        sent_msg_ids_in_turn=[],
         media_sends_in_turn=0,
         max_media_sends=4,
     )

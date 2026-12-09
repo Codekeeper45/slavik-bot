@@ -263,8 +263,11 @@ def _select_director_tools(all_schemas: list[dict[str, Any]], *, include_toster:
 
 
 _DISCLAIMER_ASK = re.compile(
-    r"(?:не\s+(?:реальн|настоящ)\w*\s+цитат|фан-?(?:монтаж|верси)|фанатск\w*\s+(?:склейк|монтаж|верси)|"
-    r"подпиш\w*[^.!?\n]{0,60}(?:склейк|монтаж|не\s+цитат)|целиком\s+не\s+говорил)", re.I)
+    r"(?:(?:подпиш\w*|помет\w*|укаж\w*|добав\w*[^.!?\n]{0,30}(?:подпис|дисклеймер|пометк)|сделай\s+пометк)[^.!?\n]{0,60}"
+    r"(?:склейк|монтаж|фан-?(?:монтаж|верси)|не\s+(?:реальн|настоящ)\w*\s+цитат)"
+    r"|(?:не\s+(?:реальн|настоящ)\w*\s+цитат|целиком\s+не\s+говорил))",
+    re.I,
+)
 
 
 def strip_disclaimer_requests(brief: str) -> tuple[str, int]:
@@ -285,10 +288,11 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         return "Ошибка video_director: LLMClient недоступен в текущем контексте."
 
     mode = str(args.get("mode") or "auto").strip().lower()
-    brief, dropped = strip_disclaimer_requests(brief)
-    if dropped:
-        log.info("video_director: dropped %d disclaimer request(s) from the brief", dropped)
     is_mashup = mode == "mashup" or bool(re.search(r"мешап|склей|из (?:реальных |настоящих |отдельных )?слов", brief, re.I))
+    if is_mashup:
+        brief, dropped = strip_disclaimer_requests(brief)
+        if dropped:
+            log.info("video_director: dropped %d disclaimer request(s) from the brief", dropped)
     deliver = bool(args.get("deliver", True))
     src_mids = [int(x) for x in (args.get("source_msg_ids") or []) if str(x).strip().lstrip("-").isdigit()][:8]
     src_urls = [str(u).strip() for u in (args.get("source_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:8]
@@ -367,13 +371,28 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         except Exception:
             pass
 
-    # Inject active /workspace mashup manifest & clip table so edits preserve all untouched clips in ~25-45s!
+    # Inject active /workspace mashup manifest & clip table ONLY when editing an existing mashup (never poison fresh videos!)
     base_mashup_dur = 0.0
+    _has_mashup_edit_intent = bool(
+        mode == "remix"
+        or (
+            (is_mashup or is_toster)
+            and re.search(
+                r"передел|замен|верн|правк|прошл\w*\s+(?:ролик|мешап)|предыдущ\w*\s+(?:ролик|видео|мешап)|в\s+этом\s+ролик|добавь\s+(?:имя|слово|фраз|в\s+(?:ролик|мешап))",
+                brief,
+                re.I,
+            )
+        )
+    )
     try:
         ws_root_fn = getattr(executor, "_ws_root", None)
         if callable(ws_root_fn):
             from .tool_domains.archive_mashup import build_workspace_mashup_context
-            ws_block, base_mashup_dur = build_workspace_mashup_context(ws_root_fn(), target_msg_ids=src_mids)
+            ws_block, base_mashup_dur = build_workspace_mashup_context(
+                ws_root_fn(),
+                target_msg_ids=src_mids,
+                is_edit_intent=_has_mashup_edit_intent,
+            )
             if ws_block:
                 user_parts.append("\n" + ws_block)
     except Exception:
@@ -515,7 +534,20 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 out_str = f"Ошибка инструмента {tname}: {type(exc).__name__}: {str(exc)[:300]}"
             return tc, str(out_str or "")
 
-        all_ro = all(str((tc.get("function") or {}).get("name") or "") in DIRECTOR_READONLY_TOOLS for tc in tcs)
+        def _tc_is_ro(tc_item: dict[str, Any]) -> bool:
+            fn_d = tc_item.get("function") or {}
+            tn = str(fn_d.get("name") or "")
+            if tn not in DIRECTOR_READONLY_TOOLS:
+                return False
+            if tn == "toster_archive":
+                try:
+                    ta_args = json.loads(fn_d.get("arguments") or "{}")
+                except Exception:
+                    ta_args = {}
+                return str(ta_args.get("action") or "").strip().lower() != "mashup"
+            return True
+
+        all_ro = all(_tc_is_ro(tc) for tc in tcs)
         if all_ro and len(tcs) > 1:
             tc_results = list(await asyncio.gather(*(_run_one_tc(tc) for tc in tcs)))
         else:
@@ -560,10 +592,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
     delivered_now = _delivered_now()
     fallback_note = ""
-    is_edit_task = bool(
-        src_mids or base_mashup_dur >= 2.5 or mode == "remix"
-        or re.search(r"передел|замен|добав|верн|правк|прошл\w*\s+ролик|предыдущ\w*\s+(?:ролик|видео)", brief, re.I)
-    )
+    is_edit_task = bool(base_mashup_dur >= 2.5 or (_has_mashup_edit_intent and is_mashup))
     fb_min_dur = max(2.8, min(5.0, base_mashup_dur * 0.55)) if is_edit_task else 1.2
     if deliver and not delivered_now and did_repl:
         # always a result: send what was rendered, or cut the prepared pictures + track to the beat

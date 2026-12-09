@@ -312,8 +312,8 @@ class SlavikUserbot:
         self._spawn_bg(self.backfill_chat_history(int(cid), limit=150))
         self._spawn_bg(self.heal_recent_history(int(cid)))
 
-    def _spawn_bg(self, coro) -> None:
-        task = asyncio.create_task(coro)
+    def _spawn_bg(self, coro, *, name: Optional[str] = None) -> None:
+        task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
         self._bg_tasks.add(task)
 
         def _done_cb(t: asyncio.Task) -> None:
@@ -906,6 +906,7 @@ class SlavikUserbot:
             max_per_pack=int(max_per_pack or 120),
             describe_with_vision=bool(describe_with_vision),
             max_vision_batches=int(max_vision_batches),
+            is_busy=lambda: int(getattr(self, "_active_turns_count", 0) or 0) > 0,
         )
         if int(res.get("packs") or 0) == 0 and not await self.db.list_stickers(approved_only=False):
             try:
@@ -1340,7 +1341,7 @@ class SlavikUserbot:
     })
 
     _CONTEXT_FACT_GUESS_RE = re.compile(
-        r"(?:^\s*это\s+же\b|\b(?:по\s+статистике|официально\s+выш|релиз\s+состоялс|вчера\s+ты\s+писал|ты\s+же\s+сам\s+говорил|на\s+самом\s+деле\s+это|версия\s+\d+\.\d+|стоит\s+\d+\s*(?:\$|₽|руб|долл)))\b",
+        r"(?:^\s*это\s+же\b|\b(?:по\s+статистике|официально\s+выш|релиз\s+состоялс|вчера\s+ты\s+писал|ты\s+же\s+сам\s+говорил|на\s+самом\s+деле\s+это|версия\s+\d+\.\d+|стоит\s+\d+\s*(?:\$|₽|руб|долл)))(?=\s|$|[.,!?;:])",
         re.I,
     )
 
@@ -1372,9 +1373,9 @@ class SlavikUserbot:
         # don't burn a 2nd 24k-token round scolding a witty reaction into [SILENT]!
         if trig.startswith("[переслано из канала") and not cls._CONTEXT_FACT_GUESS_RE.search(d):
             return ""
-        # When trigger_text is provided (real live turn) and the draft is a normal conversational quip/reaction
-        # rather than a sharp factual identification guess ("Это же Opus", stats, prices, past quotes), let it pass!
-        if trig and not cls._CONTEXT_FACT_GUESS_RE.search(d):
+        # When the draft is a normal conversational quip/reaction rather than an ungrounded factual guess
+        # ("Это же Opus", stats, prices, past quotes), let it pass cleanly on round 1!
+        if not cls._CONTEXT_FACT_GUESS_RE.search(d):
             return ""
         return (
             "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: перед тем как утверждать факт/имя/источник в чужом разговоре — проверь "
@@ -2395,8 +2396,18 @@ class SlavikUserbot:
             chat_id, limit=12, thread_id=thread_id if thread_id > 0 else None
         )
         prior_recent = [r for r in recent if int(r.get("msg_id") or 0) != cur_mid]
+        _rep_row_d1 = (
+            next((r for r in prior_recent if int(r.get("msg_id") or 0) == cur_reply_to_id), None)
+            if cur_reply_to_id > 0
+            else None
+        )
+        _rep_is_media_target = bool(
+            _rep_row_d1
+            and (_rep_row_d1.get("media_type") or _rep_row_d1.get("media_desc"))
+            and len(str(_rep_row_d1.get("text") or "").strip()) < 24
+        )
         active_slavik_dialogue = False
-        if cur_reply_to_id == 0 and prior_recent:
+        if (cur_reply_to_id == 0 or _rep_is_media_target) and prior_recent:
             for _rr in prior_recent[-3:]:
                 if _rr.get("is_bot") and (now - float(_rr.get("ts") or 0.0)) <= 180.0:
                     active_slavik_dialogue = True
@@ -2550,7 +2561,7 @@ class SlavikUserbot:
             interject_score = float(ans.get("noul") or 0.0)
             addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
             addr_threshold = min(threshold, 0.65)
-            addr_ok = (not use_custom_cond) and bool(ans_addr) and (cur_reply_to_id == 0) and (addr_score >= addr_threshold)
+            addr_ok = bool(ans_addr) and (cur_reply_to_id == 0 or _rep_is_media_target) and (addr_score >= addr_threshold)
             interject_ok = (not interject_in_cooldown) and (interject_score >= threshold)
             ok = addr_ok or interject_ok
             score = max(addr_score, interject_score) if addr_ok else interject_score
@@ -2979,13 +2990,15 @@ class SlavikUserbot:
         if not self.me:
             return
         clean_t = text.replace("||", "\n")
+        # Never store a forum topic root id as reply_to_msg_id (matches real_reply_to_msg_id for incoming msgs!)
+        eff_reply_to = None if (int(thread_id or 0) > 0 and reply_to is not None and int(reply_to) == int(thread_id)) else reply_to
         await self.db.save_message(
             chat_id=chat_id,
             msg_id=msg_id,
             sender_id=self.me.id,
             sender_name=self.settings.bot_name,
             sender_username=self.me.username or "",
-            reply_to_msg_id=reply_to,
+            reply_to_msg_id=eff_reply_to,
             text=clean_t,
             is_bot=True,
             max_keep=self.settings.max_stored_msgs_per_chat,
@@ -3135,18 +3148,41 @@ class SlavikUserbot:
                         text=stored_bot_txt, media_desc=b_mc, thread_id=thread_id,
                     )
                 )
-            # Safe interactive wake-up: if this bot replied directly to Slavik's recent message (<=180s)
-            # WITH clickable buttons (e.g. Iris duel/roulette/game turn), let Slavik decide to click or stay [SILENT]!
-            # Strictly bounded against bot-to-bot loops (max 3 per 180s per chat, >=10s cooldown).
-            if b_btns and reply_to_id and not self._is_write_blocked(chat_id):
+            # Safe interactive wake-up: if this bot posted INTERACTIVE buttons (callback/reply/game)
+            # AND either replied directly to Slavik's recent message (<=180s) OR explicitly mentioned Slavik
+            # (e.g. human typed "дуэль @slavik" and Iris replied to the human tagging Slavik with [Принять | Отказаться]),
+            # let Slavik decide to click or stay [SILENT]! Strictly bounded against bot-to-bot loops (max 3/180s, >=10s cd).
+            _has_interactive_btns = any(
+                str(b.get("kind") or "") in ("callback", "reply", "game") for b in (b_btns or ())
+            )
+            if _has_interactive_btns and not self._is_write_blocked(chat_id):
                 try:
-                    _rep_row = await self.db.get_message_by_id(chat_id, int(reply_to_id))
                     _now_b = time.time()
-                    if (
-                        _rep_row
-                        and _rep_row.get("is_bot")
-                        and (_now_b - float(_rep_row.get("ts") or 0.0)) <= 180.0
-                    ):
+                    _wake_ok = False
+                    if reply_to_id:
+                        _rep_row = await self.db.get_message_by_id(chat_id, int(reply_to_id))
+                        if (
+                            _rep_row
+                            and _rep_row.get("is_bot")
+                            and (_now_b - float(_rep_row.get("ts") or 0.0)) <= 180.0
+                        ):
+                            _wake_ok = True
+                    if not _wake_ok and self.me is not None:
+                        _me_id = int(getattr(self.me, "id", 0) or 0)
+                        _me_un = str(getattr(self.me, "username", "") or "").strip().lower()
+                        _bot_txt_low = (stored_bot_txt or "").lower()
+                        if _me_un and f"@{_me_un}" in _bot_txt_low:
+                            _wake_ok = True
+                        if not _wake_ok and _me_id > 0:
+                            for _ent in (getattr(event.message, "entities", None) or ()):
+                                if int(getattr(_ent, "user_id", 0) or 0) == _me_id:
+                                    _wake_ok = True
+                                    break
+                        if not _wake_ok:
+                            _bname_l = str(getattr(self.settings, "bot_name", "Славик") or "Славик").strip().lower()
+                            if _bname_l and len(_bname_l) >= 4 and re.search(rf"(?<!\w){re.escape(_bname_l)}(?!\w)", _bot_txt_low):
+                                _wake_ok = True
+                    if _wake_ok:
                         _b_hist = getattr(self, "_bot_button_wake_hist", None)
                         if _b_hist is None:
                             _b_hist = self._bot_button_wake_hist = {}
@@ -3167,7 +3203,7 @@ class SlavikUserbot:
                                         trigger_text=_b_trig,
                                         is_dm=False,
                                         is_owner=False,
-                                        reply_to_id=int(reply_to_id),
+                                        reply_to_id=int(reply_to_id or 0),
                                         quote_text="",
                                         thread_id=thread_id,
                                         trigger_kind="bot_callback_prompt",
@@ -3393,7 +3429,7 @@ class SlavikUserbot:
                                 reply_to_id=it["reply_to_id"], stored_text=it["stored_text"], media_label=ml_i,
                             )
                         )
-                    elif ev_i.media and ml_i in ("фото", "картинка-файл", "стикер"):
+                    elif ev_i.media and ml_i in ("фото", "картинка-файл", "стикер", "гифка"):
                         self._spawn_bg(
                             self._auto_archive_chat_media(
                                 ev_i.message,
@@ -3433,7 +3469,7 @@ class SlavikUserbot:
                         media_label=m_label,
                     )
                 )
-            elif event.media and m_label in ("фото", "картинка-файл", "стикер"):
+            elif event.media and m_label in ("фото", "картинка-файл", "стикер", "гифка"):
                 self._spawn_bg(
                     self._auto_archive_chat_media(
                         event.message,
@@ -3578,7 +3614,7 @@ class SlavikUserbot:
                                     text=ev_txt, media_desc=m_desc, thread_id=thread_id,
                                 )
                             )
-                        if m_type in ("фото", "картинка-файл", "стикер"):
+                        if m_type in ("фото", "картинка-файл", "стикер", "гифка"):
                             self._spawn_bg(
                                 self._auto_archive_chat_media(
                                     ev_a.message,
@@ -3873,13 +3909,15 @@ class SlavikUserbot:
             )
 
             if stickers:
-                sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=900)
+                sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=480)
             st_q = recall_query[:220]
             try:
+                # Pre-turn passive showcase runs instant local lexical+FTS5 on ro_conn (0 HTTP RTT!);
+                # actual `send_sticker(query=...)` / `[sticker: query]` calls run full semantic embeddings.
                 (matched_stickers, _st_sc), (matched_gifs, _gf_sc) = await asyncio.gather(
-                    search_stickers_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8)
+                    search_stickers_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=6, use_vector=False)
                     if stickers else asyncio.sleep(0, result=([], 0.0)),
-                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=4)
+                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=False)
                     if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
                 )
             except Exception:
@@ -4240,7 +4278,16 @@ class SlavikUserbot:
             if _sc_enabled and hasattr(self.llm, "chat_complete"):
                 try:
                     from .style_coach import should_skip_style_coach_trivial
-                    _skip_sc = should_skip_style_coach_trivial(trigger_text, has_media=has_media)
+                    _cur_msg_row = next((_m for _m in reversed(recent or ()) if int(_m.get("msg_id") or 0) == int(msg_id or 0)), None)
+                    _trig_has_media = bool(
+                        (_cur_msg_row and (_cur_msg_row.get("media_type") or _cur_msg_row.get("media_desc")))
+                        or "[Альбом из " in (trigger_text or "")
+                        or "[кнопки:" in (trigger_text or "")
+                        or "[клавиатура:" in (trigger_text or "")
+                    )
+                    _skip_sc = (trigger_kind == "bot_callback_prompt") or should_skip_style_coach_trivial(
+                        trigger_text, has_media=_trig_has_media
+                    )
                 except Exception:
                     _skip_sc = False
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
@@ -4541,9 +4588,10 @@ class SlavikUserbot:
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
         if _ta.offered(self.settings, chat_id, extra_chats=_ta_extra_turn):
             turn_tools = list(turn_tools) + [_ta.TOOL_SCHEMA]
-        # Context-specific capability: clicking Telegram bot inline/reply buttons when bots/buttons are in chat
+        # Stable group-chat capability: include click_bot_button consistently in all group chats so
+        # turn_tools NEVER flips mid-conversation (preserves 100% KV-cache prefix while keeping TOOL_SCHEMAS == 54!)
         from . import bot_buttons as _bb
-        if _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
+        if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
         consec_dups = 0
         progress_nudged = False
@@ -5127,7 +5175,7 @@ class SlavikUserbot:
         )
         _is_silent_opt_out = bool(
             trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
-            and _all_ok_read_only
+            and (_all_ok_read_only or bool(tctx.clicked_bot_button_in_turn))
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
             and not tctx.sent_texts_in_turn
@@ -5177,6 +5225,7 @@ class SlavikUserbot:
             and not _autonomous_no_tool_silent
             and not sent_inline_reaction
             and not has_inline_media
+            and not tctx.clicked_bot_button_in_turn
             and not tctx.ledger.has_reaction()
             and not tctx.sent_media_in_turn
             and not tctx.sent_voice_in_turn
@@ -5218,7 +5267,7 @@ class SlavikUserbot:
                     if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
                         for fr_mid, fr_em in fix_reacts[:2]:
                             try:
-                                _is_rm = fr_em == "__remove__"
+                                _is_rm = (fr_em == "") or (fr_em == "__remove__")
                                 await executor.execute(
                                     "react_to_message",
                                     {"message_id": fr_mid, "emoji": ("" if _is_rm else fr_em), "remove": _is_rm},
@@ -5238,7 +5287,13 @@ class SlavikUserbot:
                 suppressed_reason = "silent_twice"
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id,
                            data={"reason": suppressed_reason, "trigger_kind": trigger_kind})
-            elif not final_text and not sent_inline_reaction and not has_inline_media and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt"):
+            elif (
+                not final_text
+                and not sent_inline_reaction
+                and not has_inline_media
+                and not tctx.clicked_bot_button_in_turn
+                and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt")
+            ):
                 final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
         if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!
@@ -5481,19 +5536,13 @@ class SlavikUserbot:
             _im_query = "" if (_im_doc_id or _im_is_em) else im_val
             _im_emoji = im_val if _im_is_em else ""
             try:
+                # _send_sticker_by_id already falls back to live search on miss / weak local match — no double live call!
                 _im_out = await executor._send_sticker_by_id(
                     doc_id=_im_doc_id,
                     query=_im_query,
                     emoji=_im_emoji,
                     kind=im_kind,
                 )
-                if not tctx.sent_media_in_turn and not _im_doc_id and (_im_query or _im_emoji):
-                    _im_out = await executor._send_sticker_by_id(
-                        query=_im_query,
-                        emoji=_im_emoji,
-                        kind=im_kind,
-                        live_search=True,
-                    )
                 trace_steps.append({
                     "step": len(trace_steps) + 1,
                     "tool": f"inline_{im_kind}",
@@ -5512,6 +5561,25 @@ class SlavikUserbot:
                     "ms": int((time.monotonic() - _im_t0) * 1000),
                     "ok": False,
                 })
+            # If this was a solo inline sticker/GIF on a direct turn and delivery failed, never leave the user with total silence!
+            if (
+                not tctx.sent_media_in_turn
+                and not sent_receipts
+                and not sent_inline_reaction
+                and not tctx.replied_in_turn
+                and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt")
+            ):
+                try:
+                    fb_msg = f"Не нашёл подходящий {'GIF' if im_kind == 'gif' else 'стикер'} под «{im_val[:40]}»"
+                    fb_ids = await self.sender.send_burst(
+                        self.client, chat_id, fb_msg, reply_to=msg_id, burst_enabled=False, max_burst=1,
+                        thread_id=thread_id, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
+                    )
+                    if fb_ids:
+                        await self._save_bot_message(chat_id, int(fb_ids[0]), fb_msg, msg_id, thread_id=thread_id)
+                        sent_receipts.append({"msg_id": int(fb_ids[0]), "text": fb_msg, "reply_to": msg_id})
+                except Exception:
+                    pass
 
         # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
@@ -5907,8 +5975,6 @@ class SlavikUserbot:
         )
         if is_cute_short:
             return ""
-        if sent_media and replied_in_turn and len(ft) <= 64:
-            return "post_media_and_reply_dup"
         # Detect paraphrased caption repeat after send_file/send_photo (e.g. high content-word overlap with already-sent caption)
         if sent_media and sent_texts and len(ft) <= 320:
             ft_words = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", ft_low)}

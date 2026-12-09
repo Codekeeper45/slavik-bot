@@ -391,19 +391,27 @@ async def exec_inspect_attachment(
     parsed = await asyncio.to_thread(parse_attachment_bytes, raw, fname, mime, lim)
     is_pdf = Path(fname or "").suffix.lower() == ".pdf" or "pdf" in (mime or "").lower() or raw[:4] == b"%PDF"
     if is_pdf and ctx.llm is not None and hasattr(ctx.llm, "describe_file"):
-        # Check if local PDF text extraction yielded little/no text (scanned PDF, diagrams, or missing fitz/pypdf)
+        # Check if local PDF text extraction yielded little/no text (scanned PDF, slide/chart deck, or missing fitz/pypdf)
         lines_p = parsed.splitlines()
         body_after_hdr = "\n".join(lines_p[2:]).strip() if len(lines_p) > 2 else ""
+        m_pgs = re.search(r"(?:страниц|pages?)\D{0,6}(\d+)", lines_p[0] if lines_p else "", re.I)
+        n_pgs = max(1, int(m_pgs.group(1))) if m_pgs else 1
         needs_vlm_pdf = (
             len(body_after_hdr) < 80
+            or (n_pgs >= 3 and (len(body_after_hdr) / float(n_pgs)) < 60.0)
             or "на хосте нет fitz/pypdf" in parsed
         )
-        if needs_vlm_pdf and getattr(getattr(ctx.llm, "settings", None), "openrouter_api_key", ""):
+        _att_nsfw = bool((getattr(ctx, "chat", None) or {}).get("allow_nsfw", 0))
+        if needs_vlm_pdf and (
+            getattr(getattr(ctx.llm, "settings", None), "openrouter_api_key", "")
+            or _att_nsfw
+        ):
             try:
                 pdf_ai = await ctx.llm.describe_file(
                     raw,
                     filename=fname or "document.pdf",
                     mime_type="application/pdf",
+                    allow_nsfw=_att_nsfw,
                 )
                 if pdf_ai.get("ok") and pdf_ai.get("text"):
                     hdr = lines_p[0] if lines_p else f"📎 Файл: `{fname or 'document.pdf'}`"

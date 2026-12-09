@@ -80,7 +80,7 @@ def extract_buttons_from_message(msg: Any) -> list[dict[str, Any]]:
     for r_idx, row_obj in enumerate(rows):
         row_btns = getattr(row_obj, "buttons", None) or ()
         for c_idx, btn in enumerate(row_btns):
-            if len(out) >= 32:
+            if len(out) >= 100:
                 return out
             b_cls = type(btn).__name__
             txt = re.sub(r"\s+", " ", str(getattr(btn, "text", "") or "")).strip()[:64]
@@ -127,7 +127,7 @@ def serialize_buttons_json(buttons: Sequence[dict[str, Any]]) -> str:
     if not buttons:
         return ""
     try:
-        return json.dumps(list(buttons)[:32], ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(list(buttons)[:100], ensure_ascii=False, separators=(",", ":"))
     except Exception:
         return ""
 
@@ -193,7 +193,7 @@ def should_offer_bot_button_tool(
     if _BUTTON_TRIGGER_HINT_RE.search(trigger_text or ""):
         return True
     rb = reply_block or ""
-    if "[кнопки:" in rb or "[клавиатура:" in rb or "[бот]" in rb:
+    if "[кнопки:" in rb or "[клавиатура:" in rb or "[бот]" in rb or " бот:" in rb.lower() or "bot)" in rb.lower():
         return True
     for m in list(recent_msgs or ())[-25:]:
         if str(m.get("buttons_json") or "").strip():
@@ -231,16 +231,40 @@ def _match_button(
         for b in btns:
             if _norm_alpha(str(b.get("text") or "")) == q_al:
                 return b
-        # 3. Substring match on normalized text
+        # 3. Safe unambiguous substring match on normalized text (never match tiny "Да" inside "Удар" or "1" inside "10"!)
+        fuzzy_hits: list[dict[str, Any]] = []
         for b in btns:
             b_al = _norm_alpha(str(b.get("text") or ""))
-            if b_al and (q_al in b_al or b_al in q_al):
-                return b
+            if not b_al:
+                continue
+            fwd_ok = (len(q_al) >= 2 and q_al in b_al) or bool(re.search(rf"(?<!\w){re.escape(q_al)}(?!\w)", b_al))
+            rev_ok = len(b_al) >= 4 and bool(re.search(rf"(?<!\w){re.escape(b_al)}(?!\w)", q_al))
+            if fwd_ok or rev_ok:
+                fuzzy_hits.append(b)
+        if len(fuzzy_hits) == 1:
+            return fuzzy_hits[0]
+        if len(fuzzy_hits) > 1:
+            return None
     # 4. Raw substring fallback (for emoji-only buttons like "👍" / "🔫")
-    for b in btns:
-        if q_low in str(b.get("text") or "").lower():
-            return b
+    raw_hits = [b for b in btns if q_low in str(b.get("text") or "").lower()]
+    if len(raw_hits) == 1:
+        return raw_hits[0]
     return None
+
+
+def _msg_matches_thread(msg: Any, thread_id: int) -> bool:
+    if int(thread_id or 0) <= 0:
+        return True
+    rep = getattr(msg, "reply_to", None)
+    if rep is None:
+        return int(getattr(msg, "id", 0) or 0) == int(thread_id)
+    top_id = int(getattr(rep, "reply_to_top_id", 0) or 0)
+    r_mid = int(getattr(rep, "reply_to_msg_id", 0) or 0)
+    if top_id > 0:
+        return top_id == int(thread_id)
+    if bool(getattr(rep, "forum_topic", False)) and r_mid > 0:
+        return r_mid == int(thread_id)
+    return True
 
 
 async def click_message_button(
@@ -266,10 +290,12 @@ async def click_message_button(
         except Exception as e:
             return f"Не удалось загрузить сообщение #{mid}: {e}"
     else:
-        # Auto-pick reply target if it has buttons, else scan latest 12 messages in chat
+        # Auto-pick triggering bot msg first, then reply target, else scan latest messages in the same forum topic
         cand_ids: list[int] = []
-        if int(getattr(ctx, "reply_to_id", 0) or 0) > 0:
-            cand_ids.append(int(ctx.reply_to_id))
+        for _cid_attr in ("msg_id", "reply_to_id"):
+            _cv = int(getattr(ctx, _cid_attr, 0) or 0)
+            if _cv > 0 and _cv not in cand_ids:
+                cand_ids.append(_cv)
         for cid_m in cand_ids:
             try:
                 gm = await client.get_messages(chat_id, ids=cid_m)
@@ -281,9 +307,18 @@ async def click_message_button(
             except Exception:
                 pass
         if target_msg is None:
+            ctx_tid = int(getattr(ctx, "thread_id", 0) or 0)
             try:
-                recent_tg = await client.get_messages(chat_id, limit=12)
+                if ctx_tid > 0:
+                    try:
+                        recent_tg = await client.get_messages(chat_id, limit=12, reply_to=ctx_tid)
+                    except TypeError:
+                        recent_tg = await client.get_messages(chat_id, limit=12)
+                else:
+                    recent_tg = await client.get_messages(chat_id, limit=12)
                 for rm in (recent_tg or ()):
+                    if not _msg_matches_thread(rm, ctx_tid):
+                        continue
                     if extract_buttons_from_message(rm):
                         target_msg = rm
                         mid = int(getattr(rm, "id", 0) or 0)
@@ -338,12 +373,25 @@ async def click_message_button(
 
     old_txt = str(getattr(target_msg, "raw_text", "") or "")
     sender_obj = getattr(ctx, "sender", None)
+    ctx_tid = int(getattr(ctx, "thread_id", 0) or 0)
+    bot_sid = int(getattr(target_msg, "sender_id", 0) or 0)
+    allow_links = bool((getattr(ctx, "chat", None) or {}).get("allow_tg_links", 1))
+    # Capture latest chat msg_id BEFORE clicking so clicking an older bot msg never pulls stale history as "new replies"
+    baseline_mid = max(mid, int(getattr(ctx, "msg_id", 0) or 0))
+    if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "get_recent_messages"):
+        try:
+            _rec_b = await ctx.db.get_recent_messages(chat_id, limit=1, thread_id=(ctx_tid or None))
+            if _rec_b:
+                baseline_mid = max(baseline_mid, int(_rec_b[-1].get("msg_id") or 0))
+        except Exception:
+            pass
 
     if kind == "reply":
         # ReplyKeyboardMarkup button -> send button's text as a normal reply to the bot message
         if sender_obj is not None and hasattr(sender_obj, "send_burst"):
             s_ids = await sender_obj.send_burst(
-                client, chat_id, b_txt, reply_to=mid, burst_enabled=False, max_burst=1, thread_id=int(getattr(ctx, "thread_id", 0) or 0)
+                client, chat_id, b_txt, reply_to=mid, burst_enabled=False, max_burst=1,
+                thread_id=ctx_tid, allow_tg_links=allow_links,
             )
             sent_id = int(s_ids[0]) if s_ids else 0
         else:
@@ -360,16 +408,24 @@ async def click_message_button(
                     reply_to_msg_id=mid,
                     text=b_txt,
                     is_bot=True,
-                    thread_id=int(getattr(ctx, "thread_id", 0) or 0),
+                    thread_id=ctx_tid,
                 )
             except Exception:
                 pass
         if hasattr(ctx, "sent_texts_in_turn"):
             ctx.sent_texts_in_turn.append(b_txt)
-        if hasattr(ctx, "sent_msg_ids") and sent_id:
-            ctx.sent_msg_ids.append(int(sent_id))
+        if sent_id:
+            if hasattr(ctx, "sent_msg_ids_in_turn"):
+                ctx.sent_msg_ids_in_turn.append(int(sent_id))
+            elif hasattr(ctx, "sent_msg_ids"):
+                ctx.sent_msg_ids.append(int(sent_id))
+        if hasattr(ctx, "clicked_bot_button_in_turn"):
+            ctx.clicked_bot_button_in_turn = True
         await asyncio.sleep(1.0)
-        new_replies = await _fetch_followup_bot_messages(client, chat_id, after_msg_id=int(sent_id or mid), db=getattr(ctx, "db", None))
+        new_replies = await _fetch_followup_bot_messages(
+            client, chat_id, after_msg_id=max(baseline_mid, int(sent_id or mid)),
+            db=getattr(ctx, "db", None), bot_sender_id=bot_sid, thread_id=ctx_tid,
+        )
         out_parts = [f"Нажал кнопку клавиатуры [{r_i},{c_i}] «{b_txt}» (отправлено #{sent_id or 0} в ответ на #{mid})."]
         if new_replies:
             out_parts.append("Ответ бота:\n" + "\n".join(line for _, line in new_replies))
@@ -397,6 +453,8 @@ async def click_message_button(
             f"Кнопки на момент клика: {format_buttons_tag(btns, max_chars=500)}"
         )
 
+    if hasattr(ctx, "clicked_bot_button_in_turn"):
+        ctx.clicked_bot_button_in_turn = True
     out_lines = [f"Нажал кнопку [{r_i},{c_i}] «{b_txt}» на сообщении #{mid}."]
     cb_msg = str(getattr(cb_ans, "message", "") or "").strip() if cb_ans is not None else ""
     cb_alert = bool(getattr(cb_ans, "alert", False)) if cb_ans is not None else False
@@ -431,7 +489,8 @@ async def click_message_button(
         log.debug("Post-click refresh on #%s failed: %s", mid, e)
 
     new_replies = await _fetch_followup_bot_messages(
-        client, chat_id, after_msg_id=mid, db=getattr(ctx, "db", None), bot_sender_id=int(getattr(target_msg, "sender_id", 0) or 0)
+        client, chat_id, after_msg_id=baseline_mid, db=getattr(ctx, "db", None),
+        bot_sender_id=bot_sid, thread_id=ctx_tid,
     )
     if new_replies:
         if hasattr(ctx, "verified_msg_ids"):
@@ -449,12 +508,21 @@ async def _fetch_followup_bot_messages(
     after_msg_id: int,
     db: Any = None,
     bot_sender_id: int = 0,
+    thread_id: int = 0,
 ) -> list[tuple[int, str]]:
-    """Fetch up to 3 newly arrived bot messages posted right after clicking a button."""
+    """Fetch up to 3 newly arrived bot messages posted right after clicking a button (forum-topic isolated)."""
     out: list[tuple[int, str]] = []
     try:
-        latest = await client.get_messages(chat_id, limit=5)
+        if int(thread_id or 0) > 0:
+            try:
+                latest = await client.get_messages(chat_id, limit=6, reply_to=int(thread_id))
+            except TypeError:
+                latest = await client.get_messages(chat_id, limit=6)
+        else:
+            latest = await client.get_messages(chat_id, limit=5)
         for lm in reversed(list(latest or ())):
+            if not _msg_matches_thread(lm, int(thread_id or 0)):
+                continue
             lmid = int(getattr(lm, "id", 0) or 0)
             if lmid <= int(after_msg_id or 0):
                 continue

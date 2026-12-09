@@ -213,6 +213,7 @@ _HEAVY_LATENCY_TOOLS = frozenset({
     "python_repl", "generate_art", "generate_sticker_set", "web_crawl",
     "web_map", "search_chat_history", "send_voice", "find_character_ref",
     "find_chat_references", "video_to_meme", "get_chat_digest",
+    "video_director", "toster_archive", "inspect_video", "web_extract",
 })
 _BATCHABLE_TOOLS = frozenset({
     "chat_inspect_image", "web_inspect_image", "web_image_search", "web_search",
@@ -292,10 +293,19 @@ def evaluate_turn_anomalies(
     # with a ~20k static system/history prefix do NOT drown real anomalies in false token_burn noise.
     uncached_in = max(0, pt - cat)
     eff_tok = uncached_in + int(cat * 0.12) + ct
+    has_async_art = bool(set(tnames) & {"generate_art", "generate_sticker_set"})
+    has_sticker_send = "send_sticker" in tnames
     if (
         eff_tok >= 25_000
         or tot_tok >= 140_000
-        or (eff_tok >= 15_000 and final_text_len < 240 and not sent_media_or_voice and rounds >= 2)
+        or (
+            eff_tok >= 15_000
+            and final_text_len < 240
+            and not sent_media_or_voice
+            and not has_async_art
+            and not has_sticker_send
+            and rounds >= 2
+        )
     ):
         flags.append("token_burn")
         score += 20 if (eff_tok < 45_000 and tot_tok < 250_000) else 30
@@ -321,7 +331,6 @@ def evaluate_turn_anomalies(
         flags.append("wasted_autonomy")
         score += 15
 
-    has_async_art = bool(set(tnames) & {"generate_art", "generate_sticker_set"})
     if tcalls >= 3 and final_text_len < 120 and not sent_media_or_voice and not has_async_art and not error:
         flags.append("heavy_tools_short_reply")
         score += 15

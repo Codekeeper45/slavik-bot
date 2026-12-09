@@ -215,6 +215,9 @@ class SandboxBridgeMixin:
                     return f"В сообщении #{mid_p} нет PDF-документа."
                 doc_p = getattr(m_p.media, "document", None)
                 if doc_p is not None:
+                    fsize_p = int(getattr(doc_p, "size", 0) or 0)
+                    if fsize_p > 15 * 1024 * 1024:
+                        return f"PDF в #{mid_p} слишком большой ({fsize_p / 1_048_576:.1f} МБ > 15 МБ)."
                     for a_p in getattr(doc_p, "attributes", None) or ():
                         if getattr(a_p, "file_name", None):
                             fname_p = str(a_p.file_name)
@@ -227,14 +230,19 @@ class SandboxBridgeMixin:
                 fname_p = fp_p.name
             if not raw_p:
                 return "Не удалось прочитать PDF-файл."
+            q_pdf = str(args.get("question") or "").strip()
+            from .primitives import parse_attachment_bytes
+            loc_txt = await asyncio.to_thread(parse_attachment_bytes, raw_p, fname_p, "application/pdf", 8000)
+            loc_body = "\n".join(loc_txt.splitlines()[2:]).strip() if len(loc_txt.splitlines()) > 2 else ""
+            if len(loc_body) >= 120 and not q_pdf and "на хосте нет fitz/pypdf" not in loc_txt:
+                return loc_txt
             pdf_res = await c.llm.describe_file(
-                raw_p, filename=fname_p, mime_type="application/pdf", prompt=str(args.get("question") or "")
+                raw_p, filename=fname_p, mime_type="application/pdf", prompt=q_pdf,
+                allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
             )
             if pdf_res.get("ok") and pdf_res.get("text"):
                 return str(pdf_res["text"])
-            from .primitives import parse_attachment_bytes
-            fb_txt = await asyncio.to_thread(parse_attachment_bytes, raw_p, fname_p, "application/pdf", 8000)
-            return fb_txt or str(pdf_res.get("error") or "Не удалось разобрать PDF.")
+            return loc_txt or str(pdf_res.get("error") or "Не удалось разобрать PDF.")
 
         if method == "llm":
             self._consume_rpc_budget("llm", non_owner_max=5)

@@ -306,6 +306,12 @@ def assemble_chat_messages(
                 else ""
             )
         )
+    elif trigger_kind == "bot_callback_prompt":
+        volatile_parts.append(
+            f"Интерактивное сообщение бота #{msg_id} от {safe_sender}{trig_tail}.{speaker_sep_note} "
+            "Бот прислал кнопки. Если уместно по контексту игры/просьбы — нажми нужную кнопку через `click_bot_button(message_id=...)`. "
+            "Если кликать не нужно или одного нажатия достаточно без лишней болтовни в чат — после действия (или сразу) верни `[SILENT]`."
+        )
     else:
         volatile_parts.append(
             f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "

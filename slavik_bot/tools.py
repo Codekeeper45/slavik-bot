@@ -51,6 +51,9 @@ class ToolContext:
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_msg_ids_in_turn: list[int] = field(default_factory=list)
     sent_ack_in_turn: bool = False
+    clicked_bot_button_in_turn: bool = False
+    bot_button_clicks_in_turn: int = 0
+    dice_rolls_in_turn: int = 0
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_research_nudged: bool = False
@@ -1550,14 +1553,18 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 await c.db.get_setting("aux_model", c.settings.default_aux_model)
                 if c.db is not None else c.settings.default_aux_model
             )
-            live_st = await search_live_telegram_sticker(
-                c.client,
-                c.llm,
-                query=query,
-                emoji=emoji,
-                allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
-                vision_model=vis_mdl,
-            )
+            try:
+                live_st = await search_live_telegram_sticker(
+                    c.client,
+                    c.llm,
+                    query=query,
+                    emoji=emoji,
+                    allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                    vision_model=vis_mdl,
+                )
+            except Exception as _lse:
+                log.warning("search_live_telegram_sticker failed: %s", _lse)
+                live_st = {"ok": False, "error": str(_lse)}
             if live_st.get("ok") and live_st.get("document") is not None:
                 ldoc = live_st["document"]
                 self._consume_media_send()
@@ -1611,7 +1618,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 if caption.strip():
                     cap_txt_l = caption.strip()[:900]
                     cap_ids_l = await c.sender.send_burst(
-                        c.client, c.chat_id, cap_txt_l, reply_to=c.msg_id, burst_enabled=False, max_burst=1, thread_id=c.thread_id
+                        c.client, c.chat_id, cap_txt_l, reply_to=c.msg_id, burst_enabled=False, max_burst=1,
+                        thread_id=c.thread_id, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                     )
                     cap_mid_l = int(cap_ids_l[0]) if cap_ids_l else 0
                     if cap_mid_l:
@@ -1620,7 +1628,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                             sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
                             sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt_l, is_bot=True, thread_id=c.thread_id,
                         )
-                        c.sent_msg_ids.append(int(cap_mid_l))
+                        c.sent_msg_ids_in_turn.append(int(cap_mid_l))
                     c.sent_texts_in_turn.append(cap_txt_l)
                     cap_note_l = f" Подпись отправлена следом (#{cap_mid_l or 0})."
                 return f"Стикер найден в Telegram и отправлен (msg_id=#{sent_sid_l or 0} | doc_id={ldid} | {lalt} | описание: «{ldesc[:90]}»).{cap_note_l}"
@@ -1634,7 +1642,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             ):
                 if not (_q_fb.strip() or _em_fb.strip() or pack.strip()):
                     continue
-                cands_fb, _ = await search_stickers_hybrid(
+                cands_fb, _fb_sc = await search_stickers_hybrid(
                     c.db, c.vec_mem, query=_q_fb, emoji=_em_fb, pack=pack, chat_id=int(c.chat_id), limit=6,
                 )
                 if cands_fb:
@@ -1679,7 +1687,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             # Telegram stickers do not support native captions — send the caption as a follow-up text message (#3345 fix!)
             cap_txt = caption.strip()[:900]
             cap_ids = await c.sender.send_burst(
-                c.client, c.chat_id, cap_txt, reply_to=c.msg_id, burst_enabled=False, max_burst=1, thread_id=c.thread_id
+                c.client, c.chat_id, cap_txt, reply_to=c.msg_id, burst_enabled=False, max_burst=1,
+                thread_id=c.thread_id, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
             )
             cap_mid = int(cap_ids[0]) if cap_ids else 0
             if cap_mid:
@@ -1688,7 +1697,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
                     sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt, is_bot=True, thread_id=c.thread_id,
                 )
-                c.sent_msg_ids.append(int(cap_mid))
+                c.sent_msg_ids_in_turn.append(int(cap_mid))
             c.sent_texts_in_turn.append(cap_txt)
             cap_note = f" Подпись отправлена следом (#{cap_mid or 0})."
         st_desc = str(match.get("description") or match.get("mood_tags") or "")[:90]
@@ -1727,7 +1736,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return True
         # 2. Explicit character / meme / fandom / chat-reference cues in user request (or prompt when trigger empty)
         if re.search(
-            r"(?:стикер\w*|аниме|перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле\w*|канон\w*|"
+            r"(?:перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле\w*|канон\w*|"
             r"по\s+чату|рефер\w*|ф[эа]ндом\w*|геро[йяи]|мем(?:а|у|е|ом|н\w*)?\b|"
             r"из\s+(?:игр\w*|сериал\w*|фильм\w*|мульт\w*|аниме|шоу|чат\w*))",
             src_for_entities,
@@ -1771,6 +1780,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return act == "list"
         if name == "chat_game":
             return act in ("status", "leaderboard")
+        if name == "click_bot_button":
+            return not str(a.get("button_text") or "").strip() and int(a.get("row", -1)) < 0 and int(a.get("col", -1)) < 0
         if name == "manage_self_settings":
             return act in ("get_settings", "ignore_list")
         return False
@@ -1810,7 +1821,23 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         except Exception:
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
-        cached = self.ctx.tool_cache.get(key)
+        _act_l = str(args.get("action") or "").strip().lower()
+        is_repeatable_interactive = (name == "click_bot_button") or (name == "chat_game" and _act_l == "dice")
+        if name == "click_bot_button" and not side_effect_free:
+            if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
+                lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."
+                out_l = ToolOutcome(tool=name, call_id=call_id, ok=False, display_out=lim_m, raw_out=lim_m, elapsed_ms=0)
+                self.ctx.ledger.record_outcome(out_l)
+                return out_l
+            self.ctx.bot_button_clicks_in_turn = int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) + 1
+        elif name == "chat_game" and _act_l == "dice":
+            if int(getattr(self.ctx, "dice_rolls_in_turn", 0) or 0) >= 6:
+                lim_m = "Лимит бросков за один ход исчерпан (6/6)."
+                out_l = ToolOutcome(tool=name, call_id=call_id, ok=False, display_out=lim_m, raw_out=lim_m, elapsed_ms=0)
+                self.ctx.ledger.record_outcome(out_l)
+                return out_l
+            self.ctx.dice_rolls_in_turn = int(getattr(self.ctx, "dice_rolls_in_turn", 0) or 0) + 1
+        cached = None if is_repeatable_interactive else self.ctx.tool_cache.get(key)
         if cached is not None:
             if side_effect_free:
                 raw_c = self.ctx.tool_cache.get(f"__raw__:{key}", cached)
@@ -1849,6 +1876,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             or "Traceback (most recent call last):" in out[:1200]
             or out.startswith("Удалять можно только")
             or out.startswith("Не нашёл своих сообщений")
+            or out.startswith(("Не удалось загрузить сообщение", "Кнопка ", "У сообщения #", "В последних сообщениях чата не найдено"))
             or '"ok": false' in out[:320].lower()
         )
         # Keep legacy ctx fields updated for sequential callers while parallel callers read ToolOutcome

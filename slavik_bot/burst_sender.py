@@ -830,6 +830,7 @@ class AntiBanSender:
         quote_offset: Optional[int] = None,
         parse_mode: Optional[str] = None,
         link_preview: bool = True,
+        thread_id: int = 0,
     ) -> Optional[int]:
         if reply_to and quote_text:
             peer = await client.get_input_entity(chat_id)
@@ -839,6 +840,7 @@ class AntiBanSender:
                 msg_plain, entities = text, None
             reply_hdr = InputReplyToMessage(
                 reply_to_msg_id=int(reply_to),
+                top_msg_id=(int(thread_id) if int(thread_id or 0) > 0 else None),
                 quote_text=quote_text,
                 quote_offset=quote_offset,
             )
@@ -995,6 +997,7 @@ class AntiBanSender:
                         quote_offset=q_offset,
                         parse_mode=eff_pm,
                         link_preview=(not disable_preview),
+                        thread_id=int(thread_id or 0),
                     )
                 except RPCError as e:
                     try:
@@ -1033,11 +1036,16 @@ class AntiBanSender:
                     raise
                 if mid:
                     sent_ids.append(mid)
+                    stored_rt = (
+                        None
+                        if (fallback_rt is not None and actual_rt == fallback_rt and idx > 0 and not q_target)
+                        else actual_rt
+                    )
                     receipts.append({
                         "msg_id": int(mid),
                         "text": plain_chunk,
                         "clean_text": clean_plain_chunk if clean_plain_chunk is not None else plain_chunk,
-                        "reply_to": actual_rt,
+                        "reply_to": stored_rt,
                         "chunk_idx": idx,
                     })
                 self._mark_sent(chat_id, mid)

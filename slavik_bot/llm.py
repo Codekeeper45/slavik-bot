@@ -453,7 +453,54 @@ class LLMClient:
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
         self._stt_key_idx = 0
         self._audio_proxy_cooldown_until: float = 0.0
+        self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
+
+    @staticmethod
+    def _cooldown_key(mdl_spec: str) -> str:
+        s = str(mdl_spec or "").strip().lower()
+        return s[len("openrouter/"):] if s.startswith("openrouter/") else s
+
+    def _cooldown_remaining(self, mdl_spec: str) -> float:
+        key = self._cooldown_key(mdl_spec)
+        entry = getattr(self, "_model_cooldowns", {}).get(key)
+        if not entry:
+            return 0.0
+        rem = float(entry[0]) - time.monotonic()
+        if rem <= 0.0:
+            self._model_cooldowns.pop(key, None)
+            return 0.0
+        return rem
+
+    def _mark_model_cooldown(self, mdl_spec: str, status_code: int, body_text: str = "") -> None:
+        key = self._cooldown_key(mdl_spec)
+        if not key:
+            return
+        low = str(body_text or "").lower()
+        dur = 0.0
+        reason = f"HTTP {status_code}"
+        if key.endswith(":free") and status_code == 429:
+            dur = 1800.0 if ("free-models-per-day" in low or '"x-ratelimit-remaining":"0"' in low) else 600.0
+            reason = "free_429"
+        elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
+            dur = 600.0
+            reason = "model_not_found"
+        elif status_code in (429, 503) and ("usage_limit_reached" in low or "auth_unavailable" in low or "rate_limit" in low):
+            dur = 180.0
+            reason = "quota_or_rate_limit"
+        if dur > 0.0:
+            cds = getattr(self, "_model_cooldowns", None)
+            if cds is None:
+                cds = self._model_cooldowns = {}
+            cds[key] = (time.monotonic() + dur, reason)
+
+    def _order_candidates_by_cooldown(self, candidates: list[str]) -> list[str]:
+        if len(candidates) <= 1:
+            return list(candidates)
+        ready = [c for c in candidates if self._cooldown_remaining(c) <= 0.0]
+        if ready:
+            return ready
+        return sorted(candidates, key=lambda c: self._cooldown_remaining(c))
 
     def set_usage_callback(self, cb: Optional[Any]) -> None:
         """Attach an async/sync callback receiving per-API-call token & latency records."""
@@ -937,7 +984,8 @@ class LLMClient:
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         primary = model or self.settings.default_chat_model
-        candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
+        raw_candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
+        candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
         last_err: Optional[Exception] = None
         started = time.monotonic()
 
@@ -996,6 +1044,7 @@ class LLMClient:
                 if r.status_code >= 400:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
+                    self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:400])
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
                     if idx + 1 < len(candidates):
                         emit_event(
@@ -1214,15 +1263,19 @@ class LLMClient:
                 fms = str(fm or "").strip()
                 if fms and fms not in cands:
                     cands.append(fms)
+        cands = self._order_candidates_by_cooldown(cands)
         last_err: Optional[Exception] = None
         last_txt = ""
         for idx_c, cand in enumerate(cands):
             try:
+                _eff_c = reasoning_effort or "none"
+                if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower():
+                    _eff_c = "none"
                 res = await self.chat_complete(
                     messages,
                     model=cand,
                     temperature=0.2,
-                    reasoning_effort=(reasoning_effort or "none"),
+                    reasoning_effort=_eff_c,
                     max_tokens=2048,
                     session_key=session_key or "vision",
                     allow_fallback=(allow_fallback and idx_c == len(cands) - 1),
@@ -1303,10 +1356,11 @@ class LLMClient:
         prompt: str = "",
         max_mb: float = 15.0,
         timeout_sec: float = 65.0,
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
         """Native PDF / document understanding via OpenRouter `file` modality on Meta Muse Ember
-        (`meta/muse-ember-1.1:free` -> paid `meta/muse-ember` on 429/404). Reads scanned PDFs, tables,
-        charts, diagrams, and multi-column layouts that plain pypdf/fitz text extraction misses."""
+        (`meta/muse-ember-1.1:free` -> paid `meta/muse-ember` on 429/404). In `allow_nsfw=True` chats
+        (or if moderated Muse Ember refuses), falls back to rendering PDF pages via PyMuPDF to non-moderated Vision."""
         if not file_bytes or len(file_bytes) < 32:
             return {"ok": False, "text": "", "engine": "none", "error": "Пустой файл"}
         max_bytes = max(1_000_000, int(float(max_mb or 15.0) * 1024 * 1024))
@@ -1317,9 +1371,6 @@ class LLMClient:
                 "engine": "none",
                 "error": f"Файл слишком большой ({len(file_bytes) / 1_048_576:.1f} МБ > {max_mb:.0f} МБ)",
             }
-        if not self.settings.openrouter_api_key:
-            return {"ok": False, "text": "", "engine": "none", "error": "OPENROUTER_API_KEY не задан"}
-
         safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or "document.pdf").name)[:120] or "document.pdf"
         m_low = (mime_type or "application/pdf").split(";")[0].strip().lower()
         if not m_low or "/" not in m_low:
@@ -1329,11 +1380,61 @@ class LLMClient:
             "Дай структурированный, точный и фактический пересказ на русском: тема/заголовок, ключевые разделы, "
             "точные цифры/даты/имена, содержимое таблиц и диаграмм. Ничего не выдумывай."
         )
+
+        async def _render_pdf_vision_fallback() -> Optional[dict[str, Any]]:
+            if "pdf" not in m_low and file_bytes[:4] != b"%PDF":
+                return None
+            try:
+                import fitz  # type: ignore
+                from PIL import Image as _PilImg
+
+                def _make_sheet() -> bytes:
+                    doc = fitz.open(stream=file_bytes, filetype="pdf")
+                    imgs = []
+                    for pi in range(min(4, len(doc))):
+                        pix = doc[pi].get_pixmap(dpi=120)
+                        im = _PilImg.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                        im.thumbnail((760, 980))
+                        imgs.append(im)
+                    doc.close()
+                    if not imgs:
+                        return b""
+                    cols = 2 if len(imgs) > 1 else 1
+                    rows = (len(imgs) + cols - 1) // cols
+                    cw = max(im.width for im in imgs)
+                    ch = max(im.height for im in imgs)
+                    sheet = _PilImg.new("RGB", (cols * cw, rows * ch), (255, 255, 255))
+                    for idx_p, im in enumerate(imgs):
+                        rr, cc = divmod(idx_p, cols)
+                        sheet.paste(im, (cc * cw, rr * ch))
+                    buf = io.BytesIO()
+                    sheet.save(buf, format="JPEG", quality=85)
+                    return buf.getvalue()
+
+                sheet_b = await asyncio.to_thread(_make_sheet)
+                if not sheet_b:
+                    return None
+                v_txt = await self.vision_describe(
+                    sheet_b, mime_type="image/jpeg", prompt=eff_prompt, allow_nsfw=allow_nsfw, session_key="document_vision",
+                )
+                if v_txt and not is_policy_refusal(v_txt, is_error=False):
+                    return {"ok": True, "text": v_txt, "engine": "vision_pdf_sheet", "filename": safe_fn, "size_bytes": len(file_bytes)}
+            except Exception as _pve:
+                log.debug("PDF vision-sheet fallback failed: %s", _pve)
+            return None
+
+        if allow_nsfw:
+            nsfw_res = await _render_pdf_vision_fallback()
+            if nsfw_res:
+                return nsfw_res
+        if not self.settings.openrouter_api_key:
+            return {"ok": False, "text": "", "engine": "none", "error": "OPENROUTER_API_KEY не задан"}
+
         b64 = base64.b64encode(file_bytes).decode("ascii")
         url = f"{self.settings.openrouter_base_url}/chat/completions"
         headers = self._openrouter_headers()
         req_timeout = max(15.0, min(120.0, float(timeout_sec or 65.0)))
-        cand_ids = ("meta/muse-ember-1.1:free", "meta/muse-ember")
+        cand_ids = tuple(self._order_candidates_by_cooldown(["meta/muse-ember-1.1:free", "meta/muse-ember"]))
         last_err = ""
 
         for mdl_id in cand_ids:
@@ -1378,6 +1479,7 @@ class LLMClient:
                 lat_ms = int((time.monotonic() - t_req) * 1000)
                 if resp.status_code != 200:
                     last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                    self._mark_model_cooldown(mdl_id, resp.status_code, resp.text[:400])
                     self._dispatch_usage(
                         subsystem="document_vision", model=f"openrouter/{mdl_id}",
                         latency_ms=lat_ms, ok=False, error=last_err,
@@ -1750,6 +1852,9 @@ class LLMClient:
             if not prep_bytes:
                 return "", "", "не удалось подготовить MP4 поток для видео-модели"
             primary_id = spec.split("/", 1)[1] if spec.startswith("openrouter/") else spec
+            if allow_nsfw and "muse-ember" in primary_id.lower():
+                # Skip moderated Meta Muse Ember in NSFW chats -> go straight to non-moderated contact-sheet + STT
+                return "", "", "nsfw_bypass_moderated_video_model"
             cand_ids: list[str] = [primary_id]
             if primary_id == "meta/muse-ember-1.1:free":
                 cand_ids.append("meta/muse-ember")
@@ -1757,6 +1862,7 @@ class LLMClient:
                 # Auto-heal retired 404 stealth/tinsel-alpha to its public successor Meta Muse Ember
                 cand_ids.extend(["meta/muse-ember-1.1:free", "meta/muse-ember"])
 
+            cand_ids = self._order_candidates_by_cooldown(cand_ids)
             eff_prompt = prompt
             if allow_nsfw:
                 eff_prompt = (
@@ -1812,6 +1918,7 @@ class LLMClient:
                     lat_ms = int((time.monotonic() - t_req) * 1000)
                     if resp.status_code != 200:
                         last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                        self._mark_model_cooldown(mdl_id, resp.status_code, resp.text[:400])
                         self._dispatch_usage(
                             subsystem="video_vision", model=f"openrouter/{mdl_id}",
                             latency_ms=lat_ms, ok=False, error=last_err,
@@ -2540,9 +2647,10 @@ class LLMClient:
             else "Дословно расшифруй голосовое сообщение на языке оригинала, без комментариев."
         )
         b64 = base64.b64encode(wav_bytes).decode("ascii")
+        was_truncated_90s = bool(audio_fmt == "wav" and len(wav_bytes) >= 2_876_000)
         url = f"{self.settings.openrouter_base_url}/chat/completions"
         headers = self._openrouter_headers()
-        for mdl_id in ("meta/muse-ember-1.1:free", "meta/muse-ember"):
+        for mdl_id in self._order_candidates_by_cooldown(["meta/muse-ember-1.1:free", "meta/muse-ember"]):
             payload = {
                 "model": mdl_id,
                 "max_tokens": (2048 if timestamps else 1024),
@@ -2565,6 +2673,7 @@ class LLMClient:
                 continue
             lat_ms = int((time.monotonic() - t_req) * 1000)
             if resp.status_code != 200:
+                self._mark_model_cooldown(mdl_id, resp.status_code, resp.text[:400])
                 self._dispatch_usage(
                     subsystem="audio", model=f"openrouter/{mdl_id}",
                     latency_ms=lat_ms, ok=False, error=f"HTTP {resp.status_code}",
@@ -2579,6 +2688,7 @@ class LLMClient:
             top_err = data.get("error")
             if isinstance(top_err, dict) and top_err:
                 if str(top_err.get("code")) in ("404", "429"):
+                    self._mark_model_cooldown(mdl_id, 429, str(top_err))
                     continue
                 break
             usage = data.get("usage") or {}
@@ -2594,7 +2704,7 @@ class LLMClient:
                     ok=True,
                 )
                 log.info("Muse Ember STT OK via %s (%d chars, %dms)", mdl_id, len(txt), lat_ms)
-                return txt
+                return (f"{txt}\n[обрезано на 90с]" if was_truncated_90s else txt)
         return ""
 
     async def hear_clip(self, wav_bytes: bytes, prompt: str) -> str:
