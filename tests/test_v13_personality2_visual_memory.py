@@ -721,3 +721,35 @@ async def test_v13_hard_budgets_and_style_coach_editor_contract() -> None:
     assert out["mode"] == "editor"
     assert captured["max_tokens"] == 240
     assert len(out["hint"]) <= 280
+
+
+@pytest.mark.asyncio
+async def test_v13_ensure_schema_upgrades_legacy_relationship_events(tmp_path: Path) -> None:
+    """Regression guard: existing Kubik DBs with pre-v13 relationship_events (no status/author columns) MUST upgrade cleanly."""
+    db = Database(tmp_path / "legacy_upgrade.db")
+    await db.connect()
+    try:
+        async with db._write_lock:
+            await db.conn.execute(
+                """CREATE TABLE relationship_events (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       chat_id INTEGER NOT NULL,
+                       user_id INTEGER NOT NULL,
+                       kind TEXT NOT NULL DEFAULT 'moment',
+                       summary TEXT NOT NULL,
+                       msg_id INTEGER NOT NULL DEFAULT 0,
+                       salience INTEGER NOT NULL DEFAULT 5,
+                       created_at REAL NOT NULL
+                   )"""
+            )
+            await db.conn.execute(
+                "INSERT INTO relationship_events(chat_id, user_id, kind, summary, msg_id, salience, created_at) VALUES (-1001, 42, 'moment', 'old', 1, 5, 100.0)"
+            )
+            await db.conn.commit()
+        eng = MemoryEngine(db)
+        await eng.ensure_schema()
+        cur = await db.conn.execute("SELECT author, status FROM relationship_events WHERE user_id = 42")
+        row = await cur.fetchone()
+        assert row is not None and row["author"] == "legacy" and row["status"] == "accepted"
+    finally:
+        await db.close()
