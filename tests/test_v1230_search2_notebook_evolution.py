@@ -45,7 +45,6 @@ from slavik_bot.search_notebook import (
 )
 from slavik_bot.style_coach import (
     build_style_coach_context,
-    detect_dynamic_level,
     detect_speech_cliche_repetition,
 )
 from slavik_bot.tool_domains.memory_agency import handle_memory_tool
@@ -378,13 +377,10 @@ def test_controlled_self_evolution_and_dream_discoveries(tmp_path: Path) -> None
     asyncio.run(_run())
 
 
-def test_dynamic_level_and_speech_freshness_tracker() -> None:
-    lvl_s, _ = detect_dynamic_level("спасибо", "direct")
-    assert lvl_s == "STATIC"
-    lvl_a, _ = detect_dynamic_level("хаха ну ты и выдал конечно", "direct")
-    assert lvl_a == "AMBIENT"
-    lvl_h, _ = detect_dynamic_level("славик найди все анализы нейромафии от МрДилера", "direct")
-    assert lvl_h == "HIGH-IMPACT"
+def test_speech_freshness_tracker_without_regex_dynamic_level() -> None:
+    # Constitution Art. 2: NO regex dynamic-level classifier — AI models sense turn scale themselves!
+    import slavik_bot.style_coach as sc_mod
+    assert not hasattr(sc_mod, "detect_dynamic_level")
 
     # Single human use of antithesis should NOT trigger false alarm
     fresh = [
