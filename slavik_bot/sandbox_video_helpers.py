@@ -138,6 +138,10 @@ class SandboxVideoHelpersMixin:
         without losing layout). `target`: /workspace/*.pdf path or chat #msg_id with a PDF attachment."""
         return str(self._rpc_invoke("inspect_pdf", target=target, question=str(question or "")))
 
+    def click_bot_button(self, message_id: int = 0, button_text: str = "", row: int = -1, col: int = -1) -> str:
+        """Click an inline/reply button on a Telegram bot message (#msg_id) or list its buttons."""
+        return str(self._rpc_invoke("click_bot_button", message_id=int(message_id or 0), button_text=str(button_text or ""), row=int(row), col=int(col)))
+
     def generate_art_to_file(
         self,
         prompt: str,

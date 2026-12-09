@@ -1752,7 +1752,7 @@ def main() -> None:
             "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",
-            "inspect_image", "vision", "ocr_vlm", "inspect_pdf", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
+            "inspect_image", "vision", "ocr_vlm", "inspect_pdf", "click_bot_button", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
             "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",

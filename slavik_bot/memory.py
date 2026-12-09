@@ -445,8 +445,14 @@ def format_history_lines(
         elif mtype:
             media_part = f" [{mtype}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
+        btn_part = ""
+        if m.get("buttons_json"):
+            from .bot_buttons import format_buttons_tag
+            _bt = format_buttons_tag(m.get("buttons_json"))
+            if _bt:
+                btn_part = f" {_bt}"
         topic_part = f" [другой раздел форума #{int(m.get('thread_id') or 0)}]" if m.get("_other_topic") else ""
-        line = f"[#{m['msg_id']} {dt}] {who}{topic_part}{re_part}:{media_part} {txt}".strip()
+        line = f"[#{m['msg_id']} {dt}] {who}{topic_part}{re_part}:{media_part} {txt}{btn_part}".strip()
         if total + len(line) + 1 > char_budget and lines:
             break
         lines.append(line)

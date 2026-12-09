@@ -158,6 +158,11 @@ class SandboxBridgeMixin:
                 topic_ids=args.get("topic_ids"),
             )
 
+        if method == "click_bot_button":
+            self._consume_rpc_budget("action", non_owner_max=6, owner_max=15)
+            from ..bot_buttons import click_message_button
+            return await click_message_button(c, message_id=int(args.get("message_id") or 0), button_text=str(args.get("button_text") or ""), row=int(args.get("row") if args.get("row") is not None else -1), col=int(args.get("col") if args.get("col") is not None else -1))
+
         if method == "vision":
             self._consume_rpc_budget("vision", non_owner_max=5)
             return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
