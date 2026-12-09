@@ -519,8 +519,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_analytics",
             "description": (
-                "КОГДА: быстрая локальная статистика чата (топ авторов, готовый рейтинг полуночников 00–05 и жаворонков 06–11, пики часов, пары ответов — всё за 1 вызов!) "
-                "ИЛИ глубокий профиль участника ИЛИ точный подсчёт terms с границами слова. Недостающий период дозагружает сам (`coverage`)."
+                "КОГДА: локальная статистика чата (топ авторов, полуночники/жаворонки, пики часов, пары), профиль участника "
+                "ИЛИ подсчёт terms. Кеш до 25k сообщ. (period='all' = локальный кеш, см. coverage)."
             ),
             "parameters": {
                 "type": "object",
@@ -597,13 +597,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои прошлые слова/шаги (lane='my_trace') или историю арта/правки (lane='artifact_history').",
+            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта (lane='artifact_history') или визуал/стикеры (lane='visual').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "msg_id": {"type": "integer"},
-                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "my_trace", "artifact_history"]},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "visual", "my_trace", "artifact_history"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },
             },
@@ -629,7 +629,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо запомнить факт/находку/портрет (family='portrait'+target_user) или свой сдвиг взглядов/опыта (family='self_evolution'). Без отчёта.",
+            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -641,6 +641,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "slot_key": {"type": "string"},
                     "title": {"type": "string"},
                     "cues": {"type": "array", "items": {"type": "string"}},
+                    "refs": {"type": "array", "items": {"type": "string"}},
                     "source_msg_id": {"type": "integer"},
                 },
                 "required": ["statement"],
@@ -658,6 +659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ref": {"type": "string"},
                     "op": {"type": "string", "enum": ["pin", "unpin", "supersede", "archive", "resolve_loop", "merge"]},
                     "statement": {"type": "string"},
+                    "refs": {"type": "array", "items": {"type": "string"}},
                     "merge_refs": {"type": "array", "items": {"type": "string"}},
                     "expected_version": {"type": "integer"},
                     "reason": {"type": "string"},

@@ -102,6 +102,11 @@ async def add_relationship_event(
     unresolved_note: str = "",
     reaction_msg_id: int = 0,
     evidence_kind: str = "observation",
+    turn_id: str = "",
+    bot_msg_ids: Optional[list[int]] = None,
+    refs: Optional[list[str]] = None,
+    author: str = "slavik",
+    status: str = "accepted",
 ) -> dict[str, Any]:
     await engine.ensure_schema()
     cid = int(chat_id)
@@ -123,47 +128,78 @@ async def add_relationship_event(
     c_evk = str(evidence_kind or "observation").strip().lower()
     if c_evk not in ("observation", "impression"):
         c_evk = "observation"
+    c_tid = str(turn_id or "").strip()[:48]
+    c_bmids = json.dumps([int(x) for x in (bot_msg_ids or ()) if int(x or 0) > 0][:8], ensure_ascii=False)
+    c_refs = json.dumps([str(x).strip()[:80] for x in (refs or ()) if str(x or "").strip()][:8], ensure_ascii=False)
+    c_auth = str(author or "slavik").strip().lower()[:24]
+    if c_auth not in ("slavik", "slavik_afterthought", "dream", "code", "extractor", "legacy"):
+        c_auth = "slavik"
+    c_stat = str(status or "accepted").strip().lower()[:16]
+    if c_stat not in ("accepted", "candidate", "archived"):
+        c_stat = "accepted"
     async with engine.db._write_lock:
         cur_rec = await engine.conn.execute(
-            """SELECT id, msg_id, summary, created_at FROM relationship_events
+            """SELECT id, msg_id, summary, created_at, author, status FROM relationship_events
                WHERE chat_id = ? AND user_id = ? AND created_at >= ?
-               ORDER BY created_at DESC LIMIT 12""",
+               ORDER BY created_at DESC LIMIT 16""",
             (cid, uid, now - 86400.0),
         )
         for rr in await cur_rec.fetchall():
             if (mid > 0 and int(rr["msg_id"] or 0) == mid) or _near_dup(str(rr["summary"] or ""), clean_sum):
-                # Enrich existing episode with newly observed reaction/unresolved fields if previously empty
-                if c_act or c_react or c_unres or rmid > 0:
+                # Enrich existing episode with newly observed action/reaction/unresolved/refs; promote candidate -> accepted when Slavik/Afterthought writes!
+                should_promote = (c_stat == "accepted" and str(rr["status"] or "") == "candidate")
+                if c_act or c_react or c_unres or rmid > 0 or c_refs != "[]" or should_promote:
                     await engine.conn.execute(
                         """UPDATE relationship_events
-                           SET slavik_action = CASE WHEN slavik_action = '' THEN ? ELSE slavik_action END,
-                               human_reaction = CASE WHEN human_reaction = '' THEN ? ELSE human_reaction END,
+                           SET summary = CASE WHEN ? = 'accepted' AND status = 'candidate' THEN ? ELSE summary END,
+                               slavik_action = CASE WHEN slavik_action = '' OR (? != '' AND status = 'candidate') THEN ? ELSE slavik_action END,
+                               human_reaction = CASE WHEN human_reaction = '' OR (? != '' AND status = 'candidate') THEN ? ELSE human_reaction END,
                                unresolved_note = CASE WHEN ? != '' THEN ? ELSE unresolved_note END,
-                               reaction_msg_id = CASE WHEN reaction_msg_id = 0 THEN ? ELSE reaction_msg_id END
+                               reaction_msg_id = CASE WHEN reaction_msg_id = 0 THEN ? ELSE reaction_msg_id END,
+                               refs_json = CASE WHEN refs_json = '[]' AND ? != '[]' THEN ? ELSE refs_json END,
+                               turn_id = CASE WHEN turn_id = '' AND ? != '' THEN ? ELSE turn_id END,
+                               author = CASE WHEN ? = 'accepted' AND status = 'candidate' THEN ? ELSE author END,
+                               status = CASE WHEN ? = 'accepted' THEN 'accepted' ELSE status END
                            WHERE id = ?""",
-                        (c_act, c_react, c_unres, c_unres, rmid, int(rr["id"])),
+                        (
+                            c_stat, clean_sum,
+                            c_act, c_act,
+                            c_react, c_react,
+                            c_unres, c_unres,
+                            rmid,
+                            c_refs, c_refs,
+                            c_tid, c_tid,
+                            c_stat, c_auth,
+                            c_stat,
+                            int(rr["id"]),
+                        ),
                     )
                     await engine.conn.commit()
-                return {"ok": True, "deduped": True, "id": int(rr["id"])}
+                return {"ok": True, "deduped": True, "id": int(rr["id"]), "promoted": should_promote}
         cur_ins = await engine.conn.execute(
             """INSERT INTO relationship_events(
                    chat_id, user_id, kind, summary, msg_id, salience, created_at,
-                   slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
-               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (cid, uid, clean_kind, clean_sum, mid, eff_sal, now, c_act, c_react, c_unres, rmid, c_evk),
+                   slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind,
+                   turn_id, bot_msg_ids_json, refs_json, author, status
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                cid, uid, clean_kind, clean_sum, mid, eff_sal, now,
+                c_act, c_react, c_unres, rmid, c_evk,
+                c_tid, c_bmids, c_refs, c_auth, c_stat,
+            ),
         )
         new_id = int(cur_ins.lastrowid or 0)
         await engine.conn.execute(
             """DELETE FROM relationship_events
-               WHERE chat_id = ? AND user_id = ? AND id NOT IN (
+               WHERE chat_id = ? AND user_id = ? AND status = ? AND id NOT IN (
                    SELECT id FROM relationship_events
-                   WHERE chat_id = ? AND user_id = ?
-                   ORDER BY salience DESC, created_at DESC LIMIT 40
+                   WHERE chat_id = ? AND user_id = ? AND status = ?
+                   ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, salience DESC, created_at DESC LIMIT 40
                )""",
-            (cid, uid, cid, uid),
+            (cid, uid, c_stat, cid, uid, c_stat),
         )
         await engine.conn.commit()
-    return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind, "evidence_kind": c_evk}
+    return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind, "evidence_kind": c_evk, "author": c_auth, "status": c_stat}
 
 
 async def get_relationship_events(
@@ -172,6 +208,8 @@ async def get_relationship_events(
     user_id: int,
     *,
     limit: int = 5,
+    include_candidates: bool = False,
+    include_legacy_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     await engine.ensure_schema()
     cid = int(chat_id)
@@ -179,13 +217,18 @@ async def get_relationship_events(
     if uid <= 0:
         return []
     cutoff = await engine.get_erasure_cutoff(cid, uid)
+    lim = max(1, min(30, int(limit or 5)))
+    st_clause = "status IN ('accepted', 'candidate')" if include_candidates else "status = 'accepted'"
+    # Prioritize v13 authored episodes (slavik / slavik_afterthought / dream) ahead of frozen legacy rows!
     cur = await engine.ro_conn.execute(
-        """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
-                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
-           FROM relationship_events
-           WHERE chat_id = ? AND user_id = ?
-           ORDER BY created_at DESC LIMIT ?""",
-        (cid, uid, max(1, min(30, int(limit or 5)))),
+        f"""SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
+                   slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind,
+                   turn_id, bot_msg_ids_json, refs_json, author, status
+            FROM relationship_events
+            WHERE chat_id = ? AND user_id = ? AND {st_clause}
+              AND (? = 1 OR author != 'legacy')
+            ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT ?""",
+        (cid, uid, 1 if include_legacy_fallback else 0, lim),
     )
     rows = [dict(r) for r in await cur.fetchall()]
     if cutoff is not None:
@@ -265,41 +308,56 @@ async def get_relationship_brief(
         return ""
     is_own = bool(owner_id and uid == int(owner_id))
     portrait = await engine.get_user_portrait(cid, uid)
-    events = await get_relationship_events(engine, cid, uid, limit=limit)
+    events = await get_relationship_events(engine, cid, uid, limit=limit, include_candidates=False, include_legacy_fallback=True)
+    # Count ALL accepted episodes for accurate familiarity depth (not capped by limit=4!)
+    total_ev_cnt = len(events)
+    try:
+        cur_cnt = await engine.ro_conn.execute(
+            "SELECT COUNT(*) AS c FROM relationship_events WHERE chat_id = ? AND user_id = ? AND status = 'accepted'",
+            (cid, uid),
+        )
+        r_cnt = await cur_cnt.fetchone()
+        if r_cnt:
+            total_ev_cnt = max(total_ev_cnt, int(r_cnt["c"] or 0))
+    except Exception:
+        pass
     r = int((portrait or {}).get("respect") or 0)
     t = int((portrait or {}).get("trust") or 0)
     f = int((portrait or {}).get("friction") or 0)
     prev_st = str((portrait or {}).get("stage") or "")
-    st_code, st_lbl = compute_relationship_stage(r, t, f, len(events), prev_stage=prev_st, is_owner=is_own)
-    posture = _REL_STAGE_POSTURE.get(st_code, "")
-    depth_score = len(events) + (2 if (portrait and str(portrait.get("traits_json") or "") not in ("", "{}", "[]")) else 0) + (
-        1 if (portrait and str(portrait.get("dynamic_note") or "").strip()) else 0
+    _st_code, st_lbl = compute_relationship_stage(r, t, f, total_ev_cnt, prev_stage=prev_st, is_owner=is_own)
+    depth_score = total_ev_cnt + (1 if (portrait and str(portrait.get("dynamic_note") or "").strip()) else 0) + (
+        1 if (portrait and str(portrait.get("debate_style") or "").strip()) else 0
     )
     depth_hint = "глубокий общий контекст" if depth_score >= 5 else ("средний контекст" if depth_score >= 2 else "свежее знакомство")
     lines: list[str] = []
+    # v13: NEVER inject code-prescribed tone posture (`_REL_STAGE_POSTURE`); share factual history & impression only!
     if is_own or portrait or events:
-        lines.append(
-            f"• Стадия: {st_lbl} [{depth_hint}] (уважение {r:+d}, доверие {t:+d}, трение {f}/10)"
-            + (f" — подача: {posture}" if posture else "")
-        )
+        lines.append(f"• Знакомство: {st_lbl} [{depth_hint}] (общих эпизодов: {total_ev_cnt})")
     if portrait and str(portrait.get("dynamic_note") or "").strip():
-        lines.append(f"• Впечатление Славика (пересматриваемо): {str(portrait['dynamic_note']).strip()[:140]}")
+        upd_ts = float(portrait.get("updated_at") or 0.0)
+        stale_tag = " (давно, пересматриваемо)" if (upd_ts > 0 and (time.time() - upd_ts) > 14 * 86400.0) else " (пересматриваемо)"
+        lines.append(f"• Впечатление Славика{stale_tag}: {str(portrait['dynamic_note']).strip()[:160]}")
     if events:
         ep_parts: list[str] = []
         for ev in events[:limit]:
-            s_ev = str(ev.get("summary") or "").strip()[:90]
+            s_ev = str(ev.get("summary") or "").strip()[:100]
             if not s_ev:
                 continue
-            ev_tag = "[впечатление]" if str(ev.get("evidence_kind") or "") == "impression" else "[наблюдение]"
+            ev_auth = str(ev.get("author") or "")
+            if ev_auth == "legacy":
+                ev_tag = "[архив]"
+            else:
+                ev_tag = "[впечатление]" if str(ev.get("evidence_kind") or "") == "impression" else "[наблюдение]"
             mid_s = f" #{int(ev['msg_id'])}" if int(ev.get("msg_id") or 0) > 0 else ""
             bits = [f"{ev_tag} {s_ev}{mid_s}"]
             if str(ev.get("slavik_action") or "").strip():
-                bits.append(f"действие: {str(ev['slavik_action']).strip()[:70]}")
+                bits.append(f"действие: {str(ev['slavik_action']).strip()[:75]}")
             if str(ev.get("human_reaction") or "").strip():
                 rmid_s = f" (#{int(ev['reaction_msg_id'])})" if int(ev.get("reaction_msg_id") or 0) > 0 else ""
-                bits.append(f"реакция: {str(ev['human_reaction']).strip()[:70]}{rmid_s}")
+                bits.append(f"реакция: {str(ev['human_reaction']).strip()[:75]}{rmid_s}")
             if str(ev.get("unresolved_note") or "").strip():
-                bits.append(f"незакрыто: {str(ev['unresolved_note']).strip()[:70]}")
+                bits.append(f"незакрыто: {str(ev['unresolved_note']).strip()[:75]}")
             ep_parts.append(" | ".join(bits))
         if ep_parts:
             lines.append("• Общая история: " + "; ".join(ep_parts))

@@ -740,6 +740,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("messages", "reactions_json", "TEXT NOT NULL DEFAULT ''"),
     ("messages", "buttons_json", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "afterthought_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "ocr_text", "TEXT NOT NULL DEFAULT ''"),
@@ -1011,6 +1012,7 @@ class Database:
             "allow_sandbox", "sandbox_owner_only", "human_typos",
             "allow_deletion_react", "allow_proactive", "allow_tg_links",
             "dream_enabled",
+            "afterthought_enabled",
             # v4.1+ first-class per-chat strict limits & pacing controls
             "max_burst_override", "allow_progress_updates", "silent_on_limit",
             "strict_hard_limits", "limit_owner",
@@ -2513,16 +2515,36 @@ class Database:
         return int(r["c"]) if r else 0
 
     async def rotate_chat_auto_gallery(self, chat_id: int, max_auto: int = 160) -> int:
-        """Keep per-chat auto-archived gallery bounded without ever deleting manual or generated items."""
-        cur = await self.conn.execute(
-            """
-            SELECT id, file_path FROM media_vault
-            WHERE chat_id = ? AND source_kind IN ('auto_photo', 'auto_sticker')
-            ORDER BY use_count DESC, id DESC
-            LIMIT -1 OFFSET ?
-            """,
-            (int(chat_id), max(10, int(max_auto))),
-        )
+        """Keep per-chat auto-archived gallery bounded without ever deleting manual, generated,
+        or retention-pinned items referenced by Slavik's active personal visual memories!"""
+        try:
+            cur = await self.conn.execute(
+                """
+                SELECT mv.id, mv.file_path FROM media_vault mv
+                WHERE mv.chat_id = ? AND mv.source_kind IN ('auto_photo', 'auto_sticker')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_media_links ml
+                      JOIN memory_items mi ON mi.id = ml.item_version_id
+                      WHERE ml.media_source = 'vault'
+                        AND ml.media_key = ('vault:' || mv.id)
+                        AND mi.status IN ('active', 'cooling')
+                        AND mi.superseded_by_id IS NULL
+                  )
+                ORDER BY mv.use_count DESC, mv.id DESC
+                LIMIT -1 OFFSET ?
+                """,
+                (int(chat_id), max(10, int(max_auto))),
+            )
+        except Exception:
+            cur = await self.conn.execute(
+                """
+                SELECT id, file_path FROM media_vault
+                WHERE chat_id = ? AND source_kind IN ('auto_photo', 'auto_sticker')
+                ORDER BY use_count DESC, id DESC
+                LIMIT -1 OFFSET ?
+                """,
+                (int(chat_id), max(10, int(max_auto))),
+            )
         old = await cur.fetchall()
         if not old:
             return 0

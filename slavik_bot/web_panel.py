@@ -67,6 +67,7 @@ class ChatUpdateReq(BaseModel):
     allow_deletion_react: Optional[int] = None
     allow_proactive: Optional[int] = None
     dream_enabled: Optional[int] = None
+    afterthought_enabled: Optional[int] = None
     spontaneous_chance: Optional[float] = None
     cross_chat_visible: Optional[int] = None
     active_hours: Optional[str] = None

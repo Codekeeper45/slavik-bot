@@ -481,6 +481,18 @@ class MediaSocialMixin:
         )
         await self.ctx.db.bump_media_use(int(media_id))
         await self._record_bot_media(sent_id, kind, f"Из медиа-сейфа #{media_id}: {item.get('title', '')}", caption=caption)
+        if sent_id:
+            try:
+                from ..memory_engine.visual_memory import record_sent_media
+                await record_sent_media(
+                    getattr(self.ctx, "memory_engine", None) or getattr(self.ctx, "db", None),
+                    chat_id=int(self.ctx.chat_id),
+                    msg_id=int(sent_id),
+                    media_source="vault",
+                    media_key=f"vault:{int(media_id)}",
+                )
+            except Exception:
+                pass
         self.ctx.sent_media_in_turn = True
         return {"ok": True, "sent_msg_id": sent_id, "title": item["title"]}
 

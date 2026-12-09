@@ -134,11 +134,11 @@ class SessionMoodTracker:
         st = self.get(chat_id, now=now)
         hour = datetime.fromtimestamp(float(now if now is not None else time.time()), TZ_LOCAL).hour
         if st.tension >= 0.55:
-            return "Недавние реакции на твои сообщения были негативными — держи спокойный, трезвый градус"
+            return "Факт момента: недавние реакции чата на твои реплики были негативными"
         if st.sharpness >= 0.45 and st.tension < 0.35:
-            return "Недавние реплики в чате хорошо зашли на смех — лёгкий игровой ритм чату сейчас близок"
+            return "Факт момента: недавние твои реплики в этом чате хорошо зашли на смех"
         if 1 <= hour < 7:
-            return "Поздняя ночь по местному времени (UTC+5) — спокойный ночной ритм"
+            return "Локальное время: поздняя ночь (UTC+5)"
         return ""
 
 

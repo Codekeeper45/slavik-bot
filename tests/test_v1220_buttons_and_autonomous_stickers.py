@@ -350,8 +350,9 @@ def test_persona_budgets_tool_count_54_and_sandbox_exports():
         matched_stickers=[{"doc_id": 123456, "alt_emoji": "😂", "pack_short": "p1", "description": "Кот смеётся"}],
         media_turns_ago=6,
     )
-    assert "ПОДБОРКА СТИКЕРОВ СО ВСЕХ ПАКОВ ТВОЕГО АККАУНТА" in dyn
-    assert "последние 6 реплик" in dyn
+    assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF АККАУНТА" in dyn
+    # v13: no artificial sticker-push quota nudges!
+    assert "последние 6 реплик" not in dyn
 
     assert hasattr(svh.SandboxVideoHelpersMixin, "click_bot_button")
     sw_src = Path(sw.__file__).read_text(encoding="utf-8")

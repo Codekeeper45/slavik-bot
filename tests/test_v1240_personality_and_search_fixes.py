@@ -254,8 +254,9 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
         await db.upsert_chat(-100777, "RoomChat", "", "supergroup")
         await eng.nudge_portrait(chat_id=-100777, user_id=77, respect_delta=4, trust_delta=4, dynamic_note="шарит в коде")
         brief = await get_relationship_brief(eng, -100777, 77)
-        assert "подача:" in brief
+        assert "общих эпизодов:" in brief
         assert "средний контекст" in brief or "свежее знакомство" in brief
+        assert "подача:" not in brief  # v13: observations, never prescriptive posture commands!
     finally:
         await db.close()
 

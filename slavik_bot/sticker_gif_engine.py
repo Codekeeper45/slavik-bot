@@ -785,6 +785,7 @@ async def search_stickers_hybrid(
     chat_id: int = 0,
     limit: int = 8,
     recent_doc_ids: Optional[set[int]] = None,
+    favorite_doc_ids: Optional[set[int]] = None,
     use_vector: bool = True,
 ) -> tuple[list[dict[str, Any]], float]:
     """Hybrid semantic (vec_index) + lexical/emoji/OCR/pack search across ALL account + chat stickers.
@@ -849,10 +850,28 @@ async def search_stickers_hybrid(
             v_bonus = max(0.0, cos - 0.25) * 1.9 + 0.35 / (1.0 + 0.2 * (rank - 1))
             scores[did] = scores.get(did, 0.0) + v_bonus
 
+    favs = {int(d) for d in (favorite_doc_ids or ()) if int(d or 0) > 0}
+    if favs and not pk:
+        for fdid in list(favs)[:12]:
+            if fdid not in by_id:
+                try:
+                    frow = await db.get_sticker(fdid)
+                    if frow and int(frow.get("approved") or 0) == 1:
+                        r_sc = int(frow.get("chat_scope") or 0)
+                        if r_sc == 0 or r_sc == int(chat_id or 0):
+                            # Hydrate favorite sticker if query matches its text/tags or when query is empty
+                            q_low = q.lower().replace("ё", "е")
+                            hay_f = f"{frow.get('alt_emoji','')} {frow.get('description','')} {frow.get('mood_tags','')} {frow.get('ocr_text','')} {frow.get('pack_title','')}".lower().replace("ё", "е")
+                            if not q_low or any(tok in hay_f for tok in re.findall(r"[a-zа-я0-9]{3,}", q_low)[:6]):
+                                by_id[fdid] = frow
+                                scores[fdid] = scores.get(fdid, 0.0) + 0.35
+                except Exception:
+                    pass
+
     if not by_id:
         return [], 0.0
 
-    # Apply quality, feedback, and anti-repeat adjustments cleanly
+    # Apply quality, personal favorite, feedback, and anti-repeat adjustments cleanly
     final_list: list[tuple[float, dict[str, Any]]] = []
     for did, row in by_id.items():
         sc = scores.get(did, 0.0)
@@ -860,6 +879,8 @@ async def search_stickers_hybrid(
             sc += 0.22
         if em and em in (str(row.get("alt_emoji") or "") + " " + str(row.get("mood_tags") or "")):
             sc += 0.65
+        if did in favs:
+            sc += 0.55
         sc += min(0.25, int(row.get("likes_count") or 0) * 0.06)
         sc -= min(0.25, int(row.get("use_count") or 0) * 0.02)
         if did in recent:
@@ -1288,6 +1309,18 @@ async def send_gif_from_tool(
         if not expired:
             await c.db.bump_saved_gif_use(eff_did)
             record_sent_doc(int(c.chat_id), eff_did, msg_id=int(sent_sid or 0), kind="gif")
+            if sent_sid:
+                try:
+                    from .memory_engine.visual_memory import record_sent_media
+                    await record_sent_media(
+                        getattr(c, "memory_engine", None) or getattr(c, "db", None),
+                        chat_id=int(c.chat_id),
+                        msg_id=int(sent_sid),
+                        media_source="gif",
+                        media_key=f"doc:{eff_did}",
+                    )
+                except Exception:
+                    pass
             gdesc = str(match.get("description") or match.get("query_hint") or query or "GIF")[:120]
             if sent_sid:
                 await executor._record_bot_media(sent_sid, "gif", f"GIF: {gdesc}")
@@ -1374,6 +1407,18 @@ async def send_gif_from_tool(
             log.debug("Auto-cache live GIF failed: %s", se)
     if new_did:
         record_sent_doc(int(c.chat_id), new_did, msg_id=int(sent_sid or 0), kind="gif")
+        if sent_sid:
+            try:
+                from .memory_engine.visual_memory import record_sent_media
+                await record_sent_media(
+                    getattr(c, "memory_engine", None) or getattr(c, "db", None),
+                    chat_id=int(c.chat_id),
+                    msg_id=int(sent_sid),
+                    media_source="gif",
+                    media_key=f"doc:{new_did}",
+                )
+            except Exception:
+                pass
     if sent_sid:
         await executor._record_bot_media(int(sent_sid), "gif", f"GIF (@gif «{q_eff}»): {gdesc[:120]}")
     c.sent_media_in_turn = True

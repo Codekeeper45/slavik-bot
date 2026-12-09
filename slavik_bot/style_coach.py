@@ -34,7 +34,20 @@ DEFAULT_CONTEXT_AI_CONDITION = (
 
 DEFAULT_STYLE_COACH_MODEL = "opencode-go/glm-5.3-flash"
 DEFAULT_STYLE_COACH_INTENSITY = "sharp"
+DEFAULT_STYLE_COACH_MODE = "editor"
+VALID_STYLE_COACH_MODES = ("editor", "full", "consult_only")
 VALID_STYLE_COACH_INTENSITIES = ("soft", "balanced", "sharp", "spicy")
+
+EDITOR_STYLE_COACH_PROMPT = (
+    "Ты — невидимый редактор тона и свежести для Славика (не пиши за него готовые фразы — он сам формулирует сильнее!).\n"
+    "Прочитай контекст, личную историю именно с этим собеседником и недавние реплики Славика, и верни КОРОТКИЙ вектор (строго до 260 символов, 2–3 строки без воды):\n"
+    "1. **Регистр и дерзость под этого человека и момент:** в споре, стёбе, хвастовстве и живом трёпе сохраняй острый, дерзкий, подкалывающий характер Славика — НЕ размягчай его! "
+    "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, чётко и по-свойски.\n"
+    "2. **Анти-повтор ИДЕЙ (главная задача!):** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если одна и та же метафора или концепция (например, «химэлементы = прайс», один и тот же гэг) "
+    "уже тянется 2+ хода даже разными словами, жёстко скажи: «сбрось эту тему/шутку, смени пластинку».\n"
+    "3. **Один живой угол:** что именно зацепить (деталь из общей истории с собеседником, острый контраргумент, укол, или просто короткая точка / `[SILENT]`). "
+    "НЕ выдумывай факты и НЕ пиши готовые реплики-шаблоны."
+)
 
 INTENSITY_DESCRIPTIONS: dict[str, str] = {
     "soft": (
@@ -267,7 +280,7 @@ def build_style_coach_context(
     if personality_hint and str(personality_hint).strip():
         blocks.append(f"### ЖИВАЯ КАЛИБРОВКА МОМЕНТА\n{str(personality_hint).strip()[:460]}")
     if relationship_brief and str(relationship_brief).strip():
-        blocks.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:450]}")
+        blocks.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:700]}")
     if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
         blocks.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
     if self_lore:
@@ -382,13 +395,9 @@ def build_style_coach_context(
             for gf in list(matched_gifs or ())[:3]
             if gf.get("doc_id")
         ]
-        cue = ""
-        if media_turns_ago is None or int(media_turns_ago) >= 3:
-            cue = "\n• Ритм: давно не было стикера/гифки — если момент просит яркую реакцию (подкол, кринж, скепсис, угар, шок, победа), смело предложи сольный `[sticker: id_или_запрос]` / `[gif: запрос]` или 1 короткую фразу + этот тег (работает мгновенно в 1 проход!)"
         blocks.append(
-            "### СТИКЕРЫ ПОД РУКОЙ (+ GIF: мгновенно в 1 проход через `[sticker: id_или_запрос]` / `[gif: запрос]` сольно или к фразе, либо `send_sticker`)\n• "
+            "### ДОСТУПНЫЕ СТИКЕРЫ И GIF (используй только если реально усилит момент: `[sticker: id/запрос]` / `[gif: запрос]` или `send_sticker`)\n• "
             + "\n• ".join(st_lines + gf_lines)
-            + cue
         )
     if recalled_memory and str(recalled_memory).strip():
         blocks.append("### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:900])
@@ -422,11 +431,15 @@ async def generate_style_coach_hint(
     extra_context: str = "",
     timeout: float = 12.0,
     consult_request: str = "",
+    mode: str = DEFAULT_STYLE_COACH_MODE,
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
 
-    With `consult_request` (the `style_consult` tool) Slavik himself hands over the facts he found, his draft and
-    the goal, and gets back ready-to-adapt phrasings grounded only in those facts.
+    Modes (v13):
+    - `editor` (default): ultra-compact <=280-char tone & idea-anti-repeat brief WITHOUT pre-written starter lines
+      (preserves primary model's authentic sharp/bold voice while catching conceptual joke loops!).
+    - `full`: legacy full director brief with 2 starter phrasings (kept for A/B comparison & custom prompts).
+    - `consult_only`: skipped on automatic turns; runs only when Slavik explicitly calls `style_consult`.
 
     Never raises on LLM/network/timeout errors — always returns `{"ok": False, "hint": "", ...}`
     so the primary turn continues without delay or failure.
@@ -436,7 +449,15 @@ async def generate_style_coach_hint(
     lvl = (intensity or "").strip().lower()
     if lvl not in VALID_STYLE_COACH_INTENSITIES:
         lvl = DEFAULT_STYLE_COACH_INTENSITY
-    sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
+    eff_mode = (mode or DEFAULT_STYLE_COACH_MODE).strip().lower()
+    if eff_mode not in VALID_STYLE_COACH_MODES:
+        eff_mode = DEFAULT_STYLE_COACH_MODE
+    is_consult = bool((consult_request or "").strip())
+    is_editor = (eff_mode == "editor") and (not is_consult) and (not (custom_prompt or "").strip())
+    sys_base = (
+        (custom_prompt or "").strip()[:4000]
+        or (EDITOR_STYLE_COACH_PROMPT if is_editor else DEFAULT_STYLE_COACH_PROMPT)
+    )
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
     sys_msg = (
@@ -468,8 +489,12 @@ async def generate_style_coach_hint(
             "Если Славик спрашивает, ЧТО СДЕЛАТЬ / какую трактовку выбрать — сразу предложи 1 конкретный смелый ход (без переспрашивания человека: "
             "что нарисовать, что исправить, какой тул/стикер/угол выбрать) + 2–3 коротких живых варианта реплики в голосе Славика, опираясь ТОЛЬКО на "
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
-            if (consult_request or "").strip()
-            else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+            if is_consult
+            else (
+                "Короткая заметка редактора (до 260 симв., БЕЗ готовых реплик: регистр/дерзость + проверка на повтор идеи + 1 живой угол):"
+                if is_editor
+                else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+            )
         )
     )
     if llm is None or not hasattr(llm, "chat_complete"):
@@ -484,9 +509,9 @@ async def generate_style_coach_hint(
                 ],
                 model=mdl,
                 tools=None,
-                temperature=0.95,
+                temperature=(0.75 if is_editor else 0.95),
                 reasoning_effort="none",
-                max_tokens=700,
+                max_tokens=(240 if is_editor else 700),
                 session_key=f"style_coach_{chat_id}",
                 allow_fallback=False,
                 allow_empty=True,
@@ -495,13 +520,15 @@ async def generate_style_coach_hint(
             timeout=eff_timeout + 0.5,
         )
         hint = str((res or {}).get("content") or "").strip()
-        if len(hint) > 1200:
-            hint = hint[:1197].rstrip() + "..."
+        cap_h = 340 if is_editor else 1200
+        if len(hint) > cap_h:
+            hint = hint[: cap_h - 3].rstrip() + "..."
         lat_ms = int((time.monotonic() - t0) * 1000)
         return {
             "ok": bool(hint),
             "hint": hint,
             "model": str((res or {}).get("model") or mdl),
+            "mode": eff_mode,
             "intensity": lvl,
             "latency_ms": lat_ms,
             "error": "" if hint else "empty_hint",
@@ -549,12 +576,8 @@ def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_C
     return (
         f"### СКРЫТАЯ РЕЖИССУРА СТИЛЯ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
         f"{h}\n"
-        "[Всю фактическую работу, поиск, код, инструменты и выбор адресата делай честно сам. "
-        "Из этого блока перенимай УГОЛ, ЮМОР, ИНИЦИАТИВУ И ГРАДУС, но формулируй САМ в живом голосе Славика: "
-        "не скатывайся в плоский пересказ последних 2 реплик — можешь внезапно вплести всплывшее воспоминание, "
-        "рассказать байку/анекдот (в т.ч. чёрный юмор к месту), ответить стикером/мемом или пустить в дело арт/код/опрос без подсказки. "
-        "Без натянутых стишков, техподдержки, серий извинений/покаяний («А, точно», «я зря», «сорян») и «Я ChatGPT от OpenAI». "
-        "На размытой просьбе смело решай сам или спроси `style_consult` и ПРОСТО ДЕЛАЙ сразу, НЕ переспрашивая человека.]"
+        "[Всю фактическую работу, поиск, код и выбор адресата делай честно сам. "
+        "Из этой заметки бери только свежий угол, регистр и дерзкий градус, формулируй САМ живым голосом Славика — без техподдержки, шаблонов и «я зря / сорян».]"
     )
 
 

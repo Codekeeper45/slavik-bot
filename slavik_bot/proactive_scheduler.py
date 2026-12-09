@@ -17,6 +17,7 @@ from typing import Any
 from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError
 
 from .time_parser import TZ_LOCAL, compute_next_recurrence
+from .memory_engine.afterthought import run_chat_afterthought
 from .memory_engine.associations import extract_focus_terms
 from .memory_engine.dream import run_chat_dream
 from .persona import DEFAULT_PERSONAS, SLAVIK_SELF_CORE, build_static_system_prompt
@@ -92,6 +93,34 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     bot._pending_sleep_chats.discard(_sc)
                 except Exception as se:
                     log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
+            # v13: Batched outcome-driven «Послевкусие» every ~12 min per enabled chat when idle (only if new chat_feedback arrived!)
+            try:
+                _af_last_map = getattr(bot, "_afterthought_last_ts", None)
+                if _af_last_map is None:
+                    _af_last_map = {}
+                    bot._afterthought_last_ts = _af_last_map
+                _now_af = time.monotonic()
+                all_chats_af = await bot.db.list_chats()
+                for ch_af in all_chats_af:
+                    if bot._active_turns_count > 0:
+                        break
+                    cid_af = int(ch_af["chat_id"])
+                    if not int(ch_af.get("enabled") or 0) or not int(ch_af.get("afterthought_enabled") or 0):
+                        continue
+                    if (_now_af - float(_af_last_map.get(cid_af, 0.0))) < 720.0:
+                        continue
+                    _af_last_map[cid_af] = _now_af
+                    try:
+                        af_res = await run_chat_afterthought(bot.db, bot.memory_engine, bot.llm, cid_af)
+                        if af_res.get("ok") and not af_res.get("skipped"):
+                            log.info(
+                                "Afterthought completed chat=%s outcomes=%s cost=$%.5f applied=%s",
+                                cid_af, af_res.get("outcomes"), float(af_res.get("cost_usd") or 0.0), af_res.get("applied"),
+                            )
+                    except Exception as afe:
+                        log.warning("Afterthought failed chat=%s: %s", cid_af, afe)
+            except Exception as af_loop_e:
+                log.debug("Afterthought scan skipped: %s", af_loop_e)
             # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
             try:
                 all_chats = await bot.db.list_chats()

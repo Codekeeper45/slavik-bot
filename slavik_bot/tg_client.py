@@ -548,12 +548,18 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("Startup cross-chat federation skipped: %s", e)
         try:
-            from .memory_engine.evolution import migrate_self_notes_to_evolution
+            from .memory_engine.evolution import (
+                migrate_self_evolution_to_memory_items,
+                migrate_self_notes_to_evolution,
+            )
+            mig_evo = await migrate_self_evolution_to_memory_items(self.db)
+            if mig_evo.get("migrated"):
+                log.info("Unified legacy self_evolution into memory_items(family='self'): %s", mig_evo)
             mig_res = await migrate_self_notes_to_evolution(self.db)
             if mig_res.get("migrated"):
-                log.info("Unified legacy self_notes into self_evolution: %s", mig_res)
+                log.info("Unified legacy self_notes into memory_items(family='self'): %s", mig_res)
         except Exception as e:
-            log.debug("self_notes migration skipped: %s", e)
+            log.debug("self_evolution/self_notes migration skipped: %s", e)
         await self._warm_active_channels()
         try:
             if self.client and self.authorized:
@@ -2212,7 +2218,7 @@ class SlavikUserbot:
                     return "direct"
 
         if allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
-            if len(low.strip()) < 14 and len(low.split()) < 3:
+            if len(low.strip()) < 14 or len(low.split()) < 3:
                 self._record_trigger_meta(cid, mid, reason="spontaneous_skip:micro")
             else:
                 try:
@@ -2558,12 +2564,15 @@ class SlavikUserbot:
                         },
                     },
                 }
-            res = await self.llm.decision_evaluate(
-                state=state_str,
-                questions=q_map,
-                model="gemini-decision-1",
-                session_key=f"ctx_reply_{chat_id}",
-                timeout=8.0,
+            res = await asyncio.wait_for(
+                self.llm.decision_evaluate(
+                    state=state_str,
+                    questions=q_map,
+                    model="gemini-decision-1",
+                    session_key=f"ctx_reply_{chat_id}",
+                    timeout=8.0,
+                ),
+                timeout=9.2,
             )
             lat_ms = int((time.monotonic() - t0_dec) * 1000)
             answers_all = res.get("answers") or {}
@@ -2572,7 +2581,10 @@ class SlavikUserbot:
             interject_score = float(ans.get("noul") or 0.0)
             addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
             addr_threshold = min(threshold, 0.65)
-            addr_ok = bool(ans_addr) and (cur_reply_to_id == 0 or _rep_is_media_target) and (addr_score >= addr_threshold)
+            _reply_to_other_text = bool(cur_reply_to_id != 0 and not _rep_is_media_target)
+            eff_addr_threshold = max(addr_threshold, 0.78) if _reply_to_other_text else addr_threshold
+            addr_reply_other_veto = bool(ans_addr) and _reply_to_other_text and (addr_threshold <= addr_score < eff_addr_threshold)
+            addr_ok = bool(ans_addr) and (addr_score >= eff_addr_threshold)
             interject_ok = (not interject_in_cooldown) and (interject_score >= threshold)
             ok = addr_ok or interject_ok
             score = max(addr_score, interject_score) if addr_ok else interject_score
@@ -2585,12 +2597,13 @@ class SlavikUserbot:
                 skip_cd = min(8.0, cooldown_sec * 0.25)
                 last_ts_map[cd_key] = time.time() - max(0.0, cooldown_sec - skip_cd)
             if addr_ok:
-                reason_s = f"addressed={addr_score:.3f} >= {addr_threshold:.2f} (interject={interject_score:.3f}/{threshold:.2f})"
-                trig_reason = f"context_ai:addressed({addr_score:.3f}>={addr_threshold:.2f})"
+                reason_s = f"addressed={addr_score:.3f} >= {eff_addr_threshold:.2f} (interject={interject_score:.3f}/{threshold:.2f})"
+                trig_reason = f"context_ai:addressed({addr_score:.3f}>={eff_addr_threshold:.2f})"
             else:
+                veto_note = f" [veto:reply_to_other<{eff_addr_threshold:.2f}]" if addr_reply_other_veto else ""
                 reason_s = (
                     f"score={interject_score:.3f} {'>=' if interject_ok else '<'} threshold={threshold:.2f}"
-                    + (f" (addressed={addr_score:.3f}/{addr_threshold:.2f})" if ans_addr else "")
+                    + (f" (addressed={addr_score:.3f}/{eff_addr_threshold:.2f}{veto_note})" if ans_addr else "")
                 )
                 trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_ok else '<'}{threshold:.2f})"
             dec_id = 0
@@ -2604,7 +2617,7 @@ class SlavikUserbot:
                         msg_id=cur_mid,
                         user_id=sender_uid,
                         score=round(score, 4),
-                        threshold=round(addr_threshold if addr_ok else threshold, 4),
+                        threshold=round(eff_addr_threshold if addr_ok else threshold, 4),
                         model=used_mdl,
                         latency_ms=lat_ms,
                         reason=reason_s,
@@ -2617,6 +2630,7 @@ class SlavikUserbot:
                             "addressed_score": round(addr_score, 4) if ans_addr else None,
                             "interject_score": round(interject_score, 4),
                             "addressed_triggered": addr_ok,
+                            "addressed_reply_other_veto": addr_reply_other_veto,
                             "active_slavik_dialogue": active_slavik_dialogue,
                             "interject_in_cooldown": interject_in_cooldown,
                             "input_tokens": in_tok,
@@ -2929,6 +2943,13 @@ class SlavikUserbot:
                 try:
                     from .sticker_gif_engine import lookup_sent_msg_doc
                     hit_md = lookup_sent_msg_doc(chat_id, msg_id)
+                    if hit_md is None and getattr(self, "memory_engine", None) is not None:
+                        from .memory_engine.visual_memory import lookup_sent_media
+                        sm_db = await lookup_sent_media(self.memory_engine, chat_id, msg_id)
+                        if sm_db and str(sm_db.get("media_source") or "") in ("sticker", "gif"):
+                            mk_s = str(sm_db.get("media_key") or "")
+                            if mk_s.startswith("doc:") and mk_s[4:].isdigit():
+                                hit_md = (str(sm_db["media_source"]), int(mk_s[4:]))
                     if hit_md is not None:
                         _hk, _hdid = hit_md
                         _delta = 1 if sent_lbl == "positive" else -1
@@ -2974,31 +2995,53 @@ class SlavikUserbot:
                     "delay_sec": delay,
                 },
             )
-            # Phase 2: Record salient positive/funny/negative reactions as lightweight relationship episodes
+            # v13: Record reaction observation with grounded turn_id & Slavik's message text as `author='code', status='candidate'`
+            # so «Послевкусие» can interpret the full outcome without blindly stamping emoji labels into personal history!
             _me_rx = getattr(self, "memory_engine", None)
             if int(uid) > 0 and sent_lbl in ("positive", "funny", "negative") and hasattr(_me_rx, "add_relationship_event"):
                 try:
                     ev_kind = "praise" if sent_lbl == "positive" else ("inside_joke" if sent_lbl == "funny" else "conflict")
+                    bot_snip = ""
+                    try:
+                        b_row_rx = await self.db.get_message_by_id(chat_id, msg_id)
+                        if b_row_rx:
+                            bot_snip = re.sub(r"\s+", " ", str(b_row_rx.get("text") or b_row_rx.get("media_desc") or "")).strip()[:120]
+                    except Exception:
+                        bot_snip = ""
                     ev_txt = (
-                        f"Поставил {em} на реплику Славика"
+                        f"Поставил {em} на реплику Славика" + (f" («{bot_snip[:70]}»)" if bot_snip else "")
                         if sent_lbl in ("positive", "funny")
-                        else f"Негативная реакция {em} на реплику Славика"
+                        else f"Негативная реакция {em} на реплику Славика" + (f" («{bot_snip[:70]}»)" if bot_snip else "")
                     )
                     self._spawn_bg(
                         _me_rx.add_relationship_event(
                             chat_id=chat_id,
                             user_id=int(uid),
                             kind=ev_kind,
-                            summary=ev_txt,
+                            summary=ev_txt[:220],
                             msg_id=msg_id,
                             salience=4 if sent_lbl != "negative" else 5,
+                            slavik_action=bot_snip[:160],
+                            human_reaction=f"реакция {em}",
+                            turn_id=t_id,
+                            bot_msg_ids=[int(msg_id)] if int(msg_id or 0) > 0 else [],
+                            author="code",
+                            status="candidate",
                         )
                     )
                 except Exception:
                     pass
 
     async def _save_bot_message(
-        self, chat_id: int, msg_id: int, text: str, reply_to: Optional[int], thread_id: int = 0
+        self,
+        chat_id: int,
+        msg_id: int,
+        text: str,
+        reply_to: Optional[int],
+        thread_id: int = 0,
+        *,
+        media_type: str = "",
+        media_desc: str = "",
     ) -> None:
         if not self.me:
             return
@@ -3013,6 +3056,8 @@ class SlavikUserbot:
             sender_username=self.me.username or "",
             reply_to_msg_id=eff_reply_to,
             text=clean_t,
+            media_type=media_type,
+            media_desc=media_desc,
             is_bot=True,
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=thread_id,
@@ -3579,7 +3624,13 @@ class SlavikUserbot:
                         )
                         if _sent_qw:
                             await self._save_bot_message(
-                                chat_id, int(_sent_qw[-1]), q.warning_text, event.id, thread_id=thread_id
+                                chat_id,
+                                int(_sent_qw[-1]),
+                                q.warning_text,
+                                event.id,
+                                thread_id=thread_id,
+                                media_type="system_quota_notice",
+                                media_desc="Системное уведомление о лимите (отправлено автоматически кодом, не твоя реплика)",
                             )
                     except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                         await self._handle_chat_access_error(chat_id, chat_title, ae)
@@ -3927,8 +3978,17 @@ class SlavikUserbot:
             try:
                 # Pre-turn passive showcase runs instant local lexical+FTS5 on ro_conn (0 HTTP RTT!);
                 # actual `send_sticker(query=...)` / `[sticker: query]` calls run full semantic embeddings.
+                from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
+                fav_st_ids = (
+                    await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
+                    if (stickers and self.memory_engine is not None)
+                    else set()
+                )
                 (matched_stickers, _st_sc), (matched_gifs, _gf_sc) = await asyncio.gather(
-                    search_stickers_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=6, use_vector=False)
+                    search_stickers_hybrid(
+                        self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=6,
+                        favorite_doc_ids=fav_st_ids, use_vector=False,
+                    )
                     if stickers else asyncio.sleep(0, result=([], 0.0)),
                     search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=False)
                     if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
@@ -4354,22 +4414,8 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
-            _skip_sc = False
-            if _sc_enabled and hasattr(self.llm, "chat_complete"):
-                try:
-                    from .style_coach import should_skip_style_coach_trivial
-                    _cur_msg_row = next((_m for _m in reversed(recent or ()) if int(_m.get("msg_id") or 0) == int(msg_id or 0)), None)
-                    _trig_has_media = bool(
-                        (_cur_msg_row and (_cur_msg_row.get("media_type") or _cur_msg_row.get("media_desc")))
-                        or "[Альбом из " in (trigger_text or "")
-                        or "[кнопки:" in (trigger_text or "")
-                        or "[клавиатура:" in (trigger_text or "")
-                    )
-                    _skip_sc = (trigger_kind == "bot_callback_prompt") or should_skip_style_coach_trivial(
-                        trigger_text, has_media=_trig_has_media
-                    )
-                except Exception:
-                    _skip_sc = False
+            _sc_mode = str(await self.db.get_setting("style_coach_mode", "editor") or "editor").strip().lower()
+            _skip_sc = (trigger_kind == "bot_callback_prompt") or (_sc_mode == "consult_only")
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
@@ -4448,6 +4494,7 @@ class SlavikUserbot:
                         reply_preview=reply_block[:400] if reply_block else "",
                         extra_context=_sc_extra_ctx,
                         timeout=12.0,
+                        mode=_sc_mode,
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
@@ -4455,7 +4502,8 @@ class SlavikUserbot:
                             _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                             style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
-                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                            # v13: NO unconditional post-tool echo forcing snark onto technical tool outputs!
+                            style_coach_echo = ""
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
@@ -5696,33 +5744,25 @@ class SlavikUserbot:
                     pass
             verified_ids: dict[int, str] = {}
             for rref in getattr(tctx.ledger, "read_refs", ()) or ():
-                rid_s = re.sub(r"[^0-9]", "", str(rref or ""))
-                if rid_s.isdigit() and int(rid_s) > 0:
-                    verified_ids[int(rid_s)] = "opened_and_delivered"
-            # Also credit recalled M-id/S-id/L-id memory items explicitly cited or substantively matched in delivered reply
+                rref_s = str(rref or "").strip()
+                # Strictly isolate ID spaces: NEVER map E-<id> (self_evolution) or F-<id> (search_findings) into memory_items IDs!
+                m_mem_ref = re.fullmatch(r"(?:[MSLOP]-|#)?(\d+)", rref_s)
+                if m_mem_ref and int(m_mem_ref.group(1)) > 0:
+                    verified_ids[int(m_mem_ref.group(1))] = "opened_and_delivered"
+            # Credit recalled memory items ONLY when explicitly cited ([M-id]/[S-id]/[L-id]/[O-id]/[P-id])
+            # — NOT on accidental 2-word overlap (prevents self-reinforcing half-life inflation in equations.py!)
             if s1_res is not None and final_text:
                 recalled_pool: list[dict[str, Any]] = (
                     list(getattr(s1_res, "facts_situations", ()) or ())
                     + list(getattr(s1_res, "open_loops", ()) or ())
                 )
                 cited_m_ids = {int(x) for x in re.findall(r"\b[MSLOP]-(\d+)\b", final_text)}
-                delivered_toks = {
-                    w.lower().replace("ё", "е")
-                    for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{5,}", final_text)
-                }
                 for r_it in recalled_pool:
                     rid = int(r_it.get("id") or 0)
                     if rid <= 0 or rid in verified_ids:
                         continue
                     if rid in cited_m_ids:
                         verified_ids[rid] = "cited_and_delivered"
-                        continue
-                    stmt_toks = {
-                        w.lower().replace("ё", "е")
-                        for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{5,}", str(r_it.get("statement") or ""))
-                    }
-                    if len(stmt_toks) >= 2 and len(stmt_toks & delivered_toks) >= 2:
-                        verified_ids[rid] = "recalled_and_delivered"
             if verified_ids:
                 for vid, ukind in list(sorted(verified_ids.items()))[:12]:
                     try:
