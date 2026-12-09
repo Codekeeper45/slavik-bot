@@ -177,8 +177,7 @@ CREATE TABLE IF NOT EXISTS relationship_events (
 );
 CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
     ON relationship_events(chat_id, user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user_status
-    ON relationship_events(chat_id, user_id, status, created_at DESC);
+-- Note: idx_rel_events_chat_user_status is created in MemoryEngine.ensure_schema() AFTER ALTER TABLE migration!
 
 -- Phase 3: Nightly Dream ("Сон") run logs & cost/citation observability
 CREATE TABLE IF NOT EXISTS dream_logs (
