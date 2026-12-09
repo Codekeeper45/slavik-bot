@@ -439,6 +439,15 @@ async def handle_memory_tool(
                 "лор и медиа-сейф чата",
                 json.dumps({"ok": True, "lane": "lore", "lore": lore, "self_lore": self_notes, "media_vault": media}, ensure_ascii=False, default=str),
             )
+        if lane == "visual":
+            from ..memory_engine.visual_memory import list_personal_visual_memories
+            vis_items = await list_personal_visual_memories(
+                c.memory_engine, c.chat_id, query=q_m, user_id=0, limit=15
+            )
+            return wrap_untrusted(
+                "личные визуальные и стикерные закладки",
+                json.dumps({"ok": True, "lane": "visual", "count": len(vis_items), "items": vis_items}, ensure_ascii=False, default=str),
+            )
         focused_rec: list[int] = [c.sender_id] if c.sender_id > 0 else []
         if q_m:
             try:
@@ -469,6 +478,20 @@ async def handle_memory_tool(
             mode_override=mode_ov, focused_user_ids=focused_rec, owner_id=int(c.settings.owner_id or 0),
         )
         d_s1 = s1.to_dict()
+        try:
+            from ..memory_engine.visual_memory import get_media_links_for_items
+            fs_ids = [int(x.get("id") or 0) for x in (d_s1.get("facts_situations") or []) if int(x.get("id") or 0) > 0]
+            if fs_ids:
+                ml_s1 = await get_media_links_for_items(c.memory_engine, fs_ids, allowed_chat_ids=[0, int(c.chat_id)])
+                for x in (d_s1.get("facts_situations") or []):
+                    m_ls = ml_s1.get(int(x.get("id") or 0))
+                    if m_ls:
+                        x["media_links"] = [
+                            {"source": ml["media_source"], "key": ml["media_key"], "role": ml["role_in_memory"]}
+                            for ml in m_ls
+                        ]
+        except Exception:
+            pass
         if lane == "facts":
             d_s1["facts_situations"] = [x for x in d_s1["facts_situations"] if x["family"] == "atomic"]
             d_s1["portraits"] = []
@@ -548,15 +571,28 @@ async def handle_memory_tool(
             fam = "atomic"
         kind = str(args.get("kind") or ("self_evolution" if fam == "self_evolution" else ("portrait_note" if fam == "portrait" else ("situation" if fam == "situation" else ("lesson" if fam == "experience" else "fact"))))).strip().lower()
         scope_raw = str(args.get("scope") or "chat").strip().lower()
-        target_cid = 0 if (scope_raw == "global" and c.is_owner) else int(c.chat_id)
+        raw_media_refs = args.get("refs") if isinstance(args.get("refs"), list) else (
+            args.get("media_refs") if isinstance(args.get("media_refs"), list) else []
+        )
+        raw_media_refs = [str(r).strip() for r in raw_media_refs if str(r or "").strip()][:10]
+        parsed_media_refs: list[dict[str, str]] = []
+        force_local_by_media = False
+        if raw_media_refs:
+            from ..memory_engine.visual_memory import parse_media_ref, refs_require_local_scope
+            for rr in raw_media_refs:
+                pr_m = parse_media_ref(rr, default_chat_id=int(c.chat_id))
+                if pr_m is not None:
+                    parsed_media_refs.append(pr_m)
+            force_local_by_media = refs_require_local_scope(parsed_media_refs)
+        target_cid = 0 if (scope_raw == "global" and c.is_owner and not force_local_by_media) else int(c.chat_id)
         sub_uid = c.sender_id if fam in ("atomic", "portrait") else 0
         cues = [str(x) for x in (args.get("cues") if isinstance(args.get("cues"), list) else [])]
         src_mid_arg = int(args.get("source_msg_id") or 0)
         # Controlled Self-Evolution: Slavik's voluntary sparse shift of views/habits/discoveries (never overwrites core!)
-        if fam == "self_evolution" or kind in ("self_evolution", "evolution", "view_shift", "habit", "community_note"):
-            from ..memory_engine.evolution import upsert_evolution_entry
-            cat_evo = kind if kind in ("view", "habit", "community_note", "lesson", "taste") else (
-                "view" if kind in ("self_evolution", "evolution", "view_shift") else "community_note"
+        if fam in ("self_evolution", "self") or kind in ("self_evolution", "evolution", "view_shift", "habit", "community_note", "pet_peeve", "curiosity"):
+            from ..memory_engine.evolution import VALID_EVOLUTION_CATEGORIES, upsert_evolution_entry
+            cat_evo = kind if kind in VALID_EVOLUTION_CATEGORIES else (
+                "view" if kind in ("self_evolution", "evolution", "view_shift", "self") else "community_note"
             )
             ev_ref = f"#{src_mid_arg}" if src_mid_arg > 0 else (f"#{c.msg_id}" if int(c.msg_id or 0) > 0 else "")
             for cue_x in cues:
@@ -574,6 +610,20 @@ async def handle_memory_tool(
             )
             if res_evo.get("ok") and res_evo.get("ref"):
                 record_call_effect("written_refs", [str(res_evo["ref"])])
+                if raw_media_refs and res_evo.get("id"):
+                    try:
+                        from ..memory_engine.visual_memory import link_memory_media
+                        linked_e = await link_memory_media(
+                            c.memory_engine,
+                            item_version_id=int(res_evo["id"]),
+                            scope_chat_id=target_cid,
+                            refs=raw_media_refs,
+                            default_chat_id=int(c.chat_id),
+                        )
+                        if linked_e:
+                            res_evo["media_links"] = linked_e
+                    except Exception:
+                        pass
                 try:
                     from ..search_notebook import mark_finding_promoted
                     await mark_finding_promoted(c.db, c.chat_id, msg_id=src_mid_arg)
@@ -586,6 +636,8 @@ async def handle_memory_tool(
         if target_u:
             try:
                 t_uid, t_name, t_uname = await executor._resolve_user(target_u)
+                if not t_uid or int(t_uid) <= 0:
+                    raise ValueError(f"user_not_found:{target_u}")
                 sub_uid = int(t_uid)
                 t_name_res = t_name or target_u
                 t_uname_res = t_uname or ""
@@ -600,7 +652,20 @@ async def handle_memory_tool(
                 except Exception:
                     pass
             except Exception:
-                cues.append(target_u[:48])
+                # v13 safety: NEVER silently overwrite c.sender_id when explicit target_user failed to resolve!
+                cands_u = list(getattr(executor, "_last_resolve_candidates", None) or [])[:5]
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "target_user_not_found",
+                        "detail": (
+                            f"Не удалось однозначно определить участника «{target_u}» — запись НЕ сохранена, "
+                            "чтобы случайно не записать её на автора просьбы. Уточни @username или проверь через chat_members/chat_search."
+                        ),
+                        "candidates": cands_u,
+                    },
+                    ensure_ascii=False,
+                )
         if fam == "portrait" or kind in ("portrait_note", "portrait_trait", "portrait"):
             if int(sub_uid or 0) <= 0:
                 return json.dumps({"ok": False, "error": "Не удалось определить target_user для portrait_note"}, ensure_ascii=False)
@@ -614,7 +679,32 @@ async def handle_memory_tool(
             )
             if res_p.get("ok") and res_p.get("id"):
                 record_call_effect("written_refs", [f"P-{res_p['id']}"])
+                if raw_media_refs:
+                    try:
+                        from ..memory_engine.visual_memory import link_memory_media
+                        linked_p = await link_memory_media(
+                            c.memory_engine,
+                            item_version_id=int(res_p["id"]),
+                            scope_chat_id=int(c.chat_id),
+                            refs=raw_media_refs,
+                            default_chat_id=int(c.chat_id),
+                        )
+                        if linked_p:
+                            res_p["media_links"] = linked_p
+                    except Exception:
+                        pass
             return json.dumps(res_p, ensure_ascii=False)
+        eff_prov = (
+            "admin_policy"
+            if (c.is_owner and sub_uid != c.sender_id)
+            else ("self_asserted" if (c.is_owner or sub_uid == c.sender_id) else "peer_report")
+        )
+        default_share = (
+            "local"
+            if (force_local_by_media or kind == "open_loop" or sub_uid > 0 or fam in ("portrait", "experience") or bool(target_u))
+            else "federated"
+        )
+        eff_share = "local" if force_local_by_media else str(args.get("share_scope") or default_share).strip().lower()
         res_r = await c.memory_engine.upsert_memory_item(
             chat_id=target_cid,
             family=fam,
@@ -625,13 +715,27 @@ async def handle_memory_tool(
             statement=stmt,
             title=str(args.get("title") or "").strip(),
             associative_cues=cues,
-            provenance="self_asserted" if (c.is_owner or sub_uid == c.sender_id) else "peer_report",
+            provenance=eff_prov,
             authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else (AuthorityTier.EXPLICIT_SELF_CONFIRMATION if sub_uid == c.sender_id else AuthorityTier.PEER_ASSERTION)),
             source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
-            share_scope=str(args.get("share_scope") or ("local" if kind == "open_loop" else "federated")).strip().lower(),
+            share_scope=eff_share,
         )
         if res_r.get("ok") and res_r.get("id"):
             record_call_effect("written_refs", [f"M-{res_r['id']}"])
+            if raw_media_refs:
+                try:
+                    from ..memory_engine.visual_memory import link_memory_media
+                    linked_m = await link_memory_media(
+                        c.memory_engine,
+                        item_version_id=int(res_r["id"]),
+                        scope_chat_id=target_cid,
+                        refs=raw_media_refs,
+                        default_chat_id=int(c.chat_id),
+                    )
+                    if linked_m:
+                        res_r["media_links"] = linked_m
+                except Exception:
+                    pass
             try:
                 from ..search_notebook import mark_finding_promoted
                 f_explicit = 0
@@ -673,6 +777,21 @@ async def handle_memory_tool(
             )
             if res_ec.get("ok"):
                 record_call_effect("written_refs", [str(res_ec.get("ref") or ref_s)])
+                if isinstance(args.get("refs"), list):
+                    try:
+                        from ..memory_engine.visual_memory import link_memory_media
+                        eid_num = int(re.sub(r"[^0-9]", "", str(res_ec.get("ref") or ref_s)) or 0)
+                        if eid_num > 0:
+                            res_ec["media_links"] = await link_memory_media(
+                                c.memory_engine,
+                                item_version_id=eid_num,
+                                scope_chat_id=int(c.chat_id),
+                                refs=[str(x) for x in args["refs"]],
+                                default_chat_id=int(c.chat_id),
+                                replace_existing=True,
+                            )
+                    except Exception:
+                        pass
             return json.dumps(res_ec, ensure_ascii=False)
         # Constitution Art. 9: allow editing/deleting Slavik's self_note_* lore entries directly via memory_change
         if ref_s.lower().startswith("self_"):
@@ -732,8 +851,22 @@ async def handle_memory_tool(
                 merge_ids=merge_ids or None,
             )
             if res_c.get("ok"):
-                wrefs = [f"M-{res_c.get('new_id') or res_c.get('id') or iid}"]
+                new_item_id = int(res_c.get("new_id") or res_c.get("id") or iid)
+                wrefs = [f"M-{new_item_id}"]
                 record_call_effect("written_refs", wrefs)
+                if isinstance(args.get("refs"), list) and new_item_id > 0:
+                    try:
+                        from ..memory_engine.visual_memory import link_memory_media
+                        res_c["media_links"] = await link_memory_media(
+                            c.memory_engine,
+                            item_version_id=new_item_id,
+                            scope_chat_id=int(c.chat_id),
+                            refs=[str(x) for x in args["refs"]],
+                            default_chat_id=int(c.chat_id),
+                            replace_existing=True,
+                        )
+                    except Exception:
+                        pass
             return json.dumps(res_c, ensure_ascii=False)
         except PermissionError as pe:
             return json.dumps({"ok": False, "error": "forbidden", "detail": str(pe)}, ensure_ascii=False)

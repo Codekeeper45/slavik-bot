@@ -27,9 +27,8 @@ _SYS_COMPRESS_HISTORY = (
     "   - hall=\"events\": яркие стычки, споры (кто кого уделал), смешные истории/байки/фейлы чата, пари, неожиданные признания, итоги игр — сохраняй ЖИВУЮ ФАКТУРУ и соль истории (кто что ляпнул и чем кончилось), а не сухое «участники обсудили X»;\n"
     "   - hall=\"facts\": устойчивые факты о чате, проектах, фандомах;\n"
     "   - hall=\"preferences\": явные правила/вкусы чата.\n"
-    "   - hall=\"self\": что ты сам (строки «Славик (ты)», и только они) сказал О СЕБЕ: новое мнение, вкус, позицию в споре, "
-    "эпизод из своей жизни. Добавь \"topic\" (2–4 слова, тема для склейки; если тема уже есть в списке О СЕБЕ, возьми её дословно). "
-    "Если это противоречит прежней записи на ту же тему, всё равно запиши: это смена мнения.\n"
+    "   - hall=\"self\": яркое новое мнение, вкус или принципиальная позиция, которую ты сам (строки «Славик (ты)») чётко сформулировал "
+    "(НЕ бытовые реплики про время/статус/модель и НЕ перезапись канона — только кандидат на рассмотрение Славиком). Добавь короткий \"topic\" (2–4 слова).\n"
     "ВАЖНО (антидубль ситуаций): если событие/спор — это ПРОДОЛЖЕНИЕ уже активной ситуации из списка ниже, "
     "укажи её числовой \"update_situation_id\" (обнови её вместо создания дубликата!) или пропусти, если ничего существенно нового не произошло.\n"
     "НЕ выдумывай фактов и не добавляй бытовой мусор (если ярких мемов/обещаний нет — верни \"palace\": []).\n"
@@ -410,7 +409,7 @@ def format_history_lines(
     for m in reversed(messages):
         dt = datetime.fromtimestamp(m["ts"], TZ_LOCAL).strftime("%d.%m %H:%M")
         if m["is_bot"]:
-            who = "Славик (ты)"
+            who = "Система (уведомление лимита, не Славик)" if str(m.get("media_type") or "") == "system_quota_notice" else "Славик (ты)"
         else:
             sid_m = int(m.get("sender_id") or 0)
             raw_sn = str(m.get("sender_name") or "").strip()
@@ -804,13 +803,8 @@ class MemoryManager:
                     active_sits_txt = "\n".join(f"- id={r['id']}: {str(r['title'] or '')[:70]} — {str(r['statement'] or '')[:100]}" for r in s_rows)
             except Exception:
                 pass
+        # v13: NEVER feed canon self_* titles into compressor (prevented E-8/9/10 worldview overwrites by trivial remarks!)
         self_topics_txt = ""
-        try:
-            self_rows = [r for r in await self.db.list_lore() if str(r.get("slug") or "").startswith("self_")]
-            if self_rows and any(m.get("is_bot") for m in to_fold):
-                self_topics_txt = ", ".join(str(r.get("title") or "") for r in self_rows[:40])
-        except Exception:
-            self_topics_txt = ""
         user_payload = (
             (f"О СЕБЕ (темы, которые у тебя уже есть): {self_topics_txt}\n\n" if self_topics_txt else "")
             + (f"УЖЕ АКТИВНЫЕ СИТУАЦИИ ЧАТА (НЕ плоди дубли, обновляй через update_situation_id!):\n{active_sits_txt}\n\n" if active_sits_txt else "")
@@ -851,9 +845,32 @@ class MemoryManager:
                         src_prov = _compress_item_provenance(it.get("src") or [], fold_by_id, last_id)
                         hall = str(it["hall"])
                         if hall == "self":
-                            note = await self._save_self_note(chat_id, it, fold_by_id)
-                            if note:
-                                added_items.append({"id": note, "hall": hall, "quote": it["quote"]})
+                            # v13: Compressor NEVER publishes or overwrites Slavik's worldview (`self_note_*` retired);
+                            # store verified bot self-observations strictly as non-authoritative `shadow` candidates.
+                            srcs_self = [fold_by_id[int(i)] for i in (it.get("src") or []) if int(i) in fold_by_id]
+                            if srcs_self and all(bool(m.get("is_bot")) and str(m.get("media_type") or "") != "system_quota_notice" for m in srcs_self):
+                                try:
+                                    up_sc = await self.memory_engine.upsert_memory_item(
+                                        chat_id=chat_id,
+                                        family="experience",
+                                        kind="self_candidate",
+                                        statement=it["quote"][:280],
+                                        title=str(it.get("topic") or "")[:60],
+                                        associative_cues=[x.strip() for x in str(it.get("keywords") or "").split() if len(x.strip()) >= 2][:6],
+                                        provenance="inferred",
+                                        authority_tier=int(AuthorityTier.INFERRED_OR_JOKE),
+                                        status="shadow",
+                                        salience=min(6, int(it.get("salience") or 5)),
+                                        authored_at=src_prov["authored_at"] or max_fold_ts,
+                                        source_msg_id=src_prov["source_msg_id"],
+                                        speaker_user_id=0,
+                                        snippet=src_prov["snippet"],
+                                        share_scope="local",
+                                    )
+                                    if up_sc.get("ok") and not up_sc.get("deduped"):
+                                        added_items.append({"id": up_sc.get("id"), "hall": "self_candidate", "quote": it["quote"]})
+                                except Exception:
+                                    pass
                             continue
                         sal = int(it["salience"])
                         if hall == "memes":
@@ -892,10 +909,16 @@ class MemoryManager:
                                         updated_sit_ids.append(new_sid)
                                     added_items.append({"id": new_sid, "hall": hall, "quote": it["quote"]})
                                 continue
+                            _auto_sub_uid = (
+                                int(src_prov["speaker_user_id"] or (src_prov["people"][0] if src_prov["people"] else 0))
+                                if kind == "open_loop"
+                                else 0
+                            )
                             up = await self.memory_engine.upsert_memory_item(
                                 chat_id=chat_id,
                                 family=fam,
                                 kind=kind,
+                                subject_user_id=_auto_sub_uid,
                                 statement=it["quote"],
                                 associative_cues=cues,
                                 provenance="inferred",
@@ -923,6 +946,8 @@ class MemoryManager:
                                     ))[:2]
                                     for ruid in rel_uids:
                                         try:
+                                            # v13: Compressor observations stay `author='extractor', status='candidate'`
+                                            # so chat gossip without Slavik's action never masquerades as a personal relationship!
                                             await self.memory_engine.add_relationship_event(
                                                 chat_id=chat_id,
                                                 user_id=int(ruid),
@@ -931,6 +956,8 @@ class MemoryManager:
                                                 msg_id=int(src_prov["source_msg_id"] or 0),
                                                 salience=sal,
                                                 created_at=src_prov["authored_at"] or max_fold_ts,
+                                                author="extractor",
+                                                status="candidate",
                                             )
                                         except Exception:
                                             pass

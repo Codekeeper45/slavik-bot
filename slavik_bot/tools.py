@@ -1132,7 +1132,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if act == "update_chat":
             allowed_chat = {
                 "enabled", "allow_spontaneous", "spontaneous_chance", "human_typos", "allow_deletion_react",
-                "allow_proactive", "dream_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
+                "allow_proactive", "dream_enabled", "afterthought_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
                 "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override", "voice_override",
@@ -1442,6 +1442,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 caption=str(caption or ""),
             )
 
+        fav_st_ids: set[int] = set()
+        _me_st = getattr(c, "memory_engine", None)
+        if _me_st is not None:
+            try:
+                from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
+                fav_st_ids = await list_favorite_sticker_doc_ids(_me_st, int(c.chat_id))
+            except Exception:
+                fav_st_ids = set()
         match: Optional[dict[str, Any]] = None
         top_score = 0.0
         if int(doc_id or 0) > 0:
@@ -1451,6 +1459,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if not match and not live_search and (query.strip() or emoji.strip() or pack.strip()) and hasattr(c.db, "search_stickers"):
             cands, top_score = await search_stickers_hybrid(
                 c.db, c.vec_mem, query=query, emoji=emoji, pack=pack, chat_id=int(c.chat_id), limit=6,
+                favorite_doc_ids=fav_st_ids,
             )
             if cands:
                 match = cands[0]
@@ -1580,6 +1589,18 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                         pass
                 if ldid:
                     record_sent_doc(int(c.chat_id), ldid, msg_id=int(sent_sid_l or 0), kind="sticker")
+                    if sent_sid_l:
+                        try:
+                            from .memory_engine.visual_memory import record_sent_media
+                            await record_sent_media(
+                                getattr(c, "memory_engine", None) or getattr(c, "db", None),
+                                chat_id=int(c.chat_id),
+                                msg_id=int(sent_sid_l),
+                                media_source="sticker",
+                                media_key=f"doc:{ldid}",
+                            )
+                        except Exception:
+                            pass
                 if sent_sid_l:
                     await self._record_bot_media(sent_sid_l, "sticker", f"Стикер {lalt} (Telegram live): {ldesc[:120]}")
                 c.sent_media_in_turn = True
@@ -1613,6 +1634,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     continue
                 cands_fb, _fb_sc = await search_stickers_hybrid(
                     c.db, c.vec_mem, query=_q_fb, emoji=_em_fb, pack=pack, chat_id=int(c.chat_id), limit=6,
+                    favorite_doc_ids=fav_st_ids,
                 )
                 if cands_fb:
                     match = cands_fb[0]
@@ -1644,6 +1666,18 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
         await c.db.bump_sticker_use(eff_doc_id)
         record_sent_doc(int(c.chat_id), eff_doc_id, msg_id=int(sent_sid or 0), kind="sticker")
+        if sent_sid:
+            try:
+                from .memory_engine.visual_memory import record_sent_media
+                await record_sent_media(
+                    getattr(c, "memory_engine", None) or getattr(c, "db", None),
+                    chat_id=int(c.chat_id),
+                    msg_id=int(sent_sid),
+                    media_source="sticker",
+                    media_key=f"doc:{eff_doc_id}",
+                )
+            except Exception:
+                pass
         if sent_sid:
             await self._record_bot_media(
                 sent_sid,

@@ -208,7 +208,11 @@ def assemble_chat_messages(
         txt = (m.get("text") or "").strip()
         if is_pure_win and len(txt) > 1200:
             txt = txt[:1190] + "…"
-        mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
+        raw_mtype = str(m.get("media_type") or "").strip()
+        if raw_mtype == "system_quota_notice":
+            # Constitution Art. 4: system quota alert sent by Python code, NOT Slavik's own authored speech!
+            return f"[системное уведомление о лимите (отправлено автоматически кодом, НЕ твоя реплика): {txt[:220]}]"
+        mtype = _MEDIA_LABELS.get(raw_mtype, raw_mtype)
         raw_md = re.sub(r"[\r\n]+", " ", str(m.get("media_desc") or "")).strip()
         # Constant per-message cap preserves 100% KV-cache prefix stability even when newer arts arrive
         md_cap = 650 if raw_md.startswith("Сгенерированный ") else 320
@@ -263,15 +267,22 @@ def assemble_chat_messages(
         f_id = int(window_meta.get("first_msg_id") or 0)
         l_id = int(window_meta.get("last_msg_id") or 0)
         earlier = int(window_meta.get("earlier_count") or 0)
+        # Always surface exact visible time span so Slavik never mistakes a 35-msg tail for a full 30-min period (#3405)!
+        vis_ts = [float(m.get("ts") or 0.0) for m in (recent_msgs or ()) if float(m.get("ts") or 0.0) > 0]
+        span_note = ""
+        if vis_ts:
+            t_lo = datetime.fromtimestamp(min(vis_ts), TZ_LOCAL).strftime("%d.%m %H:%M")
+            t_hi = datetime.fromtimestamp(max(vis_ts), TZ_LOCAL).strftime("%d.%m %H:%M")
+            span_note = f", период {t_lo}–{t_hi} UTC+5"
         if earlier > 0:
             volatile_parts.append(
-                f"[Окно диалога: последние {w_cnt} сообщ. (#{f_id}..#{l_id}); "
-                f"раньше в архиве чата ещё {earlier} сообщ. — если нужен контекст глубже или точнее, "
-                "вызови chat_read_history / chat_search / hybrid_search / recall]"
+                f"[Окно диалога: видно последние {w_cnt} сообщ. (#{f_id}..#{l_id}){span_note}; "
+                f"раньше в архиве чата ещё {earlier} сообщ. — если просят сводку/подсчёт за период шире видимого окна, "
+                "дочитай через chat_read_history(date_from=...) / chat_search / chat_analytics]"
             )
         else:
             volatile_parts.append(
-                f"[Окно диалога: все {w_cnt} сообщ. чата (#{f_id}..#{l_id}) уже перед тобой]"
+                f"[Окно диалога: все {w_cnt} сообщ. чата (#{f_id}..#{l_id}){span_note} уже перед тобой]"
             )
     if dyn_ctx and dyn_ctx.strip():
         volatile_parts.append(dyn_ctx.strip())
@@ -296,12 +307,9 @@ def assemble_chat_messages(
     if trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
             f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
-            "Не будь скучным комментатором последних двух строк, не поддакивай и не пиши книжных афоризмов. "
-            "Принеси живую инициативу: неожиданное воспоминание из чата/памяти, смешную байку или анекдот (включая острый/чёрный юмор к месту), "
-            "меткий стикер (`send_sticker`), локальный мем (`media_vault`), опрос, быстрый фактчекинг или спонтанный визуальный/кодовый ход; если добавить реально нечего — `[SILENT]`."
+            "Не поддакивай и не пересказывай чужую фразу; вноси свой живой угол, острый подкол, факт или стикер/мем, а если добавить реально нечего — `[SILENT]`."
             + (
-                " Это вклинивание по решению Decision-1: если утверждаешь спорный факт — проверь первоисточник, "
-                "и не отвечай за другого человека на вопрос, заданный лично ему."
+                " (Decision-1: спорный факт проверь по первоисточнику и не отвечай за другого человека на вопрос лично к нему.)"
                 if trigger_kind == "context_ai"
                 else ""
             )
@@ -315,9 +323,7 @@ def assemble_chat_messages(
     else:
         volatile_parts.append(
             f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "
-            "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату). "
-            "На прикладную задачу отвечай чётко без лишних лекций; в живой беседе не ограничивайся сухим комментарием — "
-            "можешь вспомнить прошлый эпизод, выдать байку/анекдот/чёрную шутку, кинуть стикер или мем, запустить код/арт по делу или повернуть разговор в свою сторону (без афоризмов и анкетных допросов)."
+            "Отвечай в своём живом голосе тому, кому уместно по ситуации (учитывая историю отношений именно с этим человеком, не демонстративно)."
         )
     if style_coach_block and style_coach_block.strip():
         volatile_parts.append(style_coach_block.strip())

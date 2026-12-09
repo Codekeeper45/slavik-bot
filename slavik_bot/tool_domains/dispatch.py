@@ -1433,24 +1433,54 @@ class ToolDispatchMixin:
                     include_bots=bool(args.get("include_bots", False)),
                     thread_id=int(c.thread_id or 0),
                 )
-                res_an["coverage"] = cov_a
+                cov_out = dict(cov_a or {}) if isinstance(cov_a, dict) else {"raw": cov_a}
+                cov_out["requested_period"] = per_a
+                cov_out["local_cache_cap"] = 25000
+                if per_a == "all" and not df_a and not dt_a:
+                    cov_out["complete_history"] = bool(
+                        int(res_an.get("total_messages") or 0) < 24500 and not cov_out.get("truncated")
+                    )
+                    cov_out["note"] = (
+                        "period='all' считает по локальному кэшу БД (до 25 000 сообщ. на чат без автодозагрузки до #1); "
+                        "называй в ответе фактический срез (даты и число сообщений), не заявляй «за всю историю» без покрытия."
+                    )
+                res_an["coverage"] = cov_out
                 for sq_item in (res_an.get("sample_quotes") or []):
                     if int(sq_item.get("msg_id") or 0) > 0:
                         c.verified_msg_ids.add(int(sq_item["msg_id"]))
                 return wrap_untrusted("локальная SQLite-аналитика чата", json.dumps(res_an, ensure_ascii=False))
 
             if name == "chat_ant_search":
+                ant_q = str(args.get("query") or "").strip()
+                ant_out = await self._do_chat_ant_search(
+                    ant_q,
+                    int(args.get("limit") or 600),
+                    period=str(args.get("period") or "recent").strip(),
+                    date_from=str(args.get("date_from") or ""),
+                    date_to=str(args.get("date_to") or ""),
+                    sender=str(args.get("sender") or ""),
+                    topic_ids=args.get("topic_ids"),
+                )
+                try:
+                    from ..search_notebook import record_search_finding
+                    ant_mids = [int(x) for x in dict.fromkeys(re.findall(r"#(\d{2,10})\b", str(ant_out or "")))][:12]
+                    if ant_out and ant_mids:
+                        ant_dig = re.sub(r"\s+", " ", str(ant_out)).strip()[:340]
+                        await record_search_finding(
+                            c.db,
+                            chat_id=c.chat_id,
+                            thread_id=int(c.thread_id or 0),
+                            tool_name="chat_ant_search",
+                            query_summary=(ant_q or str(args.get("sender") or "смысловой поиск"))[:120],
+                            compact_digest=ant_dig,
+                            full_payload=str(ant_out)[:12000],
+                            msg_ids=ant_mids,
+                        )
+                except Exception:
+                    pass
                 return wrap_untrusted(
                     "смысловой поиск по чату (Gemini Decision 1 Scout + вся история)",
-                    await self._do_chat_ant_search(
-                        str(args.get("query") or ""),
-                        int(args.get("limit") or 600),
-                        period=str(args.get("period") or "recent").strip(),
-                        date_from=str(args.get("date_from") or ""),
-                        date_to=str(args.get("date_to") or ""),
-                        sender=str(args.get("sender") or ""),
-                        topic_ids=args.get("topic_ids"),
-                    ),
+                    ant_out,
                 )
 
             # 6. REMINDERS & UNIFIED MEMORY

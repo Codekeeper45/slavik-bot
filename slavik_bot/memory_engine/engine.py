@@ -456,9 +456,17 @@ class MemoryEngine:
                 ("unresolved_note", "TEXT NOT NULL DEFAULT ''"),
                 ("reaction_msg_id", "INTEGER NOT NULL DEFAULT 0"),
                 ("evidence_kind", "TEXT NOT NULL DEFAULT 'observation'"),
+                ("turn_id", "TEXT NOT NULL DEFAULT ''"),
+                ("bot_msg_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("refs_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("author", "TEXT NOT NULL DEFAULT 'legacy'"),
+                ("status", "TEXT NOT NULL DEFAULT 'accepted'"),
             ):
                 if _col not in re_cols:
                     await self.conn.execute(f"ALTER TABLE relationship_events ADD COLUMN {_col} {_ddl}")
+            await self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user_status ON relationship_events(chat_id, user_id, status, created_at DESC)"
+            )
             await self.conn.commit()
             self._schema_ready = True
 
@@ -693,6 +701,7 @@ class MemoryEngine:
         expected_version: Optional[int] = None,
         origin_chat_id: Optional[int] = None,
         share_scope: str = "federated",
+        status: Optional[str] = None,
     ) -> dict[str, Any]:
         """Single-authority write with Eq. 4 authority/slot protection & atomic supersession."""
         await self.ensure_schema()
@@ -897,7 +906,11 @@ class MemoryEngine:
                                 "superseded_id": None,
                                 "deduped": True,
                             }
-                status_new = "active"
+                status_new = (
+                    str(status).strip().lower()
+                    if str(status or "").strip().lower() in ("active", "shadow", "cooling")
+                    else "active"
+                )
                 series_id = f"{family}:{cid}:{uuid.uuid4().hex[:10]}"
                 ver_num = 1
 
@@ -1299,7 +1312,8 @@ class MemoryEngine:
                       COALESCE(pd.trust, 0) AS trust,
                       COALESCE(pd.friction, 0) AS friction,
                       COALESCE(pd.debate_style, '') AS debate_style,
-                      COALESCE(pd.dynamic_note, '') AS dynamic_note
+                      COALESCE(pd.dynamic_note, '') AS dynamic_note,
+                      COALESCE(pd.stage, '') AS stage
                FROM memory_items m
                LEFT JOIN portrait_details pd ON pd.item_version_id = m.id
                WHERE m.scope_chat_id = ? AND m.subject_user_id = ?
@@ -2796,62 +2810,133 @@ class MemoryEngine:
                 portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
                 portraits_by_uid[uid_f]["fact_versions"] = [int(x.get("version_num") or 1) for x in top_f]
 
-        portraits_out = sorted(
-            portraits_by_uid.values(),
-            key=lambda x: (0 if x["user_id"] == int(sender_id) else 1, 1 if x.get("is_federated") else 0, -x["id"]),
-        )[:6]
-
-        # Phase 2: Batch-load recent relationship episodes & compute relationship stage with hysteresis
+        # v13 Pair-First: Batch-load accepted relationship episodes for ALL mentioned/speaking people
+        # (even if no formal `portrait` row exists yet, e.g. fresh «Послевкусие» episode with Алексей!).
         rel_events_by_uid: dict[int, list[dict[str, Any]]] = {}
         rel_counts_by_uid: dict[int, int] = {}
-        if portraits_out:
-            p_uids = [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
-            if p_uids:
-                ph_re = ",".join("?" for _ in p_uids)
+        visual_by_uid: dict[int, list[dict[str, Any]]] = {}
+        target_p_uids = sorted({int(u) for u in mentioned_uids if int(u or 0) > 0} | {int(u) for u in portraits_by_uid if int(u or 0) > 0})
+        if target_p_uids:
+            ph_re = ",".join("?" for _ in target_p_uids)
+            try:
+                c_re = await self.ro_conn.execute(
+                    f"""SELECT user_id, kind, summary, msg_id, salience, created_at,
+                               slavik_action, human_reaction, unresolved_note, reaction_msg_id,
+                               evidence_kind, refs_json, author, status
+                        FROM relationship_events
+                        WHERE chat_id = ? AND user_id IN ({ph_re}) AND status = 'accepted'
+                        ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 60""",
+                    (cid, *target_p_uids),
+                )
+                for rer in await c_re.fetchall():
+                    u_re = int(rer["user_id"])
+                    d_re = dict(rer)
+                    rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
+                    bucket = rel_events_by_uid.setdefault(u_re, [])
+                    # Once a user has v13 authored episodes, keep frozen legacy archive out of hot prompt card
+                    if d_re.get("author") == "legacy" and any(x.get("author") != "legacy" for x in bucket):
+                        continue
+                    if len(bucket) < 4:
+                        bucket.append(d_re)
+            except Exception:
+                pass
+            # Also attach compact personal visual memories linked to these speakers (chat-local only!)
+            try:
+                from .visual_memory import list_personal_visual_memories
+                vis_hits = await list_personal_visual_memories(self, cid, query=query, user_id=int(sender_id or 0), limit=6)
+                for vh in vis_hits:
+                    vuid = int(vh.get("subject_user_id") or 0)
+                    if vuid in target_p_uids:
+                        visual_by_uid.setdefault(vuid, []).append(vh)
+            except Exception:
+                pass
+            # Synthesize lightweight pair cards for speakers with accepted episodes/visual memories but no portrait yet
+            ep_only_uids = [u for u in target_p_uids if u not in portraits_by_uid and (rel_events_by_uid.get(u) or visual_by_uid.get(u))]
+            if ep_only_uids:
+                name_by_u: dict[int, str] = {}
+                ph_eu = ",".join("?" for _ in ep_only_uids)
                 try:
-                    c_re = await self.ro_conn.execute(
-                        f"""SELECT user_id, kind, summary, msg_id, salience, created_at
-                            FROM relationship_events
-                            WHERE chat_id = ? AND user_id IN ({ph_re})
-                            ORDER BY created_at DESC LIMIT 36""",
-                        (cid, *p_uids),
+                    c_nm = await self.ro_conn.execute(
+                        f"SELECT user_id, display FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND user_id IN ({ph_eu})",
+                        (*allowed_scopes, *ep_only_uids),
                     )
-                    for rer in await c_re.fetchall():
-                        u_re = int(rer["user_id"])
-                        rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
-                        bucket = rel_events_by_uid.setdefault(u_re, [])
-                        if len(bucket) < 3:
-                            bucket.append(dict(rer))
+                    for rnm in await c_nm.fetchall():
+                        uk = int(rnm["user_id"])
+                        if uk not in name_by_u and rnm["display"]:
+                            name_by_u[uk] = str(rnm["display"])
                 except Exception:
                     pass
-            for p in portraits_out:
-                uid_p = int(p["user_id"])
-                is_own_p = bool(owner_id and uid_p == int(owner_id))
-                st_code, st_lbl = compute_relationship_stage(
-                    p.get("respect", 0),
-                    p.get("trust", 0),
-                    p.get("friction", 0),
-                    rel_counts_by_uid.get(uid_p, 0),
-                    prev_stage=str(p.get("stage") or ""),
-                    is_owner=is_own_p,
-                )
-                p["stage"] = st_code
-                p["stage_label"] = st_lbl
-                p["episodes"] = rel_events_by_uid.get(uid_p, [])
+                still_nameless = [u for u in ep_only_uids if u not in name_by_u]
+                if still_nameless:
+                    try:
+                        ph_sn = ",".join("?" for _ in still_nameless)
+                        c_ms = await self.ro_conn.execute(
+                            f"SELECT sender_id, sender_name FROM messages WHERE chat_id = ? AND sender_id IN ({ph_sn}) AND sender_name != '' ORDER BY id DESC LIMIT 30",
+                            (cid, *still_nameless),
+                        )
+                        for rms in await c_ms.fetchall():
+                            uk = int(rms["sender_id"])
+                            if uk not in name_by_u and rms["sender_name"]:
+                                name_by_u[uk] = str(rms["sender_name"])
+                    except Exception:
+                        pass
+                for u_ep in ep_only_uids:
+                    portraits_by_uid[u_ep] = {
+                        "id": 0,
+                        "user_id": u_ep,
+                        "statement": "",
+                        "display_name": name_by_u.get(u_ep, ""),
+                        "username": "",
+                        "respect": 0,
+                        "trust": 0,
+                        "friction": 0,
+                        "debate_style": "",
+                        "dynamic_note": "",
+                        "is_federated": False,
+                        "source_chat_title": "",
+                    }
 
-        # --- Channel 3: Open Loops / Promises (STRICTLY local to THIS chat — pre-indexed!) ---
+        portraits_out = sorted(
+            portraits_by_uid.values(),
+            key=lambda x: (0 if x["user_id"] == int(sender_id) else 1, 1 if x.get("is_federated") else 0, -int(x.get("id") or 0)),
+        )[:6]
+
+        for p in portraits_out:
+            uid_p = int(p["user_id"])
+            is_own_p = bool(owner_id and uid_p == int(owner_id))
+            st_code, st_lbl = compute_relationship_stage(
+                p.get("respect", 0),
+                p.get("trust", 0),
+                p.get("friction", 0),
+                rel_counts_by_uid.get(uid_p, 0),
+                prev_stage=str(p.get("stage") or ""),
+                is_owner=is_own_p,
+            )
+            p["stage"] = st_code
+            p["stage_label"] = st_lbl
+            p["episodes"] = rel_events_by_uid.get(uid_p, [])
+            p["visual_memories"] = visual_by_uid.get(uid_p, [])[:2]
+
+        # --- Channel 3: Open Loops / Promises (STRICTLY local to THIS chat — pair-scoped when user-bound!) ---
         open_loops_out: list[dict[str, Any]] = []
         for iid in local_open_loop_ids:
             row = eligible_map.get(iid)
-            if row:
-                open_loops_out.append({
-                    "id": iid,
-                    "version_num": int(row.get("version_num") or 1),
-                    "statement": row["statement"],
-                    "subject_user_id": int(row["subject_user_id"]),
-                    "authored_at": float(row["authored_at"]),
-                })
-        open_loops_out.sort(key=lambda x: -x["authored_at"])
+            if not row:
+                continue
+            l_uid = int(row["subject_user_id"] or 0)
+            # User-bound open_loop surfaces for that user, when they are mentioned, or when the query explicitly touches the topic
+            if l_uid > 0 and l_uid not in mentioned_uids:
+                l_toks = {t for t in _TOKEN_RE.findall(_norm_alias(str(row["statement"] or ""))) if len(t) >= 4}
+                if not (q_sig_toks and (q_sig_toks & l_toks)):
+                    continue
+            open_loops_out.append({
+                "id": iid,
+                "version_num": int(row.get("version_num") or 1),
+                "statement": row["statement"],
+                "subject_user_id": l_uid,
+                "authored_at": float(row["authored_at"]),
+            })
+        open_loops_out.sort(key=lambda x: (0 if (sender_id and x["subject_user_id"] == int(sender_id)) else 1, -x["authored_at"]))
         open_loops_out = open_loops_out[:4]
 
         # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' OR enable_graph, within deadline) ---
@@ -2939,21 +3024,44 @@ class MemoryEngine:
                 rel_part = f" [{rel}]" if rel else ""
                 p_ref_tag = f" [P-{p['id']} v{int(p.get('version_num') or 1)}]" if p.get("statement") else ""
                 segs: list[str] = []
-                if p.get("statement"):
-                    segs.append(f"В твоих глазах: {str(p['statement']).strip()[:(300 if is_primary else 160)]}")
+                _stmt_clean = str(p.get("statement") or "").strip()
+                _dn_clean = str(p.get("dynamic_note") or "").strip()
+                if _stmt_clean:
+                    segs.append(f"В твоих глазах: {_stmt_clean[:(300 if is_primary else 160)]}")
                 if p.get("debate_style") and is_primary:
                     segs.append(f"Манера: {str(p['debate_style']).strip()[:120]}")
-                if p.get("dynamic_note"):
-                    segs.append(f"Динамика: {str(p['dynamic_note']).strip()[:(120 if is_primary else 90)]}")
+                if _dn_clean and _dn_clean.lower() != _stmt_clean.lower():
+                    _p_upd = float(p.get("modified_at") or p.get("authored_at") or 0.0)
+                    _stale_lbl = " (давно, пересматриваемо)" if (_p_upd > 0 and (time.time() - _p_upd) > 14 * 86400.0) else ""
+                    segs.append(f"Моё впечатление{_stale_lbl}: {_dn_clean[:(160 if is_primary else 90)]}")
                 if p.get("episodes"):
-                    ep_cap = 2 if is_primary else 1
-                    ep_bits = [
-                        f"{str(ep.get('summary') or '')[:80]}" + (f" (#{int(ep['msg_id'])})" if int(ep.get("msg_id") or 0) > 0 else "")
-                        for ep in list(p["episodes"])[:ep_cap]
-                        if str(ep.get("summary") or "").strip()
-                    ]
+                    ep_cap = 3 if is_primary else 1
+                    ep_bits: list[str] = []
+                    for ep in list(p["episodes"])[:ep_cap]:
+                        s_ep = str(ep.get("summary") or "").strip()[:95]
+                        if not s_ep:
+                            continue
+                        ep_tag = "[архив] " if str(ep.get("author") or "") == "legacy" else ""
+                        mid_s = f" (#{int(ep['msg_id'])})" if int(ep.get("msg_id") or 0) > 0 else ""
+                        piece = f"{ep_tag}{s_ep}{mid_s}"
+                        if is_primary:
+                            if str(ep.get("slavik_action") or "").strip():
+                                piece += f" | ты: {str(ep['slavik_action']).strip()[:70]}"
+                            if str(ep.get("human_reaction") or "").strip():
+                                rmid_s = f" (#{int(ep['reaction_msg_id'])})" if int(ep.get("reaction_msg_id") or 0) > 0 else ""
+                                piece += f" | реакция: {str(ep['human_reaction']).strip()[:70]}{rmid_s}"
+                            if str(ep.get("unresolved_note") or "").strip():
+                                piece += f" | незакрыто: {str(ep['unresolved_note']).strip()[:75]}"
+                        ep_bits.append(piece)
                     if ep_bits:
                         segs.append("Общая история: " + "; ".join(ep_bits))
+                if is_primary and p.get("visual_memories"):
+                    vm_bits = []
+                    for vm in list(p["visual_memories"])[:2]:
+                        vkeys = ",".join(f"{ml['source']}:{ml['key'].split(':')[-1]}" for ml in (vm.get("media_links") or ())[:2])
+                        vm_bits.append(f"[M-{vm['id']}] {str(vm.get('statement') or '')[:80]}" + (f" ({vkeys})" if vkeys else ""))
+                    if vm_bits:
+                        segs.append("Визуальная память с ним: " + "; ".join(vm_bits))
                 if p.get("facts"):
                     f_ids = list(p.get("fact_ids") or [])
                     f_vers = list(p.get("fact_versions") or [])
@@ -2968,7 +3076,8 @@ class MemoryEngine:
                     segs.append("Факты: " + "; ".join(f_chunks))
                 if not segs:
                     continue
-                ln = f"• {nm} ({uname}){p_ref_tag}{fed_tag}{rel_part}: " + " | ".join(segs)
+                uname_bit = f" ({uname})" if (uname and uname != nm) else ""
+                ln = f"• {nm}{uname_bit}{p_ref_tag}{fed_tag}{rel_part}: " + " | ".join(segs)
                 if used_p + len(ln) > cap_p and p_lines:
                     break
                 p_lines.append(ln)
@@ -3201,6 +3310,16 @@ class MemoryEngine:
                         avail = "source_expired"
                 sources.append({**dict(er), "availability": avail})
             out["sources"] = sources
+            try:
+                from .visual_memory import get_media_links_for_items
+                ml_map = await get_media_links_for_items(self, [m_id], allowed_chat_ids=[0, cid])
+                if ml_map.get(m_id):
+                    out["media_links"] = [
+                        {"source": x["media_source"], "key": x["media_key"], "role": x["role_in_memory"]}
+                        for x in ml_map[m_id]
+                    ]
+            except Exception:
+                pass
         if v == "versions":
             fed_filter = (
                 "AND COALESCE(m.share_scope, 'federated') = 'federated' AND COALESCE(m.origin_chat_id, m.scope_chat_id) = m.scope_chat_id"

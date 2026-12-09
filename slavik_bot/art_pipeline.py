@@ -2224,6 +2224,14 @@ class ArtPipeline:
                         participants=all_pnames,
                         qa_verdict=job.qa_verdict or "off",
                     )
+                    from .memory_engine.visual_memory import record_sent_media
+                    await record_sent_media(
+                        self.db,
+                        chat_id=int(job.chat_id),
+                        msg_id=int(sent_id),
+                        media_source="art_gen",
+                        media_key=f"art:{int(job.chat_id)}:{int(sent_id)}",
+                    )
                 except Exception as ag_err:
                     log.debug("save_art_generation skipped: %s", ag_err)
                 if self.quotas is not None:
@@ -2847,6 +2855,14 @@ class ArtPipeline:
                             refs=sheet_ref_entries,
                             participants=participant_names,
                             qa_verdict="OK",
+                        )
+                        from .memory_engine.visual_memory import record_sent_media
+                        await record_sent_media(
+                            self.db,
+                            chat_id=int(job.chat_id),
+                            msg_id=int(sent_ids[0]),
+                            media_source="art_gen",
+                            media_key=f"art:{int(job.chat_id)}:{int(sent_ids[0])}",
                         )
                     except Exception:
                         pass

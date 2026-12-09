@@ -783,7 +783,7 @@ async def run_chat_dream(
         except Exception as e:
             log.debug("Dream cool_down skipped: %s", e)
 
-    # 6. Save verified self_notes with exact privacy/persona/federation scope gate
+    # 6. Save verified self_notes directly into unified `memory_items(family='self')` (v13: NO legacy `self_note_*` lore duplicates!)
     is_pub_slavik = _is_public_sfw_slavik_chat(cid, chat)
     if is_pub_slavik:
         try:
@@ -792,42 +792,17 @@ async def run_chat_dream(
                 is_pub_slavik = False
         except Exception:
             pass
-    note_scope = "global" if is_pub_slavik else f"chat_{cid}"
     if verified["self_notes"]:
-        existing_lore = await db.list_lore()
+        from .evolution import upsert_evolution_entry
         for sn in verified["self_notes"]:
             topic = str(sn.get("topic") or "").strip()[:60]
-            quote = str(sn.get("quote") or "").strip()[:350]
+            quote = str(sn.get("quote") or "").strip()[:280]
             tkey = re.sub(r"[^a-zа-я0-9]+", " ", topic.lower().replace("ё", "е")).strip()
             if len(tkey) < 2 or not quote:
                 continue
-            same = [
-                r for r in existing_lore
-                if str(r.get("slug") or "").startswith("self_note_")
-                and str(r.get("scope") or "global") == note_scope
-                and re.sub(r"[^a-zа-я0-9]+", " ", str(r.get("title") or "").lower().replace("ё", "е")).strip() == tkey
-            ]
-            if same:
-                slug = str(same[0]["slug"])
-                prev = same[0]
-            else:
-                hsrc = tkey if note_scope == "global" else f"{note_scope}:{tkey}"
-                slug = "self_note_" + hashlib.sha1(hsrc.encode()).hexdigest()[:10]
-                prev = next((r for r in existing_lore if r.get("slug") == slug), None)
             first_mid = int(sn["src"][0])
-            day_fmt = datetime.fromtimestamp(float(msg_by_id[first_mid].get("ts") or now), TZ_LOCAL).strftime("%d.%m.%Y")
-            src_ref = f"чат {cid}, #{first_mid}" if note_scope == "global" else f"#{first_mid}"
-            content = f"{quote} (сам сказал {day_fmt}, {src_ref})"
-            if prev and str(prev.get("content") or "").split(" (сам сказал")[0].strip() != quote:
-                content += " Раньше думал: " + str(prev.get("content") or "").split(" Раньше думал:")[0][:200]
-            prev_al = [a.strip().lower() for a in str((prev or {}).get("aliases") or "").split(",") if a.strip()]
-            kw_toks = [k for k in re.findall(r"[a-zа-яё0-9]+", str(sn.get("keywords") or "").lower()) if len(k) >= 3]
-            aliases = ", ".join(dict.fromkeys([topic.lower()] + prev_al + kw_toks))
-            await db.upsert_lore(slug, topic, aliases[:240], content[:700], "", note_scope)
-            # Mirror into unified `self_evolution` autobiography with exact privacy scope gate
             try:
-                from .evolution import upsert_evolution_entry
-                await upsert_evolution_entry(
+                res_sn = await upsert_evolution_entry(
                     db,
                     scope_chat_id=(0 if is_pub_slavik else cid),
                     topic=topic,
@@ -837,9 +812,11 @@ async def run_chat_dream(
                     origin="dream",
                     salience=6,
                 )
-            except Exception:
-                pass
-            applied["self_notes"] += 1
+                if res_sn.get("ok"):
+                    applied["self_notes"] += 1
+                    mutated_items = True
+            except Exception as e:
+                log.debug("Dream self_note evolution write skipped: %s", e)
 
     # 7. Save self_day -> feeds LivingEngine tomorrow (privacy-gated!)
     sd = verified.get("self_day") or {}

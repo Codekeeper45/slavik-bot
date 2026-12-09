@@ -626,6 +626,7 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
         trigger_text="У нас ПВО работает, окно трясёт",
         recent_msgs=[{"msg_id": 22100, "ts": 1796357249.0, "sender_name": "Алексей", "text": "Дроны летят", "media_type": "photo", "media_desc": "ночное небо"}],
         extra_context=rich_ctx,
+        mode="full",
     )
     assert out["ok"] is True
     assert captured["max_tokens"] == 700
@@ -824,7 +825,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     assert "Охаешечки / Датебаешечки" in dyn
     assert "МЕТАДАННЫЕ ТВОИХ СГЕНЕРИРОВАННЫХ АРТОВ" in dyn
     assert "ЖИВЫЕ РЕАКЦИИ В ЧАТЕ" in dyn and "Греческий Ноль" in dyn
-    assert "ПОДБОРКА СТИКЕРОВ СО ВСЕХ ПАКОВ ТВОЕГО АККАУНТА" in dyn
+    assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF АККАУНТА" in dyn
 
     # 5) Prompt assembler keeps long generated art metadata intact in bot turn
     assembled = assemble_chat_messages(

@@ -130,6 +130,10 @@ async def forget_user(
             await engine.conn.execute("UPDATE memory_evidence SET snippet = '' WHERE item_version_id = ?", (iid,))
             await engine.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (iid,))
             await engine.conn.execute("UPDATE memory_edges SET active = 0 WHERE src_version = ? OR dst_version = ?", (iid, iid))
+            try:
+                await engine.conn.execute("DELETE FROM memory_media_links WHERE item_version_id = ?", (iid,))
+            except Exception:
+                pass
 
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
@@ -204,12 +208,75 @@ async def forget_user(
                             f"DELETE FROM media_ocr_index WHERE chat_id = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
                             (mc_id, *chunk),
                         )
+                        msg_mkeys = [f"msg:{mc_id}:{x}" for x in chunk]
+                        try:
+                            await engine.conn.execute(
+                                f"DELETE FROM memory_media_links WHERE media_source = 'chat_msg' AND media_key IN ({ph_m})",
+                                msg_mkeys,
+                            )
+                        except Exception:
+                            pass
             if user_vault_ids:
                 for i in range(0, len(user_vault_ids), 400):
                     chunk = [str(x) for x in user_vault_ids[i : i + 400]]
                     ph_v = ",".join("?" for _ in chunk)
                     await engine.conn.execute(f"DELETE FROM media_ocr_fts WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
                     await engine.conn.execute(f"DELETE FROM media_ocr_index WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
+                    v_mkeys = [f"vault:{x}" for x in chunk]
+                    try:
+                        await engine.conn.execute(
+                            f"DELETE FROM memory_media_links WHERE media_source = 'vault' AND media_key IN ({ph_v})",
+                            v_mkeys,
+                        )
+                        await engine.conn.execute(
+                            f"DELETE FROM sent_media_log WHERE media_source = 'vault' AND media_key IN ({ph_v})",
+                            v_mkeys,
+                        )
+                    except Exception:
+                        pass
+            # Multi-participant generated arts: preserve the group art file, scrub only the erased user's attribution
+            if alias_terms:
+                try:
+                    cur_ag = await engine.conn.execute(
+                        "SELECT chat_id, msg_id, participants_json, ref_notes FROM art_generations"
+                        if all_chats
+                        else "SELECT chat_id, msg_id, participants_json, ref_notes FROM art_generations WHERE chat_id = ?",
+                        () if all_chats else (cid,),
+                    )
+                    for ag in await cur_ag.fetchall():
+                        ag_cid = int(ag["chat_id"])
+                        ag_mid = int(ag["msg_id"])
+                        raw_p = str(ag["participants_json"] or "[]")
+                        raw_rn = str(ag["ref_notes"] or "")
+                        changed_ag = False
+                        try:
+                            plist = json.loads(raw_p)
+                            if isinstance(plist, list):
+                                new_pl = [
+                                    p for p in plist
+                                    if not any(
+                                        re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(str(p or "")))
+                                        for at in alias_terms
+                                    )
+                                ]
+                                if len(new_pl) != len(plist):
+                                    raw_p = json.dumps(new_pl, ensure_ascii=False)
+                                    changed_ag = True
+                        except Exception:
+                            pass
+                        if raw_rn and any(
+                            re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(raw_rn))
+                            for at in alias_terms
+                        ):
+                            raw_rn = "[участник скрыт по запросу приватности]"
+                            changed_ag = True
+                        if changed_ag:
+                            await engine.conn.execute(
+                                "UPDATE art_generations SET participants_json = ?, ref_notes = ? WHERE chat_id = ? AND msg_id = ?",
+                                (raw_p, raw_rn, ag_cid, ag_mid),
+                            )
+                except Exception:
+                    pass
         except Exception as e_aux:
             log.debug("forget_user auxiliary cleanup note: %s", e_aux)
 
@@ -312,6 +379,7 @@ async def purge_legacy_and_reset_chatter_memory(engine: Any, *, wipe_memory_item
                 "entity_aliases", "situation_details", "portrait_details", "memory_edges",
                 "memory_snapshots", "memory_verified_uses", "memory_null_calibrations",
                 "relationship_events", "dream_logs", "chat_people_directory", "search_findings", "self_evolution",
+                "memory_media_links", "sent_media_log",
             ):
                 await engine.conn.execute(f"DELETE FROM {t_clear}")
             await engine.conn.execute("DELETE FROM memory_fts_v3")

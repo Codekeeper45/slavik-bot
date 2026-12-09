@@ -565,15 +565,35 @@ class AssociationEngine:
                         cutoffs_by_uid[int(cr["user_id"])] = float(cr["mc"] or 0.0)
                 except Exception:
                     pass
+                # v13 Pair-First episode scan: load current speaker's accepted episodes FIRST so quiet older
+                # shared stories with this person are NEVER drowned out by loud chat-wide activity!
+                ep_rows: list[dict[str, Any]] = []
+                seen_ep_ids: set[int] = set()
+                if int(sender_id or 0) > 0:
+                    cur_ep_sp = await memory_engine.ro_conn.execute(
+                        """SELECT id, user_id, kind, summary, msg_id, salience, created_at,
+                                  slavik_action, human_reaction, unresolved_note, author
+                           FROM relationship_events
+                           WHERE chat_id = ? AND user_id = ? AND status = 'accepted'
+                           ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 15""",
+                        (cid, int(sender_id)),
+                    )
+                    for r_sp in await cur_ep_sp.fetchall():
+                        ep_rows.append(dict(r_sp))
+                        seen_ep_ids.add(int(r_sp["id"]))
                 cur_ep = await memory_engine.ro_conn.execute(
-                    """SELECT id, user_id, kind, summary, msg_id, salience, created_at
+                    """SELECT id, user_id, kind, summary, msg_id, salience, created_at,
+                              slavik_action, human_reaction, unresolved_note, author
                        FROM relationship_events
-                       WHERE chat_id = ?
-                       ORDER BY salience DESC, created_at DESC LIMIT 45""",
+                       WHERE chat_id = ? AND status = 'accepted'
+                       ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, salience DESC, created_at DESC LIMIT 30""",
                     (cid,),
                 )
+                for r_ch in await cur_ep.fetchall():
+                    if int(r_ch["id"]) not in seen_ep_ids:
+                        ep_rows.append(dict(r_ch))
                 speaker_best_ep: Optional[tuple[float, str, str]] = None
-                for ep in await cur_ep.fetchall():
+                for ep in ep_rows:
                     ep_id = int(ep["id"])
                     k = f"rel:{ep_id}"
                     if k in cooldowns:

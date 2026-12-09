@@ -1084,7 +1084,6 @@ async def mark_finding_promoted(
                 (int(finding_id), cid),
             )
         elif msg_id > 0:
-            needle = f"{int(msg_id)}"
             cur = await db.conn.execute(
                 "SELECT id, msg_ids_json FROM search_findings WHERE chat_id = ? AND promoted = 0 ORDER BY id DESC LIMIT 12",
                 (cid,),
@@ -1092,7 +1091,8 @@ async def mark_finding_promoted(
             for r in await cur.fetchall():
                 try:
                     mids = json.loads(r["msg_ids_json"] or "[]")
-                    if int(msg_id) in mids or needle in str(r["msg_ids_json"] or ""):
+                    mid_ints = {int(x) for x in (mids if isinstance(mids, list) else ()) if str(x).isdigit()}
+                    if int(msg_id) in mid_ints:
                         await db.conn.execute("UPDATE search_findings SET promoted = 1 WHERE id = ?", (int(r["id"]),))
                 except Exception:
                     pass

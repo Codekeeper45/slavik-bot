@@ -671,7 +671,15 @@ class LLMClient:
             candidates.append("gpt-6-luna-decision")
         last_err: Optional[Exception] = None
         q_keys = list(questions.keys())[:24]
-        for cand in candidates:
+        total_budget = max(2.5, float(timeout))
+        deadline_mono = t0_dec + total_budget + 1.0
+        n_429 = 0
+        for idx_c, cand in enumerate(candidates):
+            rem_s = deadline_mono - time.monotonic()
+            if rem_s <= 0.4:
+                last_err = asyncio.TimeoutError(f"SystemOne total timeout >{total_budget:.1f}s")
+                break
+            per_try_s = min(rem_s, max(2.5, total_budget * (0.65 if idx_c == 0 and len(candidates) > 1 else 1.0)))
             hdrs = self._opencode_headers(session_key)
             payload = {
                 "model": cand,
@@ -679,11 +687,14 @@ class LLMClient:
                 "questions": questions,
             }
             try:
-                r = await self._http.post(
-                    f"{SYSTEMONE_BASE_URL}/systemone",
-                    headers=hdrs,
-                    json=payload,
-                    timeout=timeout,
+                r = await asyncio.wait_for(
+                    self._http.post(
+                        f"{SYSTEMONE_BASE_URL}/systemone",
+                        headers=hdrs,
+                        json=payload,
+                        timeout=per_try_s,
+                    ),
+                    timeout=per_try_s + 0.5,
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -724,13 +735,16 @@ class LLMClient:
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
                 if r.status_code == 429:
-                    _OPENCODE_429_UNTIL = time.monotonic() + 600.0
-                    self._opencode_429_until = _OPENCODE_429_UNTIL
+                    n_429 += 1
                     last_err = DecisionProviderCooldownError(str(last_err))
-                    break
+                    # Try fallback candidate before triggering global cooldown!
+                    continue
             except Exception as e:
                 last_err = e
                 log.warning("SystemOne %s failed: %s", cand, e)
+        if n_429 > 0 and n_429 >= len(candidates):
+            _OPENCODE_429_UNTIL = time.monotonic() + 180.0
+            self._opencode_429_until = _OPENCODE_429_UNTIL
         dec_err_ms = int((time.monotonic() - t0_dec) * 1000)
         emit_event(
             "decision_api_call",

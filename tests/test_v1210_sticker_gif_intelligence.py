@@ -322,15 +322,10 @@ def test_dynamic_context_and_style_coach_include_packs_gifs_and_pacing():
         matched_gifs=[{"doc_id": 22, "description": "попкорн драма"}],
         media_turns_ago=5,
     )
-    assert "СТИКЕРЫ ПОД РУКОЙ" in sc_due
+    assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF" in sc_due
     assert "GIF id=22" in sc_due
-    assert "давно не было стикера/гифки" in sc_due
-
-    sc_recent = build_style_coach_context(
-        matched_stickers=[{"doc_id": 11, "alt_emoji": "🤨", "description": "кот щурится"}],
-        media_turns_ago=1,
-    )
-    assert "давно не было стикера/гифки" not in sc_recent
+    # v13: no artificial media-push quota nudge!
+    assert "давно не было стикера/гифки" not in sc_due
 
 
 def test_muse_ember_video_describe_fused_audio_and_429_paid_fallback():

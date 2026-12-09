@@ -24,6 +24,30 @@ WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
 })
 
 
+_WEB_BOILERPLATE_RE = re.compile(
+    r"^(?:\[?skip\s+to\b|this\s+browser\s+is\s+no\s+longer\s+supported|upgrade\s+to\s+microsoft\s+edge|"
+    r"\[?download\s+microsoft\s+edge|accept\s+(?:all\s+)?cookies?|we\s+use\s+cookies|"
+    r"enable\s+javascript|table\s+of\s+contents|sign\s+in\b|log\s+in\b)",
+    flags=re.I,
+)
+
+
+def _strip_web_boilerplate(raw_text: str, max_chars: int = 220) -> str:
+    """Strip nav/browser-banner/cookie boilerplate lines before compact notebook digesting."""
+    clean_lines: list[str] = []
+    for ln_raw in str(raw_text or "").splitlines():
+        ln_s = re.sub(r"\[([^\]]{1,80})\]\([^)]*\)", r"\1", ln_raw).strip(" #*->|")
+        ln_s = re.sub(r"\s+", " ", ln_s).strip()
+        if len(ln_s) < 12 or _WEB_BOILERPLATE_RE.search(ln_s):
+            continue
+        if ln_s.lower().startswith(("http://", "https://")) and " " not in ln_s:
+            continue
+        clean_lines.append(ln_s)
+        if sum(len(x) for x in clean_lines) >= max_chars + 20:
+            break
+    return (" ".join(clean_lines) if clean_lines else re.sub(r"\s+", " ", str(raw_text or "")).strip())[:max_chars]
+
+
 async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
     """Handle Section 7 Web Research tools on behalf of `ToolExecutor`."""
     c = executor.ctx
@@ -353,7 +377,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 ok_pages = [p for p in (data.get("pages") or []) if p.get("content")]
                 if ok_pages:
                     u0 = str(ok_pages[0].get("url") or "")[:90]
-                    snip0 = re.sub(r"\s+", " ", str(ok_pages[0].get("content") or "")).strip()[:220]
+                    raw_c0 = str(ok_pages[0].get("content") or "")
+                    snip0 = _strip_web_boilerplate(raw_c0, max_chars=220)
                     await record_search_finding(
                         c.db,
                         chat_id=c.chat_id,

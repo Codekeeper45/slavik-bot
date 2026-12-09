@@ -154,24 +154,31 @@ CREATE TABLE IF NOT EXISTS portrait_details (
     stage           TEXT NOT NULL DEFAULT ''
 );
 
--- Phase 2 / v11.0: Relationship timeline (shared episodes with grounded action/reaction/unresolved anchors; scrubbed by forget_me!)
+-- Phase 2 / v11.0 / v13: Relationship timeline (shared Slavik<->person episodes with grounded action/reaction/unresolved/refs; scrubbed by forget_me!)
 CREATE TABLE IF NOT EXISTS relationship_events (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id         INTEGER NOT NULL,
-    user_id         INTEGER NOT NULL,
-    kind            TEXT NOT NULL DEFAULT 'moment', -- moment | inside_joke | debate | help | art | praise | conflict | reconciliation | dream_note | promise | shift
-    summary         TEXT NOT NULL,
-    msg_id          INTEGER NOT NULL DEFAULT 0,
-    salience        INTEGER NOT NULL DEFAULT 5,
-    created_at      REAL NOT NULL,
-    slavik_action   TEXT NOT NULL DEFAULT '',
-    human_reaction  TEXT NOT NULL DEFAULT '',
-    unresolved_note TEXT NOT NULL DEFAULT '',
-    reaction_msg_id INTEGER NOT NULL DEFAULT 0,
-    evidence_kind   TEXT NOT NULL DEFAULT 'observation' -- observation | impression
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id          INTEGER NOT NULL,
+    user_id          INTEGER NOT NULL,
+    kind             TEXT NOT NULL DEFAULT 'moment', -- moment | inside_joke | debate | help | art | praise | conflict | reconciliation | dream_note | promise | shift
+    summary          TEXT NOT NULL,
+    msg_id           INTEGER NOT NULL DEFAULT 0,
+    salience         INTEGER NOT NULL DEFAULT 5,
+    created_at       REAL NOT NULL,
+    slavik_action    TEXT NOT NULL DEFAULT '',
+    human_reaction   TEXT NOT NULL DEFAULT '',
+    unresolved_note  TEXT NOT NULL DEFAULT '',
+    reaction_msg_id  INTEGER NOT NULL DEFAULT 0,
+    evidence_kind    TEXT NOT NULL DEFAULT 'observation', -- observation | impression
+    turn_id          TEXT NOT NULL DEFAULT '',
+    bot_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+    refs_json        TEXT NOT NULL DEFAULT '[]',
+    author           TEXT NOT NULL DEFAULT 'legacy', -- slavik | slavik_afterthought | dream | code | extractor | legacy
+    status           TEXT NOT NULL DEFAULT 'accepted' -- accepted | candidate | archived
 );
 CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
     ON relationship_events(chat_id, user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user_status
+    ON relationship_events(chat_id, user_id, status, created_at DESC);
 
 -- Phase 3: Nightly Dream ("Сон") run logs & cost/citation observability
 CREATE TABLE IF NOT EXISTS dream_logs (
@@ -417,4 +424,31 @@ CREATE TABLE IF NOT EXISTS self_evolution (
 );
 CREATE INDEX IF NOT EXISTS idx_self_evo_scope
     ON self_evolution(scope_chat_id, status, salience DESC, updated_at DESC);
+
+-- v13 Voluntary Personal Visual & Sticker Memory links (1 technical object <-> many contextual memories!)
+CREATE TABLE IF NOT EXISTS memory_media_links (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_version_id INTEGER NOT NULL,
+    scope_chat_id   INTEGER NOT NULL DEFAULT 0,
+    media_source    TEXT NOT NULL, -- sticker | gif | vault | chat_msg | art_gen | visual_entity
+    media_key       TEXT NOT NULL, -- doc:<id> | vault:<id> | msg:<chat>:<msg> | art:<chat>:<msg> | ent:<slug>
+    role_in_memory  TEXT NOT NULL DEFAULT 'subject', -- subject | favorite | source_ref | delivered_art | reaction_sticker
+    created_at      REAL NOT NULL,
+    UNIQUE(item_version_id, media_source, media_key, role_in_memory)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_media_item ON memory_media_links(item_version_id);
+CREATE INDEX IF NOT EXISTS idx_mem_media_key  ON memory_media_links(media_source, media_key, scope_chat_id);
+CREATE INDEX IF NOT EXISTS idx_mem_media_scope ON memory_media_links(scope_chat_id, item_version_id);
+
+-- v13 Durable delivered-media map (chat_id, msg_id) -> object (survives restarts for late reaction feedback!)
+CREATE TABLE IF NOT EXISTS sent_media_log (
+    chat_id      INTEGER NOT NULL,
+    msg_id       INTEGER NOT NULL,
+    media_source TEXT NOT NULL, -- sticker | gif | vault | art_gen
+    media_key    TEXT NOT NULL,
+    turn_id      TEXT NOT NULL DEFAULT '',
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (chat_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sent_media_ts ON sent_media_log(created_at DESC);
 """
