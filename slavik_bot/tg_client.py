@@ -4096,41 +4096,25 @@ class SlavikUserbot:
                 _self_evo_blk = ""
         _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-10:]
         try:
-            from .style_coach import detect_dynamic_level, detect_speech_cliche_repetition
+            from .style_coach import detect_speech_cliche_repetition
             _cl_warns = detect_speech_cliche_repetition(_bot_reps_f)
             if _cl_warns:
                 _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_cl_warns)
-            _cur_dyn_lvl, _ = detect_dynamic_level(
-                trigger_text,
-                trigger_kind,
-                has_media=bool(
-                    "[Альбом из " in (trigger_text or "")
-                    or any(int(m.get("msg_id") or 0) == int(msg_id or 0) and (m.get("media_type") or m.get("media_desc")) for m in reversed(recent or ()))
-                ),
-                recent_msgs=recent,
-            )
         except Exception:
             _fresh_nudge = ""
-            _cur_dyn_lvl = "AMBIENT"
         if _is_slavik_persona:
             try:
                 from .personality_engine import compose_personality_guidance
                 _ripe_loops: list[dict[str, Any]] = []
-                if _cur_dyn_lvl != "HIGH-IMPACT" and hasattr(self.memory_engine, "list_ripe_open_loops"):
+                if hasattr(self.memory_engine, "list_ripe_open_loops"):
                     try:
                         _ripe_loops = await self.memory_engine.list_ripe_open_loops(chat_id, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=4)
                     except Exception:
                         _ripe_loops = []
-                _is_rep_bot = bool(tgt_for_recall and tgt_for_recall.get("is_bot"))
                 _pers_guidance, meme_hits = compose_personality_guidance(
                     chat_id=chat_id,
                     sender_id=sender_id,
-                    trigger_text=trigger_text,
-                    recent_msgs=recent,
-                    dynamic_level=_cur_dyn_lvl,
                     active_model=str(_planned_model or ""),
-                    bot_id=int(getattr(self.me, "id", 0) or 0),
-                    is_reply_to_bot=_is_rep_bot,
                     style_coach_ok=True,
                     golden_replies=golden_replies,
                     recent_bot_replies=_bot_reps_f,
@@ -4140,7 +4124,7 @@ class SlavikUserbot:
                     meme_tracker=getattr(self, "meme_tracker", None),
                     loop_tracker=getattr(self, "loop_tracker", None),
                 )
-                _pers_dyn_blk = _pers_guidance.render_dyn_block(max_chars=580)
+                _pers_dyn_blk = _pers_guidance.render_dyn_block(max_chars=520)
             except Exception as _pe:
                 log.debug("PersonalityEngine guidance skipped: %s", _pe)
                 _pers_guidance = None

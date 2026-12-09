@@ -663,67 +663,55 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
     except Exception as e:
         cases.append(_case_result("v96_batch_sheet_adaptive_effort_and_artifact_qa", "tools_efficiency", "Batch Vision & QA", passed=False, score=0.0, t0=t0, error=str(e)))
 
-    # 21. v12.4 Personality Dynamics, Anti-Sycophancy Posture, CJK Strip & Phonetic Search 2.0
+    # 21. v12.4.1 Constitution Art. 2 Compliant Personality State, Voice Parity, CJK Strip & Phonetic Search 2.0
     t0 = time.monotonic()
     try:
+        from . import personality_engine as _pe_mod, style_coach as _sc_mod
         from .personality_engine import (
             MemeLifecycleTracker,
             OpenLoopCallbackTracker,
             SessionMoodTracker,
-            analyze_room_atmosphere,
             build_voice_parity_block,
-            detect_conversational_postures,
         )
         from .search_notebook import phonetic_match_score
-        from .style_coach import detect_dynamic_level
 
-        atmo_conf = analyze_room_atmosphere(
-            [
-                {"sender_id": 10, "text": "Заткнись, дебил, хуйню несёшь"},
-                {"sender_id": 20, "text": "Пошёл нахуй, ты сам идиот"},
-            ],
-            "Бесишь меня уже",
-            sender_id=10,
+        # Constitution Art. 2 guard: NO semantic regex classifiers in style_coach or personality_engine!
+        no_semantic_regex = (
+            not hasattr(_sc_mod, "detect_dynamic_level")
+            and not hasattr(_pe_mod, "analyze_room_atmosphere")
+            and not hasattr(_pe_mod, "detect_conversational_postures")
         )
-        atmo_deb = analyze_room_atmosphere([], "Докажи аргументами и статистикой, почему это архитектура лучше, а не ерунда", sender_id=10)
-        p_syc = detect_conversational_postures("Согласись же, я прав! Подтверди, что я прав!", dynamic_level="AMBIENT", atmosphere=atmo_deb)
-        p_sur = detect_conversational_postures("Ты перепутал, вот пруф https://example.com — там версия 2.0", dynamic_level="AMBIENT", atmosphere=atmo_deb, is_reply_to_bot=True)
         mt_t = SessionMoodTracker()
-        mt_t.update(-1001, atmosphere_kind="heated_conflict", dynamic_level="HIGH-IMPACT", now=1000.0)
-        mt_t.update(-1001, atmosphere_kind="heated_conflict", dynamic_level="HIGH-IMPACT", now=1010.0)
+        mt_t.update(-1001, reaction_cat="toxic", now=1000.0)
+        mt_t.update(-1001, reaction_cat="toxic", now=1010.0)
         cue_mood = mt_t.format_cue(-1001, now=1020.0)
         mm_t = MemeLifecycleTracker()
         mm_t.record_use(-1001, "vault:1", now=1000.0)
         mm_t.record_use(-1001, "vault:1", now=1010.0)
         ranked_m, m_cue = mm_t.rank_and_filter_memes(-1001, [{"id": 1, "title": "Старый мем"}, {"id": 2, "title": "Свежий мем"}], now=1020.0)
         ol_t = OpenLoopCallbackTracker()
-        lp1 = ol_t.pick_gentle_callback(-1001, 55, [{"id": 9, "subject_user_id": 55, "salience": 7, "statement": "сборка сервера", "authored_at": 1000.0}], dynamic_level="AMBIENT", atmosphere_kind="calm_chat", now=100000.0)
-        lp2 = ol_t.pick_gentle_callback(-1001, 55, [{"id": 9, "subject_user_id": 55, "salience": 7, "statement": "сборка сервера", "authored_at": 1000.0}], dynamic_level="AMBIENT", atmosphere_kind="calm_chat", now=100100.0)
+        lp1 = ol_t.pick_gentle_callback(-1001, 55, [{"id": 9, "subject_user_id": 55, "salience": 7, "statement": "сборка сервера", "authored_at": 1000.0}], now=100000.0)
+        lp2 = ol_t.pick_gentle_callback(-1001, 55, [{"id": 9, "subject_user_id": 55, "salience": 7, "statement": "сборка сервера", "authored_at": 1000.0}], now=100100.0)
         vp_fb = build_voice_parity_block("gpt-6-luna", [{"text": "Точно, Саня. Память подставила Павла"}], style_coach_ok=True)
         cjk_cl = SlavikUserbot._clean_final_text("Принял. Посижу тихо 国产成人", trigger_text="не лезь в разговор")
-        st_lvl, _ = detect_dynamic_level("Славик, спасибо, реально выручил. Всё, я без сил, пошёл спать")
         ph_rod = phonetic_match_score("Годлоу", "godlaw", "godlaw")
         ok21 = (
-            atmo_conf.kind == "heated_conflict"
-            and atmo_conf.avoid_sarcasm is True
-            and any("давя" in x or "прогиба" in x for x in p_syc)
-            and any("поправк" in x for x in p_sur)
+            no_semantic_regex
             and bool(cue_mood)
             and ranked_m[0]["id"] == 2 and bool(m_cue)
             and bool(lp1) and lp2 == ""
             and "Камертон голоса" in vp_fb
             and cjk_cl == "Принял. Посижу тихо"
-            and st_lvl == "STATIC"
             and ph_rod >= 0.88
         )
         cases.append(_case_result(
             "v1240_personality_dynamics_and_anti_sycophancy", "style_personality",
-            "Личность v12.4: комната, инерция, затухание мемов, анти-подхалимаж, камертон, CJK-фильтр, Годлоу",
+            "Личность v12.4.1 (без смысловых regex по Ст.2): инерция реакций, затухание мемов, open-loops, камертон, Годлоу",
             passed=ok21, score=100.0 if ok21 else 0.0, t0=t0,
-            detail=f"conf={atmo_conf.kind}, meme_top={ranked_m[0]['id']}, static={st_lvl}, godlaw={ph_rod:.2f}",
+            detail=f"no_sem_regex={no_semantic_regex}, meme_top={ranked_m[0]['id']}, godlaw={ph_rod:.2f}",
         ))
     except Exception as e:
-        cases.append(_case_result("v1240_personality_dynamics_and_anti_sycophancy", "style_personality", "Личность v12.4", passed=False, score=0.0, t0=t0, error=str(e)))
+        cases.append(_case_result("v1240_personality_dynamics_and_anti_sycophancy", "style_personality", "Личность v12.4.1", passed=False, score=0.0, t0=t0, error=str(e)))
 
     return cases
 

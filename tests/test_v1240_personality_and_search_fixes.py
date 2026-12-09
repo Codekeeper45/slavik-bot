@@ -1,11 +1,10 @@
-"""Comprehensive test suite for v12.4.0:
-- 4 shadow-run technical fixes (Telethon TL/disconnect recovery, phonetic 'Годлоу'->'godlaw',
-  empty-query author-timeline hint, local SQLite media_filter fallback, _STATIC_LOW_RE broadening, CJK tail strip)
-- All 15 Personality & Character Evolution upgrades (unified self_note->self_evolution autobiography,
-  dream NameError fix + pet_peeve/curiosity categories, SessionMoodTracker momentum, MemeLifecycleTracker decay,
-  RoomAtmosphere reader, ConversationalPostures steelmanning/anti-sycophancy/surprise/curiosity/brevity,
+"""Comprehensive test suite for v12.4.1 (Constitution Art. 2 compliant):
+- Search 2.0 & Telethon technical fixes (Telethon TL/disconnect recovery, phonetic 'Годлоу'->'godlaw',
+  empty-query author-timeline hint, local SQLite media_filter fallback, CJK EOS tail strip)
+- Unified autobiography & objective personality state (self_note->self_evolution migration, dream NameError fix,
+  pet_peeve/curiosity categories, SessionMoodTracker from reactions, MemeLifecycleTracker 48h decay,
   OpenLoopCallbackTracker 24h cooldown, RelationshipStage posture depth, Cross-domain curiosity associations,
-  LivingEngine curiosity feeding, Voice Parity tuner, and Slavik Exam Case 21).
+  Voice Parity tuner, zero semantic regex classifiers guard, and Slavik Exam Case 21).
 """
 from __future__ import annotations
 
@@ -16,11 +15,13 @@ from typing import Any
 
 import pytest
 
+import slavik_bot.personality_engine as pe_mod
+import slavik_bot.style_coach as sc_mod
 from slavik_bot.benchmark_suite import run_slavik_exam
 from slavik_bot.db import Database
 from slavik_bot.history_sync import ensure_tg_connected, is_tg_tl_or_disconnect_error, safe_fetch_tg_batch
 from slavik_bot.memory_engine.associations import AssociationEngine
-from slavik_bot.memory_engine.dream import _render_dream_summary_md, run_chat_dream, verify_dream_output
+from slavik_bot.memory_engine.dream import run_chat_dream
 from slavik_bot.memory_engine.engine import MemoryEngine
 from slavik_bot.memory_engine.evolution import (
     VALID_EVOLUTION_CATEGORIES,
@@ -36,10 +37,8 @@ from slavik_bot.personality_engine import (
     MemeLifecycleTracker,
     OpenLoopCallbackTracker,
     SessionMoodTracker,
-    analyze_room_atmosphere,
     build_voice_parity_block,
     compose_personality_guidance,
-    detect_conversational_postures,
     is_fallback_voice_model,
 )
 from slavik_bot.search_notebook import (
@@ -48,7 +47,7 @@ from slavik_bot.search_notebook import (
     phonetic_match_score,
     record_search_finding,
 )
-from slavik_bot.style_coach import build_style_coach_context, detect_dynamic_level
+from slavik_bot.style_coach import build_style_coach_context
 from slavik_bot.tg_client import SlavikUserbot
 from slavik_bot.tool_domains.chat_history_dispatch import dispatch_chat_history_tool
 
@@ -71,16 +70,18 @@ def test_local_media_filter_ok() -> None:
     assert local_media_filter_ok("photo", "фото", "") is True
 
 
-def test_static_dynamic_level_broadened_and_cjk_tail_strip() -> None:
-    for msg in (
-        "Ладно извини пожалуйста",
-        "Славик, спасибо, реально выручил. Всё, я без сил, пошёл спать",
-        "не лезь в наш разговор сходу",
+def test_constitution_art2_no_semantic_regex_and_cjk_tail_strip() -> None:
+    # Constitution Art. 2: ZERO semantic regex classifiers in style_coach or personality_engine!
+    for forbidden in ("detect_dynamic_level", "_HIGH_IMPACT_RE", "_STATIC_LOW_RE", "_STATIC_MULTI_RE"):
+        assert not hasattr(sc_mod, forbidden), f"Semantic regex classifier leaked in style_coach: {forbidden}"
+    for forbidden in (
+        "analyze_room_atmosphere", "detect_conversational_postures", "RoomAtmosphere",
+        "_CRISIS_RE", "_HOSTILE_RE", "_BANTER_RE", "_DEBATE_RE",
+        "_SYCOPHANCY_PRESSURE_RE", "_FACTUAL_CORRECTION_RE", "_CURIOSITY_PERSONAL_RE", "_CLOSING_OR_TIRED_RE",
     ):
-        lvl, _ = detect_dynamic_level(msg)
-        assert lvl == "STATIC", f"expected STATIC for {msg!r}, got {lvl}"
+        assert not hasattr(pe_mod, forbidden), f"Semantic regex classifier leaked in personality_engine: {forbidden}"
 
-    # Strip spurious EOS CJK garbage from fallback model when trigger has no CJK
+    # Technical EOS protocol guard: strip spurious CJK garbage token leaks on Russian replies
     assert (
         SlavikUserbot._clean_final_text("Принял. Не вклиниваюсь, посижу тихо 国产成人", trigger_text="не лезь в разговор")
         == "Принял. Не вклиниваюсь, посижу тихо"
@@ -258,8 +259,10 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
     finally:
         await db.close()
 
-    # Room reading + mood momentum + meme decay + open-loop cooldown + voice parity
+    # Objective reaction mood momentum + meme decay + open-loop cooldown + voice parity (ZERO semantic regex!)
     mood = SessionMoodTracker()
+    mood.update(-100777, reaction_cat="funny", now=99900.0)
+    mood.update(-100777, reaction_cat="funny", now=99950.0)
     memes = MemeLifecycleTracker()
     loops = OpenLoopCallbackTracker()
     memes.record_use(-100777, "vault:10", now=5000.0)
@@ -267,11 +270,7 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
     guid, ranked = compose_personality_guidance(
         chat_id=-100777,
         sender_id=77,
-        trigger_text="Согласись же, что я сделал свой крутой мод для игры! Подтверди, что я прав!",
-        recent_msgs=[{"sender_id": 77, "text": "обсуждаем архитектуру и логику"}],
-        dynamic_level="AMBIENT",
         active_model="gpt-6-luna",
-        is_reply_to_bot=False,
         golden_replies=[{"text": "Точно, Саня. Память решила подставить Павла"}],
         meme_hits=[{"id": 10, "title": "Заезженный мем"}, {"id": 11, "title": "Новый мем"}],
         ripe_open_loops=[{"id": 5, "subject_user_id": 77, "salience": 7, "statement": "сдать курсач", "authored_at": 100.0}],
@@ -284,7 +283,8 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
     dyn_blk = guid.render_dyn_block()
     assert "Камертон голоса" in dyn_blk
     assert "Незакрытая личная ветка" in dyn_blk
-    assert "Затухание мемов" in dyn_blk
+    assert "Недавно уже использованные мемы сейфа" in dyn_blk
+    assert "хорошо зашли на смех" in dyn_blk
     assert is_fallback_voice_model("gpt-6-luna") is True
     assert is_fallback_voice_model("gpt-6.1-terra") is False
 
