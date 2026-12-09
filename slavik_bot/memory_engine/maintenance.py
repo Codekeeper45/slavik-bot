@@ -134,9 +134,17 @@ async def forget_user(
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))
+            try:
+                await engine.conn.execute("DELETE FROM chat_people_directory WHERE user_id = ?", (uid,))
+            except Exception:
+                pass
         else:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
             await engine.conn.execute("DELETE FROM relationship_events WHERE chat_id = ? AND user_id = ?", (cid, uid))
+            try:
+                await engine.conn.execute("DELETE FROM chat_people_directory WHERE chat_id = ? AND user_id = ?", (cid, uid))
+            except Exception:
+                pass
         if alias_terms:
             cur_re = await engine.conn.execute(
                 "SELECT id, summary FROM relationship_events" if all_chats else "SELECT id, summary FROM relationship_events WHERE chat_id = ?",
@@ -303,7 +311,7 @@ async def purge_legacy_and_reset_chatter_memory(engine: Any, *, wipe_memory_item
                 "memory_items", "memory_evidence", "memory_derivations", "memory_item_people",
                 "entity_aliases", "situation_details", "portrait_details", "memory_edges",
                 "memory_snapshots", "memory_verified_uses", "memory_null_calibrations",
-                "relationship_events", "dream_logs",
+                "relationship_events", "dream_logs", "chat_people_directory", "search_findings", "self_evolution",
             ):
                 await engine.conn.execute(f"DELETE FROM {t_clear}")
             await engine.conn.execute("DELETE FROM memory_fts_v3")

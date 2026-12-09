@@ -127,7 +127,29 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 "или проверить соцсети через platform='x' / 'instagram' / 'reddit' / 'github'.]"
             )
         if lines:
-            tail_note = "\n(Указывай источники кликабельными ссылками [Название](URL); для полного текста/поста используй web_extract или fetch_url; для курсов — live_quote!)" + nudge
+            ws_full = "\n\n".join(lines)
+            fid_ws = 0
+            try:
+                from ..search_notebook import record_search_finding
+                if total_hits_ws > 0 or has_answer_ws:
+                    dig_ws = f"{total_hits_ws} рез. по «{', '.join(q_list[:2])}»"
+                    if has_answer_ws:
+                        ans_ln = next((ln for ln in lines if ln.startswith("💡")), "")
+                        if ans_ln:
+                            dig_ws += f" — {ans_ln[2:180]}"
+                    fid_ws = await record_search_finding(
+                        c.db,
+                        chat_id=c.chat_id,
+                        thread_id=int(c.thread_id or 0),
+                        tool_name="web_search",
+                        query_summary=", ".join(q_list[:2]),
+                        compact_digest=dig_ws[:360],
+                        full_payload=ws_full,
+                    )
+            except Exception:
+                fid_ws = 0
+            f_ws_note = f" | тетрадь: F-{fid_ws}" if fid_ws else ""
+            tail_note = f"\n(Ссылки: [Название](URL); полный текст: web_extract/fetch_url; курсы: live_quote{f_ws_note})" + nudge
             lines.append(tail_note)
         return (
             wrap_untrusted("результаты веб-поиска", "\n\n".join(lines))

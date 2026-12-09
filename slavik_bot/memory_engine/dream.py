@@ -31,6 +31,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
 Ищи РЕАЛЬНЫЕ СДВИГИ ОПЫТА (`experiential_shifts`): пересмотр своего мнения, закрытый вопрос/обещание, разрешённое недопонимание, найденный общий интерес. Если за день ничего по-настоящему не сдвинулось — оставь `experiential_shifts: []` и `self_notes: []`, НЕ раздувай биографию искусственно!
 В `portrait_diffs` по возможности фиксируй 3 опоры эпизода: `slavik_action` (что сделал Славик), `human_reaction` (как отреагировал человек), `unresolved_note` (что осталось незавершённым, если есть), и `reaction_msg_id` (#id реакции).
 В `self_notes` записывай ТОЛЬКО те новые/пересмотренные мнения или вкусы, которые САМ Славик (строки «Славик (ты)») чётко сформулировал за день.
+Если сегодня были НАХОДКИ ИЗ ПОИСКА (`[F-id]`), можешь (строго по делу, не мусор!) перенести 1–3 реально ценных факта/лора/вклада участника в `discoveries` (с ссылкой `finding_id`) и/или зафиксировать в `self_evolution` (макс. 2, иначе `[]`), как этот опыт реально сдвинул взгляд/привычку Славика.
 
 Верни СТРОГО JSON:
 {
@@ -38,6 +39,8 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "insights": [{"user_id": 123, "kind": "pattern|change", "text": "...", "src": [id, id]}],
  "portrait_diffs": [{"user_id": 123, "kind": "debate|inside_joke|help|art|praise|conflict|reconciliation|promise|moment", "changed": "что произошло", "why": "почему", "slavik_action": "...", "human_reaction": "...", "unresolved_note": "", "reaction_msg_id": 0, "evidence_kind": "observation|impression", "src": [id]}],
  "experiential_shifts": [{"kind": "opinion_shift|closed_question|resolved_misunderstanding|shared_interest", "topic": "тема", "before": "как было раньше (если применимо)", "after": "как стало теперь", "user_id": 0, "src": [id]}],
+ "discoveries": [{"topic": "короткая тема", "statement": "что ценного Славик сам раскопал в поиске/истории", "finding_id": 12, "src_msg_id": 0}],
+ "self_evolution": [{"category": "view|habit|community_note|lesson|taste", "topic": "тема", "statement": "реальный сдвиг взгляда/опыта Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
    "resolved_loops": [{"item_id": 1, "how": "чем закрылась", "src": [id]}],
    "duplicates": [{"keep": 1, "drop": [2], "why": "..."}],
@@ -79,9 +82,11 @@ def verify_dream_output(
     msg_rows_by_id: dict[int, dict[str, Any]],
     active_items_by_id: dict[int, dict[str, Any]],
     self_memory_since: float = 0.0,
+    findings_by_id: Optional[dict[int, dict[str, Any]]] = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Verify every citation in dream JSON; strip hallucinated IDs & protected/pinned mutations."""
     valid_msgs = set(msg_rows_by_id.keys())
+    valid_findings = dict(findings_by_id or {})
     open_loop_ids = {
         iid for iid, row in active_items_by_id.items()
         if str(row.get("kind") or "") == "open_loop" and str(row.get("status") or "") == "active"
@@ -108,6 +113,8 @@ def verify_dream_output(
         "insights": [],
         "portrait_diffs": [],
         "experiential_shifts": [],
+        "discoveries": [],
+        "self_evolution": [],
         "cleanup": {"resolved_loops": [], "duplicates": [], "cool_down": []},
         "self_notes": [],
         "self_day": {},
@@ -279,6 +286,54 @@ def verify_dream_output(
     elif sd:
         dropped += 1
 
+    for disc in (data.get("discoveries") or [])[:4]:
+        if not isinstance(disc, dict):
+            dropped += 1
+            continue
+        fid_d = _to_int(disc.get("finding_id")) or 0
+        stmt_d = str(disc.get("statement") or "").strip()
+        topic_d = str(disc.get("topic") or "").strip()[:70]
+        src_mid_d = _to_int(disc.get("src_msg_id")) or 0
+        if fid_d > 0 and fid_d in valid_findings and stmt_d:
+            f_row = valid_findings[fid_d]
+            try:
+                f_mids = json.loads(str(f_row.get("msg_ids_json") or "[]"))
+            except Exception:
+                f_mids = []
+            eff_mid = src_mid_d if (src_mid_d in f_mids or src_mid_d in valid_msgs) else (int(f_mids[0]) if f_mids else 0)
+            out["discoveries"].append({
+                "topic": topic_d or str(f_row.get("query_summary") or "")[:60],
+                "statement": stmt_d[:260],
+                "finding_id": fid_d,
+                "src_msg_id": eff_mid,
+            })
+            kept += 1
+        else:
+            dropped += 1
+
+    _VALID_EVO_CATS = {"view", "habit", "community_note", "lesson", "taste"}
+    for ev in (data.get("self_evolution") or [])[:3]:
+        if not isinstance(ev, dict):
+            dropped += 1
+            continue
+        cat_e = str(ev.get("category") or "view").strip().lower()
+        topic_e = str(ev.get("topic") or "").strip()[:70]
+        stmt_e = str(ev.get("statement") or "").strip()[:260]
+        vs_e = _valid_src(ev.get("src"))
+        fid_e = _to_int(ev.get("finding_id")) or 0
+        has_grounding = bool(vs_e or (fid_e > 0 and fid_e in valid_findings))
+        if cat_e in _VALID_EVO_CATS and topic_e and stmt_e and has_grounding:
+            out["self_evolution"].append({
+                "category": cat_e,
+                "topic": topic_e,
+                "statement": stmt_e,
+                "src": vs_e,
+                "finding_id": fid_e if fid_e in valid_findings else 0,
+            })
+            kept += 1
+        else:
+            dropped += 1
+
     return out, {"kept": kept, "dropped": dropped}
 
 
@@ -325,6 +380,15 @@ def _render_dream_summary_md(verified: dict[str, Any], *, chat_title: str, dream
             lines.append(f"- [{sh['kind']}] **{sh['topic']}**: {sh['after']}{bef} ({', '.join(f'#{i}' for i in sh['src'])})")
     else:
         lines.append("\n## Реальные сдвиги опыта\n- За этот день заметных сдвигов не было (биография без искусственного раздувания).")
+    if verified.get("discoveries"):
+        lines.append("\n## Находки из поисков и расследований")
+        for dc in verified["discoveries"]:
+            lines.append(f"- **{dc['topic']}**: {dc['statement']} (F-{dc['finding_id']})")
+    if verified.get("self_evolution"):
+        lines.append("\n## Эволюция взглядов и опыта")
+        for ev in verified["self_evolution"]:
+            ref_e = f"F-{ev['finding_id']}" if ev.get("finding_id") else ", ".join(f"#{i}" for i in ev.get("src") or ())
+            lines.append(f"- [{ev['category']}] **{ev['topic']}**: {ev['statement']} ({ref_e})")
     sd = verified.get("self_day") or {}
     if sd:
         lines.append("\n## День глазами Славика")
@@ -433,11 +497,32 @@ async def run_chat_dream(
         for r in active_rows[:80]
     ]
 
+    # Load last 24h of Slavik's search/investigation findings (Experiential Learning from Search!)
+    day_findings: list[dict[str, Any]] = []
+    findings_by_id: dict[int, dict[str, Any]] = {}
+    try:
+        from ..search_notebook import list_findings_for_dream
+        day_findings = await list_findings_for_dream(db, cid, since_ts=since_ts, limit=12)
+        findings_by_id = {int(f["id"]): f for f in day_findings if int(f.get("id") or 0) > 0}
+    except Exception:
+        day_findings = []
+        findings_by_id = {}
+    finding_lines = [
+        f"[F-{f['id']} | {f['tool_name']}: {str(f.get('query_summary') or '')[:80]}] {str(f.get('compact_digest') or '')[:240]}"
+        for f in day_findings
+    ]
+    findings_section = (
+        "\n\n=== ЧТО СЛАВИК СЕГОДНЯ САМ НАШЁЛ В ПОИСКЕ И РАССЛЕДОВАНИЯХ ===\n" + "\n".join(finding_lines)
+        if finding_lines
+        else ""
+    )
+
     chat_title = str((chat or {}).get("title") or cid)
     user_payload = (
         f"Чат: {chat_title} (id={cid}) | Дата: {today_s} | Сообщений за {hours:.0f}ч: {len(kept_rows)}\n\n"
         f"=== ТЕКУЩАЯ ПАМЯТЬ ЧАТА ({len(mem_lines)} записей) ===\n"
         + ("\n".join(mem_lines) if mem_lines else "(пока пусто)")
+        + findings_section
         + f"\n\n=== ДЕНЬ ЧАТА ===\n"
         + "\n".join(day_lines)
     )
@@ -478,13 +563,16 @@ async def run_chat_dream(
         msg_rows_by_id=msg_by_id,
         active_items_by_id=active_by_id,
         self_memory_since=self_since,
+        findings_by_id=findings_by_id,
     )
 
     applied = {
         "insights": 0,
         "relationship_events": 0,
         "experiential_shifts": 0,
-        "no_shift_today": not bool(verified.get("experiential_shifts")),
+        "discoveries": 0,
+        "self_evolution": 0,
+        "no_shift_today": not bool(verified.get("experiential_shifts") or verified.get("self_evolution")),
         "resolved_loops": 0,
         "dedup_archived": 0,
         "cooled_down": 0,
@@ -583,8 +671,70 @@ async def run_chat_dream(
             if r_sh.get("ok"):
                 applied["experiential_shifts"] += 1
                 mutated_items = True
+            # Mirror verified opinion/shared_interest shifts into Slavik's controlled self_evolution layer
+            if sh_kind in ("opinion_shift", "shared_interest"):
+                try:
+                    from .evolution import upsert_evolution_entry
+                    await upsert_evolution_entry(
+                        db,
+                        scope_chat_id=cid,
+                        topic=str(sh.get("topic") or "")[:70],
+                        statement=str(sh.get("after") or "")[:240],
+                        category=("view" if sh_kind == "opinion_shift" else "taste"),
+                        evidence_ref=f"#{sh_mid}",
+                        origin="dream",
+                        salience=7,
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             log.debug("Dream experiential_shift save skipped: %s", e)
+
+    # 2c. Verified discoveries from Slavik's own searches/investigations -> memory_items + mark finding promoted
+    for disc in verified.get("discoveries") or ():
+        try:
+            r_dc = await memory_engine.upsert_memory_item(
+                chat_id=cid,
+                family="experience",
+                kind="discovery",
+                subject_user_id=0,
+                title=str(disc.get("topic") or "")[:80],
+                statement=str(disc.get("statement") or "")[:260],
+                provenance="inferred",
+                authority_tier=int(AuthorityTier.PEER_ASSERTION),
+                salience=7,
+                source_msg_id=int(disc.get("src_msg_id") or 0),
+                source_event_key=f"dream:{today_s}:disc:F{disc['finding_id']}",
+                snippet=f"dream discovery F-{disc['finding_id']}",
+                share_scope="local",
+            )
+            if r_dc.get("ok"):
+                applied["discoveries"] += 1
+                mutated_items = True
+                from ..search_notebook import mark_finding_promoted
+                await mark_finding_promoted(db, cid, finding_id=int(disc["finding_id"]))
+        except Exception as e:
+            log.debug("Dream discovery save skipped: %s", e)
+
+    # 2d. Sparse controlled self_evolution updates grounded in today's messages or findings
+    for ev in verified.get("self_evolution") or ():
+        try:
+            from .evolution import upsert_evolution_entry
+            ev_ref = f"F-{ev['finding_id']}" if ev.get("finding_id") else ",".join(f"#{i}" for i in (ev.get("src") or ())[:3])
+            r_ev_s = await upsert_evolution_entry(
+                db,
+                scope_chat_id=cid,
+                topic=str(ev["topic"]),
+                statement=str(ev["statement"]),
+                category=str(ev["category"]),
+                evidence_ref=ev_ref,
+                origin=("finding" if ev.get("finding_id") else "dream"),
+                salience=7,
+            )
+            if r_ev_s.get("ok"):
+                applied["self_evolution"] += 1
+        except Exception as e:
+            log.debug("Dream self_evolution save skipped: %s", e)
 
     # 3. Close verified resolved open_loops
     for lp in verified["cleanup"]["resolved_loops"]:
@@ -677,6 +827,15 @@ async def run_chat_dream(
             applied["self_notes"] += 1
 
     # 7. Save self_day -> feeds LivingEngine tomorrow (privacy-gated!)
+    if verified.get("discoveries"):
+        lines.append("\n## Находки из поисков и расследований")
+        for dc in verified["discoveries"]:
+            lines.append(f"- **{dc['topic']}**: {dc['statement']} (F-{dc['finding_id']})")
+    if verified.get("self_evolution"):
+        lines.append("\n## Эволюция взглядов и опыта")
+        for ev in verified["self_evolution"]:
+            ref_e = f"F-{ev['finding_id']}" if ev.get("finding_id") else ", ".join(f"#{i}" for i in ev.get("src") or ())
+            lines.append(f"- [{ev['category']}] **{ev['topic']}**: {ev['statement']} ({ref_e})")
     sd = verified.get("self_day") or {}
     if sd:
         echo_bits = [str(sd.get(k) or "").strip() for k in ("did", "worked", "think_of_chat") if str(sd.get(k) or "").strip()]

@@ -365,4 +365,56 @@ CREATE TABLE IF NOT EXISTS chat_window_state (
     updated_at     REAL NOT NULL,
     PRIMARY KEY (chat_id, thread_id)
 );
+
+-- Search 2.0: Lightweight per-chat people directory (names, usernames, nicknames/aliases — ~50KB, zero full-chat dump!)
+CREATE TABLE IF NOT EXISTS chat_people_directory (
+    chat_id      INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    username     TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    prev_names   TEXT NOT NULL DEFAULT '[]',
+    last_seen_ts REAL NOT NULL DEFAULT 0.0,
+    msg_count    INTEGER NOT NULL DEFAULT 0,
+    updated_at   REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_people_dir_chat
+    ON chat_people_directory(chat_id, last_seen_ts DESC);
+
+-- Search Working Memory sliding window (persists recent search/investigation findings across turns & feeds Dream)
+CREATE TABLE IF NOT EXISTS search_findings (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id        INTEGER NOT NULL,
+    thread_id      INTEGER NOT NULL DEFAULT 0,
+    tool_name      TEXT NOT NULL,
+    query_summary  TEXT NOT NULL,
+    compact_digest TEXT NOT NULL,
+    full_payload   TEXT NOT NULL,
+    msg_ids_json   TEXT NOT NULL DEFAULT '[]',
+    people_json    TEXT NOT NULL DEFAULT '[]',
+    promoted       INTEGER NOT NULL DEFAULT 0,
+    created_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_findings_chat
+    ON search_findings(chat_id, created_at DESC);
+
+-- Controlled Self-Evolution layer (sparse, versioned, evidence-grounded; separate from immutable SLAVIK_SELF_CORE)
+CREATE TABLE IF NOT EXISTS self_evolution (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_chat_id  INTEGER NOT NULL DEFAULT 0,
+    category       TEXT NOT NULL DEFAULT 'view', -- view | habit | community_note | lesson | taste
+    topic          TEXT NOT NULL,
+    statement      TEXT NOT NULL,
+    prev_statement TEXT NOT NULL DEFAULT '',
+    evidence_ref   TEXT NOT NULL DEFAULT '',
+    origin         TEXT NOT NULL DEFAULT 'self', -- self | dream | finding
+    version_num    INTEGER NOT NULL DEFAULT 1,
+    salience       INTEGER NOT NULL DEFAULT 5,
+    status         TEXT NOT NULL DEFAULT 'active', -- active | cooled | archived
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_self_evo_scope
+    ON self_evolution(scope_chat_id, status, salience DESC, updated_at DESC);
 """
