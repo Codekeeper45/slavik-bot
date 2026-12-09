@@ -446,7 +446,7 @@ class RefEngine:
                 except Exception:
                     raw = None
             ocr_text = await extract_ocr_text_local(raw) if raw else ""
-            # Multimodal VLM OCR fallback (Meta Muse Ember) when Tesseract misses stylized Russian meme/sticker text
+            # Multimodal VLM OCR fallback (Meta Muse Ember in SFW; skip in background NSFW indexing to save non-moderated Vision quota)
             llm_ref = getattr(self, "llm", None)
             if (
                 raw

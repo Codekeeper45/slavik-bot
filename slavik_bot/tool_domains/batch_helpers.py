@@ -972,9 +972,16 @@ def extract_inline_stickers(text: str) -> tuple[str, list[tuple[str, str]]]:
         val = re.sub(r"\s+", " ", (m.group(2) or "")).strip().strip("«»\"'")
         if not val or len(val) > 85:
             return m.group(0)
-        # Never mistake copied chat history labels like "[стикер: Стикер 🐈 из пака ...]" for an outgoing tag
-        if val.lower().startswith("стикер ") and "из пака" in val.lower():
-            return m.group(0)
+        # Never mistake copied chat history labels like "[стикер: Стикер 🐈 из пака ...]" or prose quotes for outgoing tags
+        val_l = val.lower()
+        if raw_k in ("стикер", "гиф", "гифка"):
+            is_id_val = bool(re.fullmatch(r"(?:(?:doc_?id|id)\s*=\s*)?\d{5,22}", val, flags=re.I))
+            if not is_id_val and (
+                val_l.startswith(("стикер ", "гифка ", "фото ", "видео "))
+                or "из пака" in val_l
+                or len(val.split()) > 3
+            ):
+                return m.group(0)
         kind = "gif" if raw_k in ("gif", "гиф", "гифка") else "sticker"
         # Accept doc_id=12345 syntax gracefully too
         m_id = re.fullmatch(r"(?:doc_?id|id)\s*=\s*(\d{5,22})", val, flags=re.I)

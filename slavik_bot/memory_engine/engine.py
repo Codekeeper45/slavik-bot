@@ -268,6 +268,8 @@ class MemoryEngine:
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
         self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
+        self._fed_peers_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+        self._eligible_refresh_inflight: set[tuple[int, tuple[int, ...]]] = set()
         self._eligible_cache: dict[
             tuple[int, tuple[int, ...]],
             tuple[int, int, dict[int, dict[str, Any]], dict[int, list[int]], list[int]],
@@ -465,10 +467,40 @@ class MemoryEngine:
         rev = self._corpus_revs.get(cid, 0) + 1
         self._corpus_revs[cid] = rev
         # Keep resident dense matrix for stale-while-revalidate on large chats (>=60 items);
-        # _ensure_local_dense_built compares cached rev and rebuilds immediately for small chats or async for large!
+        # also keep large live eligible maps (>=400 items) SWR when `_prefer_bg_cold_dense` is active
+        # so background System-2 writes never stall live turns by ~100ms on ARM64!
         for ck in [k for k in self._eligible_cache if k[0] == cid or cid in k[1]]:
-            self._eligible_cache.pop(ck, None)
+            entry = self._eligible_cache.get(ck)
+            if (
+                self._prefer_bg_cold_dense
+                and entry is not None
+                and len(entry[2]) >= 400
+            ):
+                self._schedule_bg_eligible_refresh(ck[0], ck[1])
+            else:
+                self._eligible_cache.pop(ck, None)
         return rev
+
+    def _schedule_bg_eligible_refresh(self, cid: int, peers_t: tuple[int, ...]) -> None:
+        ck = (int(cid), tuple(peers_t))
+        if ck in self._eligible_refresh_inflight:
+            return
+        self._eligible_refresh_inflight.add(ck)
+
+        async def _bg_el() -> None:
+            try:
+                await self._load_eligible_bundle(ck[0], peer_chat_ids=ck[1], force_refresh=True)
+            except Exception:
+                pass
+            finally:
+                self._eligible_refresh_inflight.discard(ck)
+
+        try:
+            t_el = asyncio.get_running_loop().create_task(_bg_el())
+            self._bg_vec_tasks.add(t_el)
+            t_el.add_done_callback(self._bg_vec_tasks.discard)
+        except Exception:
+            self._eligible_refresh_inflight.discard(ck)
 
     # ==========================================================================
     # Policy (Inheritable: global scope=0 -> per-chat override)
@@ -577,6 +609,7 @@ class MemoryEngine:
                 (int(scope_chat_id), cur_mode, json.dumps(cur_cfg, ensure_ascii=False), ver, now),
             )
             await self.conn.commit()
+        self._fed_peers_cache.clear()
         return await self.get_effective_policy(int(scope_chat_id))
 
     async def reset_policy(self, scope_chat_id: int) -> dict[str, Any]:
@@ -586,6 +619,7 @@ class MemoryEngine:
         async with self.db._write_lock:
             await self.conn.execute("DELETE FROM memory_policy WHERE scope_chat_id = ?", (sc,))
             await self.conn.commit()
+        self._fed_peers_cache.clear()
         return await self.get_effective_policy(sc)
 
     # ==========================================================================
@@ -1789,6 +1823,7 @@ class MemoryEngine:
             await self.conn.commit()
         self._fence_rev += 1
         self._eligible_cache.clear()
+        self._fed_peers_cache.clear()
         emit_event(
             "federation_recompute",
             ok=True,
@@ -1851,6 +1886,7 @@ class MemoryEngine:
             await self.conn.commit()
         self._fence_rev += 1
         self._eligible_cache.clear()
+        self._fed_peers_cache.clear()
         return {
             "ok": True,
             "chat_a": ca,
@@ -1861,7 +1897,13 @@ class MemoryEngine:
             "shared_users": m.shared_count,
         }
 
-    async def get_federated_peers(self, chat_id: int) -> list[dict[str, Any]]:
+    async def get_federated_peers(
+        self,
+        chat_id: int,
+        *,
+        pol_self: Optional[dict[str, Any]] = None,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
         """Return strictly verified 1-hop federated peers for `chat_id`.
         Bilateral precedence invariants:
           1. DMs (chat_id >= 0 or chat_type == 'dm') NEVER federate -> [].
@@ -1873,17 +1915,25 @@ class MemoryEngine:
         cid = int(chat_id)
         if cid >= 0:
             return []
-        cur_self = await self.conn.execute("SELECT chat_id, chat_type, enabled FROM chats WHERE chat_id = ?", (cid,))
+        now_m = time.monotonic()
+        if use_cache:
+            c_fed = self._fed_peers_cache.get(cid)
+            if c_fed is not None and (now_m - c_fed[0]) < 30.0:
+                return [dict(p) for p in c_fed[1]]
+        ro = self.ro_conn
+        cur_self = await ro.execute("SELECT chat_id, chat_type, enabled FROM chats WHERE chat_id = ?", (cid,))
         self_row = await cur_self.fetchone()
         if self_row and str(self_row["chat_type"] or "group") == "dm":
+            self._fed_peers_cache[cid] = (now_m, [])
             return []
-        pol_self = (await self.get_effective_policy(cid))["effective"]
-        mode_self = str(pol_self.get("federation_mode") or "auto_overlap")
+        eff_pol = pol_self if pol_self is not None else (await self.get_effective_policy(cid))["effective"]
+        mode_self = str(eff_pol.get("federation_mode") or "auto_overlap")
         if mode_self == "isolated":
+            self._fed_peers_cache[cid] = (now_m, [])
             return []
-        max_peers = max(1, min(12, int(pol_self.get("federation_max_peers", 6))))
+        max_peers = max(1, min(12, int(eff_pol.get("federation_max_peers", 6))))
 
-        cur_l = await self.conn.execute(
+        cur_l = await ro.execute(
             """SELECT chat_a, chat_b, status, overlap_ratio, jaccard, shared_users, origin
                FROM chat_federation_links
                WHERE (chat_a = ? OR chat_b = ?) AND status IN ('auto', 'linked')""",
@@ -1891,6 +1941,7 @@ class MemoryEngine:
         )
         rows = [dict(r) for r in await cur_l.fetchall()]
         if not rows:
+            self._fed_peers_cache[cid] = (now_m, [])
             return []
 
         peers: list[dict[str, Any]] = []
@@ -1898,7 +1949,7 @@ class MemoryEngine:
             peer_id = int(r["chat_b"]) if int(r["chat_a"]) == cid else int(r["chat_a"])
             if peer_id >= 0:
                 continue
-            cur_p = await self.conn.execute("SELECT chat_id, title, chat_type, enabled FROM chats WHERE chat_id = ?", (peer_id,))
+            cur_p = await ro.execute("SELECT chat_id, title, chat_type, enabled FROM chats WHERE chat_id = ?", (peer_id,))
             prow = await cur_p.fetchone()
             if not prow or str(prow["chat_type"] or "group") == "dm":
                 continue
@@ -1923,7 +1974,9 @@ class MemoryEngine:
                 "origin": str(r["origin"] or "auto_overlap"),
             })
         peers.sort(key=lambda p: (0 if p["status"] == "linked" else 1, -p["overlap_ratio"], -p["shared_users"], p["chat_id"]))
-        return peers[:max_peers]
+        res_peers = peers[:max_peers]
+        self._fed_peers_cache[cid] = (now_m, [dict(p) for p in res_peers])
+        return res_peers
 
     async def list_federation_overview(self, chat_id: int) -> dict[str, Any]:
         """Full inspection matrix for Admin Panel 2.0: active peers + candidate sibling chats with live Eq. 5 metrics."""
@@ -2013,7 +2066,8 @@ class MemoryEngine:
         char_budget = max(12000, min(120000, int(pol.get("dialogue_window_char_budget", 42000))))
         fetch_lim = win_size + stride + 20
 
-        cur_a = await self.conn.execute(
+        ro = self.ro_conn
+        cur_a = await ro.execute(
             "SELECT anchor_msg_id, window_size FROM chat_window_state WHERE chat_id = ? AND thread_id = ?",
             (cid, tid),
         )
@@ -2023,13 +2077,13 @@ class MemoryEngine:
 
         # Fetch latest (W + S + margin) messages chronologically in one query
         if tid > 0:
-            cur_m = await self.conn.execute(
+            cur_m = await ro.execute(
                 """SELECT * FROM messages WHERE chat_id = ? AND COALESCE(thread_id, 0) = ?
                    ORDER BY msg_id DESC LIMIT ?""",
                 (cid, tid, fetch_lim),
             )
         else:
-            cur_m = await self.conn.execute(
+            cur_m = await ro.execute(
                 "SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?",
                 (cid, fetch_lim),
             )
@@ -2089,12 +2143,12 @@ class MemoryEngine:
 
         # Exact earlier message count from DB (NEVER subtract msg_ids!)
         if tid > 0:
-            cur_ec = await self.conn.execute(
+            cur_ec = await ro.execute(
                 "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND COALESCE(thread_id, 0) = ? AND msg_id < ?",
                 (cid, tid, first_id),
             )
         else:
-            cur_ec = await self.conn.execute(
+            cur_ec = await ro.execute(
                 "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND msg_id < ?",
                 (cid, first_id),
             )
@@ -2325,6 +2379,7 @@ class MemoryEngine:
         chat_id: int,
         *,
         peer_chat_ids: Sequence[int] = (),
+        force_refresh: bool = False,
     ) -> tuple[dict[int, dict[str, Any]], dict[int, list[int]], list[int]]:
         """SQL-baked eligibility predicate + pre-indexed (by_subject_uid, local_open_loop_ids).
         Enforces:
@@ -2340,8 +2395,12 @@ class MemoryEngine:
         rev_sig = sum(self._corpus_revs.get(c, 0) * (idx + 1) for idx, c in enumerate(scopes))
         ckey = (cid, peers_t)
         cached_el = self._eligible_cache.get(ckey)
-        if cached_el and cached_el[0] == rev_sig and cached_el[1] == self._fence_rev:
-            return cached_el[2], cached_el[3], cached_el[4]
+        if not force_refresh and cached_el and cached_el[1] == self._fence_rev:
+            if cached_el[0] == rev_sig:
+                return cached_el[2], cached_el[3], cached_el[4]
+            if self._prefer_bg_cold_dense and len(cached_el[2]) >= 400:
+                self._schedule_bg_eligible_refresh(cid, peers_t)
+                return cached_el[2], cached_el[3], cached_el[4]
 
         # Fast-path: check if ANY erasure fence exists (<0.05ms); avoids 2k correlated subqueries when empty!
         cur_f = await self.ro_conn.execute("SELECT 1 FROM memory_erasure_fences LIMIT 1")
@@ -2465,7 +2524,7 @@ class MemoryEngine:
         alpha = float(pol.get("alpha", 0.005))
 
         # Resolve active 1-hop federated peer chats (bilateral & non-DM verified!)
-        fed_peers = await self.get_federated_peers(cid)
+        fed_peers = await self.get_federated_peers(cid, pol_self=pol)
         peer_ids = [int(p["chat_id"]) for p in fed_peers]
         peer_titles = {int(p["chat_id"]): str(p["title"]) for p in fed_peers}
         allowed_scopes = [cid, *peer_ids]

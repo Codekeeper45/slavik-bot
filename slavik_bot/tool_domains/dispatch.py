@@ -381,14 +381,16 @@ class ToolDispatchMixin:
                     p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
                     aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
                     overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
+                    # Match user intent regexes against user's actual Russian trigger_text (not LLM's English art prompt!)
+                    _intent_txt = (c.trigger_text or "").strip() or prompt
                     # A brand-new standalone order starting with «нарисуй/сгенерируй/создай...» with low overlap is NEVER hijacked as an amendment!
                     is_fresh_standalone_order = is_fresh_art_order(
-                        prompt, edit_mode=bool(args.get("edit_mode", False)), replied_to_job=replied_to_job,
+                        _intent_txt, edit_mode=bool(args.get("edit_mode", False)), replied_to_job=replied_to_job,
                         overlap=overlap, same_user=same_user)
                     is_amendment_phrase = bool(
                         re.search(
                             r"^\s*(?:и\s+|а\s+|ещ[её]\s+|только\s+)?(?:добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|сделай\s+(?:его|её|ее|их|фон|цвет|глаза|руки)|вместо|без\s+)",
-                            prompt.lower(),
+                            _intent_txt.lower(),
                         )
                     )
                     is_clarification_like = bool(
@@ -617,8 +619,9 @@ class ToolDispatchMixin:
                 if not prompt:
                     return "Не указано описание стикер-сета."
                 active_jobs_s = c.art.get_active_jobs(c.chat_id)
-                if active_jobs_s and ((not c.is_owner and int(active_jobs_s[-1].get("age_sec") or 0) < 90) or int(active_jobs_s[-1].get("age_sec") or 0) < 40):
-                    aj = active_jobs_s[-1]
+                _own_aj_s = next((j for j in reversed(active_jobs_s) if c.sender_id and int(j.get("user_id") or 0) == int(c.sender_id)), None)
+                if _own_aj_s and ((not c.is_owner and int(_own_aj_s.get("age_sec") or 0) < 90) or int(_own_aj_s.get("age_sec") or 0) < 40):
+                    aj = _own_aj_s
                     return (
                         f"В этом чате прямо сейчас уже выполняется генерация #{aj['job_id']} («{str(aj.get('raw_request') or '')[:70]}», идёт {aj.get('age_sec', 0)}с). "
                         "Не запускаю дубль — скажи коротко, что прошлый заказ ещё рисуется."

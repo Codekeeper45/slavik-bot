@@ -753,10 +753,24 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.post("/api/stickers/sync-vision", dependencies=[Depends(require_auth)])
     async def sync_stickers_vision(sync: int = 0):
+        if getattr(bot, "_sticker_vision_sync_running", False):
+            return {"ok": True, "already_running": True, "message": "Индексация стикеров и GIF уже выполняется в фоне"}
         if sync:
-            res = await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
-            return {"ok": True, **res}
-        bot._spawn_bg(bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0))
+            bot._sticker_vision_sync_running = True
+            try:
+                res = await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
+                return {"ok": True, **res}
+            finally:
+                bot._sticker_vision_sync_running = False
+
+        async def _run_sync_locked() -> None:
+            bot._sticker_vision_sync_running = True
+            try:
+                await bot.sync_account_stickers(max_per_pack=120, describe_with_vision=True, max_vision_batches=0)
+            finally:
+                bot._sticker_vision_sync_running = False
+
+        bot._spawn_bg(_run_sync_locked(), name="panel_sticker_vision_sync")
         return {"ok": True, "started": True, "message": "Фоновая индексация всех паков и GIF (Vision + OCR + векторы) запущена"}
 
     @app.patch("/api/stickers/{doc_id}", dependencies=[Depends(require_auth)])

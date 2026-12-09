@@ -408,6 +408,7 @@ async def index_stickers_and_gifs_in_vec(
     *,
     stickers: Optional[Sequence[dict[str, Any]]] = None,
     gifs: Optional[Sequence[dict[str, Any]]] = None,
+    is_busy: Optional[Any] = None,
 ) -> dict[str, int]:
     """Index all approved stickers & saved GIFs into HybridVectorMemory (BM25 + gemini-embedding-2)."""
     if vec_mem is None:
@@ -464,8 +465,21 @@ async def index_stickers_and_gifs_in_vec(
             "text": body[:600],
         })
 
-    n_st = await vec_mem.index_items(st_items) if st_items else 0
-    n_gf = await vec_mem.index_items(gf_items) if gf_items else 0
+    async def _index_chunked(items: list[dict[str, Any]]) -> int:
+        total = 0
+        for idx_c in range(0, len(items), 40):
+            if callable(is_busy):
+                for _ in range(15):
+                    if not is_busy():
+                        break
+                    await asyncio.sleep(0.5)
+            total += int(await vec_mem.index_items(items[idx_c : idx_c + 40]))
+            if idx_c + 40 < len(items):
+                await asyncio.sleep(0.05)
+        return total
+
+    n_st = await _index_chunked(st_items) if st_items else 0
+    n_gf = await _index_chunked(gf_items) if gf_items else 0
     return {"stickers_vec": int(n_st), "gifs_vec": int(n_gf)}
 
 
@@ -482,6 +496,7 @@ async def sync_all_account_stickers_and_gifs(
     max_vision_batches: int = 40,
     batch_size: int = 16,
     enable_ocr: bool = True,
+    is_busy: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Index ALL installed sticker packs (up to 120/pack — full packs!) + faved/recent stickers + Saved GIFs,
     batch-describe blind items via 4x4 Vision contact sheets + OCR, and push into HybridVectorMemory."""
@@ -555,10 +570,19 @@ async def sync_all_account_stickers_and_gifs(
         )
         stickers_synced += 1
 
+    async def _yield_if_busy() -> None:
+        if not callable(is_busy):
+            return
+        for _ in range(20):
+            if not is_busy():
+                return
+            await asyncio.sleep(0.5)
+
     # 1. ALL installed sticker packs (full packs, no arbitrary 20-sticker cap!)
     try:
         all_st = await client(GetAllStickersRequest(hash=0))
         for sset in (getattr(all_st, "sets", None) or [])[:max_packs]:
+            await _yield_if_busy()
             try:
                 s_short = str(getattr(sset, "short_name", "") or "")
                 s_title = str(getattr(sset, "title", "") or s_short)
@@ -640,6 +664,7 @@ async def sync_all_account_stickers_and_gifs(
         for start in range(0, len(blind_st), max(1, batch_size)):
             if batches_used >= batches_budget:
                 break
+            await _yield_if_busy()
             chunk = blind_st[start : start + batch_size]
             imgs: list[Image.Image] = []
             metas: list[dict[str, Any]] = []
@@ -698,6 +723,7 @@ async def sync_all_account_stickers_and_gifs(
         for start in range(0, len(blind_gf), 12):
             if batches_used >= batches_budget:
                 break
+            await _yield_if_busy()
             chunk = blind_gf[start : start + 12]
             imgs_g: list[Image.Image] = []
             metas_g: list[dict[str, Any]] = []
@@ -734,7 +760,7 @@ async def sync_all_account_stickers_and_gifs(
                 described_gifs += 1
 
     # 5. Vector-index all approved stickers & GIFs for instant semantic search!
-    vec_stats = await index_stickers_and_gifs_in_vec(db, vec_mem)
+    vec_stats = await index_stickers_and_gifs_in_vec(db, vec_mem, is_busy=is_busy)
     log.info(
         "Full sticker/GIF sync complete: packs=%d stickers=%d (vision+%d) gifs=%d (vision+%d) vec=%s",
         packs_synced, stickers_synced, described_stickers, gifs_synced, described_gifs, vec_stats,
@@ -759,6 +785,7 @@ async def search_stickers_hybrid(
     chat_id: int = 0,
     limit: int = 8,
     recent_doc_ids: Optional[set[int]] = None,
+    use_vector: bool = True,
 ) -> tuple[list[dict[str, Any]], float]:
     """Hybrid semantic (vec_index) + lexical/emoji/OCR/pack search across ALL account + chat stickers.
     Returns (ranked_sticker_rows, top_score)."""
@@ -781,10 +808,14 @@ async def search_stickers_hybrid(
         scores[did] = scores.get(did, 0.0) + (1.2 if (pk or em) else 0.75) / (1.0 + 0.18 * (rank - 1))
 
     # 2. Semantic vector + FTS5 leg via HybridVectorMemory (strictly chat_scope=0 + current chat_id!)
+    lex_ids = set(by_id.keys())
     if vec_mem is not None and q and not pk:
         scopes = [0] + ([int(chat_id)] if int(chat_id or 0) != 0 else [])
+        _vh_kw: dict[str, Any] = {"kinds": ["sticker"], "limit": 14, "use_rerank": False}
+        if not use_vector:
+            _vh_kw["use_vector"] = False
         vec_tasks = [
-            vec_mem.hybrid_search(sc, q, kinds=["sticker"], limit=14, use_rerank=False)
+            vec_mem.hybrid_search(sc, q, **_vh_kw)
             for sc in scopes
         ]
         vec_results = await asyncio.gather(*vec_tasks, return_exceptions=True)
@@ -798,6 +829,9 @@ async def search_stickers_hybrid(
                 if not did:
                     continue
                 cos = float(h.get("cosine") or 0.0)
+                # Reject weak unrelated vec-only hits when lexical leg had no match for this item
+                if did not in lex_ids and use_vector and cos > 0.0 and cos < 0.38:
+                    continue
                 vec_hits.append((did, cos, rank))
                 if did not in by_id:
                     missing_ids.append(did)
@@ -845,6 +879,7 @@ async def search_gifs_hybrid(
     chat_id: int = 0,
     limit: int = 6,
     recent_doc_ids: Optional[set[int]] = None,
+    use_vector: bool = True,
 ) -> tuple[list[dict[str, Any]], float]:
     """Hybrid semantic + lexical search across account Saved GIFs and chat-seen GIFs."""
     recent = set(recent_doc_ids or ()) | (get_recent_sent_docs(chat_id) if chat_id else set())
@@ -862,8 +897,11 @@ async def search_gifs_hybrid(
 
     if vec_mem is not None and q:
         scopes = [0] + ([int(chat_id)] if int(chat_id or 0) != 0 else [])
+        _vg_kw: dict[str, Any] = {"kinds": ["gif"], "limit": 10, "use_rerank": False}
+        if not use_vector:
+            _vg_kw["use_vector"] = False
         vec_results = await asyncio.gather(
-            *(vec_mem.hybrid_search(sc, q, kinds=["gif"], limit=10, use_rerank=False) for sc in scopes),
+            *(vec_mem.hybrid_search(sc, q, **_vg_kw) for sc in scopes),
             return_exceptions=True,
         )
         for vr in vec_results:
@@ -916,7 +954,10 @@ def to_gif_search_query(query: str) -> str:
             continue
         hit = _RU_TO_EN_GIF_MAP.get(tok)
         if not hit and len(tok) >= 4:
-            hit = next((v for k, v in _RU_TO_EN_GIF_MAP.items() if k.startswith(tok[:4]) or tok.startswith(k[:4])), None)
+            hit = next(
+                (v for k, v in _RU_TO_EN_GIF_MAP.items() if len(k) >= 4 and (k.startswith(tok[:4]) or tok.startswith(k[:4]))),
+                None,
+            )
         if hit and hit not in en_parts:
             en_parts.append(hit)
     if en_parts:
@@ -1094,7 +1135,7 @@ async def search_live_telegram_sticker(
 
     if query.strip():
         q_tries: list[str] = [query.strip()[:64]]
-        en_tr = _translate_ru_gif_query(query)
+        en_tr = to_gif_search_query(query)
         if en_tr and en_tr.lower() != q_tries[0].lower():
             q_tries.append(en_tr[:64])
         for q_cur in q_tries:
@@ -1107,7 +1148,7 @@ async def search_live_telegram_sticker(
                     client(
                         SearchStickersRequest(
                             q=q_cur,
-                            emoticons=[],
+                            emoticon="",
                             lang_code=["ru", "en"],
                             offset=0,
                             limit=12,
@@ -1206,6 +1247,8 @@ async def send_gif_from_tool(
             match = cands[0]
 
     # 1. Try sending matched saved/chat GIF natively by InputDocument
+    allow_links = bool(c.chat.get("allow_tg_links", 1))
+    quota_consumed = False
     if match is not None and c.client is not None:
         eff_did = int(match["doc_id"])
         try:
@@ -1217,8 +1260,10 @@ async def send_gif_from_tool(
         expired = False
         try:
             executor._consume_media_send()
+            quota_consumed = True
             sent_sid = await c.sender.send_file_safe(
-                c.client, c.chat_id, inp, caption=caption, reply_to=c.msg_id, action="video", thread_id=c.thread_id
+                c.client, c.chat_id, inp, caption=caption, reply_to=c.msg_id, action="video",
+                thread_id=c.thread_id, allow_tg_links=allow_links,
             )
         except FileReferenceExpiredError:
             # Refresh from account's Saved GIFs
@@ -1235,7 +1280,8 @@ async def send_gif_from_tool(
                 refreshed = None
             if refreshed is not None:
                 sent_sid = await c.sender.send_file_safe(
-                    c.client, c.chat_id, refreshed, caption=caption, reply_to=c.msg_id, action="video", thread_id=c.thread_id
+                    c.client, c.chat_id, refreshed, caption=caption, reply_to=c.msg_id, action="video",
+                    thread_id=c.thread_id, allow_tg_links=allow_links,
                 )
             else:
                 expired = True
@@ -1261,25 +1307,38 @@ async def send_gif_from_tool(
     if not live.get("ok"):
         return str(live.get("error") or f"Гифка по запросу «{q_eff}» не найдена в @gif.")
 
-    executor._consume_media_send()
+    if not quota_consumed:
+        executor._consume_media_send()
     chosen_doc = live.get("document")
     sent_sid = None
     if chosen_doc is not None:
         sent_sid = await c.sender.send_file_safe(
-            c.client, c.chat_id, chosen_doc, caption=caption, reply_to=c.msg_id, action="video", thread_id=c.thread_id
+            c.client, c.chat_id, chosen_doc, caption=caption, reply_to=c.msg_id, action="video",
+            thread_id=c.thread_id, allow_tg_links=allow_links,
         )
     else:
+        from .burst_sender import _extract_sent_msg_id
         peer = await c.client.get_input_entity(int(c.chat_id))
-        rep_obj = InputReplyToMessage(reply_to_msg_id=int(c.msg_id)) if int(c.msg_id or 0) > 0 else None
-        upd = await c.client(
-            SendInlineBotResultRequest(
-                peer=peer,
-                query_id=int(live.get("query_id") or 0),
-                id=str(getattr(live.get("result"), "id", "")),
-                reply_to=rep_obj,
+        eff_rt = int(c.msg_id or 0) or (int(c.thread_id or 0) if int(c.thread_id or 0) > 0 else 0)
+        rep_obj = (
+            InputReplyToMessage(
+                reply_to_msg_id=eff_rt,
+                top_msg_id=(int(c.thread_id) if int(c.thread_id or 0) > 0 else None),
             )
+            if eff_rt > 0
+            else None
         )
-        sent_sid = getattr(upd, "id", None)
+        req_il = SendInlineBotResultRequest(
+            peer=peer,
+            query_id=int(live.get("query_id") or 0),
+            id=str(getattr(live.get("result"), "id", "")),
+            reply_to=rep_obj,
+        )
+        if getattr(c, "sender", None) is not None and hasattr(c.sender, "run_action_safe"):
+            upd = await c.sender.run_action_safe(int(c.chat_id), lambda: c.client(req_il), remember_own=False)
+        else:
+            upd = await c.client(req_il)
+        sent_sid = _extract_sent_msg_id(upd) or getattr(upd, "id", None)
 
     gdesc = str(live.get("desc") or q_eff)[:180]
     gtags = str(live.get("tags") or live.get("effective_query") or "")[:160]

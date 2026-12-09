@@ -3425,7 +3425,8 @@ class Database:
         sql.append("ORDER BY rank ASC LIMIT ?")
         params.append(int(limit))
         try:
-            cur = await self.conn.execute(" ".join(sql), params)
+            rc = self.ro_conn or self.conn
+            cur = await rc.execute(" ".join(sql), params)
             return [dict(r) for r in await cur.fetchall()]
         except Exception:
             return []
@@ -3457,7 +3458,8 @@ class Database:
             params.append(float(end_ts))
         sql.append("ORDER BY ts DESC LIMIT ?")
         params.append(int(limit))
-        cur = await self.conn.execute(" ".join(sql), params)
+        rc = self.ro_conn or self.conn
+        cur = await rc.execute(" ".join(sql), params)
         return [dict(r) for r in await cur.fetchall()]
 
     async def load_vec_vectors_only(
@@ -3488,26 +3490,29 @@ class Database:
             params.append(float(end_ts))
         sql.append("ORDER BY ts DESC LIMIT ?")
         params.append(int(limit))
-        cur = await self.conn.execute(" ".join(sql), params)
+        rc = self.ro_conn or self.conn
+        cur = await rc.execute(" ".join(sql), params)
         return [(int(r["id"]), r["vec"]) for r in await cur.fetchall()]
 
     async def get_vec_items_by_ids(self, ids: list[int]) -> dict[int, dict[str, Any]]:
         clean_ids = [int(x) for x in ids if int(x) > 0]
-        if not clean_ids or self.conn is None:
+        rc = self.ro_conn or self.conn
+        if not clean_ids or rc is None:
             return {}
         ph = ",".join("?" for _ in clean_ids)
-        cur = await self.conn.execute(
+        cur = await rc.execute(
             f"SELECT id, chat_id, thread_id, kind, ref_id, ts, author, text FROM vec_index WHERE id IN ({ph})",
             clean_ids,
         )
         return {int(r["id"]): dict(r) for r in await cur.fetchall()}
 
     async def get_vector_stats(self) -> dict[str, Any]:
-        cur = await self.conn.execute(
+        rc = self.ro_conn or self.conn
+        cur = await rc.execute(
             "SELECT COUNT(*) AS total, SUM(CASE WHEN vec IS NOT NULL THEN 1 ELSE 0 END) AS with_vec, COUNT(DISTINCT chat_id) AS chats FROM vec_index"
         )
         r = dict(await cur.fetchone() or {})
-        cur_sc = await self.conn.execute("SELECT COUNT(*) AS cnt FROM media_safety_cache")
+        cur_sc = await rc.execute("SELECT COUNT(*) AS cnt FROM media_safety_cache")
         r["safety_cache"] = int((await cur_sc.fetchone())["cnt"])
         return r
 

@@ -113,6 +113,7 @@ class TurnLedger:
         replied: bool = False,
         sent_texts: bool = False,
         progress_art: bool = False,
+        clicked_button: bool = False,
     ) -> bool:
         return bool(
             sent_voice
@@ -120,6 +121,7 @@ class TurnLedger:
             or replied
             or sent_texts
             or progress_art
+            or clicked_button
             or self.sent_media_ids
             or self.sent_text_ids
             or self.has_reaction()

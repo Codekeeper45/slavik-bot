@@ -378,9 +378,11 @@ async def verify_mashup_speakers_async(
             e, v = _ta_spk_key(expected_s), _ta_spk_key(seen_s)
             if not v or not e:
                 return True
-            if e == v or e in v or v in e:
+            if e == v:
                 return True
             if e == "клод" and v.startswith("клод"):
+                return True
+            if v == "клод" and e.startswith("клод"):
                 return True
             return False
 
@@ -444,14 +446,6 @@ def record_sent_mashup_manifest(
     try:
         ws_dir = fp.parent
         comp = ws_dir / f"{fp.stem}_clips.json"
-        if not comp.is_file() and dur_i >= 3:
-            recent_cj = sorted(
-                (p for p in ws_dir.glob("*_clips.json") if p.is_file() and (time.time() - p.stat().st_mtime) <= 600),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if recent_cj:
-                comp = recent_cj[0]
         if not comp.is_file():
             return default_desc
         clips_raw = json.loads(comp.read_text(encoding="utf-8"))
@@ -488,7 +482,12 @@ def record_sent_mashup_manifest(
         return default_desc
 
 
-def build_workspace_mashup_context(ws_root: Path, *, target_msg_ids: list[int]) -> tuple[str, float]:
+def build_workspace_mashup_context(
+    ws_root: Path,
+    *,
+    target_msg_ids: list[int],
+    is_edit_intent: bool = True,
+) -> tuple[str, float]:
     """Read `mashup_manifest.json` + exact clip list for the mashup being edited so `video_director`
     starts with 100% visibility into existing clips on disk instead of rebuilding blindly from scratch."""
     try:
@@ -501,14 +500,14 @@ def build_workspace_mashup_context(ws_root: Path, *, target_msg_ids: list[int]) 
         if target_msg_ids:
             tset = {int(x) for x in target_msg_ids if int(x) > 0}
             chosen = next((r for r in reversed(rows) if int(r.get("sent_msg_id") or 0) in tset), None)
-        if chosen is None and rows:
+        if chosen is None and is_edit_intent and rows:
             chosen = rows[-1]
         cj_path: Path | None = None
         if chosen and chosen.get("clips_json"):
             cand = ws_root / Path(str(chosen["clips_json"])).name
             if cand.is_file():
                 cj_path = cand
-        if cj_path is None:
+        if cj_path is None and is_edit_intent:
             cands = sorted(
                 (p for p in ws_root.glob("*_clips.json") if p.is_file()),
                 key=lambda p: p.stat().st_mtime,
