@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
-title: "Модель данных SQLite и управление состоянием"
-description: "Уровень 4: модель данных slavik.db v12.0 (db.py, memory_engine/schema.py с relationship_events, dream_logs и portrait_details.stage, StreamMoments), 73 миграции MIGRATIONS, блокировки _vec_lock/_write_lock, history_sync.py и файловые состояния (data/outbox/, cache/archive_words/bad_speakers.json, mashup_manifest.json)."
+title: "База данных SQLite и управление состоянием (v13)"
+description: "Уровень 4: модель данных slavik.db v13 (db.py, memory_engine/schema.py с расширенной relationship_events, memory_media_links, sent_media_log и unified family='self'), 79 миграций MIGRATIONS (вкл. chats.afterthought_enabled), retention-pin в rotate_chat_auto_gallery, блокировки _vec_lock/_write_lock и history_sync.py."
 tags:
   - reference
   - database
@@ -12,7 +12,7 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-09T19:10:42.090Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
@@ -22,11 +22,15 @@ sources:
     resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
+  - id: openwiki-source-95400467329b6672a78443a9
+    resource: repo://slavik_bot/memory_engine/visual_memory.py
   - id: openwiki-source-dfd9270c3c67733eef9cdb15
     resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+  - id: openwiki-source-d13c129048288b0b1d570c33
+    resource: repo://slavik_bot/web_panel.py
+generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -84,7 +88,7 @@ erDiagram
 | Таблица | Назначение |
 | :--- | :--- |
 | `settings` | Глобальные KV-настройки рантайма (`chat_model`, `aux_model`, `video_model`, `video_director_model`, `tier_specs_json`, `pricing_config_json`, `cliproxy_management_password` — фильтруется из `/api/status` и `/api/settings`, пороги ИИ-Оценщика, шортнеймы стикерпаков). |
-| `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`, **`dream_enabled`** по умолчанию `0`). |
+| `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`, `dream_enabled` по умолчанию `0`, **`afterthought_enabled`** по умолчанию `0` — тумблер батч-рефлексии «Послевкусие» `v13`). |
 | `messages` | Локальный архив сообщений Telegram (до `max_stored_msgs_per_chat = 25000` на чат, поддержка `thread_id` форумов, `reactions_json` для `get_top_liked_bot_replies()`; индексы по `(chat_id, ts)`, `(chat_id, msg_id)`, `(chat_id, thread_id, ts)`, `(chat_id, sender_id, ts)`, `(chat_id, media_type, ts)`). |
 | `chat_summaries` | Сжатая память чата (`rolling_summary`), `last_summarized_msg_id` и `daily_pulse` / `pulse_date`. |
 | `personas`, `lore` | Пресеты персон (6 встроенных + кастомные с `voice_id`/`tts_provider`) и база локального/личного лора (`kind='community'` vs `kind='self'` для `self_*`/`self_note_*`, ранжированный поиск `search_lore()` с 3-буквенными русскими стеммами, границами слов, взвешиванием по `focus_text` и поддержкой `cooldown_slugs`). |
@@ -112,10 +116,11 @@ erDiagram
 ### 4. Память 3.0, граф, федерация и приватность (`memory_engine/schema.py`)
 | Таблица | Назначение |
 | :--- | :--- |
-| `memory_items` + `memory_fts_v3` (FTS5) | Версионированное каноническое хранилище L1/L2/L3/experience с уникальным активным слотом `idx_mem_items_active_slot`, композитным индексом ускорения System 1 `idx_mem_items_scope_status_fam` (`schema.py:71`) и индексированным по `scope` FTS5. |
+| `memory_items` + `memory_fts_v3` (FTS5) | Версионированное каноническое хранилище L1/L2/L3/experience и **`family='self'`** (в `v13` сюда перенесена автобиография `self_evolution` со стабильным головным ID `E-<id> == M-<id>` и `superseded`-историей) с уникальным активным слотом `idx_mem_items_active_slot`, композитным индексом `idx_mem_items_scope_status_fam` (`schema.py:71`) и индексированным по `scope` FTS5. |
 | `memory_evidence`, `memory_derivations`, `memory_item_people`, `entity_aliases` | Двунаправленный журнал доказательств L0, происхождение L1↔L2↔L3, привязка всех упомянутых людей с композитным индексом `idx_mem_people_item_uid` (`schema.py:117`) и алиасы участников. |
-| `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`, **`stage`** для гистерезиса стадий отношений) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
-| `relationship_events`, `dream_logs` | Фазы 2 и 3 (`schema.py#L156-L186`): `relationship_events` — таймлайн значимых совместных эпизодов `(chat_id, user_id, kind, summary, msg_id, salience, created_at)` (наполняется из сна, `_compress_history`, `_reflect_episode` и одноразового идемпотентного бэкфилла `backfill_relationship_events()` с меткой `rel_events_backfilled_v1`; полностью зачищается при `forget_user()`); `dream_logs` — журнал ночных «Снов» `(chat_id, dream_date, model, tokens, cost_usd, summary_md, stats_json)`. |
+| `situation_details`, `portrait_details`, `memory_edges` | Типизированные расширения: Eq. 3 `heat`/`stage`, L3-вектор отношений (`respect`, `trust`, `friction`, `stage` для гистерезиса стадий отношений) и ассоциативные рёбра графа (`active`, `suppressed_by_admin`). |
+| `relationship_events`, `dream_logs` | Расширено в `v13` (`schema.py#L157-L180`, `engine.py#L450-L471`): `relationship_events` хранит парные эпизоды с опорами `slavik_action`, `human_reaction`, `unresolved_note`, `reaction_msg_id`, `evidence_kind`, а также **`turn_id`**, **`bot_msg_ids_json`**, **`refs_json`**, **`author`** (`slavik` / `slavik_afterthought` / `dream` / `code` / `extractor` / `legacy`) и **`status`** (`accepted` / `candidate` / `archived`). Индекс `idx_rel_events_chat_user_status` создаётся строго после `ALTER TABLE`-миграций в `MemoryEngine.ensure_schema()` (защита от `no such column: status` на существующих БД). `dream_logs` — журнал ночных «Снов». |
+| `memory_media_links`, `sent_media_log` (`v13`) | Добровольная визуально-стикерная память (`schema.py#L428-L454`): `memory_media_links(item_version_id, scope_chat_id, media_source, media_key, role_in_memory, created_at)` связывает `memory_items` с `sticker`/`gif`/`vault`/`chat_msg`/`art_gen`/`visual_entity` (с индексом `idx_mem_media_scope` для `~0.05 мс` пречека в System 1 и **retention-pin** в `db.rotate_chat_auto_gallery()`, защищающим связанные `auto_photo`/`auto_sticker` от ротации); `sent_media_log(chat_id, msg_id, media_source, media_key, turn_id, created_at)` хранит карту доставленных медиа на диске (переживает рестарты, чистится старше 60 дней). |
 | `memory_epochs`, `memory_erasure_fences` | Монотонные эпохи `(chat_id, user_id)` и нестираемые барьеры GDPR `forget_user`. |
 | `memory_policy`, `memory_snapshots`, `memory_jobs`, `memory_verified_uses`, `memory_null_calibrations` | Наследуемая политика чата (`legacy`/`lite`/`pro`/`ultra`), кэш-стабильные снимки мира, очередь System 2, журнал реальных использований и калибровка «нулевых» максимумов Eq. 1. |
 | `chat_federation_links`, `chat_window_state` | Связи кросс-чат федерации Eq. 5 (`chat_a < chat_b`, `auto`/`linked`/`blocked`) и монотонный якорь `anchor_msg_id` скользящего окна диалога. |
@@ -132,11 +137,11 @@ erDiagram
 
 ---
 
-## Автоматические миграции (`MIGRATIONS` в `db.py#L648-L724`, `#L810-L915`)
+## Автоматические миграции (`MIGRATIONS` в `db.py#L648-L750`, `#L810-L925`)
 
 Вместо внешнего Alembic используется лёгкий идемпотентный механизм при каждом запуске `Database.connect()`:
 1. `executescript(SCHEMA_SQL)` создаёт отсутствующие таблицы и индексы (`CREATE TABLE IF NOT EXISTS`).
-2. `_apply_migrations()` проходит по списку из **73 кортежей** `(table, column, ddl)` (включая `("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0")`), проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`. Отдельно `MemoryEngine.ensure_schema()` идемпотентно добавляет `portrait_details.stage` на существующих БД.
+2. `_apply_migrations()` проходит по списку из **79 кортежей** `(table, column, ddl)` (включая `("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0")` и `("chats", "afterthought_enabled", "INTEGER NOT NULL DEFAULT 0")`), проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`. Отдельно `MemoryEngine.ensure_schema()` идемпотентно добавляет колонки `portrait_details.stage` и v13-колонки `relationship_events` (`turn_id`, `bot_msg_ids_json`, `refs_json`, `author`, `status`), после чего создаёт индекс `idx_rel_events_chat_user_status`, а на старте бота `migrate_self_evolution_to_memory_items()` и `migrate_self_notes_to_evolution()` идемпотентно сводят автобиографию в `memory_items(family='self')`.
 3. `_sync_vec_fts_rowids()` внутри `SAVEPOINT fts_sync` гарантирует 1-в-1 соответствие `vec_fts.rowid == vec_index.id` (и перестраивает FTS5 при расхождении счётчиков).
 
 ## Синхронизация истории (`history_sync.py`) и приватные бэкапы (`export_chat_context`)
@@ -201,7 +206,8 @@ erDiagram
 
 ### Подтверждённые факты
 - В `slavik.db` определены базовые таблицы `SCHEMA_SQL`, таблицы Памяти 3.0 / RefEngine `MEMORY3_DDL` (вкл. 3 FTS5-индекса `vec_fts`, `memory_fts_v3`, `media_ocr_fts`) и таблицы `media_sources`/`media_transcripts` из `StreamMoments`.
-- `Database._apply_migrations()` автоматически применяет **73** инкрементальных добавления колонок (включая `chats.dream_enabled`) и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
+- `Database._apply_migrations()` автоматически применяет **79** инкрементальных добавлений колонок (включая `chats.dream_enabled` и `chats.afterthought_enabled`) и проверяет 1-в-1 соответствие `vec_fts.rowid == vec_index.id`.
+- `Database.rotate_chat_auto_gallery()` (`db.py#L2517-L2565`) защищает retention-pin запросом `NOT EXISTS (... memory_media_links ...)` все `auto_photo`/`auto_sticker`, привязанные к активным личным воспоминаниям Славика.
 - `Database.prune_old_records()` ограничивает рост журнальных таблиц ежечасно, а `save_messages_batch()` в `history_sync.py` сохраняет исторические окна без обрезки старых строк.
 - 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 
