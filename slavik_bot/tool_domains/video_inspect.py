@@ -136,4 +136,19 @@ class VideoInspectMixin:
                     await self.ctx.db.update_message_media_desc(self.ctx.chat_id, mid_inspected, str(res["text"])[:500])
             except Exception:
                 pass
+        if self.ctx.db is not None and res.get("text"):
+            try:
+                from ..search_notebook import record_search_finding
+                await record_search_finding(
+                    self.ctx.db,
+                    chat_id=self.ctx.chat_id,
+                    thread_id=int(self.ctx.thread_id or 0),
+                    tool_name="inspect_video",
+                    query_summary=f"видео {source_label}"[:120],
+                    compact_digest=f"{source_label}: {str(res['text']).replace(chr(10), ' ').strip()[:260]}"[:360],
+                    msg_ids=([mid_inspected] if mid_inspected > 0 else []),
+                    full_payload=out_txt,
+                )
+            except Exception:
+                pass
         return out_txt

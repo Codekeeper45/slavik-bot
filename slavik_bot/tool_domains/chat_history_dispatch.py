@@ -243,6 +243,16 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
                     f"По фильтру min_chars={min_ch_arg} длинных сообщений не найдено (хотя коротких совпадений было {bef_mc}). "
                     f"Повтори `chat_search` с меньшим `min_chars` (например, 80 или 0) или с `timeline=True`."
                 )
+            res_snd_empty = (stats or {}).get("resolved_sender")
+            if isinstance(res_snd_empty, dict) and res_snd_empty.get("user_id") and (q_arg or qs_arg):
+                rs_nm = str(res_snd_empty.get("name") or snd_arg)
+                q_disp = ", ".join(([q_arg] if q_arg else []) + qs_arg)[:90]
+                return (
+                    f"У автора «{rs_nm}» [id={res_snd_empty['user_id']}] точных совпадений по словам «{q_disp}» не нашлось. "
+                    f"Если ищешь его посты/разборы без привязки к буквальной фразе, вызови "
+                    f"`chat_search(sender='{rs_nm}', min_chars=180, timeline=True)` БЕЗ `query`/`queries` "
+                    "(или проверь по смыслу через `hybrid_search`)."
+                )
             return (
                 "По этому запросу в ленте чата точных совпадений не найдено. "
                 "Если искал по смыслу, локальный мем, лор или медиа-сейф — проверь через `hybrid_search(query=...)` "

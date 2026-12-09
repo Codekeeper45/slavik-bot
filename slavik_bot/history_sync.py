@@ -16,9 +16,106 @@ from typing import Any, Optional
 log = logging.getLogger("slavik.history_sync")
 
 _CHAT_LOCKS: dict[int, asyncio.Lock] = {}
+_CLIENT_RECONNECT_LOCKS: dict[int, asyncio.Lock] = {}
 # Remember verified-empty deleted-message gaps so supergroup spam purges are not rescanned forever.
 _EMPTY_HOLES_CACHE: dict[tuple[int, int, int], float] = {}
 _EMPTY_HOLE_TTL_SEC = 6 * 3600.0
+
+
+def is_tg_tl_or_disconnect_error(exc: BaseException) -> bool:
+    """Detect Telegram unknown-TL-constructor errors or dropped MTProto sockets."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in msg
+        for tok in (
+            "constructor id",
+            "typenotfounderror",
+            "while disconnected",
+            "not connected",
+            "connectionerror",
+            "connection reset",
+            "incomplete read",
+        )
+    )
+
+
+async def ensure_tg_connected(client: Any, *, force_reconnect: bool = False) -> bool:
+    """Idempotently ensure a Telethon client is connected (self-heals after unknown TL constructor drops)."""
+    if client is None:
+        return False
+    is_conn_fn = getattr(client, "is_connected", None)
+    connect_fn = getattr(client, "connect", None)
+    if not callable(connect_fn):
+        return True
+    try:
+        already = bool(is_conn_fn()) if callable(is_conn_fn) else True
+        if already and not force_reconnect:
+            return True
+    except Exception:
+        already = False
+    cid_key = id(client)
+    lk = _CLIENT_RECONNECT_LOCKS.get(cid_key)
+    if lk is None:
+        if len(_CLIENT_RECONNECT_LOCKS) > 32:
+            _CLIENT_RECONNECT_LOCKS.clear()
+        lk = asyncio.Lock()
+        _CLIENT_RECONNECT_LOCKS[cid_key] = lk
+    async with lk:
+        try:
+            if not force_reconnect and callable(is_conn_fn) and is_conn_fn():
+                return True
+            if force_reconnect and callable(is_conn_fn) and is_conn_fn():
+                disc = getattr(client, "disconnect", None)
+                if callable(disc):
+                    try:
+                        await asyncio.wait_for(disc(), timeout=4.0)
+                    except Exception:
+                        pass
+            await asyncio.wait_for(connect_fn(), timeout=12.0)
+            return bool(is_conn_fn()) if callable(is_conn_fn) else True
+        except Exception as e:
+            log.warning("ensure_tg_connected failed: %s", str(e)[:140])
+            return False
+
+
+async def safe_fetch_tg_batch(
+    client: Any,
+    chat_id: int,
+    kwargs: dict[str, Any],
+) -> tuple[list[Any], Optional[int], bool]:
+    """Fetch one `get_messages` page safely; recovers from Telethon unknown-Constructor-ID / disconnects.
+
+    Returns `(batch, skip_to_offset_id, fatal_stop)`.
+    """
+    await ensure_tg_connected(client)
+    try:
+        batch = list(await client.get_messages(chat_id, **kwargs) or [])
+        return batch, None, False
+    except Exception as e:
+        if type(e).__name__ == "FloodWaitError":
+            raise
+        if not is_tg_tl_or_disconnect_error(e):
+            log.warning("safe_fetch_tg_batch chat=%s error: %s", chat_id, str(e)[:160])
+            return [], None, True
+        log.warning("safe_fetch_tg_batch chat=%s hit TL/disconnect (%s) -> reconnecting & shrinking batch", chat_id, str(e)[:120])
+        ok_rec = await ensure_tg_connected(client, force_reconnect=True)
+        if not ok_rec:
+            return [], None, True
+        orig_lim = int(kwargs.get("limit") or 100)
+        if orig_lim > 25:
+            small_kw = dict(kwargs)
+            small_kw["limit"] = 25
+            try:
+                batch = list(await client.get_messages(chat_id, **small_kw) or [])
+                return batch, None, False
+            except Exception as e2:
+                if is_tg_tl_or_disconnect_error(e2):
+                    await ensure_tg_connected(client, force_reconnect=True)
+        # Skip past the poisoned message window by stepping offset_id down cleanly if available
+        cur_oid = int(kwargs.get("offset_id") or 0)
+        if cur_oid > 5:
+            return [], max(1, cur_oid - 5), False
+        return [], None, True
 
 # A cached period counts as covered when the oldest local message is within this slack of the
 # requested start (chats are not active every second; quiet nights must not trigger refetches).
@@ -197,6 +294,7 @@ async def sync_history_range(
                     )
 
         try:
+            await ensure_tg_connected(client)
             async for m in client.iter_messages(int(chat_id), **iter_kw):
                 if m is None or getattr(m, "date", None) is None:
                     continue
@@ -259,6 +357,8 @@ async def sync_history_range(
             else:
                 res["stopped"] = f"error: {type(e).__name__}: {str(e)[:160]}"
                 log.warning("sync_history_range chat=%s failed: %s", chat_id, e)
+                if is_tg_tl_or_disconnect_error(e):
+                    await ensure_tg_connected(client, force_reconnect=True)
         finally:
             if batch:
                 try:
