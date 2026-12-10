@@ -90,9 +90,11 @@ from .style_coach import (
     DEFAULT_STYLE_COACH_INTENSITY,
     DEFAULT_STYLE_COACH_MODEL,
     build_style_coach_context,
+    detect_overused_bot_motifs,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
+    should_skip_style_coach_trivial,
 )
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, build_multiturn_messages, format_history_lines, mark_other_topic_rows, name_match_score, normalize_owner_name
@@ -214,7 +216,7 @@ class SlavikUserbot:
         self.llm = llm
         if hasattr(self.llm, "set_usage_callback"):
             self.llm.set_usage_callback(self._on_llm_usage)
-        self.vec_mem = HybridVectorMemory(db, llm)
+        self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
         from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker, SessionMoodTracker
@@ -621,6 +623,11 @@ class SlavikUserbot:
                 await self.art.drain_active_jobs(timeout=25.0)
             except Exception as e:
                 log.warning("Art drain on stop failed: %s", e)
+        if hasattr(self.vec_mem, "flush_pending_embeds"):
+            try:
+                await asyncio.wait_for(self.vec_mem.flush_pending_embeds(), timeout=6.0)
+            except Exception:
+                pass
         all_tasks = (
             list(self._bg_tasks)
             + list(getattr(self.commands, "_auto_del_tasks", set()))
@@ -2564,15 +2571,18 @@ class SlavikUserbot:
                         },
                     },
                 }
+            _dec_allow_nsfw = bool(chat.get("allow_nsfw", 0))
+            _dec_to = 12.0 if _dec_allow_nsfw else 8.0
             res = await asyncio.wait_for(
                 self.llm.decision_evaluate(
                     state=state_str,
                     questions=q_map,
                     model="gemini-decision-1",
                     session_key=f"ctx_reply_{chat_id}",
-                    timeout=8.0,
+                    timeout=_dec_to,
+                    allow_nsfw=_dec_allow_nsfw,
                 ),
-                timeout=9.2,
+                timeout=_dec_to + 1.5,
             )
             lat_ms = int((time.monotonic() - t0_dec) * 1000)
             answers_all = res.get("answers") or {}
@@ -3409,9 +3419,9 @@ class SlavikUserbot:
             )
         if sender_id > 0 and not is_scoped_game_dm:
             msg_cnt, p_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
-            if msg_cnt == 1 or msg_cnt >= 15:
+            if msg_cnt == 1 or msg_cnt >= 40:
                 self._spawn_bg(self.memory.maybe_update_user_facts(chat_id, sender_id, sender_name, sender_username))
-            if p_cnt == 1 or p_cnt >= 14:
+            if p_cnt == 1 or p_cnt >= 35:
                 self._spawn_bg(
                     self.memory.maybe_update_person_portrait(
                         chat_id, sender_id, sender_name, sender_username, owner_id=self.settings.owner_id
@@ -3958,7 +3968,7 @@ class SlavikUserbot:
             ) if hasattr(self, "enrichment") else _empty_dict(),
             self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(),
             self.memory_engine.get_relationship_brief(
-                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4
+                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=recall_query
             ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
         matched_stickers: list[dict[str, Any]] = []
@@ -4154,12 +4164,33 @@ class SlavikUserbot:
                     ]
             except Exception:
                 _self_evo_blk = ""
-        _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-10:]
+        _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-20:]
+        if len(_bot_reps_f) < 16 and hasattr(self.db, "get_recent_bot_interactions"):
+            try:
+                _extra_bot = await self.db.get_recent_bot_interactions(chat_id, limit=20, thread_id=(thread_id or None))
+                _seen_br = set(_bot_reps_f)
+                _older_br = [
+                    str(bt.get("text") or "").strip()
+                    for bt in reversed(_extra_bot or ())
+                    if str(bt.get("text") or "").strip() and str(bt.get("text") or "").strip() not in _seen_br
+                ]
+                _bot_reps_f = (_older_br + _bot_reps_f)[-20:]
+            except Exception:
+                pass
         try:
             from .style_coach import detect_speech_cliche_repetition
-            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f)
+            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f[-10:])
+            _ov_motifs = detect_overused_bot_motifs(_bot_reps_f)
+            _fn_bits: list[str] = []
+            if _ov_motifs:
+                _fn_bits.append(
+                    "заезженные мотивы в твоих недавних репликах (НЕ повторяй без прямого повода от собеседника): "
+                    + ", ".join(f"«{w}» ({n}x)" for w, n in _ov_motifs[:4])
+                )
             if _cl_warns:
-                _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_cl_warns)
+                _fn_bits.extend(_cl_warns)
+            if _fn_bits:
+                _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_fn_bits)
         except Exception:
             _fresh_nudge = ""
         if _is_slavik_persona:
@@ -4415,11 +4446,28 @@ class SlavikUserbot:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
             _sc_mode = str(await self.db.get_setting("style_coach_mode", "editor") or "editor").strip().lower()
-            _skip_sc = (trigger_kind == "bot_callback_prompt") or (_sc_mode == "consult_only")
+            _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+            _trig_has_media = bool(
+                (_trig_row_m and (_trig_row_m.get("media_type") or _trig_row_m.get("media_desc")))
+                or bool(reply_to_id)
+            )
+            _skip_sc = (
+                (trigger_kind == "bot_callback_prompt")
+                or (_sc_mode == "consult_only")
+                or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
+            )
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
-                    _sc_mdl = str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-                    _sc_int = str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip() or DEFAULT_STYLE_COACH_INTENSITY
+                    _sc_mdl = (
+                        str(chat.get("style_coach_model_override") or "").strip()
+                        or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+                        or DEFAULT_STYLE_COACH_MODEL
+                    )
+                    _sc_int = (
+                        str(chat.get("style_coach_intensity_override") or "").strip()
+                        or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
+                        or DEFAULT_STYLE_COACH_INTENSITY
+                    )
                     _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
                     _sc_recalled_lines: list[str] = []
                     if s1_res is not None:
@@ -4437,19 +4485,12 @@ class SlavikUserbot:
                     if sandbox_allowed:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
-                    _recent_own_replies: list[str] = []
-                    for _bt in (recent_bot_turns or ())[:8]:
-                        _bt_t = str(_bt.get("text") or "").strip()
-                        if _bt_t:
-                            _recent_own_replies.append(_bt_t)
-                    if len(_recent_own_replies) < 8:
-                        for _rm_b in reversed(recent or ()):
-                            if _rm_b.get("is_bot") and str(_rm_b.get("text") or "").strip():
-                                _rm_t = str(_rm_b.get("text") or "").strip()
-                                if _rm_t not in _recent_own_replies:
-                                    _recent_own_replies.append(_rm_t)
-                                if len(_recent_own_replies) >= 8:
-                                    break
+                    _recent_own_replies: list[str] = list(_bot_reps_f[-20:])
+                    if len(_recent_own_replies) < 20:
+                        for _bt in (recent_bot_turns or ())[:12]:
+                            _bt_t = str(_bt.get("text") or "").strip()
+                            if _bt_t and _bt_t not in _recent_own_replies:
+                                _recent_own_replies.insert(0, _bt_t)
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         self_profile=self_prof,
@@ -4458,7 +4499,7 @@ class SlavikUserbot:
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
-                        recent_bot_replies=list(reversed(_recent_own_replies[-8:])),
+                        recent_bot_replies=_recent_own_replies[-20:],
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4475,6 +4516,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
+                        max_chars=(2400 if _sc_mode == "editor" else 4400),
                     )
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
@@ -4493,7 +4535,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         reply_preview=reply_block[:400] if reply_block else "",
                         extra_context=_sc_extra_ctx,
-                        timeout=12.0,
+                        timeout=(5.5 if _sc_mode == "editor" else 12.0),
                         mode=_sc_mode,
                     )
                     if isinstance(_sc_out, dict):
@@ -6185,10 +6227,32 @@ class SlavikUserbot:
         t = t.strip()
         # 3. Strip echoed chat-log prefix ("Славик (ты) [ответ на #123]: ")
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
-        # 4. Strip spurious EOS CJK/Hangul token leaks (e.g. gpt-6-luna appending '国产成人' to Russian replies)
-        if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]", trigger_text or ""):
-            if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) >= 8:
-                t = re.sub(r"(?:[\s,.:;!?-]+[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\s]*)+$", "", t).strip()
+        # 4. Strip spurious EOS BPE garbage token leaks (CJK/Hangul, rare non-Russian Cyrillic like 'рҭ',
+        # Thai/Arabic/Devanagari tails, and known BPE gambling spam tokens like 'slotxo' at end of Russian replies)
+        _trig_s = trigger_text or ""
+        if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) >= 8:
+            if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]", _trig_s):
+                t = re.sub(
+                    r"(?:[\s,.:;!?-]+[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\s]*)+$",
+                    "",
+                    t,
+                ).strip()
+            # Rare non-Russian Cyrillic (Abkhaz/Tatar/etc. U+0460-U+052F, e.g. 'рҭ') or Thai/Arabic/Devanagari tail
+            if not re.search(r"[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]", _trig_s):
+                t = re.sub(
+                    r"[\s,.:;!?-]+[А-Яа-яЁё]{0,3}[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f][\u0400-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]{0,12}$",
+                    "",
+                    t,
+                ).strip()
+            # Known BPE gambling/spam EOS tail artifacts (e.g. 'slotxo', 'pgslot', 'gacor', 'maxwin', 'togel', 'sbobet')
+            if re.search(r"[А-Яа-яЁё]", t):
+                _m_spam = re.search(
+                    r"\s+(slotxo|pgslot|joker123|ufabet|sbobet|gacor|maxwin|togel|judol|slot[0-9a-z]{2,6}|toto[0-9]{2,5})\s*$",
+                    t,
+                    flags=re.I,
+                )
+                if _m_spam and _m_spam.group(1).lower() not in _trig_s.lower():
+                    t = t[: _m_spam.start()].rstrip()
         # 5. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
         if not re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t):
             return ""

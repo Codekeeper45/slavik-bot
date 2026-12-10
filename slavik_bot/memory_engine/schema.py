@@ -173,7 +173,9 @@ CREATE TABLE IF NOT EXISTS relationship_events (
     bot_msg_ids_json TEXT NOT NULL DEFAULT '[]',
     refs_json        TEXT NOT NULL DEFAULT '[]',
     author           TEXT NOT NULL DEFAULT 'legacy', -- slavik | slavik_afterthought | dream | code | extractor | legacy
-    status           TEXT NOT NULL DEFAULT 'accepted' -- accepted | candidate | archived
+    status           TEXT NOT NULL DEFAULT 'accepted', -- accepted | candidate | archived
+    last_recalled_at REAL NOT NULL DEFAULT 0.0,
+    recall_count     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
     ON relationship_events(chat_id, user_id, created_at DESC);
@@ -211,6 +213,8 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     suppressed_by_admin INTEGER NOT NULL DEFAULT 0,
     suppress_reason     TEXT NOT NULL DEFAULT '',
     created_at          REAL NOT NULL,
+    last_used_at        REAL NOT NULL DEFAULT 0.0,
+    use_count           INTEGER NOT NULL DEFAULT 0,
     UNIQUE(chat_id, src_version, dst_version, edge_type)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_edges_out ON memory_edges(chat_id, src_version, active, suppressed_by_admin);

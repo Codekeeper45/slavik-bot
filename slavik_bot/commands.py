@@ -2165,7 +2165,11 @@ class CommandHandler:
                     _main_c = chat_row.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
                     _fb_c = [m for i, m in enumerate([_aux_c, _main_c]) if m and m not in [_aux_c, _main_c][:i]]
                     scored, smeta = await self.llm.score_chat_chunks(
-                        blocks, question, model="gemini-decision-1", fallback_models=_fb_c
+                        blocks,
+                        question,
+                        model="gemini-decision-1",
+                        fallback_models=_fb_c,
+                        allow_nsfw=bool(chat_row.get("allow_nsfw", 0)),
                     )
                     picked = sorted([idx for idx, p in scored if p >= 0.22][:5] or [idx for idx, _ in scored[:5]])
                     joined_log = "\n\n---\n\n".join(blocks[i] for i in picked)

@@ -243,8 +243,109 @@ HALF_LIFE_DEFAULTS: dict[str, tuple[float, float]] = {
     "preference": (30.0, 180.0),
     "profile_fact": (90.0, 365.0),
     "culture": (60.0, 365.0),
+    "culture_meme": (5.0, 45.0),
     "experience": (30.0, 180.0),
 }
+
+# Memory 3.1 Synaptic Plasticity: per-edge-type (base_half_life_days, max_half_life_days)
+EDGE_HALF_LIFE_DAYS: dict[str, tuple[float, float]] = {
+    "cooccurrence": (7.0, 45.0),
+    "co_occurs": (7.0, 45.0),
+    "mentions": (7.0, 45.0),
+    "shared_specific_entity": (14.0, 90.0),
+    "temporal_next": (14.0, 90.0),
+    "supports": (30.0, 180.0),
+    "contrasts": (30.0, 180.0),
+    "explicit_reference": (90.0, 365.0),
+    "verified_relation": (90.0, 365.0),
+    "elaborates": (90.0, 365.0),
+    "same_series": (90.0, 365.0),
+    "causes": (90.0, 365.0),
+}
+
+EDGE_PRUNE_THRESHOLD: float = 0.08
+
+# Memory 3.1 Relationship Episode half-life (days) by episode kind
+REL_EVENT_HALF_LIFE_DAYS: dict[str, float] = {
+    "inside_joke": 4.0,
+    "moment": 4.0,
+    "art": 12.0,
+    "praise": 12.0,
+    "debate": 12.0,
+    "dream_note": 14.0,
+    "help": 21.0,
+    "conflict": 21.0,
+    "reconciliation": 21.0,
+    "shift": 25.0,
+    "promise": 30.0,
+}
+
+
+def decayed_edge_weight(
+    base_weight: float,
+    edge_type: str,
+    age_days: float,
+    use_count: int = 0,
+) -> float:
+    """Memory 3.1 Eq. 2+ synaptic decay with capped Hebbian strengthening:
+        H_eff = min(H_max, H_0 * (1 + log2(1 + use_count)))
+        w_eff = base_weight * 2^(-max(0, age_days) / H_eff)
+    Rare, one-off co-occurrences fade naturally; frequently corroborated links persist up to H_max.
+    """
+    w0 = max(0.0, float(base_weight or 0.0))
+    if w0 <= 0.0:
+        return 0.0
+    h0, hmax = EDGE_HALF_LIFE_DAYS.get(str(edge_type or "").strip().lower(), (14.0, 90.0))
+    u = max(0, int(use_count or 0))
+    h_eff = min(hmax, h0 * (1.0 + math.log2(1.0 + float(u))))
+    dt = max(0.0, float(age_days or 0.0))
+    return round(w0 * (2.0 ** (-dt / h_eff)), 6)
+
+
+def score_relationship_event(
+    *,
+    salience: int,
+    kind: str,
+    age_days: float,
+    query_relevance: float = 0.0,
+    last_recalled_age_hours: Optional[float] = None,
+    recall_count: int = 0,
+    has_unresolved: bool = False,
+) -> float:
+    """Memory 3.1 contextual + habituation scoring for relationship episodes:
+        Score = eff_salience * 2^(-age_days / H_kind) * (1 + 1.8 * rel) * refractory_factor
+    - Situational gags (`inside_joke`, `moment`) cool fast (H=4d) and take a refractory fatigue
+      penalty (*0.20) when recently auto-surfaced and NOT mentioned in the current query.
+    - When the user explicitly brings up the topic (`query_relevance > 0`), habituation lifts
+      immediately so Slavik never forgets on-topic lore!
+    - Unresolved promises/open threads retain elevated priority until closed.
+    """
+    k = str(kind or "moment").strip().lower()
+    h = REL_EVENT_HALF_LIFE_DAYS.get(k, 10.0)
+    if has_unresolved:
+        h = max(h, 21.0)
+    sal = max(1.0, min(10.0, float(salience or 5)))
+    if has_unresolved:
+        sal = max(sal, 7.5)
+    dt = max(0.0, float(age_days or 0.0))
+    rel = max(0.0, min(1.0, float(query_relevance or 0.0)))
+
+    time_decay = 2.0 ** (-dt / h)
+    ctx_boost = 1.0 + 1.8 * rel
+
+    # Habituation / refractory fatigue ONLY when auto-surfacing off-topic (`rel == 0`)
+    refractory = 1.0
+    if rel <= 0.0 and not has_unresolved and k in ("inside_joke", "moment"):
+        if last_recalled_age_hours is not None and last_recalled_age_hours >= 0.0:
+            if last_recalled_age_hours < 24.0:
+                # 0.20 right after surfacing, smoothly recovering toward 1.0 over 24h
+                refractory = 0.20 + 0.80 * (last_recalled_age_hours / 24.0)
+        rc = max(0, int(recall_count or 0))
+        if rc >= 3:
+            # Repeatedly surfaced gags rest progressively longer when off-topic
+            refractory *= max(0.25, 1.0 / (1.0 + 0.35 * (rc - 2)))
+
+    return round(sal * time_decay * ctx_boost * refractory, 6)
 
 
 def effective_half_life(kind: str, verified_uses: int) -> float:

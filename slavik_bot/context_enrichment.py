@@ -776,6 +776,7 @@ class ContextEnrichmentEngine:
                         raw_av = await asyncio.wait_for(client.download_profile_photo(ent, file=bytes), timeout=5.0)
                         if raw_av and len(raw_av) <= 6_000_000:
                             vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                            use_muse_av = (not chat_allow_nsfw) and bool(getattr(self.settings, "openrouter_api_key", ""))
                             vd = await self.llm.vision_describe(
                                 raw_av,
                                 mime_type="image/jpeg",
@@ -783,7 +784,8 @@ class ContextEnrichmentEngine:
                                     "Кратко и точно (1 предложение, до 22 слов) опиши персонажа/человека/мем на этой аватарке "
                                     "(главные приметы, стиль и текст, если есть)."
                                 ),
-                                model=vis_mdl,
+                                model=("openrouter/meta/muse-ember-1.1:free" if use_muse_av else vis_mdl),
+                                fallback_models=(["openrouter/meta/muse-ember", vis_mdl] if use_muse_av else None),
                                 allow_nsfw=chat_allow_nsfw,
                             )
                             if vd and vd.strip():

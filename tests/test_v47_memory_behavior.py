@@ -31,7 +31,7 @@ def test_1_prompt_diet_and_schema_budget() -> None:
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     assert p_slavik["temperature"] == 1.0, f"Expected default temperature 1.0, got {p_slavik['temperature']}"
     assert "Если не понял контекст или чего-то не хватает — коротко переспроси" not in SLAVIK_DEEP_PROMPT
-    assert "НИКОГДА не говори «хз / не знаю / не помню" in SLAVIK_DEEP_PROMPT
+    assert "ЭПИСТЕМИЧЕСКОЕ ЯДРО" in SLAVIK_DEEP_PROMPT and "Не выдумывай факты" in SLAVIK_DEEP_PROMPT
     assert "АНТИСЛОП" in AUTONOMOUS_SKILLS_RULES and "chat_update" in AUTONOMOUS_SKILLS_RULES
     stickers = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "pk", "description": f"sticker desc {i}"} for i in range(35)]
     static_sys = build_static_system_prompt(p_slavik, {"allow_stickers": 1}, stickers)

@@ -51,12 +51,66 @@ def _safe_fts_query(query: str) -> str:
 class HybridVectorMemory:
     """Unified per-chat hybrid search across chat messages, canonical MemoryEngine items, and media_vault."""
 
-    def __init__(self, db: Database, llm: LLMClient):
+    def __init__(self, db: Database, llm: LLMClient, *, enable_micro_batch: bool = False, batch_delay_sec: float = 2.5):
         self.db = db
         self.llm = llm
         self._index_lock = asyncio.Lock()
         self._query_embed_cache: dict[str, tuple[float, np.ndarray]] = {}
         self._query_embed_inflight: dict[str, asyncio.Future] = {}
+        # v13.1 micro-batching buffer: FTS5 writes immediately, embeddings flush in batches up to 32 every ~2.5s
+        # (collapses 4,000+ single-message HTTP calls -> ~200 batched calls, cutting network + SQLite write contention!)
+        self._enable_micro_batch: bool = bool(enable_micro_batch)
+        self._batch_delay_sec: float = max(0.05, float(batch_delay_sec))
+        self._pending_embed_batch: dict[tuple[int, str, int], dict[str, Any]] = {}
+        self._batch_flush_task: Optional[asyncio.Task] = None
+
+    async def flush_pending_embeds(self) -> int:
+        """Immediately flush all queued micro-batched items through `embed_texts` (in chunks of 32)."""
+        if not self._pending_embed_batch:
+            return 0
+        batch = list(self._pending_embed_batch.values())
+        self._pending_embed_batch.clear()
+        if not batch:
+            return 0
+        try:
+            return await self.index_items(batch, compute_embeddings=True)
+        except Exception as e:
+            log.debug("Micro-batch embed flush skipped: %s", e)
+            return 0
+
+    def _schedule_micro_batch_flush(self) -> None:
+        if self._batch_flush_task is not None and not self._batch_flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _delayed_flush() -> None:
+            try:
+                await asyncio.sleep(self._batch_delay_sec)
+                while self._pending_embed_batch:
+                    await self.flush_pending_embeds()
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                log.debug("Micro-batch delayed flush error: %s", e)
+
+        self._batch_flush_task = loop.create_task(_delayed_flush())
+
+    async def _enqueue_single_item(self, item: dict[str, Any], *, immediate: bool = False) -> None:
+        if immediate or not self._enable_micro_batch:
+            await self.index_items([item], compute_embeddings=True)
+            return
+        # 1. Instant local FTS5 indexing (0 HTTP RTT!)
+        await self.index_items([item], compute_embeddings=False)
+        # 2. Coalesce embedding into micro-batch (deduplicated by (chat_id, kind, ref_id))
+        key = (int(item.get("chat_id") or 0), str(item.get("kind") or "msg")[:20], int(item.get("ref_id") or 0))
+        self._pending_embed_batch[key] = dict(item)
+        if len(self._pending_embed_batch) >= 32:
+            await self.flush_pending_embeds()
+        else:
+            self._schedule_micro_batch_flush()
 
     async def _get_query_vector(self, q: str) -> Optional[np.ndarray]:
         """Cached + in-flight-coalesced normalized float32 query embedding (avoids 4x duplicate HTTP RTT)."""
@@ -129,8 +183,9 @@ class HybridVectorMemory:
         # Skip redundant re-embedding & DB writes when (chat_id, kind, ref_id) text + vector are already up to date
         need_embed_idx: list[int] = []
         skip_upsert: set[int] = set()
+        rconn = getattr(self.db, "ro_conn", None) or self.db.conn
         for idx, it in enumerate(clean):
-            cur = await self.db.conn.execute(
+            cur = await rconn.execute(
                 "SELECT text, author, thread_id, vec FROM vec_index WHERE chat_id = ? AND kind = ? AND ref_id = ?",
                 (it["chat_id"], it["kind"], it["ref_id"]),
             )
@@ -213,23 +268,28 @@ class HybridVectorMemory:
         media_desc: str = "",
         ts: Optional[float] = None,
         thread_id: int = 0,
+        immediate: bool = False,
     ) -> None:
         body = f"{text or ''} {media_desc or ''}".strip()
         if len(body) < 4:
             # Purge any prior indexed text when a message is edited down to a short token like "ok"
+            self._pending_embed_batch.pop((int(chat_id), "msg", int(msg_id)), None)
             await self.db._delete_vec_by_query(
                 "chat_id = ? AND kind = 'msg' AND ref_id = ?", [int(chat_id), int(msg_id)], commit=True
             )
             return
-        await self.index_items([{
-            "chat_id": chat_id,
-            "thread_id": thread_id,
-            "kind": "msg",
-            "ref_id": msg_id,
-            "ts": ts or time.time(),
-            "author": author,
-            "text": body,
-        }])
+        await self._enqueue_single_item(
+            {
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "kind": "msg",
+                "ref_id": msg_id,
+                "ts": ts or time.time(),
+                "author": author,
+                "text": body,
+            },
+            immediate=immediate,
+        )
 
     async def sync_chat_index(self, chat_id: int, *, limit_msgs: int = 1500) -> dict[str, int]:
         """Backfill-index unindexed chat messages, active canonical memory_items, and media_vault for chat_id."""
@@ -298,18 +358,22 @@ class HybridVectorMemory:
         statement: str,
         associative_cues: str = "",
         authored_at: Optional[float] = None,
+        immediate: bool = False,
     ) -> None:
         if not item_id or not (statement or "").strip():
             return
-        await self.index_items([{
-            "chat_id": int(chat_id),
-            "thread_id": 0,
-            "kind": "memory_item",
-            "ref_id": int(item_id),
-            "ts": float(authored_at or time.time()),
-            "author": f"{family}/{kind}",
-            "text": f"{statement} {associative_cues}".strip(),
-        }])
+        await self._enqueue_single_item(
+            {
+                "chat_id": int(chat_id),
+                "thread_id": 0,
+                "kind": "memory_item",
+                "ref_id": int(item_id),
+                "ts": float(authored_at or time.time()),
+                "author": f"{family}/{kind}",
+                "text": f"{statement} {associative_cues}".strip(),
+            },
+            immediate=immediate,
+        )
 
     async def delete_memory_items(self, item_ids: list[int]) -> None:
         ids = [int(x) for x in item_ids if int(x) > 0]
@@ -419,10 +483,10 @@ class HybridVectorMemory:
         ranked_ids = sorted(rrf_scores, key=lambda i: rrf_scores[i], reverse=True)[:24]
         candidates = [by_id[i] for i in ranked_ids]
 
-        # 4. Calibrated reranking with gemini-decision-1!
+        # 4. Calibrated reranking with Decision API (`scaledown/classify-1` in NSFW chats; `gemini-decision-1` + fallback elsewhere)
         reranked = False
         decision_probs: dict[int, float] = {}
-        if use_rerank and len(candidates) > 1 and self.llm.settings.opencode_go_api_key:
+        if use_rerank and len(candidates) > 1 and (self.llm.settings.opencode_go_api_key or self.llm.settings.openrouter_api_key):
             try:
                 chunk_strs = []
                 for r in candidates:
@@ -430,8 +494,10 @@ class HybridVectorMemory:
                     prefix = f"[#{r['ref_id']} {tm}]" if r["kind"] == "msg" else f"[{r['kind']} #{r['ref_id']}]"
                     chunk_strs.append(f"{prefix} {r.get('author','')}: {r.get('text','')}")
                 fb_vm: list[str] = []
+                allow_nsfw_vm = False
                 try:
                     c_row = await self.db.get_chat(chat_id) or {}
+                    allow_nsfw_vm = bool(c_row.get("allow_nsfw", 0))
                     a_m = c_row.get("aux_model_override") or await self.db.get_setting("aux_model", self.llm.settings.default_aux_model)
                     m_m = c_row.get("model_override") or await self.db.get_setting("chat_model", self.llm.settings.default_chat_model)
                     for x in (a_m, m_m):
@@ -440,7 +506,7 @@ class HybridVectorMemory:
                 except Exception:
                     pass
                 scored, _ = await self.llm.score_chat_chunks(
-                    chunk_strs, q, model="gemini-decision-1", batch_size=12, fallback_models=fb_vm
+                    chunk_strs, q, model="gemini-decision-1", batch_size=12, fallback_models=fb_vm, allow_nsfw=allow_nsfw_vm
                 )
                 for c_idx, prob in scored:
                     decision_probs[int(candidates[c_idx]["id"])] = prob

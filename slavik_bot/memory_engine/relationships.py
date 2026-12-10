@@ -202,6 +202,95 @@ async def add_relationship_event(
     return {"ok": True, "id": new_id, "chat_id": cid, "user_id": uid, "kind": clean_kind, "evidence_kind": c_evk, "author": c_auth, "status": c_stat}
 
 
+_REL_TOK_RE = re.compile(r"[a-zа-яё0-9]{4,}", flags=re.I)
+
+
+def _episode_query_relevance(ev: dict[str, Any], q_tokens: set[str]) -> float:
+    """Zero-LLM lexical overlap in [0.0, 1.0] between current query tokens and an episode's text."""
+    if not q_tokens:
+        return 0.0
+    blob = f"{ev.get('summary') or ''} {ev.get('slavik_action') or ''} {ev.get('unresolved_note') or ''}".lower().replace("ё", "е")
+    ev_toks = _REL_TOK_RE.findall(blob)
+    if not ev_toks:
+        return 0.0
+    ev_stems = {t[:5] if len(t) >= 5 else t for t in ev_toks}
+    q_stems = {t[:5] if len(t) >= 5 else t for t in q_tokens}
+    # Handle Russian fleeting-vowel stem alternation (e.g. паек / пайк)
+    def _fleeting(s: str) -> str:
+        return re.sub(r"[еоий](?=[кнлмрст]$)", "", s) if len(s) >= 4 else s
+
+    ev_f = {_fleeting(s) for s in ev_stems}
+    q_f = {_fleeting(s) for s in q_stems}
+    hits = len(ev_f & q_f)
+    if hits <= 0:
+        return 0.0
+    return min(1.0, hits / float(max(2, min(len(q_f), 4))))
+
+
+async def touch_recalled_episodes(engine: Any, event_ids: list[int], *, now_ts: Optional[float] = None) -> None:
+    """Record that an episode was auto-surfaced in hot prompt so habituation/refractory fatigue can rest it."""
+    ids = [int(i) for i in (event_ids or ()) if int(i or 0) > 0][:16]
+    if not ids:
+        return
+    now = float(now_ts if now_ts is not None else time.time())
+    ph = ",".join("?" for _ in ids)
+    try:
+        async with engine.db._write_lock:
+            await engine.conn.execute(
+                f"UPDATE relationship_events SET last_recalled_at = ?, recall_count = COALESCE(recall_count, 0) + 1 WHERE id IN ({ph})",
+                (now, *ids),
+            )
+            await engine.conn.commit()
+    except Exception:
+        pass
+
+
+def rank_relationship_episodes(
+    rows: list[dict[str, Any]],
+    *,
+    query: str = "",
+    limit: int = 4,
+    now_ts: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    """Rank accepted relationship episodes with Memory 3.1 time decay, contextual relevance, and habituation."""
+    from .equations import score_relationship_event
+
+    if not rows:
+        return []
+    now = float(now_ts if now_ts is not None else time.time())
+    q_clean = (query or "").lower().replace("ё", "е")
+    q_tokens = set(_REL_TOK_RE.findall(q_clean)) if q_clean.strip() else set()
+    has_non_legacy = any(str(r.get("author") or "") != "legacy" for r in rows)
+
+    scored: list[tuple[int, float, float, dict[str, Any]]] = []
+    for r in rows:
+        is_leg = 1 if str(r.get("author") or "") == "legacy" else 0
+        if is_leg and has_non_legacy:
+            # Once a user has v13 authored episodes, keep frozen legacy rows out of hot auto-ranking
+            # unless explicitly on-topic!
+            rel_leg = _episode_query_relevance(r, q_tokens)
+            if rel_leg <= 0.0:
+                continue
+        rel = _episode_query_relevance(r, q_tokens)
+        created = float(r.get("created_at") or now)
+        age_days = max(0.0, (now - created) / 86400.0)
+        lr_ts = float(r.get("last_recalled_at") or 0.0)
+        lr_age_h = max(0.0, (now - lr_ts) / 3600.0) if lr_ts > 0.0 else None
+        has_unres = bool(str(r.get("unresolved_note") or "").strip())
+        sc = score_relationship_event(
+            salience=int(r.get("salience") or 5),
+            kind=str(r.get("kind") or "moment"),
+            age_days=age_days,
+            query_relevance=rel,
+            last_recalled_age_hours=lr_age_h,
+            recall_count=int(r.get("recall_count") or 0),
+            has_unresolved=has_unres,
+        )
+        scored.append((is_leg, -sc, -created, r))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in scored[: max(1, int(limit or 4))]]
+
+
 async def get_relationship_events(
     engine: Any,
     chat_id: int,
@@ -210,6 +299,7 @@ async def get_relationship_events(
     limit: int = 5,
     include_candidates: bool = False,
     include_legacy_fallback: bool = True,
+    query: str = "",
 ) -> list[dict[str, Any]]:
     await engine.ensure_schema()
     cid = int(chat_id)
@@ -218,22 +308,25 @@ async def get_relationship_events(
         return []
     cutoff = await engine.get_erasure_cutoff(cid, uid)
     lim = max(1, min(30, int(limit or 5)))
+    pool_lim = max(lim * 4, 20)
     st_clause = "status IN ('accepted', 'candidate')" if include_candidates else "status = 'accepted'"
     # Prioritize v13 authored episodes (slavik / slavik_afterthought / dream) ahead of frozen legacy rows!
     cur = await engine.ro_conn.execute(
         f"""SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
                    slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind,
-                   turn_id, bot_msg_ids_json, refs_json, author, status
+                   turn_id, bot_msg_ids_json, refs_json, author, status,
+                   COALESCE(last_recalled_at, 0.0) AS last_recalled_at,
+                   COALESCE(recall_count, 0) AS recall_count
             FROM relationship_events
             WHERE chat_id = ? AND user_id = ? AND {st_clause}
               AND (? = 1 OR author != 'legacy')
             ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT ?""",
-        (cid, uid, 1 if include_legacy_fallback else 0, lim),
+        (cid, uid, 1 if include_legacy_fallback else 0, pool_lim),
     )
     rows = [dict(r) for r in await cur.fetchall()]
     if cutoff is not None:
         rows = [r for r in rows if float(r.get("created_at") or 0.0) > cutoff]
-    return rows
+    return rank_relationship_episodes(rows, query=query, limit=lim)
 
 
 async def list_unresolved_relationship_notes(
@@ -300,6 +393,7 @@ async def get_relationship_brief(
     *,
     owner_id: int = 0,
     limit: int = 4,
+    query: str = "",
 ) -> str:
     await engine.ensure_schema()
     cid = int(chat_id)
@@ -308,7 +402,9 @@ async def get_relationship_brief(
         return ""
     is_own = bool(owner_id and uid == int(owner_id))
     portrait = await engine.get_user_portrait(cid, uid)
-    events = await get_relationship_events(engine, cid, uid, limit=limit, include_candidates=False, include_legacy_fallback=True)
+    events = await get_relationship_events(
+        engine, cid, uid, limit=limit, include_candidates=False, include_legacy_fallback=True, query=query
+    )
     # Count ALL accepted episodes for accurate familiarity depth (not capped by limit=4!)
     total_ev_cnt = len(events)
     try:

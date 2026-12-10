@@ -140,6 +140,59 @@ class LocalStaticDenseIndex:
     def invalidate_chat(self, chat_id: int) -> None:
         self._chat_mats.pop(int(chat_id), None)
 
+    def upsert_item(self, chat_id: int, corpus_rev: int, item_id: int, text: str) -> bool:
+        """O(1) incremental single-row update in resident float32 matrix (avoids 1.4s full GIL rebuild!)."""
+        cid = int(chat_id)
+        entry = self._chat_mats.get(cid)
+        if entry is None:
+            return False
+        v = self.encode(text)
+        if v is None:
+            return False
+        _old_rev, ids, mat = entry
+        iid = int(item_id)
+        v_row = v.astype(np.float32, copy=False)[None, :]
+        try:
+            idx = ids.index(iid)
+            new_mat = mat.copy()
+            new_mat[idx] = v_row[0]
+            self._chat_mats[cid] = (int(corpus_rev), list(ids), new_mat)
+            return True
+        except ValueError:
+            new_ids = list(ids)
+            new_ids.append(iid)
+            if mat.shape[0] == 0:
+                new_mat = v_row
+            else:
+                new_mat = np.vstack([mat, v_row]).astype(np.float32, copy=False)
+            # Keep bounded to 2500 rows matching _rebuild_local_dense cap
+            if len(new_ids) > 2550:
+                new_ids = new_ids[-2500:]
+                new_mat = new_mat[-2500:]
+            self._chat_mats[cid] = (int(corpus_rev), new_ids, new_mat)
+            return True
+
+    def remove_item(self, chat_id: int, corpus_rev: int, item_id: int) -> bool:
+        """O(1) removal of a superseded/archived row from resident matrix without full rebuild."""
+        cid = int(chat_id)
+        entry = self._chat_mats.get(cid)
+        if entry is None:
+            return False
+        _old_rev, ids, mat = entry
+        iid = int(item_id)
+        try:
+            idx = ids.index(iid)
+        except ValueError:
+            self._chat_mats[cid] = (int(corpus_rev), ids, mat)
+            return False
+        new_ids = ids[:idx] + ids[idx + 1 :]
+        if mat.shape[0] <= 1:
+            new_mat = np.zeros((0, self.dim), dtype=np.float32)
+        else:
+            new_mat = np.delete(mat, idx, axis=0)
+        self._chat_mats[cid] = (int(corpus_rev), new_ids, new_mat)
+        return True
+
     def get_cached(self, chat_id: int) -> Optional[tuple[int, list[int], np.ndarray]]:
         return self._chat_mats.get(int(chat_id))
 

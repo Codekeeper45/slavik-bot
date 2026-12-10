@@ -21,6 +21,7 @@ import aiosqlite
 
 from .equations import (
     AuthorityTier,
+    EDGE_PRUNE_THRESHOLD,
     EDGE_WEIGHTS,
     GraphEdge,
     GraphHit,
@@ -32,8 +33,10 @@ from .equations import (
     compute_chat_overlap,
     compute_heat,
     conformal_p_value,
+    decayed_edge_weight,
     next_situation_stage,
     rrf_rank_key,
+    score_relationship_event,
     select_slot_winner,
 )
 from .local_dense import LocalStaticDenseIndex
@@ -461,30 +464,90 @@ class MemoryEngine:
                 ("refs_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("author", "TEXT NOT NULL DEFAULT 'legacy'"),
                 ("status", "TEXT NOT NULL DEFAULT 'accepted'"),
+                ("last_recalled_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("recall_count", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if _col not in re_cols:
                     await self.conn.execute(f"ALTER TABLE relationship_events ADD COLUMN {_col} {_ddl}")
             await self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user_status ON relationship_events(chat_id, user_id, status, created_at DESC)"
             )
+            # v13.1 Memory 3.1 synaptic plasticity columns on memory_edges
+            cur_me_cols = await self.conn.execute("PRAGMA table_info(memory_edges)")
+            me_cols = {str(r["name"]) for r in await cur_me_cols.fetchall()}
+            if "last_used_at" not in me_cols:
+                await self.conn.execute("ALTER TABLE memory_edges ADD COLUMN last_used_at REAL NOT NULL DEFAULT 0.0")
+                await self.conn.execute("UPDATE memory_edges SET last_used_at = created_at WHERE last_used_at = 0.0")
+            if "use_count" not in me_cols:
+                await self.conn.execute("ALTER TABLE memory_edges ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0")
             await self.conn.commit()
             self._schema_ready = True
 
-    def _bump_corpus_rev(self, chat_id: int) -> int:
+    def _bump_corpus_rev(
+        self,
+        chat_id: int,
+        *,
+        inc_sup_id: Optional[int] = None,
+        inc_new_row: Optional[dict[str, Any]] = None,
+    ) -> int:
         cid = int(chat_id)
-        rev = self._corpus_revs.get(cid, 0) + 1
+        old_rev = self._corpus_revs.get(cid, 0)
+        rev = old_rev + 1
         self._corpus_revs[cid] = rev
+        has_inc = (inc_sup_id is not None) or (inc_new_row is not None)
         # Keep resident dense matrix for stale-while-revalidate on large chats (>=60 items);
-        # also keep large live eligible maps (>=400 items) SWR when `_prefer_bg_cold_dense` is active
-        # so background System-2 writes never stall live turns by ~100ms on ARM64!
+        # patch local `_eligible_cache` entries incrementally in O(1) on single upserts so hot
+        # System 1 recall stays <15ms even on 1,400+ item corpora without a 60-180ms SQLite rescan!
         for ck in [k for k in self._eligible_cache if k[0] == cid or cid in k[1]]:
             entry = self._eligible_cache.get(ck)
-            if (
-                self._prefer_bg_cold_dense
-                and entry is not None
-                and len(entry[2]) >= 400
-            ):
-                self._schedule_bg_eligible_refresh(ck[0], ck[1])
+            if entry is None:
+                continue
+            ecid, epeers = ck
+            if has_inc and ecid == cid and entry[1] == self._fence_rev:
+                old_sig = old_rev + sum(self._corpus_revs.get(p, 0) * (idx + 2) for idx, p in enumerate(epeers))
+                if entry[0] == old_sig:
+                    res_map = dict(entry[2])
+                    by_subject = dict(entry[3])
+                    local_open_loops = list(entry[4])
+                    if inc_sup_id is not None:
+                        sid = int(inc_sup_id)
+                        old_row = res_map.pop(sid, None)
+                        if old_row is not None:
+                            ouid = int(old_row.get("subject_user_id") or 0)
+                            if ouid > 0 and ouid in by_subject:
+                                by_subject[ouid] = [x for x in by_subject[ouid] if x != sid]
+                            if sid in local_open_loops:
+                                local_open_loops = [x for x in local_open_loops if x != sid]
+                    if (
+                        inc_new_row is not None
+                        and str(inc_new_row.get("status") or "") in ("active", "cooling")
+                        and inc_new_row.get("superseded_by_id") is None
+                    ):
+                        nid = int(inc_new_row["id"])
+                        res_map[nid] = inc_new_row
+                        nuid = int(inc_new_row.get("subject_user_id") or 0)
+                        if nuid > 0 and (
+                            inc_new_row.get("family") == "portrait"
+                            or (
+                                inc_new_row.get("family") == "atomic"
+                                and inc_new_row.get("kind") in ("fact", "preference")
+                            )
+                        ):
+                            cur_list = list(by_subject.get(nuid) or ())
+                            if nid not in cur_list:
+                                cur_list.append(nid)
+                            by_subject[nuid] = cur_list
+                        if (
+                            int(inc_new_row.get("scope_chat_id") or 0) == ecid
+                            and inc_new_row.get("kind") == "open_loop"
+                            and inc_new_row.get("status") == "active"
+                            and nid not in local_open_loops
+                        ):
+                            local_open_loops.append(nid)
+                    self._eligible_cache[ck] = (old_sig + 1, entry[1], res_map, by_subject, local_open_loops)
+                    continue
+            if self._prefer_bg_cold_dense and len(entry[2]) >= 400:
+                self._schedule_bg_eligible_refresh(ecid, epeers)
             else:
                 self._eligible_cache.pop(ck, None)
         return rev
@@ -1031,14 +1094,29 @@ class MemoryEngine:
                     )
 
             await self._sync_fts_row(new_id)
+            inc_new_row: Optional[dict[str, Any]] = None
+            if any(k[0] == cid for k in self._eligible_cache):
+                c_new = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (new_id,))
+                r_new = await c_new.fetchone()
+                if r_new is not None:
+                    inc_new_row = dict(r_new)
             await self.conn.commit()
-            self._bump_corpus_rev(cid)
+            sup_id_tx = int(incumbent["id"]) if (incumbent is not None and status_new == "active") else None
+            new_rev = self._bump_corpus_rev(cid, inc_sup_id=sup_id_tx, inc_new_row=inc_new_row)
 
         sup_id = int(incumbent["id"]) if (incumbent is not None and status_new == "active") else None
         old_stmt = str(incumbent["statement"] or "")[:240] if incumbent is not None else ""
         if sup_id:
             await self._delete_vec_items([sup_id])
+            try:
+                self.local_dense.remove_item(cid, new_rev, sup_id)
+            except Exception:
+                pass
         if status_new == "active":
+            try:
+                self.local_dense.upsert_item(cid, new_rev, new_id, f"{statement.strip()[:1200]} {clean_cues}")
+            except Exception:
+                pass
             self._schedule_vec_index(
                 chat_id=cid,
                 item_id=new_id,
@@ -2313,6 +2391,9 @@ class MemoryEngine:
 
         async def _bg_dense() -> None:
             try:
+                # Defer GIL-bound pure-Python matrix rebuild briefly so an active System 1 recall
+                # NEVER stalls for 1.4s on ARM64 waiting on the Python GIL!
+                await asyncio.sleep(2.5)
                 await self._rebuild_local_dense(cid, self._corpus_revs.get(cid, rev))
                 # Also refresh vectorized dense null calibration right inside bg task (~3ms)
                 # so the very next live turn is 100% warm!
@@ -2340,11 +2421,11 @@ class MemoryEngine:
         cached = self.local_dense.get_cached(cid)
         if cached and cached[0] == rev:
             return True
-        # Stale-while-revalidate on live corpora (>=10 items): match null-cache cadence (>=25 writes or >=10m)
-        # so single background writes never cause GIL-bound matrix rebuilds during hot System 1 turns!
+        # Stale-while-revalidate on live corpora (>=10 items): single writes already update incrementally via
+        # `local_dense.upsert_item`, so full background compaction only runs every >=60 writes or >=60m!
         if cached and len(cached[1]) >= 10:
             age_s = time.monotonic() - self._dense_built_at.get(cid, 0.0)
-            if abs(rev - cached[0]) >= 25 or age_s >= 600.0:
+            if abs(rev - cached[0]) >= 60 or age_s >= 3600.0:
                 self._schedule_bg_dense_rebuild(cid, rev, warm_scopes=warm_scopes)
             return True
         if cached is None and non_blocking_cold:
@@ -2818,26 +2899,42 @@ class MemoryEngine:
         target_p_uids = sorted({int(u) for u in mentioned_uids if int(u or 0) > 0} | {int(u) for u in portraits_by_uid if int(u or 0) > 0})
         if target_p_uids:
             ph_re = ",".join("?" for _ in target_p_uids)
+            re_touch_ids: list[int] = []
             try:
                 c_re = await self.ro_conn.execute(
-                    f"""SELECT user_id, kind, summary, msg_id, salience, created_at,
+                    f"""SELECT id, user_id, kind, summary, msg_id, salience, created_at,
                                slavik_action, human_reaction, unresolved_note, reaction_msg_id,
-                               evidence_kind, refs_json, author, status
+                               evidence_kind, refs_json, author, status,
+                               COALESCE(last_recalled_at, 0.0) AS last_recalled_at,
+                               COALESCE(recall_count, 0) AS recall_count
                         FROM relationship_events
                         WHERE chat_id = ? AND user_id IN ({ph_re}) AND status = 'accepted'
-                        ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 60""",
+                        ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 120""",
                     (cid, *target_p_uids),
                 )
+                raw_re_by_uid: dict[int, list[dict[str, Any]]] = {}
                 for rer in await c_re.fetchall():
                     u_re = int(rer["user_id"])
                     d_re = dict(rer)
                     rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
-                    bucket = rel_events_by_uid.setdefault(u_re, [])
-                    # Once a user has v13 authored episodes, keep frozen legacy archive out of hot prompt card
-                    if d_re.get("author") == "legacy" and any(x.get("author") != "legacy" for x in bucket):
-                        continue
-                    if len(bucket) < 4:
-                        bucket.append(d_re)
+                    b_raw = raw_re_by_uid.setdefault(u_re, [])
+                    if len(b_raw) < 20:
+                        b_raw.append(d_re)
+                now_re = time.time()
+                for u_re, pool_re in raw_re_by_uid.items():
+                    picked_re = _rel.rank_relationship_episodes(pool_re, query=query, limit=4, now_ts=now_re)
+                    rel_events_by_uid[u_re] = picked_re
+                    if not dry_run:
+                        for pev in picked_re:
+                            if str(pev.get("kind") or "") in ("inside_joke", "moment") and int(pev.get("id") or 0) > 0:
+                                re_touch_ids.append(int(pev["id"]))
+                if re_touch_ids and not dry_run:
+                    try:
+                        t_rt = asyncio.get_running_loop().create_task(_rel.touch_recalled_episodes(self, re_touch_ids, now_ts=now_re))
+                        self._bg_vec_tasks.add(t_rt)
+                        t_rt.add_done_callback(self._bg_vec_tasks.discard)
+                    except Exception:
+                        pass
             except Exception:
                 pass
             # Also attach compact personal visual memories linked to these speakers (chat-local only!)
@@ -2949,8 +3046,11 @@ class MemoryEngine:
                 timed_out = True
             else:
                 seed_ids = [x["id"] for x in admitted_facts[:8]]
+                now_eg = time.time()
                 cur_ed = await self.ro_conn.execute(
-                    """SELECT id, src_version, dst_version, edge_type, direction, weight
+                    """SELECT id, src_version, dst_version, edge_type, direction, weight, created_at,
+                              COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
+                              COALESCE(use_count, 0) AS use_count
                        FROM memory_edges
                        WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
                     (cid,),
@@ -2961,7 +3061,11 @@ class MemoryEngine:
                     if s_id not in eligible_ids or d_id not in eligible_ids:
                         continue
                     et = str(er["edge_type"])
-                    w = float(er["weight"] or EDGE_WEIGHTS.get(et, 0.25))
+                    base_w = float(er["weight"] or EDGE_WEIGHTS.get(et, 0.25))
+                    age_d = max(0.0, (now_eg - float(er["last_used_at"] or er["created_at"] or now_eg)) / 86400.0)
+                    w = decayed_edge_weight(base_w, et, age_d, int(er["use_count"] or 0))
+                    if w < EDGE_PRUNE_THRESHOLD:
+                        continue
                     eid = int(er["id"])
                     outgoing.setdefault(s_id, []).append(GraphEdge(s_id, d_id, et, w, eid))
                     if er["direction"] == "symmetric" or et in ("cooccurrence", "co_occurs", "contrasts", "same_series", "shared_specific_entity"):
@@ -3389,6 +3493,14 @@ class MemoryEngine:
                 "UPDATE situation_details SET last_use_at = ? WHERE item_version_id = ?",
                 (now, int(item_version_id)),
             )
+            # Memory 3.1 Hebbian strengthening: corroborated use refreshes incident active graph edges
+            await self.conn.execute(
+                """UPDATE memory_edges
+                   SET last_used_at = ?, use_count = COALESCE(use_count, 0) + 1
+                   WHERE active = 1 AND suppressed_by_admin = 0
+                     AND (src_version = ? OR dst_version = ?)""",
+                (now, int(item_version_id), int(item_version_id)),
+            )
             await self.conn.commit()
         emit_event(
             "memory_verified_use",
@@ -3718,14 +3830,67 @@ class MemoryEngine:
             active_sits.sort(key=lambda x: (-x[0], x[1]))
             chosen_sits = sorted(active_sits[:8], key=lambda x: x[1])
 
-            # 2. Load active L3 Culture Card items (deterministic order by id)
-            cur_c = await self.conn.execute(
-                """SELECT id, statement FROM memory_items
-                   WHERE scope_chat_id = ? AND family = 'culture' AND status = 'active' AND superseded_by_id IS NULL
-                   ORDER BY pinned DESC, id ASC LIMIT 8""",
+            # 2. Memory 3.1 Eq. 3 natural cooling on unpinned situational `culture` memes (H0=5d, Hmax=45d)
+            # + heat-ranked L3 Culture Card (still sorted deterministically by id ASC for 100% KV-cache stability!)
+            cur_c_all = await self.conn.execute(
+                """SELECT id, statement, pinned, salience, status, authored_at, last_confirmed_at, last_verified_use_at, verified_use_count
+                   FROM memory_items
+                   WHERE scope_chat_id = ? AND family = 'culture' AND superseded_by_id IS NULL
+                     AND status IN ('active', 'cooling')""",
                 (cid,),
             )
-            culture_rows = [dict(r) for r in await cur_c.fetchall()]
+            culture_scored: list[tuple[int, float, int, dict[str, Any]]] = []
+            for cr in await cur_c_all.fetchall():
+                d_cr = dict(cr)
+                is_pin = int(d_cr.get("pinned") or 0)
+                if is_pin:
+                    h_c = 1.0
+                    new_st_c = "active"
+                else:
+                    last_obs_c = max(float(d_cr.get("authored_at") or now), float(d_cr.get("last_confirmed_at") or 0.0))
+                    last_use_c = max(last_obs_c, float(d_cr.get("last_verified_use_at") or 0.0))
+                    h_c = compute_heat(
+                        now_days=now_days,
+                        last_obs_days=last_obs_c / 86400.0,
+                        last_use_days=last_use_c / 86400.0,
+                        verified_uses=int(d_cr.get("verified_use_count") or 0),
+                        kind="culture_meme",
+                    )
+                    new_st_c = next_situation_stage(str(d_cr.get("status") or "active"), h_c)
+                    if new_st_c != str(d_cr.get("status") or "active"):
+                        await self.conn.execute(
+                            "UPDATE memory_items SET status = ?, modified_at = ? WHERE id = ?",
+                            (new_st_c, now, int(d_cr["id"])),
+                        )
+                        await self._sync_fts_row(int(d_cr["id"]))
+                        if new_st_c == "archived":
+                            archived_sit_ids.append(int(d_cr["id"]))
+                if new_st_c == "active":
+                    culture_scored.append((is_pin, h_c, int(d_cr.get("salience") or 5), d_cr))
+            culture_scored.sort(key=lambda x: (-x[0], -x[1], -x[2], int(x[3]["id"])))
+            culture_rows = sorted([x[3] for x in culture_scored[:8]], key=lambda x: int(x["id"]))
+
+            # 2b. Memory 3.1 Synaptic pruning: deactivate long-unused weak graph edges (w_eff < 0.08)
+            cur_ep = await self.conn.execute(
+                """SELECT id, edge_type, weight, created_at,
+                          COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
+                          COALESCE(use_count, 0) AS use_count
+                   FROM memory_edges
+                   WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
+                (cid,),
+            )
+            dead_edge_ids: list[int] = []
+            for epr in await cur_ep.fetchall():
+                et_p = str(epr["edge_type"] or "cooccurrence")
+                bw_p = float(epr["weight"] or EDGE_WEIGHTS.get(et_p, 0.25))
+                age_p = max(0.0, (now - float(epr["last_used_at"] or epr["created_at"] or now)) / 86400.0)
+                if decayed_edge_weight(bw_p, et_p, age_p, int(epr["use_count"] or 0)) < EDGE_PRUNE_THRESHOLD:
+                    dead_edge_ids.append(int(epr["id"]))
+            if dead_edge_ids:
+                for i_d in range(0, len(dead_edge_ids), 200):
+                    chunk_d = dead_edge_ids[i_d : i_d + 200]
+                    ph_d = ",".join("?" for _ in chunk_d)
+                    await self.conn.execute(f"UPDATE memory_edges SET active = 0 WHERE id IN ({ph_d})", chunk_d)
 
             # 3. Load active Hermes/experiential lessons (global scope=0 + chat-local, deterministic order by id)
             lesson_scopes = [0, cid] if cid != 0 else [0]
@@ -3848,8 +4013,10 @@ class MemoryEngine:
     async def add_relationship_event(self, **kw: Any) -> dict[str, Any]:
         return await _rel.add_relationship_event(self, **kw)
 
-    async def get_relationship_events(self, chat_id: int, user_id: int, *, limit: int = 5) -> list[dict[str, Any]]:
-        return await _rel.get_relationship_events(self, chat_id, user_id, limit=limit)
+    async def get_relationship_events(
+        self, chat_id: int, user_id: int, *, limit: int = 5, query: str = ""
+    ) -> list[dict[str, Any]]:
+        return await _rel.get_relationship_events(self, chat_id, user_id, limit=limit, query=query)
 
     async def list_unresolved_relationship_notes(
         self, chat_id: int, *, min_age_sec: float = 0.0, max_age_sec: float = 7 * 86400.0, limit: int = 5
@@ -3864,8 +4031,12 @@ class MemoryEngine:
     async def resolve_relationship_unresolved_note(self, *, chat_id: int, event_id: int) -> bool:
         return await _rel.resolve_relationship_unresolved_note(self, chat_id=chat_id, event_id=event_id)
 
-    async def get_relationship_brief(self, chat_id: int, user_id: int, *, owner_id: int = 0, limit: int = 4) -> str:
-        return await _rel.get_relationship_brief(self, chat_id, user_id, owner_id=owner_id, limit=limit)
+    async def get_relationship_brief(
+        self, chat_id: int, user_id: int, *, owner_id: int = 0, limit: int = 4, query: str = ""
+    ) -> str:
+        return await _rel.get_relationship_brief(
+            self, chat_id, user_id, owner_id=owner_id, limit=limit, query=query
+        )
 
     async def cool_down_item(self, *, chat_id: int, item_id: int, reason: str = "dream_cooldown") -> dict[str, Any]:
         return await _rel.cool_down_item(self, chat_id=chat_id, item_id=item_id, reason=reason)

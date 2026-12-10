@@ -51,6 +51,8 @@ class ChatUpdateReq(BaseModel):
     audio_model_override: Optional[str] = None
     supervisor_model_override: Optional[str] = None
     image_model_override: Optional[str] = None
+    style_coach_model_override: Optional[str] = None
+    style_coach_intensity_override: Optional[str] = None
     voice_override: Optional[str] = None
     persona_id: Optional[str] = None
     allow_art: Optional[int] = None

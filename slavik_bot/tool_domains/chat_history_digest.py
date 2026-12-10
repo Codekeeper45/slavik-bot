@@ -137,7 +137,11 @@ async def run_chat_digest(
     if focus.strip() and len(chunks) > 3:
         try:
             scored, smeta = await executor.ctx.llm.score_chat_chunks(
-                chunks, focus.strip(), model="gemini-decision-1", fallback_models=await executor._search_fallback_models()
+                chunks,
+                focus.strip(),
+                model="gemini-decision-1",
+                fallback_models=await executor._search_fallback_models(),
+                allow_nsfw=bool((executor.ctx.chat or {}).get("allow_nsfw", 0)),
             )
             picked = [idx for idx, prob in scored if prob >= 0.25][:5] or [idx for idx, _ in scored[:3]]
             picked.sort()
@@ -554,7 +558,11 @@ async def run_chat_ant_search(
     scout_header = ""
     try:
         scored, smeta = await executor.ctx.llm.score_chat_chunks(
-            chunks, query, model="gemini-decision-1", fallback_models=await executor._search_fallback_models()
+            chunks,
+            query,
+            model="gemini-decision-1",
+            fallback_models=await executor._search_fallback_models(),
+            allow_nsfw=bool((executor.ctx.chat or {}).get("allow_nsfw", 0)),
         )
         try:
             await executor.ctx.db.log_audit(
