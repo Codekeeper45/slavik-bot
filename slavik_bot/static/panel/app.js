@@ -2,7 +2,7 @@
 import { abortAllInFlight, apiFetch, el, toast } from "./api.js?v=109";
 import { renderWorkbench } from "./views/workbench.js?v=109";
 import { renderParticipants } from "./views/participants.js?v=109";
-import { renderWorld } from "./views/world.js?v=109";
+import { renderWorld } from "./views/world.js?v=110";
 import { renderGraph } from "./views/graph.js?v=109";
 import { renderPolicy } from "./views/policy.js?v=109";
 import { renderTelemetry } from "./views/telemetry.js?v=109";
@@ -25,8 +25,8 @@ const VIEWS = {
     render: renderParticipants,
   },
   world: {
-    title: "Мир чата, Ситуации и Visual Entities",
-    sub: "Культура чата (L3), ситуации с Eq. 3 heat, снимки кэша и эталоны персонажей Ref Engine",
+    title: "Мир чата, База знаний 2.0 и Visual Entities",
+    sub: "База знаний чата (L3-паспорт, живой статус, авто-изучение, Curiosity), ситуации Eq. 3 и Ref Engine",
     render: renderWorld,
   },
   graph: {

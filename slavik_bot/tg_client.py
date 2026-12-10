@@ -320,6 +320,11 @@ class SlavikUserbot:
         emit_event("state_change", chat_id=int(cid), state={"enabled": True})
         self._spawn_bg(self.backfill_chat_history(int(cid), limit=150))
         self._spawn_bg(self.heal_recent_history(int(cid)))
+        try:
+            from .chat_learner import maybe_auto_onboard_chat
+            self._spawn_bg(maybe_auto_onboard_chat(self, int(cid), delay_sec=15.0), name=f"onboard_{cid}")
+        except Exception:
+            pass
 
     def _spawn_bg(self, coro, *, name: Optional[str] = None) -> None:
         task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
@@ -464,8 +469,10 @@ class SlavikUserbot:
                 await self.db.set_setting("self_memory_since", str(int(time.time())))
             log.info("Synced Slavik canon lore (%d/%d updated, %s)", synced_n, len(SELF_LORE), canon_hash)
         try:
-            from .knowledge_base import sync_stock_culture_lore
+            from .knowledge_base import sync_lore_vector_index, sync_stock_culture_lore
             await sync_stock_culture_lore(self.db)
+            if getattr(self, "vec_mem", None) is not None:
+                self._spawn_bg(sync_lore_vector_index(self.db, self.vec_mem), name="sync_lore_vec")
         except Exception as _kb_e:
             log.warning("sync_stock_culture_lore skipped: %s", _kb_e)
 
@@ -3964,8 +3971,23 @@ class SlavikUserbot:
             if hasattr(self, "associations")
             else set()
         )
+        async def _search_community_lore() -> list[dict[str, Any]]:
+            try:
+                from .knowledge_base import search_lore_hybrid
+                return await search_lore_hybrid(
+                    self.db,
+                    getattr(self, "vec_mem", None),
+                    query=lore_q,
+                    focus_text=trigger_text,
+                    chat_id=chat_id,
+                    limit=5,
+                    kind="community",
+                )
+            except Exception:
+                return await self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text)
+
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
-            self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text),
+            _search_community_lore(),
             self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
             self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),

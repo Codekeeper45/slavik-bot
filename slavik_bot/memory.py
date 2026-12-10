@@ -865,6 +865,7 @@ class MemoryManager:
                                         aliases=str(it.get("keywords") or ""),
                                         src_msg_ids=valid_dom_src,
                                         source_tag="compress",
+                                        vec_mem=self.vec_mem,
                                     )
                                     if d_res.get("ok"):
                                         added_items.append({"id": d_res.get("slug"), "hall": "domain", "quote": it["quote"]})

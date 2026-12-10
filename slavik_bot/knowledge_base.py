@@ -9,12 +9,15 @@ Architecture & Privacy Guarantees (Constitution Art. 4, 5, 9):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
 import time
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
+
+import numpy as np
 
 from .telemetry import emit_event
 
@@ -22,6 +25,22 @@ log = logging.getLogger("slavik.kb")
 
 # Prefix distinguishing auto-learned chat-domain entries from manually curated `chat_domain_*` entries
 AUTO_DOMAIN_LORE_PREFIX = "domain_"
+CURATED_DOMAIN_LORE_PREFIX = "chat_domain_"
+LIVE_STATUS_LORE_PREFIX = "chat_live_"
+
+_LORE_FTS_STOP = frozenset({
+    "на", "по", "из", "от", "до", "за", "но", "да", "не", "ни", "ли", "же", "бы",
+    "то", "ну", "ты", "вы", "мы", "он", "она", "они", "ее", "его", "их", "им", "ей",
+    "во", "ко", "со", "об", "аж", "уж", "ох", "ах", "эх", "ха", "хе", "хи", "ок",
+    "че", "чо", "шо", "что", "как", "где", "кто", "чем", "или", "если", "это", "этот",
+    "эта", "эти", "там", "тут", "здесь", "меня", "тебя", "мне", "тебе", "себе", "нас",
+    "вас", "все", "всё", "уже", "еще", "ещё", "для", "про", "при", "под", "над", "без",
+    "так", "вот", "даже", "просто", "вообще", "короче", "кстати", "можно", "нужно",
+    "надо", "стоит", "будет", "было", "были", "есть", "нет", "скажи", "подскажи",
+    "подскажите", "славик", "славика", "славику", "могут", "может", "знает", "знаешь",
+    "ok", "in", "on", "at", "to", "of", "or", "is", "it", "be", "as", "by", "an", "if",
+    "no", "so", "up", "we", "he", "me", "my", "do", "go", "the", "and", "for", "with",
+})
 
 # Curated global Telegram & subculture encyclopedia (universal public knowledge — ZERO private/chat-specific leaks!)
 TELEGRAM_CULTURE_LORE: list[dict[str, str]] = [
@@ -229,50 +248,58 @@ async def upsert_learned_domain_lore(
     src_msg_ids: Sequence[int] = (),
     source_tag: str = "compress",
     scope_override: str = "",
+    slug_override: str = "",
     max_auto_per_chat: int = 25,
+    vec_mem: Any = None,
 ) -> dict[str, Any]:
     """Save or update a learned chat-domain knowledge entry in `lore` (strictly chat-scoped by default).
 
     Deduplicates by normalized topic within the same scope, merges aliases (keeping 2-char acronyms),
-    appends honest `#msg_id` provenance, and bounds auto-learned entries per chat without ever
-    touching manually curated `chat_domain_*` or stock global lore entries.
+    appends honest `#msg_id` provenance, bounds auto-learned entries per chat without ever
+    touching manually curated `chat_domain_*` or stock global lore entries, and optionally refreshes
+    the hybrid vector/FTS5 index immediately.
     """
     cid = int(chat_id)
     clean_topic = re.sub(r"\s+", " ", str(topic or "")).strip()[:72]
-    clean_content = re.sub(r"\s+", " ", str(content or "")).strip()[:560]
+    clean_content = re.sub(r"\s+", " ", str(content or "")).strip()[:760]
     tkey = _norm_topic_key(clean_topic)
     if len(tkey) < 2 or len(clean_content) < 12:
         return {"ok": False, "error": "empty_topic_or_content"}
 
     scope = scope_override.strip() if scope_override.strip() in ("global", f"chat_{cid}") else f"chat_{cid}"
     all_rows = await db.list_lore()
-    same = next(
-        (
-            r for r in all_rows
-            if str(r.get("scope") or "global") == scope
-            and not str(r.get("slug") or "").startswith("self_")
-            and _norm_topic_key(str(r.get("title") or "")) == tkey
-        ),
-        None,
-    )
-    if same is not None:
-        slug = str(same["slug"])
+    same = None
+    if slug_override.strip():
+        same = next((r for r in all_rows if str(r.get("slug") or "") == slug_override.strip()), None)
+        slug = slug_override.strip()[:64]
     else:
-        h = hashlib.sha1(f"{scope}:{tkey}".encode("utf-8")).hexdigest()[:10]
-        slug = f"{AUTO_DOMAIN_LORE_PREFIX}{abs(cid)}_{h}" if scope != "global" else f"{AUTO_DOMAIN_LORE_PREFIX}global_{h}"
+        same = next(
+            (
+                r for r in all_rows
+                if str(r.get("scope") or "global") == scope
+                and not str(r.get("slug") or "").startswith("self_")
+                and _norm_topic_key(str(r.get("title") or "")) == tkey
+            ),
+            None,
+        )
+        if same is not None:
+            slug = str(same["slug"])
+        else:
+            h = hashlib.sha1(f"{scope}:{tkey}".encode("utf-8")).hexdigest()[:10]
+            slug = f"{AUTO_DOMAIN_LORE_PREFIX}{abs(cid)}_{h}" if scope != "global" else f"{AUTO_DOMAIN_LORE_PREFIX}global_{h}"
 
     # Attach honest provenance if msg_ids were supplied and not already present in text
     valid_mids = [int(m) for m in (src_msg_ids or ()) if str(m).lstrip("#").isdigit() and int(m) > 0][:3]
     final_content = clean_content
     if valid_mids and not any(f"#{m}" in final_content for m in valid_mids):
         refs_s = ", ".join(f"#{m}" for m in valid_mids)
-        final_content = f"{clean_content} (из чата: {refs_s})"[:640]
+        final_content = f"{clean_content} (из чата: {refs_s})"[:820]
 
     merged_aliases = _merge_aliases(str((same or {}).get("aliases") or ""), clean_topic, aliases)
     await db.upsert_lore(slug, clean_topic, merged_aliases, final_content, str((same or {}).get("image_path") or ""), scope)
 
-    # Cap auto-learned `domain_*` entries in this chat scope (never deletes curated `chat_domain_*` or manual entries)
-    if scope != "global" and max_auto_per_chat > 0:
+    # Cap auto-learned `domain_*` entries in this chat scope (never deletes curated `chat_domain_*`, `chat_live_*`, or manual entries)
+    if scope != "global" and max_auto_per_chat > 0 and slug.startswith(AUTO_DOMAIN_LORE_PREFIX):
         auto_in_chat = [
             r for r in all_rows
             if str(r.get("scope") or "") == scope
@@ -284,9 +311,16 @@ async def upsert_learned_domain_lore(
             to_trim = auto_in_chat[: len(auto_in_chat) - max_auto_per_chat + 1]
             for old_r in to_trim:
                 try:
+                    await delete_lore_from_vector_index(db, row_id=int(old_r["id"]))
                     await db.delete_lore(str(old_r["slug"]))
                 except Exception:
                     pass
+
+    if vec_mem is not None:
+        try:
+            await sync_lore_vector_index(db, vec_mem, slugs=[slug], compute_embeddings=True)
+        except Exception as _ve:
+            log.debug("upsert_learned_domain_lore vec sync skipped slug=%s: %s", slug, _ve)
 
     emit_event(
         "domain_lore_learned",
@@ -310,3 +344,275 @@ async def upsert_learned_domain_lore(
         "updated": bool(same is not None),
         "ts": time.time(),
     }
+
+
+def _lore_scope_chat_id(scope: str) -> int:
+    s = str(scope or "global").strip()
+    if s.startswith("chat_"):
+        try:
+            return int(s[5:])
+        except ValueError:
+            return 0
+    return 0
+
+
+def _build_lore_fts_query(text: str) -> str:
+    low = (text or "").lower().replace("ё", "е")
+    toks = [
+        t for t in re.findall(r"[a-zа-я0-9]{2,}", low)
+        if t not in _LORE_FTS_STOP and not t.isdigit()
+    ]
+    # Keep distinct informative tokens, preferring longer/specific terms
+    uniq = list(dict.fromkeys(toks))[:12]
+    if not uniq:
+        return ""
+    parts: list[str] = []
+    for t in uniq:
+        if len(t) >= 5:
+            # Strip 1-2 trailing Russian vowel/case chars for prefix FTS match (e.g. бразильский -> бразильск*)
+            stem = re.sub(r"(?:ами|ями|ого|его|ому|ему|ими|ыми|ой|ей|ом|ем|ий|ый|ая|яя|ое|ее|ые|ие|ов|ев|ах|ях|ам|ям|ую|юю|а|я|у|ю|е|и|ы)$", "", t)
+            parts.append(f'"{stem if len(stem) >= 4 else t}"*')
+        else:
+            parts.append(f'"{t}"')
+    return " OR ".join(parts)
+
+
+async def sync_lore_vector_index(
+    db: Any,
+    vec_mem: Any,
+    *,
+    chat_id: Optional[int] = None,
+    slugs: Optional[Sequence[str]] = None,
+    compute_embeddings: bool = True,
+) -> int:
+    """Index `lore` rows into `vec_index` + `vec_fts` (`kind='lore'`, strictly scoped by `chat_id` / `0` for global)."""
+    if vec_mem is None or getattr(db, "conn", None) is None:
+        return 0
+    rows = await db.list_lore()
+    wanted_slugs = {str(s).strip() for s in (slugs or ()) if str(s).strip()}
+    items: list[dict[str, Any]] = []
+    live_ids: set[int] = set()
+    for r in rows:
+        rid = int(r["id"])
+        live_ids.add(rid)
+        sl = str(r.get("slug") or "")
+        if wanted_slugs and sl not in wanted_slugs:
+            continue
+        sc_cid = _lore_scope_chat_id(str(r.get("scope") or "global"))
+        if chat_id is not None and sc_cid not in (0, int(chat_id)):
+            continue
+        title = str(r.get("title") or "").strip()
+        aliases = str(r.get("aliases") or "").strip()
+        content = str(r.get("content") or "").strip()
+        body = f"{title}. {aliases}. {content}" if aliases else f"{title}. {content}"
+        items.append({
+            "chat_id": sc_cid,
+            "thread_id": 0,
+            "kind": "lore",
+            "ref_id": rid,
+            "ts": float(r.get("updated_at") or time.time()),
+            "author": sl[:64],
+            "text": body[:900],
+        })
+
+    indexed = 0
+    if items:
+        indexed = await vec_mem.index_items(items, compute_embeddings=compute_embeddings)
+
+    # Full sync also cleans orphan `kind='lore'` vectors whose lore row was deleted
+    if not wanted_slugs and chat_id is None and getattr(db, "ro_conn", None) is not None:
+        try:
+            cur = await db.ro_conn.execute("SELECT ref_id FROM vec_index WHERE kind = 'lore'")
+            orphan_ids = [int(x["ref_id"]) for x in await cur.fetchall() if int(x["ref_id"]) not in live_ids]
+            if orphan_ids:
+                ph = ",".join("?" for _ in orphan_ids)
+                await db._delete_vec_by_query(f"kind = 'lore' AND ref_id IN ({ph})", orphan_ids, commit=True)
+        except Exception:
+            pass
+    return indexed
+
+
+async def delete_lore_from_vector_index(
+    db: Any,
+    *,
+    row_id: Optional[int] = None,
+    slug: str = "",
+) -> None:
+    """Remove a deleted `lore` row from `vec_index` + `vec_fts` cleanly."""
+    if getattr(db, "conn", None) is None:
+        return
+    try:
+        if row_id is not None and int(row_id) > 0:
+            await db._delete_vec_by_query("kind = 'lore' AND ref_id = ?", [int(row_id)], commit=True)
+        elif slug:
+            await db._delete_vec_by_query("kind = 'lore' AND author = ?", [str(slug)[:64]], commit=True)
+    except Exception:
+        pass
+
+
+_LOCAL_LORE_ENCODER = None
+
+
+def _get_local_lore_encoder():
+    global _LOCAL_LORE_ENCODER
+    if _LOCAL_LORE_ENCODER is None:
+        from .memory_engine.local_dense import LocalStaticDenseIndex
+        _LOCAL_LORE_ENCODER = LocalStaticDenseIndex(dim=256)
+    return _LOCAL_LORE_ENCODER
+
+
+async def search_lore_hybrid(
+    db: Any,
+    vec_mem: Any = None,
+    *,
+    query: str,
+    focus_text: str = "",
+    chat_id: Optional[int] = None,
+    limit: int = 5,
+    kind: str = "community",
+    cooldown_slugs: Optional[set[str]] = None,
+    use_remote_embed: bool = True,
+) -> list[dict[str, Any]]:
+    """Hybrid RRF Lore Search: Exact Lexical/Acronyms + SQLite FTS5 Body BM25 + Neural 768d Cosine + Local 256d Fallback.
+
+    Strictly isolated to visible rows (`global` + `chat_{chat_id}` only) with calibrated relevance floors so
+    casual chitchat never drags unrelated articles into context, while paraphrased domain questions still hit!
+    """
+    q_all = (query or "").strip()
+    q_focus = (focus_text or "").strip() or q_all
+    if not q_all and not q_focus:
+        return []
+
+    all_rows = await db.list_lore()
+    cd = cooldown_slugs or set()
+    visible_by_id: dict[int, dict[str, Any]] = {}
+    for r in all_rows:
+        if not db._lore_visible(r, chat_id):
+            continue
+        sl = str(r.get("slug") or "")
+        if sl in cd:
+            continue
+        is_self = sl.startswith("self_")
+        if (kind == "self" and not is_self) or (kind == "community" and is_self):
+            continue
+        visible_by_id[int(r["id"])] = r
+    if not visible_by_id:
+        return []
+
+    # 1. Lane A: Exact keyword + Russian stems + 2-char domain acronyms
+    lex_hits = await db.search_lore(
+        q_all,
+        limit=max(8, int(limit) * 2),
+        chat_id=chat_id,
+        kind=kind,
+        focus_text=q_focus,
+        cooldown_slugs=cd,
+    )
+    lex_ids = [int(r["id"]) for r in lex_hits if int(r["id"]) in visible_by_id]
+
+    # 2. Lane B: SQLite FTS5 BM25 over full article text (title + aliases + body content)
+    fts_ids: list[int] = []
+    fts_q = _build_lore_fts_query(q_focus)
+    scope_cids = [0, int(chat_id)] if chat_id is not None else [0]
+    if fts_q and hasattr(db, "fts_search_vec"):
+        fts_scored: list[tuple[float, int]] = []
+        for sc in dict.fromkeys(scope_cids):
+            try:
+                f_rows = await db.fts_search_vec(sc, fts_q, kinds=["lore"], limit=12)
+                for fr in f_rows:
+                    rid = int(fr.get("ref_id") or 0)
+                    if rid in visible_by_id:
+                        # SQLite bm25 is negative (more negative = stronger match)
+                        fts_scored.append((float(fr.get("bm25_rank") or 0.0), rid))
+            except Exception:
+                pass
+        if fts_scored:
+            fts_scored.sort(key=lambda x: x[0])
+            fts_ids = list(dict.fromkeys(rid for _, rid in fts_scored))[:10]
+
+    # 3. Lane C: Neural 768d semantic cosine (`gemini-embedding-2` from `vec_index`, strictly scoped SQL!)
+    neural_ids: list[int] = []
+    if (
+        use_remote_embed
+        and vec_mem is not None
+        and getattr(getattr(vec_mem, "llm", None), "settings", None) is not None
+        and getattr(vec_mem.llm.settings, "opencode_go_api_key", "")
+        and getattr(db, "ro_conn", None) is not None
+    ):
+        try:
+            qv = await asyncio.wait_for(vec_mem._get_query_vector(q_focus[:240]), timeout=1.8)
+            if qv is not None:
+                ph = ",".join("?" for _ in scope_cids)
+                cur = await db.ro_conn.execute(
+                    f"SELECT ref_id, vec FROM vec_index WHERE kind = 'lore' AND chat_id IN ({ph}) AND vec IS NOT NULL",
+                    scope_cids,
+                )
+                raw_v = await cur.fetchall()
+                valid_pairs: list[tuple[int, bytes]] = []
+                dim = len(qv)
+                for rv in raw_v:
+                    rid = int(rv["ref_id"])
+                    vb = rv["vec"]
+                    if rid in visible_by_id and vb and len(vb) == dim * 2:
+                        valid_pairs.append((rid, vb))
+                if valid_pairs:
+                    mat = np.frombuffer(
+                        b"".join(vb for _, vb in valid_pairs), dtype=np.float16
+                    ).reshape(len(valid_pairs), dim).astype(np.float32)
+                    sims = mat @ qv
+                    n_hits: list[tuple[float, int]] = []
+                    for idx_v, sim in enumerate(sims):
+                        sv = float(sim)
+                        if np.isfinite(sv) and sv >= 0.56:
+                            n_hits.append((sv, valid_pairs[idx_v][0]))
+                    n_hits.sort(key=lambda x: -x[0])
+                    neural_ids = [rid for _, rid in n_hits[:8]]
+        except Exception as _ne:
+            log.debug("search_lore_hybrid neural leg skipped: %s", _ne)
+
+    # 4. Lane D: Pure-NumPy 256d subword dense fallback (0.3ms, zero network — catches paraphrased morphology offline!)
+    local_dense_ids: list[int] = []
+    if not neural_ids and len(q_focus) >= 8:
+        try:
+            enc = _get_local_lore_encoder()
+            q_loc = enc.encode(q_focus)
+            if q_loc is not None:
+                loc_hits: list[tuple[float, int]] = []
+                for rid, r in visible_by_id.items():
+                    doc_txt = f"{r.get('title') or ''} {r.get('aliases') or ''} {r.get('content') or ''}"
+                    dv = enc.encode(doc_txt)
+                    if dv is not None:
+                        sim = float(np.dot(q_loc, dv))
+                        if sim >= 0.34:
+                            loc_hits.append((sim, rid))
+                loc_hits.sort(key=lambda x: -x[0])
+                local_dense_ids = [rid for _, rid in loc_hits[:6]]
+        except Exception:
+            pass
+
+    if not lex_ids and not fts_ids and not neural_ids and not local_dense_ids:
+        return []
+
+    # 5. Reciprocal Rank Fusion (k=35) + chat-local affinity boost
+    k_rrf = 35.0
+    scores: dict[int, float] = {}
+    for rank, rid in enumerate(lex_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 1.45 / (k_rrf + rank)
+    for rank, rid in enumerate(fts_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 1.00 / (k_rrf + rank)
+    for rank, rid in enumerate(neural_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 1.35 / (k_rrf + rank)
+    for rank, rid in enumerate(local_dense_ids, 1):
+        scores[rid] = scores.get(rid, 0.0) + 0.75 / (k_rrf + rank)
+
+    local_scope = f"chat_{int(chat_id)}" if chat_id is not None else ""
+    live_slug = f"{LIVE_STATUS_LORE_PREFIX}{abs(int(chat_id))}" if chat_id is not None else ""
+    for rid in list(scores.keys()):
+        row = visible_by_id[rid]
+        if local_scope and str(row.get("scope") or "").strip() == local_scope:
+            scores[rid] += 0.014
+        if live_slug and str(row.get("slug") or "") == live_slug:
+            scores[rid] += 0.008
+
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], str(visible_by_id[kv[0]].get("title") or "")))
+    return [visible_by_id[rid] for rid, _ in ranked[: max(1, int(limit or 5))]]
