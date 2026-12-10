@@ -24,7 +24,9 @@ from slavik_bot.personality_facets import (
     resolve_active_facets,
 )
 from slavik_bot.style_coach import (
+    DEFAULT_STYLE_COACH_MODE,
     detect_speech_cliche_repetition,
+    format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
 )
@@ -221,3 +223,48 @@ async def test_db_persona_facets_persistence_and_catalog(tmp_path: Path):
         assert len(meta) == len(SLAVIK_FACETS) == 11
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_full_style_coach_default_and_post_tool_echo():
+    assert DEFAULT_STYLE_COACH_MODE == "full"
+    captured: dict = {}
+
+    class _CapLLM:
+        async def chat_complete(self, messages, **kwargs):
+            captured["messages"] = messages
+            captured.update(kwargs)
+            return {
+                "content": (
+                    "ГРАНИ: cool_cocky + flirty\n"
+                    "Дерзкий заход напрямую без пересказа.\n"
+                    "1) Это ты сейчас на комплимент напрашиваешься или проверяешь, не сломался ли я\n"
+                    "2) Смело, но пока не убедил"
+                ),
+                "model": "opencode-go/glm-5.3-flash",
+            }
+
+    out = await generate_style_coach_hint(
+        _CapLLM(),
+        chat_id=-1001,
+        chat_title="Test",
+        sender_name="Макс",
+        trigger_text="Ну удиви меня",
+        recent_msgs=[],
+        prev_facets=["cool_cocky", "trickster"],
+    )
+    assert out["ok"] is True
+    assert out["mode"] == "full"
+    assert captured["temperature"] == 0.95
+    assert captured["max_tokens"] == 700
+    # Anti-stickiness hint prevents 4-in-a-row facet lock-in
+    assert "НЕ копируй их по инерции" in captured["messages"][1]["content"]
+    assert out["facets"] == ["cool_cocky", "flirty"]
+
+    tail = format_style_coach_tail_block(out["hint"], intensity="sharp", active_facets=out["facets"])
+    assert "ДЕРЗОСТЬ, РИТМ, ИНТОНАЦИЮ" in tail
+
+    echo = format_style_coach_post_tool_echo(out["hint"], intensity="sharp")
+    assert "на комплимент напрашиваешься" in echo
+    assert "ГРАНИ" not in echo
+
