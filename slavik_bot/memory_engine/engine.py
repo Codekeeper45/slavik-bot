@@ -54,7 +54,7 @@ _DEFAULT_POLICY: dict[str, Any] = {
     "l1_char_budget": 1600,
     "l2_char_budget": 950,
     "l3_portrait_char_budget": 2200,
-    "l3_culture_char_budget": 1200,
+    "l3_culture_char_budget": 1450,
     "l2_index_char_budget": 1300,
     "open_loops_char_budget": 400,
     "alpha": 0.005,
@@ -3901,9 +3901,13 @@ class MemoryEngine:
                         if new_st_c == "archived":
                             archived_sit_ids.append(int(d_cr["id"]))
                 if new_st_c == "active":
-                    culture_scored.append((is_pin, h_c, int(d_cr.get("salience") or 5), d_cr))
-            culture_scored.sort(key=lambda x: (-x[0], -x[1], -x[2], int(x[3]["id"])))
-            culture_rows = sorted([x[3] for x in culture_scored[:8]], key=lambda x: int(x["id"]))
+                    is_domain = 1 if c_kind == "domain" else 0
+                    culture_scored.append((is_domain, is_pin, h_c, int(d_cr.get("salience") or 5), d_cr))
+            culture_scored.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], int(x[4]["id"])))
+            culture_rows = sorted(
+                [x[4] for x in culture_scored[:8]],
+                key=lambda x: (0 if str(x.get("kind") or "") == "domain" else 1, int(x["id"])),
+            )
 
             # 2b. Memory 3.1 Synaptic pruning: deactivate long-unused weak graph edges (w_eff < 0.08);
             # reversible via ON CONFLICT DO UPDATE whenever two memories reconnect later!
@@ -3953,13 +3957,14 @@ class MemoryEngine:
                 c_lines = []
                 used_c = 0
                 for cr in culture_rows:
-                    ln = f"• [M-{cr['id']}] {cr['statement'][:180]}"
+                    c_lim = 280 if str(cr.get("kind") or "") == "domain" else 180
+                    ln = f"• [M-{cr['id']}] {cr['statement'][:c_lim]}"
                     if used_c + len(ln) > cap_c and c_lines:
                         break
                     c_lines.append(ln)
                     included_ids.append(int(cr["id"]))
                     used_c += len(ln)
-                parts.append("Культура и локальные мемы чата (L3):\n" + "\n".join(c_lines))
+                parts.append("Культура, тема и локальные мемы чата (L3):\n" + "\n".join(c_lines))
 
             if chosen_sits:
                 s_lines = []

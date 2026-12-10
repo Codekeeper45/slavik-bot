@@ -463,6 +463,11 @@ class SlavikUserbot:
             if not await self.db.get_setting("self_memory_since", ""):
                 await self.db.set_setting("self_memory_since", str(int(time.time())))
             log.info("Synced Slavik canon lore (%d/%d updated, %s)", synced_n, len(SELF_LORE), canon_hash)
+        try:
+            from .knowledge_base import sync_stock_culture_lore
+            await sync_stock_culture_lore(self.db)
+        except Exception as _kb_e:
+            log.warning("sync_stock_culture_lore skipped: %s", _kb_e)
 
         defaults = {
             "chat_model": self.settings.default_chat_model,
@@ -3960,7 +3965,7 @@ class SlavikUserbot:
             else set()
         )
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
-            self.db.search_lore(lore_q, limit=4, chat_id=chat_id, kind="community", focus_text=trigger_text),
+            self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text),
             self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
             self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(),
             self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
@@ -4519,8 +4524,16 @@ class SlavikUserbot:
                             _bt_t = str(_bt.get("text") or "").strip()
                             if _bt_t and _bt_t not in _recent_own_replies:
                                 _recent_own_replies.insert(0, _bt_t)
+                    _sc_domain_brief = ""
+                    if s1_res is not None and (s1_res.stable_world_block or "").strip():
+                        _sw_parts = (s1_res.stable_world_block or "").split("\n\n")
+                        for _swp in _sw_parts:
+                            if _swp.startswith("Культура"):
+                                _sc_domain_brief = _swp[:420]
+                                break
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
+                        chat_domain_brief=_sc_domain_brief,
                         self_profile=self_prof,
                         self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
                         self_lore=(self_lore_hits if _is_slavik_persona else None),

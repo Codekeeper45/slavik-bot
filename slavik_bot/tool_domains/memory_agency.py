@@ -567,6 +567,25 @@ async def handle_memory_tool(
         if not stmt:
             return "Ошибка: нужен непустой statement."
         fam = str(args.get("family") or "atomic").strip().lower()
+        if fam in ("domain", "lore"):
+            from ..knowledge_base import upsert_learned_domain_lore
+            dom_topic = str(args.get("title") or args.get("slot_key") or "").strip() or stmt[:48]
+            dom_cues = [str(x) for x in (args.get("cues") if isinstance(args.get("cues"), list) else [])]
+            dom_mid = int(args.get("source_msg_id") or 0) or int(c.msg_id or 0)
+            dom_scope = "global" if (str(args.get("scope") or "").strip().lower() == "global" and c.is_owner) else f"chat_{int(c.chat_id)}"
+            res_dom = await upsert_learned_domain_lore(
+                c.db,
+                chat_id=int(c.chat_id),
+                topic=dom_topic,
+                content=stmt,
+                aliases=dom_cues,
+                src_msg_ids=([dom_mid] if dom_mid > 0 else ()),
+                source_tag="agent_remember",
+                scope_override=dom_scope,
+            )
+            if res_dom.get("ok") and res_dom.get("slug"):
+                record_call_effect("written_refs", [str(res_dom["slug"])])
+            return json.dumps(res_dom, ensure_ascii=False)
         if fam not in ("atomic", "situation", "culture", "experience", "portrait", "self_evolution"):
             fam = "atomic"
         kind = str(args.get("kind") or ("self_evolution" if fam == "self_evolution" else ("portrait_note" if fam == "portrait" else ("situation" if fam == "situation" else ("lesson" if fam == "experience" else "fact"))))).strip().lower()

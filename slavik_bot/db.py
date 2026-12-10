@@ -2324,22 +2324,39 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Scored keyword + Russian-stemmed lore match (trigger-weighted, word-bounded, optional cooldown).
 
+        Supports 2-char domain acronyms (`nw`, `fw`, `7d`, `1m`, `3m`, `nb`, `ai`, `ии`, `рп`, `ау`) via exact
+        whole-word matching while ignoring trivial 2-char stopwords, and boosts chat-local lore over global lore.
         kind: "all" | "community" (everything except Slavik's own `self_*` entries) | "self" (only those)."""
+        _STOP_2 = frozenset({
+            "на", "по", "из", "от", "до", "за", "но", "да", "не", "ни", "ли", "же", "бы",
+            "то", "ну", "ты", "вы", "мы", "он", "ее", "их", "им", "ей", "во", "ко", "со",
+            "об", "аж", "уж", "ох", "ах", "эх", "ха", "хе", "хи", "ок", "че", "чо", "шо",
+            "ok", "in", "on", "at", "to", "of", "or", "is", "it", "be", "as", "by", "an",
+            "if", "no", "so", "up", "we", "he", "me", "my", "do", "go", "hi", "ya", "ha",
+        })
         low = (text or "").lower().replace("ё", "е")
         focus_low = (focus_text or "").lower().replace("ё", "е")
-        raw_words = re.findall(r"[a-zа-я0-9]{3,}", low)
+        raw_words = [w for w in re.findall(r"[a-zа-я0-9]{2,}", low) if len(w) >= 3 or w not in _STOP_2]
         words = set(raw_words)
-        focus_words = set(re.findall(r"[a-zа-я0-9]{3,}", focus_low)) if focus_low else set()
+        focus_words = (
+            {w for w in re.findall(r"[a-zа-я0-9]{2,}", focus_low) if len(w) >= 3 or w not in _STOP_2}
+            if focus_low
+            else set()
+        )
 
         def _stems_of(ws: set[str]) -> set[str]:
             st: set[str] = set(ws)
             for w in ws:
-                st.update(self._lore_key_variants(w))
+                if len(w) >= 3:
+                    st.update(self._lore_key_variants(w))
             return st
 
         word_stems = _stems_of(words)
         focus_stems = _stems_of(focus_words) if focus_words else set()
-        raw_tokens_stems = [self._lore_key_variants(w) | {w} for w in raw_words]
+        raw_tokens_stems = [
+            (self._lore_key_variants(w) | {w}) if len(w) >= 3 else {w}
+            for w in raw_words
+        ]
         cd = cooldown_slugs or set()
 
         def _phrase_matches(phrase: str, hay: str) -> bool:
@@ -2371,6 +2388,7 @@ class Database:
             return False
 
         all_rows = await self.list_lore()
+        local_scope = f"chat_{int(chat_id)}" if chat_id is not None else ""
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in all_rows:
             if not self._lore_visible(r, chat_id):
@@ -2387,13 +2405,20 @@ class Database:
             score = 0.0
             for rk in raw_keys:
                 kn = rk.replace("ё", "е").strip()
-                if len(kn) < 3:
+                if len(kn) < 2 or (len(kn) == 2 and kn in _STOP_2):
                     continue
                 if " " in kn or not re.fullmatch(r"[a-zа-я0-9]+", kn):
                     if focus_low and _phrase_matches(kn, focus_low):
                         score += 6.0
                     elif _phrase_matches(kn, low):
                         score += 3.5
+                    continue
+                if len(kn) == 2:
+                    # Exact whole-word acronym match only (never stemmed or substring!)
+                    if focus_words and kn in focus_words:
+                        score += 4.0
+                    elif kn in words:
+                        score += 1.8
                     continue
                 kvars = self._lore_key_variants(kn)
                 in_focus = bool(focus_words and (kn in focus_words or (kvars & focus_stems)))
@@ -2405,6 +2430,8 @@ class Database:
             if score > 0.0:
                 if slug.startswith("self_note_"):
                     score += 1.5  # Evolved personal opinions rank slightly above static seed on the same topic
+                if local_scope and str(r.get("scope") or "").strip() == local_scope:
+                    score += 2.2  # Chat-specific domain/catalog lore outranks generic global entries on match
                 scored.append((score, r))
         scored.sort(key=lambda x: (-x[0], str(x[1].get("title") or "")))
         return [r for _, r in scored[:limit]]
