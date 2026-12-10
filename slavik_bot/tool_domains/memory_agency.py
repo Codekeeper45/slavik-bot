@@ -582,6 +582,7 @@ async def handle_memory_tool(
                 src_msg_ids=([dom_mid] if dom_mid > 0 else ()),
                 source_tag="agent_remember",
                 scope_override=dom_scope,
+                vec_mem=getattr(c, "vec_mem", None),
             )
             if res_dom.get("ok") and res_dom.get("slug"):
                 record_call_effect("written_refs", [str(res_dom["slug"])])

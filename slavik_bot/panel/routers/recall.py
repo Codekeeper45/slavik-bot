@@ -73,7 +73,20 @@ def build_router(pctx: PanelContext) -> APIRouter:
 
         # Mirror live tg_client.py volatile dyn_ctx (read-only, zero side-effects!)
         summary_row = await pctx.db.get_summary(int(req.chat_id))
-        matched_lore = await pctx.db.search_lore(req.query, limit=4, chat_id=int(req.chat_id), kind="community") if req.query else []
+        from ...knowledge_base import search_lore_hybrid
+        matched_lore = (
+            await search_lore_hybrid(
+                pctx.db,
+                getattr(pctx.bot, "vec_mem", None),
+                query=req.query,
+                focus_text=req.query,
+                chat_id=int(req.chat_id),
+                limit=5,
+                kind="community",
+            )
+            if req.query
+            else []
+        )
         self_lore = await pctx.db.search_lore(req.query, limit=2, chat_id=int(req.chat_id), kind="self") if req.query else []
         vault_items = await pctx.db.list_media_vault(chat_id=int(req.chat_id), limit=9)
         raw_traces = await pctx.db.list_turn_traces(limit=10, chat_id=int(req.chat_id))

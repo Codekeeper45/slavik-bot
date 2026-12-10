@@ -856,6 +856,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             fp.write_bytes(ir.content)
             img_path = str(fp)
         await db.upsert_lore(slug, req.title.strip(), req.aliases.strip(), req.content.strip(), img_path, scope)
+        try:
+            from .knowledge_base import sync_lore_vector_index
+            await sync_lore_vector_index(db, getattr(bot, "vec_mem", None), slugs=[slug], compute_embeddings=True)
+        except Exception:
+            pass
         return {"ok": True, "image_path": img_path}
 
     @app.delete("/api/lore/{slug}", dependencies=[Depends(require_auth)])
@@ -863,7 +868,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
         if not safe or safe != slug:
             raise HTTPException(status_code=400, detail="Некорректный slug")
+        existing_del = await db.get_lore(safe)
         await db.delete_lore(safe)
+        try:
+            from .knowledge_base import delete_lore_from_vector_index
+            await delete_lore_from_vector_index(db, row_id=(int(existing_del["id"]) if existing_del else None), slug=safe)
+        except Exception:
+            pass
         for ext in ("jpg", "png", "webp"):
             (fandom_dir / f"{safe}.{ext}").unlink(missing_ok=True)
         return {"ok": True}

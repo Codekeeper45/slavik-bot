@@ -143,6 +143,80 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         log.warning("Nightly dream failed chat=%s: %s", cid_d, de)
             except Exception as d_loop_e:
                 log.debug("Nightly dream scan skipped: %s", d_loop_e)
+            # v13.4: Idle-gated periodic Live-Status refresh (every 72h or >=10 new channel/admin posts after 12h)
+            # and Active Curiosity external research pass (every 48h max per enabled chat)
+            try:
+                from .chat_learner import run_chat_curiosity_pass, study_chat_domain
+                now_kb = time.time()
+                all_chats_kb = await bot.db.list_chats()
+                for ch_kb in all_chats_kb:
+                    if bot._active_turns_count > 0:
+                        break
+                    cid_kb = int(ch_kb["chat_id"])
+                    if not int(ch_kb.get("enabled") or 0) or cid_kb > 0:
+                        continue
+                    try:
+                        meta_kb = json.loads(await bot.db.get_setting(f"chat_study_meta_{cid_kb}", "{}") or "{}")
+                        if not isinstance(meta_kb, dict):
+                            meta_kb = {}
+                    except Exception:
+                        meta_kb = {}
+                    last_live = float(meta_kb.get("last_live_refresh_at") or meta_kb.get("last_studied_at") or 0.0)
+                    last_mid = int(meta_kb.get("last_msg_id") or 0)
+                    need_live = (now_kb - last_live) >= (72 * 3600.0)
+                    if not need_live and (now_kb - last_live) >= (12 * 3600.0) and last_mid > 0:
+                        try:
+                            cur_nc = await bot.db.ro_conn.execute(
+                                "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND sender_id < 0 AND msg_id > ?",
+                                (cid_kb, last_mid),
+                            )
+                            new_ch_posts = int((await cur_nc.fetchone())[0] or 0)
+                            if new_ch_posts >= 10:
+                                need_live = True
+                        except Exception:
+                            pass
+                    if need_live:
+                        try:
+                            lr = await study_chat_domain(
+                                bot.db,
+                                bot.memory_engine,
+                                bot.llm,
+                                cid_kb,
+                                mode="refresh_live",
+                                tg_client=getattr(bot, "client", None),
+                                vec_mem=getattr(bot, "vec_mem", None),
+                            )
+                            if lr.get("ok") and not lr.get("skipped"):
+                                log.info("Idle live-status refresh chat=%s applied=%s", cid_kb, lr.get("applied"))
+                        except Exception as lre:
+                            log.debug("Idle live-status refresh failed chat=%s: %s", cid_kb, lre)
+                        break  # at most 1 chat study per idle tick to keep background footprint light
+
+                    try:
+                        cmeta = json.loads(await bot.db.get_setting(f"chat_curiosity_meta_{cid_kb}", "{}") or "{}")
+                        if not isinstance(cmeta, dict):
+                            cmeta = {}
+                    except Exception:
+                        cmeta = {}
+                    last_cur = float(cmeta.get("last_run_at") or 0.0)
+                    if (now_kb - last_cur) >= (48 * 3600.0):
+                        try:
+                            cr_res = await run_chat_curiosity_pass(
+                                bot.db,
+                                bot.memory_engine,
+                                bot.llm,
+                                cid_kb,
+                                settings=getattr(bot, "settings", None),
+                                vec_mem=getattr(bot, "vec_mem", None),
+                                max_queries=2,
+                            )
+                            if cr_res.get("ok") and cr_res.get("learned"):
+                                log.info("Idle curiosity learned chat=%s items=%s", cid_kb, cr_res.get("learned"))
+                        except Exception as cre:
+                            log.debug("Idle curiosity pass failed chat=%s: %s", cid_kb, cre)
+                        break  # at most 1 curiosity pass per idle tick
+            except Exception as kb_loop_e:
+                log.debug("Idle KB maintenance skipped: %s", kb_loop_e)
         except asyncio.CancelledError:
             break
         except Exception as e:

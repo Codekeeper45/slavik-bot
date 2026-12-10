@@ -38,10 +38,11 @@ SUITE_PROFILES: dict[str, str] = {
     "gauntlet": "Omni-Gauntlet v2 (новые примитивы, хаос-треды, марафоны · Tier G)",
     "implicit": "Косвенная активация инструментов (11 групп · Tier D)",
     "frontier": "Аналоги и новые сложные задачи (Tier B + C)",
-    "full": "Полный прогон всех кейсов (A + B + C + D + F + G)",
+    "insider": "Инсайдер чата (База знаний 2.0, семантика, анти-банальность, изоляция · Tier K)",
+    "full": "Полный прогон всех кейсов (A + B + C + D + F + G + K)",
 }
 
-TIER_ORDER = {"A": 0, "F": 1, "G": 2, "B": 3, "C": 4, "D": 5}
+TIER_ORDER = {"A": 0, "F": 1, "G": 2, "K": 3, "B": 4, "C": 5, "D": 6}
 
 
 def load_benchmark_cases(
@@ -88,6 +89,8 @@ def load_benchmark_cases(
             out = [c for c in out if c["tier"] == "D" or "implicit" in (c.get("tags") or [])]
         elif s_norm == "frontier":
             out = [c for c in out if c["tier"] in ("B", "C") or "frontier" in (c.get("tags") or [])]
+        elif s_norm == "insider":
+            out = [c for c in out if c["tier"] == "K" or "insider" in (c.get("tags") or [])]
         else:
             out = [c for c in out if s_norm in (c.get("tags") or [])]
 
