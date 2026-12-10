@@ -342,8 +342,11 @@ def score_relationship_event(
                 refractory = 0.20 + 0.80 * (last_recalled_age_hours / 24.0)
         rc = max(0, int(recall_count or 0))
         if rc >= 3:
-            # Repeatedly surfaced gags rest progressively longer when off-topic
-            refractory *= max(0.25, 1.0 / (1.0 + 0.35 * (rc - 2)))
+            # Decay historical recall fatigue over 72h half-life so old rested gags don't carry permanent scars
+            age_h = max(0.0, float(last_recalled_age_hours or 0.0)) if last_recalled_age_hours is not None else 0.0
+            eff_rc = float(rc) * (2.0 ** (-age_h / 72.0))
+            if eff_rc >= 2.5:
+                refractory *= max(0.25, 1.0 / (1.0 + 0.35 * (eff_rc - 2.0)))
 
     return round(sal * time_decay * ctx_boost * refractory, 6)
 

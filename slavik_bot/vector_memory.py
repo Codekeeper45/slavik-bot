@@ -63,20 +63,22 @@ class HybridVectorMemory:
         self._batch_delay_sec: float = max(0.05, float(batch_delay_sec))
         self._pending_embed_batch: dict[tuple[int, str, int], dict[str, Any]] = {}
         self._batch_flush_task: Optional[asyncio.Task] = None
+        self._flush_lock = asyncio.Lock()
 
     async def flush_pending_embeds(self) -> int:
-        """Immediately flush all queued micro-batched items through `embed_texts` (in chunks of 32)."""
-        if not self._pending_embed_batch:
-            return 0
-        batch = list(self._pending_embed_batch.values())
-        self._pending_embed_batch.clear()
-        if not batch:
-            return 0
-        try:
-            return await self.index_items(batch, compute_embeddings=True)
-        except Exception as e:
-            log.debug("Micro-batch embed flush skipped: %s", e)
-            return 0
+        """Immediately flush all queued micro-batched items through `embed_texts` (serialized so stop() drains cleanly)."""
+        async with self._flush_lock:
+            if not self._pending_embed_batch:
+                return 0
+            batch = list(self._pending_embed_batch.values())
+            self._pending_embed_batch.clear()
+            if not batch:
+                return 0
+            try:
+                return await self.index_items(batch, compute_embeddings=True)
+            except Exception as e:
+                log.warning("Micro-batch embed flush failed (%d items): %s", len(batch), e)
+                return 0
 
     def _schedule_micro_batch_flush(self) -> None:
         if self._batch_flush_task is not None and not self._batch_flush_task.done():

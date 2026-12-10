@@ -1012,11 +1012,15 @@ class MemoryEngine:
                     "UPDATE memory_items SET superseded_by_id = ? WHERE id = ?",
                     (new_id, int(incumbent["id"])),
                 )
-                # Link same_series edge automatically (zero LLM!)
+                # Link same_series edge automatically (zero LLM!), reviving if previously pruned (never overriding admin suppression)
                 await self.conn.execute(
-                    """INSERT OR IGNORE INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, created_at)
-                       VALUES(?, ?, ?, 'same_series', 'directed', ?, 'slot_supersession', ?)""",
-                    (cid, new_id, int(incumbent["id"]), EDGE_WEIGHTS["same_series"], now),
+                    """INSERT INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at, last_used_at, use_count)
+                       VALUES(?, ?, ?, 'same_series', 'directed', ?, 'slot_supersession', 1, 0, ?, ?, 1)
+                       ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
+                           active = CASE WHEN memory_edges.suppressed_by_admin = 1 THEN 0 ELSE 1 END,
+                           last_used_at = MAX(COALESCE(memory_edges.last_used_at, 0), excluded.last_used_at),
+                           use_count = COALESCE(memory_edges.use_count, 0) + 1""",
+                    (cid, new_id, int(incumbent["id"]), EDGE_WEIGHTS["same_series"], now, now),
                 )
 
             # Record evidence
@@ -1083,14 +1087,22 @@ class MemoryEngine:
                         (pid_i, new_id, now),
                     )
                     await self.conn.execute(
-                        """INSERT OR IGNORE INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, created_at)
-                           VALUES(?, ?, ?, 'explicit_reference', 'directed', ?, 'derivation', ?)""",
-                        (cid, new_id, pid_i, EDGE_WEIGHTS["explicit_reference"], now),
+                        """INSERT INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at, last_used_at, use_count)
+                           VALUES(?, ?, ?, 'explicit_reference', 'directed', ?, 'derivation', 1, 0, ?, ?, 1)
+                           ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
+                               active = CASE WHEN memory_edges.suppressed_by_admin = 1 THEN 0 ELSE 1 END,
+                               last_used_at = MAX(COALESCE(memory_edges.last_used_at, 0), excluded.last_used_at),
+                               use_count = COALESCE(memory_edges.use_count, 0) + 1""",
+                        (cid, new_id, pid_i, EDGE_WEIGHTS["explicit_reference"], now, now),
                     )
                     await self.conn.execute(
-                        """INSERT OR IGNORE INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, created_at)
-                           VALUES(?, ?, ?, 'verified_relation', 'directed', ?, 'derivation_fwd', ?)""",
-                        (cid, pid_i, new_id, EDGE_WEIGHTS["verified_relation"], now),
+                        """INSERT INTO memory_edges(chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at, last_used_at, use_count)
+                           VALUES(?, ?, ?, 'verified_relation', 'directed', ?, 'derivation_fwd', 1, 0, ?, ?, 1)
+                           ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
+                               active = CASE WHEN memory_edges.suppressed_by_admin = 1 THEN 0 ELSE 1 END,
+                               last_used_at = MAX(COALESCE(memory_edges.last_used_at, 0), excluded.last_used_at),
+                               use_count = COALESCE(memory_edges.use_count, 0) + 1""",
+                        (cid, pid_i, new_id, EDGE_WEIGHTS["verified_relation"], now, now),
                     )
 
             await self._sync_fts_row(new_id)
@@ -2373,6 +2385,9 @@ class MemoryEngine:
         return maxima
 
     async def _rebuild_local_dense(self, cid: int, rev: int) -> None:
+        # Capture corpus revision BEFORE reading SQLite so any write landing mid-rebuild
+        # leaves `self._corpus_revs[cid] > rev_snap` and is never hidden as up-to-date!
+        rev_snap = self._corpus_revs.get(cid, rev)
         cur = await self.ro_conn.execute(
             """SELECT id, statement, associative_cues FROM memory_items
                WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
@@ -2380,7 +2395,7 @@ class MemoryEngine:
             (cid,),
         )
         rows = [(int(r["id"]), f"{r['statement']} {r['associative_cues'] or ''}") for r in await cur.fetchall()]
-        await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev, rows)
+        await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev_snap, rows)
         self._dense_built_at[cid] = time.monotonic()
 
     def _schedule_bg_dense_rebuild(self, cid: int, rev: int, *, warm_scopes: Optional[Sequence[int]] = None) -> None:
@@ -3493,13 +3508,14 @@ class MemoryEngine:
                 "UPDATE situation_details SET last_use_at = ? WHERE item_version_id = ?",
                 (now, int(item_version_id)),
             )
-            # Memory 3.1 Hebbian strengthening: corroborated use refreshes incident active graph edges
+            # Memory 3.1 Hebbian strengthening: corroborated use refreshes incident active graph edges in item's chat
             await self.conn.execute(
                 """UPDATE memory_edges
                    SET last_used_at = ?, use_count = COALESCE(use_count, 0) + 1
                    WHERE active = 1 AND suppressed_by_admin = 0
+                     AND chat_id = (SELECT scope_chat_id FROM memory_items WHERE id = ?)
                      AND (src_version = ? OR dst_version = ?)""",
-                (now, int(item_version_id), int(item_version_id)),
+                (now, int(item_version_id), int(item_version_id), int(item_version_id)),
             )
             await self.conn.commit()
         emit_event(
@@ -3715,13 +3731,17 @@ class MemoryEngine:
                             else:
                                 candidate_pairs.append((min(a, b), max(a, b), "shared_specific_entity", "symmetric", f"cue:{cue[:40]}"))
 
-            # INSERT OR IGNORE preserves UNIQUE(chat_id, src_version, dst_version, edge_type) AND NEVER overrides suppressed_by_admin=1!
+            # Revive naturally pruned edges on renewed corroboration while NEVER overriding suppressed_by_admin=1!
             for s_id, d_id, etype, ed_dir, basis in candidate_pairs[:100]:
                 cur_in = await self.conn.execute(
-                    """INSERT OR IGNORE INTO memory_edges(
-                         chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at
-                       ) VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?)""",
-                    (cid, s_id, d_id, etype, ed_dir, EDGE_WEIGHTS.get(etype, 0.60), basis, now),
+                    """INSERT INTO memory_edges(
+                         chat_id, src_version, dst_version, edge_type, direction, weight, basis, active, suppressed_by_admin, created_at, last_used_at, use_count
+                       ) VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 1)
+                       ON CONFLICT(chat_id, src_version, dst_version, edge_type) DO UPDATE SET
+                           active = CASE WHEN memory_edges.suppressed_by_admin = 1 THEN 0 ELSE 1 END,
+                           last_used_at = MAX(COALESCE(memory_edges.last_used_at, 0), excluded.last_used_at),
+                           use_count = COALESCE(memory_edges.use_count, 0) + 1""",
+                    (cid, s_id, d_id, etype, ed_dir, EDGE_WEIGHTS.get(etype, 0.60), basis, now, now),
                 )
                 if (cur_in.rowcount or 0) > 0:
                     edges_added += 1
@@ -3831,9 +3851,11 @@ class MemoryEngine:
             chosen_sits = sorted(active_sits[:8], key=lambda x: x[1])
 
             # 2. Memory 3.1 Eq. 3 natural cooling on unpinned situational `culture` memes (H0=5d, Hmax=45d)
-            # + heat-ranked L3 Culture Card (still sorted deterministically by id ASC for 100% KV-cache stability!)
+            # Protect ADMIN_POLICY items (never auto-archived!), use slow `culture` (60/365) for non-meme items
+            # (e.g. visual_memory, panel rules), and NEVER undo an explicit dream/agent `cool_down_item`!
             cur_c_all = await self.conn.execute(
-                """SELECT id, statement, pinned, salience, status, authored_at, last_confirmed_at, last_verified_use_at, verified_use_count
+                """SELECT id, kind, authority_tier, statement, pinned, salience, status, authored_at,
+                          modified_at, last_confirmed_at, last_verified_use_at, verified_use_count
                    FROM memory_items
                    WHERE scope_chat_id = ? AND family = 'culture' AND superseded_by_id IS NULL
                      AND status IN ('active', 'cooling')""",
@@ -3843,10 +3865,14 @@ class MemoryEngine:
             for cr in await cur_c_all.fetchall():
                 d_cr = dict(cr)
                 is_pin = int(d_cr.get("pinned") or 0)
-                if is_pin:
+                auth_tier = int(d_cr.get("authority_tier") or 0)
+                c_kind = str(d_cr.get("kind") or "meme").strip().lower()
+                cur_st_c = str(d_cr.get("status") or "active")
+                if is_pin or auth_tier >= int(AuthorityTier.ADMIN_POLICY):
                     h_c = 1.0
-                    new_st_c = "active"
+                    new_st_c = cur_st_c
                 else:
+                    decay_profile = "culture_meme" if c_kind == "meme" else "culture"
                     last_obs_c = max(float(d_cr.get("authored_at") or now), float(d_cr.get("last_confirmed_at") or 0.0))
                     last_use_c = max(last_obs_c, float(d_cr.get("last_verified_use_at") or 0.0))
                     h_c = compute_heat(
@@ -3854,10 +3880,19 @@ class MemoryEngine:
                         last_obs_days=last_obs_c / 86400.0,
                         last_use_days=last_use_c / 86400.0,
                         verified_uses=int(d_cr.get("verified_use_count") or 0),
-                        kind="culture_meme",
+                        kind=decay_profile,
                     )
-                    new_st_c = next_situation_stage(str(d_cr.get("status") or "active"), h_c)
-                    if new_st_c != str(d_cr.get("status") or "active"):
+                    new_st_c = next_situation_stage(cur_st_c, h_c)
+                    # Do NOT undo an explicit `cool_down_item` (dream/agent) back into 'active' unless
+                    # fresh use or confirmation actually occurred AFTER `modified_at`!
+                    mod_ts_c = float(d_cr.get("modified_at") or 0.0)
+                    fresh_after_cool = max(
+                        float(d_cr.get("last_verified_use_at") or 0.0),
+                        float(d_cr.get("last_confirmed_at") or 0.0),
+                    ) > (mod_ts_c + 1.0)
+                    if cur_st_c == "cooling" and new_st_c == "active" and not fresh_after_cool:
+                        new_st_c = "cooling"
+                    if new_st_c != cur_st_c:
                         await self.conn.execute(
                             "UPDATE memory_items SET status = ?, modified_at = ? WHERE id = ?",
                             (new_st_c, now, int(d_cr["id"])),
@@ -3870,7 +3905,8 @@ class MemoryEngine:
             culture_scored.sort(key=lambda x: (-x[0], -x[1], -x[2], int(x[3]["id"])))
             culture_rows = sorted([x[3] for x in culture_scored[:8]], key=lambda x: int(x["id"]))
 
-            # 2b. Memory 3.1 Synaptic pruning: deactivate long-unused weak graph edges (w_eff < 0.08)
+            # 2b. Memory 3.1 Synaptic pruning: deactivate long-unused weak graph edges (w_eff < 0.08);
+            # reversible via ON CONFLICT DO UPDATE whenever two memories reconnect later!
             cur_ep = await self.conn.execute(
                 """SELECT id, edge_type, weight, created_at,
                           COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
@@ -3891,6 +3927,13 @@ class MemoryEngine:
                     chunk_d = dead_edge_ids[i_d : i_d + 200]
                     ph_d = ",".join("?" for _ in chunk_d)
                     await self.conn.execute(f"UPDATE memory_edges SET active = 0 WHERE id IN ({ph_d})", chunk_d)
+                emit_event(
+                    "memory_edge_prune",
+                    chat_id=cid,
+                    ok=True,
+                    echo_info=False,
+                    data={"pruned_count": len(dead_edge_ids), "sample_ids": dead_edge_ids[:10]},
+                )
 
             # 3. Load active Hermes/experiential lessons (global scope=0 + chat-local, deterministic order by id)
             lesson_scopes = [0, cid] if cid != 0 else [0]

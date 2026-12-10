@@ -203,24 +203,38 @@ async def add_relationship_event(
 
 
 _REL_TOK_RE = re.compile(r"[a-zа-яё0-9]{4,}", flags=re.I)
+_REL_STOPWORDS: frozenset[str] = frozenset({
+    "просто", "вообще", "короче", "кстати", "только", "сейчас", "потому", "почему", "можно",
+    "нужно", "славик", "славика", "славику", "будет", "через", "когда", "может", "ладно", "вроде",
+    "кажется", "знаешь", "думаю", "теперь", "больше", "меньше", "очень", "лучше", "хуже",
+    "сделать", "сделал", "скажи", "сказал", "говорит", "ответ", "вопрос", "время", "чате", "люди",
+    "есть", "было", "были", "быть", "тебя", "меня", "него", "себя", "тебе", "себе", "чтобы",
+    "нами", "вами", "надо", "даже", "ведь", "тоже", "хоть", "пока", "чуть", "типа", "прям",
+    "если", "хотя", "куда", "сюда", "туда", "всем", "всех", "всей", "этим", "этой", "этих",
+    "этом", "этот", "этого", "сама", "сами", "свой", "свою", "свои", "твой", "твою", "твои",
+    "наши", "ваши", "один", "одна", "одно", "одни", "одних", "тогда", "который", "будто",
+    "значит", "такой", "такая", "такие", "потом", "давай", "привет", "дела", "спасибо", "пасиба",
+})
 
 
 def _episode_query_relevance(ev: dict[str, Any], q_tokens: set[str]) -> float:
-    """Zero-LLM lexical overlap in [0.0, 1.0] between current query tokens and an episode's text."""
-    if not q_tokens:
+    """Zero-LLM lexical overlap in [0.0, 1.0] between current human query tokens and an episode's text."""
+    clean_q = {t for t in (q_tokens or ()) if t and t not in _REL_STOPWORDS}
+    if not clean_q:
         return 0.0
     blob = f"{ev.get('summary') or ''} {ev.get('slavik_action') or ''} {ev.get('unresolved_note') or ''}".lower().replace("ё", "е")
-    ev_toks = _REL_TOK_RE.findall(blob)
+    ev_toks = [t for t in _REL_TOK_RE.findall(blob) if t not in _REL_STOPWORDS]
     if not ev_toks:
         return 0.0
-    ev_stems = {t[:5] if len(t) >= 5 else t for t in ev_toks}
-    q_stems = {t[:5] if len(t) >= 5 else t for t in q_tokens}
-    # Handle Russian fleeting-vowel stem alternation (e.g. паек / пайк)
+    # Handle Russian case endings + fleeting-vowel stem alternation (паёк/пайка/пайком -> пак)
     def _fleeting(s: str) -> str:
-        return re.sub(r"[еоий](?=[кнлмрст]$)", "", s) if len(s) >= 4 else s
+        t = s[:5] if len(s) >= 5 else s
+        if len(t) == 5 and t[-1] in "аеиоуыя":
+            t = t[:-1]
+        return re.sub(r"[еоий](?=[кнлмрст]$)", "", t) if len(t) >= 4 else t
 
-    ev_f = {_fleeting(s) for s in ev_stems}
-    q_f = {_fleeting(s) for s in q_stems}
+    ev_f = {_fleeting(t) for t in ev_toks}
+    q_f = {_fleeting(t) for t in clean_q}
     hits = len(ev_f & q_f)
     if hits <= 0:
         return 0.0

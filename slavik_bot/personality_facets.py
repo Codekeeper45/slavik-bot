@@ -278,12 +278,12 @@ def build_facet_catalog_for_coach(*, allow_nsfw: bool = False) -> str:
 
 
 _FACET_LINE_RE = re.compile(
-    r"(?im)^[ \t]*(?:\*{0,2})?(?:ГРАНИ|FACETS?)(?:\*{0,2})?[ \t]*[:\-][ \t]*([^\n]+)[ \t]*$"
+    r"(?im)^[ \t]*[`*_~\"'«»\-•\s]*(?:ГРАНИ|FACETS?)[`*_~\"'«»\s]*[:\-][`*_~\"'«»\s]*([^\n]+?)[`*_~\"'«»\s]*$"
 )
 
 
 def parse_style_coach_facets(raw_hint: str) -> tuple[list[str], bool, str]:
-    """Extract optional `ГРАНИ: a + b` line from StyleCoach output.
+    """Extract optional `ГРАНИ: a + b` line from StyleCoach output (handles backticks, bold markdown, trailing dots).
 
     Returns `(facets, explicit_base, cleaned_hint)`.
     """
@@ -294,7 +294,11 @@ def parse_style_coach_facets(raw_hint: str) -> tuple[list[str], bool, str]:
     if not m:
         return [], False, txt
     val = m.group(1).strip()
-    raw_toks = [p.strip().strip("`\"'«»()[]").lower() for p in re.split(r"[+,/|;]+", val) if p.strip()]
+    raw_toks = [
+        p.strip().strip("`*_~\"'«»()[].,;!?:").lower()
+        for p in re.split(r"[+,/|;]+", val)
+        if p.strip().strip("`*_~\"'«»()[].,;!?:")
+    ]
     facets = normalize_facet_list(raw_toks, max_facets=MAX_ACTIVE_FACETS)
     explicit_base = (not facets) and any(t in _BASE_TOKENS for t in raw_toks)
     cleaned = (txt[: m.start()] + txt[m.end() :]).strip()
