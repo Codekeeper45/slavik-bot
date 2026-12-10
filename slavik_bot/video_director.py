@@ -32,7 +32,7 @@ log = logging.getLogger("slavik.video_director")
 DEFAULT_VIDEO_DIRECTOR_MODEL = "gpt-6.2-sol"
 DEFAULT_VIDEO_DIRECTOR_EFFORT = "medium"
 DIRECTOR_MAX_ROUNDS = 18
-DIRECTOR_WALL_BUDGET_SEC = 420.0
+DIRECTOR_WALL_BUDGET_SEC = 480.0
 # The director's own loop stops this early; the rest is for the fallback assembly (07.12, #28566: three AI images at
 # ~2 min each ate all 540 s, nothing was rendered and the chat got «без объяснения причины»).
 DIRECTOR_FALLBACK_RESERVE_SEC = 60.0
@@ -175,9 +175,10 @@ def _build_director_system_prompt(
     )
     delivery_rule = (
         "В самом конце, ТОЛЬКО ПОСЛЕ прохождения визуальной и аудиальной самопроверки (`preflight_verify_media` + `inspect_video`), "
+        "кодируй финал компактно (`-c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k -movflags +faststart`, НЕ `-preset ultrafast -crf 20`, чтобы файл грузился в Telegram за секунды), "
         "отправь итоговый ролик через `send_video('/workspace/<файл>.mp4', caption=...)` и верни краткий отчёт режиссёра."
         if deliver
-        else "НЕ вызывай `send_video`: сохрани проверенный финал в `/workspace/<файл>.mp4` и верни точный путь и отчёт режиссёра."
+        else "НЕ вызывай `send_video`: сохрани проверенный финал в `/workspace/<файл>.mp4` (с `-preset veryfast -crf 23`) и верни точный путь и отчёт режиссёра."
     )
     archive_rule = (
         "6б. МЕШАП ИЗ АРХИВА ТОСТЕРА (персонаж «говорит/поёт» фразу, диалог, признание по именам): НЕ качай слова по одному "
@@ -526,7 +527,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 if tname == "inspect_video":
                     tc_budget = min(75.0, max(25.0, raw_rem))
                 else:
-                    tc_budget = min(240.0, max(90.0 if is_final_render else 20.0, raw_rem))
+                    tc_budget = min(240.0, max(150.0 if is_final_render else 20.0, raw_rem))
                 out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
             except asyncio.TimeoutError:
                 out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."

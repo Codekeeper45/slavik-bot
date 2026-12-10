@@ -714,6 +714,9 @@ class LLMClient:
         dec_mdl = f"openrouter/{model}" if not str(model).startswith("openrouter/") else str(model)
         data["model"] = dec_mdl
         q_keys = list(clean_qs.keys())[:24]
+        missing_q = [k for k in q_keys if k not in data["answers"]]
+        if missing_q:
+            log.warning("OpenRouter Decisions %s missing answer keys: %s", dec_mdl, missing_q[:8])
         ans_compact = {
             k: (round(float(v["noul"]), 4) if isinstance(v, dict) and v.get("noul") is not None else v)
             for k, v in list(data["answers"].items())[:24]
@@ -727,6 +730,7 @@ class LLMClient:
                 "model": dec_mdl,
                 "session_key": session_key,
                 "question_keys": q_keys,
+                "missing_keys": missing_q[:8],
                 "answers": ans_compact,
                 "input_tokens": dec_in_tok,
             },
@@ -870,22 +874,38 @@ class LLMClient:
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
                 if r.status_code == 400:
-                    saw_censorship_400 = True
-                    # Google Gemini Decision-1 rejected content (censorship/safety) -> jump straight to uncensored ScaleDown!
-                    if can_scaledown and not sd_tried and allow_fallback:
-                        sd_tried = True
-                        rem_sd2 = deadline_mono - time.monotonic()
-                        if rem_sd2 >= 2.0:
-                            try:
-                                return await self._call_openrouter_decisions(
-                                    state,
-                                    questions,
-                                    model="scaledown/classify-1",
-                                    session_key=session_key,
-                                    timeout=rem_sd2,
+                    _b400 = (r.text or "").lower()
+                    _is_safety_400 = any(
+                        tok in _b400
+                        for tok in (
+                            "safety", "prohibited", "blocked", "policy", "harm", "sexual",
+                            "harassment", "hate", "unsafe", "content_filter", "moderation",
+                            "recitation", "explicit", "nsfw", "sensitive", "filtered",
+                        )
+                    )
+                    if _is_safety_400:
+                        saw_censorship_400 = True
+                        # Google Gemini Decision-1 rejected content (censorship/safety) -> jump to uncensored ScaleDown!
+                        if can_scaledown and not sd_tried and allow_fallback:
+                            sd_tried = True
+                            rem_sd2 = deadline_mono - time.monotonic()
+                            if rem_sd2 >= 2.0:
+                                emit_event(
+                                    "scaledown_fallback",
+                                    ok=True,
+                                    echo_info=False,
+                                    data={"reason": "censorship_400", "session_key": session_key, "allow_nsfw": bool(allow_nsfw)},
                                 )
-                            except Exception as e_sd2:
-                                log.warning("ScaleDown censorship fallback failed: %s", str(e_sd2)[:160])
+                                try:
+                                    return await self._call_openrouter_decisions(
+                                        state,
+                                        questions,
+                                        model="scaledown/classify-1",
+                                        session_key=session_key,
+                                        timeout=rem_sd2,
+                                    )
+                                except Exception as e_sd2:
+                                    log.warning("ScaleDown censorship fallback failed: %s", str(e_sd2)[:160])
                 if r.status_code == 429:
                     n_429 += 1
                     last_err = DecisionProviderCooldownError(str(last_err))
@@ -897,10 +917,16 @@ class LLMClient:
         if n_429 > 0 and n_429 >= len(candidates):
             _OPENCODE_429_UNTIL = time.monotonic() + 180.0
             self._opencode_429_until = _OPENCODE_429_UNTIL
-        # Last-resort fallback to ScaleDown Classify-1 when SystemOne failed (e.g. 429 / 5xx / timeout)
-        if can_scaledown and not sd_tried and allow_fallback and (n_429 > 0 or saw_censorship_400 or last_err is not None):
+        # Fallback to ScaleDown Classify-1 ONLY on rate-limit 429 or explicit censorship 400 (never unrelated SFW bad-request 400!)
+        if can_scaledown and not sd_tried and allow_fallback and (n_429 > 0 or saw_censorship_400):
             rem_sd3 = deadline_mono - time.monotonic()
             if rem_sd3 >= 2.5:
+                emit_event(
+                    "scaledown_fallback",
+                    ok=True,
+                    echo_info=False,
+                    data={"reason": ("rate_limit_429" if n_429 > 0 else "censorship_400"), "session_key": session_key, "allow_nsfw": bool(allow_nsfw)},
+                )
                 try:
                     return await self._call_openrouter_decisions(
                         state,

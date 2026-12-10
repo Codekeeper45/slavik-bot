@@ -3938,6 +3938,14 @@ class SlavikUserbot:
             (tgt_for_recall.get("text") or "")[:300] if tgt_for_recall else "",
             " ".join(tail_hist_lines[-3:]),
         ]))
+        # Relationship habituation query MUST exclude Slavik's own previous replies so Slavik's
+        # own repeated gag never falsely lifts refractory fatigue!
+        _human_tgt_txt = (
+            (tgt_for_recall.get("text") or "")[:300]
+            if (tgt_for_recall and not tgt_for_recall.get("is_bot"))
+            else ""
+        )
+        rel_query = " ".join(filter(None, [trigger_text, quote_text, _human_tgt_txt]))
         # Run independent read-only pre-turn DB queries together to cut round-trip overhead
         async def _empty_list() -> list[Any]:
             return []
@@ -3971,7 +3979,7 @@ class SlavikUserbot:
             ) if hasattr(self, "enrichment") else _empty_dict(),
             self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(),
             self.memory_engine.get_relationship_brief(
-                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=recall_query
+                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
             ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
         matched_stickers: list[dict[str, Any]] = []
@@ -4462,11 +4470,14 @@ class SlavikUserbot:
             _facet_tracker = getattr(self, "facet_tracker", None)
             _prev_facets = _facet_tracker.get(chat_id, sender_id) if (_is_slavik_persona and _facet_tracker is not None) else []
             _active_facets: list[str] = []
+            _sc_explicit_base = False
+            _sc_momentum_updated = False
             _sc_mode = str(await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE) or DEFAULT_STYLE_COACH_MODE).strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+            _tgt_has_media = bool(tgt_for_recall and (tgt_for_recall.get("media_type") or tgt_for_recall.get("media_desc")))
             _trig_has_media = bool(
                 (_trig_row_m and (_trig_row_m.get("media_type") or _trig_row_m.get("media_desc")))
-                or bool(reply_to_id)
+                or _tgt_has_media
             )
             _skip_sc = (
                 (trigger_kind == "bot_callback_prompt")
@@ -4562,6 +4573,8 @@ class SlavikUserbot:
                         style_coach_res = _sc_out
                         _ai_facets = list(style_coach_res.get("facets") or ()) if _is_slavik_persona else []
                         _ai_exp_base = bool(style_coach_res.get("explicit_base"))
+                        if _ai_exp_base:
+                            _sc_explicit_base = True
                         if _is_slavik_persona:
                             _active_facets = resolve_active_facets(
                                 pinned_facets=_pinned_facets,
@@ -4572,10 +4585,13 @@ class SlavikUserbot:
                             if _facet_tracker is not None:
                                 if _ai_exp_base and not _pinned_facets:
                                     _facet_tracker.record(chat_id, sender_id, (), explicit_clear=True)
+                                    _sc_momentum_updated = True
                                 elif _ai_facets:
                                     _facet_tracker.record(chat_id, sender_id, _active_facets)
+                                    _sc_momentum_updated = True
                                 elif _prev_facets:
                                     _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
+                                    _sc_momentum_updated = True
                         if style_coach_res.get("ok") and (style_coach_res.get("hint") or _active_facets):
                             _sc_hint_txt = str(style_coach_res.get("hint") or "")
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
@@ -4624,12 +4640,12 @@ class SlavikUserbot:
                         echo_info=False,
                         data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
                     )
-            if _is_slavik_persona and not style_coach_block and (_pinned_facets or _prev_facets):
+            if _is_slavik_persona and not style_coach_block and not _sc_explicit_base and (_pinned_facets or _prev_facets):
                 _active_facets = resolve_active_facets(
                     pinned_facets=_pinned_facets,
                     momentum_facets=_prev_facets,
                 )
-                if _facet_tracker is not None and not _pinned_facets and _prev_facets:
+                if _facet_tracker is not None and not _pinned_facets and _prev_facets and not _sc_momentum_updated:
                     _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
                 if _active_facets:
                     style_coach_block = format_style_coach_tail_block(
@@ -6297,18 +6313,14 @@ class SlavikUserbot:
                     "",
                     t,
                 ).strip()
-            # Rare non-Russian Cyrillic (Abkhaz/Tatar/etc. U+0460-U+052F, e.g. 'рҭ', glued 'комплиментықә') or Thai/Arabic/Devanagari tail
-            if not re.search(r"[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]", _trig_s):
-                t = re.sub(
-                    r"[\s,.:;!?-]+[А-Яа-яЁё]{0,3}[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f][\u0400-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]{0,12}$",
-                    "",
-                    t,
-                ).strip()
-                t = re.sub(
-                    r"[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f][\u0400-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]{0,8}$",
-                    "",
-                    t,
-                ).strip()
+            # Unmistakable EOS BPE garbage tails ONLY (NEVER chop real Kazakh/Tatar/Arabic/Thai words like 'сәлем'/'Айгүл'!):
+            # (a) Glued non-Russian Cyrillic 1-3 char glitch directly after 3+ Russian letters (e.g. 'комплиментықә' -> 'комплименты')
+            # (b) Spaced 1-3 char orphan containing exotic non-Kazakh/non-Tatar Cyrillic (excluding әғқңөұүһ, e.g. Abkhaz 'рҭ')
+            _t_before_eos = t
+            if not re.search(r"[\u0460-\u052f]", _trig_s):
+                t = re.sub(r"(?<=[А-Яа-яЁё]{3})[\u0460-\u052f]{1,3}$", "", t).strip()
+                _exotic_cyr = r"[\u0460-\u0491\u0494-\u0499\u049c-\u04a1\u04a4-\u04ad\u04b2-\u04b9\u04bc-\u04d7\u04da-\u04e7\u04ea-\u052f]"
+                t = re.sub(rf"[\s,.:;!?-]+[А-Яа-яЁё]{{0,2}}{_exotic_cyr}[А-Яа-яЁё\u0460-\u052f]{{0,2}}$", "", t).strip()
             # Known BPE gambling/spam EOS tail artifacts (e.g. 'slotxo', 'pgslot', 'gacor', 'maxwin', 'togel', 'sbobet')
             if re.search(r"[А-Яа-яЁё]", t):
                 _m_spam = re.search(
@@ -6318,6 +6330,13 @@ class SlavikUserbot:
                 )
                 if _m_spam and _m_spam.group(1).lower() not in _trig_s.lower():
                     t = t[: _m_spam.start()].rstrip()
+            if t != _t_before_eos:
+                emit_event(
+                    "eos_sanitize",
+                    ok=True,
+                    echo_info=False,
+                    data={"stripped_tail": _t_before_eos[len(t):][:60], "before_len": len(_t_before_eos), "after_len": len(t)},
+                )
         # 5. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
         if not re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t):
             return ""

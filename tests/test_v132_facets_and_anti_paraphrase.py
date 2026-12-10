@@ -133,7 +133,7 @@ def test_anti_paraphrase_and_third_person_frequency_nudge_no_hard_ban():
     assert any("звучит как" in w for w in w_para)
 
     # Prompt wording stays free (no hard ban on 3rd person!)
-    assert "3-е лицо со стороны выбирай сам" in SLAVIK_DEEP_PROMPT
+    assert "3-е лицо выбирай сам" in SLAVIK_DEEP_PROMPT
     assert "звучит как" in SLAVIK_DEEP_PROMPT
 
 
@@ -262,7 +262,7 @@ async def test_hybrid_full_style_coach_default_and_post_tool_echo():
     assert out["facets"] == ["cool_cocky", "flirty"]
 
     tail = format_style_coach_tail_block(out["hint"], intensity="sharp", active_facets=out["facets"])
-    assert "ДЕРЗОСТЬ, РИТМ, ИНТОНАЦИЮ" in tail
+    assert "ТОН, РИТМ, ИНТОНАЦИЮ" in tail
 
     echo = format_style_coach_post_tool_echo(out["hint"], intensity="sharp")
     assert "на комплимент напрашиваешься" in echo

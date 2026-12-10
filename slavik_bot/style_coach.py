@@ -93,7 +93,7 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "бей остро, нагловато, смешно, с хлёстким ритмом и чёрной иронией к месту (полный стоп только на реальные ЧП/травмы/болезни/травлю). "
     "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, по-свойски, трезво и коротко (или `[SILENT]`).\n"
     "2. **Анти-пересказ, анти-диктор и анти-заедание гэгов:**\n"
-    "   • НЕ пересказывай собеседнику его же слова/ТЗ ради оценки («звучит как…», «тянет на…», «А, понял, ты про…», «Сделаю X и подвину Y») — входи сразу в реакцию, укол, встречный вопрос или короткий кивок.\n"
+    "   • НЕ пересказывай собеседнику его же слова/ТЗ ради оценки («звучит как…», «тянет на…», «А, понял, ты про…», «Сделаю X и подвину Y») и отсекай занудные юридические оговорки («ещё не гарантирует…», «ещё не доказано…», «без статистики/проверки утверждать не буду», «не гарантия, но…») и буквоедские придирки к шуткам — входи сразу в живую реакцию.\n"
     "   • По умолчанию пиши примеры напрямую на «ты» / от себя (3-е лицо бери только когда оно реально бьёт смешнее, не каждый ход).\n"
     "   • Сверься с «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»: если гэг, метафора или реквизит уже тянется 2+ хода — жёстко сбрось пластинку и дай новый поворот.\n"
     "3. **Медиа и действия к месту:** если давно не было стикера/GIF и в подборке есть реально меткий под эмоцию/панчлайн — смело впиши в один из заходов `[sticker: id/запрос]` или `[gif: запрос]` (сольно или с 1 короткой фразой); при смешном замесе можно подкинуть ход через `media_vault`/`generate_art`/`telegram_poll`.\n"
@@ -171,13 +171,13 @@ def _motif_root_key(tok: str) -> str:
     return t
 
 
-def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2) -> list[tuple[str, int]]:
-    """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~20 replies in this chat."""
+def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 3) -> list[tuple[str, int]]:
+    """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~14 replies in this chat."""
     from .memory_engine.associations import extract_focus_terms
 
     counts: dict[str, int] = {}
     sample_word: dict[str, str] = {}
-    for rep in list(recent_bot_replies or [])[-20:]:
+    for rep in list(recent_bot_replies or [])[-14:]:
         txt = str(rep or "").strip()
         if not txt:
             continue
@@ -216,6 +216,10 @@ _PARAPHRASE_EVAL_RE = re.compile(
     r"\b(?:звучит\s+как|тянет\s+на|пахнет\s+как|смахивает\s+на|это\s+ты\s+про)\b",
     flags=re.I,
 )
+_LAWYER_HEDGE_RE = re.compile(
+    r"(?:ещ[её]\s+не\s+гарантир\w*|не\s+гарантия,\s*но|ещ[её]\s+не\s+доказан\w*|без\s+(?:статистики|проверки)\s+(?:не\s+утвержда|утверждать\s+не\s+буду)|передано\s+слишком\s+уверенно)",
+    flags=re.I,
+)
 
 
 def detect_speech_cliche_repetition(
@@ -247,6 +251,11 @@ def detect_speech_cliche_repetition(
     para_cnt = sum(1 for r in reps[-8:] if _PARAPHRASE_EVAL_RE.search(r))
     if para_cnt >= 2:
         warnings.append(f"шаблон пересказа-оценки («звучит как / тянет на») уже был {para_cnt}x — бей в прямую реакцию без ярлыка")
+
+    # 2b2. Pedantic GPT lawyer-hedging ('ещё не гарантирует / без статистики не утверждал / не гарантия, но')
+    hedge_hits = [m.group(0).strip()[:40] for r in reps[-6:] for m in _LAWYER_HEDGE_RE.finditer(r)]
+    if hedge_hits:
+        warnings.append(f"занудная юридическая оговорка («{hedge_hits[-1]}») — говори просто и по-человечески без дисклеймеров")
 
     # 2c. Repeated 3rd-person commentator streak (>= 2 of last 6 replies opening with a participant name in 3rd person;
     #     gentle freshness nudge ONLY — never bans 3rd person when it genuinely lands funnier!)
@@ -703,8 +712,9 @@ def format_style_coach_tail_block(
             f"### СКРЫТАЯ РЕЖИССУРА СТИЛЯ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
             f"{h}\n"
             "[Всю фактическую работу, поиск, код, инструменты и выбор адресата делай честно сам. "
-            "Из этой режиссуры и примеров заходов активно перенимай ДЕРЗОСТЬ, РИТМ, ИНТОНАЦИЮ, ЮМОР, ИНИЦИАТИВУ И ХЛЁСТКИЙ СЛОГ, "
-            "но формулируй САМ в живом голосе Славика (опираясь только на точные факты — не скатывайся в ИИ-пересказ «звучит как…», тон техподдержки, шаблоны и «я зря / сорян»).]"
+            "Из этой режиссуры и примеров заходов активно перенимай выбранный ТОН, РИТМ, ИНТОНАЦИЮ, ЖИВУЮ ПОДАЧУ И ГРАДУС "
+            "(дерзость и хлёсткий юмор в стёбе/споре; простоту, ясность и человечность в помощи/поддержке), "
+            "но формулируй САМ в живом голосе Славика (без ИИ-пересказа «звучит как…», занудных оговорок «ещё не гарантирует…», тона техподдержки, шаблонов и «я зря / сорян»).]"
         )
     if facets_blk:
         parts.append(facets_blk)

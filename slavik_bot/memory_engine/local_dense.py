@@ -150,13 +150,15 @@ class LocalStaticDenseIndex:
         if v is None:
             return False
         _old_rev, ids, mat = entry
+        # Only advance cached rev on strict +1 incremental step so missed writes never hide drift!
+        next_rev = int(corpus_rev) if int(corpus_rev) == int(_old_rev) + 1 else int(_old_rev)
         iid = int(item_id)
         v_row = v.astype(np.float32, copy=False)[None, :]
         try:
             idx = ids.index(iid)
             new_mat = mat.copy()
             new_mat[idx] = v_row[0]
-            self._chat_mats[cid] = (int(corpus_rev), list(ids), new_mat)
+            self._chat_mats[cid] = (next_rev, list(ids), new_mat)
             return True
         except ValueError:
             new_ids = list(ids)
@@ -169,7 +171,7 @@ class LocalStaticDenseIndex:
             if len(new_ids) > 2550:
                 new_ids = new_ids[-2500:]
                 new_mat = new_mat[-2500:]
-            self._chat_mats[cid] = (int(corpus_rev), new_ids, new_mat)
+            self._chat_mats[cid] = (next_rev, new_ids, new_mat)
             return True
 
     def remove_item(self, chat_id: int, corpus_rev: int, item_id: int) -> bool:
@@ -179,18 +181,19 @@ class LocalStaticDenseIndex:
         if entry is None:
             return False
         _old_rev, ids, mat = entry
+        next_rev = int(corpus_rev) if int(corpus_rev) == int(_old_rev) + 1 else int(_old_rev)
         iid = int(item_id)
         try:
             idx = ids.index(iid)
         except ValueError:
-            self._chat_mats[cid] = (int(corpus_rev), ids, mat)
+            self._chat_mats[cid] = (next_rev, ids, mat)
             return False
         new_ids = ids[:idx] + ids[idx + 1 :]
         if mat.shape[0] <= 1:
             new_mat = np.zeros((0, self.dim), dtype=np.float32)
         else:
             new_mat = np.delete(mat, idx, axis=0)
-        self._chat_mats[cid] = (int(corpus_rev), new_ids, new_mat)
+        self._chat_mats[cid] = (next_rev, new_ids, new_mat)
         return True
 
     def get_cached(self, chat_id: int) -> Optional[tuple[int, list[int], np.ndarray]]:

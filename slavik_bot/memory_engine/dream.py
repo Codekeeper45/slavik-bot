@@ -346,7 +346,7 @@ def _is_public_sfw_slavik_chat(chat_id: int, chat: Optional[dict[str, Any]]) -> 
         return False
     if int(chat.get("allow_nsfw", 0)):
         return False
-    if not str(chat.get("persona_id") or "slavik").startswith("slavik"):
+    if str(chat.get("persona_id") or "slavik") != "slavik":
         return False
     return True
 

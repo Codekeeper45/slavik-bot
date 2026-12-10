@@ -701,7 +701,7 @@ class MemoryManager:
                 if (
                     str(chat_row.get("chat_type") or "").lower() in ("private", "dm")
                     or int(chat_row.get("allow_nsfw", 0))
-                    or not str(chat_row.get("persona_id") or "slavik").startswith("slavik")
+                    or str(chat_row.get("persona_id") or "slavik") != "slavik"
                 ):
                     scope = f"chat_{int(chat_id)}"
             if scope == "global" and self.memory_engine is not None:
@@ -1300,7 +1300,8 @@ class MemoryManager:
             )
             if ok:
                 self._last_portrait_ts[pkey] = time.time()
-            if force or self._portrait_msg_counts.get(pkey, 0) >= self._portrait_cadence:
+            # Only reset message counter when an update actually ran (or was forced) — never when rejected by cooldown!
+            if ok or force:
                 self._portrait_msg_counts[pkey] = 0
             return ok
         except Exception as e:
