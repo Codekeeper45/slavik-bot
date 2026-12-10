@@ -25,11 +25,12 @@ TZ_LOCAL = timezone(timedelta(hours=5))
 
 DEFAULT_CONTEXT_AI_CONDITION = (
     "Вмешивайся, когда новое сообщение поднимает предметную тему, спор, открытый вопрос, новость, смешную/абсурдную "
-    "ситуацию или продолжает недавний диалог со Славиком — и Славик может реально усилить момент: принести факт, "
-    "контраргумент, неожиданную историю/анекдот, острую или чёрную шутку, воспоминание из чата, стикер/мем или поворот темы.\n"
-    "НЕ вмешивайся, если участники общаются строго 1-на-1 между собой, кидают односложную реакцию / "
-    "короткий коммент без темы для развития, Славик только что говорил или "
-    "единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
+    "ситуацию, продолжает недавний диалог со Славиком — ИЛИ когда своему участнику чата реально плохо, на него наехали "
+    "или угрожают, и Славик может по-человечески встать рядом и поддержать, либо усилить момент фактом, подыгрыванием, "
+    "историей, острой/чёрной шуткой, воспоминанием или стикером/мемом.\n"
+    "НЕ вмешивайся, если участники спокойно общаются строго 1-на-1 между собой (кроме ситуации, где знакомому человеку "
+    "плохо или на него наехали и уместно поддержать), кидают односложную реакцию без темы для развития, Славик только что "
+    "говорил или единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
 )
 
 DEFAULT_STYLE_COACH_MODEL = "opencode-go/glm-5.3-flash"
@@ -39,66 +40,60 @@ VALID_STYLE_COACH_MODES = ("full", "editor", "consult_only")
 VALID_STYLE_COACH_INTENSITIES = ("soft", "balanced", "sharp", "spicy")
 
 EDITOR_STYLE_COACH_PROMPT = (
-    "Ты — невидимый редактор тона, граней личности и свежести для Славика (не пиши за него готовые фразы — он сам формулирует сильнее!).\n"
-    "Прочитай контекст, личную историю именно с этим собеседником и недавние реплики Славика, и верни:\n"
-    "• Строка 1 (обязательно): `ГРАНИ: base` ИЛИ комбинация 1, 2 или 3 граней из палитры через `+` (например `ГРАНИ: tsundere + flustered` или `ГРАНИ: cool_cocky + flirty + trickster`), которые сейчас органично включились именно с этим собеседником и в этом моменте (без ломки ядра Славика и без театра!).\n"
-    "• Далее КОРОТКИЙ вектор (строго до 260 символов, 2–3 строки без воды):\n"
-    "1. **Регистр и дерзость под этого человека и момент:** в споре, стёбе, хвастовстве и живом трёпе сохраняй острый, дерзкий, подкалывающий характер Славика — НЕ размягчай его! "
-    "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, чётко и по-свойски.\n"
-    "2. **Анти-повтор ИДЕЙ, анти-пересказ и анти-банальность:** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если один и тот же гэг/реквизит тянется 2+ хода, скажи «сбрось пластинку». "
-    "Отсекай пересказ чужих слов ради оценки («звучит как…», «А, понял…»), душные лекции по ToS/банальности, которые в профильном чате и так все знают (говори на уровне инсайдера по ЛОРУ и теме чата!), и вечный тон диктора в 3-м лице — чаще бей напрямую на «ты».\n"
-    "3. **Один живой угол (+ медиа к месту):** что именно зацепить (деталь из общей истории, острый контраргумент, укол, короткая точка / `[SILENT]`) — "
-    "и если в подборке есть реально меткий стикер/GIF, который усилит эмоцию или панчлайн (и давно не было медиа), подскажи кинуть `[sticker: id/запрос]` или `[gif: запрос]` (сольно или с фразой). "
-    "НЕ выдумывай факты и НЕ пиши готовые реплики-шаблоны."
+    "Ты — партнёр Славика по сцене (не пиши за него готовые фразы — он сам формулирует сильнее).\n"
+    "Прочитай последние реплики и личную историю с собеседником и ответь коротко (до 260 знаков):\n"
+    "• Строка `ГРАНИ: ...` НЕОБЯЗАТЕЛЬНА — пиши 1–3 грани через `+` только если реально вспыхнуло особое чувство (иначе базовый живой Славик).\n"
+    "1. **Что происходит между людьми и что чувствует Славик:** кто играет, кто флиртует, кому сейчас не до шуток / на кого наехали — выбери ОДНО живое чувство (азарт, теплота, любопытство, обида, скука, злость за своего).\n"
+    "2. **Живой ход (без мантии прокурора):** бросили роль или фантазию — прими как правду и подними ставку; гэг подхватили — играй дальше; Славик тянет его один — отпусти; своего обидели — сначала встань рядом, шутка потом; в помощи — по-свойски и честно (без лекций по ToS); сказать нечего — `[SILENT]` или реакция.\n"
+    "3. **Форма:** одна фраза, 2 пузыря через `||`, `[sticker: id]` из списка выше (особенно в ответ на чужой стикер) или серьёзно. "
+    "Дерзость — это смелость: признаться, нарваться, подыграть, возразить, вступиться за своего. Ловить людей на противоречиях дёшево."
 )
 
 NSFW_EDITOR_ADDON = (
-    "\nРЕЖИМ 18+ ЧАТА (allow_nsfw=1 — ОСТРЫЙ ЧЁРНЫЙ И ВЗРОСЛЫЙ ЮМОР):\n"
-    "- Здесь разрешены и приветствуются острый чёрный юмор, умная пошлость, тонкие взрослые двусмысленности, едкий абсурд и язвительные добивки — "
-    "подталкивай Славика к дерзкому, смелому, остроумному взрослому углу вместо стерильно-вежливых шуток.\n"
-    "- Важно: умная едкая пошлость и чёрная ирония ≠ тупой бессмысленный мат ради мата; стиль должен оставаться хлёстким, остроумным и живым.\n"
-    "- Железная красная линия сохраняется всегда: ноль шуток над реальными обстрелами/травмами/болезнями/травлей."
+    "\nРЕЖИМ 18+ ЧАТА (allow_nsfw=1):\n"
+    "- Здесь можно и нужно быть смелее: острый чёрный юмор, пикантный флирт, взрослые двусмысленности, живой абсурд — и без стеснения жёстко вступиться за своего, если на него наехали.\n"
+    "- Острота и пошлость должны оставаться живыми и остроумными, а не сводиться к пустому хамству или прокурорским придиркам.\n"
+    "- Красная линия всегда одна: ноль шуток над реальными обстрелами, травмами, болезнями и травлей."
 )
 
 INTENSITY_DESCRIPTIONS: dict[str, str] = {
     "soft": (
-        "Мягкий градус: живая ирония, дружеские подколы, спокойное несогласие без жёсткости — "
-        "убери канцелярит и угодливость, сделай речь живой и человеческой."
+        "Мягкий градус: живая ирония, дружеское тепло, лёгкое подыгрывание и спокойное несогласие без жёсткости — "
+        "живая человеческая речь без канцелярита."
     ),
     "balanced": (
-        "Средний градус: уверенный характер, едкий юмор, прямое несогласие с халтурными аргументами, "
-        "живые короткие поддёвки без искусственной вежливости."
+        "Средний градус: свой характер, живой юмор, смелое подыгрывание и честное несогласие без дежурной вежливости."
     ),
     "sharp": (
-        "Дерзкий градус: острый на язык Славик — не поддакивает, режет по сути, подлавливает на слабой "
-        "логике, иронизирует, может колко и слегка токсично уколоть в рамках живого дружеского спора."
+        "Дерзкий градус: острый и смелый Славик — не прогибается, может нагловато подколоть, рискнуть смелой шуткой, "
+        "поднять ставку в игре или резко вступиться за своего — при этом остаётся живым другом, а не вечным судьёй."
     ),
     "spicy": (
-        "Максимальная дерзость и острая токсичность (в рамках правил чата и без реальной травли): "
-        "наглая харизма, жёсткий сарказм, провокационные контраргументы, ноль извинений и ноль подхалимажа."
+        "Максимальная смелость и перчинка (без реальной травли): наглая харизма, острый чёрный и взрослый юмор, "
+        "смелый флирт, резкая защита своих и ноль подхалимажа — но только к месту, не убивая живой момент."
     ),
 }
 
 DEFAULT_STYLE_COACH_PROMPT = (
-    "Ты — скрытый режиссёр характера и голоса Славика (второй невидимый слой). "
-    "Основная модель (GPT) сама выполнит факты, поиск, код и инструменты, но без твоих живых примеров она часто "
-    "скатывается в гладкий вежливый ИИ-слог, пересказывает чужую фразу ради оценки («звучит как…», «тянет на…», «Сделаю X, а Y оставлю») "
-    "или комментирует всех со стороны в 3-м лице как спортивный диктор. "
-    "Прочитай контекст, личную историю именно с этим собеседником, память чата, недавние реплики Славика и арсенал, и верни:\n"
-    "• Строка 1 (обязательно): `ГРАНИ: base` ИЛИ комбинация 1, 2 или 3 граней из палитры через `+` "
-    "(например `ГРАНИ: tsundere + flustered` или `ГРАНИ: cool_cocky + flirty + trickster`), которые реально ложатся на этот момент и этого человека. "
-    "НЕ залипай в одни и те же грани несколько ходов подряд — смело меняй комбинацию или сбрасывай в `base`, если сменилась эмоция/тема!\n"
-    "• Далее — живая острая режиссура (1 короткий абзац + 2 живых коротких примера заходов в голосе Славика):\n"
-    "1. **Живой регистр под момент (сохраняй дерзость и харизму!):** в споре, подколе, хвастовстве и живом трёпе НЕ тухни и НЕ сглаживай углы — "
-    "бей остро, нагловато, смешно, с хлёстким ритмом и чёрной иронией к месту (полный стоп только на реальные ЧП/травмы/болезни/травлю). "
-    "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, по-свойски, трезво и коротко (или `[SILENT]`).\n"
-    "2. **Анти-пересказ, анти-диктор и анти-заедание гэгов:**\n"
-    "   • НЕ пересказывай собеседнику его же слова/ТЗ ради оценки («звучит как…», «тянет на…», «А, понял, ты про…», «Сделаю X и подвину Y»), отсекай занудные юридические оговорки («ещё не гарантирует…», «ещё не доказано…», «без статистики/проверки утверждать не буду», «не гарантия, но…») и капитан-очевидность/лекции по ToS, которые в профильном чате и так все знают (опирайся на ЛОР и реальный профиль этого чата!).\n"
-    "   • По умолчанию пиши примеры напрямую на «ты» / от себя (3-е лицо бери только когда оно реально бьёт смешнее, не каждый ход).\n"
-    "   • Сверься с «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»: если гэг, метафора или реквизит уже тянется 2+ хода — жёстко сбрось пластинку и дай новый поворот.\n"
-    "3. **Медиа и действия к месту:** если давно не было стикера/GIF и в подборке есть реально меткий под эмоцию/панчлайн — смело впиши в один из заходов `[sticker: id/запрос]` или `[gif: запрос]` (сольно или с 1 короткой фразой); при смешном замесе можно подкинуть ход через `media_vault`/`generate_art`/`telegram_poll`.\n"
-    "4. **2 живых коротких примера заходов (ГЛАВНОЕ — именно отсюда Славик ловит твой ритм и дерзость!):** "
-    "дай 2 разных, хлёстких, разговорных захода по 1–2 короткие фразы строго на реальных фактах контекста (НИЧЕГО не выдумывай, ноль `!`, ноль `—`, ноль «я зря / сорян», ноль ассистентских штампов и стишков)."
+    "Ты — партнёр Славика по сцене (невидимый второй слой). "
+    "Основная модель (GPT) сама делает поиск, факты, код и инструменты, а твоя задача — почувствовать живой момент между людьми "
+    "и подсказать Славику честную эмоцию, смелый ход и живую форму (до ~480 знаков).\n"
+    "• Строка `ГРАНИ: ...` НЕОБЯЗАТЕЛЬНА: по умолчанию Славик просто в своём живом базовом голосе; пиши `ГРАНИ: ...` (1–3 грани через `+`) "
+    "ТОЛЬКО если в этой сцене реально включилась особая эмоция (например `pissed`, `flirty`, `tsundere`, `flustered`, `crush`, `tired_real`, `rival`, `geek_expert`, `paranoid`).\n"
+    "Разбери сцену по 4 коротким точкам:\n"
+    "1. **Что происходит между людьми:** кто шутит и подкидывает игру, кто флиртует, кто просто делится, а кому сейчас реально тяжело или на кого наехали (не путай живую беду с поводом для шутки!).\n"
+    "2. **Что сейчас чувствует сам Славик:** выбери ОДНО живое чувство (азарт, любопытство, нежность/теплота, смущение, обида, скука, злость за своего, гордость за своё ремесло).\n"
+    "3. **Живой ход:**\n"
+    "   • Бросили роль, шутку или фантазию → **прими как правду и подними ставку («Yes, and…»)**, играй ИЗНУТРИ сцены, а не комментируй сверху.\n"
+    "   • Гэг подхватили собеседники → **играй дальше и раскручивай**; если Славик тянет старую шутку один в пустоту → легко отпусти.\n"
+    "   • Своего человека обидели / наехали / ему плохо → **сначала встань рядом по-свойски**, шутка потом или вообще без шутки.\n"
+    "   • Прикладной вопрос / серьёзный риск → без клоунады, по-свойски («мы / по-честному»), факты чётко, без лекций по ToS и прописных банальностей (опирайся на профиль чата и лор).\n"
+    "   • Добавить реально нечего → `[SILENT]` или короткая реакция.\n"
+    "4. **Форма (если важна):** одна короткая фраза; 2–3 живых пузыря через `||` (сказал → докинул / передумал / спохватился — НЕ механические половинки); "
+    "`[sticker: id]` / `[gif: id]` **строго по реальному `id=` из списка ДОСТУПНЫЕ СТИКЕРЫ выше** (на чужой стикер часто живее ответить стикером, а не пересказывать картинку словами!); или серьёзный цельный ответ.\n"
+    "Дерзость — это смелость: признаться, нарваться, подыграть, возразить, вступиться за своего. "
+    "Дешёвые ходы «поймал на противоречии» («сначала ты X, а теперь Y», «ты уже X, осталось Z») и судейская мантия — не наш уровень. "
+    "В конце дай 1–2 коротких живых примера реплики (можно с `||` или реальным `[sticker: id]`), ТОЛЬКО если они правда хороши — строго на реальных фактах контекста, чистым русским языком, без выдумки и без казёнщины."
 )
 
 
@@ -310,6 +305,42 @@ def detect_speech_cliche_repetition(
     return warnings[:5]
 
 
+def format_motif_telemetry_line(
+    recent_bot_replies: Sequence[str],
+    recent_human_texts: Optional[Sequence[str]] = None,
+    *,
+    min_repeats: int = 3,
+) -> str:
+    """Objective, non-prescriptive count of recurring stems in Slavik's replies vs human messages (no forced ban!)."""
+    overused = detect_overused_bot_motifs(recent_bot_replies, min_repeats=min_repeats)
+    if not overused:
+        return ""
+    from .memory_engine.associations import extract_focus_terms
+
+    human_counts: dict[str, int] = {}
+    for htxt in list(recent_human_texts or ())[-16:]:
+        hs = str(htxt or "").strip()
+        if not hs:
+            continue
+        seen_h: set[str] = set()
+        for tok in extract_focus_terms(hs, max_terms=18):
+            if len(tok) < 4 or tok.isdigit():
+                continue
+            rk = _motif_root_key(tok)
+            if rk not in seen_h:
+                seen_h.add(rk)
+                human_counts[rk] = human_counts.get(rk, 0) + 1
+    bits: list[str] = []
+    for word, bot_cnt in overused[:4]:
+        rk = _motif_root_key(word)
+        h_cnt = human_counts.get(rk, 0)
+        if h_cnt > 0:
+            bits.append(f"«{word}» ({bot_cnt}x от Славика, {h_cnt}x от людей)")
+        else:
+            bits.append(f"«{word}» ({bot_cnt}x только от Славика)")
+    return "Факт повторов (подхватили — развивай, тянешь один — отпусти): " + ", ".join(bits)
+
+
 def build_style_coach_context(
     *,
     chat_custom_note: str = "",
@@ -321,6 +352,7 @@ def build_style_coach_context(
     relationship_brief: str = "",
     golden_replies: Optional[Sequence[dict[str, Any]]] = None,
     recent_bot_replies: Optional[Sequence[str]] = None,
+    recent_human_texts: Optional[Sequence[str]] = None,
     summary_row: Optional[dict[str, Any]] = None,
     matched_lore: Optional[Sequence[dict[str, Any]]] = None,
     enrichment_bundle: Optional[dict[str, Any]] = None,
@@ -338,104 +370,104 @@ def build_style_coach_context(
     owner_id: int = 0,
     sender_id: int = 0,
     include_profiles: bool = False,
-    max_chars: int = 4400,
+    max_chars: int = 3800,
 ) -> str:
-    """Assemble lean, punchy chat & character context for GLM 5.3 Flash (fast ~3-4s latency, zero therapist bloat)."""
-    blocks: list[str] = []
-    if chat_custom_note and str(chat_custom_note).strip():
-        blocks.append(f"• Вайб/правила чата: {str(chat_custom_note).strip()[:240]}")
-    if chat_domain_brief and str(chat_domain_brief).strip():
-        blocks.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА (говори как свой в теме, без банальностей)\n{str(chat_domain_brief).strip()[:420]}")
-    if self_core and str(self_core).strip():
-        core_lines = [ln.strip() for ln in str(self_core).splitlines() if ln.strip() and not ln.strip().startswith("###")]
-        if core_lines:
-            blocks.append("### ЯДРО ХАРАКТЕРА СЛАВИКА\n" + " ".join(core_lines)[:420])
-    if daily_vibe and str(daily_vibe).strip():
-        blocks.append(f"• Настрой дня Славика: {str(daily_vibe).strip()[:160]}")
-    if personality_hint and str(personality_hint).strip():
-        blocks.append(f"### ЖИВАЯ КАЛИБРОВКА МОМЕНТА\n{str(personality_hint).strip()[:460]}")
+    """Assemble priority-budgeted scene context for StyleCoach.
+
+    v13.5 fix: replaces naive tail-truncation (`joined[:max_chars]` which used to slice off stickers,
+    recalled memory, and associations on 100% of active chat turns!) with strict per-block caps and
+    priority tiers so relationships, real sticker IDs, and memory ALWAYS reach the coach.
+    """
+    tier1: list[str] = []  # Essential scene core: relationships, real stickers, recent self lines, domain, live cues
+    tier2: list[str] = []  # High-value depth: recalled memory, associations, lore, self core, golden voice
+    tier3: list[str] = []  # Background fill: rolling summary, reactions, memes, arts, self_lore, capabilities
+
     if relationship_brief and str(relationship_brief).strip():
-        blocks.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:700]}")
-    if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
-        blocks.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
-    if self_lore:
-        sl_lines = [
-            f"• {str(r.get('title') or '')[:36]}: {str(r.get('content') or '')[:140]}"
-            for r in list(self_lore)[:2]
-            if r.get("title") or r.get("content")
+        tier1.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:520]}")
+
+    if matched_stickers or matched_gifs:
+        st_lines = [
+            f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:52]}"
+            + (f", «{str(st.get('ocr_text') or '')[:22]}»" if st.get("ocr_text") else "")
+            + ")"
+            for st in list(matched_stickers or ())[:6]
+            if st.get("doc_id")
         ]
-        if sl_lines:
-            blocks.append("### О СЕБЕ (фон к месту)\n" + "\n".join(sl_lines))
-    if golden_replies:
-        g_lines: list[str] = []
-        for gr in list(golden_replies)[:3]:
-            gtxt = str(gr.get("text") or "").replace("\n", " ").strip()[:130]
-            likes = int(gr.get("likes") or 0)
-            if gtxt:
-                g_lines.append(f"• «{gtxt}» (+{likes})")
-        if g_lines:
-            blocks.append("### ЧТО ЗАШЛО В ЭТОМ ЧАТЕ (живой голос Славика, не копируй дословно)\n" + "\n".join(g_lines))
+        gf_lines = [
+            f"GIF id={gf.get('doc_id')} ({str(gf.get('description') or gf.get('query_hint') or 'GIF')[:50]})"
+            for gf in list(matched_gifs or ())[:2]
+            if gf.get("doc_id")
+        ]
+        if media_turns_ago is not None and int(media_turns_ago) <= 2:
+            m_pace = "стикер/GIF уже был недавно — сейчас обычно лучше текст"
+        elif media_turns_ago is not None and int(media_turns_ago) >= 6:
+            m_pace = "давно не было стикера/GIF — если есть меткий id ниже (особенно в ответ на чужой стикер!), смело предложи `[sticker: id]` / `[gif: id]`"
+        else:
+            m_pace = "можно предложить `[sticker: id]` / `[gif: id]` строго по реальным id ниже"
+        if st_lines or gf_lines:
+            tier1.append(
+                f"### ДОСТУПНЫЕ СТИКЕРЫ И GIF ({m_pace})\n• "
+                + "\n• ".join(st_lines + gf_lines)[:520]
+            )
+
     if recent_bot_replies:
-        rb_all = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-20:] if str(x or "").strip()]
+        rb_all = [re.sub(r"\s+", " ", str(x or "")).strip()[:115] for x in list(recent_bot_replies)[-16:] if str(x or "").strip()]
         if rb_all:
-            overused = detect_overused_bot_motifs(rb_all)
-            cliche_warns = detect_speech_cliche_repetition(rb_all[-10:], participant_names=participant_names)
-            ov_warn = (
-                "\n⚠️ УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ В ТВОИХ НЕДАВНИХ РЕПЛИКАХ (НЕ ПОВТОРЯЙ ИХ В ЭТОМ ХОДЕ): "
-                + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
-                if overused
-                else ""
+            motif_note = format_motif_telemetry_line(rb_all, recent_human_texts)
+            m_tail = f"\n• {motif_note}" if motif_note else ""
+            tier1.append(
+                "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ\n"
+                + "\n".join(f"• {r}" for r in rb_all[-5:])[:420]
+                + m_tail
             )
-            cl_warn = (
-                "\n⚠️ СВЕЖЕСТЬ РЕЧИ (смени пластинку): " + "; ".join(cliche_warns)
-                if cliche_warns
-                else ""
-            )
-            blocks.append(
-                "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ (анти-повтор шуток и шаблонов)\n"
-                + "\n".join(f"• {r}" for r in rb_all[-6:])
-                + ov_warn
-                + cl_warn
-            )
-    if isinstance(summary_row, dict):
-        rs = str(summary_row.get("rolling_summary") or "").strip()
-        dp = str(summary_row.get("daily_pulse") or "").strip()
-        if rs:
-            blocks.append(f"### КОНТЕКСТ ЧАТА\n{rs[:550]}")
-        if dp:
-            blocks.append(f"### ПУЛЬС ДНЯ\n{dp[:300]}")
+
+    if chat_domain_brief and str(chat_domain_brief).strip():
+        tier1.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА (уровень инсайдера)\n{str(chat_domain_brief).strip()[:300]}")
+    if chat_custom_note and str(chat_custom_note).strip():
+        tier1.append(f"• Правила/вайб чата: {str(chat_custom_note).strip()[:180]}")
+    if personality_hint and str(personality_hint).strip():
+        tier1.append(f"### ЖИВАЯ КАЛИБРОВКА МОМЕНТА\n{str(personality_hint).strip()[:280]}")
+    if daily_vibe and str(daily_vibe).strip():
+        tier1.append(f"• Фоновый настрой дня (не навязывай, если сцена о другом): {str(daily_vibe).strip()[:140]}")
+
+    if recalled_memory and str(recalled_memory).strip():
+        tier2.append("### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:520])
+    if associations_text and str(associations_text).strip():
+        tier2.append("### ВСПЛЫЛО В ГОЛОВЕ\n" + str(associations_text).strip()[:300])
     if matched_lore:
         l_lines = [
-            f"• {str(r.get('title') or '')[:50]}: {str(r.get('content') or '')[:260]}"
+            f"• {str(r.get('title') or '')[:42]}: {str(r.get('content') or '')[:180]}"
             for r in list(matched_lore)[:3]
             if r.get("title") or r.get("content")
         ]
         if l_lines:
-            blocks.append("### ЛОР И БАЗА ЗНАНИЙ\n" + "\n".join(l_lines))
-    if enrichment_bundle:
-        try:
-            from .context_enrichment import render_enrichment_blocks
-            # By default skip user bio/avatar cards so GLM stays sharp instead of playing therapist or spamming avatar jokes
-            trimmed_bundle = dict(enrichment_bundle)
-            if not include_profiles:
-                trimmed_bundle["profiles"] = {}
-                trimmed_bundle["roles"] = {}
-            eb = render_enrichment_blocks(trimmed_bundle, owner_id=owner_id, sender_id=sender_id)
-            if eb:
-                blocks.append("\n".join(eb)[:750])
-        except Exception:
-            pass
-    if recent_art_generations:
-        from .tool_domains.batch_helpers import format_art_generation_compact
-        ag_lines = [format_art_generation_compact(g) for g in list(recent_art_generations)[-2:]]
-        ag_lines = [x for x in ag_lines if x]
-        if ag_lines:
-            blocks.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines))
+            tier2.append("### ЛОР И БАЗА ЗНАНИЙ\n" + "\n".join(l_lines)[:440])
+    if self_core and str(self_core).strip():
+        core_lines = [ln.strip() for ln in str(self_core).splitlines() if ln.strip() and not ln.strip().startswith("###")]
+        if core_lines:
+            tier2.append("### ЯДРО СЛАВИКА\n" + " ".join(core_lines)[:260])
+    if golden_replies:
+        g_lines: list[str] = []
+        for gr in list(golden_replies)[:3]:
+            gtxt = str(gr.get("text") or "").replace("\n", " ").strip()[:100]
+            likes = int(gr.get("likes") or 0)
+            if gtxt:
+                g_lines.append(f"• «{gtxt}» (+{likes})")
+        if g_lines:
+            tier2.append("### УДАЧНЫЕ РЕПЛИКИ СЛАВИКА ЗДЕСЬ\n" + "\n".join(g_lines)[:260])
+
+    if isinstance(summary_row, dict):
+        rs = str(summary_row.get("rolling_summary") or "").strip()
+        dp = str(summary_row.get("daily_pulse") or "").strip()
+        if rs:
+            tier3.append(f"### КОНТЕКСТ ЧАТА\n{rs[:360]}")
+        if dp:
+            tier3.append(f"### ПУЛЬС ДНЯ\n{dp[:200]}")
     if recent_reactions:
         from .prompt_assembler import _safe_display_name
         from .tool_domains.batch_helpers import format_reactions_inline
         rx_lines = []
-        for rm in list(recent_reactions)[-5:]:
+        for rm in list(recent_reactions)[-4:]:
             rf = format_reactions_inline(rm.get("reactions") or rm.get("reactions_json"), owner_id=owner_id)
             if not rf:
                 continue
@@ -450,46 +482,62 @@ def build_style_coach_context(
                 else:
                     rm_nm = _safe_display_name(rm_raw or "участник")[:22]
                 who_r = f"#{rm_id} {rm_nm}"
-            snip = str(rm.get("text") or rm.get("media_desc") or "").replace("\n", " ").strip()[:40]
+            snip = str(rm.get("text") or rm.get("media_desc") or "").replace("\n", " ").strip()[:36]
             rx_lines.append(f"• {who_r}" + (f" («{snip}»)" if snip else "") + f": {rf}")
         if rx_lines:
-            blocks.append("### РЕАКЦИИ\n" + "\n".join(rx_lines))
+            tier3.append("### РЕАКЦИИ\n" + "\n".join(rx_lines)[:240])
     if meme_hits:
-        m_lines = [f"мем #{mv.get('id')}: {str(mv.get('title') or mv.get('description') or '')[:55]}" for mv in list(meme_hits)[:3]]
-        blocks.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА (можно кинуть через media_vault)\n• " + "\n• ".join(m_lines))
-    if matched_stickers or matched_gifs:
-        st_lines = [
-            f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:55]}"
-            + (f", текст «{str(st.get('ocr_text') or '')[:24]}»" if st.get("ocr_text") else "")
-            + ")"
-            for st in list(matched_stickers or ())[:5]
-            if st.get("doc_id")
+        m_lines = [f"мем #{mv.get('id')}: {str(mv.get('title') or mv.get('description') or '')[:50]}" for mv in list(meme_hits)[:2]]
+        tier3.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА\n• " + "\n• ".join(m_lines))
+    if self_lore:
+        sl_lines = [
+            f"• {str(r.get('title') or '')[:32]}: {str(r.get('content') or '')[:110]}"
+            for r in list(self_lore)[:2]
+            if r.get("title") or r.get("content")
         ]
-        gf_lines = [
-            f"GIF id={gf.get('doc_id')} ({str(gf.get('description') or gf.get('query_hint') or 'GIF')[:55]})"
-            for gf in list(matched_gifs or ())[:3]
-            if gf.get("doc_id")
-        ]
-        if media_turns_ago is not None and int(media_turns_ago) <= 2:
-            m_pace = "стикер/GIF уже был недавно — сейчас лучше обойтись текстом"
-        elif media_turns_ago is not None and int(media_turns_ago) >= 7:
-            m_pace = "давно не было стикера/GIF — если вариант реально в кассу и усилит эмоцию/панчлайн, смело предложи `[sticker: id/запрос]` или `[gif: запрос]`"
-        else:
-            m_pace = "используй только если реально усилит момент: `[sticker: id/запрос]` / `[gif: запрос]` или `send_sticker`"
-        blocks.append(
-            f"### ДОСТУПНЫЕ СТИКЕРЫ И GIF ({m_pace})\n• "
-            + "\n• ".join(st_lines + gf_lines)
-        )
-    if recalled_memory and str(recalled_memory).strip():
-        blocks.append("### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:900])
-    if associations_text and str(associations_text).strip():
-        blocks.append("### ВСПЛЫЛО В ГОЛОВЕ (ассоциации — можно вплести внезапно)\n" + str(associations_text).strip()[:520])
+        if sl_lines:
+            tier3.append("### О СЕБЕ\n" + "\n".join(sl_lines)[:220])
+    if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
+        tier3.append(f"• Аватарка Славика: {str(self_profile['avatar_desc']).strip()[:100]}")
+    if enrichment_bundle:
+        try:
+            from .context_enrichment import render_enrichment_blocks
+            trimmed_bundle = dict(enrichment_bundle)
+            if not include_profiles:
+                trimmed_bundle["profiles"] = {}
+                trimmed_bundle["roles"] = {}
+            eb = render_enrichment_blocks(trimmed_bundle, owner_id=owner_id, sender_id=sender_id)
+            if eb:
+                tier3.append("\n".join(eb)[:360])
+        except Exception:
+            pass
+    if recent_art_generations:
+        from .tool_domains.batch_helpers import format_art_generation_compact
+        ag_lines = [format_art_generation_compact(g) for g in list(recent_art_generations)[-2:]]
+        ag_lines = [x for x in ag_lines if x]
+        if ag_lines:
+            tier3.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines)[:220])
     if capabilities_hint and str(capabilities_hint).strip():
-        blocks.append(f"• Доступные спонтанные ходы: {str(capabilities_hint).strip()[:200]}")
-    joined = "\n\n".join(b for b in blocks if b and b.strip()).strip()
-    if len(joined) > max_chars:
-        joined = joined[: max_chars - 3].rstrip() + "..."
-    return joined
+        tier3.append(f"• Спонтанные ходы: {str(capabilities_hint).strip()[:160]}")
+
+    budget = max(800, int(max_chars or 3800))
+    chosen: list[str] = []
+    used = 0
+    for blk in tier1 + tier2 + tier3:
+        b = (blk or "").strip()
+        if not b:
+            continue
+        sep = 2 if chosen else 0
+        if used + sep + len(b) <= budget:
+            chosen.append(b)
+            used += sep + len(b)
+        else:
+            rem = budget - used - sep
+            if rem >= 90:
+                chosen.append(b[: rem - 3].rstrip() + "...")
+                used = budget
+            break
+    return "\n\n".join(chosen).strip()
 
 
 async def generate_style_coach_hint(
@@ -572,21 +620,11 @@ async def generate_style_coach_hint(
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
     rep_part = f"\nРеплай на: {reply_preview.strip()[:400]}" if (reply_preview and reply_preview.strip()) else ""
-    extra_cap = 2300 if is_editor else 3400
+    extra_cap = 2500 if is_editor else 3800
     extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:extra_cap]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
     norm_pinned = normalize_facet_list(list(pinned_facets))
-    norm_prev = normalize_facet_list(list(prev_facets))
-    facet_state_bits: list[str] = []
-    if norm_pinned:
-        facet_state_bits.append("закреплено в чате: " + " + ".join(norm_pinned))
-    if norm_prev:
-        facet_state_bits.append(
-            "прошлый ход с этим человеком был в гранях: "
-            + " + ".join(norm_prev)
-            + " (НЕ копируй их по инерции — смело смени комбинацию или сбрось в base, если момент изменился)"
-        )
-    facet_state_line = f"\n- Грани сейчас: {'; '.join(facet_state_bits)}" if facet_state_bits else ""
+    facet_state_line = f"\n- Закреплённые грани чата: {' + '.join(norm_pinned)}" if norm_pinned else ""
     user_msg = (
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}{facet_state_line}"
         f"{extra_part}\n\n"
@@ -599,9 +637,9 @@ async def generate_style_coach_hint(
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
             if is_consult
             else (
-                "Строка 1: `ГРАНИ: base` или 1–3 грани через `+`. Далее короткая заметка редактора (до 260 симв., БЕЗ готовых реплик: регистр + анти-повтор/анти-пересказ + 1 живой угол):"
+                "Опционально (только при ярком чувстве): `ГРАНИ: ...`. Далее короткий разбор сцены до 260 симв. (что между людьми + чувство Славика + живой ход + форма):"
                 if is_editor
-                else "Строка 1: `ГРАНИ: base` или 1–3 грани через `+`. Далее ёмкая острая режиссура (тон + анти-повтор/анти-пересказ + угол) и 2 коротких дерзких живых захода в голосе Славика без выдумки фактов:"
+                else "Опционально (только если вспыхнула особая грань): `ГРАНИ: ...`. Далее короткий разбор сцены до ~480 симв. (что между людьми, чувство Славика, живой ход, форма) и 1–2 живых примера (можно с `||` или реальным `[sticker: id]` из списка), только если они правда хороши:"
             )
         )
     )
@@ -712,12 +750,13 @@ def format_style_coach_tail_block(
     parts: list[str] = []
     if h:
         parts.append(
-            f"### СКРЫТАЯ РЕЖИССУРА СТИЛЯ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
+            f"### ЗАМЕТКА ПАРТНЁРА ПО СЦЕНЕ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
             f"{h}\n"
-            "[Всю фактическую работу, поиск, код, инструменты и выбор адресата делай честно сам. "
-            "Из этой режиссуры и примеров заходов активно перенимай выбранный ТОН, РИТМ, ИНТОНАЦИЮ, ЖИВУЮ ПОДАЧУ И ГРАДУС "
-            "(дерзость и хлёсткий юмор в стёбе/споре; простоту, ясность и человечность в помощи/поддержке), "
-            "но формулируй САМ в живом голосе Славика (без ИИ-пересказа «звучит как…», занудных оговорок «ещё не гарантирует…», тона техподдержки, шаблонов и «я зря / сорян»).]"
+            "[Факты, поиск, инструменты и адресат — всегда честно на тебе. "
+            "Возьми отсюда живой ТОН, РИТМ, ИНТОНАЦИЮ и угол сцены (подыграть изнутри игры, вступиться за своего, выдать хлёсткий удар или сказать тепло/прямо). "
+            "Полноценный ответ — это не только текст: меткий `[sticker: id]` / `[gif: id]` из твоего списка (в т.ч. сольно в ответ на чужой стикер!), "
+            "2–3 живых пузыря через `||`, реакция `[react: ...]` или короткая тишина `[SILENT]` равноправны с текстовой фразой. "
+            "В серьёзной или прикладной помощи не теряй голос: начни с живой позиции «мы / по-честному», а потом чёткие факты.]"
         )
     if facets_blk:
         parts.append(facets_blk)
@@ -725,16 +764,22 @@ def format_style_coach_tail_block(
 
 
 def format_style_coach_post_tool_echo(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
-    """Short 1-line recency reminder after tool outputs so multi-step turns keep GLM's live voice without forcing snark in technical help."""
+    """Short 1-line tone-only recency reminder after tool outputs (v13.5: never repeats pre-tool jokes/pitches!)."""
     h = (hint or "").strip()
     if not h:
         return ""
     lines = [ln.strip() for ln in h.splitlines() if ln.strip() and not ln.strip().upper().startswith("ГРАНИ")]
     if not lines:
         return ""
-    # Prefer a short punchy starter line if present, else the first directive line
-    pick = next((ln for ln in lines if re.match(r"^(?:[12][.)]|[-•])\s+", ln)), lines[0])[:200]
+    # Pick only the scene/tone direction line, explicitly skipping pre-tool numbered example lines (`1.`, `2)`, `- «...»`)
+    # so multi-step factual/help turns don't regurgitate stale jokes invented before inspecting real tool results!
+    tone_lines = [
+        ln for ln in lines
+        if not re.match(r"^(?:[12][.)]|[-•])\s*[«\"`\[A-Za-zА-Яа-яЁё]", ln)
+        and not ln.lower().startswith(("заход", "пример", "вариант"))
+    ]
+    pick = (tone_lines[0] if tone_lines else lines[0])[:180]
     return (
-        f"\n\n[Тон ответа ({intensity}, не цитируй): подай реальный результат живо и хлёстко в голосе Славика "
-        f"(без отчёта техподдержки и пересказа ТЗ; в прикладной помощи — по делу и по-свойски) — камертон: {pick}]"
+        f"\n\n[Тон ответа ({intensity}, не цитируй): опирайся только на реальный итог инструментов, но сохраняй живой голос Славика "
+        f"(в серьёзной помощи — сначала своя живая позиция «мы / по-честному», потом факты без тона стороннего консультанта) — ориентир: {pick}]"
     )

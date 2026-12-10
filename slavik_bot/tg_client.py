@@ -2567,19 +2567,20 @@ class SlavikUserbot:
                         "type": "noul",
                         "instructions": (
                             "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
-                            "вклиниться в общую беседу прямо сейчас и реально усилить момент (фактом, контраргументом, историей/анекдотом, "
-                            "острой или чёрной шуткой, воспоминанием из чата, стикером/мемом или неожиданным поворотом)?"
+                            "вклиниться в беседу прямо сейчас — либо потому что своему человеку плохо / на него наехали / угрожают и Славик может встать рядом по-свойски, "
+                            "либо чтобы усилить момент новой мыслью, фактом, подыгрыванием, историей, острой/чёрной шуткой, воспоминанием или стикером/мемом?"
                         ),
                         "criteria": {
                             "true": (
-                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость или смешную/абсурдную "
-                                "ситуацию — и Славик может реально усилить момент новой мыслью, фактом, историей/анекдотом, "
-                                "острой или чёрной шуткой, мемом/стикером или неожиданным углом."
+                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость, смешную/абсурдную "
+                                "ситуацию — ИЛИ знакомому участнику чата реально плохо, на него наехали/угрожают и Славик может встать рядом "
+                                "и поддержать по-свойски, либо реально усилить момент новой мыслью, фактом, подыгрыванием, историей, "
+                                "острой/чёрной шуткой, мемом/стикером или неожиданным углом."
                             ),
                             "false": (
-                                "Участники общаются строго 1-на-1 между собой (или реплика явно адресована другому конкретному "
-                                "участнику по имени/реплаю — например, [НОВОЕ СООБЩЕНИЕ] является ответом не Славику, а другому человеку), "
-                                "по контексту непонятно, о чём речь, чат недавно был недоволен вмешательствами Славика, это разорванный фрагмент мысли из серии коротких сообщений подряд, "
+                                "Участники спокойно общаются строго 1-на-1 между собой (кроме случаев, когда своему человеку реально тяжело, "
+                                "на него наехали/угрожают и уместно поддержать), по контексту непонятно, о чём речь, чат недавно был недоволен "
+                                "вмешательствами Славика, это разорванный фрагмент мысли из серии коротких сообщений подряд, "
                                 "односложная реакция / хэштег-арт-дамп без темы для развития, Славик только что говорил в общей беседе или "
                                 "единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
                             ),
@@ -2605,15 +2606,19 @@ class SlavikUserbot:
             ans_addr = answers_all.get("addressed_to_slavik") or {}
             interject_score = float(ans.get("noul") or 0.0)
             addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
-            addr_threshold = min(threshold, 0.65)
+            used_mdl = str(res.get("model") or "gemini-decision-1")
+            # v13.5: ScaleDown classify-1 probabilities calibrate ~0.10 lower than gemini-decision-1 (live NSFW range 0.46-0.70).
+            is_scaledown_mdl = ("scaledown" in used_mdl.lower()) or ("classify-1" in used_mdl.lower())
+            eff_threshold = max(0.50, round(threshold - 0.10, 3)) if is_scaledown_mdl else threshold
+            addr_threshold = min(eff_threshold, 0.56 if is_scaledown_mdl else 0.65)
             _reply_to_other_text = bool(cur_reply_to_id != 0 and not _rep_is_media_target)
-            eff_addr_threshold = max(addr_threshold, 0.78) if _reply_to_other_text else addr_threshold
+            eff_addr_threshold = max(addr_threshold, 0.68 if is_scaledown_mdl else 0.78) if _reply_to_other_text else addr_threshold
             addr_reply_other_veto = bool(ans_addr) and _reply_to_other_text and (addr_threshold <= addr_score < eff_addr_threshold)
             addr_ok = bool(ans_addr) and (addr_score >= eff_addr_threshold)
-            interject_ok = (not interject_in_cooldown) and (interject_score >= threshold)
+            interject_score_ok = interject_score >= eff_threshold
+            interject_ok = (not interject_in_cooldown) and interject_score_ok
             ok = addr_ok or interject_ok
             score = max(addr_score, interject_score) if addr_ok else interject_score
-            used_mdl = str(res.get("model") or "gemini-decision-1")
             in_tok = int((res.get("usage") or {}).get("input_tokens") or 0)
             # Full cooldown after an actual reply; short <=8s anti-burst window after skip so real follow-ups aren't muted.
             if ok:
@@ -2622,15 +2627,16 @@ class SlavikUserbot:
                 skip_cd = min(8.0, cooldown_sec * 0.25)
                 last_ts_map[cd_key] = time.time() - max(0.0, cooldown_sec - skip_cd)
             if addr_ok:
-                reason_s = f"addressed={addr_score:.3f} >= {eff_addr_threshold:.2f} (interject={interject_score:.3f}/{threshold:.2f})"
+                reason_s = f"addressed={addr_score:.3f} >= {eff_addr_threshold:.2f} (interject={interject_score:.3f}/{eff_threshold:.2f})"
                 trig_reason = f"context_ai:addressed({addr_score:.3f}>={eff_addr_threshold:.2f})"
             else:
                 veto_note = f" [veto:reply_to_other<{eff_addr_threshold:.2f}]" if addr_reply_other_veto else ""
+                cd_note = " [cooldown]" if (interject_in_cooldown and interject_score_ok) else ""
                 reason_s = (
-                    f"score={interject_score:.3f} {'>=' if interject_ok else '<'} threshold={threshold:.2f}"
+                    f"score={interject_score:.3f} {'>=' if interject_score_ok else '<'} threshold={eff_threshold:.2f}{cd_note}"
                     + (f" (addressed={addr_score:.3f}/{eff_addr_threshold:.2f}{veto_note})" if ans_addr else "")
                 )
-                trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_ok else '<'}{threshold:.2f})"
+                trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_score_ok else '<'}{eff_threshold:.2f}{cd_note})"
             dec_id = 0
             if hasattr(self.db, "log_decision"):
                 try:
@@ -4043,16 +4049,53 @@ class SlavikUserbot:
                 )
             except Exception:
                 matched_stickers, matched_gifs = [], []
-            if stickers and len(matched_stickers) < 5:
+            if stickers:
+                # v13.5: Always blend topic-matched stickers with Slavik's expressive favorite/high-use palette
+                # (with Vision descriptions) so StyleCoach & GPT always see real usable reaction IDs even on
+                # sticker-to-sticker turns where trigger_text is empty!
                 seen_ms = {int(x["doc_id"]) for x in matched_stickers}
-                # Fill remaining slots with Vision-described stickers round-robin across packs
-                by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
-                    if int(st_r["doc_id"]) not in seen_ms:
-                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
-                for bucket_r in by_pk_r.values():
-                    if bucket_r and len(matched_stickers) < 6:
-                        matched_stickers.append(bucket_r[0])
+                fav_palette = [
+                    st_r for st_r in sorted(
+                        stickers,
+                        key=lambda x: (
+                            0 if (str(x.get("pack_short") or "") == "account_fav" or int(x.get("doc_id") or 0) in fav_st_ids) else 1,
+                            0 if int(x.get("vision_done") or 0) else 1,
+                            -int(x.get("use_count") or 0),
+                            int(x.get("doc_id") or 0),
+                        ),
+                    )
+                    if str(st_r.get("description") or "").strip() and int(st_r["doc_id"]) not in seen_ms
+                ]
+                # Keep up to 3 topic hits + guarantee up to 4 diverse expressive favorites (distinct emojis)
+                blended_st = list(matched_stickers[:3])
+                seen_blended = {int(x["doc_id"]) for x in blended_st}
+                seen_emojis = {str(x.get("alt_emoji") or "").strip() for x in blended_st if str(x.get("alt_emoji") or "").strip()}
+                for st_f in fav_palette:
+                    if len(blended_st) >= 7:
+                        break
+                    em_f = str(st_f.get("alt_emoji") or "").strip()
+                    if em_f and em_f in seen_emojis and len(blended_st) >= 4:
+                        continue
+                    blended_st.append(st_f)
+                    seen_blended.add(int(st_f["doc_id"]))
+                    if em_f:
+                        seen_emojis.add(em_f)
+                for st_extra in matched_stickers[3:]:
+                    if len(blended_st) >= 8:
+                        break
+                    if int(st_extra["doc_id"]) not in seen_blended:
+                        blended_st.append(st_extra)
+                        seen_blended.add(int(st_extra["doc_id"]))
+                if len(blended_st) < 6:
+                    by_pk_r: dict[str, list[dict[str, Any]]] = {}
+                    for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, -int(x.get("use_count") or 0))):
+                        if int(st_r["doc_id"]) not in seen_blended:
+                            by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
+                    for bucket_r in by_pk_r.values():
+                        if bucket_r and len(blended_st) < 6:
+                            blended_st.append(bucket_r[0])
+                            seen_blended.add(int(bucket_r[0]["doc_id"]))
+                matched_stickers = blended_st[:8]
             # Count how many recent bot turns ago Slavik sent a sticker or GIF in this chat (anti-spam pacing!)
             bot_steps = 0
             for _rm_m in reversed(recent or ()):
@@ -4224,22 +4267,14 @@ class SlavikUserbot:
             _participant_names.append(str(sender_name))
         if eff_is_owner or any(int(m.get("sender_id") or 0) == int(self.settings.owner_id or 0) for m in (recent or ())):
             _participant_names.append("Owner")
-        try:
-            from .style_coach import detect_speech_cliche_repetition
-            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f[-10:], participant_names=_participant_names)
-            _ov_motifs = detect_overused_bot_motifs(_bot_reps_f)
-            _fn_bits: list[str] = []
-            if _ov_motifs:
-                _fn_bits.append(
-                    "заезженные мотивы в твоих недавних репликах (НЕ повторяй без прямого повода от собеседника): "
-                    + ", ".join(f"«{w}» ({n}x)" for w, n in _ov_motifs[:4])
-                )
-            if _cl_warns:
-                _fn_bits.extend(_cl_warns)
-            if _fn_bits:
-                _fresh_nudge = "Замечена повторяемость в твоих недавних репликах — смени подачу: " + "; ".join(_fn_bits)
-        except Exception:
-            _fresh_nudge = ""
+        # v13.5: Removed duplicate regex speech-cliche & motif ban nudge from GPT dyn_ctx (Constitution Art. 2);
+        # objective motif counts with human-uptake context are handed once cleanly to StyleCoach.
+        _fresh_nudge = ""
+        _recent_human_texts = [
+            str(m.get("text") or "").strip()
+            for m in (recent or ())[-16:]
+            if not m.get("is_bot") and str(m.get("text") or "").strip()
+        ]
         if _is_slavik_persona:
             try:
                 from .personality_engine import compose_personality_guidance
@@ -4563,6 +4598,7 @@ class SlavikUserbot:
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
                         recent_bot_replies=_recent_own_replies[-20:],
+                        recent_human_texts=_recent_human_texts,
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4580,7 +4616,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
-                        max_chars=(2400 if _sc_mode == "editor" else 3400),
+                        max_chars=(2500 if _sc_mode == "editor" else 3800),
                     )
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
@@ -4602,12 +4638,17 @@ class SlavikUserbot:
                         timeout=(5.5 if _sc_mode == "editor" else 9.5),
                         mode=_sc_mode,
                         pinned_facets=_pinned_facets,
-                        prev_facets=_prev_facets,
+                        prev_facets=(),
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
                         _ai_facets = list(style_coach_res.get("facets") or ()) if _is_slavik_persona else []
-                        _ai_exp_base = bool(style_coach_res.get("explicit_base"))
+                        # v13.5: Since `ГРАНИ:` is now optional (`base` by default), an ok coach response with
+                        # no facet tag means natural `base` rather than sticking on old momentum!
+                        _ai_exp_base = bool(
+                            style_coach_res.get("explicit_base")
+                            or (style_coach_res.get("ok") and not _ai_facets)
+                        )
                         if _ai_exp_base:
                             _sc_explicit_base = True
                         if _is_slavik_persona:

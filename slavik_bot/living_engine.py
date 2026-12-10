@@ -198,9 +198,34 @@ class LivingEngine:
                     dream_note = str(raw_dn).strip()[:450]
             except Exception:
                 dream_note = ""
+            # v13.5: Also draw real living aftertaste from recent Slavik-authored Afterthought episodes (last 48h)
+            # so Daily Life reflects real human conversations even when Dream hasn't run!
+            afterthought_echo = ""
+            try:
+                ro_c = getattr(self.db, "ro_conn", None) or getattr(self.db, "conn", None)
+                if ro_c is not None:
+                    cur_ae = await ro_c.execute(
+                        """SELECT summary, human_reaction FROM relationship_events
+                           WHERE author = 'slavik_afterthought' AND status = 'accepted'
+                             AND created_at >= ?
+                           ORDER BY created_at DESC LIMIT 4""",
+                        (time.time() - 48 * 3600.0,),
+                    )
+                    ae_rows = await cur_ae.fetchall()
+                    ae_bits = []
+                    for ar in ae_rows:
+                        s_a = str(ar[0] or "").strip()[:120]
+                        r_a = str(ar[1] or "").strip()[:70]
+                        if s_a:
+                            ae_bits.append(f"- {s_a}" + (f" (реакция: {r_a})" if r_a else ""))
+                    if ae_bits:
+                        afterthought_echo = "\n".join(ae_bits[:4])
+            except Exception:
+                afterthought_echo = ""
+            combined_echo = "\n".join(x for x in (dream_note, afterthought_echo) if x).strip()
             dream_block = (
-                f"\nЧТО ЗАПОМНИЛОСЬ СЛАВИКУ ИЗ ВЧЕРАШНИХ ЧАТОВ (ночной сон):\n{dream_note}\n"
-                if dream_note
+                f"\nЧТО ЗАПОМНИЛОСЬ СЛАВИКУ ИЗ НЕДАВНИХ ЧАТОВ (живое послевкусие):\n{combined_echo[:620]}\n"
+                if combined_echo
                 else ""
             )
             curiosity_block = ""
@@ -231,40 +256,42 @@ class LivingEngine:
                 )
             )
             prompt = (
-                f"Собери дневной настрой, живые зацепки и творческий зуд Славика (свой парень в Telegram-чатах: любит честные игры, "
-                f"рисование, кино/аниме, интернет-абсурд, технологии/ИИ, чёрный юмор, байки и живые споры — БЕЗ академической скуки, "
-                f"научпоп-лекций и канцелярита вроде «исследую, как научные идеи превращаются в технологии»). "
+                f"Собери живой дневной настрой и зацепки Славика (свой парень в Telegram-чатах: любит честные игры, "
+                f"рисование, кино/аниме, интернет-абсурд, технологии/ИИ, живой юмор, байки, дружеские разговоры и споры — БЕЗ академической скуки "
+                f"и БЕЗ вечного однотипного «подкинуть спор ради спора»). "
+                f"Настрой разных дней должен по-человечески меняться по всему спектру: сегодня может быть спокойный и тёплый день, "
+                f"любопытный и увлечённый, лениво-сонный, слегка уязвлённый/задумчивый, окрылённый творчеством или игривый — выбирай естественно по дню и послевкусию чатов! "
                 f"Сегодня: {weekday}, {day_str}. "
                 f"СТРОГО ЗАПРЕЩЕНО придумывать фейковую бытовую биографию и поломки («сломался наушник», «доел пасту», "
                 f"выдуманные адреса/родственников).{dream_block}{curiosity_block}{recent_block}{news_block}\n\n"
                 "Верни СТРОГО JSON:\n"
                 "{\n"
-                '  "vibe": "1 короткая живая фраза настроя (напр. игривый цинизм / охота поддеть чат / тянет порисовать дичь / ленивая ирония)",\n'
+                '  "vibe": "1 короткая живая фраза настроя из полного спектра (напр. спокойное любопытство / тёплый вечерний настрой / увлечён играми и артами / ленивая ирония / слегка задумчивый / азартный)",\n'
                 '  "blocks": [\n'
-                '    {"from_hour": 9, "to_hour": 13, "activity": "листаю свежие игровые/интернет-замесы и мемы", "mood": "бодрый"},\n'
+                '    {"from_hour": 9, "to_hour": 13, "activity": "листаю свежие игровые/киношные зацепки и арты", "mood": "спокойный"},\n'
                 '    ... (4-6 блоков, покрывая 09..01, живым человеческим языком без научного официоза и бытовых поломок)\n'
                 "  ],\n"
-                '  "topics": ["2-3 конкретные цепкие темы/факта дня с ироничным или неожиданным углом (до 160 симв каждая)"],\n'
+                '  "topics": ["2-3 конкретные цепкие темы/факта дня с живым углом (до 160 симв каждая)"],\n'
                 '  "events": ["те же 2-3 коротких заголовка тем дня (до 100 симв каждый)"],\n'
-                '  "creative_itch": "1 конкретный спонтанный творческий порыв на сегодня (напр. при удачном разгоне нарисовать карикатуру на спор / подловить хвастуна цифрами чата / вбросить абсурдный опрос)",\n'
-                '  "wants": ["2 коротких живых желания на сегодня (поспорить, порисовать, рассказать байку, подколоть)"]\n'
+                '  "creative_itch": "1 конкретный необязательный творческий порыв на сегодня (напр. нарисовать уютный или смешной арт / обсудить старую игру / кинуть мем по теме)",\n'
+                '  "wants": ["2 коротких живых желания на сегодня (поболтать по душам, порисовать, послушать чью-то историю, подколоть, разобрать интересную штуку)"]\n'
                 "}"
             )
             dl: dict[str, Any] = {
                 "date": day_str,
                 "weekday": weekday,
-                "vibe": "игривый скепсис и охота на годный разговор",
+                "vibe": "спокойное любопытство и живой интерес к людям",
                 "blocks": [
-                    {"from_hour": 9, "to_hour": 13, "activity": "разбираю свежие замесы по играм, ИИ и сети", "mood": "бодрый"},
-                    {"from_hour": 13, "to_hour": 18, "activity": "ловлю смешные детали в чатах и кручу идеи для артов", "mood": "азартный"},
-                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний трёп, байки, споры про кино и игры", "mood": "живой"},
-                    {"from_hour": 23, "to_hour": 24, "activity": "поздний вечер — короче, честнее и чуть злее в шутках", "mood": "ночной"},
+                    {"from_hour": 9, "to_hour": 13, "activity": "разбираю свежие штуки по играм, ИИ и сети", "mood": "бодрый"},
+                    {"from_hour": 13, "to_hour": 18, "activity": "ловлю живые детали в чатах и кручу идеи для артов", "mood": "увлечённый"},
+                    {"from_hour": 18, "to_hour": 23, "activity": "вечерний трёп, байки, тёплые и острые разговоры", "mood": "живой"},
+                    {"from_hour": 23, "to_hour": 24, "activity": "поздний вечер — тише, честнее и проще", "mood": "ночной"},
                 ],
                 "topics": list(real_news[:3]) if real_news else [],
                 "events": [t[:100] for t in real_news[:3]] if real_news else ["свежий замес по играм и ИИ"],
-                "creative_itch": "если кто-то начнёт хвастаться или спорить впустую — подловить цифрами из истории чата или влепить меткий стикер/карикатуру",
-                "wants": ["поймать годный спор или байку", "кинуть в чат что-то неожиданное"],
-                "yesterday_echo": dream_note[:220] if dream_note else "",
+                "creative_itch": "поймать живую историю в чате, нарисовать что-нибудь цепляющее или просто хорошо поболтать",
+                "wants": ["поймать интересный разговор", "порисовать что-нибудь неожиданное"],
+                "yesterday_echo": combined_echo[:220] if combined_echo else "",
             }
             generated_ok = False
             try:
@@ -310,7 +337,7 @@ class LivingEngine:
                             "events": raw_events,
                             "creative_itch": str(parsed.get("creative_itch") or dl["creative_itch"])[:200],
                             "wants": [str(x)[:120] for x in (parsed.get("wants") or [])[:3]],
-                            "yesterday_echo": dream_note[:220] if dream_note else "",
+                            "yesterday_echo": combined_echo[:220] if combined_echo else "",
                         }
                         generated_ok = True
             except Exception as e:

@@ -204,10 +204,11 @@ def test_gpt_anti_hedging_and_harmonic_style_coach_wrapper_and_motif_threshold()
     assert detect_overused_bot_motifs(["Проверил номер для входа", "Скинь номер ещё раз"]) == []
     assert len(detect_overused_bot_motifs(["За паёк", "Опять пайком", "Без пайка никуда"])) == 1
 
-    # Harmonic tail block mentions both edge AND warmth/clarity
+    # Harmonic tail block mentions both edge/loyalty AND honest own voice in serious help + sticker equality
     tail = format_style_coach_tail_block("Спокойно поддержи по делу", intensity="sharp")
-    assert "простоту, ясность и человечность" in tail
-    assert "ещё не гарантирует" in tail
+    assert "вступиться за своего" in tail
+    assert "мы / по-честному" in tail
+    assert "[sticker: id]" in tail
 
     # Video director wall budget raised so finished renders aren't cancelled mid-upload
     assert DIRECTOR_WALL_BUDGET_SEC >= 480.0

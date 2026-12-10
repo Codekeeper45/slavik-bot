@@ -405,7 +405,8 @@ def test_speech_freshness_tracker_without_regex_dynamic_level() -> None:
     assert "зачин" in joined_w
 
     sc_ctx = build_style_coach_context(recent_bot_replies=stale)
-    assert "СВЕЖЕСТЬ РЕЧИ" in sc_ctx
+    # v13.5: Constitution Art. 2 — regex speech-cliche bans no longer injected into StyleCoach; recent replies passed cleanly
+    assert "НЕДАВНИЕ РЕПЛИКИ СЛАВИКА" in sc_ctx
 
 
 def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
