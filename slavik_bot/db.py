@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS chats (
     style_coach_intensity_override TEXT NOT NULL DEFAULT '',
     voice_override TEXT NOT NULL DEFAULT '',
     persona_id TEXT NOT NULL DEFAULT 'slavik',
+    persona_facets TEXT NOT NULL DEFAULT '',
     allow_art INTEGER NOT NULL DEFAULT 1,
     allow_voice INTEGER NOT NULL DEFAULT 1,
     allow_stickers INTEGER NOT NULL DEFAULT 1,
@@ -745,6 +746,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "afterthought_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "style_coach_model_override", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "style_coach_intensity_override", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "persona_facets", "TEXT NOT NULL DEFAULT ''"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "ocr_text", "TEXT NOT NULL DEFAULT ''"),
@@ -1009,7 +1011,7 @@ class Database:
             "audio_model_override", "supervisor_model_override",
             "image_model_override", "voice_override",
             "style_coach_model_override", "style_coach_intensity_override",
-            "persona_id", "allow_art", "allow_voice", "allow_stickers",
+            "persona_id", "persona_facets", "allow_art", "allow_voice", "allow_stickers",
             "allow_user_save_stickers", "allow_reactions", "allow_spontaneous",
             "allow_nsfw", "spontaneous_chance", "cross_chat_visible",
             "active_hours", "custom_note",
@@ -1027,6 +1029,9 @@ class Database:
             "context_ai_condition",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
+        if "persona_facets" in clean:
+            from .personality_facets import normalize_facet_list, serialize_facet_list
+            clean["persona_facets"] = serialize_facet_list(normalize_facet_list(clean["persona_facets"]))
         if not await self.get_chat(chat_id):
             await self.upsert_chat(chat_id)
         if clean:

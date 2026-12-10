@@ -55,6 +55,7 @@ class ChatUpdateReq(BaseModel):
     style_coach_intensity_override: Optional[str] = None
     voice_override: Optional[str] = None
     persona_id: Optional[str] = None
+    persona_facets: Optional[str] = None
     allow_art: Optional[int] = None
     allow_voice: Optional[int] = None
     allow_stickers: Optional[int] = None
@@ -665,7 +666,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # ---- Personas ----
     @app.get("/api/personas", dependencies=[Depends(require_auth)])
     async def list_personas():
-        return {"personas": await db.list_personas()}
+        from .personality_facets import list_facets_meta
+        return {"personas": await db.list_personas(), "facets": list_facets_meta()}
 
     @app.post("/api/personas", dependencies=[Depends(require_auth)])
     async def save_persona(req: PersonaUpsertReq):
