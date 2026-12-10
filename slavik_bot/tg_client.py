@@ -88,6 +88,7 @@ from .llm import LLMClient, choose_adaptive_reasoning_effort
 from .style_coach import (
     DEFAULT_CONTEXT_AI_CONDITION,
     DEFAULT_STYLE_COACH_INTENSITY,
+    DEFAULT_STYLE_COACH_MODE,
     DEFAULT_STYLE_COACH_MODEL,
     build_style_coach_context,
     detect_overused_bot_motifs,
@@ -4461,7 +4462,7 @@ class SlavikUserbot:
             _facet_tracker = getattr(self, "facet_tracker", None)
             _prev_facets = _facet_tracker.get(chat_id, sender_id) if (_is_slavik_persona and _facet_tracker is not None) else []
             _active_facets: list[str] = []
-            _sc_mode = str(await self.db.get_setting("style_coach_mode", "editor") or "editor").strip().lower()
+            _sc_mode = str(await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE) or DEFAULT_STYLE_COACH_MODE).strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
             _trig_has_media = bool(
                 (_trig_row_m and (_trig_row_m.get("media_type") or _trig_row_m.get("media_desc")))
@@ -4533,7 +4534,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
-                        max_chars=(2400 if _sc_mode == "editor" else 4400),
+                        max_chars=(2400 if _sc_mode == "editor" else 3400),
                     )
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
@@ -4552,7 +4553,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         reply_preview=reply_block[:400] if reply_block else "",
                         extra_context=_sc_extra_ctx,
-                        timeout=(5.5 if _sc_mode == "editor" else 12.0),
+                        timeout=(5.5 if _sc_mode == "editor" else 9.5),
                         mode=_sc_mode,
                         pinned_facets=_pinned_facets,
                         prev_facets=_prev_facets,
@@ -4585,8 +4586,11 @@ class SlavikUserbot:
                                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                                 pinned_facets=_pinned_facets,
                             )
-                            # v13: NO unconditional post-tool echo forcing snark onto technical tool outputs!
-                            style_coach_echo = ""
+                            style_coach_echo = (
+                                format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                                if _sc_hint_txt
+                                else ""
+                            )
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
