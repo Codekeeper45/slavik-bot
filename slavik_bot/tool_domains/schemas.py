@@ -629,12 +629,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
+            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "statement": {"type": "string"},
-                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution"], "default": "atomic"},
+                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution", "domain"], "default": "atomic"},
                     "kind": {"type": "string", "default": "fact"},
                     "target_user": {"type": "string"},
                     "scope": {"type": "string", "enum": ["chat", "global"], "default": "chat"},

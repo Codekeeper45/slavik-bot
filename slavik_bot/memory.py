@@ -26,6 +26,7 @@ _SYS_COMPRESS_HISTORY = (
     "   - hall=\"open_loops\": незакрытые обещания, дедлайны и планы («завтра доделаю», «потом скину», «скоро релиз»);\n"
     "   - hall=\"events\": яркие стычки, споры (кто кого уделал), смешные истории/байки/фейлы чата, пари, неожиданные признания, итоги игр — сохраняй ЖИВУЮ ФАКТУРУ и соль истории (кто что ляпнул и чем кончилось), а не сухое «участники обсудили X»;\n"
     "   - hall=\"facts\": устойчивые факты о чате, проектах, фандомах;\n"
+    "   - hall=\"domain\": устойчивое знание о деятельности, ассортименте/ценах, локальных терминах/сокращениях, ботах или негласных правилах ЭТОГО чата (укажи короткий \"topic\" 2–5 слов и \"keywords\" через запятую; ТОЛЬКО реально полезные доменные факты/термины, НЕ бытовой трёп!);\n"
     "   - hall=\"preferences\": явные правила/вкусы чата.\n"
     "   - hall=\"self\": яркое новое мнение, вкус или принципиальная позиция, которую ты сам (строки «Славик (ты)») чётко сформулировал "
     "(НЕ бытовые реплики про время/статус/модель и НЕ перезапись канона — только кандидат на рассмотрение Славиком). Добавь короткий \"topic\" (2–4 слова).\n"
@@ -39,7 +40,7 @@ _SYS_COMPRESS_HISTORY = (
     "{\n"
     "  \"summary\": \"обновлённая выжимка чата до 1200 симв\",\n"
     "  \"palace\": [\n"
-    "    {\"hall\": \"memes|open_loops|events|facts|preferences|self\", \"topic\": \"тема (только для hall=self)\", \"quote\": \"краткая самодостаточная запись\", \"keywords\": \"3-6 ключевых слов\", \"salience\": 6, \"update_situation_id\": null, \"src\": [12345]}\n"
+    "    {\"hall\": \"memes|open_loops|events|facts|domain|preferences|self\", \"topic\": \"тема (для hall=self или hall=domain)\", \"quote\": \"краткая самодостаточная запись\", \"keywords\": \"3-6 ключевых слов\", \"salience\": 6, \"update_situation_id\": null, \"src\": [12345]}\n"
     "  ]\n"
     "}"
 )
@@ -512,7 +513,7 @@ def build_multiturn_messages(
     return assembled.messages, assembled.tail_ids
 
 
-_VALID_PALACE_HALLS = frozenset({"memes", "open_loops", "events", "facts", "preferences", "self"})
+_VALID_PALACE_HALLS = frozenset({"memes", "open_loops", "events", "facts", "domain", "preferences", "self"})
 
 
 def _compress_item_provenance(src_ids: list[int], fold_by_id: dict[int, dict[str, Any]], fallback_id: int) -> dict[str, Any]:
@@ -849,6 +850,27 @@ class MemoryManager:
                         it["quote"] = normalize_owner_name(it["quote"])
                         src_prov = _compress_item_provenance(it.get("src") or [], fold_by_id, last_id)
                         hall = str(it["hall"])
+                        if hall == "domain":
+                            # Auto-learn recurring chat domain/catalog/jargon strictly into chat-scoped lore (verified src only!)
+                            valid_dom_src = [int(i) for i in (it.get("src") or []) if int(i) in fold_by_id]
+                            dom_topic = str(it.get("topic") or "").strip() or str(it.get("keywords") or "").split(",")[0].strip()[:60]
+                            if valid_dom_src and len(dom_topic) >= 2 and int(it.get("salience") or 6) >= 6:
+                                try:
+                                    from .knowledge_base import upsert_learned_domain_lore
+                                    d_res = await upsert_learned_domain_lore(
+                                        self.db,
+                                        chat_id=chat_id,
+                                        topic=dom_topic,
+                                        content=it["quote"],
+                                        aliases=str(it.get("keywords") or ""),
+                                        src_msg_ids=valid_dom_src,
+                                        source_tag="compress",
+                                    )
+                                    if d_res.get("ok"):
+                                        added_items.append({"id": d_res.get("slug"), "hall": "domain", "quote": it["quote"]})
+                                except Exception:
+                                    pass
+                            continue
                         if hall == "self":
                             # v13: Compressor NEVER publishes or overwrites Slavik's worldview (`self_note_*` retired);
                             # store verified bot self-observations strictly as non-authoritative `shadow` candidates.

@@ -32,6 +32,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
 В `portrait_diffs` по возможности фиксируй 3 опоры эпизода: `slavik_action` (что сделал Славик), `human_reaction` (как отреагировал человек), `unresolved_note` (что осталось незавершённым, если есть), и `reaction_msg_id` (#id реакции).
 В `self_notes` записывай ТОЛЬКО те новые/пересмотренные мнения или вкусы, которые САМ Славик (строки «Славик (ты)») чётко сформулировал за день.
 Если сегодня были НАХОДКИ ИЗ ПОИСКА/ВЕБА/ВИДЕО (`[F-id]`), можешь (строго по делу, не мусор!) перенести 1–3 реально ценных факта/лора/вклада участника в `discoveries` (с ссылкой `finding_id`) и/или зафиксировать в `self_evolution` (макс. 2, иначе `[]`), как этот опыт реально сдвинул взгляд/привычку/вкус/зацепку (`pet_peeve`) или оставил личную зарубку интереса (`curiosity`) Славика.
+Если за день в чате всплыли НОВЫЕ устойчивые доменные знания (ассортимент/цены/методы, локальный жаргон/сокращения, ключевые боты, темы или негласные нормы именно этого чата), сохрани 0–2 записи в `domain_lore` с опорой на реальные `#id` (пустой массив `[]`, если ничего нового по теме чата не появилось!).
 
 Верни СТРОГО JSON:
 {
@@ -40,6 +41,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "portrait_diffs": [{"user_id": 123, "kind": "debate|inside_joke|help|art|praise|conflict|reconciliation|promise|moment", "changed": "что произошло", "why": "почему", "slavik_action": "...", "human_reaction": "...", "unresolved_note": "", "reaction_msg_id": 0, "evidence_kind": "observation|impression", "src": [id]}],
  "experiential_shifts": [{"kind": "opinion_shift|closed_question|resolved_misunderstanding|shared_interest", "topic": "тема", "before": "как было раньше (если применимо)", "after": "как стало теперь", "user_id": 0, "src": [id]}],
  "discoveries": [{"topic": "короткая тема", "statement": "что ценного Славик сам раскопал в поиске/истории", "finding_id": 12, "src_msg_id": 0}],
+ "domain_lore": [{"topic": "термин/продукт/тема чата", "aliases": "синоним1, синоним2, аббревиатура", "content": "чёткое инсайдерское знание для этого чата (1-2 фразы)", "src": [id]}],
  "self_evolution": [{"category": "view|habit|community_note|lesson|taste|pet_peeve|curiosity", "topic": "тема", "statement": "реальный сдвиг взгляда/вкуса/зацепки/интереса Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
    "resolved_loops": [{"item_id": 1, "how": "чем закрылась", "src": [id]}],
@@ -114,6 +116,7 @@ def verify_dream_output(
         "portrait_diffs": [],
         "experiential_shifts": [],
         "discoveries": [],
+        "domain_lore": [],
         "self_evolution": [],
         "cleanup": {"resolved_loops": [], "duplicates": [], "cool_down": []},
         "self_notes": [],
@@ -329,6 +332,25 @@ def verify_dream_output(
                 "statement": stmt_e,
                 "src": vs_e,
                 "finding_id": fid_e if fid_e in valid_findings else 0,
+            })
+            kept += 1
+        else:
+            dropped += 1
+
+    for dl in (data.get("domain_lore") or [])[:2]:
+        if not isinstance(dl, dict):
+            dropped += 1
+            continue
+        topic_dl = str(dl.get("topic") or "").strip()[:72]
+        content_dl = str(dl.get("content") or "").strip()[:480]
+        aliases_dl = str(dl.get("aliases") or "").strip()[:220]
+        vs_dl = _valid_src(dl.get("src"))
+        if len(topic_dl) >= 2 and len(content_dl) >= 15 and vs_dl:
+            out["domain_lore"].append({
+                "topic": topic_dl,
+                "aliases": aliases_dl,
+                "content": content_dl,
+                "src": vs_dl,
             })
             kept += 1
         else:
@@ -571,6 +593,7 @@ async def run_chat_dream(
         "relationship_events": 0,
         "experiential_shifts": 0,
         "discoveries": 0,
+        "domain_lore": 0,
         "self_evolution": 0,
         "no_shift_today": not bool(verified.get("experiential_shifts") or verified.get("self_evolution")),
         "resolved_loops": 0,
@@ -735,6 +758,24 @@ async def run_chat_dream(
                 applied["self_evolution"] += 1
         except Exception as e:
             log.debug("Dream self_evolution save skipped: %s", e)
+
+    # 2e. Verified newly learned chat domain/jargon/catalog lore -> strictly chat-scoped `lore`
+    for dl in verified.get("domain_lore") or ():
+        try:
+            from ..knowledge_base import upsert_learned_domain_lore
+            r_dl = await upsert_learned_domain_lore(
+                db,
+                chat_id=cid,
+                topic=str(dl["topic"]),
+                content=str(dl["content"]),
+                aliases=str(dl.get("aliases") or ""),
+                src_msg_ids=dl.get("src") or (),
+                source_tag="dream",
+            )
+            if r_dl.get("ok"):
+                applied["domain_lore"] = applied.get("domain_lore", 0) + 1
+        except Exception as e:
+            log.debug("Dream domain_lore save skipped: %s", e)
 
     # 3. Close verified resolved open_loops
     for lp in verified["cleanup"]["resolved_loops"]:
