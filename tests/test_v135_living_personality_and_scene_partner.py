@@ -172,3 +172,83 @@ async def test_p1_afterthought_self_reflections_and_portrait_stage_persistence(t
         assert row is not None and row["stage"] in ("close", "ally")
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v1352_no_spontaneous_hijack_when_context_ai_enabled_and_spontaneous_cooldown(tmp_path: Path):
+    """Blind spontaneous coin-flip never bypasses context_ai, standalone spontaneous has cooldown, ScaleDown uses 0.62."""
+    from types import SimpleNamespace
+    from slavik_bot.config import Settings
+    from slavik_bot.tg_client import SlavikUserbot
+
+    db = Database(tmp_path / "v1352_trig.db")
+    await db.connect()
+    try:
+        cid = -1001000001467
+        await db.upsert_chat(cid, title="Чат F | Comms", username="chatfai_chat", chat_type="supergroup")
+
+        class _FakeLLM:
+            def __init__(self, score: float, model: str = "openrouter/scaledown/classify-1"):
+                self.score = score
+                self.model = model
+
+            async def decision_evaluate(self, **kw):
+                return {"answers": {"should_reply": {"noul": self.score}}, "model": self.model}
+
+        settings = Settings(db_path=tmp_path / "v1352_trig.db", cache_dir=tmp_path / "cache")
+        llm = _FakeLLM(score=0.587)
+        bot = SlavikUserbot(settings=settings, db=db, llm=llm)
+        bot.me = SimpleNamespace(id=7000000001, username="slavik_userbot")
+        bot.client = SimpleNamespace()
+        await bot.bootstrap_defaults()
+
+        class _Ev:
+            def __init__(self, mid: int, txt: str):
+                self.chat_id = cid
+                self.id = mid
+                self.sender_id = 555
+                self.is_reply = False
+                self.raw_text = txt
+                self.message = SimpleNamespace(id=mid, media=None, reply_to=None)
+
+            async def get_sender(self):
+                return SimpleNamespace(id=555, first_name="Yaroslav", last_name="", username="yaro", bot=False)
+
+        # 1. Both allow_context_ai=1 AND allow_spontaneous=1 (chance=1.0): blind random MUST NOT bypass AI,
+        # and ScaleDown noise score 0.587 MUST skip (eff_threshold=0.62 at threshold=0.68).
+        chat_both = {
+            "chat_id": cid, "title": "ChatF", "enabled": 1, "allow_mentions": 1,
+            "allow_spontaneous": 1, "spontaneous_chance": 1.0,
+            "allow_context_ai": 1, "context_reply_threshold": 0.68, "context_reply_cooldown_sec": 25,
+            "active_hours": "",
+        }
+        res_noise = await bot._classify_trigger(_Ev(225179, "Петух он ебаный вообще"), "Петух он ебаный вообще", chat_both, False)
+        assert res_noise is None
+
+        # 2. ScaleDown genuinely strong moment (0.65 >= 0.62) DOES trigger context_ai (after clearing skip anti-burst)
+        bot._last_ctx_decision_ts.clear()
+        llm.score = 0.65
+        res_good = await bot._classify_trigger(_Ev(225180, "Кто пробовал новый API и как вам?"), "Кто пробовал новый API и как вам?", chat_both, False)
+        assert res_good == "context_ai"
+
+        # 3. Standalone allow_spontaneous=1 (allow_context_ai=0): fires once, then enforces cooldown (no double-tap 14s later!)
+        chat_spont_only = dict(chat_both, allow_context_ai=0)
+        assert await bot._classify_trigger(_Ev(225190, "первая длинная фраза в чат"), "первая длинная фраза в чат", chat_spont_only, False) == "spontaneous"
+        assert await bot._classify_trigger(_Ev(225191, "вторая длинная фраза через 5 сек"), "вторая длинная фраза через 5 сек", chat_spont_only, False) is None
+        assert bot._trigger_meta.get((cid, 225191), {}).get("reason") == "spontaneous_skip:cooldown"
+
+        # 4. Autonomous prompt cue encourages [SILENT] instead of canned bystander roasts
+        p_ctx = assemble_chat_messages(
+            static_sys="SYS",
+            dyn_ctx="",
+            recent_msgs=[{"msg_id": 225179, "ts": 1796910320.0, "sender_id": 555, "sender_name": "Yaroslav", "is_bot": 0, "text": "Петух он ебаный"}],
+            sender_name="Yaroslav",
+            msg_id=225179,
+            trigger_text="Петух он ебаный",
+            trigger_kind="context_ai",
+        )
+        tail = p_ctx.messages[-1]["content"]
+        assert "Молчать (`[SILENT]`) здесь абсолютно нормально" in tail
+        assert "дежурную подъёбку комментатора" in tail
+    finally:
+        await db.close()

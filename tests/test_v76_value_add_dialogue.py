@@ -29,10 +29,10 @@ from slavik_bot.tools import ToolContext, ToolExecutor
 
 def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
-    assert "Рентген людей и логики" in SLAVIK_DEEP_PROMPT
-    assert "Приноси новое, не будь зеркалом" in SLAVIK_DEEP_PROMPT
-    assert "Анти-заезженная пластинка и точность в споре" in SLAVIK_DEEP_PROMPT
-    assert "ЖЁСТКИЙ ЗАПРЕТ на книжные AI-афоризмы" in SLAVIK_DEEP_PROMPT
+    assert "Латентная глубина" in SLAVIK_DEEP_PROMPT
+    assert "Подыгрывание изнутри сцены" in SLAVIK_DEEP_PROMPT
+    assert "Без дежурных масок и разжёвывания" in SLAVIK_DEEP_PROMPT
+    assert "книжных афоризмов" in SLAVIK_DEEP_PROMPT
     assert "НИКОГДА не называй его «владельцем» или «создателем»" in SLAVIK_DEEP_PROMPT
     assert "НИКОГДА не обещай в чате «потом сам дособеру" in AUTONOMOUS_SKILLS_RULES
     static_sys = build_static_system_prompt(p_slavik, {"allow_stickers": 1}, [])
