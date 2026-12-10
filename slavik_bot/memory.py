@@ -968,27 +968,9 @@ class MemoryManager:
                                     new_culture += 1
                                 elif kind == "open_loop":
                                     new_open_loops += 1
-                                if hall in ("events", "memes") and sal >= 7 and hasattr(self.memory_engine, "add_relationship_event"):
-                                    rel_uids = list(dict.fromkeys(
-                                        u for u in ([src_prov["speaker_user_id"]] + list(src_prov["people"])) if int(u or 0) > 0
-                                    ))[:2]
-                                    for ruid in rel_uids:
-                                        try:
-                                            # v13: Compressor observations stay `author='extractor', status='candidate'`
-                                            # so chat gossip without Slavik's action never masquerades as a personal relationship!
-                                            await self.memory_engine.add_relationship_event(
-                                                chat_id=chat_id,
-                                                user_id=int(ruid),
-                                                kind=("inside_joke" if hall == "memes" else "moment"),
-                                                summary=it["quote"][:220],
-                                                msg_id=int(src_prov["source_msg_id"] or 0),
-                                                salience=sal,
-                                                created_at=src_prov["authored_at"] or max_fold_ts,
-                                                author="extractor",
-                                                status="candidate",
-                                            )
-                                        except Exception:
-                                            pass
+                                # v13.5: Chat gossip without Slavik's participation stays strictly in `memory_items(family='situation')`
+                                # and is NO LONGER duplicated x2 into `relationship_events` as candidate rows.
+                                # Personal relationships are authored only by `afterthought`, `slavik`, `dream`, and reaction `code`.
                         except Exception as pe:
                             log.debug("auto memory_item insert skipped chat=%s: %s", chat_id, pe)
                     if added_items:

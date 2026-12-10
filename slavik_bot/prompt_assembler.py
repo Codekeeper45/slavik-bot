@@ -304,10 +304,12 @@ def assemble_chat_messages(
         if other_speakers
         else ""
     )
+    if style_coach_block and style_coach_block.strip():
+        volatile_parts.append(style_coach_block.strip())
     if trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
             f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
-            "Не поддакивай и не пересказывай чужую фразу; вноси свой живой угол, острый подкол, факт или стикер/мем, а если добавить реально нечего — `[SILENT]`."
+            "Не поддакивай и не пересказывай чужую фразу; отвечай тем, чего реально просит момент (живой мыслью, поддержкой своему, подыгрыванием изнутри сцены, острым уколом, фактом или стикером/мемом), а если добавить нечего — `[SILENT]`."
             + (
                 " (Decision-1: спорный факт проверь по первоисточнику и не отвечай за другого человека на вопрос лично к нему.)"
                 if trigger_kind == "context_ai"
@@ -325,8 +327,6 @@ def assemble_chat_messages(
             f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "
             "Отвечай в своём живом голосе тому, кому уместно по ситуации (учитывая историю отношений именно с этим человеком, не демонстративно)."
         )
-    if style_coach_block and style_coach_block.strip():
-        volatile_parts.append(style_coach_block.strip())
     volatile_tail = "\n\n".join(volatile_parts)
 
     out_msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]

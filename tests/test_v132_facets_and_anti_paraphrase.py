@@ -132,9 +132,9 @@ def test_anti_paraphrase_and_third_person_frequency_nudge_no_hard_ban():
     )
     assert any("звучит как" in w for w in w_para)
 
-    # Prompt wording stays free (no hard ban on 3rd person!)
-    assert "3-е лицо выбирай сам" in SLAVIK_DEEP_PROMPT
+    # Prompt wording stays free (no hard ban on 3rd person, anti-paraphrase preserved)
     assert "звучит как" in SLAVIK_DEEP_PROMPT
+    assert "только в 2-м лице" not in SLAVIK_DEEP_PROMPT
 
 
 def test_non_contradictory_slavik_personas_inherit_core_and_stay_in_budget():
@@ -257,14 +257,17 @@ async def test_hybrid_full_style_coach_default_and_post_tool_echo():
     assert out["mode"] == "full"
     assert captured["temperature"] == 0.95
     assert captured["max_tokens"] == 700
-    # Anti-stickiness hint prevents 4-in-a-row facet lock-in
-    assert "НЕ копируй их по инерции" in captured["messages"][1]["content"]
+    # v13.5: prev_facets nag removed; base is natural default and auto-menu omits trickster/cool_cocky
+    assert "НЕ копируй их по инерции" not in captured["messages"][1]["content"]
     assert out["facets"] == ["cool_cocky", "flirty"]
 
     tail = format_style_coach_tail_block(out["hint"], intensity="sharp", active_facets=out["facets"])
     assert "ТОН, РИТМ, ИНТОНАЦИЮ" in tail
+    assert "[sticker: id]" in tail
 
+    # v13.5: post-tool echo keeps tone/direction line and omits pre-tool example jokes (`1) ...`)
     echo = format_style_coach_post_tool_echo(out["hint"], intensity="sharp")
-    assert "на комплимент напрашиваешься" in echo
+    assert "Дерзкий заход" in echo
+    assert "на комплимент напрашиваешься" not in echo
     assert "ГРАНИ" not in echo
 

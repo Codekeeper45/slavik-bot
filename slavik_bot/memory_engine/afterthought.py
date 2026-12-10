@@ -34,22 +34,23 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
 ПРАВИЛА:
 1. Опора на факты: каждый `msg_id`, `reaction_msg_id`, `user_id` и `ref` обязан реально присутствовать в блоке ВХОДНЫХ ЭПИЗОДОВ ниже. Нет опоры — не пиши.
 2. Не раздувай биографию: если обмен был пустой болтовнёй без реального сдвига — верни пустые массивы `[]`. Лучше 0 записей, чем вода!
-   Особенно НЕ перезаписывай и НЕ выноси в свежий эпизод `inside_joke` старую заезженную шутку/реквизит, которую Славик или чат уже крутят по инерции — фиксируй только реально НОВЫЕ события, повороты и грани отношений.
-3. Различай НАБЛЮДЕНИЕ (`observation`: кто что сказал/поставил/попросил) и ВПЕЧАТЛЕНИЕ (`impression`: личный вывод Славика, пересматриваемо).
-4. Запрещено размягчать характер Славика («будь вежливее», «сглаживай углы»): острый юмор и дерзость — его суть.
+   НО если родилась или зацепила **наша общая шутка / локальный мем с откликом человека**, кто-то по-настоящему порадовал, задел, пофлиртовал или поделился бедой — обязательно фиксируй это в `episodes` и `impressions` (именно общие шутки и прожитые моменты и строят отношения!).
+3. Различай НАБЛЮДЕНИЕ (`observation`: кто что сказал/поставил/попросил) и ВПЕЧАТЛЕНИЕ (`impression`: личный вывод Славика, пересматриваемо). Пиши живо о том, что **задело, понравилось или сблизило**, а не сухим протоколом («ответа нет»).
+4. Запрещено размягчать характер Славика («будь вежливее», «сглаживай углы»): острый юмор, смелость и верность своим — его суть.
 5. В `episodes` для каждого заметного взаимодействия фиксируй:
    - `user_id` (конкретного человека, НЕ смешивай роли разных людей в одной сцене!),
    - `kind`: `inside_joke|debate|help|art|praise|conflict|reconciliation|promise|moment`,
-   - `summary`: 1 живая фраза, что произошло между вами,
+   - `summary`: 1 живая фраза, что произошло между вами (что зацепило, развеселило, задело или осталось между вами),
    - `slavik_action`: что конкретно сделал/сказал Славик,
    - `human_reaction`: как конкретно отреагировал этот человек,
-   - `unresolved_note`: что осталось незакрытым (например, попрошенный, но не сделанный постер, нерешённая ошибка), либо `""`,
+   - `unresolved_note`: что осталось незакрытым (например, попрошенный, но не сделанный постер, нерешённая беда/ошибка), либо `""`,
    - `msg_id` (якорное сообщение эпизода) и `reaction_msg_id` (если был ответ человека),
    - `refs`: список визуальных/сообщенческих ссылок из эпизода (например `["msg:30265", "art:30341"]`), если реально участвовали.
-6. В `impressions` обновляй `dynamic_note` (короткое пересматриваемое впечатление о человеке до 180 симв.) ТОЛЬКО если реально появилось новое понимание этого человека.
-7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы конкретного человека (`user_id > 0`).
+6. В `impressions` обновляй `dynamic_note` (короткое пересматриваемое впечатление о человеке до 180 симв., БЕЗ канцелярита «Пока присматриваюсь: …») ТОЛЬКО если реально появилось новое живое понимание этого человека.
+7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`).
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
+10. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
 
 Верни СТРОГО валидный JSON:
 {
@@ -67,6 +68,9 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   ],
   "lessons": [
     {"statement": "короткий практический вывод от 1-го лица", "msg_id": 30345, "salience": 7}
+  ],
+  "self_reflections": [
+    {"category": "taste", "topic": "короткая тема", "statement": "живое мнение, вкус или личная зацепка Славика от 1-го лица", "msg_id": 30345, "salience": 7}
   ]
 }"""
 
@@ -113,6 +117,7 @@ def verify_afterthought_output(
         "open_loops": [],
         "visual_memories": [],
         "lessons": [],
+        "self_reflections": [],
     }
 
     def _clean_refs(raw_refs: Any) -> list[str]:
@@ -233,6 +238,29 @@ def verify_afterthought_output(
             "statement": st,
             "msg_id": mid,
             "salience": max(5, min(9, _to_int(ls.get("salience")) or 7)),
+        })
+        kept += 1
+
+    _VALID_SELF_CATS = {"taste", "view", "pet_peeve", "habit", "curiosity"}
+    for sr in (data.get("self_reflections") or [])[:1]:
+        if not isinstance(sr, dict):
+            dropped += 1
+            continue
+        mid = _to_int(sr.get("msg_id"))
+        st = re.sub(r"\s+", " ", str(sr.get("statement") or "")).strip()[:240]
+        tp = re.sub(r"\s+", " ", str(sr.get("topic") or "")).strip()[:64]
+        cat = str(sr.get("category") or "taste").strip().lower()
+        if cat not in _VALID_SELF_CATS:
+            cat = "taste"
+        if len(st) < 16 or (mid > 0 and mid not in valid_msg_ids):
+            dropped += 1
+            continue
+        out["self_reflections"].append({
+            "category": cat,
+            "topic": tp or " ".join(st.split()[:4])[:50],
+            "statement": st,
+            "msg_id": mid,
+            "salience": max(6, min(9, _to_int(sr.get("salience")) or 7)),
         })
         kept += 1
 
@@ -531,7 +559,7 @@ async def run_chat_afterthought(
         chat_id=cid,
     )
 
-    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "visual_memories": 0, "lessons": 0}
+    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
     for ep in verified["episodes"]:
         try:
             r_ep = await memory_engine.add_relationship_event(
@@ -634,6 +662,30 @@ async def run_chat_afterthought(
             )
             if r_ls.get("ok") and not r_ls.get("deduped"):
                 applied["lessons"] += 1
+        except Exception:
+            pass
+
+    for sr in verified.get("self_reflections") or ():
+        try:
+            # v13.5 (P2.15): Sparse organic growth of `family='self'` (at most 1 fresh taste/view per chat per 20h)
+            last_sr_key = f"afterthought_last_self_ts_{cid}"
+            last_sr_ts = float(await db.get_setting(last_sr_key, "0") or 0.0)
+            if (time.time() - last_sr_ts) < 20 * 3600.0 and not force:
+                continue
+            from .evolution import upsert_evolution_entry
+            r_sr = await upsert_evolution_entry(
+                db,
+                scope_chat_id=cid,
+                topic=sr["topic"],
+                statement=sr["statement"],
+                category=sr["category"],
+                evidence_ref=(f"#{sr['msg_id']}" if sr["msg_id"] else ""),
+                origin="afterthought",
+                salience=sr["salience"],
+            )
+            if r_sr.get("ok"):
+                applied["self_reflections"] += 1
+                await db.set_setting(last_sr_key, str(int(time.time())))
         except Exception:
             pass
 

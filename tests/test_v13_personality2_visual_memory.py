@@ -201,10 +201,11 @@ def test_v13_stage0_quota_provenance_window_span_web_strip_and_voice_edge() -> N
 
     # 3. Bold/sharp banter preserved in persona & StyleCoach editor mode; mechanical tone commands gone
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
-    assert "дерзко подколоть" in p_slavik["system_prompt"]
+    assert "руби остро и прямо" in p_slavik["system_prompt"]
+    assert "вступиться за своего" in p_slavik["system_prompt"]
     assert DEFAULT_STYLE_COACH_MODE == "full"
-    assert "дерзкий" in EDITOR_STYLE_COACH_PROMPT.lower()
-    assert "не пиши готовые реплики" in EDITOR_STYLE_COACH_PROMPT.lower()
+    assert "дерзость" in EDITOR_STYLE_COACH_PROMPT.lower()
+    assert "не пиши за него готовые фразы" in EDITOR_STYLE_COACH_PROMPT.lower()
     rel_vec = format_relationship_vector(respect=2, trust=1, friction=8)
     assert "трение 8/10" in rel_vec
     assert "отвечаешь холодно" not in rel_vec

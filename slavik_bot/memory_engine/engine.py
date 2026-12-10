@@ -1057,18 +1057,25 @@ class MemoryEngine:
                     (new_id, (title or statement[:80]).strip()[:120], eff_authored, eff_authored, slot_key),
                 )
             elif family == "portrait" and portrait_meta:
+                _pr = max(-10, min(10, int(portrait_meta.get("respect") or 0)))
+                _pt = max(-10, min(10, int(portrait_meta.get("trust") or 0)))
+                _pf = max(0, min(10, int(portrait_meta.get("friction") or 0)))
+                _p_st = str(portrait_meta.get("stage") or "").strip()
+                if not _p_st:
+                    _p_st, _ = _rel.compute_relationship_stage(_pr, _pt, _pf, 0)
                 await self.conn.execute(
-                    """INSERT OR REPLACE INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note)
-                       VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT OR REPLACE INTO portrait_details(item_version_id, display_name, username, respect, trust, friction, debate_style, dynamic_note, stage)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         new_id,
                         str(portrait_meta.get("display_name") or "")[:80],
                         str(portrait_meta.get("username") or "").lstrip("@")[:64],
-                        max(-10, min(10, int(portrait_meta.get("respect") or 0))),
-                        max(-10, min(10, int(portrait_meta.get("trust") or 0))),
-                        max(0, min(10, int(portrait_meta.get("friction") or 0))),
+                        _pr,
+                        _pt,
+                        _pf,
                         str(portrait_meta.get("debate_style") or "")[:200],
                         str(portrait_meta.get("dynamic_note") or "")[:240],
+                        _p_st,
                     ),
                 )
 
