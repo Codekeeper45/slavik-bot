@@ -2239,26 +2239,38 @@ class SlavikUserbot:
                     self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
                     return "direct"
 
-        if allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
-            if len(low.strip()) < 14 or len(low.split()) < 3:
-                self._record_trigger_meta(cid, mid, reason="spontaneous_skip:micro")
-            else:
-                try:
-                    chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
-                except (TypeError, ValueError):
-                    chance = 0.0
-                if chance > 0:
-                    roll = random.random()
-                    if roll < chance:
-                        self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
-                        return "spontaneous"
-
         if allow_ctx_ai:
             if await self._decide_context_reply(event, text, chat):
                 _tm = (getattr(self, "_trigger_meta", None) or {}).get((cid, mid)) or {}
                 if str(_tm.get("reason") or "").startswith("context_ai:addressed("):
                     return "direct"
                 return "context_ai"
+        elif allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
+            if len(low.strip()) < 14 or len(low.split()) < 3:
+                self._record_trigger_meta(cid, mid, reason="spontaneous_skip:micro")
+            else:
+                sp_cd_map = getattr(self, "_last_spontaneous_ts", None)
+                if sp_cd_map is None:
+                    sp_cd_map = {}
+                    self._last_spontaneous_ts = sp_cd_map
+                try:
+                    sp_cooldown = max(60.0, float(chat.get("context_reply_cooldown_sec") or 25.0))
+                except (TypeError, ValueError):
+                    sp_cooldown = 60.0
+                now_sp = time.time()
+                if (now_sp - float(sp_cd_map.get(cid, 0.0))) < sp_cooldown:
+                    self._record_trigger_meta(cid, mid, reason="spontaneous_skip:cooldown")
+                else:
+                    try:
+                        chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
+                    except (TypeError, ValueError):
+                        chance = 0.0
+                    if chance > 0:
+                        roll = random.random()
+                        if roll < chance:
+                            sp_cd_map[cid] = now_sp
+                            self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
+                            return "spontaneous"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
         _g_tid = self._extract_thread_id(event.message)
@@ -2607,12 +2619,13 @@ class SlavikUserbot:
             interject_score = float(ans.get("noul") or 0.0)
             addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
             used_mdl = str(res.get("model") or "gemini-decision-1")
-            # v13.5: ScaleDown classify-1 probabilities calibrate ~0.10 lower than gemini-decision-1 (live NSFW range 0.46-0.70).
+            # v13.5.2: ScaleDown classify-1 probabilities calibrate ~0.06 lower than gemini-decision-1
+            # (live noise sits at 0.50-0.61; genuinely engaging moments sit at 0.62-0.68+).
             is_scaledown_mdl = ("scaledown" in used_mdl.lower()) or ("classify-1" in used_mdl.lower())
-            eff_threshold = max(0.50, round(threshold - 0.10, 3)) if is_scaledown_mdl else threshold
-            addr_threshold = min(eff_threshold, 0.56 if is_scaledown_mdl else 0.65)
+            eff_threshold = max(0.54, round(threshold - 0.06, 3)) if is_scaledown_mdl else threshold
+            addr_threshold = min(eff_threshold, 0.58 if is_scaledown_mdl else 0.65)
             _reply_to_other_text = bool(cur_reply_to_id != 0 and not _rep_is_media_target)
-            eff_addr_threshold = max(addr_threshold, 0.68 if is_scaledown_mdl else 0.78) if _reply_to_other_text else addr_threshold
+            eff_addr_threshold = max(addr_threshold, 0.70 if is_scaledown_mdl else 0.78) if _reply_to_other_text else addr_threshold
             addr_reply_other_veto = bool(ans_addr) and _reply_to_other_text and (addr_threshold <= addr_score < eff_addr_threshold)
             addr_ok = bool(ans_addr) and (addr_score >= eff_addr_threshold)
             interject_score_ok = interject_score >= eff_threshold
