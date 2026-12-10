@@ -220,9 +220,11 @@ class SlavikUserbot:
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
         from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker, SessionMoodTracker
+        from .personality_facets import FacetStateTracker
         self.mood_tracker = SessionMoodTracker()
         self.meme_tracker = MemeLifecycleTracker()
         self.loop_tracker = OpenLoopCallbackTracker()
+        self.facet_tracker = FacetStateTracker()
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
@@ -4135,7 +4137,7 @@ class SlavikUserbot:
                     sbx_status = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
                 except Exception:
                     sbx_status = ""
-        _is_slavik_persona = str(persona.get("id") or "slavik") == "slavik"
+        _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
         _search_nb_blk = ""
         _self_evo_blk = ""
         _fresh_nudge = ""
@@ -4177,9 +4179,18 @@ class SlavikUserbot:
                 _bot_reps_f = (_older_br + _bot_reps_f)[-20:]
             except Exception:
                 pass
+        _participant_names = [
+            str(m.get("sender_name") or "").strip()
+            for m in (recent or ())
+            if not m.get("is_bot") and str(m.get("sender_name") or "").strip()
+        ]
+        if sender_name:
+            _participant_names.append(str(sender_name))
+        if eff_is_owner or any(int(m.get("sender_id") or 0) == int(self.settings.owner_id or 0) for m in (recent or ())):
+            _participant_names.append("Owner")
         try:
             from .style_coach import detect_speech_cliche_repetition
-            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f[-10:])
+            _cl_warns = detect_speech_cliche_repetition(_bot_reps_f[-10:], participant_names=_participant_names)
             _ov_motifs = detect_overused_bot_motifs(_bot_reps_f)
             _fn_bits: list[str] = []
             if _ov_motifs:
@@ -4445,6 +4456,11 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
+            from .personality_facets import normalize_facet_list, resolve_active_facets
+            _pinned_facets = normalize_facet_list(chat.get("persona_facets") or "")
+            _facet_tracker = getattr(self, "facet_tracker", None)
+            _prev_facets = _facet_tracker.get(chat_id, sender_id) if (_is_slavik_persona and _facet_tracker is not None) else []
+            _active_facets: list[str] = []
             _sc_mode = str(await self.db.get_setting("style_coach_mode", "editor") or "editor").strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
             _trig_has_media = bool(
@@ -4513,6 +4529,7 @@ class SlavikUserbot:
                         media_turns_ago=media_turns_ago,
                         capabilities_hint=", ".join(_cap_bits),
                         personality_hint=(_pers_guidance.render_style_coach_snippet() if _pers_guidance else ""),
+                        participant_names=_participant_names,
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
@@ -4537,13 +4554,37 @@ class SlavikUserbot:
                         extra_context=_sc_extra_ctx,
                         timeout=(5.5 if _sc_mode == "editor" else 12.0),
                         mode=_sc_mode,
+                        pinned_facets=_pinned_facets,
+                        prev_facets=_prev_facets,
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
-                        if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                            _sc_hint_txt = str(style_coach_res["hint"])
+                        _ai_facets = list(style_coach_res.get("facets") or ()) if _is_slavik_persona else []
+                        _ai_exp_base = bool(style_coach_res.get("explicit_base"))
+                        if _is_slavik_persona:
+                            _active_facets = resolve_active_facets(
+                                pinned_facets=_pinned_facets,
+                                ai_facets=_ai_facets,
+                                ai_explicit_base=_ai_exp_base,
+                                momentum_facets=_prev_facets,
+                            )
+                            if _facet_tracker is not None:
+                                if _ai_exp_base and not _pinned_facets:
+                                    _facet_tracker.record(chat_id, sender_id, (), explicit_clear=True)
+                                elif _ai_facets:
+                                    _facet_tracker.record(chat_id, sender_id, _active_facets)
+                                elif _prev_facets:
+                                    _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
+                        if style_coach_res.get("ok") and (style_coach_res.get("hint") or _active_facets):
+                            _sc_hint_txt = str(style_coach_res.get("hint") or "")
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                            style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                            style_coach_block = format_style_coach_tail_block(
+                                _sc_hint_txt,
+                                intensity=_sc_eff_int,
+                                active_facets=_active_facets,
+                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                                pinned_facets=_pinned_facets,
+                            )
                             # v13: NO unconditional post-tool echo forcing snark onto technical tool outputs!
                             style_coach_echo = ""
                         emit_event(
@@ -4558,6 +4599,7 @@ class SlavikUserbot:
                             data={
                                 "model": style_coach_res.get("model") or "",
                                 "intensity": style_coach_res.get("intensity") or "",
+                                "facets": _active_facets,
                                 "error": style_coach_res.get("error") or "",
                                 "context_chars": len(_sc_extra_ctx),
                                 "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
@@ -4577,6 +4619,20 @@ class SlavikUserbot:
                         ok=False,
                         echo_info=False,
                         data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
+                    )
+            if _is_slavik_persona and not style_coach_block and (_pinned_facets or _prev_facets):
+                _active_facets = resolve_active_facets(
+                    pinned_facets=_pinned_facets,
+                    momentum_facets=_prev_facets,
+                )
+                if _facet_tracker is not None and not _pinned_facets and _prev_facets:
+                    _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
+                if _active_facets:
+                    style_coach_block = format_style_coach_tail_block(
+                        "",
+                        active_facets=_active_facets,
+                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        pinned_facets=_pinned_facets,
                     )
         except asyncio.CancelledError:
             raise

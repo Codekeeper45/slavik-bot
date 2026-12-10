@@ -1135,7 +1135,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 "allow_proactive", "dream_enabled", "afterthought_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
-                "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "model_override", "voice_override",
+                "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "persona_facets", "model_override", "voice_override",
                 "active_hours", "custom_note", "limit_stub_text",
             }
             patch = {k: v for k, v in (settings_patch or {}).items() if k in allowed_chat}

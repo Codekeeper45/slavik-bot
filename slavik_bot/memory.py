@@ -701,7 +701,7 @@ class MemoryManager:
                 if (
                     str(chat_row.get("chat_type") or "").lower() in ("private", "dm")
                     or int(chat_row.get("allow_nsfw", 0))
-                    or str(chat_row.get("persona_id") or "slavik") != "slavik"
+                    or not str(chat_row.get("persona_id") or "slavik").startswith("slavik")
                 ):
                     scope = f"chat_{int(chat_id)}"
             if scope == "global" and self.memory_engine is not None:

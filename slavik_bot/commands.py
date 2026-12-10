@@ -1645,22 +1645,56 @@ class CommandHandler:
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
             return True
 
-        # ---- v3: Role modes with bound voices (/слрежим) ----
-        if cmd in ("слрежим", "slmode", "слперсона"):
+        # ---- v3/v13.2: Role modes & composable 1-3 personality facets (/слрежим, /слграни) ----
+        if cmd in ("слрежим", "slmode", "слперсона", "слграни", "slfacets"):
+            from .personality_facets import SLAVIK_FACETS, normalize_facet_list, serialize_facet_list
             ps = await self.db.list_personas()
             cur_chat = await self.db.get_chat(chat_id) or {}
             cur_pid = cur_chat.get("persona_id") or "slavik"
+            cur_facets = normalize_facet_list(cur_chat.get("persona_facets") or "")
+            is_facets_cmd = cmd in ("слграни", "slfacets")
             if not args or args[0].lower() in ("list", "список"):
-                lines = [f"<b>Режимы Славика (сейчас в чате: <code>{esc_html(cur_pid)}</code>):</b>"]
-                for p in ps:
-                    mark = " ✅" if p["id"] == cur_pid else ""
-                    v_lbl = f" · голос: <code>{esc_html(p['voice_id'])}</code>" if p.get("voice_id") else ""
-                    lines.append(f"• <code>{esc_html(p['id'])}</code>{mark} — <b>{esc_html(p['name'])}</b>{v_lbl}\n  {esc_html(p['description'])}")
-                lines.append("\nПереключить: <code>/слрежим noir_detective</code> (владелец или в ЛС)")
-                await reply_html("\n".join(lines), auto_delete_sec=45.0)
+                f_cur_lbl = (
+                    " + ".join(SLAVIK_FACETS[f]["label"] for f in cur_facets)
+                    if cur_facets
+                    else "Авто (ИИ сам комбинирует 1–3 грани по ситуации)"
+                )
+                lines = [
+                    f"<b>Режимы Славика (персона: <code>{esc_html(cur_pid)}</code> | грани: {esc_html(f_cur_lbl)}):</b>"
+                ]
+                if not is_facets_cmd:
+                    for p in ps:
+                        mark = " ✅" if p["id"] == cur_pid else ""
+                        lines.append(f"• <code>{esc_html(p['id'])}</code>{mark} — <b>{esc_html(p['name'])}</b>\n  {esc_html(p['description'])}")
+                lines.append("\n<b>Комбинируемые грани (можно сочетать до 3 штук через <code>+</code>):</b>")
+                for fid, fspec in SLAVIK_FACETS.items():
+                    fmark = " ✅" if fid in cur_facets else ""
+                    lines.append(f"• <code>{fid}</code>{fmark} — <b>{esc_html(fspec['label'])}</b>: {esc_html(fspec['short'])}")
+                lines.append(
+                    "\nПримеры: <code>/слграни цундере+смущённый</code>, "
+                    "<code>/слграни cool_cocky+flirty+trickster</code>, "
+                    "<code>/слграни авто</code>, <code>/слрежим slavik_geek</code>"
+                )
+                await reply_html("\n".join(lines), auto_delete_sec=50.0)
                 return True
             if not is_owner and not is_dm:
-                await reply_html("Переключать режим Славика в общем чате может только Owner")
+                await reply_html("Переключать режим и грани Славика в общем чате может только Owner")
+                return True
+            raw_joined = " ".join(args).strip()
+            low_first = args[0].lower()
+            if low_first in ("авто", "auto", "сброс", "reset", "none", "нет"):
+                await self.db.update_chat(chat_id, persona_facets="")
+                await reply_html("Грани чата сброшены в <b>Авто</b> — Славик сам комбинирует 1–3 грани по ситуации и отношениям.", auto_delete_sec=0.0)
+                return True
+            # Detect multi-facet combo (`+`, `,`, multiple args, or explicit `/слграни`)
+            parsed_facets = normalize_facet_list(raw_joined)
+            if is_facets_cmd or ("+" in raw_joined) or ("," in raw_joined) or (len(args) >= 2 and parsed_facets):
+                if not parsed_facets:
+                    await reply_html("Не распознал ни одной грани. Глянь список: <code>/слграни список</code>")
+                    return True
+                await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
+                lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b> (<code>{f}</code>)" for f in parsed_facets)
+                await reply_html(f"Закрепил комбинацию граней ({len(parsed_facets)}/3): {lbls}", auto_delete_sec=0.0)
                 return True
             alias_map = {
                 "нуар": "noir_detective", "детектив": "noir_detective", "noir": "noir_detective",
@@ -1668,10 +1702,19 @@ class CommandHandler:
                 "радио": "radio_host", "ведущий": "radio_host", "radio": "radio_host",
                 "база": "slavik", "обычный": "slavik", "славик": "slavik",
                 "критик": "slavik_critic", "чилл": "slavik_chill",
+                "цундере": "slavik_tsundere", "флирт": "slavik_flirty",
+                "гик": "slavik_geek", "эксперт": "slavik_geek",
+                "крутой": "slavik_cocky", "трикстер": "slavik_trickster",
+                "параноик": "slavik_paranoid", "настороженный": "slavik_paranoid",
             }
-            req_id = alias_map.get(args[0].lower(), args[0].strip())
+            req_id = alias_map.get(low_first, args[0].strip())
             p = await self.db.get_persona(req_id)
             if not p:
+                if parsed_facets:
+                    await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
+                    lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b>" for f in parsed_facets)
+                    await reply_html(f"Закрепил грань: {lbls} (для комбинации до 3 пиши через <code>+</code>, сброс: <code>/слграни авто</code>)", auto_delete_sec=0.0)
+                    return True
                 await reply_html(f"Режим <code>{esc_html(req_id)}</code> не найден. Глянь <code>/слрежим список</code>")
                 return True
             await self.db.update_chat(chat_id, persona_id=p["id"])

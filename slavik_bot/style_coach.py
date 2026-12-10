@@ -39,12 +39,14 @@ VALID_STYLE_COACH_MODES = ("editor", "full", "consult_only")
 VALID_STYLE_COACH_INTENSITIES = ("soft", "balanced", "sharp", "spicy")
 
 EDITOR_STYLE_COACH_PROMPT = (
-    "Ты — невидимый редактор тона и свежести для Славика (не пиши за него готовые фразы — он сам формулирует сильнее!).\n"
-    "Прочитай контекст, личную историю именно с этим собеседником и недавние реплики Славика, и верни КОРОТКИЙ вектор (строго до 260 символов, 2–3 строки без воды):\n"
+    "Ты — невидимый редактор тона, граней личности и свежести для Славика (не пиши за него готовые фразы — он сам формулирует сильнее!).\n"
+    "Прочитай контекст, личную историю именно с этим собеседником и недавние реплики Славика, и верни:\n"
+    "• Строка 1 (обязательно): `ГРАНИ: base` ИЛИ комбинация 1, 2 или 3 граней из палитры через `+` (например `ГРАНИ: tsundere + flustered` или `ГРАНИ: cool_cocky + flirty + trickster`), которые сейчас органично включились именно с этим собеседником и в этом моменте (без ломки ядра Славика и без театра!).\n"
+    "• Далее КОРОТКИЙ вектор (строго до 260 символов, 2–3 строки без воды):\n"
     "1. **Регистр и дерзость под этого человека и момент:** в споре, стёбе, хвастовстве и живом трёпе сохраняй острый, дерзкий, подкалывающий характер Славика — НЕ размягчай его! "
     "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, чётко и по-свойски.\n"
-    "2. **Анти-повтор ИДЕЙ (главная задача!):** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если одна и та же метафора, реквизит или концепция (например, «химэлементы = прайс», один и тот же гэг) "
-    "уже тянется 2+ хода даже разными словами, жёстко скажи: «сбрось эту тему/шутку, смени пластинку».\n"
+    "2. **Анти-повтор ИДЕЙ и анти-пересказ:** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если один и тот же гэг/реквизит тянется 2+ хода, скажи «сбрось пластинку». "
+    "Отсекай ИИ-привычку пересказывать чужие слова/ТЗ ради оценки («звучит как…», «А, понял, это ты про…», «Сделаю X, а Y оставлю») и вечный тон диктора в 3-м лице — чаще бей напрямую на «ты» (3-е лицо оставляй на выбор Славика только под реально смешную шпильку).\n"
     "3. **Один живой угол (+ медиа к месту):** что именно зацепить (деталь из общей истории, острый контраргумент, укол, короткая точка / `[SILENT]`) — "
     "и если в подборке есть реально меткий стикер/GIF, который усилит эмоцию или панчлайн (и давно не было медиа), подскажи кинуть `[sticker: id/запрос]` или `[gif: запрос]` (сольно или с фразой). "
     "НЕ выдумывай факты и НЕ пиши готовые реплики-шаблоны."
@@ -213,10 +215,20 @@ _CLICHE_FILLERS_RE: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def detect_speech_cliche_repetition(recent_bot_replies: Sequence[str]) -> list[str]:
+_PARAPHRASE_EVAL_RE = re.compile(
+    r"\b(?:звучит\s+как|тянет\s+на|пахнет\s+как|смахивает\s+на|это\s+ты\s+про)\b",
+    flags=re.I,
+)
+
+
+def detect_speech_cliche_repetition(
+    recent_bot_replies: Sequence[str],
+    *,
+    participant_names: Optional[Sequence[str]] = None,
+) -> list[str]:
     """Frequency-based AI-slop & speech freshness tracker (no huge static ban-list!).
 
-    Humans occasionally say 'не X, а Y' or 'по факту' — LLMs fire them like a machine gun.
+    Humans occasionally say 'не X, а Y', 'по факту', or make a 3rd-person aside — LLMs fire them like a machine gun.
     Returns short warnings ONLY when Slavik actually starts repeating a pattern across his recent replies.
     """
     reps = [re.sub(r"\s+", " ", str(x or "")).strip() for x in list(recent_bot_replies or [])[-10:] if str(x or "").strip()]
@@ -233,6 +245,40 @@ def detect_speech_cliche_repetition(recent_bot_replies: Sequence[str]) -> list[s
     anti_cnt = sum(1 for r in reps[-8:] if _ANTITHESIS_RE.search(r))
     if anti_cnt >= 2:
         warnings.append(f"конструкция «не X, а Y» уже была {anti_cnt}x — скажи напрямую без противопоставления")
+
+    # 2b. Repeated paraphrase-to-evaluate ('звучит как / тянет на / это ты про' >= 2 times in last 8 replies)
+    para_cnt = sum(1 for r in reps[-8:] if _PARAPHRASE_EVAL_RE.search(r))
+    if para_cnt >= 2:
+        warnings.append(f"шаблон пересказа-оценки («звучит как / тянет на») уже был {para_cnt}x — бей в прямую реакцию без ярлыка")
+
+    # 2c. Repeated 3rd-person commentator streak (>= 2 of last 6 replies opening with a participant name in 3rd person;
+    #     gentle freshness nudge ONLY — never bans 3rd person when it genuinely lands funnier!)
+    if participant_names:
+        norm_names = sorted(
+            {
+                re.sub(r"[^\wА-Яа-яЁё-]", "", str(nm or "").strip().split()[0]).lower()
+                for nm in participant_names
+                if nm and str(nm).strip()
+            },
+            key=len,
+            reverse=True,
+        )
+        norm_names = [n for n in norm_names if len(n) >= 3 and n not in ("славик", "слава", "участник")]
+        if norm_names:
+            # Match Russian stem (drop 1-2 inflection chars for 5+ char names like Майкл/Майкла, Оунер)
+            stems = []
+            for n in norm_names[:16]:
+                st = n[:-1] if len(n) >= 5 else n
+                stems.append(re.escape(st))
+            tp_pat = re.compile(
+                r"^(?:у\s+)?(?:" + "|".join(stems) + r")[а-яёa-z]{0,3}\s+(?!,)",
+                flags=re.I,
+            )
+            tp_cnt = sum(1 for r in reps[-6:] if tp_pat.match(r) and not re.match(r"^[^\s]+,", r))
+            if tp_cnt >= 2:
+                warnings.append(
+                    f"в последних ответах ты уже {tp_cnt}x комментировал со стороны в 3-м лице — сейчас живее зайти напрямую на «ты» (3-е лицо оставляй по выбору под редкую меткую шпильку)"
+                )
 
     # 3. Repeated filler phrases (>= 2 times in last 10 replies)
     for lbl, pat in _CLICHE_FILLERS_RE:
@@ -255,7 +301,7 @@ def detect_speech_cliche_repetition(recent_bot_replies: Sequence[str]) -> list[s
     if len(reps) >= 4 and all(r.rstrip(" )\"'»").endswith("?") for r in reps[-4:]):
         warnings.append("последние 4 ответа заканчивались вопросом — поставь живую точку без дежурного вопроса")
 
-    return warnings[:4]
+    return warnings[:5]
 
 
 def build_style_coach_context(
@@ -281,6 +327,7 @@ def build_style_coach_context(
     media_turns_ago: Optional[int] = None,
     capabilities_hint: str = "",
     personality_hint: str = "",
+    participant_names: Optional[Sequence[str]] = None,
     owner_id: int = 0,
     sender_id: int = 0,
     include_profiles: bool = False,
@@ -323,7 +370,7 @@ def build_style_coach_context(
         rb_all = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-20:] if str(x or "").strip()]
         if rb_all:
             overused = detect_overused_bot_motifs(rb_all)
-            cliche_warns = detect_speech_cliche_repetition(rb_all[-10:])
+            cliche_warns = detect_speech_cliche_repetition(rb_all[-10:], participant_names=participant_names)
             ov_warn = (
                 "\n⚠️ УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ В ТВОИХ НЕДАВНИХ РЕПЛИКАХ (НЕ ПОВТОРЯЙ ИХ В ЭТОМ ХОДЕ): "
                 + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
@@ -457,6 +504,8 @@ async def generate_style_coach_hint(
     timeout: float = 12.0,
     consult_request: str = "",
     mode: str = DEFAULT_STYLE_COACH_MODE,
+    pinned_facets: Sequence[str] = (),
+    prev_facets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
 
@@ -483,11 +532,22 @@ async def generate_style_coach_hint(
         (custom_prompt or "").strip()[:4000]
         or (EDITOR_STYLE_COACH_PROMPT if is_editor else DEFAULT_STYLE_COACH_PROMPT)
     )
+    from .personality_facets import (
+        build_facet_catalog_for_coach,
+        normalize_facet_list,
+        parse_style_coach_facets,
+    )
+
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
     nsfw_addon = NSFW_EDITOR_ADDON if (allow_nsfw and not (custom_prompt or "").strip()) else ""
+    facet_catalog_addon = (
+        "\n\n" + build_facet_catalog_for_coach(allow_nsfw=allow_nsfw)
+        if (not is_consult and not (custom_prompt or "").strip())
+        else ""
+    )
     sys_msg = (
-        f"{sys_base}{nsfw_addon}\n\n"
+        f"{sys_base}{nsfw_addon}{facet_catalog_addon}\n\n"
         f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}\n"
         "Опорные принципы:\n"
         "- Не выдумывай конкретные даты, цифры, факты или историю чата в примерах — давай угол реакции, тон и живые речевые заходы.\n"
@@ -506,8 +566,16 @@ async def generate_style_coach_hint(
     extra_cap = 2300 if is_editor else 4200
     extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:extra_cap]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
+    norm_pinned = normalize_facet_list(list(pinned_facets))
+    norm_prev = normalize_facet_list(list(prev_facets))
+    facet_state_bits: list[str] = []
+    if norm_pinned:
+        facet_state_bits.append("закреплено в чате: " + " + ".join(norm_pinned))
+    if norm_prev:
+        facet_state_bits.append("инерция с прошлых ходов с этим человеком: " + " + ".join(norm_prev))
+    facet_state_line = f"\n- Грани сейчас: {'; '.join(facet_state_bits)}" if facet_state_bits else ""
     user_msg = (
-        f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
+        f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}{facet_state_line}"
         f"{extra_part}\n\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
         f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()[:600]}\n\n"
@@ -518,14 +586,14 @@ async def generate_style_coach_hint(
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
             if is_consult
             else (
-                "Короткая заметка редактора (до 260 симв., БЕЗ готовых реплик: регистр/дерзость + проверка на повтор идеи + 1 живой угол):"
+                "Строка 1: `ГРАНИ: base` или 1–3 грани через `+`. Далее короткая заметка редактора (до 260 симв., БЕЗ готовых реплик: регистр + анти-повтор/анти-пересказ + 1 живой угол):"
                 if is_editor
-                else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+                else "Строка 1: `ГРАНИ: base` или 1–3 грани через `+`. Далее короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
             )
         )
     )
     if llm is None or not hasattr(llm, "chat_complete"):
-        return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
+        return {"ok": False, "hint": "", "facets": [], "explicit_base": False, "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
     eff_timeout = max(1.5, float(timeout))
     try:
         res = await asyncio.wait_for(
@@ -546,24 +614,29 @@ async def generate_style_coach_hint(
             ),
             timeout=eff_timeout + 0.5,
         )
-        hint = str((res or {}).get("content") or "").strip()
+        raw_content = str((res or {}).get("content") or "").strip()
+        ai_facets, explicit_base, hint = parse_style_coach_facets(raw_content)
         cap_h = 340 if is_editor else 1200
         if len(hint) > cap_h:
             hint = hint[: cap_h - 3].rstrip() + "..."
         lat_ms = int((time.monotonic() - t0) * 1000)
         return {
-            "ok": bool(hint),
+            "ok": bool(hint or ai_facets),
             "hint": hint,
+            "facets": ai_facets,
+            "explicit_base": explicit_base,
             "model": str((res or {}).get("model") or mdl),
             "mode": eff_mode,
             "intensity": lvl,
             "latency_ms": lat_ms,
-            "error": "" if hint else "empty_hint",
+            "error": "" if (hint or ai_facets) else "empty_hint",
         }
     except asyncio.TimeoutError:
         return {
             "ok": False,
             "hint": "",
+            "facets": [],
+            "explicit_base": False,
             "model": mdl,
             "intensity": lvl,
             "latency_ms": int((time.monotonic() - t0) * 1000),
@@ -574,6 +647,8 @@ async def generate_style_coach_hint(
         return {
             "ok": False,
             "hint": "",
+            "facets": [],
+            "explicit_base": False,
             "model": mdl,
             "intensity": lvl,
             "latency_ms": int((time.monotonic() - t0) * 1000),
@@ -606,17 +681,32 @@ def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = Fals
     )
 
 
-def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
-    """Format the hidden director's note for injection strictly at the very end of `volatile_tail`."""
+def format_style_coach_tail_block(
+    hint: str,
+    *,
+    intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
+    active_facets: Sequence[str] = (),
+    allow_nsfw: bool = False,
+    pinned_facets: Sequence[str] = (),
+) -> str:
+    """Format the hidden director's note & optional 1-3 active personality facets strictly at the end of `volatile_tail`."""
+    from .personality_facets import format_active_facets_block
+
     h = (hint or "").strip()
-    if not h:
+    facets_blk = format_active_facets_block(active_facets, allow_nsfw=allow_nsfw, pinned_facets=pinned_facets)
+    if not h and not facets_blk:
         return ""
-    return (
-        f"### СКРЫТАЯ РЕЖИССУРА СТИЛЯ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
-        f"{h}\n"
-        "[Всю фактическую работу, поиск, код и выбор адресата делай честно сам. "
-        "Из этой заметки бери только свежий угол, регистр и дерзкий градус, формулируй САМ живым голосом Славика — без техподдержки, шаблонов и «я зря / сорян».]"
-    )
+    parts: list[str] = []
+    if h:
+        parts.append(
+            f"### СКРЫТАЯ РЕЖИССУРА СТИЛЯ (ВТОРОЙ СЛОЙ · градус={intensity} — НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ)\n"
+            f"{h}\n"
+            "[Всю фактическую работу, поиск, код и выбор адресата делай честно сам. "
+            "Из этой заметки бери только свежий угол, регистр и дерзкий градус, формулируй САМ живым голосом Славика — без техподдержки, шаблонов и «я зря / сорян».]"
+        )
+    if facets_blk:
+        parts.append(facets_blk)
+    return "\n\n".join(parts)
 
 
 def format_style_coach_post_tool_echo(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:

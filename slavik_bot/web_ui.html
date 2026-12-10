@@ -1084,6 +1084,7 @@ let DEFAULT_CONTEXT_AI_CONDITION = '';
 let DEFAULT_STYLE_COACH_PROMPT = '';
 let VOICES = { gemini: [], edge: [], grok: [] };
 let PERSONAS = [];
+let FACETS = [];
 let CHATS = [];
 let STICKERS = [];
 let GIFS = [];
@@ -1778,6 +1779,7 @@ async function loadAll(notify = false) {
   MODELS = md.models || [];
   VOICES = md.voices || { gemini: [], edge: [], grok: [] };
   PERSONAS = ps.personas || [];
+  FACETS = ps.facets || [];
   CHATS = ch.chats || [];
   STICKERS = sk.stickers || [];
   GIFS = gf.gifs || [];
@@ -2191,6 +2193,14 @@ function renderChats() {
     const modeLabel = formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtxAi, ctxThrPct);
 
     const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    const pinnedFacets = String(c.persona_facets || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 3);
+    const facetSumTxt = pinnedFacets.length
+      ? `${pinnedFacets.length}/3: ` + pinnedFacets.map(fid => (FACETS.find(f => f.id === fid)?.label || fid)).join(' + ')
+      : 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+    const facetChipsHtml = (FACETS || []).map(f => {
+      const on = pinnedFacets.includes(f.id);
+      return `<button type="button" class="reply-mode-btn ${on ? 'is-on active' : ''}" style="padding:4px 9px;font-size:12px;min-height:28px" data-fid="${esc(f.id)}" title="${esc(f.short)}" onclick="toggleChatFacet(${Number(cid)},'${esc(f.id)}',this)"><span class="rm-dot" aria-hidden="true"></span><span>${esc(f.label)}</span></button>`;
+    }).join('');
     const hrsVal = String(c.active_hours || '').trim();
     const hrsIsCustom = hrsVal !== '' && !CHAT_HOURS_PRESET_SET.has(hrsVal);
     const gChatLbl = shortModelLabel(GLOBAL_CFG.chat_model) ? `глобал (${shortModelLabel(GLOBAL_CFG.chat_model)})` : 'глобал';
@@ -2390,6 +2400,17 @@ function renderChats() {
                   <button type="button" class="ax-btn secondary sm" style="flex-shrink:0;min-height:30px;padding:0 10px" onclick="openFishPicker('cvov_fish_${cid}')">Поиск</button>
                 </div>
               </div>
+            </div>
+          </div>
+          <div class="reply-mode-panel" style="margin-top:10px;padding:10px 12px">
+            <div class="reply-mode-head" style="margin-bottom:6px">
+              <span class="reply-mode-title">Грани личности (до 3)</span>
+              <span id="cfacets_sum_${cid}" style="font-size:12px;color:var(--ink-2)">${esc(facetSumTxt)}</span>
+            </div>
+            <input type="hidden" id="cfacets_${cid}" value="${esc(pinnedFacets.join(','))}">
+            <div id="cfacets_wrap_${cid}" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+              ${facetChipsHtml}
+              <button type="button" class="ax-btn ghost sm" style="min-height:28px;padding:0 8px;font-size:12px" onclick="clearChatFacets(${Number(cid)})">Авто</button>
             </div>
           </div>
         </div>
@@ -2647,6 +2668,40 @@ async function actUser(cid, uid, action) {
   }, 'Ошибка квоты');
 }
 
+function toggleChatFacet(cid, fid, btn) {
+  const inp = document.getElementById('cfacets_' + cid);
+  if (!inp) return;
+  let cur = String(inp.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const idx = cur.indexOf(fid);
+  if (idx >= 0) {
+    cur.splice(idx, 1);
+    if (btn) btn.classList.remove('is-on', 'active');
+  } else {
+    if (cur.length >= 3) {
+      toast('Можно скомбинировать максимум 3 грани', 'warn');
+      return;
+    }
+    cur.push(fid);
+    if (btn) btn.classList.add('is-on', 'active');
+  }
+  inp.value = cur.join(',');
+  const sumEl = document.getElementById('cfacets_sum_' + cid);
+  if (sumEl) {
+    sumEl.textContent = cur.length
+      ? `${cur.length}/3: ` + cur.map(id => (FACETS.find(f => f.id === id)?.label || id)).join(' + ')
+      : 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+  }
+}
+
+function clearChatFacets(cid) {
+  const inp = document.getElementById('cfacets_' + cid);
+  if (inp) inp.value = '';
+  const wrap = document.getElementById('cfacets_wrap_' + cid);
+  if (wrap) wrap.querySelectorAll('button[data-fid]').forEach(b => b.classList.remove('is-on', 'active'));
+  const sumEl = document.getElementById('cfacets_sum_' + cid);
+  if (sumEl) sumEl.textContent = 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+}
+
 async function saveChat(id) {
   return runAction(async () => {
     const allowMentions = document.getElementById('cmen_' + id)?.checked ? 1 : 0;
@@ -2659,6 +2714,7 @@ async function saveChat(id) {
       method: 'PATCH',
       body: JSON.stringify({
         persona_id: document.getElementById('cp_' + id).value,
+        persona_facets: (document.getElementById('cfacets_' + id)?.value || '').trim(),
         daily_msg_limit: +document.getElementById('cdm_' + id).value,
         daily_art_limit: +document.getElementById('cda_' + id).value,
         user_daily_msg_limit: +document.getElementById('cudm_' + id).value,
