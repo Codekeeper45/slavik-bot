@@ -66,7 +66,7 @@ def test_1_persona_anti_mirror_and_prompt_assembler_trigger_kinds():
     )
     tail_direct = p_direct.messages[-1]["content"]
     assert "Последнее сообщение #10 написал Mirs" in tail_direct
-    assert "прикладную задачу" in tail_direct
+    assert "учитывая историю отношений" in tail_direct
     assert "[SILENT]" not in tail_direct
 
     p_ctx = assemble_chat_messages(

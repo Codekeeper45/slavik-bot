@@ -46,6 +46,9 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "meta/muse-ember-1.1:free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "openrouter/meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
     "meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
+    # OpenRouter ScaleDown Classify-1 (uncensored Decisions API for NSFW chats & censorship fallback)
+    "openrouter/scaledown/classify-1": {"in": 0.04, "cached_in": 0.04, "out": 0.0},
+    "scaledown/classify-1": {"in": 0.04, "cached_in": 0.04, "out": 0.0},
     # Legacy OpenRouter stealth video model (retired 404, kept for historical trace billing)
     "openrouter/stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "stealth/tinsel-alpha": {"in": 0.0, "cached_in": 0.0, "out": 0.0},

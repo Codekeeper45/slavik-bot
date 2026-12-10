@@ -24,8 +24,8 @@ class _FakeDecisionLLM:
         self.fail = fail
         self.calls: list[dict] = []
 
-    async def decision_evaluate(self, state, questions, *, model="gemini-decision-1", session_key="", timeout=25.0, allow_fallback=True):
-        self.calls.append({"state": state, "questions": questions, "model": model, "session_key": session_key})
+    async def decision_evaluate(self, state, questions, *, model="gemini-decision-1", session_key="", timeout=25.0, allow_fallback=True, allow_nsfw=False):
+        self.calls.append({"state": state, "questions": questions, "model": model, "session_key": session_key, "allow_nsfw": allow_nsfw})
         if self.fail:
             raise RuntimeError("Simulated Decision-1 outage")
         return {

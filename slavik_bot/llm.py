@@ -648,6 +648,99 @@ class LLMClient:
         data.sort(key=lambda x: int(x.get("index", 0)))
         return [list(item.get("embedding") or []) for item in data]
 
+    async def _call_openrouter_decisions(
+        self,
+        state: str,
+        questions: dict[str, dict[str, Any]],
+        *,
+        model: str = "scaledown/classify-1",
+        session_key: str = "decision_scout",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Evaluate typed noul/choice/score questions via OpenRouter Decisions API (`scaledown/classify-1`).
+        Uncensored alternative for `allow_nsfw=1` chats and automatic fallback when Google Decision-1 rejects HTTP 400 or 429."""
+        if not self.settings.openrouter_api_key:
+            raise RuntimeError("OPENROUTER_API_KEY is not configured")
+        if not isinstance(state, str):
+            raise TypeError("scaledown/classify-1 only supports plain-string state")
+        t0 = time.monotonic()
+        clean_qs: dict[str, dict[str, Any]] = {}
+        for qk, qv in questions.items():
+            if not isinstance(qv, dict):
+                continue
+            qtype = str(qv.get("type") or "noul").strip() or "noul"
+            instr = str(qv.get("instructions") or qv.get("prompt") or qv.get("question") or "").strip()
+            if not instr:
+                continue
+            entry: dict[str, Any] = {"type": qtype, "instructions": instr}
+            crit = qv.get("criteria")
+            if isinstance(crit, dict):
+                clean_crit = {str(ck): str(cv).strip() for ck, cv in crit.items() if str(cv or "").strip()}
+                if clean_crit:
+                    entry["criteria"] = clean_crit
+            if isinstance(qv.get("choices"), list):
+                entry["choices"] = [str(c) for c in qv["choices"]]
+            clean_qs[str(qk)] = entry
+        if not clean_qs:
+            raise ValueError("No valid questions for scaledown/classify-1")
+        or_base = str(self.settings.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        if or_base.endswith("/api/v1"):
+            dec_url = or_base[: -len("/api/v1")] + "/api/alpha/decisions"
+        else:
+            dec_url = "https://openrouter.ai/api/alpha/decisions"
+        hdrs = {
+            "Authorization": f"Bearer {self.settings.openrouter_api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://t.me/slavik_userbot",
+            "X-Title": "Slavik Bot",
+        }
+        payload = {
+            "model": model,
+            "state": state,
+            "questions": clean_qs,
+        }
+        per_try = max(3.0, float(timeout))
+        r = await asyncio.wait_for(
+            self._http.post(dec_url, headers=hdrs, json=payload, timeout=per_try),
+            timeout=per_try + 0.5,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"OpenRouter Decisions {model} HTTP {r.status_code}: {r.text[:240]}")
+        data = r.json()
+        if not isinstance(data, dict) or not isinstance(data.get("answers"), dict) or not data["answers"]:
+            raise RuntimeError(f"OpenRouter Decisions {model} empty answers")
+        dec_ms = int((time.monotonic() - t0) * 1000)
+        dec_in_tok = int((data.get("usage") or {}).get("input_tokens") or 0)
+        dec_mdl = f"openrouter/{model}" if not str(model).startswith("openrouter/") else str(model)
+        data["model"] = dec_mdl
+        q_keys = list(clean_qs.keys())[:24]
+        ans_compact = {
+            k: (round(float(v["noul"]), 4) if isinstance(v, dict) and v.get("noul") is not None else v)
+            for k, v in list(data["answers"].items())[:24]
+        }
+        emit_event(
+            "decision_api_call",
+            ok=True,
+            ms=dec_ms,
+            echo_info=False,
+            data={
+                "model": dec_mdl,
+                "session_key": session_key,
+                "question_keys": q_keys,
+                "answers": ans_compact,
+                "input_tokens": dec_in_tok,
+            },
+        )
+        self._dispatch_usage(
+            subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+            model=dec_mdl,
+            input_tokens=dec_in_tok,
+            output_tokens=max(2, len(q_keys)),
+            latency_ms=dec_ms,
+            ok=True,
+        )
+        return data
+
     async def decision_evaluate(
         self,
         state: Any,
@@ -657,23 +750,65 @@ class LLMClient:
         session_key: str = "decision_scout",
         timeout: float = 25.0,
         allow_fallback: bool = True,
+        allow_nsfw: bool = False,
     ) -> dict[str, Any]:
-        """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions via OpenCode Go SystemOne API."""
+        """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions.
+        - When `allow_nsfw=True` (text state & OpenRouter key present): uses uncensored `scaledown/classify-1` FIRST,
+          falling back to OpenCode Go SystemOne on transport error/timeout.
+        - Otherwise: uses fast OpenCode Go SystemOne (`gemini-decision-1`) FIRST, automatically falling back to
+          `scaledown/classify-1` on Google safety/censorship HTTP 400 or OpenCode Go HTTP 429 cooldown!
+        """
         global _OPENCODE_429_UNTIL
-        if not self.settings.opencode_go_api_key:
-            raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
-        if time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0)):
-            raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
+        can_scaledown = bool(self.settings.openrouter_api_key and isinstance(state, str))
+        opencode_avail = bool(self.settings.opencode_go_api_key)
+        opencode_cooled = time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0))
+        if not opencode_avail and not can_scaledown:
+            raise RuntimeError("OPENCODE_GO_API_KEY and OPENROUTER_API_KEY are not configured")
+
         t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
-        candidates = [base_model]
-        if allow_fallback and base_model != "gpt-6-luna-decision":
-            candidates.append("gpt-6-luna-decision")
-        last_err: Optional[Exception] = None
         q_keys = list(questions.keys())[:24]
         total_budget = max(2.5, float(timeout))
         deadline_mono = t0_dec + total_budget + 1.0
+        last_err: Optional[Exception] = None
+
+        # Route 1: Direct uncensored `scaledown/classify-1` primary when allow_nsfw=True OR explicit scaledown model OR OpenCode Go unavailable/cooled
+        sd_first = can_scaledown and (
+            allow_nsfw
+            or "scaledown" in str(model or "").lower()
+            or "classify-1" in str(model or "").lower()
+            or (not opencode_avail)
+            or (opencode_cooled and allow_fallback)
+        )
+        sd_tried = False
+        if sd_first:
+            sd_tried = True
+            rem_sd = deadline_mono - time.monotonic()
+            sd_budget = min(rem_sd, max(4.5, total_budget * (0.72 if (allow_fallback and opencode_avail and not opencode_cooled) else 1.0)))
+            try:
+                return await self._call_openrouter_decisions(
+                    state,
+                    questions,
+                    model="scaledown/classify-1",
+                    session_key=session_key,
+                    timeout=sd_budget,
+                )
+            except Exception as e_sd:
+                last_err = e_sd
+                log.warning("ScaleDown classify-1 failed (%s), trying fallback", str(e_sd)[:180])
+                if not allow_fallback or not opencode_avail:
+                    raise
+
+        if not opencode_avail or opencode_cooled:
+            if opencode_cooled and not sd_tried:
+                raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
+            raise last_err or RuntimeError("Decision provider unavailable")
+
+        candidates = [base_model]
+        if allow_fallback and base_model != "gpt-6-luna-decision":
+            candidates.append("gpt-6-luna-decision")
         n_429 = 0
+        saw_censorship_400 = False
         for idx_c, cand in enumerate(candidates):
             rem_s = deadline_mono - time.monotonic()
             if rem_s <= 0.4:
@@ -734,6 +869,23 @@ class LLMClient:
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
                 log.warning("%s", last_err)
+                if r.status_code == 400:
+                    saw_censorship_400 = True
+                    # Google Gemini Decision-1 rejected content (censorship/safety) -> jump straight to uncensored ScaleDown!
+                    if can_scaledown and not sd_tried and allow_fallback:
+                        sd_tried = True
+                        rem_sd2 = deadline_mono - time.monotonic()
+                        if rem_sd2 >= 2.0:
+                            try:
+                                return await self._call_openrouter_decisions(
+                                    state,
+                                    questions,
+                                    model="scaledown/classify-1",
+                                    session_key=session_key,
+                                    timeout=rem_sd2,
+                                )
+                            except Exception as e_sd2:
+                                log.warning("ScaleDown censorship fallback failed: %s", str(e_sd2)[:160])
                 if r.status_code == 429:
                     n_429 += 1
                     last_err = DecisionProviderCooldownError(str(last_err))
@@ -745,6 +897,20 @@ class LLMClient:
         if n_429 > 0 and n_429 >= len(candidates):
             _OPENCODE_429_UNTIL = time.monotonic() + 180.0
             self._opencode_429_until = _OPENCODE_429_UNTIL
+        # Last-resort fallback to ScaleDown Classify-1 when SystemOne failed (e.g. 429 / 5xx / timeout)
+        if can_scaledown and not sd_tried and allow_fallback and (n_429 > 0 or saw_censorship_400 or last_err is not None):
+            rem_sd3 = deadline_mono - time.monotonic()
+            if rem_sd3 >= 2.5:
+                try:
+                    return await self._call_openrouter_decisions(
+                        state,
+                        questions,
+                        model="scaledown/classify-1",
+                        session_key=session_key,
+                        timeout=rem_sd3,
+                    )
+                except Exception as e_sd3:
+                    log.warning("ScaleDown post-SystemOne fallback failed: %s", str(e_sd3)[:160])
         dec_err_ms = int((time.monotonic() - t0_dec) * 1000)
         emit_event(
             "decision_api_call",
@@ -841,8 +1007,10 @@ class LLMClient:
         model: str = "gemini-decision-1",
         batch_size: int = 10,
         fallback_models: Optional[list[str]] = None,
+        allow_nsfw: bool = False,
     ) -> tuple[list[tuple[int, float]], dict[str, Any]]:
-        """Score many chat history chunks against a search query via SystemOne with automatic non-Google LLM fallback (aux -> main model)."""
+        """Score many chat history chunks against a search query via Decision API (uncensored `scaledown/classify-1`
+        first in `allow_nsfw=1` chats, or `gemini-decision-1` with automatic `scaledown/classify-1` censorship fallback)."""
         t0 = time.monotonic()
         if not chunks:
             return [], {"model": model, "chunks_total": 0, "latency_ms": 0, "top_prob": 0.0, "input_tokens": 0}
@@ -887,6 +1055,7 @@ class LLMClient:
                     model=model,
                     session_key=f"scout_b{b_idx}",
                     timeout=25.0,
+                    allow_nsfw=allow_nsfw,
                 )
                 used_model = str(res.get("model") or used_model)
                 usage = res.get("usage") or {}
@@ -918,8 +1087,13 @@ class LLMClient:
         for br in batch_results:
             scored.extend(br)
         scored.sort(key=lambda x: x[1], reverse=True)
+        used_m_s = str(used_model or model)
+        if used_m_s.startswith(("opencode-go/", "openrouter/", "scaledown/", "gpt-", "claude-", "grok-")):
+            norm_used_m = used_m_s
+        else:
+            norm_used_m = f"opencode-go/{used_m_s}"
         meta = {
-            "model": f"opencode-go/{used_model}" if not str(used_model).startswith("opencode-go/") else str(used_model),
+            "model": norm_used_m,
             "chunks_total": len(chunks),
             "batches": len(batches),
             "latency_ms": int((time.monotonic() - t0) * 1000),

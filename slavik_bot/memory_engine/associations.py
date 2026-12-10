@@ -470,12 +470,17 @@ class AssociationEngine:
                         log.debug("Association local_dense skipped: %s", _de)
 
                 # 1-2 hop graph propagation from shown_ids, direct_scores, and strong dense_scores
+                from .equations import EDGE_PRUNE_THRESHOLD, EDGE_WEIGHTS, decayed_edge_weight
+
+                now_g = time.time()
                 seed_pool = set(shown_ids) | set(direct_scores.keys()) | set(list(dense_scores.keys())[:8])
                 graph_scores: dict[int, float] = {}
                 if seed_pool:
                     ph = ",".join("?" for _ in seed_pool)
                     c_ed = await memory_engine.ro_conn.execute(
-                        f"""SELECT src_version, dst_version, weight, direction
+                        f"""SELECT src_version, dst_version, edge_type, weight, direction, created_at,
+                                   COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
+                                   COALESCE(use_count, 0) AS use_count
                             FROM memory_edges
                             WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0
                               AND (src_version IN ({ph}) OR dst_version IN ({ph}))
@@ -485,7 +490,12 @@ class AssociationEngine:
                     hop1_seeds: set[int] = set()
                     for er in await c_ed.fetchall():
                         s_id, d_id = int(er["src_version"]), int(er["dst_version"])
-                        ew = float(er["weight"] or 0.35)
+                        et_1 = str(er["edge_type"] or "cooccurrence")
+                        base_w1 = float(er["weight"] or EDGE_WEIGHTS.get(et_1, 0.35))
+                        age_d1 = max(0.0, (now_g - float(er["last_used_at"] or er["created_at"] or now_g)) / 86400.0)
+                        ew = decayed_edge_weight(base_w1, et_1, age_d1, int(er["use_count"] or 0))
+                        if ew < EDGE_PRUNE_THRESHOLD:
+                            continue
                         if s_id in seed_pool and d_id in items_by_id and d_id not in shown_ids:
                             base_act = max(direct_scores.get(s_id, 0.0), dense_scores.get(s_id, 0.0), 0.9)
                             val = base_act * ew * 0.80
@@ -505,7 +515,9 @@ class AssociationEngine:
                     if hop2_pool:
                         ph2 = ",".join("?" for _ in hop2_pool)
                         c_ed2 = await memory_engine.ro_conn.execute(
-                            f"""SELECT src_version, dst_version, weight, direction
+                            f"""SELECT src_version, dst_version, edge_type, weight, direction, created_at,
+                                       COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
+                                       COALESCE(use_count, 0) AS use_count
                                 FROM memory_edges
                                 WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0
                                   AND (src_version IN ({ph2}) OR dst_version IN ({ph2}))
@@ -514,7 +526,12 @@ class AssociationEngine:
                         )
                         for er2 in await c_ed2.fetchall():
                             s2, d2 = int(er2["src_version"]), int(er2["dst_version"])
-                            ew2 = float(er2["weight"] or 0.35)
+                            et_2 = str(er2["edge_type"] or "cooccurrence")
+                            base_w2 = float(er2["weight"] or EDGE_WEIGHTS.get(et_2, 0.35))
+                            age_d2 = max(0.0, (now_g - float(er2["last_used_at"] or er2["created_at"] or now_g)) / 86400.0)
+                            ew2 = decayed_edge_weight(base_w2, et_2, age_d2, int(er2["use_count"] or 0))
+                            if ew2 < EDGE_PRUNE_THRESHOLD:
+                                continue
                             if s2 in hop2_pool and d2 in items_by_id and d2 not in shown_ids and d2 not in seed_pool:
                                 graph_scores[d2] = max(graph_scores.get(d2, 0.0), graph_scores.get(s2, 0.0) * ew2 * 0.68)
                             if er2["direction"] == "symmetric" and d2 in hop2_pool and s2 in items_by_id and s2 not in shown_ids and s2 not in seed_pool:

@@ -88,7 +88,7 @@ def test_1_all_44_tool_schemas_rewritten_and_within_budget():
 
 def test_2_prompt_self_awareness_search_first_and_budget():
     assert SLAVIK_DEEP_PROMPT.startswith("Ты — Славик (иногда тебя называют Слава")
-    assert "ВСЕГДА ИЩИ, НИКОГДА НЕ ГАДАЙ" in SLAVIK_DEEP_PROMPT
+    assert "ЭПИСТЕМИЧЕСКОЕ ЯДРО" in SLAVIK_DEEP_PROMPT and "СНАЧАЛА проверь в чате/памяти" in SLAVIK_DEEP_PROMPT
     assert "Fish Audio (`s3-pro-free`" in SLAVIK_DEEP_PROMPT
     assert "АНТИ-МОРАЛИЗАТОРСТВО" in SLAVIK_DEEP_PROMPT
     assert "самоуничижение" in SLAVIK_DEEP_PROMPT

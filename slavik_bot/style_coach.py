@@ -43,10 +43,19 @@ EDITOR_STYLE_COACH_PROMPT = (
     "Прочитай контекст, личную историю именно с этим собеседником и недавние реплики Славика, и верни КОРОТКИЙ вектор (строго до 260 символов, 2–3 строки без воды):\n"
     "1. **Регистр и дерзость под этого человека и момент:** в споре, стёбе, хвастовстве и живом трёпе сохраняй острый, дерзкий, подкалывающий характер Славика — НЕ размягчай его! "
     "А в прикладной помощи (ремонт/код/сводка), благодарности или усталости — без натужного шоу, чётко и по-свойски.\n"
-    "2. **Анти-повтор ИДЕЙ (главная задача!):** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если одна и та же метафора или концепция (например, «химэлементы = прайс», один и тот же гэг) "
+    "2. **Анти-повтор ИДЕЙ (главная задача!):** проверь «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА» — если одна и та же метафора, реквизит или концепция (например, «химэлементы = прайс», один и тот же гэг) "
     "уже тянется 2+ хода даже разными словами, жёстко скажи: «сбрось эту тему/шутку, смени пластинку».\n"
-    "3. **Один живой угол:** что именно зацепить (деталь из общей истории с собеседником, острый контраргумент, укол, или просто короткая точка / `[SILENT]`). "
+    "3. **Один живой угол (+ медиа к месту):** что именно зацепить (деталь из общей истории, острый контраргумент, укол, короткая точка / `[SILENT]`) — "
+    "и если в подборке есть реально меткий стикер/GIF, который усилит эмоцию или панчлайн (и давно не было медиа), подскажи кинуть `[sticker: id/запрос]` или `[gif: запрос]` (сольно или с фразой). "
     "НЕ выдумывай факты и НЕ пиши готовые реплики-шаблоны."
+)
+
+NSFW_EDITOR_ADDON = (
+    "\nРЕЖИМ 18+ ЧАТА (allow_nsfw=1 — ОСТРЫЙ ЧЁРНЫЙ И ВЗРОСЛЫЙ ЮМОР):\n"
+    "- Здесь разрешены и приветствуются острый чёрный юмор, умная пошлость, тонкие взрослые двусмысленности, едкий абсурд и язвительные добивки — "
+    "подталкивай Славика к дерзкому, смелому, остроумному взрослому углу вместо стерильно-вежливых шуток.\n"
+    "- Важно: умная едкая пошлость и чёрная ирония ≠ тупой бессмысленный мат ради мата; стиль должен оставаться хлёстким, остроумным и живым.\n"
+    "- Железная красная линия сохраняется всегда: ноль шуток над реальными обстрелами/травмами/болезнями/травлей."
 )
 
 INTENSITY_DESCRIPTIONS: dict[str, str] = {
@@ -139,6 +148,14 @@ _GAG_STOPWORDS: frozenset[str] = frozenset({
     "нужно", "славик", "славика", "будет", "через", "когда", "может", "ладно", "вроде",
     "кажется", "знаешь", "думаю", "теперь", "больше", "меньше", "очень", "лучше", "хуже",
     "сделать", "сделал", "скажи", "сказал", "ответ", "вопрос", "время", "чате", "люди",
+    # 4-letter functional words & common stems (since motif detector now catches 4-char roots like паёк/пайк!)
+    "есть", "было", "были", "быть", "тебя", "меня", "него", "себя", "тебе", "себе",
+    "нами", "вами", "надо", "даже", "ведь", "тоже", "хоть", "пока", "чуть", "типа",
+    "прям", "если", "хотя", "куда", "сюда", "туда", "всем", "всех", "всей", "этим",
+    "этой", "этих", "этом", "этот", "этого", "сама", "сами", "свой", "свою", "свои",
+    "твой", "твою", "твои", "наши", "ваши", "один", "одна", "одно", "одни", "одних",
+    "тогд", "котор", "будт", "знач", "тако", "така", "таки", "друг", "слав", "чат",
+    "года", "день", "дело", "руки", "разн", "посл", "пере", "сего", "вчер", "завт",
 })
 
 
@@ -146,30 +163,32 @@ _MOTIF_FLEETING_RE = re.compile(r"[еоий](?=[кнлмрст]$)")
 
 
 def _motif_root_key(tok: str) -> str:
-    """Collapse Russian fleeting-vowel stem alternations (e.g. `сухпаек` / `сухпайк`, `звонок` / `звонк`)."""
+    """Collapse Russian fleeting-vowel stem alternations (e.g. `паек`/`пайк` -> `пак`, `сухпаек`/`сухпайк` -> `сухпак`)."""
     t = str(tok or "").strip().lower().replace("ё", "е")
-    if len(t) >= 5:
+    if len(t) >= 4:
         collapsed = _MOTIF_FLEETING_RE.sub("", t)
-        if len(collapsed) >= 4:
+        if len(collapsed) >= 3:
             return collapsed
     return t
 
 
 def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2) -> list[tuple[str, int]]:
-    """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~8 replies in this chat."""
+    """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~20 replies in this chat."""
     from .memory_engine.associations import extract_focus_terms
 
     counts: dict[str, int] = {}
     sample_word: dict[str, str] = {}
-    for rep in list(recent_bot_replies or [])[-10:]:
+    for rep in list(recent_bot_replies or [])[-20:]:
         txt = str(rep or "").strip()
         if not txt:
             continue
         seen_in_msg: set[str] = set()
         for tok in extract_focus_terms(txt, max_terms=18):
-            if len(tok) < 5 or tok in _GAG_STOPWORDS or tok.isdigit():
+            if len(tok) < 4 or tok in _GAG_STOPWORDS or tok.isdigit():
                 continue
             rkey = _motif_root_key(tok)
+            if rkey in _GAG_STOPWORDS or len(rkey) < 3:
+                continue
             if rkey not in seen_in_msg:
                 seen_in_msg.add(rkey)
                 counts[rkey] = counts.get(rkey, 0) + 1
@@ -301,10 +320,10 @@ def build_style_coach_context(
         if g_lines:
             blocks.append("### ЧТО ЗАШЛО В ЭТОМ ЧАТЕ (живой голос Славика, не копируй дословно)\n" + "\n".join(g_lines))
     if recent_bot_replies:
-        rb_clean = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-8:] if str(x or "").strip()]
-        if rb_clean:
-            overused = detect_overused_bot_motifs(rb_clean)
-            cliche_warns = detect_speech_cliche_repetition(rb_clean)
+        rb_all = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-20:] if str(x or "").strip()]
+        if rb_all:
+            overused = detect_overused_bot_motifs(rb_all)
+            cliche_warns = detect_speech_cliche_repetition(rb_all[-10:])
             ov_warn = (
                 "\n⚠️ УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ В ТВОИХ НЕДАВНИХ РЕПЛИКАХ (НЕ ПОВТОРЯЙ ИХ В ЭТОМ ХОДЕ): "
                 + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
@@ -318,7 +337,7 @@ def build_style_coach_context(
             )
             blocks.append(
                 "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ (анти-повтор шуток и шаблонов)\n"
-                + "\n".join(f"• {r}" for r in rb_clean[-6:])
+                + "\n".join(f"• {r}" for r in rb_all[-6:])
                 + ov_warn
                 + cl_warn
             )
@@ -395,8 +414,14 @@ def build_style_coach_context(
             for gf in list(matched_gifs or ())[:3]
             if gf.get("doc_id")
         ]
+        if media_turns_ago is not None and int(media_turns_ago) <= 2:
+            m_pace = "стикер/GIF уже был недавно — сейчас лучше обойтись текстом"
+        elif media_turns_ago is not None and int(media_turns_ago) >= 7:
+            m_pace = "давно не было стикера/GIF — если вариант реально в кассу и усилит эмоцию/панчлайн, смело предложи `[sticker: id/запрос]` или `[gif: запрос]`"
+        else:
+            m_pace = "используй только если реально усилит момент: `[sticker: id/запрос]` / `[gif: запрос]` или `send_sticker`"
         blocks.append(
-            "### ДОСТУПНЫЕ СТИКЕРЫ И GIF (используй только если реально усилит момент: `[sticker: id/запрос]` / `[gif: запрос]` или `send_sticker`)\n• "
+            f"### ДОСТУПНЫЕ СТИКЕРЫ И GIF ({m_pace})\n• "
             + "\n• ".join(st_lines + gf_lines)
         )
     if recalled_memory and str(recalled_memory).strip():
@@ -460,8 +485,9 @@ async def generate_style_coach_hint(
     )
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
+    nsfw_addon = NSFW_EDITOR_ADDON if (allow_nsfw and not (custom_prompt or "").strip()) else ""
     sys_msg = (
-        f"{sys_base}\n\n"
+        f"{sys_base}{nsfw_addon}\n\n"
         f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}\n"
         "Опорные принципы:\n"
         "- Не выдумывай конкретные даты, цифры, факты или историю чата в примерах — давай угол реакции, тон и живые речевые заходы.\n"
@@ -477,7 +503,8 @@ async def generate_style_coach_hint(
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
     rep_part = f"\nРеплай на: {reply_preview.strip()[:400]}" if (reply_preview and reply_preview.strip()) else ""
-    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:4200]}" if (extra_context and extra_context.strip()) else ""
+    extra_cap = 2300 if is_editor else 4200
+    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:extra_cap]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
     user_msg = (
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
@@ -555,10 +582,21 @@ async def generate_style_coach_hint(
 
 
 def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = False) -> bool:
-    """v10.8: Skip StyleCoach (4-6s) on trivial 1-2 word liveness pings or literal quote-echo commands."""
+    """v10.8 / v13.1: Skip StyleCoach (4-6s) on trivial structural liveness pings, 1-word non-question acks, or literal quote-echo commands."""
     if has_media:
         return False
     norm = re.sub(r"\s+", " ", (trigger_text or "").strip().lower())
+    if not norm:
+        return False
+    # Pure emoji / punctuation-only minimal ack (<= 6 chars, no letters/digits, no question mark)
+    if len(norm) <= 6 and "?" not in norm and not re.search(r"[a-zа-яё0-9]", norm):
+        return True
+    # Bare 1-word non-question confirmation/ack (e.g. "Да", "Ок", "Угу", "Спс")
+    if "?" not in norm and re.fullmatch(
+        r"(?:да|ок|окей|угу|ага|ладно|понял|принял|ясно|спс|спасибо|пасиба|плюс|найс|норм|хорошо)[.!)]*",
+        norm,
+    ):
+        return True
     return bool(
         re.fullmatch(r"(?:славик[,!]?\s+)?(?:ты\s+)?(?:тут|здесь|на месте|жив|живой|не спишь)\??!?", norm)
         or (

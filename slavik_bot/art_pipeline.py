@@ -813,8 +813,10 @@ class ArtPipeline:
                         "занижай (<0.35) только посторонние изображения и скриншоты не по теме."
                     )
                 _fb_ap: list[str] = []
+                _allow_nsfw_ap = False
                 try:
                     _cr = await self.db.get_chat(chat_id) or {}
+                    _allow_nsfw_ap = bool(_cr.get("allow_nsfw", 0))
                     _am = _cr.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                     _mm = _cr.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
                     for _x in (_am, _mm):
@@ -823,7 +825,7 @@ class ArtPipeline:
                 except Exception:
                     pass
                 scored, _ = await self.llm.score_chat_chunks(
-                    labels, score_q, model="gemini-decision-1", batch_size=12, fallback_models=_fb_ap
+                    labels, score_q, model="gemini-decision-1", batch_size=12, fallback_models=_fb_ap, allow_nsfw=_allow_nsfw_ap
                 )
                 decision_succeeded = True
                 for idx_c, prob in scored:
@@ -1458,8 +1460,12 @@ class ArtPipeline:
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
             + people_clause
-            + "Мелкие стилистические расхождения проблемой не считай. Ответь СТРОГО JSON: "
-            '{"ok": true/false, "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
+            + "Мелкие стилистические расхождения проблемой не считай. Различай тяжесть найденных проблем:\n"
+            "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся руки, пальцы, два рта, кривое лицо), "
+            "чужой или пропущенный персонаж, битый/нечитаемый текст, крупные артефактные пятна, или при правке изменение НЕ применено.\n"
+            "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
+            "Ответь СТРОГО JSON: "
+            '{"ok": true/false, "severity": "none|minor|critical", "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
             '"repair_hint": "точные указания генератору на английском, что исправить, сохранив всё остальное"}'
         )
@@ -1492,6 +1498,7 @@ class ArtPipeline:
                     ok = raw_ok.strip().lower() not in ("false", "0", "no", "нет")
                 else:
                     ok = bool(raw_ok)
+                sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
                 missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
                 unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
@@ -1500,7 +1507,12 @@ class ArtPipeline:
                         unv_res.append(up)
                 if missing_p:
                     ok = False
+                    sev = "critical"
                     problems.append("пропущены участники: " + ", ".join(missing_p))
+                # v13.1: Do NOT trigger a 2x-latency/2x-cost regeneration for minor background/composite nitpicks
+                # on fresh generations when all requested characters & anatomy are clean!
+                if (not ok) and sev == "minor" and (not edit_mode) and (not missing_p):
+                    ok = True
                 unv_note = (f"сходство не подтверждено для: {', '.join(unv_res[:6])}" if unv_res else "")
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
                 if missing_p and "missing" not in fix.lower():

@@ -2375,11 +2375,13 @@ function renderChats() {
               <div class="chat-inline-field"><label for="cm_${cid}">Чат</label><select id="cm_${cid}" class="ax-select sm">${modelOptionsHtml(c.model_override || '', { kind: 'chat', emptyLabel: gChatLbl })}</select></div>
               <div class="chat-inline-field"><label for="caux_${cid}">Обвязка</label><select id="caux_${cid}" class="ax-select sm">${modelOptionsHtml(c.aux_model_override || '', { kind: 'chat', emptyLabel: gAuxLbl })}</select></div>
               <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><select id="cvis_${cid}" class="ax-select sm">${modelOptionsHtml(c.vision_model_override || '', { kind: 'vision', emptyLabel: gAuxLbl })}</select></div>
+              <div class="chat-inline-field"><label for="cscm_${cid}">Редактор</label><select id="cscm_${cid}" class="ax-select sm">${modelOptionsHtml(c.style_coach_model_override || '', { kind: 'chat', emptyLabel: 'глобал (стиль)' })}</select></div>
             </div>
             <div class="chat-cube-col">
               <div class="chat-inline-field"><label for="caud_${cid}">Аудио</label><select id="caud_${cid}" class="ax-select sm">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'глобал (gemini)' })}</select></div>
               <div class="chat-inline-field"><label for="csup_${cid}">Промпт</label><select id="csup_${cid}" class="ax-select sm">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: gAuxLbl })}</select></div>
               <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}" class="ax-select sm">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: gImgLbl })}</select></div>
+              <div class="chat-inline-field"><label for="csci_${cid}">Градус</label><select id="csci_${cid}" class="ax-select sm"><option value="" ${!c.style_coach_intensity_override ? 'selected' : ''}>глобал</option><option value="soft" ${c.style_coach_intensity_override === 'soft' ? 'selected' : ''}>soft (мягкий)</option><option value="balanced" ${c.style_coach_intensity_override === 'balanced' ? 'selected' : ''}>balanced (средний)</option><option value="sharp" ${c.style_coach_intensity_override === 'sharp' ? 'selected' : ''}>sharp (дерзкий)</option><option value="spicy" ${c.style_coach_intensity_override === 'spicy' ? 'selected' : ''}>spicy (18+ острый)</option></select></div>
               <div class="chat-inline-field" style="flex-wrap:wrap">
                 <label for="cvov_${cid}">Голос</label>
                 <select id="cvov_${cid}" class="ax-select sm" onchange="onChatVoiceSelect(${cid})">${voiceOptionsHtml(cVoiceIsFish ? '__fish__' : cVoiceVal, { provider: 'all', emptyLabel: gVoiceLbl, includeFishOption: true })}</select>
@@ -2684,6 +2686,8 @@ async function saveChat(id) {
         audio_model_override: document.getElementById('caud_' + id).value.trim(),
         supervisor_model_override: document.getElementById('csup_' + id).value.trim(),
         image_model_override: document.getElementById('cimg_' + id).value.trim(),
+        style_coach_model_override: (document.getElementById('cscm_' + id)?.value || '').trim(),
+        style_coach_intensity_override: (document.getElementById('csci_' + id)?.value || '').trim(),
         voice_override: (document.getElementById('cvov_' + id).value === '__fish__'
           ? (document.getElementById('cvov_fish_' + id)?.value || '').trim()
           : document.getElementById('cvov_' + id).value.trim()),

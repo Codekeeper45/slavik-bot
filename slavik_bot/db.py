@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS chats (
     audio_model_override TEXT NOT NULL DEFAULT '',
     supervisor_model_override TEXT NOT NULL DEFAULT '',
     image_model_override TEXT NOT NULL DEFAULT '',
+    style_coach_model_override TEXT NOT NULL DEFAULT '',
+    style_coach_intensity_override TEXT NOT NULL DEFAULT '',
     voice_override TEXT NOT NULL DEFAULT '',
     persona_id TEXT NOT NULL DEFAULT 'slavik',
     allow_art INTEGER NOT NULL DEFAULT 1,
@@ -741,6 +743,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("messages", "buttons_json", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "afterthought_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "style_coach_model_override", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "style_coach_intensity_override", "TEXT NOT NULL DEFAULT ''"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "ocr_text", "TEXT NOT NULL DEFAULT ''"),
@@ -1004,6 +1008,7 @@ class Database:
             "model_override", "aux_model_override", "vision_model_override",
             "audio_model_override", "supervisor_model_override",
             "image_model_override", "voice_override",
+            "style_coach_model_override", "style_coach_intensity_override",
             "persona_id", "allow_art", "allow_voice", "allow_stickers",
             "allow_user_save_stickers", "allow_reactions", "allow_spontaneous",
             "allow_nsfw", "spontaneous_chance", "cross_chat_visible",
@@ -2244,7 +2249,7 @@ class Database:
             await self.conn.commit()
 
     async def list_lore(self) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM lore ORDER BY title ASC")
+        cur = await self.ro_conn.execute("SELECT * FROM lore ORDER BY title ASC")
         return [dict(r) for r in await cur.fetchall()]
 
     async def list_lore_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
@@ -2403,7 +2408,7 @@ class Database:
         """Phase 5 feedback loop («что зашло»): retrieve Slavik's best-received replies in this chat."""
         cutoff = time.time() - max(1, int(days)) * 86400.0
         positive_emojis = {"🔥", "😂", "🤣", "❤", "❤️", "👏", "🤝", "⚡", "🤩", "💯", "👍", "😁", "💀", "😆", "🗿"}
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """SELECT msg_id, text, reactions_json, ts FROM messages
                WHERE chat_id = ? AND is_bot = 1 AND ts >= ?
                  AND length(trim(COALESCE(text, ''))) BETWEEN 8 AND 260
@@ -2571,7 +2576,7 @@ class Database:
         lim = max(1, int(limit))
         if exclude_generated:
             fetch_lim = max(lim * 3, lim + 40)
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM media_vault WHERE chat_id = ? AND COALESCE(source_kind, 'manual') != 'generated' ORDER BY id DESC LIMIT ?",
                 (int(chat_id), fetch_lim),
             )
@@ -2583,7 +2588,7 @@ class Database:
                     if len(out) >= lim:
                         break
             return out
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM media_vault WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
             (int(chat_id), lim),
         )
@@ -2758,17 +2763,17 @@ class Database:
 
         gen_sql = " AND COALESCE(mv.source_kind, 'manual') != 'generated'" if exclude_generated else ""
         if chat_id is None:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE 1=1{gen_sql} ORDER BY use_count DESC, id DESC LIMIT 1000"
             )
         elif strict_chat_id:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE mv.chat_id IN (?, 0){gen_sql} "
                 f"ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (int(chat_id), int(chat_id)),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
                 f"WHERE {self._MV_VISIBLE_SQL}{gen_sql} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (chat_id, chat_id),
