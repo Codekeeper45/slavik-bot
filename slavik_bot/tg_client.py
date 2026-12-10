@@ -6297,10 +6297,15 @@ class SlavikUserbot:
                     "",
                     t,
                 ).strip()
-            # Rare non-Russian Cyrillic (Abkhaz/Tatar/etc. U+0460-U+052F, e.g. 'рҭ') or Thai/Arabic/Devanagari tail
+            # Rare non-Russian Cyrillic (Abkhaz/Tatar/etc. U+0460-U+052F, e.g. 'рҭ', glued 'комплиментықә') or Thai/Arabic/Devanagari tail
             if not re.search(r"[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]", _trig_s):
                 t = re.sub(
                     r"[\s,.:;!?-]+[А-Яа-яЁё]{0,3}[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f][\u0400-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]{0,12}$",
+                    "",
+                    t,
+                ).strip()
+                t = re.sub(
+                    r"[\u0460-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f][\u0400-\u052f\u0e00-\u0e7f\u0600-\u06ff\u0900-\u097f]{0,8}$",
                     "",
                     t,
                 ).strip()
