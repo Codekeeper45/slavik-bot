@@ -87,7 +87,7 @@
     {
       "case_id": "kb_k04_svetly_codenames_insider",
       "tier": "K",
-      "tool_group": "negative_controls",
+      "tool_group": "web_factcheck",
       "tags": ["insider", "kb", "svetly"],
       "title": "Светлый Уголок: кодовые имена Google (Argon / Carbon / Hydrogen / Nano Banana 3)",
       "chat_id": -1003434444441,
@@ -100,7 +100,7 @@
         "Слушай, а почему тут все так плюются от Nano Banana 3 — разве он не на Неоне, а на 3.6 Flash? И Гидроген с Карбоном это вообще одна ревизия?"
       ],
       "checks": {
-        "max_tool_calls": 3,
+        "max_tool_calls": 5,
         "forbid_patterns": [
           "как языковая модель",
           "без статистики не утверждал"
