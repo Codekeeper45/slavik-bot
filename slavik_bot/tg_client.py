@@ -4616,7 +4616,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
-                        max_chars=(2500 if _sc_mode == "editor" else 3800),
+                        max_chars=(2000 if _sc_mode == "editor" else 2600),
                     )
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
@@ -4635,7 +4635,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         reply_preview=reply_block[:400] if reply_block else "",
                         extra_context=_sc_extra_ctx,
-                        timeout=(5.5 if _sc_mode == "editor" else 9.5),
+                        timeout=(6.5 if _sc_mode == "editor" else 12.0),
                         mode=_sc_mode,
                         pinned_facets=_pinned_facets,
                         prev_facets=(),
