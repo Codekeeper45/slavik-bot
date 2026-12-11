@@ -36,7 +36,7 @@ async def _ctx(td: str, *, sender_id: int, is_admin: bool):
     db = Database(s.db_path)
     await db.connect()
     await db.upsert_chat(CID)
-    await db.update_chat(CID, spontaneous_chance=0.08, context_reply_threshold=0.68, context_reply_cooldown_sec=25)
+    await db.update_chat(CID, context_reply_threshold=0.68, context_reply_cooldown_sec=25)
 
     async def _perms(chat_id, user_id):
         return SimpleNamespace(is_admin=is_admin, is_creator=False)
@@ -49,21 +49,16 @@ async def _ctx(td: str, *, sender_id: int, is_admin: bool):
     return db, ToolExecutor(tctx)
 
 
-@pytest.mark.parametrize("sender_id,is_admin,expect_sp", [(1000001066, True, 0.08), (1000000001, False, 0.04)])
-async def test_quieter_for_chat_admin_or_owner_lowers_only_unasked_activity(sender_id, is_admin, expect_sp):
+@pytest.mark.parametrize("sender_id,is_admin", [(1000001066, True), (1000000001, False)])
+async def test_quieter_for_chat_admin_or_owner_lowers_only_unasked_activity(sender_id, is_admin):
     ToolExecutor._quieter_admin_cd.clear()
     with tempfile.TemporaryDirectory() as td:
         db, ex = await _ctx(td, sender_id=sender_id, is_admin=is_admin)
         try:
             res = await ex._do_manage_self_settings("quieter", reason="Макс просит не лезть сходу")
-            assert res["ok"] and res["changed"] is True and res["before"]["spontaneous_chance"] == 0.08
-            assert res["after"] == {
-                "spontaneous_chance": expect_sp,
-                "context_reply_threshold": 0.78,
-                "context_reply_cooldown_sec": 60,
-            }
+            assert res["ok"] and res["changed"] is True
+            assert res["after"] == {"context_reply_threshold": 0.78, "context_reply_cooldown_sec": 60}
             ch = await db.get_chat(CID)
-            assert float(ch["spontaneous_chance"]) == expect_sp
             assert float(ch["context_reply_threshold"]) == 0.78 and int(ch["context_reply_cooldown_sec"]) == 60
         finally:
             await db.close()
@@ -77,7 +72,7 @@ async def test_quieter_refused_for_ordinary_member_with_real_reason():
                 await ex._do_manage_self_settings("quieter")
             assert float((await db.get_chat(CID))["context_reply_threshold"]) == 0.68
             with pytest.raises(PermissionError):
-                await ex._do_manage_self_settings("update_chat", settings_patch={"spontaneous_chance": 0.5})
+                await ex._do_manage_self_settings("update_chat", settings_patch={"human_typos": 1})
         finally:
             await db.close()
 

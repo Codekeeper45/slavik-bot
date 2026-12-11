@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import logging
-import random
 import re
 import tempfile
 import time
@@ -2047,7 +2046,7 @@ class SlavikUserbot:
                 )
 
     async def _classify_trigger(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> Optional[str]:
-        """Classify why Slavik should reply: 'direct' | 'spontaneous' | 'context_ai' | None."""
+        """Classify why Slavik should reply: 'direct' | 'context_ai' | None."""
         cid = int(chat.get("chat_id") or getattr(event, "chat_id", 0) or 0)
         mid = int(getattr(event, "id", 0) or 0)
         snd_id = int(getattr(event, "sender_id", 0) or 0)
@@ -2095,8 +2094,10 @@ class SlavikUserbot:
         # Independent combinable reply triggers (all enabled modes work together)
         allow_mentions = bool(chat.get("allow_mentions", 1))
         raw_mode = str(chat.get("reply_mode") or "").strip().lower()
-        allow_random = bool(chat.get("allow_spontaneous"))
-        allow_ctx_ai = bool(chat.get("allow_context_ai")) or (raw_mode == "context_ai")
+        # Whether to join in unasked is decided by Decision-1 from the conversation, never by a random roll.
+        allow_ctx_ai = (
+            bool(chat.get("allow_context_ai")) or bool(chat.get("allow_spontaneous")) or raw_mode in ("context_ai", "random")
+        )
 
         if allow_mentions:
             if has_real_reply(event):
@@ -2125,38 +2126,10 @@ class SlavikUserbot:
                     self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
                     return "direct"
 
-        if allow_ctx_ai:
-            if await self._decide_context_reply(event, text, chat):
-                _tm = (getattr(self, "_trigger_meta", None) or {}).get((cid, mid)) or {}
-                if str(_tm.get("reason") or "").startswith("context_ai:addressed("):
-                    return "direct"
-                return "context_ai"
-        elif allow_random and len(low) >= 8 and not re.fullmatch(r"(?:#\S+\s*)+", low):
-            if len(low.strip()) < 14 or len(low.split()) < 3:
-                self._record_trigger_meta(cid, mid, reason="spontaneous_skip:micro")
-            else:
-                sp_cd_map = getattr(self, "_last_spontaneous_ts", None)
-                if sp_cd_map is None:
-                    sp_cd_map = {}
-                    self._last_spontaneous_ts = sp_cd_map
-                try:
-                    sp_cooldown = max(60.0, float(chat.get("context_reply_cooldown_sec") or 25.0))
-                except (TypeError, ValueError):
-                    sp_cooldown = 60.0
-                now_sp = time.time()
-                if (now_sp - float(sp_cd_map.get(cid, 0.0))) < sp_cooldown:
-                    self._record_trigger_meta(cid, mid, reason="spontaneous_skip:cooldown")
-                else:
-                    try:
-                        chance = max(0.0, min(1.0, float(chat.get("spontaneous_chance") or 0.0)))
-                    except (TypeError, ValueError):
-                        chance = 0.0
-                    if chance > 0:
-                        roll = random.random()
-                        if roll < chance:
-                            sp_cd_map[cid] = now_sp
-                            self._record_trigger_meta(cid, mid, reason=f"spontaneous_hit({roll:.3f}<{chance:.3f})")
-                            return "spontaneous"
+        # Even when Decision-1 thinks the line was meant for Slavik, it is a guess: the turn runs on Owner's account and
+        # may end in silence (the prompt says "похоже, обращаются к тебе").
+        if allow_ctx_ai and await self._decide_context_reply(event, text, chat):
+            return "context_ai"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
         _g_tid = self._extract_thread_id(event.message)
@@ -2509,9 +2482,10 @@ class SlavikUserbot:
             # (live noise sits at 0.50-0.61; genuinely engaging moments sit at 0.62-0.68+).
             is_scaledown_mdl = ("scaledown" in used_mdl.lower()) or ("classify-1" in used_mdl.lower())
             eff_threshold = max(0.54, round(threshold - 0.06, 3)) if is_scaledown_mdl else threshold
-            addr_threshold = min(eff_threshold, 0.58 if is_scaledown_mdl else 0.65)
+            # "It was meant for Slavik" without his name or a reply is only a guess, so it needs to be a sure one.
+            addr_threshold = 0.62 if is_scaledown_mdl else 0.72
             _reply_to_other_text = bool(cur_reply_to_id != 0 and not _rep_is_media_target)
-            eff_addr_threshold = max(addr_threshold, 0.70 if is_scaledown_mdl else 0.78) if _reply_to_other_text else addr_threshold
+            eff_addr_threshold = (0.74 if is_scaledown_mdl else 0.82) if _reply_to_other_text else addr_threshold
             addr_reply_other_veto = bool(ans_addr) and _reply_to_other_text and (addr_threshold <= addr_score < eff_addr_threshold)
             addr_ok = bool(ans_addr) and (addr_score >= eff_addr_threshold)
             interject_score_ok = interject_score >= eff_threshold
@@ -2674,6 +2648,83 @@ class SlavikUserbot:
         finally:
             inflight_set.discard(cd_key)
 
+    async def _decide_deletion_reaction(self, chat: dict[str, Any], row: dict[str, Any], age_sec: float) -> bool:
+        """Decision-1: would a short jab at someone who has just deleted their message be funny here and now?
+
+        The deleted text itself is not shown to the judge: it may be private. Errors mean "no"."""
+        chat_id = int(chat.get("chat_id") or 0)
+        now = time.time()
+        asked = getattr(self, "_last_deletion_ask_ts", None)
+        if asked is None:
+            asked = self._last_deletion_ask_ts = {}
+        # A clean-up of twenty messages is one question, not twenty
+        if now - float(asked.get(chat_id, 0.0)) < 60.0:
+            return False
+        asked[chat_id] = now
+        sname = str(row.get("sender_name") or "Участник")
+        tid = int(row.get("thread_id") or 0)
+        recent = await self.db.get_recent_messages(chat_id, limit=10, thread_id=tid or None)
+        lines = [
+            f"{'Славик' if m.get('is_bot') else (m.get('sender_name') or 'Участник')}: "
+            f"{str(m.get('text') or m.get('media_desc') or '').strip()[:200]}"
+            for m in recent
+        ]
+        state = (
+            f"Групповой чат «{chat.get('title') or chat_id}». Последние реплики (удалённой среди них нет):\n"
+            + "\n".join(ln for ln in lines if not ln.endswith(": "))
+            + f"\n\n[СОБЫТИЕ]: {sname} удаляет своё сообщение ({len(str(row.get('text') or ''))} знаков) "
+            f"через {int(age_sec)} с после отправки."
+        )
+        try:
+            thr = max(0.40, min(0.95, float(chat.get("context_reply_threshold") or 0.68)))
+        except (TypeError, ValueError):
+            thr = 0.68
+        t0 = time.monotonic()
+        try:
+            nsfw = bool(chat.get("allow_nsfw", 0))
+            res = await asyncio.wait_for(
+                self.llm.decision_evaluate(
+                    state=state,
+                    questions={
+                        "tease": {
+                            "type": "noul",
+                            "instructions": (
+                                "Уместно ли участнику Славику прямо сейчас беззлобно, в пару слов подколоть автора за удалённое сообщение?"
+                            ),
+                            "criteria": {
+                                "true": "Идёт живой разговор, исчезновение реплики заметно и забавно, подкол рассмешит и самого автора.",
+                                "false": (
+                                    "Похоже на правку опечатки или дубль (автор тут же написал заново), автор мог удалить личное или "
+                                    "пожалеть о сказанном, разговор серьёзный или ссора, в чате тихо либо Славика просили не лезть."
+                                ),
+                            },
+                        }
+                    },
+                    model="gemini-decision-1",
+                    session_key=f"del_react_{chat_id}",
+                    timeout=8.0,
+                    allow_nsfw=nsfw,
+                ),
+                timeout=9.5,
+            )
+        except Exception as e:
+            log.debug("Deletion decision failed chat=%s: %s", chat_id, e)
+            return False
+        score = float((((res.get("answers") or {}).get("tease")) or {}).get("noul") or 0.0)
+        used = str(res.get("model") or "gemini-decision-1")
+        if "scaledown" in used.lower() or "classify-1" in used.lower():
+            thr = max(0.54, round(thr - 0.06, 3))
+        ok = score >= thr
+        try:
+            await self.db.log_decision(
+                subsystem="deletion_react", decision="reply" if ok else "skip", chat_id=chat_id, thread_id=tid,
+                msg_id=int(row.get("msg_id") or 0), user_id=int(row.get("sender_id") or 0), score=round(score, 4),
+                threshold=thr, model=used, latency_ms=int((time.monotonic() - t0) * 1000), input_state=state,
+            )
+        except Exception as e_dl:
+            log.debug("log_decision skipped: %s", e_dl)
+        return ok
+
     async def _handle_deleted(self, event) -> None:
         chat_id = event.chat_id  # None for private chats / basic groups (Telegram doesn't say where)
         if not chat_id or not self.me or not self.client:
@@ -2719,9 +2770,9 @@ class SlavikUserbot:
             txt = (row.get("text") or "").strip()
             if age > 180 or len(txt) < 6:
                 continue
-            # Roll the dice BEFORE consuming the cooldown (previously a failed roll still burned 10 minutes)
-            if random.random() > 0.35:
+            if not await self._decide_deletion_reaction(chat, row, age):
                 return
+            # The cooldown is spent only on a real reaction, not on a "no".
             if not self.living.can_react_to_deletion(chat_id, cooldown_sec=600.0):
                 return
             sname = row.get("sender_name") or "кто-то"
@@ -2731,11 +2782,14 @@ class SlavikUserbot:
                     [{"role": "user", "content": (
                         f"Ты Славик. Участник {sname} только что написал в чат и сразу удалил своё сообщение. "
                         "Скинь ОДНУ короткую сухую ироничную реплику (2–7 слов, без кавычек, без `!` и без клише вроде «поздно, я всё видел ахаха» — каждый раз по-новому, живым языком). "
-                        "СТРОГО не цитируй и не пересказывай удалённый текст — человек мог удалить что-то личное."
+                        "СТРОГО не цитируй и не пересказывай удалённый текст — человек мог удалить что-то личное. "
+                        "Не идёт шутка — ответь `[SILENT]`."
                     )}],
                     model=aux, temperature=0.92, reasoning_effort="none", max_tokens=200, session_key=f"del_{chat_id}",
                 )
             line = (res.get("content") or "").strip().strip('"«»')
+            if re.fullmatch(r"\s*`?\[?\s*SILENT\s*\]?`?\s*\.?\s*", line, flags=re.I):
+                return
             if line and len(line) < 120 and txt.lower()[:20] not in line.lower():
                 try:
                     receipts = await self.sender.send_burst(
@@ -4546,6 +4600,7 @@ class SlavikUserbot:
             window_meta=win_meta,
             pure_dialogue_window=bool(win_meta),
             trigger_kind=trigger_kind,
+            trigger_reason=trigger_reason,
             style_coach_block=style_coach_block,
         )
         messages = assembled.messages

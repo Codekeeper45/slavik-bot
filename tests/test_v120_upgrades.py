@@ -831,7 +831,7 @@ async def test_v1204_forum_topic_root_is_not_treated_as_reply_or_parallel_thread
 
 
 @pytest.mark.asyncio
-async def test_v1204_decision1_addressed_promotes_to_direct_and_respects_per_thread_cooldown(tmp_path):
+async def test_v1204_decision1_addressed_is_a_guess_and_respects_per_thread_cooldown(tmp_path):
     import asyncio
     from slavik_bot.tg_client import SlavikUserbot
 
@@ -875,7 +875,9 @@ async def test_v1204_decision1_addressed_promotes_to_direct_and_respects_per_thr
         )
         chat = await db.get_chat(cid)
         kind = await bot._classify_trigger(ev, "Спасибо, но были ещё варианты с лёгкими танками", chat, is_dm=False)
-        assert kind == "direct", f"Expected direct promotion on addressed_to_slavik, got {kind}"
+        # Only the judge thinks it was meant for Slavik: the turn is his own initiative (Owner pays, silence is fine)
+        assert kind == "context_ai"
+        assert bot._trigger_meta[(cid, 29391)]["reason"].startswith("context_ai:addressed(")
         assert seen_q and "addressed_to_slavik" in seen_q[0]["questions"]
         assert "should_reply" in seen_q[0]["questions"]
         assert "[ПАРАЛЛЕЛЬНАЯ ТЕМА" not in seen_q[0]["state"]

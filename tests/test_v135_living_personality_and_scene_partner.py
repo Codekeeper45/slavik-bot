@@ -164,11 +164,11 @@ async def test_v1352_no_spontaneous_hijack_when_context_ai_enabled_and_spontaneo
         res_good = await bot._classify_trigger(_Ev(225180, "Кто пробовал новый API и как вам?"), "Кто пробовал новый API и как вам?", chat_both, False)
         assert res_good == "context_ai"
 
-        # 3. Standalone allow_spontaneous=1 (allow_context_ai=0): fires once, then enforces cooldown (no double-tap 14s later!)
+        # 3. The old random switch alone (allow_context_ai=0) asks the same judge: noise stays noise
         chat_spont_only = dict(chat_both, allow_context_ai=0)
-        assert await bot._classify_trigger(_Ev(225190, "первая длинная фраза в чат"), "первая длинная фраза в чат", chat_spont_only, False) == "spontaneous"
-        assert await bot._classify_trigger(_Ev(225191, "вторая длинная фраза через 5 сек"), "вторая длинная фраза через 5 сек", chat_spont_only, False) is None
-        assert bot._trigger_meta.get((cid, 225191), {}).get("reason") == "spontaneous_skip:cooldown"
+        bot._last_ctx_decision_ts.clear()
+        llm.score = 0.587
+        assert await bot._classify_trigger(_Ev(225190, "первая длинная фраза в чат"), "первая длинная фраза в чат", chat_spont_only, False) is None
 
         # 4. Autonomous prompt cue encourages [SILENT] instead of canned bystander roasts
         p_ctx = assemble_chat_messages(

@@ -15,6 +15,7 @@ from slavik_bot.diagnostics import DiagnosticsMonitor
 from slavik_bot.living_engine import LivingEngine
 from slavik_bot.memory import MemoryManager
 from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_static_system_prompt
+from slavik_bot.prompt_assembler import assemble_chat_messages
 from slavik_bot.style_coach import DEFAULT_STYLE_COACH_PROMPT, build_style_coach_context
 from slavik_bot.tg_client import SlavikUserbot
 from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
@@ -204,3 +205,126 @@ def test_only_a_word_for_word_repeat_is_held_back():
     for other in ("(готово)", "Я не удалил файл", "Вышло 42 рубля", "Готово, держи файл, второй в лимит не влез"):
         assert not dup(other, ["готово держи файл", "Я удалил файл", "Вышло 12 рублей"]), other
     assert not dup("", ["что угодно"])
+
+
+# ---------------------------------------------------------------- Decision-1 instead of dice
+class _Judge:
+    """Stands in for Decision-1: one score for every question, remembers what it was shown."""
+
+    def __init__(self, score: float = 0.9, model: str = "gemini-decision-1", **per_question: float):
+        self.score, self.model, self.per_question = score, model, per_question
+        self.states: list[str] = []
+        self.lines: list[str] = []
+        self.fail = False
+
+    async def decision_evaluate(self, state, questions, **kw):
+        self.states.append(state)
+        if self.fail:
+            raise TimeoutError("provider is down")
+        return {"answers": {k: {"noul": self.per_question.get(k, self.score)} for k in questions}, "model": self.model}
+
+    async def chat_complete(self, messages, **kw):
+        return {"content": self.lines.pop(0) if self.lines else "[SILENT]", "model": "aux"}
+
+
+def test_no_dice_left_in_the_client():
+    root = Path(__file__).resolve().parent.parent / "slavik_bot"
+    src = (root / "tg_client.py").read_text(encoding="utf-8")
+    assert "import random" not in src and "random.random" not in src
+    ui = (root / "web_ui.html").read_text(encoding="utf-8")
+    assert "Случайный %" not in ui and "csppct_" not in ui and "cspon_" not in ui
+
+
+@pytest.mark.parametrize("model,score,expected", [
+    ("gemini-decision-1", 0.70, None), ("gemini-decision-1", 0.75, "context_ai"),
+    ("openrouter/scaledown/classify-1", 0.60, None), ("openrouter/scaledown/classify-1", 0.64, "context_ai"),
+])
+async def test_guess_that_the_line_was_for_slavik_must_be_a_sure_one(tmp_path: Path, model: str, score: float, expected):
+    db = Database(tmp_path / "addr.db")
+    await db.connect()
+    try:
+        cid = -100140
+        await db.upsert_chat(cid, "Чат")
+        await db.update_chat(cid, enabled=1, allow_mentions=1, allow_context_ai=1, context_reply_threshold=0.9)
+        bot = _make_light_bot(db, llm=_Judge(should_reply=0.1, addressed_to_slavik=score, model=model),
+                              sender=SimpleNamespace(), client=_fake_client(), settings=Settings())
+        bot._trigger_meta = {}
+        bot._write_blocked_until = {}
+        bot.games = None
+
+        async def _sender():
+            return SimpleNamespace(id=777, first_name="Макс", last_name="", username="max", bot=False)
+
+        ev = SimpleNamespace(chat_id=cid, id=50, sender_id=777, is_reply=False, sender=None, reply_to=None,
+                             message=SimpleNamespace(media=None, reply_to=None, reply_to_msg_id=None), get_sender=_sender)
+        kind = await bot._classify_trigger(ev, "а можно ещё вариант с котом?", await db.get_chat(cid), False)
+        assert kind == expected
+    finally:
+        await db.close()
+
+
+def test_slavik_is_told_that_the_line_may_be_meant_for_him():
+    def tail(reason: str) -> str:
+        return assemble_chat_messages(
+            static_sys="SYS", dyn_ctx="", recent_msgs=[], sender_name="Макс", msg_id=50,
+            trigger_text="а можно ещё вариант с котом?", trigger_kind="context_ai", trigger_reason=reason,
+        ).messages[-1]["content"]
+
+    guessed = tail("context_ai:addressed(0.800>=0.72)")
+    assert "похоже, что она адресована тебе" in guessed and "[SILENT]" in guessed and "не обращались" not in guessed
+    assert "напрямую к тебе не обращались" in tail("context_ai(0.800>=0.68)")
+
+
+async def _deletion_bot(tmp_path: Path, judge: _Judge):
+    db = Database(tmp_path / "del.db")
+    await db.connect()
+    cid = -100141
+    await db.upsert_chat(cid, "Чат")
+    await db.update_chat(cid, enabled=1, allow_deletion_react=1, active_hours="")
+    sent: list[str] = []
+
+    async def _send_burst(client, chat_id, text, **kw):
+        sent.append(text)
+        return [{"msg_id": 900 + len(sent), "text": text, "reply_to": None}]
+
+    bot = _make_light_bot(db, llm=judge, sender=SimpleNamespace(send_burst=_send_burst), client=_fake_client(), settings=Settings())
+    bot._write_blocked_until = {}
+    living = LivingEngine.__new__(LivingEngine)
+    living._last_delete_react = {}
+    living._today_local = lambda: ("2026-12-11", 15, "пятница")
+    bot.living = living
+
+    async def delete(mid: int, text: str):
+        import time as _t
+        await db.save_message(cid, mid, 777, "Макс", "max", None, text, ts=_t.time() - 5)
+        await bot._handle_deleted(SimpleNamespace(chat_id=cid, deleted_ids=[mid]))
+
+    return db, bot, sent, delete, cid
+
+
+async def test_jab_about_a_deleted_message_is_decided_by_the_judge_without_seeing_it(tmp_path: Path):
+    judge = _Judge(0.9)
+    judge.lines = ["следы замёл, молодец"]
+    db, bot, sent, delete, cid = await _deletion_bot(tmp_path, judge)
+    try:
+        await delete(10, "мой секретный пароль от дневника")
+        assert sent == ["следы замёл, молодец"]
+        assert "Макс удаляет своё сообщение" in judge.states[0] and "секретный" not in judge.states[0]
+        cur = await db.conn.execute("SELECT decision FROM decision_log WHERE subsystem='deletion_react'")
+        assert [r[0] for r in await cur.fetchall()] == ["reply"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("case", ["no", "down", "silent"])
+async def test_no_jab_when_the_judge_or_slavik_is_against(tmp_path: Path, case: str):
+    judge = _Judge(0.2 if case == "no" else 0.9)
+    judge.fail = case == "down"
+    db, bot, sent, delete, cid = await _deletion_bot(tmp_path, judge)
+    try:
+        await delete(10, "обычная длинная реплика")
+        assert sent == []
+        await delete(11, "вторая длинная реплика")
+        assert len(judge.states) == 1, "a clean-up is one question"
+    finally:
+        await db.close()

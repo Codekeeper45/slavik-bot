@@ -982,9 +982,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
     async def _do_be_quieter(self, reason: str = "") -> dict[str, Any]:
         """«Вмешивайся реже» from Owner or a chat admin (incl. anonymous group admins).
-        For non-owner chat admins, lowers ONLY Decision-1 (`context_ai`) threshold/cooldown with a 1h per-chat
-        cooldown and owner alert (Owner's `spontaneous_chance` stays untouched per AGENTS.md Art. 6).
-        Owner himself lowers both `spontaneous_chance` and `context_ai`."""
+        Raises the Decision-1 (`context_ai`) threshold and cooldown of this chat. A chat admin may do it once an hour
+        and Owner gets an alert."""
         c = self.ctx
         if c.is_dm:
             raise ValueError("В личке Славик сам не вклинивается — менять нечего")
@@ -1012,14 +1011,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 }
         ch = await c.db.get_chat(c.chat_id) or {}
         before = {
-            "spontaneous_chance": float(ch.get("spontaneous_chance") or 0.0),
             "context_reply_threshold": float(ch.get("context_reply_threshold") or 0.68),
             "context_reply_cooldown_sec": int(ch.get("context_reply_cooldown_sec") or 25),
         }
         after = dict(before)
-        if c.is_owner and before["spontaneous_chance"] > 0.0:
-            sp = round(before["spontaneous_chance"] * 0.5, 4)
-            after["spontaneous_chance"] = sp if sp >= 0.005 else 0.0
         after["context_reply_threshold"] = round(min(0.95, before["context_reply_threshold"] + 0.1), 2)
         after["context_reply_cooldown_sec"] = int(min(3600, max(60, before["context_reply_cooldown_sec"] * 2)))
         if after == before:
@@ -1040,8 +1035,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 await c.owner_alert_fn(
                     f"ℹ️ Админ {c.sender_name} в чате «{title_c}» (`{c.chat_id}`) снизил автономные вклинивания (`quieter`): "
                     f"threshold {before['context_reply_threshold']}→{after['context_reply_threshold']}, "
-                    f"cooldown {before['context_reply_cooldown_sec']}→{after['context_reply_cooldown_sec']}с "
-                    f"(spontaneous не тронут). Причина: {(reason or 'не указана')[:100]}"
+                    f"cooldown {before['context_reply_cooldown_sec']}→{after['context_reply_cooldown_sec']}с. Причина: {(reason or 'не указана')[:100]}"
                 )
             except Exception:
                 pass
@@ -1130,7 +1124,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
         if act == "update_chat":
             allowed_chat = {
-                "enabled", "allow_spontaneous", "spontaneous_chance", "human_typos", "allow_deletion_react",
+                "enabled", "allow_spontaneous", "human_typos", "allow_deletion_react",
                 "allow_proactive", "dream_enabled", "afterthought_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
@@ -1140,8 +1134,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             patch = {k: v for k, v in (settings_patch or {}).items() if k in allowed_chat}
             if not patch:
                 raise ValueError("Нет допустимых параметров для изменения настроек чата")
-            if "spontaneous_chance" in patch:
-                patch["spontaneous_chance"] = max(0.0, min(0.5, float(patch["spontaneous_chance"])))
             await c.db.update_chat(c.chat_id, **patch)
             await c.db.log_audit("self_settings_chat", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Updated chat: {patch}")
             return {"ok": True, "updated": patch}
