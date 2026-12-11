@@ -592,12 +592,12 @@ async def study_chat_domain(
             if isinstance(one_a, dict):
                 raw_articles = [one_a]
 
-        for art in raw_articles:
-            topic = str(art.get("topic") or "").strip()[:72]
-            content = str(art.get("content") or "").strip()[:760]
-            aliases = str(art.get("aliases") or "").strip()[:240]
+        for article in raw_articles:
+            topic = str(article.get("topic") or "").strip()[:72]
+            content = str(article.get("content") or "").strip()[:760]
+            aliases = str(article.get("aliases") or "").strip()[:240]
             src_mids = [
-                int(x) for x in (art.get("src_msg_ids") or ())
+                int(x) for x in (article.get("src_msg_ids") or ())
                 if str(x).lstrip("#").isdigit() and int(x) in valid_mids
             ][:3]
             tkey = _norm_topic_key(topic)
@@ -705,7 +705,7 @@ async def study_chat_domain(
                     prompt_tokens=in_tok,
                     completion_tokens=out_tok,
                     latency_ms=elapsed_ms,
-                    cost_usd=cost_usd,
+                    summary=f"cost=${cost_usd:.4f}",
                 )
             except Exception:
                 pass
