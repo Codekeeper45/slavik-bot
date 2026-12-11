@@ -327,7 +327,7 @@ def test_nsfw_static_prompt_budget_and_avatar_canon() -> None:
 @pytest.mark.asyncio
 async def test_style_coach_passes_transport_timeout_and_enriched_context() -> None:
     assert DEFAULT_STYLE_COACH_MODEL == "opencode-go/glm-5.3-flash"
-    assert "Живой регистр под момент" in DEFAULT_STYLE_COACH_PROMPT
+    assert "6 человеческих регистров" in DEFAULT_STYLE_COACH_PROMPT
 
     ctx = build_style_coach_context(
         self_core=SLAVIK_SELF_CORE,

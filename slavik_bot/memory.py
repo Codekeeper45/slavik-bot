@@ -560,9 +560,11 @@ class MemoryManager:
         self._fact_msg_counts: dict[tuple[int, int], int] = {}
         self._portrait_msg_counts: dict[tuple[int, int], int] = {}
         self._last_portrait_ts: dict[tuple[int, int], float] = {}
-        self._fact_cadence: int = 40
-        self._portrait_cadence: int = 35
-        self._portrait_cooldown_sec: float = 7200.0
+        # How many messages of one person trigger a refresh of his facts / portrait (the 7-8 December pace;
+        # v13.1 had made both 2.5x rarer). The cooldown only stops rewriting one portrait every few minutes in a fast chat.
+        self._fact_cadence: int = 15
+        self._portrait_cadence: int = 14
+        self._portrait_cooldown_sec: float = 1800.0
 
     def bump_user_cadence(self, chat_id: int, user_id: int) -> tuple[int, int]:
         key = (int(chat_id), int(user_id))

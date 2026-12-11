@@ -259,7 +259,7 @@ def test_style_coach_context_prompt_budgets_and_expressive_protocol():
     assert "Чистый подкол — без тулов" not in sfw
     assert "чёрную шутку" in SLAVIK_DEEP_PROMPT
     assert "6 человеческих регистров" in DEFAULT_STYLE_COACH_PROMPT
-    assert "чёрную шутку" in DEFAULT_CONTEXT_AI_CONDITION
+    assert "острой/чёрной шуткой" in DEFAULT_CONTEXT_AI_CONDITION
 
     sc_ctx = build_style_coach_context(
         recalled_memory="• Макс обещал поднять сервер до пятницы",
@@ -269,10 +269,10 @@ def test_style_coach_context_prompt_budgets_and_expressive_protocol():
     )
     assert "ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА" in sc_ctx
     assert "ВСПЛЫЛО В ГОЛОВЕ" in sc_ctx
-    assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF" in sc_ctx and "id=777" in sc_ctx
+    assert "СТИКЕРЫ ПОД РУКОЙ" in sc_ctx and "id=777" in sc_ctx
     assert "Доступные спонтанные ходы" in sc_ctx
     tail = format_style_coach_tail_block("Кинь стикер или чёрную шутку", intensity="sharp")
-    assert "дерзкий градус" in tail and "формулируй САМ" in tail
+    assert "байку/анекдот" in tail
 
     # Expressive tools pass Decision-1 protocol immediately; bare ungrounded fact guess still nudges
     chk = SlavikUserbot._context_ai_check_missing

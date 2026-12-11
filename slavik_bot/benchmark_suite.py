@@ -670,7 +670,6 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         from .personality_engine import (
             MemeLifecycleTracker,
             OpenLoopCallbackTracker,
-            SessionMoodTracker,
             build_voice_parity_block,
         )
         from .search_notebook import phonetic_match_score
@@ -681,10 +680,6 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
             and not hasattr(_pe_mod, "analyze_room_atmosphere")
             and not hasattr(_pe_mod, "detect_conversational_postures")
         )
-        mt_t = SessionMoodTracker()
-        mt_t.update(-1001, reaction_cat="toxic", now=1000.0)
-        mt_t.update(-1001, reaction_cat="toxic", now=1010.0)
-        cue_mood = mt_t.format_cue(-1001, now=1020.0)
         mm_t = MemeLifecycleTracker()
         mm_t.record_use(-1001, "vault:1", now=1000.0)
         mm_t.record_use(-1001, "vault:1", now=1010.0)
@@ -697,7 +692,7 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         ph_rod = phonetic_match_score("Годлоу", "godlaw", "godlaw")
         ok21 = (
             no_semantic_regex
-            and bool(cue_mood)
+            and not hasattr(_pe_mod, "SessionMoodTracker")
             and ranked_m[0]["id"] == 2 and bool(m_cue)
             and bool(lp1) and lp2 == ""
             and "Камертон голоса" in vp_fb
@@ -706,7 +701,7 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         )
         cases.append(_case_result(
             "v1240_personality_dynamics_and_anti_sycophancy", "style_personality",
-            "Личность v12.4.1 (без смысловых regex по Ст.2): инерция реакций, затухание мемов, open-loops, камертон, Годлоу",
+            "Личность v12.4.1 (без смысловых regex по Ст.2): затухание мемов, open-loops, камертон, Годлоу",
             passed=ok21, score=100.0 if ok21 else 0.0, t0=t0,
             detail=f"no_sem_regex={no_semantic_regex}, meme_top={ranked_m[0]['id']}, godlaw={ph_rod:.2f}",
         ))

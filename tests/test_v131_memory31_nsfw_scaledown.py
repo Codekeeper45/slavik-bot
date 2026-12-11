@@ -2,7 +2,7 @@
 - Memory 3.1 Synaptic Plasticity (edge decay + Hebbian strengthening + culture meme cooling + relationship habituation)
 - GIL-free incremental LocalStaticDenseIndex (upsert_item / remove_item)
 - EOS BPE garbage tail sanitization (slotxo, рҭ, CJK) without breaking real tech terms
-- StyleCoach v13.1 (NSFW Option A addon, 4-char паёк/пайк motif detector over 20 replies, fast-skip, media_turns_ago, per-chat overrides)
+- StyleCoach: 4-char паёк/пайк motif detector, 18+ tag, per-chat overrides
 - ScaleDown Classify-1 routing (primary in allow_nsfw=1 chats, HTTP 400 censorship & 429 fallback in SFW chats)
 - VectorMemory micro-batching (FTS5 immediate + batched embed_texts)
 - Art Visual QA critical vs minor severity split
@@ -33,7 +33,6 @@ from slavik_bot.memory_engine.relationships import rank_relationship_episodes
 from slavik_bot.persona import build_dynamic_context_block
 from slavik_bot.pricing import estimate_usage_cost
 from slavik_bot.style_coach import (
-    NSFW_EDITOR_ADDON,
     build_style_coach_context,
     detect_overused_bot_motifs,
     generate_style_coach_hint,
@@ -202,7 +201,7 @@ def test_eos_garbage_sanitizer_strips_leaks_preserves_valid_terms():
     assert clean("Ты сам написал slotxo", trigger_text="что такое slotxo").endswith("slotxo")
 
 
-def test_style_coach_motif_4char_paek_and_fast_skip_and_media_pacing():
+def test_style_coach_motif_4char_paek_and_neutral_sticker_fact():
     # 4-char fleeting-vowel Russian stem (паёк / пайка / пайком / пайках) MUST be caught now!
     replies = [
         "Паёк принят, ухожу на отдых",
@@ -213,54 +212,42 @@ def test_style_coach_motif_4char_paek_and_fast_skip_and_media_pacing():
     motifs = detect_overused_bot_motifs(replies)
     assert any(cnt >= 3 and ("паек" in w or "пайк" in w) for w, cnt in motifs), f"Missed паёк in {motifs}"
 
-    # Fast-skip structural checks
-    assert should_skip_style_coach_trivial("Да") is True
-    assert should_skip_style_coach_trivial("ок.") is True
-    assert should_skip_style_coach_trivial("👍") is True
-    assert should_skip_style_coach_trivial("Да", has_media=True) is False
-    assert should_skip_style_coach_trivial("Да?") is False
+    # The coach is skipped only for liveness pings; a short «Да» from a person is a real line
+    assert should_skip_style_coach_trivial("Славик, ты тут?") is True
+    assert should_skip_style_coach_trivial("Да") is False
     assert should_skip_style_coach_trivial("Давай ещё два варианта") is False
 
-    # media_turns_ago is actively reflected in both StyleCoach and persona dynamic context
+    # Stickers come with a FACT about what was sent lately, never with «теперь лучше текст» / «давно не кидал»
     st_sample = [{"doc_id": 42, "alt_emoji": "😏", "description": "кот с прищуром", "pack_short": "cats"}]
-    ctx_recent = build_style_coach_context(matched_stickers=st_sample, media_turns_ago=1)
-    assert "уже был недавно" in ctx_recent
-    ctx_stale = build_style_coach_context(matched_stickers=st_sample, media_turns_ago=9)
-    assert "давно не было стикера" in ctx_stale
-
-    dyn_stale = build_dynamic_context_block(
+    fact = "Недавно здесь уже кидал: стикер «кот с прищуром» (2 твоих реплик назад)"
+    ctx_recent = build_style_coach_context(matched_stickers=st_sample, recent_media_note=fact)
+    assert fact in ctx_recent and "лучше текст" not in ctx_recent
+    dyn = build_dynamic_context_block(
         chat={"chat_id": -1, "title": "T", "allow_stickers": 1},
         owner_id=1, owner_username="owner", sender_id=2, sender_name="Max", sender_username="max",
-        summary_row={}, matched_lore=[], matched_stickers=st_sample, media_turns_ago=10,
+        summary_row={}, matched_lore=[], matched_stickers=st_sample, recent_media_note=fact,
     )
-    assert "давно не кидал стикер/GIF" in dyn_stale
+    assert fact in dyn
+    assert "давно не кидал" not in dyn and "сейчас обычно лучше текст" not in dyn
 
 
 @pytest.mark.asyncio
-async def test_style_coach_nsfw_addon_toggle():
-    seen_sys: list[str] = []
+async def test_style_coach_gets_chat_rating_as_a_fact():
+    seen: list[str] = []
 
     class _FakeLLM:
         async def chat_complete(self, messages, **kwargs):
-            seen_sys.append(str(messages[0]["content"]))
-            return {"content": "Острый 18+ угол без штампов", "model": kwargs.get("model", "glm")}
+            seen.append(str(messages[1]["content"]))
+            return {"content": "Острый угол без штампов", "model": kwargs.get("model", "glm")}
 
-    r_nsfw = await generate_style_coach_hint(
-        _FakeLLM(),
-        chat_id=-1001000001516, chat_title="ChatA", sender_name="Макс", trigger_text="Он твой отец",
-        recent_msgs=[], allow_nsfw=True, intensity="spicy", mode="editor",
-    )
-    assert r_nsfw["ok"] is True
-    assert "РЕЖИМ 18+ ЧАТА" in seen_sys[-1]
-    assert NSFW_EDITOR_ADDON.strip()[:30] in seen_sys[-1]
-
-    r_sfw = await generate_style_coach_hint(
-        _FakeLLM(),
-        chat_id=-1001000001504, chat_title="Toster", sender_name="Nds", trigger_text="Привет",
-        recent_msgs=[], allow_nsfw=False, intensity="sharp", mode="editor",
-    )
-    assert r_sfw["ok"] is True
-    assert "РЕЖИМ 18+ ЧАТА" not in seen_sys[-1]
+    for nsfw, label in ((True, "18+ / свободный чат"), (False, "обычный чат")):
+        res = await generate_style_coach_hint(
+            _FakeLLM(),
+            chat_id=-1001000001516, chat_title="ChatA", sender_name="Макс", trigger_text="Он твой отец",
+            recent_msgs=[], allow_nsfw=nsfw, intensity="spicy",
+        )
+        assert res["ok"] is True
+        assert label in seen[-1]
 
 
 @pytest.mark.asyncio

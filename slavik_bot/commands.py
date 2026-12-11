@@ -1657,7 +1657,7 @@ class CommandHandler:
                 f_cur_lbl = (
                     " + ".join(SLAVIK_FACETS[f]["label"] for f in cur_facets)
                     if cur_facets
-                    else "Авто (ИИ сам комбинирует 1–3 грани по ситуации)"
+                    else "Авто (Славик сам выбирает тон)"
                 )
                 lines = [
                     f"<b>Режимы Славика (персона: <code>{esc_html(cur_pid)}</code> | грани: {esc_html(f_cur_lbl)}):</b>"
@@ -1684,7 +1684,7 @@ class CommandHandler:
             low_first = args[0].lower()
             if low_first in ("авто", "auto", "сброс", "reset", "none", "нет"):
                 await self.db.update_chat(chat_id, persona_facets="")
-                await reply_html("Грани чата сброшены в <b>Авто</b> — Славик сам комбинирует 1–3 грани по ситуации и отношениям.", auto_delete_sec=0.0)
+                await reply_html("Грани чата сброшены в <b>Авто</b>, Славик сам выбирает тон.", auto_delete_sec=0.0)
                 return True
             # Detect multi-facet combo (`+`, `,`, multiple args, or explicit `/слграни`)
             parsed_facets = normalize_facet_list(raw_joined)

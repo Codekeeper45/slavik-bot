@@ -91,7 +91,6 @@ from .style_coach import (
     DEFAULT_STYLE_COACH_MODE,
     DEFAULT_STYLE_COACH_MODEL,
     build_style_coach_context,
-    detect_overused_bot_motifs,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
@@ -220,12 +219,9 @@ class SlavikUserbot:
         self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
-        from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker, SessionMoodTracker
-        from .personality_facets import FacetStateTracker
-        self.mood_tracker = SessionMoodTracker()
+        from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker
         self.meme_tracker = MemeLifecycleTracker()
         self.loop_tracker = OpenLoopCallbackTracker()
-        self.facet_tracker = FacetStateTracker()
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
@@ -2978,8 +2974,6 @@ class SlavikUserbot:
             try:
                 if hasattr(self, "living") and hasattr(self.living, "classify_reaction"):
                     raw_cat = self.living.classify_reaction(em)[0]
-                if raw_cat != "neutral" and hasattr(self, "mood_tracker"):
-                    self.mood_tracker.update(chat_id, reaction_cat=raw_cat)
             except Exception:
                 raw_cat = "neutral"
             sent_lbl = "negative" if raw_cat == "toxic" else raw_cat
@@ -3453,9 +3447,9 @@ class SlavikUserbot:
             )
         if sender_id > 0 and not is_scoped_game_dm:
             msg_cnt, p_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
-            if msg_cnt == 1 or msg_cnt >= 40:
+            if msg_cnt == 1 or msg_cnt >= 15:
                 self._spawn_bg(self.memory.maybe_update_user_facts(chat_id, sender_id, sender_name, sender_username))
-            if p_cnt == 1 or p_cnt >= 35:
+            if p_cnt == 1 or p_cnt >= 14:
                 self._spawn_bg(
                     self.memory.maybe_update_person_portrait(
                         chat_id, sender_id, sender_name, sender_username, owner_id=self.settings.owner_id
@@ -4031,7 +4025,7 @@ class SlavikUserbot:
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
         sticker_packs_summary = ""
-        media_turns_ago: Optional[int] = None
+        recent_media_note = ""
         if chat.get("allow_stickers", 1):
             from .sticker_gif_engine import (
                 format_all_sticker_packs_summary,
@@ -4041,86 +4035,70 @@ class SlavikUserbot:
 
             if stickers:
                 sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=480)
-            st_q = recall_query[:220]
+            # Search by MEANING of what Slavik is answering: the words, or what is pictured when a person sent only a sticker/photo.
+            _trig_row_st = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+            st_q = " ".join(filter(None, [
+                (trigger_text or "").strip(),
+                str((_trig_row_st or {}).get("media_desc") or "").strip()[:160],
+                quote_text,
+                str((tgt_for_recall or {}).get("text") or (tgt_for_recall or {}).get("media_desc") or "").strip()[:160],
+            ])).strip()[:240] or recall_query[:220]
+            fav_st_ids: set[int] = set()
             try:
-                # Pre-turn passive showcase runs instant local lexical+FTS5 on ro_conn (0 HTTP RTT!);
-                # actual `send_sticker(query=...)` / `[sticker: query]` calls run full semantic embeddings.
                 from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
-                fav_st_ids = (
-                    await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
-                    if (stickers and self.memory_engine is not None)
-                    else set()
-                )
-                (matched_stickers, _st_sc), (matched_gifs, _gf_sc) = await asyncio.gather(
+                if stickers and self.memory_engine is not None:
+                    fav_st_ids = await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
+            except Exception:
+                fav_st_ids = set()
+
+            async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                (st_hits, _), (gf_hits, _) = await asyncio.gather(
                     search_stickers_hybrid(
-                        self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=6,
-                        favorite_doc_ids=fav_st_ids, use_vector=False,
+                        self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
+                        favorite_doc_ids=fav_st_ids, use_vector=use_vector,
                     )
                     if stickers else asyncio.sleep(0, result=([], 0.0)),
-                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=False)
+                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=use_vector)
                     if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
                 )
+                return st_hits, gf_hits
+
+            try:
+                try:
+                    matched_stickers, matched_gifs = await asyncio.wait_for(_find_media(True), timeout=1.5)
+                except asyncio.TimeoutError:
+                    matched_stickers, matched_gifs = await _find_media(False)
             except Exception:
                 matched_stickers, matched_gifs = [], []
-            if stickers:
-                # v13.5: Always blend topic-matched stickers with Slavik's expressive favorite/high-use palette
-                # (with Vision descriptions) so StyleCoach & GPT always see real usable reaction IDs even on
-                # sticker-to-sticker turns where trigger_text is empty!
+            if stickers and len(matched_stickers) < 5:
+                # Few meaning hits: show described stickers he has used least, one per pack, so the choice stays varied.
                 seen_ms = {int(x["doc_id"]) for x in matched_stickers}
-                fav_palette = [
-                    st_r for st_r in sorted(
-                        stickers,
-                        key=lambda x: (
-                            0 if (str(x.get("pack_short") or "") == "account_fav" or int(x.get("doc_id") or 0) in fav_st_ids) else 1,
-                            0 if int(x.get("vision_done") or 0) else 1,
-                            -int(x.get("use_count") or 0),
-                            int(x.get("doc_id") or 0),
-                        ),
-                    )
-                    if str(st_r.get("description") or "").strip() and int(st_r["doc_id"]) not in seen_ms
-                ]
-                # Keep up to 3 topic hits + guarantee up to 4 diverse expressive favorites (distinct emojis)
-                blended_st = list(matched_stickers[:3])
-                seen_blended = {int(x["doc_id"]) for x in blended_st}
-                seen_emojis = {str(x.get("alt_emoji") or "").strip() for x in blended_st if str(x.get("alt_emoji") or "").strip()}
-                for st_f in fav_palette:
-                    if len(blended_st) >= 7:
-                        break
-                    em_f = str(st_f.get("alt_emoji") or "").strip()
-                    if em_f and em_f in seen_emojis and len(blended_st) >= 4:
-                        continue
-                    blended_st.append(st_f)
-                    seen_blended.add(int(st_f["doc_id"]))
-                    if em_f:
-                        seen_emojis.add(em_f)
-                for st_extra in matched_stickers[3:]:
-                    if len(blended_st) >= 8:
-                        break
-                    if int(st_extra["doc_id"]) not in seen_blended:
-                        blended_st.append(st_extra)
-                        seen_blended.add(int(st_extra["doc_id"]))
-                if len(blended_st) < 6:
-                    by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                    for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, -int(x.get("use_count") or 0))):
-                        if int(st_r["doc_id"]) not in seen_blended:
-                            by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
-                    for bucket_r in by_pk_r.values():
-                        if bucket_r and len(blended_st) < 6:
-                            blended_st.append(bucket_r[0])
-                            seen_blended.add(int(bucket_r[0]["doc_id"]))
-                matched_stickers = blended_st[:8]
-            # Count how many recent bot turns ago Slavik sent a sticker or GIF in this chat (anti-spam pacing!)
-            bot_steps = 0
+                by_pk_r: dict[str, list[dict[str, Any]]] = {}
+                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
+                    if int(st_r["doc_id"]) not in seen_ms:
+                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
+                for bucket_r in by_pk_r.values():
+                    if bucket_r and len(matched_stickers) < 6:
+                        matched_stickers.append(bucket_r[0])
+            # A fact, not a rule: which stickers/GIFs he has already sent here lately.
+            _sent_media_facts: list[str] = []
+            _bot_steps = 0
             for _rm_m in reversed(recent or ()):
                 if not _rm_m.get("is_bot"):
                     continue
                 _mt_low = str(_rm_m.get("media_type") or "").strip().lower()
                 if _mt_low in ("sticker", "стикер", "gif", "гифка"):
-                    media_turns_ago = bot_steps
-                    break
-                bot_steps += 1
-            if media_turns_ago is None:
-                media_turns_ago = max(bot_steps, 5)
+                    _md_low = re.sub(r"\s+", " ", str(_rm_m.get("media_desc") or "")).strip()[:56]
+                    _sent_media_facts.append(
+                        ("стикер" if _mt_low in ("sticker", "стикер") else "GIF")
+                        + (f" «{_md_low}»" if _md_low else "")
+                        + (f" ({_bot_steps} твоих реплик назад)" if _bot_steps else " (последним сообщением)")
+                    )
+                    if len(_sent_media_facts) >= 3:
+                        break
+                _bot_steps += 1
+            if _sent_media_facts:
+                recent_media_note = "Недавно здесь уже кидал: " + "; ".join(_sent_media_facts)
         self_prof = getattr(self, "_self_profile_cache", None)
         if not isinstance(self_prof, dict):
             try:
@@ -4232,7 +4210,6 @@ class SlavikUserbot:
         _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
         _search_nb_blk = ""
         _self_evo_blk = ""
-        _fresh_nudge = ""
         _pers_guidance = None
         _pers_dyn_blk = ""
         _planned_model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
@@ -4271,23 +4248,6 @@ class SlavikUserbot:
                 _bot_reps_f = (_older_br + _bot_reps_f)[-20:]
             except Exception:
                 pass
-        _participant_names = [
-            str(m.get("sender_name") or "").strip()
-            for m in (recent or ())
-            if not m.get("is_bot") and str(m.get("sender_name") or "").strip()
-        ]
-        if sender_name:
-            _participant_names.append(str(sender_name))
-        if eff_is_owner or any(int(m.get("sender_id") or 0) == int(self.settings.owner_id or 0) for m in (recent or ())):
-            _participant_names.append("Owner")
-        # v13.5: Removed duplicate regex speech-cliche & motif ban nudge from GPT dyn_ctx (Constitution Art. 2);
-        # objective motif counts with human-uptake context are handed once cleanly to StyleCoach.
-        _fresh_nudge = ""
-        _recent_human_texts = [
-            str(m.get("text") or "").strip()
-            for m in (recent or ())[-16:]
-            if not m.get("is_bot") and str(m.get("text") or "").strip()
-        ]
         if _is_slavik_persona:
             try:
                 from .personality_engine import compose_personality_guidance
@@ -4306,7 +4266,6 @@ class SlavikUserbot:
                     recent_bot_replies=_bot_reps_f,
                     meme_hits=meme_hits,
                     ripe_open_loops=_ripe_loops,
-                    mood_tracker=getattr(self, "mood_tracker", None),
                     meme_tracker=getattr(self, "meme_tracker", None),
                     loop_tracker=getattr(self, "loop_tracker", None),
                 )
@@ -4343,7 +4302,7 @@ class SlavikUserbot:
             matched_stickers=matched_stickers,
             matched_gifs=matched_gifs,
             sticker_packs_summary=sticker_packs_summary,
-            media_turns_ago=media_turns_ago,
+            recent_media_note=recent_media_note,
             enrichment_bundle=enrichment_bundle,
             reply_to_msg_id=reply_to_id,
             active_game_dm_brief=(
@@ -4353,7 +4312,6 @@ class SlavikUserbot:
             ),
             search_notebook_block=_search_nb_blk,
             self_evolution_block=_self_evo_blk,
-            freshness_nudge=_fresh_nudge,
             personality_guidance_block=_pers_dyn_blk,
         )
 
@@ -4540,13 +4498,8 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
-            from .personality_facets import normalize_facet_list, resolve_active_facets
-            _pinned_facets = normalize_facet_list(chat.get("persona_facets") or "")
-            _facet_tracker = getattr(self, "facet_tracker", None)
-            _prev_facets = _facet_tracker.get(chat_id, sender_id) if (_is_slavik_persona and _facet_tracker is not None) else []
-            _active_facets: list[str] = []
-            _sc_explicit_base = False
-            _sc_momentum_updated = False
+            from .personality_facets import normalize_facet_list
+            _pinned_facets = normalize_facet_list(chat.get("persona_facets") or "") if _is_slavik_persona else []
             _sc_mode = str(await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE) or DEFAULT_STYLE_COACH_MODE).strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
             _tgt_has_media = bool(tgt_for_recall and (tgt_for_recall.get("media_type") or tgt_for_recall.get("media_desc")))
@@ -4588,12 +4541,6 @@ class SlavikUserbot:
                     if sandbox_allowed:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
-                    _recent_own_replies: list[str] = list(_bot_reps_f[-20:])
-                    if len(_recent_own_replies) < 20:
-                        for _bt in (recent_bot_turns or ())[:12]:
-                            _bt_t = str(_bt.get("text") or "").strip()
-                            if _bt_t and _bt_t not in _recent_own_replies:
-                                _recent_own_replies.insert(0, _bt_t)
                     _sc_domain_brief = ""
                     if s1_res is not None and (s1_res.stable_world_block or "").strip():
                         _sw_parts = (s1_res.stable_world_block or "").split("\n\n")
@@ -4610,8 +4557,7 @@ class SlavikUserbot:
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
-                        recent_bot_replies=_recent_own_replies[-20:],
-                        recent_human_texts=_recent_human_texts,
+                        recent_bot_replies=_bot_reps_f[-8:],
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4622,14 +4568,11 @@ class SlavikUserbot:
                         associations_text=(assoc_res.block_text if assoc_res else ""),
                         matched_stickers=matched_stickers,
                         matched_gifs=matched_gifs,
-                        media_turns_ago=media_turns_ago,
+                        recent_media_note=recent_media_note,
                         capabilities_hint=", ".join(_cap_bits),
-                        personality_hint=(_pers_guidance.render_style_coach_snippet() if _pers_guidance else ""),
-                        participant_names=_participant_names,
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
-                        max_chars=(2000 if _sc_mode == "editor" else 2600),
                     )
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
@@ -4648,54 +4591,20 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         reply_preview=reply_block[:400] if reply_block else "",
                         extra_context=_sc_extra_ctx,
-                        timeout=(6.5 if _sc_mode == "editor" else 12.0),
-                        mode=_sc_mode,
-                        pinned_facets=_pinned_facets,
-                        prev_facets=(),
+                        timeout=12.0,
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
-                        _ai_facets = list(style_coach_res.get("facets") or ()) if _is_slavik_persona else []
-                        # v13.5: Since `ГРАНИ:` is now optional (`base` by default), an ok coach response with
-                        # no facet tag means natural `base` rather than sticking on old momentum!
-                        _ai_exp_base = bool(
-                            style_coach_res.get("explicit_base")
-                            or (style_coach_res.get("ok") and not _ai_facets)
-                        )
-                        if _ai_exp_base:
-                            _sc_explicit_base = True
-                        if _is_slavik_persona:
-                            _active_facets = resolve_active_facets(
-                                pinned_facets=_pinned_facets,
-                                ai_facets=_ai_facets,
-                                ai_explicit_base=_ai_exp_base,
-                                momentum_facets=_prev_facets,
-                            )
-                            if _facet_tracker is not None:
-                                if _ai_exp_base and not _pinned_facets:
-                                    _facet_tracker.record(chat_id, sender_id, (), explicit_clear=True)
-                                    _sc_momentum_updated = True
-                                elif _ai_facets:
-                                    _facet_tracker.record(chat_id, sender_id, _active_facets)
-                                    _sc_momentum_updated = True
-                                elif _prev_facets:
-                                    _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
-                                    _sc_momentum_updated = True
-                        if style_coach_res.get("ok") and (style_coach_res.get("hint") or _active_facets):
-                            _sc_hint_txt = str(style_coach_res.get("hint") or "")
+                        if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                            _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                             style_coach_block = format_style_coach_tail_block(
                                 _sc_hint_txt,
                                 intensity=_sc_eff_int,
-                                active_facets=_active_facets,
-                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                                 pinned_facets=_pinned_facets,
+                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                             )
-                            style_coach_echo = (
-                                format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
-                                if _sc_hint_txt
-                                else ""
-                            )
+                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
@@ -4708,7 +4617,7 @@ class SlavikUserbot:
                             data={
                                 "model": style_coach_res.get("model") or "",
                                 "intensity": style_coach_res.get("intensity") or "",
-                                "facets": _active_facets,
+                                "facets": _pinned_facets,
                                 "error": style_coach_res.get("error") or "",
                                 "context_chars": len(_sc_extra_ctx),
                                 "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
@@ -4729,20 +4638,10 @@ class SlavikUserbot:
                         echo_info=False,
                         data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
                     )
-            if _is_slavik_persona and not style_coach_block and not _sc_explicit_base and (_pinned_facets or _prev_facets):
-                _active_facets = resolve_active_facets(
-                    pinned_facets=_pinned_facets,
-                    momentum_facets=_prev_facets,
+            if _pinned_facets and not style_coach_block:
+                style_coach_block = format_style_coach_tail_block(
+                    "", pinned_facets=_pinned_facets, allow_nsfw=bool(chat.get("allow_nsfw", 0))
                 )
-                if _facet_tracker is not None and not _pinned_facets and _prev_facets and not _sc_momentum_updated:
-                    _facet_tracker.record(chat_id, sender_id, (), consume_only=True)
-                if _active_facets:
-                    style_coach_block = format_style_coach_tail_block(
-                        "",
-                        active_facets=_active_facets,
-                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                        pinned_facets=_pinned_facets,
-                    )
         except asyncio.CancelledError:
             raise
         except Exception as m3_e:
@@ -5014,6 +4913,10 @@ class SlavikUserbot:
                     ),
                 )
                 used_model = res.get("model") or model
+                if llm_rounds == 0:
+                    self._spawn_bg(
+                        self.diag.note_chat_model(wanted=model, used=used_model, alert_fn=self._send_owner_alert)
+                    )
                 # Pin working model after a fallback so subsequent steps in this turn reuse it & its prompt cache!
                 if used_model and used_model != model:
                     model = used_model

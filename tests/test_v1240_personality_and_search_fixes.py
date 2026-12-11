@@ -2,7 +2,7 @@
 - Search 2.0 & Telethon technical fixes (Telethon TL/disconnect recovery, phonetic 'Годлоу'->'godlaw',
   empty-query author-timeline hint, local SQLite media_filter fallback, CJK EOS tail strip)
 - Unified autobiography & objective personality state (self_note->self_evolution migration, dream NameError fix,
-  pet_peeve/curiosity categories, SessionMoodTracker from reactions, MemeLifecycleTracker 48h decay,
+  pet_peeve/curiosity categories, MemeLifecycleTracker 48h decay,
   OpenLoopCallbackTracker 24h cooldown, RelationshipStage posture depth, Cross-domain curiosity associations,
   Voice Parity tuner, zero semantic regex classifiers guard, and Slavik Exam Case 21).
 """
@@ -36,7 +36,6 @@ from slavik_bot.persona import DEFAULT_PERSONAS, build_dynamic_context_block, bu
 from slavik_bot.personality_engine import (
     MemeLifecycleTracker,
     OpenLoopCallbackTracker,
-    SessionMoodTracker,
     build_voice_parity_block,
     compose_personality_guidance,
     is_fallback_voice_model,
@@ -47,7 +46,6 @@ from slavik_bot.search_notebook import (
     phonetic_match_score,
     record_search_finding,
 )
-from slavik_bot.style_coach import build_style_coach_context
 from slavik_bot.tg_client import SlavikUserbot
 from slavik_bot.tool_domains.chat_history_dispatch import dispatch_chat_history_tool
 
@@ -260,10 +258,8 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
     finally:
         await db.close()
 
-    # Objective reaction mood momentum + meme decay + open-loop cooldown + voice parity (ZERO semantic regex!)
-    mood = SessionMoodTracker()
-    mood.update(-100777, reaction_cat="funny", now=99900.0)
-    mood.update(-100777, reaction_cat="funny", now=99950.0)
+    # Meme decay + open-loop cooldown + voice parity; the mood of the day is written by AI, not by emoji counters
+    assert not hasattr(pe_mod, "SessionMoodTracker")
     memes = MemeLifecycleTracker()
     loops = OpenLoopCallbackTracker()
     memes.record_use(-100777, "vault:10", now=5000.0)
@@ -275,7 +271,6 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
         golden_replies=[{"text": "Точно, Саня. Память решила подставить Павла"}],
         meme_hits=[{"id": 10, "title": "Заезженный мем"}, {"id": 11, "title": "Новый мем"}],
         ripe_open_loops=[{"id": 5, "subject_user_id": 77, "salience": 7, "statement": "сдать курсач", "authored_at": 100.0}],
-        mood_tracker=mood,
         meme_tracker=memes,
         loop_tracker=loops,
         now=100000.0,
@@ -285,13 +280,8 @@ async def test_relationship_posture_depth_and_personality_guidance(tmp_path: Pat
     assert "Камертон голоса" in dyn_blk
     assert "Незакрытая личная ветка" in dyn_blk
     assert "Недавно уже использованные мемы сейфа" in dyn_blk
-    assert "хорошо зашли на смех" in dyn_blk
     assert is_fallback_voice_model("gpt-6-luna") is True
     assert is_fallback_voice_model("gpt-6.1-terra") is False
-
-    # StyleCoach context includes personality_hint cleanly
-    sc_ctx = build_style_coach_context(personality_hint=guid.render_style_coach_snippet())
-    assert "ЖИВАЯ КАЛИБРОВКА МОМЕНТА" in sc_ctx
 
     # Prompt & Schema invariants strictly preserved
     sp = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -100777, "title": "T", "allow_stickers": 1}, [])

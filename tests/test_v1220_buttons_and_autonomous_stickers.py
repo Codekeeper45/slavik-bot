@@ -348,7 +348,6 @@ def test_persona_budgets_tool_count_54_and_sandbox_exports():
         owner_id=1, owner_username="owner", sender_id=2, sender_name="Макс", sender_username="max",
         summary_row={}, matched_lore=[],
         matched_stickers=[{"doc_id": 123456, "alt_emoji": "😂", "pack_short": "p1", "description": "Кот смеётся"}],
-        media_turns_ago=6,
     )
     assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF АККАУНТА" in dyn
     # v13: no artificial sticker-push quota nudges!

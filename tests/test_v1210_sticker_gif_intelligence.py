@@ -320,9 +320,8 @@ def test_dynamic_context_and_style_coach_include_packs_gifs_and_pacing():
     sc_due = build_style_coach_context(
         matched_stickers=[{"doc_id": 11, "alt_emoji": "🤨", "description": "кот щурится", "ocr_text": "ЧЕ"}],
         matched_gifs=[{"doc_id": 22, "description": "попкорн драма"}],
-        media_turns_ago=5,
     )
-    assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF" in sc_due
+    assert "СТИКЕРЫ ПОД РУКОЙ" in sc_due
     assert "GIF id=22" in sc_due
     # v13: no artificial media-push quota nudge!
     assert "давно не было стикера/гифки" not in sc_due
