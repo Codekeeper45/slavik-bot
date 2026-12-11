@@ -362,7 +362,7 @@ def test_v96_batching_anomaly_and_tools_decomposition():
 # 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
 def test_v96_omni_gauntlet_catalog_integrity():
     meta = catalog_summary()
-    assert meta["total_cases"] == 252   # +12 toster_archive exam (v11.3), +5 mashup exam (v11.8.2), +2 find (v11.8.11)
+    assert meta["total_cases"] == 258   # every catalogued case; update together with the catalog
     assert meta["suite_counts"]["gauntlet"] == 16
     g_cases = load_benchmark_cases(suite="gauntlet")
     assert len(g_cases) == 16
@@ -626,7 +626,6 @@ async def test_v966_style_coach_date_crisis_and_chat_sql_span(tmp_path):
         trigger_text="У нас ПВО работает, окно трясёт",
         recent_msgs=[{"msg_id": 22100, "ts": 1796357249.0, "sender_name": "Алексей", "text": "Дроны летят", "media_type": "photo", "media_desc": "ночное небо"}],
         extra_context=rich_ctx,
-        mode="full",
     )
     assert out["ok"] is True
     assert captured["max_tokens"] == 700
