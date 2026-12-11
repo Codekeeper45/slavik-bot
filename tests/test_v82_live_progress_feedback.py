@@ -57,6 +57,7 @@ def _make_light_bot(db: Database, *, llm: object, sender: object, client: object
     bot.diag = SimpleNamespace(
         record_ok=lambda: None,
         record_llm_error=AsyncMock(),
+        note_chat_model=AsyncMock(return_value=""),
         record_turn_trace=AsyncMock(),
     )
     bot.skills_forge = SimpleNamespace(
