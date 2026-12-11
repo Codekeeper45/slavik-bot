@@ -30,6 +30,8 @@ class DiagnosticsMonitor:
         self._alert_locks: dict[str, asyncio.Lock] = {}
         self._consecutive_llm_errs = 0
         self._last_ok_ts = time.time()
+        self._substitute_streak: dict[str, int] = {}
+        self._substitute_lock = asyncio.Lock()
 
     def record_ok(self) -> None:
         self._consecutive_llm_errs = 0
@@ -41,6 +43,33 @@ class DiagnosticsMonitor:
         self._consecutive_llm_errs += 1
         if self._consecutive_llm_errs >= 3 and callable(alert_fn):
             await self._maybe_alert("llm_down", f"Провайдер LLM упал {self._consecutive_llm_errs} раза подряд: {detail[:180]}", alert_fn)
+
+    async def note_chat_model(self, *, wanted: str, used: str, alert_fn=None) -> str:
+        """Tell the owner when another model writes Slavik's replies instead of `wanted`, and again when it is back.
+
+        One alert per outage: a single failed request (one reply by a substitute) stays quiet, the second substituted
+        reply in a row raises the alert. The state lives in settings, so a restart neither repeats nor loses it.
+        Returns "substituted" / "restored" when an alert was sent, else "".
+        """
+        w, u = (wanted or "").strip(), (used or "").strip()
+        if not w or not u or not callable(alert_fn):
+            return ""
+        key = f"model_substitute:{w}"
+        async with self._substitute_lock:
+            known = str(await self.db.get_setting(key, "") or "").strip()
+            if u == w:
+                self._substitute_streak.pop(w, None)
+                if not known:
+                    return ""
+                await self.db.set_setting(key, "")
+                await alert_fn(f"✅ {w} снова отвечает за Славика (вместо неё писала {known}).")
+                return "restored"
+            self._substitute_streak[w] = self._substitute_streak.get(w, 0) + 1
+            if known or self._substitute_streak[w] < 2:
+                return ""
+            await self.db.set_setting(key, u)
+            await alert_fn(f"⚠️ {w} сейчас недоступна, за Славика пишет {u}. Сообщу, когда вернётся.")
+            return "substituted"
 
     async def record_sandbox_error(self, detail: str, alert_fn=None) -> None:
         now = time.time()
