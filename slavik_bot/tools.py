@@ -55,10 +55,8 @@ class ToolContext:
     dice_rolls_in_turn: int = 0
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
-    art_research_nudged: bool = False
     art_jobs_spawned_in_turn: int = 0
     turn_album: Any = None  # album_batch.TurnAlbum: all pictures of this turn go out as one album
-    used_research_in_turn: bool = False
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)
     sent_files_log_in_turn: list[str] = field(default_factory=list)
@@ -98,6 +96,7 @@ class ToolContext:
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
     repl_code_history: list[str] = field(default_factory=list)
+    repl_notes: list[str] = field(default_factory=list)  # facts for Slavik from sandbox calls that return a bare value
 
     @property
     def is_owner(self) -> bool:
@@ -1701,48 +1700,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         )
 
     # ---------- Main Direct Tool Dispatcher ----------
-    _ART_STYLE_CAPS = frozenset({
-        "Vibrant", "Full", "Color", "Anime", "Cartoon", "Digital", "Illustration", "Portrait",
-        "Sticker", "Dark", "Light", "Cute", "Funny", "Scene", "Style", "Background", "Comic",
-        "Manga", "Noir", "Cyberpunk", "Retro", "Pixel", "Realistic", "High", "Quality", "Detailed",
-        "Russian", "English", "Telegram", "Chibi", "Meme", "Grid", "Panel", "Page",
-        "Стиль", "Фон", "Сцена", "Портрет", "Арт", "Мем", "Комикс", "Манга", "Стикер", "Кот",
-        "Рыжий", "Милый", "Мультяшный", "Цифровой", "Яркий", "Тёмный", "Светлый", "Славик", "Слава",
-    })
-
-    @classmethod
-    def _needs_art_canon_check(cls, trigger_text: str, prompt: str, as_sticker: bool = False) -> bool:
-        """General entity/canon heuristic: True when generating a sticker, quoted meme/character name,
-        fandom/chat subject, or user-named entity WITHOUT refs or prior search — leaves original/creative scenes untouched."""
-        if as_sticker:
-            return True
-        trig = (trigger_text or "").strip()
-        pr = (prompt or "").strip()
-        src_for_entities = trig if trig else pr
-        # 1. Explicit quoted name/meme in user request (ignore caption requests like 'с табличкой "привет"')
-        src_no_captions = re.sub(
-            r"(?:с\s+(?:надпись\w*|табличк\w*|текст\w*|словами|подпись\w*|фразой))\s+[«\x22\x27][^«»\x22\x27]{1,50}[»\x22\x27]",
-            " ",
-            src_for_entities,
-            flags=re.I,
-        )
-        if re.search(r"[«\x22\x27]([A-Za-zА-Яа-яЁё0-9][^«»\x22\x27]{1,38})[»\x22\x27]", src_no_captions):
-            return True
-        # 2. Explicit character / meme / fandom / chat-reference cues in user request (or prompt when trigger empty)
-        if re.search(
-            r"(?:перс\w*|чатер\w*|участник\w*|манг\w*|комикс\w*|коспле\w*|канон\w*|"
-            r"по\s+чату|рефер\w*|ф[эа]ндом\w*|геро[йяи]|мем(?:а|у|е|ом|н\w*)?\b|"
-            r"из\s+(?:игр\w*|сериал\w*|фильм\w*|мульт\w*|аниме|шоу|чат\w*))",
-            src_for_entities,
-            re.I,
-        ):
-            return True
-        # 3. Mid-sentence proper noun in user trigger (fallback to prompt only when trigger is empty)
-        body = re.sub(r"^[^.!?\n]{0,2}\s*[A-Za-zА-Яа-яЁё]+\b", "", src_for_entities).strip()
-        for tok in re.findall(r"(?<![.!?:\n]\s)\b([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё]{2,})\b", body):
-            if tok not in cls._ART_STYLE_CAPS:
-                return True
-        return False
 
     @staticmethod
     def is_read_only_call(name: str, args: Optional[dict[str, Any]] = None) -> bool:
@@ -1876,19 +1833,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         # Keep legacy ctx fields updated for sequential callers while parallel callers read ToolOutcome
         self.ctx.last_tool_ok = not is_failed
         self.ctx.last_raw_tool_out = raw_out
-        _research_tools = {
-            "chat_topics", "find_chat_references", "pinterest", "pinterest_search", "pinterest_board",
-            "web_image_search", "web_search", "web_extract", "web_crawl", "web_map",
-            "web_inspect_image", "chat_inspect_image", "inspect_video",
-            "chat_search", "chat_read_history", "chat_read_context", "chat_ant_search", "chat_analytics",
-            "get_chat_digest", "hybrid_search", "web_digest_link", "fetch_url",
-            "web_research", "media_vault", "list_saved_media",
-            "recall", "memory_open",
-            "read_skill", "inspect_attachment", "chat_sql", "live_quote",
-            "toster_archive", "chat_info",
-        }
-        if not is_failed and name in _research_tools:
-            self.ctx.used_research_in_turn = True
         if not side_effect_free:
             for k_old in list(self.ctx.tool_cache.keys()):
                 if k_old.startswith("__ro__:"):

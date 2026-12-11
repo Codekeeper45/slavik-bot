@@ -181,11 +181,9 @@ async def test_4_no_semantic_keyword_regex_overrides(tmp_path: Path):
     art_stub = SimpleNamespace(
         get_active_jobs=lambda cid: [],
         spawn_background_art=_spawn,
-        extract_requested_participants=AsyncMock(return_value=[]),
         find_chat_visual_refs=AsyncMock(return_value=[]),
     )
     ctx = _make_ctx(tmp_path, art_mock=art_stub, trigger_text="Нарисуй арт в духе того стикера")
-    ctx.used_research_in_turn = True
     ex = ToolExecutor(ctx)
     await ex.execute("generate_art", {"prompt": "Полный арт со сценой", "as_sticker": False})
     assert captured_art["as_sticker"] is False

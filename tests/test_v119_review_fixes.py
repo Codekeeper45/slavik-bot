@@ -377,8 +377,7 @@ def test_song_mashup_fade_out_reaches_output_and_verify_cleans_tmp(tmp_path, mon
     assert list(tmp_path.glob("tmp_verify_*.ogg")) == []
 
 
-def test_shadow_runner_max_turn_ms_and_art_defect_caption_budget():
-    from slavik_bot.art_pipeline import qa_defect_note
+def test_shadow_runner_max_turn_ms():
     from slavik_bot.shadow_bench.runner import evaluate_shadow_case_checks
 
     case = {"checks": {"max_turn_ms": 10000}}
@@ -390,14 +389,6 @@ def test_shadow_runner_max_turn_ms_and_art_defect_caption_budget():
         case, tools_called=[], outbox={"messages": [{"text": "готово"}], "files": []}, state_diff={}, turn_records=[{"total_ms": 15000, "steps": []}]
     )
     assert not r2["passed"] and any("turn_too_slow" in r for r in r2["failed_rules"])
-
-    # Defect note fits cleanly inside 1000-char caption even when ref list is huge
-    defect = qa_defect_note("ПЕРЕГЕНЕРИРОВАНО, но осталось: глаза разного цвета.")
-    base_cap = "📎 Референсы:\n" + ("• #12345 очень длинное описание референса\n" * 28)
-    room = max(0, 1000 - len(defect) - 2)
-    trimmed = base_cap[: max(0, room - 1)].rstrip() + "…"
-    full = f"{trimmed}\n\n{defect}"
-    assert len(full) <= 1000 and full.endswith(defect)
 
 
 @pytest.mark.asyncio

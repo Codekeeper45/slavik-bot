@@ -27,7 +27,6 @@ class SandboxBridgeMixin:
         args = args if isinstance(args, dict) else {}
         if method == "web_search":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_web_search(
                 str(args.get("query") or ""),
                 topic=str(args.get("topic") or "general"),
@@ -42,7 +41,6 @@ class SandboxBridgeMixin:
             )
         if method == "web_image_search":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_web_image_search(
                 str(args.get("query") or ""),
                 max_results=int(args.get("max_results") or 6),
@@ -50,7 +48,6 @@ class SandboxBridgeMixin:
                 source=str(args.get("source") or "all"),
             )
         if method == "web_inspect_image":
-            c.used_research_in_turn = True
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
         if method == "send_web_image":
             return await self._do_send_web_image(
@@ -69,7 +66,6 @@ class SandboxBridgeMixin:
             )
         if method == "web_extract":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_web_extract(
                 args.get("urls") or [],
                 extract_depth=str(args.get("extract_depth") or "basic"),
@@ -78,7 +74,6 @@ class SandboxBridgeMixin:
             )
         if method == "web_crawl":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_web_crawl(
                 str(args.get("url") or ""),
                 str(args.get("instructions") or ""),
@@ -87,7 +82,6 @@ class SandboxBridgeMixin:
             )
         if method == "web_map":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_web_map(
                 str(args.get("url") or ""),
                 instructions=str(args.get("instructions") or ""),
@@ -96,14 +90,12 @@ class SandboxBridgeMixin:
             )
         if method == "tavily_api":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_tavily_api(
                 str(args.get("endpoint") or ""),
                 args.get("payload") if isinstance(args.get("payload"), dict) else {},
             )
         if method == "fetch_url":
             self._consume_rpc_budget("web", non_owner_max=10)
-            c.used_research_in_turn = True
             return await self._do_fetch_url(str(args.get("url") or ""))
 
         if method == "chat_topics":
@@ -295,8 +287,10 @@ class SandboxBridgeMixin:
             ref_msg_ids = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
             ref_media_ids = [int(x) for x in (args.get("ref_media_ids") or []) if str(x).isdigit()][:6]
             ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
+            art_report: dict[str, Any] = {}
             try:
                 img_bytes, mime = await c.art.generate_sync(
+                    report=art_report,
                     client=c.client,
                     chat=c.chat,
                     user_id=c.sender_id,
@@ -317,8 +311,12 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
+            remark = str(art_report.get("self_check") or "")
             if method == "generate_art_to_file":
-                return {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
+                out_g = {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
+                return dict(out_g, self_check=remark) if remark else out_g
+            if remark:
+                c.repl_notes.append(f"самопроверка /workspace/{dest.name}: {remark}")
             return f"/workspace/{dest.name}"
 
         if method == "tts_to_file":
