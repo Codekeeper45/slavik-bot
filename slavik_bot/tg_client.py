@@ -278,7 +278,7 @@ class SlavikUserbot:
         self._last_turn_activity_ts: float = time.monotonic()
         self._pending_sleep_chats: set[int] = set()
         self._bg_tasks: set[asyncio.Task] = set()
-        # Anti-flood "скорострел" tracker: (chat_id, user_id) -> {"count": int, "warned": bool}
+        # Turns in flight per person: (chat_id, user_id) -> {"active": int, "dropped": int}
         self._user_inflight: dict[tuple[int, int], dict[str, Any]] = {}
         # Telegram media album coalescing buffer: (chat_id, grouped_id) -> {"items": [...]}
         self._album_buf: dict[tuple[int, int], dict[str, Any]] = {}
@@ -1359,116 +1359,6 @@ class SlavikUserbot:
         m = cls._GLUED_LATIN_RE.search(d.lower())
         if m and m.group(0) not in trig.lower():
             return f"латиница приклеена к русскому слову «{m.group(0)[:30]}»"
-        return ""
-
-    # Tools that actually read the conversation, memory or a source before an autonomous interjection.
-    CONTEXT_RECON_TOOLS = frozenset({
-        "chat_read_context", "chat_read_history", "chat_search", "chat_ant_search", "get_chat_digest",
-        "hybrid_search", "recall", "memory_open", "count_mentions", "chat_inspect_image", "inspect_video",
-        "web_search", "web_extract", "web_crawl", "web_map", "fetch_url", "web_digest_link",
-        "inspect_attachment", "live_quote", "find_chat_references",
-        "chat_analytics", "chat_sql", "chat_info", "toster_archive",
-    })
-    # Expressive / multimodal / creative actions that are valid autonomous interjections on their own.
-    CONTEXT_EXPRESSIVE_TOOLS = frozenset({
-        "send_sticker", "media_vault", "send_web_image", "generate_art",
-        "send_voice", "python_repl", "video_director", "telegram_poll", "chat_game",
-    })
-
-    _CONTEXT_FACT_GUESS_RE = re.compile(
-        r"(?:^\s*это\s+же\b|\b(?:по\s+статистике|официально\s+выш|релиз\s+состоялс|вчера\s+ты\s+писал|ты\s+же\s+сам\s+говорил|на\s+самом\s+деле\s+это|версия\s+\d+\.\d+|стоит\s+\d+\s*(?:\$|₽|руб|долл)))(?=\s|$|[.,!?;:])",
-        re.I,
-    )
-
-    @classmethod
-    def _context_ai_check_missing(
-        cls,
-        trigger_kind: str,
-        draft_text: str,
-        ok_tool_names: set[str],
-        *,
-        already_retried: bool,
-        last_step: bool,
-        trigger_text: str = "",
-    ) -> str:
-        """Protocol check for Decision-1 (`context_ai`) interjections: only nudge when making an ungrounded
-        factual/identification guess without tools; self-contained forwarded posts, casual jokes/banter,
-        pure inline reactions, `[SILENT]` and expressive tools pass immediately on round 1."""
-        if trigger_kind != "context_ai" or already_retried or last_step:
-            return ""
-        d = (draft_text or "").strip()
-        if not d or "[SILENT]" in d:
-            return ""
-        if re.fullmatch(r"(?:\[\s*(?:react|sticker|gif|стикер|гифка|гиф)\b[^\]]*\]\s*)+", d, flags=re.I):
-            return ""
-        if ok_tool_names & (cls.CONTEXT_RECON_TOOLS | cls.CONTEXT_EXPRESSIVE_TOOLS):
-            return ""
-        trig = (trigger_text or "").strip()
-        # Self-contained forwarded channel news / posts are public broadcasts into the chat —
-        # don't burn a 2nd 24k-token round scolding a witty reaction into [SILENT]!
-        if trig.startswith("[переслано из канала") and not cls._CONTEXT_FACT_GUESS_RE.search(d):
-            return ""
-        # When the draft is a normal conversational quip/reaction rather than an ungrounded factual guess
-        # ("Это же Opus", stats, prices, past quotes), let it pass cleanly on round 1!
-        if not cls._CONTEXT_FACT_GUESS_RE.search(d):
-            return ""
-        return (
-            "[ПРОТОКОЛ ВКЛИНИВАНИЯ]: перед тем как утверждать факт/имя/источник в чужом разговоре — проверь "
-            "вокруг #{msg_id} (`chat_read_context` / `web_search`). Если это просто живая шутка или реакция по уже "
-            "видному контексту без домыслов — спокойно оставь реплику; отвечай `[SILENT]` только если реплика "
-            "строго личная чужому собеседнику."
-        )
-
-    @staticmethod
-    def _detect_ungrounded_claim(draft: str, ok_tools: set[str]) -> str:
-        """Detect when the model claims to have executed a mutating action or deep lookup WITHOUT calling the tool."""
-        txt = (draft or "").strip()
-        if not txt:
-            return ""
-        low = txt.lower()
-        # Ignore honest negative statements ("не смог добавить", "не вышло удалить", "не нашёл в истории")
-        if re.search(r"\bне\s+(?:смог|вышл\w*|получил\w*|удал\w*|добав\w*|залил\w*|сохран\w*|наш[её]л\w*|поставил\w*|сработал\w*)", low):
-            return ""
-        art_tools = {"generate_art", "generate_sticker_set", "sticker_pack", "add_to_sticker_pack", "video_to_meme", "python_repl", "video_director"}
-        if not (ok_tools & art_tools):
-            if re.search(
-                r"(?:залил\w*|добавил\w*|докинул\w*)\s+(?:(?:все|их|нов\w+|эт\w+|стикер\w*)\s+){0,3}в\s+(?:сво[йеё]\s+|общ\w+\s+|официальн\w+\s+)?(?:стикер)?пак\b"
-                r"|\bсет\s+варится\b"
-                r"|\b(?:нарисовал|нарезал)\s+(?:и\s+нарезал|сет|стикер\w*)\b",
-                low,
-            ):
-                return "заявлена генерация/заливка в стикерпак без вызова generate_art/generate_sticker_set/sticker_pack"
-        if not (ok_tools & {"delete_my_message", "python_repl"}):
-            if re.search(r"\b(?:удалил|убрал|ст[её]р)\s+(?:(?:сво[иё]|последн\w+|прошл\w+|эт\w+|\d+)\s+){0,3}сообщени\w*", low):
-                return "заявлено удаление сообщений без вызова delete_my_message"
-        if not (ok_tools & {"reminders", "schedule_followup", "python_repl"}):
-            if re.search(r"\b(?:поставил|запланировал|создал)\s+напоминани\w*", low):
-                return "заявлена установка напоминания без вызова reminders"
-        if not (ok_tools & {"python_repl", "video_director", "send_web_image", "generate_art", "video_to_meme"}):
-            if re.search(
-                r"\b(?:держи\s+(?:скрипт|файл|генератор|архив|документ)|"
-                r"(?:сейчас|щас|ща)\s+(?:сгенериру\w*|соберу|сдела\w*|напиш\w*)\s+(?:и\s+)?(?:скин\w*|пришл\w*|отправ\w*)\s+(?:файл|скрипт|архив|генератор)|"
-                r"(?:скинул|отправил|прислал)\s+(?:тебе\s+)?(?:файл|скрипт|генератор|архив|таблиц\w*|документ))\b",
-                low,
-            ):
-                return "заявлена отправка файла/скрипта без реального python_repl + send_file"
-        if not (ok_tools & {"chat_game", "telegram_poll", "python_repl"}):
-            if re.search(r"\b(?:запустил|стартовал|открыл)\s+(?:игр\w*|викторин\w*|шоу|опрос)\b", low):
-                return "заявлен запуск игры/шоу/опроса без вызова chat_game/telegram_poll"
-        read_tools = {
-            "chat_read_history", "chat_search", "chat_read_context", "chat_ant_search",
-            "chat_analytics", "count_mentions", "chat_info", "chat_inspect_image", "inspect_video",
-            "get_chat_digest", "hybrid_search", "find_chat_references", "recall", "memory_open",
-            "web_search", "web_image_search", "web_extract", "web_crawl", "web_map", "fetch_url",
-            "web_digest_link", "pinterest", "python_repl", "chat_sql", "live_quote", "inspect_attachment",
-            "toster_archive",
-        }
-        if not (ok_tools & read_tools):
-            if re.search(
-                r"\b(?:поискал|порылся|проверил|наш[её]л)\s+(?:по\s+|в\s+)?(?:истори\w+\s+чат\w*|архив\w+\s+чат\w*|интернет\w*|сет[иь]|гугл\w*)",
-                low,
-            ):
-                return "заявлен поиск по истории чата/интернету без вызова инструментов поиска"
         return ""
 
     @staticmethod
@@ -3579,7 +3469,8 @@ class SlavikUserbot:
                 )
             return
 
-        # Anti-flood "скорострел" check (Orbitum-style!) before spending tokens.
+        # Anti-flood: one person holds at most one running and one queued turn per chat (Owner: four in all). A message over
+        # that limit starts no turn of its own, the queued one sees it in the history and answers everything at once.
         # The in-flight slot is claimed synchronously (no await between check and set) so two messages
         # arriving at the same time can't both slip through.
         is_unsolicited_trigger = (trigger_kind in ("context_ai", "spontaneous"))
@@ -3598,28 +3489,10 @@ class SlavikUserbot:
                     state={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
                     data={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
                 )
-                if not is_unsolicited_trigger and not st_inf["warned"] and not bool(chat.get("silent_on_limit")):
-                    st_inf["warned"] = True
-                    try:
-                        _sent_fl = await self.sender.send_burst(
-                            self.client, chat_id,
-                            "Подожди, скорострел, я ещё на прошлое не ответил",
-                            reply_to=event.id, burst_enabled=False,
-                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                            thread_id=thread_id,
-                        )
-                        if _sent_fl:
-                            await self._save_bot_message(
-                                chat_id, int(_sent_fl[-1]),
-                                "Подожди, скорострел, я ещё на прошлое не ответил",
-                                event.id, thread_id=thread_id,
-                            )
-                    except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-                        await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
             st_inf["active"] += 1
         else:
-            st_inf = {"active": 1, "dropped": 0, "warned": False}
+            st_inf = {"active": 1, "dropped": 0}
             self._user_inflight[ukey] = st_inf
 
         try:
@@ -4676,6 +4549,7 @@ class SlavikUserbot:
             style_coach_block=style_coach_block,
         )
         messages = assembled.messages
+        base_messages = list(messages)
 
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
@@ -4805,8 +4679,6 @@ class SlavikUserbot:
         err_txt = ""
         suppressed_reason = ""
         sent_receipts: list[dict[str, Any]] = []
-        grounding_retries = 0
-        context_check_retries = 0
         integrity_retries = 0
 
         turn_t0 = time.monotonic()
@@ -4964,36 +4836,6 @@ class SlavikUserbot:
                 )
                 if not tcalls or last_step:
                     draft_text = (res.get("content") or "").strip()
-                    ungrounded = (
-                        self._detect_ungrounded_claim(draft_text, ok_tool_names)
-                        if (not tcalls and not last_step and grounding_retries < 1)
-                        else ""
-                    )
-                    if ungrounded:
-                        grounding_retries += 1
-                        emit_event(
-                            "grounding_retry",
-                            chat_id=chat_id,
-                            user_id=sender_id,
-                            msg_id=msg_id,
-                            turn_id=turn_id,
-                            ok=False,
-                            data={
-                                "step": step + 1,
-                                "reason": ungrounded,
-                                "ok_tools": sorted(ok_tool_names),
-                                "draft_preview": draft_text[:180],
-                            },
-                        )
-                        messages.append(res.get("raw_message") or {"role": "assistant", "content": draft_text})
-                        nudge_msg = (
-                            f"[СИСТЕМНАЯ ПРОВЕРКА]: В своём черновике ты написал о действии/проверке ({ungrounded}), "
-                            "но НЕ вызвал нужный инструмент (или он не выполнился успешно). "
-                            "НЕ выдумывай и НЕ обещай впустую — прямо сейчас вызови реальный инструмент для выполнения задачи "
-                            "ИЛИ перепиши ответ честно, без вымышленных действий!"
-                        )
-                        messages.append({"role": "user", "content": nudge_msg})
-                        continue
                     integ = (
                         self._text_integrity_issue(draft_text, trigger_text)
                         if (not tcalls and not last_step and integrity_retries < 1)
@@ -5010,24 +4852,6 @@ class SlavikUserbot:
                         messages.append({"role": "user", "content": (
                             f"[ПРОВЕРКА ТЕКСТА]: в черновике битые символы ({integ}). Перепиши ту же реплику чистым русским текстом."
                         )})
-                        continue
-                    ctx_check = self._context_ai_check_missing(
-                        trigger_kind,
-                        draft_text,
-                        ok_tool_names,
-                        already_retried=context_check_retries > 0,
-                        last_step=last_step,
-                        trigger_text=trigger_text,
-                    )
-                    if ctx_check:
-                        context_check_retries += 1
-                        emit_event(
-                            "context_ai_recon_retry",
-                            chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id, ok=False,
-                            data={"step": step + 1, "ok_tools": sorted(ok_tool_names), "draft_preview": draft_text[:180]},
-                        )
-                        messages.append(res.get("raw_message") or {"role": "assistant", "content": draft_text})
-                        messages.append({"role": "user", "content": ctx_check.format(msg_id=msg_id)})
                         continue
                     final_text = draft_text
                     trace_steps.append({
@@ -5400,157 +5224,129 @@ class SlavikUserbot:
                                 )
                             except Exception:
                                 pass
-        # Anti-duplicate guard: if reply_to_message or python_repl send_message already sent a message in this turn,
-        # suppress exact duplicates and robotic meta-reports ("*Ответил реплаем*", "Ответ отправлен реплаем"),
-        # while ALLOWING cute human short sign-offs like "(готово)"!
+        # The same text already sent by a tool in this turn must not go out twice. Only an exact repeat counts:
+        # whether a similar line is worth saying is Slavik's own decision.
         if final_text and tctx.sent_texts_in_turn:
-            sup_reason = self._should_suppress_post_reply(
-                final_text,
-                tctx.sent_texts_in_turn,
-                replied_to_trigger=tctx.replied_to_trigger_in_turn,
-                replied_in_turn=tctx.replied_in_turn,
-                replied_to_other=tctx.replied_to_other_in_turn,
-                sent_media=tctx.sent_media_in_turn,
-            )
-            if sup_reason:
-                suppressed_reason = sup_reason
-                log.info("Suppressed post-reply final_answer (%s) chat=%s: %r", sup_reason, chat_id, final_text[:90])
+            if self._is_duplicate_of_sent(final_text, tctx.sent_texts_in_turn):
+                suppressed_reason = "duplicate_of_tool_sent"
+                log.info("Suppressed an exact repeat of an already sent text chat=%s: %r", chat_id, final_text[:90])
                 emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
                 final_text = ""
         if final_text and tctx.progress_texts_in_turn and self._is_duplicate_of_sent(final_text, tctx.progress_texts_in_turn):
             suppressed_reason = "duplicate_of_progress"
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
-        # An unasked turn may run any read-only recon tool and then decide to stay quiet:
-        # read-only recon must never turn `[SILENT]` into a forced third-person report posted to the group.
-        _all_ok_read_only = (
-            all(bool(getattr(o, "read_only", False)) for o in tctx.ledger.outcomes if o.ok)
-            if tctx.ledger.outcomes
-            else (ok_tool_names <= self.CONTEXT_RECON_TOOLS)
-        )
-        _is_silent_opt_out = bool(
-            trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
-            and (_all_ok_read_only or bool(tctx.clicked_bot_button_in_turn))
-            and not tctx.sent_media_in_turn
-            and not tctx.sent_voice_in_turn
-            and not tctx.sent_texts_in_turn
-            and not tctx.replied_in_turn
-            and re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I)
-        )
-        _chose_silent = False
-        _silent_twice = False
-        if _is_silent_opt_out:
-            suppressed_reason = "silent_opt_out"
-            log.info("Slavik opted out with [SILENT] (%s) chat=%s trig=#%s", trigger_kind, chat_id, msg_id)
-            emit_event(
-                "outbound_suppressed",
-                chat_id=chat_id,
-                msg_id=msg_id,
-                turn_id=turn_id,
-                data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "decision_score": decision_score},
+        # Silence, a reaction, a sticker or a message sent by a tool IS his answer. The code asks once more only when
+        # nothing at all came out: an empty or broken reply to a person who was waiting for one.
+        _unasked = trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
+
+        def _already_answered() -> bool:
+            return bool(
+                sent_inline_reaction
+                or inline_reacts
+                or has_inline_media
+                or tctx.clicked_bot_button_in_turn
+                or tctx.ledger.has_reaction()
+                or tctx.sent_media_in_turn
+                or tctx.sent_voice_in_turn
+                or tctx.sent_texts_in_turn
+                or tctx.replied_in_turn
+                or (tctx.progress_sent_in_turn and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names))
             )
-            if hasattr(self.db, "log_chat_feedback"):
-                self._spawn_bg(
-                    self.db.log_chat_feedback(
-                        chat_id=chat_id,
-                        turn_id=turn_id,
-                        trigger_kind=trigger_kind,
-                        bot_msg_id=0,
-                        actor_user_id=int(sender_id or 0),
-                        actor_name=sender_name,
-                        feedback_kind="silent_opt_out",
-                        sentiment="neutral",
-                        preview=clean_trig[:200],
-                        meta={"decision_score": decision_score},
-                    )
+
+        async def _answer_again(note: str) -> str:
+            """One more call in the same context after a technical failure; [SILENT], a reaction or a sticker are fine too."""
+            nonlocal total_pt, total_cat, total_ct, total_ms, inline_reacts, inline_media_tags, has_inline_media, sent_inline_reaction
+            # After an exception the loop may have stopped on unanswered tool calls: go back to the clean start of the turn.
+            msgs = list(base_messages if err_txt else messages)
+            if msgs and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str):
+                msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n\n" + note}
+            else:
+                msgs.append({"role": "user", "content": note})
+            try:
+                res_fix = await self.llm.chat_complete(
+                    msgs, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=3072,
+                    session_key=f"chat_{chat_id}", allow_empty=True,
                 )
+            except Exception as e_fix:
+                log.warning("Second try after an empty reply failed chat=%s: %s", chat_id, e_fix)
+                return ""
+            total_pt += int(res_fix.get("prompt_tokens") or 0)
+            total_cat += int(res_fix.get("cached_tokens") or 0)
+            total_ct += int(res_fix.get("completion_tokens") or 0)
+            total_ms += int(res_fix.get("latency_ms") or 0)
+            txt = self._clean_final_text(res_fix.get("content") or "", trigger_text=trigger_text)
+            txt, fix_reacts = extract_inline_reactions(txt, int(msg_id or 0))
+            txt, fix_media = extract_inline_stickers(txt)
+            if fix_media and not inline_media_tags:
+                inline_media_tags = fix_media
+                has_inline_media = bool(bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
+            if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
+                inline_reacts = fix_reacts
+                for fr_mid, fr_em in fix_reacts[:2]:
+                    try:
+                        _is_rm = (fr_em == "") or (fr_em == "__remove__")
+                        await executor.execute(
+                            "react_to_message",
+                            {"message_id": fr_mid, "emoji": ("" if _is_rm else fr_em), "remove": _is_rm},
+                        )
+                        sent_inline_reaction = True
+                    except Exception:
+                        pass
+            return txt
+
+        if not final_text and not _already_answered() and not _unasked:
+            emit_event(
+                "empty_reply_retry", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id, ok=False,
+                data={"error": err_txt[:160], "ok_tools": sorted(ok_tool_names)},
+            )
+            final_text = await _answer_again(
+                (
+                    f"[СБОЙ]: твой ход оборвался из-за технической ошибки ({err_txt[:120]}), в чат ничего не ушло. "
+                    if err_txt
+                    else "[СБОЙ]: твой ответ пришёл пустым, в чат ничего не ушло. "
+                )
+                + (f"Инструменты уже отработали: {', '.join(sorted(ok_tool_names)[:8])}. " if ok_tool_names else "")
+                + f"Ответь на сообщение #{msg_id} («{clean_trig[:140]}») сейчас, своими словами и без инструментов: "
+                "текстом, реакцией, стикером или `[SILENT]`. Чего не сделал, того не обещай."
+            )
+            if not final_text and not _already_answered():
+                suppressed_reason = "empty_reply"
+                emit_event(
+                    "outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, ok=False,
+                    data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "error": err_txt[:160]},
+                )
+        _is_silent_opt_out = False
+        if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+            # Never leak the literal tag into the chat
             final_text = ""
-        elif re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
-            # Never leak literal "[SILENT]" into chat (e.g. direct trigger or autonomous turn that already ran tools)
-            final_text = ""
-            _chose_silent = True
-        _autonomous_no_tool_silent = bool(
-            trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
-            and _all_ok_read_only
-            and (bool(inline_reacts) or bool(err_txt))
-        )
-        if (
-            not final_text
-            and not _is_silent_opt_out
-            and not _autonomous_no_tool_silent
-            and not sent_inline_reaction
-            and not has_inline_media
-            and not tctx.clicked_bot_button_in_turn
-            and not tctx.ledger.has_reaction()
-            and not tctx.sent_media_in_turn
-            and not tctx.sent_voice_in_turn
-            and not tctx.sent_ack_in_turn
-            and not tctx.sent_texts_in_turn
-            and not tctx.replied_in_turn
-            and not (tctx.progress_sent_in_turn and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names))
-        ):
-            if not err_txt:
-                try:
-                    _fix_prompt = (
-                        "Ответь обычным человеческим текстом без технических тегов (включая [SILENT]) и вызовов функций — кратко подведи итог по тому, что уже нашёл/сделал."
-                        if ok_tool_names
-                        else f"Ответь коротко и живо обычным текстом без технических тегов (включая [SILENT]) по сообщению #{msg_id} («{clean_trig[:140]}»)."
+            if not _already_answered():
+                _is_silent_opt_out = True
+                suppressed_reason = "silent_opt_out"
+                log.info("Slavik chose silence (%s) chat=%s trig=#%s", trigger_kind, chat_id, msg_id)
+                emit_event(
+                    "outbound_suppressed",
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id,
+                    data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "decision_score": decision_score},
+                )
+                if hasattr(self.db, "log_chat_feedback"):
+                    self._spawn_bg(
+                        self.db.log_chat_feedback(
+                            chat_id=chat_id,
+                            turn_id=turn_id,
+                            trigger_kind=trigger_kind,
+                            bot_msg_id=0,
+                            actor_user_id=int(sender_id or 0),
+                            actor_name=sender_name,
+                            feedback_kind="silent_opt_out",
+                            sentiment="neutral",
+                            preview=clean_trig[:200],
+                            meta={"decision_score": decision_score},
+                        )
                     )
-                    if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
-                        messages[-1] = {
-                            "role": "user",
-                            "content": messages[-1]["content"] + "\n\n" + _fix_prompt,
-                        }
-                    else:
-                        messages.append({
-                            "role": "user",
-                            "content": _fix_prompt,
-                        })
-                    res_fix = await self.llm.chat_complete(
-                        messages, model=model, tools=None, temperature=temp, reasoning_effort="low", max_tokens=3072, session_key=f"chat_{chat_id}",
-                    )
-                    total_pt += int(res_fix.get("prompt_tokens") or 0)
-                    total_cat += int(res_fix.get("cached_tokens") or 0)
-                    total_ct += int(res_fix.get("completion_tokens") or 0)
-                    total_ms += int(res_fix.get("latency_ms") or 0)
-                    final_text = self._clean_final_text(res_fix.get("content") or "", trigger_text=trigger_text)
-                    final_text, fix_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
-                    final_text, fix_media = extract_inline_stickers(final_text)
-                    if fix_media and not inline_media_tags:
-                        inline_media_tags = fix_media
-                        has_inline_media = bool(bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
-                    if fix_reacts and bool(chat.get("allow_reactions", 1)) and self.client is not None:
-                        for fr_mid, fr_em in fix_reacts[:2]:
-                            try:
-                                _is_rm = (fr_em == "") or (fr_em == "__remove__")
-                                await executor.execute(
-                                    "react_to_message",
-                                    {"message_id": fr_mid, "emoji": ("" if _is_rm else fr_em), "remove": _is_rm},
-                                )
-                                sent_inline_reaction = True
-                            except Exception:
-                                pass
-                    if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
-                        final_text = ""
-                        if _chose_silent and (not ok_tool_names or _all_ok_read_only):
-                            _silent_twice = True
-                except Exception as e_fix:
-                    log.warning("Post-empty clean retry failed: %s", e_fix)
-            if _silent_twice:
-                # The model chose silence twice, the second time after being asked for a plain answer (e.g. "мут 30
-                # минут"): that is its decision. A filler like "тупанул, повтори" would be false, so send nothing.
-                suppressed_reason = "silent_twice"
-                emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id,
-                           data={"reason": suppressed_reason, "trigger_kind": trigger_kind})
-            elif (
-                not final_text
-                and not sent_inline_reaction
-                and not has_inline_media
-                and not tctx.clicked_bot_button_in_turn
-                and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt")
-            ):
-                final_text = "Чёт слегка тупанул на этом запросе, повтори ещё раз"
-        if final_text and not (tctx.sent_ack_in_turn and len(final_text) < 25):
+        if final_text:
             # Re-read fresh chat config in case manage_self_settings changed allow_tg_links/typos mid-turn!
             cur_chat = tctx.chat or chat
             quote_lookup = {int(m["msg_id"]): (m.get("text") or "") for m in recent if m.get("msg_id")}
@@ -5693,25 +5489,11 @@ class SlavikUserbot:
                         "purged_deleted_ids": deleted_or_missing[:10],
                     },
                 )
-            # Only force single bubble on pure 1-word minimal fillers when Slavik did NOT intentionally burst with `||`!
-            _minimal_filler = bool(
-                re.fullmatch(
-                    r"(?:ок|окей|пон|понял|ага|угу|норм|ясно|ого|лол|кек|аха+х*|ха+х*|привет|ку|здарова|\+)",
-                    clean_trig.lower().strip(".,!? )("),
-                )
-            )
-            is_tiny_reaction = (
-                _minimal_filler
-                and "||" not in final_text
-                and not tool_names
-                and len(final_text) <= 110
-                and "\n" not in final_text
-            )
             chat_burst_cap = int(cur_chat.get("max_burst_override") or 0)
             base_max_burst = int(persona.get("max_burst") or self.settings.max_burst_messages)
             if chat_burst_cap > 0:
                 base_max_burst = min(base_max_burst, chat_burst_cap)
-            eff_max_burst = 1 if is_tiny_reaction else base_max_burst
+            eff_max_burst = base_max_burst
             _send_t0 = time.monotonic()
             _already_typed_ms = int(total_ms + total_tools_ms)
             try:
@@ -5816,25 +5598,37 @@ class SlavikUserbot:
                     "ms": int((time.monotonic() - _im_t0) * 1000),
                     "ok": False,
                 })
-            # If this was a solo inline sticker/GIF on a direct turn and delivery failed, never leave the user with total silence!
+            # The sticker/GIF was his whole answer and did not go out: tell him the fact, he decides what to say instead.
             if (
                 not tctx.sent_media_in_turn
                 and not sent_receipts
                 and not sent_inline_reaction
                 and not tctx.replied_in_turn
-                and trigger_kind not in ("context_ai", "spontaneous", "bot_callback_prompt")
+                and not _unasked
             ):
-                try:
-                    fb_msg = f"Не нашёл подходящий {'GIF' if im_kind == 'gif' else 'стикер'} под «{im_val[:40]}»"
-                    fb_ids = await self.sender.send_burst(
-                        self.client, chat_id, fb_msg, reply_to=msg_id, burst_enabled=False, max_burst=1,
-                        thread_id=thread_id, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
-                    )
-                    if fb_ids:
-                        await self._save_bot_message(chat_id, int(fb_ids[0]), fb_msg, msg_id, thread_id=thread_id)
-                        sent_receipts.append({"msg_id": int(fb_ids[0]), "text": fb_msg, "reply_to": msg_id})
-                except Exception:
-                    pass
+                inline_reacts = []
+                final_text = await _answer_again(
+                    f"[СБОЙ]: {'GIF' if im_kind == 'gif' else 'стикер'} по запросу «{im_val[:60]}» не нашёлся и не отправлен, "
+                    f"это был весь твой ответ на #{msg_id}. Ответь иначе: текстом, реакцией или `[SILENT]`, без тегов стикеров."
+                )
+                if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+                    final_text = ""
+                if final_text:
+                    try:
+                        for rc in await self.sender.send_burst(
+                            self.client, chat_id, final_text, reply_to=msg_id,
+                            burst_enabled=bool(persona.get("burst_enabled", 1)),
+                            max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
+                            thread_id=thread_id, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
+                            return_receipts=True,
+                        ):
+                            sent_receipts.append(rc)
+                            await self._save_bot_message(
+                                chat_id, int(rc["msg_id"]), str(rc.get("clean_text") or rc.get("text") or ""),
+                                rc.get("reply_to"), thread_id=thread_id,
+                            )
+                    except Exception as _fb_e:
+                        log.warning("Reply after a missing sticker was not sent chat=%s: %s", chat_id, _fb_e)
 
         # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
@@ -5975,7 +5769,6 @@ class SlavikUserbot:
             tool_errors_count=tool_errors_count,
             duplicate_tool_calls=duplicate_tool_calls,
             tool_names=tool_names,
-            grounding_retries=grounding_retries,
             unlinked_broken=unlinked_broken_cnt,
             trigger_kind=trigger_kind,
             suppressed_reason=suppressed_reason,
@@ -6084,7 +5877,7 @@ class SlavikUserbot:
             self._last_turn_activity_ts = time.monotonic()
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
-        if not _is_silent_opt_out and not _silent_twice:
+        if not _is_silent_opt_out and suppressed_reason != "empty_reply":
             self._spawn_bg(
                 self.memory.maybe_reflect_episode(
                     chat_id=chat_id,
@@ -6177,103 +5970,15 @@ class SlavikUserbot:
             return "", progress_nudged, budget_time_nudged
         return "\n[turn_meta: " + " | ".join(notes) + "]", progress_nudged, budget_time_nudged
 
-    @classmethod
-    def _should_suppress_post_reply(
-        cls,
-        final_text: str,
-        sent_texts: list[str],
-        *,
-        replied_to_trigger: bool = False,
-        replied_in_turn: bool = False,
-        replied_to_other: bool = False,
-        sent_media: bool = False,
-    ) -> str:
-        """Suppress exact duplicate text and robotic meta-reports after reply_to_message,
-        while preserving cute short human sign-offs like '(готово)'."""
-        ft = (final_text or "").strip()
-        if not ft:
-            return ""
-        if cls._is_duplicate_of_sent(ft, sent_texts):
-            return "duplicate_of_tool_sent"
-        ft_low = ft.lower()
-        is_robotic_meta = bool(
-            re.search(
-                r"(?:^\*.*(?:ответил|отправил|репла|сообщени)|ответ\s+отправлен|ответил\w*\s+реплаем"
-                r"|реплай\s+(?:на\s+#?\d+\s+)?(?:уш[её]л|отправлен)|прилетел\w*\s+куда\s+надо"
-                r"|пустой\s+ответ|\b(?:sent\s+reply|replied\s+to)\b)",
-                ft_low,
-            )
-        )
-        if is_robotic_meta and len(ft) <= 260:
-            return "post_reply_meta_ack"
-        # Do NOT blindly suppress non-duplicate caveats/corrections after replying to trigger!
-        # Only suppress pure filler acks ("готово/ок/отправил") when we already replied directly to trigger.
-        if replied_to_trigger and len(ft) <= 40 and bool(
-            re.match(r"^\(?\s*(?:готово|вс[её],?\s*готово|сделано|отправил\w*|ответил\w*|ок|окей|done)\W*$", ft_low)
-        ):
-            return "post_reply_to_trigger_dup"
-        # Allow cute ultra-short human sign-offs like "(готово)" ONLY when replying to ANOTHER person without already sending media+reply!
-        is_cute_short = (
-            replied_to_other
-            and not sent_media
-            and len(ft) <= 32
-            and not ft.startswith("*")
-            and bool(re.match(r"^\(?\s*(?:готово|вс[её],?\s*готово|держи|сделано|чек\w*|ок)\b", ft_low))
-        )
-        if is_cute_short:
-            return ""
-        # Detect paraphrased caption repeat after send_file/send_photo (e.g. high content-word overlap with already-sent caption)
-        if sent_media and sent_texts and len(ft) <= 320:
-            ft_words = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", ft_low)}
-            if len(ft_words) >= 4:
-                for st in sent_texts:
-                    st_words = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", (st or "").lower())}
-                    if len(st_words) >= 4:
-                        overlap = len(ft_words & st_words) / float(min(len(ft_words), len(st_words)))
-                        if overlap >= 0.58:
-                            return "post_media_caption_dup"
-        if (replied_in_turn or replied_to_other) and len(ft) <= 180:
-            if re.search(r"(?:отправил\w*\s+репла|передал\w*\s+репла|уш[её]л\s+точечно|done|replied)", ft_low):
-                return "post_reply_meta_ack"
-        return ""
-
     @staticmethod
     def _is_duplicate_of_sent(candidate: str, sent_texts: list[str]) -> bool:
-        """Detect when final_answer repeats a message already sent via python_repl send_message()/reply_to_message.
-        Negation-aware and number-aware so corrections like 'Я не удалил файл' are NEVER treated as dup of 'Я удалил файл'."""
-        clean_c = strip_quote_tags(candidate or "").replace("||", " ").strip().lower()
-        if not clean_c:
-            return True
-        _neg_re = re.compile(r"\b(не|ни|нет|без|нельзя|отмен\w*|ошиб\w*|неверн\w*|not|no|never|didn't|don't)\b")
-        c_negs = _neg_re.findall(clean_c)
-        c_nums = re.findall(r"\d+(?:[.,]\d+)?", clean_c)
-        c_words = set(re.findall(r"[a-zа-яё0-9]{3,}", clean_c))
-        for prev in sent_texts:
-            clean_p = strip_quote_tags(prev or "").replace("||", " ").strip().lower()
-            if not clean_p:
-                continue
-            if clean_c == clean_p:
-                return True
-            # Different polarity (negation) or different numbers => distinct semantic meaning, NOT a duplicate!
-            if bool(c_negs) != bool(_neg_re.findall(clean_p)) or len(c_negs) != len(_neg_re.findall(clean_p)):
-                continue
-            if c_nums != re.findall(r"\d+(?:[.,]\d+)?", clean_p):
-                continue
-            if not c_words:
-                if clean_c in clean_p:
-                    return True
-                continue
-            if len(clean_c) >= 12 and clean_c in clean_p:
-                return True
-            if len(clean_p) >= 12 and clean_p in clean_c and len(clean_c) <= len(clean_p) * 1.25:
-                return True
-            p_words = set(re.findall(r"[a-zа-яё0-9]{3,}", clean_p))
-            if not p_words:
-                continue
-            overlap = len(c_words & p_words) / max(1, len(c_words))
-            if overlap >= 0.70 and len(clean_c) <= max(len(clean_p) * 1.25, len(clean_p) + 40):
-                return True
-        return False
+        """True when `candidate` repeats a text already sent in this turn word for word (case, spaces and edge punctuation aside)."""
+        def _norm(t: str) -> str:
+            t = strip_quote_tags(t or "").replace("||", " ").lower()
+            return re.sub(r"\s+", " ", t).strip(" \t\n.,!?…;:()«»\"'")
+
+        cand = _norm(candidate)
+        return bool(cand) and any(cand == _norm(prev) for prev in sent_texts)
 
     @staticmethod
     def _clean_final_text(text: str, *, trigger_text: str = "") -> str:

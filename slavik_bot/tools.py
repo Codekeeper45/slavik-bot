@@ -50,7 +50,6 @@ class ToolContext:
     replied_to_other_in_turn: bool = False
     sent_texts_in_turn: list[str] = field(default_factory=list)
     sent_msg_ids_in_turn: list[int] = field(default_factory=list)
-    sent_ack_in_turn: bool = False
     clicked_bot_button_in_turn: bool = False
     bot_button_clicks_in_turn: int = 0
     dice_rolls_in_turn: int = 0

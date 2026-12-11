@@ -425,20 +425,8 @@ def test_12_negation_and_post_reply_caveats():
     assert SlavikUserbot._is_duplicate_of_sent("Я не удалил файл", ["Я удалил файл"]) is False
     assert SlavikUserbot._is_duplicate_of_sent("Вышло 42 рубля", ["Вышло 12 рублей"]) is False
     assert SlavikUserbot._is_duplicate_of_sent("Я удалил файл", ["Я удалил файл"]) is True
-    # Caveat after replying to trigger MUST NOT be blindly suppressed!
-    sup1 = SlavikUserbot._should_suppress_post_reply(
-        "Только учти, второй график в лимит не влез",
-        ["Первый график готов"],
-        replied_in_turn=True, replied_to_trigger=True, replied_to_other=False, sent_media=False,
-    )
-    assert sup1 == "", f"Valid caveat was blindly suppressed: {sup1}"
-    # Robotic meta-report MUST still be suppressed!
-    sup2 = SlavikUserbot._should_suppress_post_reply(
-        "Ответ отправлен реплаем",
-        ["Привет"],
-        replied_in_turn=True, replied_to_trigger=True, replied_to_other=False, sent_media=False,
-    )
-    assert sup2 == "post_reply_meta_ack", f"Robotic meta ack not suppressed: {sup2}"
+    # A caveat after replying to the trigger is never suppressed: only an exact repeat is
+    assert SlavikUserbot._is_duplicate_of_sent("Только учти, второй график в лимит не влез", ["Первый график готов"]) is False
     print("PASS test_12_negation_and_post_reply_caveats")
 
 

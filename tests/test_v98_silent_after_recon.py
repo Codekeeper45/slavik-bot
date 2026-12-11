@@ -61,13 +61,8 @@ async def _run(tmp_path: Path, monkeypatch, *, tool_name: str, trigger_kind: str
         await db.close()
 
 
-@pytest.mark.parametrize("trigger_kind", ["context_ai", "spontaneous"])
+@pytest.mark.parametrize("trigger_kind", ["context_ai", "spontaneous", "direct"])
 async def test_silent_after_read_only_recon_is_honoured(tmp_path: Path, monkeypatch, trigger_kind: str):
     sent, calls = await _run(tmp_path, monkeypatch, tool_name="chat_read_context", trigger_kind=trigger_kind)
     assert sent == [], f"recon + [SILENT] must not post anything, got {sent}"
     assert calls == 2, "no forced 'summarise what you found' retry after an explicit [SILENT]"
-
-
-async def test_direct_turn_never_goes_silent_after_tools(tmp_path: Path, monkeypatch):
-    sent, _ = await _run(tmp_path, monkeypatch, tool_name="chat_read_context", trigger_kind="direct")
-    assert sent, "a direct mention must still get an answer"
