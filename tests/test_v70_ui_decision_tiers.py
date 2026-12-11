@@ -71,8 +71,8 @@ def _fake_event(chat_id: int, msg_id: int, sender_id: int, text: str, *, is_bot:
 
 
 @pytest.mark.asyncio
-async def test_1_context_ai_decision1_reply_mode_and_random_chance(tmp_path: Path):
-    """Verify 3 per-chat reply modes: mentions, random %, and context_ai (Gemini Decision-1),
+async def test_1_context_ai_decision1_reply_mode(tmp_path: Path):
+    """Verify the per-chat reply modes: mentions and context_ai (Gemini Decision-1; the old "random" switch means the same),
     including threshold, cooldown, bot skip, and fail-closed safety."""
     settings = _make_settings(tmp_path)
     db = Database(settings.db_path)
@@ -97,12 +97,14 @@ async def test_1_context_ai_decision1_reply_mode_and_random_chance(tmp_path: Pat
         ev_mention = _fake_event(cid, 11, 102, "Славик, оцени этот график")
         assert await bot._is_triggered(ev_mention, ev_mention.raw_text, chat, is_dm=False) is True
 
-        # Mode 2: random -> 100% chance triggers, 0% chance stays silent
-        chat_r100 = await db.update_chat(cid, reply_mode="random", allow_spontaneous=1, spontaneous_chance=1.0)
-        assert await bot._is_triggered(ev_plain, ev_plain.raw_text, chat_r100, is_dm=False) is True
-
-        chat_r0 = await db.update_chat(cid, reply_mode="random", allow_spontaneous=1, spontaneous_chance=0.0)
-        assert await bot._is_triggered(ev_plain, ev_plain.raw_text, chat_r0, is_dm=False) is False
+        # Mode 2: the old "random" switch no longer rolls dice, Decision-1 reads the chat and decides
+        chat_rnd = await db.update_chat(cid, reply_mode="random", allow_spontaneous=1, spontaneous_chance=1.0)
+        llm.score = 0.30
+        assert await bot._is_triggered(ev_plain, ev_plain.raw_text, chat_rnd, is_dm=False) is False
+        assert len(llm.calls) == 1
+        llm.score = 0.82
+        llm.calls.clear()
+        bot._last_ctx_decision_ts.clear()
 
         # Mode 3: context_ai (Gemini Decision-1) -> triggers when score >= threshold, enforces cooldown
         chat_ctx = await db.update_chat(
@@ -124,7 +126,7 @@ async def test_1_context_ai_decision1_reply_mode_and_random_chance(tmp_path: Pat
         assert await bot._is_triggered(ev_plain2, ev_plain2.raw_text, chat_ctx, is_dm=False) is False
         assert len(llm.calls) == 1
 
-        # Combo mode: Random % (0% miss) + Decision-1 ON -> falls through to Decision-1 and replies!
+        # Both old switches on: still one Decision-1 call
         bot._last_ctx_decision_ts.clear()
         chat_combo = await db.update_chat(
             cid,

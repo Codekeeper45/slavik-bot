@@ -147,8 +147,9 @@ async def test_2_classify_trigger_kinds_and_silent_opt_out():
             assert await bot._is_triggered(_Ev(1, "Славик привет"), "Славик привет", chat_direct, False) is True
             assert bot._trigger_kinds.get((cid, 1)) == "direct"
 
-            chat_spont = dict(chat_direct, allow_spontaneous=1, spontaneous_chance=1.0)
-            assert await bot._classify_trigger(_Ev(2, "просто длинная фраза в чат"), "просто длинная фраза в чат", chat_spont, False) == "spontaneous"
+            chat_spont = dict(chat_direct, allow_spontaneous=1, spontaneous_chance=0.0)
+            assert await bot._classify_trigger(_Ev(2, "просто длинная фраза в чат"), "просто длинная фраза в чат", chat_spont, False) == "context_ai"
+            bot._last_ctx_decision_ts.clear()
 
             chat_ctx = dict(chat_direct, allow_spontaneous=0, allow_context_ai=1, context_reply_threshold=0.68, context_reply_cooldown_sec=5)
             assert await bot._classify_trigger(_Ev(3, "интересный вопрос по теме"), "интересный вопрос по теме", chat_ctx, False) == "context_ai"
@@ -185,7 +186,7 @@ async def test_2_classify_trigger_kinds_and_silent_opt_out():
             assert sent_calls == [], f"Expected silent opt-out, got sent={sent_calls}"
             assert reflected_calls == [], "Should not reflect on silent opt-out"
 
-            # On direct trigger, [SILENT] MUST NOT silently drop the reply
+            # Silence is his choice on a direct mention too: nobody asks again
             llm.calls = 0
             await bot._generate_and_send_reply(
                 chat=chat_direct,
@@ -198,7 +199,7 @@ async def test_2_classify_trigger_kinds_and_silent_opt_out():
                 is_dm=False,
                 trigger_kind="direct",
             )
-            assert len(sent_calls) == 1, f"Direct turn must still reply, got {sent_calls}"
+            assert sent_calls == [] and llm.calls == 1
         finally:
             await db.close()
 

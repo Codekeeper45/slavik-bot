@@ -1292,10 +1292,9 @@ function setChatFilter(f, btn) {
   renderChats();
 }
 
-function formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtx, ctxThrPct) {
+function formatReplyComboLabel(allowMentions, allowCtx, ctxThrPct) {
   const parts = [];
   if (allowMentions) parts.push('Упоминания');
-  if (allowRandom) parts.push(`Случайно ${sponPct}%`);
   if (allowCtx) parts.push(`Decision-1 (${ctxThrPct}%)`);
   return parts.length ? parts.join(' + ') : 'Ответы выключены';
 }
@@ -1307,36 +1306,22 @@ function setChatReplyMode(chatId, mode, btn) {
       b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
     });
   }
-  ['mentions', 'random', 'context_ai'].forEach(m => {
+  ['mentions', 'context_ai'].forEach(m => {
     const pane = document.getElementById(`crm_pane_${chatId}_${m}`);
     if (pane) pane.style.display = (m === mode) ? '' : 'none';
   });
 }
 
-function refreshReplyModeSummary(chatId, toggledMode) {
+function refreshReplyModeSummary(chatId) {
   const men = Boolean(document.getElementById('cmen_' + chatId)?.checked);
-  const rnd = Boolean(document.getElementById('cspon_' + chatId)?.checked);
   const ctx = Boolean(document.getElementById('cctx_' + chatId)?.checked);
-  // If user just turned Random ON while chance is 0%, suggest sensible 8%
-  if (toggledMode === 'random' && rnd) {
-    const pctEl = document.getElementById('csppct_' + chatId);
-    const rngEl = document.getElementById('csprng_' + chatId);
-    if (pctEl && Number(pctEl.value || 0) <= 0) {
-      pctEl.value = 8;
-      if (rngEl) rngEl.value = 8;
-      fitNum(pctEl);
-    }
-  }
   const bMen = document.getElementById(`crm_btn_${chatId}_mentions`);
-  const bRnd = document.getElementById(`crm_btn_${chatId}_random`);
   const bCtx = document.getElementById(`crm_btn_${chatId}_context_ai`);
   if (bMen) bMen.classList.toggle('is-on', men);
-  if (bRnd) bRnd.classList.toggle('is-on', rnd);
   if (bCtx) bCtx.classList.toggle('is-on', ctx);
 
-  const sponPct = Math.round(Math.max(0, Math.min(100, Number(document.getElementById('csppct_' + chatId)?.value || 0))));
   const ctxThrPct = Math.round(Math.max(40, Math.min(95, Number(document.getElementById('ccthr_' + chatId)?.value || 68))));
-  const summary = formatReplyComboLabel(men, rnd, sponPct, ctx, ctxThrPct);
+  const summary = formatReplyComboLabel(men, ctx, ctxThrPct);
   const sumEl = document.getElementById('crm_sum_' + chatId);
   if (sumEl) sumEl.textContent = summary;
   const metaEl = document.getElementById('cmeta_mode_' + chatId);
@@ -2184,19 +2169,17 @@ function renderChats() {
     const act = c.activity || { users: [], chat_budget: { msg_used: 0, art_used: 0 }, dynamic_active: false, active_users_5h: 0, budget_pct: 0 };
     const rawMode = String(c.reply_mode || '').trim().toLowerCase();
     const allowMentions = c.allow_mentions === undefined ? true : Boolean(c.allow_mentions);
-    const allowRandom = Boolean(c.allow_spontaneous);
-    const allowCtxAi = Boolean(c.allow_context_ai) || rawMode === 'context_ai';
-    const initialPane = allowCtxAi ? 'context_ai' : (allowRandom ? 'random' : 'mentions');
-    const sponPct = Math.round(Math.max(0, Math.min(1, Number(c.spontaneous_chance || 0))) * 100);
+    const allowCtxAi = Boolean(c.allow_context_ai) || Boolean(c.allow_spontaneous) || rawMode === 'context_ai';
+    const initialPane = allowCtxAi ? 'context_ai' : 'mentions';
     const ctxThrPct = Math.round(Math.max(0.4, Math.min(0.95, Number(c.context_reply_threshold ?? 0.68))) * 100);
     const ctxCd = Math.max(5, Math.min(3600, Number(c.context_reply_cooldown_sec ?? 25)));
-    const modeLabel = formatReplyComboLabel(allowMentions, allowRandom, sponPct, allowCtxAi, ctxThrPct);
+    const modeLabel = formatReplyComboLabel(allowMentions, allowCtxAi, ctxThrPct);
 
     const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
     const pinnedFacets = String(c.persona_facets || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 3);
     const facetSumTxt = pinnedFacets.length
       ? `${pinnedFacets.length}/3: ` + pinnedFacets.map(fid => (FACETS.find(f => f.id === fid)?.label || fid)).join(' + ')
-      : 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+      : 'Авто (Славик сам выбирает тон)';
     const facetChipsHtml = (FACETS || []).map(f => {
       const on = pinnedFacets.includes(f.id);
       return `<button type="button" class="reply-mode-btn ${on ? 'is-on active' : ''}" style="padding:4px 9px;font-size:12px;min-height:28px" data-fid="${esc(f.id)}" title="${esc(f.short)}" onclick="toggleChatFacet(${Number(cid)},'${esc(f.id)}',this)"><span class="rm-dot" aria-hidden="true"></span><span>${esc(f.label)}</span></button>`;
@@ -2303,7 +2286,7 @@ function renderChats() {
           </div>
         </div>
 
-        <!-- SUBTAB 2: COMBINABLE REPLY MODES (MENTIONS + RANDOM % + DECISION-1) & RIGHTS -->
+        <!-- SUBTAB 2: COMBINABLE REPLY MODES (MENTIONS + DECISION-1) & RIGHTS -->
         <div id="cs_${cid}_rights" class="ax-subpanel ${activeSub === 'rights' ? 'active' : ''}">
           <div class="reply-mode-panel">
             <div class="reply-mode-head">
@@ -2312,7 +2295,6 @@ function renderChats() {
             </div>
             <div class="reply-mode-pills" role="tablist" aria-label="Режимы ответов (можно комбинировать)">
               <button type="button" id="crm_btn_${cid}_mentions" class="reply-mode-btn ${initialPane === 'mentions' ? 'active' : ''} ${allowMentions ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'mentions'}" onclick="setChatReplyMode(${cid},'mentions',this)"><span class="rm-dot" aria-hidden="true"></span><span>Упоминания</span></button>
-              <button type="button" id="crm_btn_${cid}_random" class="reply-mode-btn ${initialPane === 'random' ? 'active' : ''} ${allowRandom ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'random'}" onclick="setChatReplyMode(${cid},'random',this)"><span class="rm-dot" aria-hidden="true"></span><span>Случайный %</span></button>
               <button type="button" id="crm_btn_${cid}_context_ai" class="reply-mode-btn ${initialPane === 'context_ai' ? 'active' : ''} ${allowCtxAi ? 'is-on' : ''}" role="tab" aria-selected="${initialPane === 'context_ai'}" onclick="setChatReplyMode(${cid},'context_ai',this)"><span class="rm-dot" aria-hidden="true"></span><span>Decision-1</span></button>
             </div>
 
@@ -2321,15 +2303,6 @@ function renderChats() {
               <label class="reply-mode-toggle">
                 <span>Включить ответы на упоминания</span>
                 <input type="checkbox" role="switch" class="ax-switch" id="cmen_${cid}" ${allowMentions ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'mentions')">
-              </label>
-            </div>
-
-            <div id="crm_pane_${cid}_random" class="reply-mode-params" style="${initialPane === 'random' ? '' : 'display:none'}">
-              ${numRowHtml(`csppct_${cid}`, 'Шанс влезть в чат', sponPct, { min: 0, max: 100, step: 1, unit: '%', onInput: `syncRangeFromNum('csppct_${cid}','csprng_${cid}',${cid})` })}
-              <input type="range" id="csprng_${cid}" class="range-slider" min="0" max="100" step="1" value="${sponPct}" aria-label="Шанс случайного ответа в процентах" oninput="syncNumFromRange('csprng_${cid}','csppct_${cid}',${cid})">
-              <label class="reply-mode-toggle">
-                <span>Включить случайные ответы</span>
-                <input type="checkbox" role="switch" class="ax-switch" id="cspon_${cid}" ${allowRandom ? 'checked' : ''} onchange="refreshReplyModeSummary(${cid},'random')">
               </label>
             </div>
 
@@ -2689,7 +2662,7 @@ function toggleChatFacet(cid, fid, btn) {
   if (sumEl) {
     sumEl.textContent = cur.length
       ? `${cur.length}/3: ` + cur.map(id => (FACETS.find(f => f.id === id)?.label || id)).join(' + ')
-      : 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+      : 'Авто (Славик сам выбирает тон)';
   }
 }
 
@@ -2699,15 +2672,13 @@ function clearChatFacets(cid) {
   const wrap = document.getElementById('cfacets_wrap_' + cid);
   if (wrap) wrap.querySelectorAll('button[data-fid]').forEach(b => b.classList.remove('is-on', 'active'));
   const sumEl = document.getElementById('cfacets_sum_' + cid);
-  if (sumEl) sumEl.textContent = 'Авто (ИИ сам комбинирует 1–3 по ситуации)';
+  if (sumEl) sumEl.textContent = 'Авто (Славик сам выбирает тон)';
 }
 
 async function saveChat(id) {
   return runAction(async () => {
     const allowMentions = document.getElementById('cmen_' + id)?.checked ? 1 : 0;
-    const allowSpontaneous = document.getElementById('cspon_' + id)?.checked ? 1 : 0;
     const allowContextAi = document.getElementById('cctx_' + id)?.checked ? 1 : 0;
-    const sponPct = Math.max(0, Math.min(100, Number(document.getElementById('csppct_' + id)?.value || 0)));
     const ctxThrPct = Math.max(40, Math.min(95, Number(document.getElementById('ccthr_' + id)?.value || 68)));
     const ctxCd = Math.max(5, Math.min(3600, Number(document.getElementById('cccd_' + id)?.value || 25)));
     await api('/api/chats/' + Number(id), {
@@ -2726,9 +2697,8 @@ async function saveChat(id) {
         active_hours: document.getElementById('chrs_' + id).value.trim(),
         limit_stub_text: document.getElementById('cstub_' + id).value.trim(),
         allow_mentions: allowMentions,
-        allow_spontaneous: allowSpontaneous,
+        allow_spontaneous: 0,
         allow_context_ai: allowContextAi,
-        spontaneous_chance: Number((sponPct / 100).toFixed(3)),
         context_reply_threshold: Number((ctxThrPct / 100).toFixed(3)),
         context_reply_cooldown_sec: Math.round(ctxCd),
         context_ai_condition: (document.getElementById('cccond_' + id)?.value || '').trim(),
@@ -2775,14 +2745,8 @@ function applyStrictPreset(id) {
   document.getElementById('cdm_' + id).value = 50;
   document.getElementById('cudm_' + id).value = 3;
   document.getElementById('cmbo_' + id).value = 1;
-  const pct = document.getElementById('csppct_' + id);
-  if (pct) pct.value = 0;
-  const rng = document.getElementById('csprng_' + id);
-  if (rng) rng.value = 0;
   const cmen = document.getElementById('cmen_' + id);
   if (cmen) cmen.checked = true;
-  const cspon = document.getElementById('cspon_' + id);
-  if (cspon) cspon.checked = false;
   const cctx = document.getElementById('cctx_' + id);
   if (cctx) cctx.checked = false;
   const modeBtn = document.getElementById(`crm_btn_${id}_mentions`);

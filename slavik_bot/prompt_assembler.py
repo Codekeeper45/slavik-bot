@@ -109,6 +109,7 @@ def assemble_chat_messages(
     window_meta: Optional[dict[str, Any]] = None,
     pure_dialogue_window: bool = False,
     trigger_kind: str = "direct",
+    trigger_reason: str = "",
     style_coach_block: str = "",
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
@@ -304,7 +305,14 @@ def assemble_chat_messages(
         if other_speakers
         else ""
     )
-    if trigger_kind in ("context_ai", "spontaneous"):
+    if trigger_kind == "context_ai" and trigger_reason.startswith("context_ai:addressed("):
+        volatile_parts.append(
+            f"Контекст момента: в последней реплике {safe_sender} (#{msg_id}){trig_tail} нет ни твоего имени, ни реплая тебе, "
+            f"но похоже, что она адресована тебе.{speaker_sep_note} "
+            "Если это и правда тебе, отвечай как обычно: на просьбу делом, на разговор коротко и по-своему. "
+            "Если говорят не с тобой или сказать нечего, `[SILENT]` здесь абсолютно нормально."
+        )
+    elif trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
             f"Контекст момента: напрямую к тебе не обращались — ты читаешь чат со стороны после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
             "Молчать (`[SILENT]`) здесь абсолютно нормально: не выдумывай дежурную подъёбку комментатора, не поддакивай, не пересказывай чужую фразу и не пиши книжных афоризмов. "
