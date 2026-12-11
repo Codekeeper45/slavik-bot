@@ -240,4 +240,3 @@ def test_style_coach_context_and_static_prompt_budget():
     nsfw = build_static_system_prompt(p, {"allow_stickers": 1, "allow_nsfw": 1}, st)
     assert len(sfw) <= 18500
     assert len(nsfw) <= 18500
-    assert "лекциями по ToS" in sfw

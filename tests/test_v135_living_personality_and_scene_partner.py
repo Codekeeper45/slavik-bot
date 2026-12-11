@@ -1,4 +1,4 @@
-"""Regression tests for v13.5 Living Personality & Scene Partner upgrade (Antigravity x Claude Opus 5.5)."""
+"""What stays from v13.5: the coach context budget, Afterthought self-reflections and the no-hijack trigger."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,20 +8,8 @@ import pytest
 from slavik_bot.db import Database
 from slavik_bot.memory_engine.afterthought import verify_afterthought_output
 from slavik_bot.memory_engine.engine import MemoryEngine
-from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_static_system_prompt
-from slavik_bot.personality_facets import (
-    AUTO_COACH_EXCLUDED_FACETS,
-    SLAVIK_FACETS,
-    build_facet_catalog_for_coach,
-)
 from slavik_bot.prompt_assembler import assemble_chat_messages
-from slavik_bot.style_coach import (
-    DEFAULT_STYLE_COACH_PROMPT,
-    build_style_coach_context,
-    format_motif_telemetry_line,
-    format_style_coach_post_tool_echo,
-    format_style_coach_tail_block,
-)
+from slavik_bot.style_coach import build_style_coach_context
 
 
 def test_p0_style_coach_priority_budget_never_drops_stickers_or_relationships():
@@ -49,39 +37,8 @@ def test_p0_style_coach_priority_budget_never_drops_stickers_or_relationships():
     assert "ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА" in ctx
 
 
-def test_p0_facets_auto_menu_removes_trickster_monopoly_and_keeps_manual_pin():
-    """trickster & cool_cocky stay in SLAVIK_FACETS for manual UI pinning, but leave auto StyleCoach menu."""
-    assert "trickster" in SLAVIK_FACETS and "cool_cocky" in SLAVIK_FACETS
-    assert "trickster" in AUTO_COACH_EXCLUDED_FACETS and "cool_cocky" in AUTO_COACH_EXCLUDED_FACETS
-
-    menu = build_facet_catalog_for_coach(allow_nsfw=True)
-    assert "`trickster`" not in menu
-    assert "`cool_cocky`" not in menu
-    assert "`pissed`" in menu
-    assert "`tsundere`" in menu
-    assert "`flustered`" in menu
-    assert "`crush`" in menu
-    assert "по умолчанию ничего не пиши" in menu
-
-
-def test_p0_motif_telemetry_is_neutral_and_tracks_human_uptake():
-    """Objective motif count reports whether humans are playing along instead of banning live running gags."""
-    bot_reps = [
-        "Мне же он тушёнку выдавал",
-        "Так, банку тушёнки отправим на экспертизу",
-        "За тушёнку ещё отчитаешься",
-    ]
-    with_human = format_motif_telemetry_line(bot_reps, recent_human_texts=["Я тебе ещё тушёнки принесу!"])
-    assert "от людей" in with_human
-    assert "НЕ ПОВТОРЯЙ" not in with_human
-
-    solo = format_motif_telemetry_line(bot_reps, recent_human_texts=["Совсем другая тема про код"])
-    assert "только от Славика" in solo
-    assert "НЕ ПОВТОРЯЙ" not in solo
-
-
-def test_p1_prompt_assembler_gives_last_word_to_human_not_coach():
-    """StyleCoach block must appear BEFORE the final human trigger line so GPT replies to the human."""
+def test_director_note_goes_last_right_before_generation():
+    """The 7-8 December order: people's line, then the hidden director's note, then generation."""
     assembled = assemble_chat_messages(
         static_sys="SYS",
         dyn_ctx="DYN",
@@ -89,36 +46,12 @@ def test_p1_prompt_assembler_gives_last_word_to_human_not_coach():
         sender_name="Макс",
         msg_id=10,
         trigger_text="Меня реально достали",
-        style_coach_block="### ЗАМЕТКА ПАРТНЁРА ПО СЦЕНЕ\nВстань рядом с Максом.",
+        style_coach_block="### РЕЖИССУРА\nВстань рядом с Максом.",
     )
     last_content = str(assembled.messages[-1]["content"])
-    idx_coach = last_content.find("ЗАМЕТКА ПАРТНЁРА ПО СЦЕНЕ")
+    idx_coach = last_content.find("### РЕЖИССУРА")
     idx_human = last_content.find("Последнее сообщение #10 написал Макс")
-    assert idx_coach >= 0 and idx_human >= 0
-    assert idx_coach < idx_human
-
-
-def test_p1_flexible_prosody_yes_and_budget_and_scene_partner_prompt():
-    """Static prompt stays way under 18500 with flexible prosody, Yes-and, and own-voice help."""
-    p = next(x for x in DEFAULT_PERSONAS if x["id"] == "slavik")
-    stickers = [{"doc_id": i, "alt_emoji": "😎", "pack_short": f"p{i}", "pack_title": f"P{i}"} for i in range(1, 13)]
-    nsfw_sys = build_static_system_prompt(p, {"allow_stickers": 1, "allow_nsfw": 1}, stickers)
-    assert len(nsfw_sys) <= 16500
-    assert "НОЛЬ `!`" not in SLAVIK_DEEP_PROMPT
-    assert "контекст и живая эмоция решают больше" in SLAVIK_DEEP_PROMPT
-    assert "Yes, and" in SLAVIK_DEEP_PROMPT
-    assert "партнёр Славика по сцене" in DEFAULT_STYLE_COACH_PROMPT
-
-    tail = format_style_coach_tail_block("Встань рядом с Максом", intensity="spicy")
-    assert "[sticker: id]" in tail
-    assert "||" in tail
-
-    echo = format_style_coach_post_tool_echo(
-        "Тон: серьёзно и по-свойски на стороне Макса.\n1. «Шутка до поиска фактов»\n2. «Вторая шутка»",
-        intensity="spicy",
-    )
-    assert "на стороне Макса" in echo
-    assert "Шутка до поиска" not in echo
+    assert 0 <= idx_human < idx_coach
 
 
 @pytest.mark.asyncio

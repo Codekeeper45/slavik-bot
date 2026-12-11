@@ -44,7 +44,6 @@ from slavik_bot.search_notebook import mark_finding_promoted, record_search_find
 from slavik_bot.sticker_gif_engine import search_stickers_hybrid
 from slavik_bot.style_coach import (
     DEFAULT_STYLE_COACH_MODE,
-    EDITOR_STYLE_COACH_PROMPT,
     generate_style_coach_hint,
 )
 from slavik_bot.tool_domains.memory_agency import handle_memory_tool
@@ -199,13 +198,8 @@ def test_v13_stage0_quota_provenance_window_span_web_strip_and_voice_edge() -> N
     assert "Skip to main content" not in cleaned
     assert "Python 3.14 adds free-threaded improvements" in cleaned
 
-    # 3. Bold/sharp banter preserved in persona & StyleCoach editor mode; mechanical tone commands gone
-    p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
-    assert "руби остро и прямо" in p_slavik["system_prompt"]
-    assert "вступиться за своего" in p_slavik["system_prompt"]
+    # 3. Relationship vector states facts; mechanical tone commands gone
     assert DEFAULT_STYLE_COACH_MODE == "full"
-    assert "дерзость" in EDITOR_STYLE_COACH_PROMPT.lower()
-    assert "не пиши за него готовые фразы" in EDITOR_STYLE_COACH_PROMPT.lower()
     rel_vec = format_relationship_vector(respect=2, trust=1, friction=8)
     assert "трение 8/10" in rel_vec
     assert "отвечаешь холодно" not in rel_vec
@@ -716,12 +710,10 @@ async def test_v13_hard_budgets_and_style_coach_editor_contract() -> None:
         sender_name="Макс",
         trigger_text="да ты опять таблицу химиков тащишь",
         recent_msgs=[],
-        mode="editor",
     )
     assert out["ok"] is True
-    assert out["mode"] == "editor"
-    assert captured["max_tokens"] == 240
-    assert len(out["hint"]) <= 280
+    assert captured["max_tokens"] == 700
+    assert out["hint"].startswith("Дерзко осадни")
 
 
 @pytest.mark.asyncio

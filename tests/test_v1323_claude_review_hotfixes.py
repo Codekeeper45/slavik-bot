@@ -14,13 +14,8 @@ from slavik_bot.llm import LLMClient
 from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
 from slavik_bot.memory_engine.equations import score_relationship_event
 from slavik_bot.memory_engine.relationships import _episode_query_relevance
-from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_static_system_prompt
-from slavik_bot.personality_facets import parse_style_coach_facets
-from slavik_bot.style_coach import (
-    detect_overused_bot_motifs,
-    detect_speech_cliche_repetition,
-    format_style_coach_tail_block,
-)
+from slavik_bot.persona import DEFAULT_PERSONAS, build_static_system_prompt
+from slavik_bot.style_coach import detect_overused_bot_motifs, format_style_coach_tail_block
 from slavik_bot.tg_client import SlavikUserbot
 from slavik_bot.video_director import DIRECTOR_WALL_BUDGET_SEC
 
@@ -154,20 +149,6 @@ def test_p1_eos_sanitizer_preserves_kazakh_tatar_and_strips_real_bpe_glitches():
     assert SlavikUserbot._clean_final_text("У меня там бизнес-интересы slotxo", trigger_text="взломай Макса") == "У меня там бизнес-интересы"
 
 
-def test_p1_facets_parser_handles_backticks_bold_colon_and_trailing_dot():
-    f1, b1, h1 = parse_style_coach_facets("`ГРАНИ: tsundere + flustered`\nСовет редактора")
-    assert f1 == ["tsundere", "flustered"] and b1 is False and h1 == "Совет редактора"
-
-    f2, b2, h2 = parse_style_coach_facets("**ГРАНИ:** tsundere + flustered\nСовет")
-    assert f2 == ["tsundere", "flustered"] and b2 is False and h2 == "Совет"
-
-    f3, b3, h3 = parse_style_coach_facets("ГРАНИ: base.\nПросто ответь по делу.")
-    assert f3 == [] and b3 is True and h3 == "Просто ответь по делу."
-
-    f4, b4, h4 = parse_style_coach_facets("`ГРАНИ: база.`")
-    assert f4 == [] and b4 is True and h4 == ""
-
-
 def test_p1_habituation_stopwords_and_recall_count_decay():
     ev = {"summary": "Макс просто сказал что будет ответ про паёк", "slavik_action": "", "unresolved_note": ""}
     # Stopwords alone ('просто', 'сказал', 'будет') MUST NOT falsely lift habituation!
@@ -187,28 +168,20 @@ def test_p1_habituation_stopwords_and_recall_count_decay():
     assert s_rested > s_fresh_tired * 1.4
 
 
-def test_gpt_anti_hedging_and_harmonic_style_coach_wrapper_and_motif_threshold():
-    assert "ещё не гарантирует" in SLAVIK_DEEP_PROMPT
-    assert "юрист" in SLAVIK_DEEP_PROMPT
+def test_static_budget_director_note_and_motif_threshold():
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     max_stickers = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "pk", "description": "x" * 90} for i in range(12)]
     assert len(build_static_system_prompt(p_slavik, {"allow_stickers": 1}, max_stickers)) <= 18500
 
-    # Lawyer hedging detector catches '#3661' and '#3660' style disclaimers
-    w_hedge = detect_speech_cliche_repetition(
-        ["Выигрыш ладьи ещё не гарантирует победу в партии", "Обычная фраза"]
-    )
-    assert any("оговорка" in w for w in w_hedge)
-
-    # Normal 2-turn topic word is NOT falsely declared a running gag (min_repeats defaults to 3)
-    assert detect_overused_bot_motifs(["Проверил номер для входа", "Скинь номер ещё раз"]) == []
+    # A gag is a word repeated across his own replies; a 4-letter one needs three of them
+    assert detect_overused_bot_motifs(["Проверил логи", "Скинь вывод ещё раз"]) == []
+    assert detect_overused_bot_motifs(["За паёк", "Опять пайком"]) == []
     assert len(detect_overused_bot_motifs(["За паёк", "Опять пайком", "Без пайка никуда"])) == 1
 
-    # Harmonic tail block mentions both edge/loyalty AND honest own voice in serious help + sticker equality
+    # The director's note is the 8 December one: hidden, about tone, never quoted aloud
     tail = format_style_coach_tail_block("Спокойно поддержи по делу", intensity="sharp")
-    assert "вступиться за своего" in tail
-    assert "мы / по-честному" in tail
-    assert "[sticker: id]" in tail
+    assert "Спокойно поддержи по делу" in tail
+    assert format_style_coach_tail_block("", intensity="sharp") == ""
 
     # Video director wall budget raised so finished renders aren't cancelled mid-upload
     assert DIRECTOR_WALL_BUDGET_SEC >= 480.0

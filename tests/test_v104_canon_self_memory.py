@@ -30,7 +30,7 @@ def test_core_leads_dynamic_block_and_static_prompt_keeps_its_budget():
     )
     assert dyn.startswith(SLAVIK_SELF_CORE)
     assert "### О СЕБЕ" in dyn and "Любит Factorio" in dyn
-    assert dyn.index("БАЗА ЛОРА СООБЩЕСТВА") < dyn.index("### О СЕБЕ")
+    assert dyn.index("БАЗА ЗНАНИЙ И ЛОР СООБЩЕСТВА") < dyn.index("### О СЕБЕ")
     assert "Ты бот по природе и живой по характеру" in SLAVIK_DEEP_PROMPT
     p = next(x for x in DEFAULT_PERSONAS if x["id"] == "slavik")
     st = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "p", "description": "x" * 90} for i in range(12)]

@@ -99,9 +99,7 @@ def test_1_soul_prompt_and_schemas():
     # Privacy intact
     for priv in ("ворзел", "буча", "мариупол", "киев", "общаг", "интисар", "васил", "психиатр", "надув", "груш", "стопы"):
         assert priv not in low, f"Private word leaked: {priv}"
-    # v13 Q8: honest epistemic humility instead of rigid "never say don't remember"
-    assert "Не выдумывай факты" in SLAVIK_DEEP_PROMPT
-    assert "по-человечески не помнить" in SLAVIK_DEEP_PROMPT
+    assert "НИКОГДА не говори «хз / не знаю / не помню" in SLAVIK_DEEP_PROMPT
     assert "ЛАТЕНТНЫЙ ВНУТРЕННИЙ МИР" in SLAVIK_DEEP_PROMPT
     static_sys = build_static_system_prompt(p_slavik, {"allow_stickers": 1}, [])
     assert len(static_sys) <= 18500

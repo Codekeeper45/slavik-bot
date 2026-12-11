@@ -1,26 +1,18 @@
-"""Living Personality State & Memory Support (v12.4.1 — Constitution Art. 2 compliant).
+"""Objective per-turn facts for Slavik (Constitution Art. 2): no tone, mood or intent is decided here.
 
-ZERO semantic regex/keyword classifiers! All contextual interpretation (depth, tone, conflict reading,
-debates, anti-sycophancy, curiosity, brevity) is performed strictly by AI models (StyleCoach + primary LLM).
+- MemeLifecycleTracker: how often a `media_vault` meme was sent in the last 48h, so overused memes rest.
+- OpenLoopCallbackTracker: 24h per-(chat, user, loop) cooldown on AI-extracted `open_loops`.
+- Voice parity («Камертон голоса»): real liked Slavik quotes, only when a fallback model answers or StyleCoach is out.
 
-This module provides ONLY objective, factual state & memory telemetry (<1ms per turn):
-- SessionMoodTracker: exponential 12-min decay from objective incoming emoji reactions + local night rhythm.
-- MemeLifecycleTracker: objective 48h usage count of sent `media_vault` memes so overused memes rest.
-- OpenLoopCallbackTracker: objective 24h per-(chat, user, loop) cooldown on AI-extracted `open_loops`.
-- Voice Parity Tuner («Камертон голоса»): 3 real top-liked Slavik quotes injected only when running on
-  non-flagship fallback models or without StyleCoach.
+The mood of the day is written by AI (`living_engine`), not computed from emoji reactions or the clock.
 """
 from __future__ import annotations
 
-import math
 import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
-
-TZ_LOCAL = timezone(timedelta(hours=5))
 
 # Primary flagship models whose native voice already holds full Slavik cadence cleanly
 _FLAGSHIP_VOICE_TOKENS: tuple[str, ...] = ("gpt-6.1-terra", "gpt-6.2-sol", "claude-opus", "claude-sonnet")
@@ -34,24 +26,13 @@ _DEFAULT_VOICE_ANCHORS: tuple[str, ...] = (
 
 
 @dataclass
-class MoodState:
-    energy: float = 0.0      # -1.0 (calm/night) .. +1.0 (lively)
-    sharpness: float = 0.0   # -1.0 (warm) .. +1.0 (playful/sharp)
-    tension: float = 0.0     # 0.0 .. +1.0 (accumulated negative/toxic reactions)
-    updated_at: float = 0.0
-
-
-@dataclass
 class PersonalityTurnGuidance:
-    mood_cue: str = ""
     open_loop_cue: str = ""
     meme_decay_cue: str = ""
     voice_parity_block: str = ""
 
     def render_dyn_block(self, *, max_chars: int = 520) -> str:
         lines: list[str] = []
-        if self.mood_cue:
-            lines.append(f"• {self.mood_cue}")
         if self.meme_decay_cue:
             lines.append(f"• {self.meme_decay_cue}")
         if self.open_loop_cue:
@@ -62,84 +43,6 @@ class PersonalityTurnGuidance:
         if self.voice_parity_block:
             body = (body + "\n" + self.voice_parity_block).strip() if body else self.voice_parity_block
         return body
-
-    def render_style_coach_snippet(self) -> str:
-        bits = [b for b in (self.mood_cue, self.meme_decay_cue) if b]
-        return " | ".join(bits)[:320]
-
-
-class SessionMoodTracker:
-    """In-memory bounded LRU tracking objective reaction momentum (12-min exponential half-life)."""
-
-    def __init__(self, *, half_life_sec: float = 720.0, max_chats: int = 64) -> None:
-        self.half_life_sec = max(60.0, float(half_life_sec))
-        self.max_chats = max(8, int(max_chats))
-        self._states: "OrderedDict[int, MoodState]" = OrderedDict()
-
-    def _decayed(self, st: MoodState, now: float) -> MoodState:
-        dt = max(0.0, now - float(st.updated_at or now))
-        factor = math.pow(0.5, dt / self.half_life_sec) if dt > 0 else 1.0
-        return MoodState(
-            energy=st.energy * factor,
-            sharpness=st.sharpness * factor,
-            tension=st.tension * factor,
-            updated_at=now,
-        )
-
-    def get(self, chat_id: int, *, now: Optional[float] = None) -> MoodState:
-        cid = int(chat_id)
-        ts = float(now if now is not None else time.time())
-        st = self._states.get(cid)
-        if st is None:
-            return MoodState(updated_at=ts)
-        return self._decayed(st, ts)
-
-    def update(
-        self,
-        chat_id: int,
-        *,
-        reaction_cat: str = "",
-        now: Optional[float] = None,
-    ) -> MoodState:
-        """Update mood strictly from objective incoming reaction categories (positive/funny/toxic)."""
-        cid = int(chat_id)
-        ts = float(now if now is not None else time.time())
-        cur = self.get(cid, now=ts)
-
-        d_e = 0.0
-        d_s = 0.0
-        d_t = 0.0
-        if reaction_cat == "funny":
-            d_e += 0.25
-            d_s += 0.25
-        elif reaction_cat == "positive":
-            d_e += 0.15
-            d_t -= 0.15
-        elif reaction_cat == "toxic":
-            d_t += 0.35
-
-        nxt = MoodState(
-            energy=max(-1.0, min(1.0, cur.energy + d_e)),
-            sharpness=max(-1.0, min(1.0, cur.sharpness + d_s)),
-            tension=max(0.0, min(1.0, cur.tension + d_t)),
-            updated_at=ts,
-        )
-        self._states[cid] = nxt
-        self._states.move_to_end(cid)
-        while len(self._states) > self.max_chats:
-            self._states.popitem(last=False)
-        return nxt
-
-    def format_cue(self, chat_id: int, *, now: Optional[float] = None) -> str:
-        st = self.get(chat_id, now=now)
-        hour = datetime.fromtimestamp(float(now if now is not None else time.time()), TZ_LOCAL).hour
-        if st.tension >= 0.55:
-            return "Факт момента: недавние реакции чата на твои реплики были негативными"
-        if st.sharpness >= 0.45 and st.tension < 0.35:
-            return "Факт момента: недавние твои реплики в этом чате хорошо зашли на смех"
-        if 1 <= hour < 7:
-            return "Локальное время: поздняя ночь (UTC+5)"
-        return ""
 
 
 class MemeLifecycleTracker:
@@ -310,14 +213,12 @@ def compose_personality_guidance(
     recent_bot_replies: Optional[Sequence[str]] = None,
     meme_hits: Optional[Sequence[dict[str, Any]]] = None,
     ripe_open_loops: Optional[Sequence[dict[str, Any]]] = None,
-    mood_tracker: Optional[SessionMoodTracker] = None,
     meme_tracker: Optional[MemeLifecycleTracker] = None,
     loop_tracker: Optional[OpenLoopCallbackTracker] = None,
     now: Optional[float] = None,
 ) -> tuple[PersonalityTurnGuidance, list[dict[str, Any]]]:
     """Assemble strictly objective state & memory context + fresh meme ranking (<1ms, zero semantic regex)."""
     ts = float(now if now is not None else time.time())
-    mood_cue = mood_tracker.format_cue(chat_id, now=ts) if mood_tracker is not None else ""
 
     ranked_memes = list(meme_hits or ())
     meme_decay_cue = ""
@@ -338,7 +239,6 @@ def compose_personality_guidance(
 
     return (
         PersonalityTurnGuidance(
-            mood_cue=mood_cue,
             open_loop_cue=loop_cue,
             meme_decay_cue=meme_decay_cue,
             voice_parity_block=vp_block,

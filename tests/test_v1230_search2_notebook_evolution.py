@@ -43,10 +43,7 @@ from slavik_bot.search_notebook import (
     sync_people_directory_from_db,
     upsert_person,
 )
-from slavik_bot.style_coach import (
-    build_style_coach_context,
-    detect_speech_cliche_repetition,
-)
+from slavik_bot.style_coach import build_style_coach_context
 from slavik_bot.tool_domains.memory_agency import handle_memory_tool
 from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
 from slavik_bot.tools import ToolContext, ToolExecutor
@@ -377,36 +374,13 @@ def test_controlled_self_evolution_and_dream_discoveries(tmp_path: Path) -> None
     asyncio.run(_run())
 
 
-def test_speech_freshness_tracker_without_regex_dynamic_level() -> None:
-    # Constitution Art. 2: NO regex dynamic-level classifier — AI models sense turn scale themselves!
+def test_style_coach_has_no_regex_judges_of_speech() -> None:
+    # Constitution Art. 2: the scale of a turn and stale wording are judged by AI, not by regex classifiers
     import slavik_bot.style_coach as sc_mod
-    assert not hasattr(sc_mod, "detect_dynamic_level")
-
-    # Single human use of antithesis should NOT trigger false alarm
-    fresh = [
-        "Не баг, а фича получается",
-        "Проверил логи, там 403 прилетел",
-        "Ладно, завтра в 18:51 сбросится",
-    ]
-    assert detect_speech_cliche_repetition(fresh) == []
-
-    # Repeated AI-slop / antithesis / opener / 4 consecutive '?' MUST trigger targeted freshness warnings
-    stale = [
-        "Ну, тут не просто баг, а системный провал?",
-        "Ну, по факту не проблема, а особенность?",
-        "По факту пазл сложился полностью?",
-        "Ну, не вопрос, а загадка?",
-    ]
-    warns = detect_speech_cliche_repetition(stale)
-    assert len(warns) >= 3
-    joined_w = " ".join(warns)
-    assert "не X, а Y" in joined_w
-    assert "по факту" in joined_w
-    assert "зачин" in joined_w
-
-    sc_ctx = build_style_coach_context(recent_bot_replies=stale)
-    # v13.5: Constitution Art. 2 — regex speech-cliche bans no longer injected into StyleCoach; recent replies passed cleanly
-    assert "НЕДАВНИЕ РЕПЛИКИ СЛАВИКА" in sc_ctx
+    for gone in ("detect_dynamic_level", "detect_speech_cliche_repetition", "format_motif_telemetry_line"):
+        assert not hasattr(sc_mod, gone), gone
+    sc_ctx = build_style_coach_context(recent_bot_replies=["Ну, по факту не проблема, а особенность?", "Проверил логи"])
+    assert "НЕДАВНИЕ РЕПЛИКИ СЛАВИКА" in sc_ctx and "по факту не проблема" in sc_ctx
 
 
 def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
@@ -428,7 +402,7 @@ def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
     assert len(s_sfw) <= 18500, f"SFW static_sys={len(s_sfw)}"
     assert len(s_nsfw) <= 18500, f"NSFW static_sys={len(s_nsfw)}"
 
-    # 3. Search notebook, self_evolution & freshness_nudge live strictly in dyn_ctx (never pollute static_sys!)
+    # 3. Search notebook & self_evolution live strictly in dyn_ctx (never pollute static_sys!)
     dyn = build_dynamic_context_block(
         chat={"chat_id": -1001, "title": "Test"},
         owner_id=1, owner_username="owner",
@@ -436,9 +410,7 @@ def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
         summary_row={}, matched_lore=[],
         search_notebook_block="• [F-1 19:00 | chat_search: MR Dealer] 10 постов",
         self_evolution_block="• [E-1 view] Тема: новый взгляд",
-        freshness_nudge="смени зачин",
     )
     assert "РАБОЧАЯ ТЕТРАДЬ ПОИСКА" in dyn and "F-1" in dyn
     assert "МОЙ ЖИВОЙ ОПЫТ И СДВИГИ" in dyn and "E-1" in dyn
-    assert "СВЕЖЕСТЬ РЕЧИ" in dyn
     assert "F-1" not in s_sfw and "E-1" not in s_sfw
