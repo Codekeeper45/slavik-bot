@@ -279,7 +279,6 @@ async def test_no_refs_and_style_consult_gating_and_honest_reactions(tmp_path: P
         art_spawned: list[dict] = []
         fake_art = types.SimpleNamespace(
             get_active_jobs=lambda cid: [],
-            extract_requested_participants=AsyncMock(return_value=[(99, "Кофе", "coffee")]),
             resolve_participant_in_chat=AsyncMock(return_value=None),
             spawn_background_art=lambda **kw: (art_spawned.append(kw), types.SimpleNamespace(job_id="j1"))[1],
         )
@@ -304,10 +303,9 @@ async def test_no_refs_and_style_consult_gating_and_honest_reactions(tmp_path: P
         out_on = await ex.execute("style_consult", {"facts": "факт", "intensity": "spicy"})
         assert "градус soft" in out_on
 
-        # 2. generate_art(no_refs=True) skips extract_requested_participants, skips pre_art_research, reports no_refs
+        # 2. generate_art(no_refs=True) ignores even explicit references and reports it
         out_art = await ex.execute("generate_art", {"prompt": "anime coffee mug", "no_refs": True, "participant_names": ["Кофе"]})
         assert "Без единого референса (no_refs)" in out_art
-        assert fake_art.extract_requested_participants.call_count == 0
         assert art_spawned and art_spawned[0]["no_refs"] is True and art_spawned[0]["participant_names"] == []
 
         # 3. Honest reaction normalizes VS16 (❤️ == ❤) and does NOT lie when Telegram drops it

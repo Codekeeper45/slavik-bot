@@ -155,7 +155,7 @@ async def run_all() -> None:
             art=_ArtStub(settings, db, llm, sender), fish=None, sandbox=None, settings=settings,
             chat={"chat_id": cid_art, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
             chat_id=cid_art, msg_id=4425, sender_id=settings.owner_id, sender_name="Owner",
-            trigger_text="Нарисуй Гемму и Мистраля", used_research_in_turn=True,
+            trigger_text="Нарисуй Гемму и Мистраля",
         )
         ex_art = ToolExecutor(tc_art)
         await ex_art.execute("generate_art", {"prompt": "Аниме-иллюстрация в стиле GTA-стикер: Гемма и Мистраль", "as_sticker": False})

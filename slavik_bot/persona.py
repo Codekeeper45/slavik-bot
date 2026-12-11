@@ -686,17 +686,19 @@ def build_dynamic_context_block(
             )
     if active_art_jobs:
         aj_lines = []
-        for j in active_art_jobs[:3]:
+        for j in active_art_jobs[-4:]:
             rp = j.get("refs_planned") or []
-            rp_s = f" | реальные рефы: {', '.join(str(x) for x in rp[:16])}" if rp else ""
+            rp_s = f" | рефы: {', '.join(str(x) for x in rp[:16])}" if rp else " | без рефов"
+            who = re.sub(r"\s+", " ", str(j.get("user_name") or "")).strip()[:40]
             aj_lines.append(
-                f"• Задание #{j.get('job_id','?')}: «{str(j.get('raw_request') or '')[:90]}» (идёт {j.get('age_sec', 0)}с, статус={j.get('status')}{rp_s})"
+                f"• Заказ #{j.get('job_id', '?')}{f' от {who}' if who else ''}: «{str(j.get('raw_request') or '')[:140]}» "
+                f"({j.get('age_sec', 0)} с{', уходит в чат' if j.get('status') == 'delivering' else ''}{rp_s})"
             )
         parts.append(
-            "\n### АКТИВНАЯ ГЕНЕРАЦИЯ В ЭТОМ ЧАТЕ (НЕ запускай дублирующий generate_art на «ну и где? / скоро?» или мимолётное уточнение — "
-            "если человек уточняет деталь, пока арт ещё рисуется, учитывай активный джоб и не жги вторую квоту впустую; "
-            "если спросят кого/что ты добавил, отвечай ЧЕСТНО по списку реальных рефов выше!)\n"
+            "\n### СЕЙЧАС РИСУЕТСЯ В ЭТОМ ЧАТЕ (придёт само)\n"
             + "\n".join(aj_lines)
+            + "\nДополнить такой заказ: `generate_art(amend_job_id=…, prompt=\"что изменить\")`, лимит не тратится. "
+            "Вызов без amend_job_id рисует отдельную картинку."
         )
     if recent_art_generations:
         import time as _t_art

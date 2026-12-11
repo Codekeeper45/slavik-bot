@@ -4,20 +4,23 @@ Every test runs on a real `Database`; nothing here touches Telegram or a model p
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from slavik_bot.art_pipeline import ArtJob, ArtPipeline
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.diagnostics import DiagnosticsMonitor
 from slavik_bot.living_engine import LivingEngine
 from slavik_bot.memory import MemoryManager
-from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_static_system_prompt
+from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_dynamic_context_block, build_static_system_prompt
 from slavik_bot.prompt_assembler import assemble_chat_messages
 from slavik_bot.style_coach import DEFAULT_STYLE_COACH_PROMPT, build_style_coach_context
 from slavik_bot.tg_client import SlavikUserbot
+from slavik_bot.tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
 from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
 
@@ -328,3 +331,216 @@ async def test_no_jab_when_the_judge_or_slavik_is_against(tmp_path: Path, case: 
         assert len(judge.states) == 1, "a clean-up is one question"
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------- art: the code reports, Slavik decides
+CID_ART = -100142
+REFS = "🎨 Без референсов (с нуля)"   # the factual line about references under every picture
+
+
+class _Painter:
+    """Image model, self-check and Slavik in one fake: `checks` are self-check verdicts, `calls` are Slavik's answers."""
+
+    def __init__(self, checks: list, calls: list):
+        self.checks, self.calls = list(checks), list(calls)
+        self.drawn: list[str] = []
+        self.asked: list[str] = []
+
+    async def generate_image(self, prompt, ref_images=None, model="", **kw):
+        self.drawn.append(prompt)
+        return f"PICTURE-{len(self.drawn)}".encode(), "image/png"
+
+    async def chat_complete(self, messages, **kw):
+        if kw.get("session_key") == "vision_art_qa":
+            problem = self.checks.pop(0) if self.checks else ""
+            return {"content": json.dumps({"ok": not problem, "severity": "critical" if problem else "none",
+                                           "problems": [problem] if problem else [], "repair_hint": "redraw the hand"})}
+        self.asked.append(messages[-1]["content"][0]["text"])
+        ans = self.calls.pop(0) if self.calls else ""
+        if isinstance(ans, Exception):
+            raise ans
+        return {"content": ans if isinstance(ans, str) else json.dumps(ans, ensure_ascii=False)}
+
+
+async def _draw(tmp_path: Path, painter: _Painter, *, as_sticker: bool = False):
+    db = Database(tmp_path / "art.db")
+    await db.connect()
+    sent: list[tuple[bytes, str]] = []
+
+    async def _send(client, chat_id, bio, caption="", **kw):
+        sent.append((bio.getvalue(), caption))
+        return 808
+
+    async def _me():
+        return SimpleNamespace(id=999, username="slavik_userbot")
+
+    try:
+        await db.upsert_chat(CID_ART, "Чат")
+        await db.save_message(CID_ART, 50, 10, "Алиса", "alice", None, "Славик, нарисуй кота с гитарой")
+        pipe = ArtPipeline(Settings(db_path=tmp_path / "art.db"), db, painter, SimpleNamespace(send_file_safe=_send))
+        job = ArtJob(job_id="j1", chat_id=CID_ART, user_id=10, user_name="Алиса", raw_request="Кот с гитарой", reply_to_msg_id=50)
+        await pipe._run_job(
+            job=job, client=SimpleNamespace(get_me=_me), chat=await db.get_chat(CID_ART), reply_to_msg_id=50, direct_prompt="",
+            participant_names=[], include_sender_avatar=False, ref_msg_ids=[], ref_media_ids=[], ref_urls=[],
+            extra_ref_paths=[], use_prompt_master=False, no_refs=True,
+        )
+        return job, sent, await db.get_message_by_id(CID_ART, 808)
+    finally:
+        await db.close()
+
+
+async def test_slavik_sends_a_flawed_picture_with_his_own_words(tmp_path: Path):
+    painter = _Painter(["у кота шесть пальцев"], [{"do": "send", "say": "лишние пальцы для лишних аккордов [react: 🔥]"}])
+    job, sent, row = await _draw(tmp_path, painter)
+    assert len(painter.drawn) == 1, "the code does not redraw on its own"
+    assert sent == [(b"PICTURE-1", "лишние пальцы для лишних аккордов\n\n" + REFS)]
+    assert row["text"] == "лишние пальцы для лишних аккордов", "he remembers what he wrote"
+    assert "шесть пальцев" in painter.asked[0] and "Кот с гитарой" in painter.asked[0] and "redo" in painter.asked[0]
+    assert job.status == "done" and job.qa_verdict.startswith("НАЙДЕНО")
+
+
+async def test_slavik_redraws_once_by_his_own_note(tmp_path: Path):
+    painter = _Painter(["у кота шесть пальцев", ""], [{"do": "redo", "fix": "пять пальцев на левой лапе"}])
+    job, sent, _ = await _draw(tmp_path, painter)
+    assert len(painter.drawn) == 2 and "пять пальцев на левой лапе" in painter.drawn[1]
+    assert sent == [(b"PICTURE-2", REFS)] and len(painter.asked) == 1
+    assert job.qa_verdict.startswith("ПЕРЕДЕЛАНО, теперь OK")
+
+
+async def test_second_defect_is_only_for_sending(tmp_path: Path):
+    painter = _Painter(["шесть пальцев", "теперь семь"], [{"do": "redo", "fix": "пять"}, {"do": "redo", "say": "", "fix": "ещё раз"}])
+    job, sent, _ = await _draw(tmp_path, painter)
+    assert len(painter.drawn) == 2, "one redraw at most"
+    assert "уже переделывал" in painter.asked[1] and "redo" not in painter.asked[1]
+    assert sent == [(b"PICTURE-2", REFS)] and "осталось: теперь семь" in job.qa_verdict
+
+
+@pytest.mark.parametrize("answer", ["не JSON", RuntimeError("model is down")])
+async def test_picture_goes_out_when_slavik_could_not_answer(tmp_path: Path, answer):
+    painter = _Painter(["шесть пальцев"], [answer])
+    _, sent, _ = await _draw(tmp_path, painter)
+    assert sent == [(b"PICTURE-1", REFS)] and len(painter.drawn) == 1
+
+
+async def test_clean_picture_goes_out_at_once(tmp_path: Path):
+    painter = _Painter([""], [])
+    _, sent, _ = await _draw(tmp_path, painter)
+    assert sent == [(b"PICTURE-1", REFS)] and painter.asked == []
+
+
+async def test_sandbox_picture_reports_the_remark_instead_of_redrawing(tmp_path: Path):
+    db = Database(tmp_path / "sync.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(CID_ART, "Чат")
+        painter = _Painter(["шесть пальцев"], [])
+        pipe = ArtPipeline(Settings(db_path=tmp_path / "sync.db"), db, painter, SimpleNamespace())
+        report: dict = {}
+        raw, _ = await pipe.generate_sync(client=None, chat=await db.get_chat(CID_ART), user_id=10, user_name="Алиса",
+                                          raw_request="кот", use_prompt_master=False, report=report)
+        assert raw == b"PICTURE-1" and len(painter.drawn) == 1 and "шесть пальцев" in report["self_check"]
+    finally:
+        await db.close()
+
+
+async def _order(tmp_path: Path, *, trigger: str, sender_id: int = 10, jobs: tuple = ()):
+    """Real `generate_art` on a real database and pipeline; the drawing itself is stubbed."""
+    db = Database(tmp_path / "order.db")
+    await db.connect()
+    settings = Settings(db_path=tmp_path / "order.db", owner_id=1000000001)
+    await db.upsert_chat(CID_ART, "Чат")
+    pipe = ArtPipeline(settings, db, SimpleNamespace(), SimpleNamespace())
+    pipe.jobs.extend(jobs)
+    spawned: list[dict] = []
+
+    def _spawn(**kw):
+        spawned.append(kw)
+        return ArtJob(job_id=f"new{len(spawned)}", chat_id=CID_ART, user_id=sender_id, user_name="", raw_request=kw["raw_request"])
+
+    async def _resolve(client, chat_id, name):
+        return (77, name, name.lower())
+
+    pipe.spawn_background_art = _spawn
+    pipe.resolve_participant_in_chat = _resolve
+    spent: list[str] = []
+
+    async def _quota(chat_id, user_id, kind="msg", **kw):
+        spent.append(kind)
+        return SimpleNamespace(allowed=True, reason="", warning_text="")
+
+    ctx = ToolContext(
+        client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(), quotas=SimpleNamespace(check_and_consume=_quota),
+        sender=SimpleNamespace(), art=pipe, fish=SimpleNamespace(), sandbox=SimpleNamespace(), settings=settings,
+        chat=await db.get_chat(CID_ART), chat_id=CID_ART, msg_id=60, sender_id=sender_id, sender_name="Алиса", trigger_text=trigger,
+    )
+    return db, pipe, ToolExecutor(ctx), spawned, spent
+
+
+def _running(job_id: str, text: str, *, user_id: int = 10, **kw) -> ArtJob:
+    return ArtJob(job_id=job_id, chat_id=CID_ART, user_id=user_id, user_name="Макс", raw_request=text, status="running", **kw)
+
+
+async def test_only_people_named_by_slavik_get_into_the_picture(tmp_path: Path):
+    db, _, ex, spawned, spent = await _order(tmp_path, trigger="Славик, нарисуй Макса, Кофе и Мурку за столом")
+    try:
+        await db.save_message(CID_ART, 1, 301, "Кофе", "coffee", None, "привет")
+        out = await ex.execute("generate_art", {"prompt": "Двое за столом", "participant_names": ["Макс"]})
+        assert spawned[0]["participant_names"] == ["Макс"] and "Рефы (только эти" in out and spent == ["art"]
+    finally:
+        await db.close()
+
+
+async def test_character_without_references_is_drawn_without_a_gate(tmp_path: Path):
+    db, _, ex, spawned, _ = await _order(tmp_path, trigger="нарисуй Миту из MiSide")
+    try:
+        out = await ex.execute("generate_art", {"prompt": "Мита из MiSide на заводе"})
+        assert len(spawned) == 1 and "СТОП" not in out
+    finally:
+        await db.close()
+
+
+async def test_similar_order_is_a_new_picture_unless_slavik_amends(tmp_path: Path):
+    mine, other = _running("mine1", "Рыжий кот в кафе"), _running("other1", "Рыжий кот в кафе у окна", user_id=20)
+    db, _, ex, spawned, spent = await _order(tmp_path, trigger="сделай его фон потемнее", jobs=(mine, other))
+    try:
+        await ex.execute("generate_art", {"prompt": "Рыжий кот в кафе ночью"})
+        assert len(spawned) == 1 and spent == ["art"], "similar words do not glue orders together"
+        out = await ex.execute("generate_art", {"prompt": "фон потемнее", "amend_job_id": "#mine1", "ref_msg_ids": [5]})
+        assert "Правка принята в заказ #mine1" in out and "Новые рефы" in out and spent == ["art"] and len(spawned) == 1
+        assert mine.pending_clarifications == ["фон потемнее"] and other.pending_clarifications == []
+        mine.status = "delivering"
+        out2 = await ex.execute("generate_art", {"prompt": "добавь снег", "amend_job_id": "mine1"})
+        assert out2.startswith("Ошибка") and "edit_mode=true" in out2
+        assert other.pending_clarifications == [], "somebody else's order is never amended instead"
+    finally:
+        await db.close()
+
+
+async def test_word_for_word_repeat_is_not_drawn_twice(tmp_path: Path):
+    db, pipe, ex, spawned, spent = await _order(tmp_path, trigger="нарисуй кота")
+    try:
+        job = _running("twin1", "Рыжий кот в кафе")
+        pipe._task_specs["task"] = (job, {"kind": "art", "chat_id": CID_ART, "user_id": 10, "raw_request": "рыжий кот  в кафе",
+                                          "participant_names": [], "ref_msg_ids": [], "ref_media_ids": [], "ref_urls": []})
+        out = await ex.execute("generate_art", {"prompt": "Рыжий кот в кафе"})
+        assert "Точно такой же заказ #twin1" in out and spawned == [] and spent == []
+        await ex.execute("generate_art", {"prompt": "Рыжий кот в кафе", "ref_msg_ids": [7]})
+        assert len(spawned) == 1, "the same words with another reference are another picture"
+    finally:
+        await db.close()
+
+
+def test_running_orders_are_shown_as_facts():
+    dyn = build_dynamic_context_block(
+        chat={"chat_id": CID_ART, "title": "Чат", "chat_type": "group"}, owner_id=1, owner_username="e", sender_id=2,
+        sender_name="Алиса", sender_username="alice", summary_row={}, matched_lore=[],
+        active_art_jobs=[dict(_running("mine1", "Рыжий кот").to_dict(), age_sec=40)],
+    )
+    assert "Заказ #mine1 от Макс: «Рыжий кот»" in dyn and "amend_job_id" in dyn and "НЕ запускай" not in dyn
+
+
+def test_art_tool_explains_names_and_amending():
+    f = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "generate_art")
+    props = f["parameters"]["properties"]
+    assert "КАЖДОГО" in props["participant_names"]["description"] and "amend_job_id" in props
+    assert len(TOOL_SCHEMAS) == 54 and len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100

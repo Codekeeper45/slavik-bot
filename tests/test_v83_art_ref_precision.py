@@ -233,7 +233,6 @@ async def test_4_generate_art_no_programmatic_self_ref_block_and_respects_edit_m
 
         art_stub = SimpleNamespace(
             get_active_jobs=lambda c: [],
-            extract_requested_participants=AsyncMock(return_value=[]),
             resolve_participant_in_chat=AsyncMock(return_value=None),
             spawn_background_art=_fake_spawn,
         )
@@ -248,7 +247,6 @@ async def test_4_generate_art_no_programmatic_self_ref_block_and_respects_edit_m
             msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
             reply_to_id=740918,
             is_owner_verified=False, trigger_text="вот реф, добавь его в новую сцену на Марсе",
-            used_research_in_turn=True,
         )
         ex_new = ToolExecutor(ctx_new)
         out_new = await ex_new.execute("generate_art", {
@@ -272,7 +270,6 @@ async def test_4_generate_art_no_programmatic_self_ref_block_and_respects_edit_m
             msg_id=743800, sender_id=1000000001, sender_name="Owner",
             reply_to_id=740799,
             is_owner_verified=True, trigger_text="поправь тут руку и сделай фон теплее",
-            used_research_in_turn=True,
         )
         ex_edit = ToolExecutor(ctx_edit)
         out_edit = await ex_edit.execute("generate_art", {

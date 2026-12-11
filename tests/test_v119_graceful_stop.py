@@ -30,15 +30,3 @@ def test_sigterm_lets_shutdown_code_run():
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert "FINALLY_RAN" in r.stdout, (r.returncode, r.stderr[-500:])
     assert r.returncode == 0
-
-
-def test_art_caption_names_a_defect_the_redraw_left():
-    from slavik_bot.art_pipeline import qa_defect_note
-    assert qa_defect_note("OK") == "" and qa_defect_note("ПЕРЕГЕНЕРИРОВАНО, проверка OK (было: x)") == ""
-    assert qa_defect_note("") == "" and qa_defect_note("пропущена (ошибка проверки)") == ""
-    v = ("ПЕРЕГЕНЕРИРОВАНО, но осталось: В третьем кадре за дверью появляется Мурка, хотя промпт запрещает её. "
-         "При этом другое требование " + "очень " * 80 + "длинное.")
-    note = qa_defect_note(v)
-    assert note.startswith("Самопроверка: не всё вышло. В третьем кадре") and "Мурка" in note
-    assert len(note) < 320
-    assert qa_defect_note("НАЙДЕНО, перегенерация не удалась: Лишняя рука.").endswith("Лишняя рука.")

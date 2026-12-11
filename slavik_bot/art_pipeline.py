@@ -68,27 +68,6 @@ def _user_facing_error(e: BaseException) -> str:
     return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
 
 
-def qa_defect_note(verdict: str, limit: int = 260) -> str:
-    """One honest caption line when the art's self-check left a defect unfixed; '' when it is fine."""
-    v = str(verdict or "")
-    for prefix in ("ПЕРЕГЕНЕРИРОВАНО, но осталось:", "НАЙДЕНО, перегенерация не удалась:", "НАЙДЕНО:"):
-        if v.startswith(prefix):
-            hint = v[len(prefix):].strip()
-            break
-    else:
-        return ""
-    if not hint:
-        return ""
-    out = ""
-    for sent in re.split(r"(?<=[.!?…])\s+", hint):
-        if out and len(out) + 1 + len(sent) > limit:
-            break
-        out = f"{out} {sent}".strip()
-    if len(out) > limit:
-        out = out[:limit].rsplit(" ", 1)[0].rstrip(",;:—-") + "…"
-    return f"Самопроверка: не всё вышло. {out}"
-
-
 def _vision_part(raw: bytes, mime: str, max_side: int = 1280) -> dict[str, Any]:
     """Image content part for a vision LLM call: downscales and JPEG-compresses oversized PNGs to keep payload bounded."""
     data, out_mime = raw, (mime or "image/jpeg")
@@ -336,6 +315,10 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
     return out_stickers
 
 
+# Statuses in which a background order can still take a correction
+_AMENDABLE_STATUSES = ("queued", "running", "qa_repair", "clarification_edit")
+
+
 @dataclass
 class ArtJob:
     job_id: str
@@ -343,7 +326,7 @@ class ArtJob:
     user_id: int
     user_name: str
     raw_request: str
-    status: str = "queued"  # queued | running | qa_repair | done | failed
+    status: str = "queued"  # queued | running | qa_repair | clarification_edit | delivering | done | failed
     model: str = ""
     refs_count: int = 0
     refs_planned: list[str] = field(default_factory=list)
@@ -1016,85 +999,6 @@ class ArtPipeline:
                 pass
         return list(roster.values())
 
-    async def extract_requested_participants(
-        self, client: Optional[TelegramClient], chat_id: int, text: str, *, exclude_bot_id: int = 0
-    ) -> list[tuple[int, str, str]]:
-        """Auto-detect real chat members mentioned by name/declension/translit/@username in text (works even for Muuuuuuurs, 𝐉𝐞𝐧𝐧𝐢𝐟𝐞𝐫, 𝐕𝐮𝐥𝐜𝐚𝐧!)."""
-        raw_t = str(text or "").strip()
-        if not raw_t:
-            return []
-        roster = await self._get_chat_roster(client, chat_id, limit=35) if client else []
-        if not roster:
-            # Fallback to DB-only roster when client is None (unit tests / offline)
-            try:
-                recent = await self.db.get_recent_messages(chat_id, limit=250)
-                seen_r: dict[int, dict[str, Any]] = {}
-                for m in reversed(recent):
-                    uid = int(m.get("sender_id") or 0)
-                    if uid <= 0 or uid in seen_r:
-                        continue
-                    seen_r[uid] = {
-                        "user_id": uid,
-                        "name": (m.get("sender_name") or str(uid))[:64],
-                        "username": (m.get("sender_username") or "")[:40],
-                        "is_bot": bool(m.get("is_bot")),
-                    }
-                roster = list(seen_r.values())
-            except Exception:
-                return []
-        req_tokens = re.findall(r"[@A-Za-zА-Яа-яЁё0-9_]{3,}", raw_t)
-        _stop = {
-            "славик", "славика", "славику", "славиком", "slavik",
-            "мем", "арт", "аву", "авы", "авой", "аватар", "аватары", "аватарку", "аватарки",
-            "про", "его", "него", "её", "нее", "них", "ещё", "еще", "все", "всех", "вместе",
-            "нарисуй", "сгенерируй", "сделай", "добавь", "убери", "удали", "перерисуй", "переделай",
-            "используй", "реф", "рефы", "реферов", "референс", "референсы", "стиле", "стиль",
-            "комикс", "манга", "мангу", "стикер", "стикеры", "скейт", "скейте", "одном", "одной",
-            "катаются", "едут", "рядом", "вместе", "чат", "чата", "чате", "участник", "участники",
-            "участников", "портрет", "картинку", "арты", "парни", "парней", "ребята", "ребят",
-            "four", "three", "young", "guys", "comic", "manga", "style", "panel", "skateboard",
-            "together", "with", "from", "into", "over", "under", "train", "sunset", "panic",
-            "the", "and", "for", "are", "but", "not", "you", "all", "can", "her", "his", "him", "she",
-            "one", "two", "out", "our", "who", "its", "man", "men", "boy", "girl", "red", "blue",
-            "dark", "light", "coat", "hat", "bag", "bank", "cat", "dog", "art", "photo", "scene",
-            "shot", "wide", "close", "soft", "warm", "cold", "film", "lens", "hand", "face", "eyes",
-            "hair", "left", "right", "back", "front", "side", "high", "low", "deep", "rich", "pure",
-            "true", "real", "like", "look", "make", "take", "hold", "stand", "wearing", "holding",
-            "standing", "looking", "vibrant", "anime", "heist", "money", "mask", "guard", "street",
-            "night", "city", "room", "door", "wall", "floor", "table", "chair", "window", "shadow",
-            "shadows", "lighting", "background", "foreground", "character", "characters", "female",
-            "male", "woman", "portrait", "detailed", "cinematic", "dramatic", "natural", "grain",
-        }
-        hits: list[tuple[int, str, str]] = []
-        seen_uids: set[int] = set()
-        for tok in req_tokens:
-            is_at = tok.startswith("@")
-            tl = tok.lower().lstrip("@")
-            if (len(tl) < 3 if is_at else len(tl) < 4) or tl in _stop:
-                continue
-            best_sc = 0.0
-            best_item: Optional[dict[str, Any]] = None
-            thr = 0.84 if tok.startswith("@") else 0.86
-            for r_item in roster:
-                uid_r = int(r_item.get("user_id") or 0)
-                if uid_r <= 0 or uid_r in seen_uids:
-                    continue
-                if exclude_bot_id and uid_r == int(exclude_bot_id):
-                    continue
-                if r_item.get("is_bot"):
-                    continue
-                sc = name_match_score(tok, r_item.get("name") or "", r_item.get("username") or "")
-                if sc >= thr and sc > best_sc:
-                    best_sc = sc
-                    best_item = r_item
-            if best_item is not None:
-                uid_b = int(best_item["user_id"])
-                seen_uids.add(uid_b)
-                hits.append((uid_b, str(best_item.get("name") or uid_b), str(best_item.get("username") or "")))
-                if len(hits) >= 5:
-                    break
-        return hits
-
     async def resolve_participant_in_chat(
         self, client: TelegramClient, chat_id: int, query: str
     ) -> Optional[tuple[int, str, str]]:
@@ -1539,11 +1443,27 @@ class ArtPipeline:
         for j in self.jobs:
             if int(j.chat_id) != int(chat_id):
                 continue
-            if j.status in ("queued", "running", "qa_repair", "clarification_edit") and (now - float(j.created_at or 0.0)) <= max_age_sec:
+            if j.status in (*_AMENDABLE_STATUSES, "delivering") and (now - float(j.created_at or 0.0)) <= max_age_sec:
                 d = j.to_dict()
                 d["age_sec"] = max(0, int(now - float(j.created_at or now)))
                 out.append(d)
         return out
+
+    def running_twin(self, *, chat_id: int, user_id: int, raw_request: str, **refs: Any) -> Optional[ArtJob]:
+        """The very same order (text and references) of this person that is still being drawn: a repeated call."""
+        def _norm(t: Any) -> str:
+            return re.sub(r"\s+", " ", str(t or "")).strip().lower()
+
+        for job, spec in self._task_specs.values():
+            if (
+                spec.get("kind") == "art"
+                and int(spec.get("chat_id") or 0) == int(chat_id)
+                and int(spec.get("user_id") or 0) == int(user_id)
+                and _norm(spec.get("raw_request")) == _norm(raw_request)
+                and all(list(spec.get(k) or []) == list(v or []) for k, v in refs.items())
+            ):
+                return job
+        return None
 
     def attach_clarification_to_active_job(
         self,
@@ -1569,14 +1489,16 @@ class ArtPipeline:
         cands = [
             j for j in self.jobs
             if int(j.chat_id) == int(chat_id)
-            and j.status in ("queued", "running", "qa_repair", "clarification_edit")
-            and (now - float(j.created_at or 0.0)) <= max_age_sec
+            and j.status in _AMENDABLE_STATUSES
+            and (target_job_id or (now - float(j.created_at or 0.0)) <= max_age_sec)
         ]
         if not cands:
             return None
         job = None
         if target_job_id:
             job = next((j for j in reversed(cands) if j.job_id == target_job_id), None)
+            if job is None:
+                return None  # that very order is finished or unknown: never amend somebody else's instead
         if job is None and reply_to_msg_id:
             job = next((j for j in reversed(cands) if int(j.reply_to_msg_id or 0) == int(reply_to_msg_id)), None)
         if job is None and user_id:
@@ -2024,21 +1946,12 @@ class ArtPipeline:
                     + ", ".join(job_avatar_people)
                 ] + plan_checklist[:19]
 
-            # 4. Fandom DB local character reference context (inject lore images ONLY in new scenes with NO explicit visual refs!)
+            # 4. Community lore that matches the order: text notes only, pictures are picked by Slavik himself
             fq_hay = " ".join(str(x) for x in (plan.get("fandom_queries") or [])) + " " + job.raw_request
             matched_lore = await self.db.search_lore(fq_hay, limit=4, chat_id=job.chat_id, kind="community")
             pre_slugs = {lr.get("slug") for lr in pre_lore}
             lore_text_notes: list[str] = []
             for lr in matched_lore:
-                ip = (lr.get("image_path") or "").strip()
-                if not no_refs and not edit_mode and not has_explicit_visual_refs and ip and Path(ip).is_file() and len(ref_images) < 6:
-                    raw = await asyncio.to_thread(Path(ip).read_bytes)
-                    mime = "image/png" if ip.lower().endswith(".png") else "image/jpeg"
-                    ref_images.append((raw, mime))
-                    l_title = re.sub(r"\s+", " ", str(lr.get("title") or "")).strip()[:45]
-                    ref_sources.append(f"лор ({l_title[:35]})")
-                    ref_entries.append({"kind": "lore", "title": l_title[:35]})
-                    ref_labels.append(f"Reference image #{len(ref_images)} (canon lore sheet for {l_title}) — strictly preserve this character design in the brand new scene.")
                 l_content = str(lr.get("content") or "").strip()
                 if l_content and (not use_prompt_master or lr.get("slug") not in pre_slugs):
                     lore_text_notes.append(f"{lr.get('title', '')}: {l_content[:200]}")
@@ -2098,7 +2011,8 @@ class ArtPipeline:
 
             await _drain_late_clarifications()
 
-            # 5. Optional Visual QA + 1 auto-repair
+            # 5. Optional visual self-check: it only reports, what to do about a remark is Slavik's call
+            slavik_words = ""
             qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
             if qa_on:
                 vis_model = (
@@ -2121,24 +2035,41 @@ class ArtPipeline:
                 else:
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint:
-                    job.status = "qa_repair"
-                    repaired_prompt = _build_qa_repair_prompt(prompt, hint, edit_mode=bool(edit_mode))
-                    try:
-                        img_bytes2, mime2 = await self.llm.generate_image(repaired_prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
-                        ok2, hint2 = await self.visual_qa_check(img_bytes2, mime2, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
-                        img_bytes, mime = img_bytes2, mime2
-                        if ok2 and hint2 == "qa_skipped":
-                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, повторная проверка пропущена (было: {hint[:180]})"
-                        elif ok2:
-                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, проверка OK (было: {hint[:200]})"
+                    from .art_review import ask_slavik_about_art
+
+                    async def _slavik_decides(remark: str, *, redone: bool):
+                        return await ask_slavik_about_art(
+                            db=self.db, llm=self.llm, settings=self.settings, chat=chat, author=job.user_name,
+                            order=job.raw_request, remark=remark,
+                            image_part=await asyncio.to_thread(_vision_part, img_bytes, mime),
+                            can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
+                        )
+
+                    call = await _slavik_decides(hint, redone=False)
+                    if call.redo:
+                        job.status = "qa_repair"
+                        try:
+                            img_bytes, mime = await self.llm.generate_image(
+                                _build_qa_repair_prompt(prompt, call.fix, edit_mode=bool(edit_mode)),
+                                ref_images=ref_images, model=img_model, **_nsfw_kw,
+                            )
+                        except Exception as re_err:
+                            log.warning("Redraw asked by Slavik failed, the first picture stays: %s", re_err)
+                            job.qa_verdict = f"НАЙДЕНО, переделать не получилось: {hint[:300]}"
+                            call = await _slavik_decides(f"{hint} (переделать не получилось, картинка прежняя)", redone=True)
                         else:
-                            job.qa_verdict = f"ПЕРЕГЕНЕРИРОВАНО, но осталось: {hint2[:300]}"
-                    except Exception as re_err:
-                        log.warning("Visual QA repair failed, using original: %s", re_err)
-                        job.qa_verdict = f"НАЙДЕНО, перегенерация не удалась: {hint[:300]}"
+                            ok2, hint2 = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                            if ok2 or not hint2:
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО, теперь OK (было: {hint[:200]})"
+                            else:
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {hint2[:300]}"
+                                call = await _slavik_decides(hint2, redone=True)
+                        job.status = "running"
+                    slavik_words = call.say
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
             await _drain_late_clarifications()
+            job.status = "delivering"  # from here on the order can no longer be amended
 
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
@@ -2187,16 +2118,13 @@ class ArtPipeline:
                     allow_tg_links=art_allow_links,
                     as_html=False,
                 )
-                defect = qa_defect_note(job.qa_verdict)
-                if defect:
-                    # the self-check found a defect the redraw did not fix: say so instead of passing it off as
-                    # done (08.12 review: 5 of 15 arts went out with a known defect and no word about it).
-                    # Trim the reference prefix first so the honest defect line is never silently chopped at 1000 chars.
+                if slavik_words:
+                    # His own line about the picture goes above the references
                     base_cap = (art_caption or "").rstrip()
-                    room = max(0, 1000 - len(defect) - (2 if base_cap else 0))
+                    room = max(0, 1000 - len(slavik_words) - (2 if base_cap else 0))
                     if len(base_cap) > room:
                         base_cap = base_cap[: max(0, room - 1)].rstrip() + "…" if room > 1 else ""
-                    art_caption = (f"{base_cap}\n\n{defect}" if base_cap else defect).strip()[:1000]
+                    art_caption = (f"{slavik_words}\n\n{base_cap}" if base_cap else slavik_words).strip()[:1000]
                 job.delivered = True
                 if album is not None and album_slot >= 0:
                     # Part of this turn's album: wait until every picture of the turn is ready, go out together.
@@ -2260,7 +2188,7 @@ class ArtPipeline:
                         sender_name=self.settings.bot_name,
                         sender_username=(getattr(me, "username", "") or "") if me else "",
                         reply_to_msg_id=reply_to_msg_id,
-                        text="",
+                        text=slavik_words,
                         media_type=mtype_saved,
                         media_desc=mdesc_saved,
                         is_bot=True,
@@ -2272,7 +2200,7 @@ class ArtPipeline:
                             chat_id=job.chat_id,
                             msg_id=int(sent_id),
                             author=self.settings.bot_name,
-                            text="",
+                            text=slavik_words,
                             media_desc=mdesc_saved,
                             thread_id=int(thread_id or 0),
                         )
@@ -2970,8 +2898,11 @@ class ArtPipeline:
         ref_notes: str = "",
         edit_mode: bool = False,
         use_prompt_master: bool = True,
+        report: Optional[dict[str, Any]] = None,
     ) -> tuple[bytes, str]:
-        """Synchronous art pipeline for Python Sandbox generate_image() / generate_art_to_file() RPC."""
+        """Synchronous art pipeline for Python Sandbox generate_image() / generate_art_to_file() RPC.
+
+        A remark of the visual self-check goes into `report["self_check"]`: redrawing is the caller's decision."""
         chat_id = int(chat.get("chat_id") or 0)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         lore_rows = [
@@ -3060,12 +2991,6 @@ class ArtPipeline:
                 raw_request=raw_request, checklist=list(plan.get("checklist") or []),
                 ref_images=ref_images, ref_labels=ref_labels, edit_mode=edit_mode,
             )
-            if not ok and hint:
-                try:
-                    img_bytes, mime = await self.llm.generate_image(
-                        _build_qa_repair_prompt(prompt, hint, edit_mode=bool(edit_mode)),
-                        ref_images=ref_images, model=img_model, **_nsfw_kw_s,
-                    )
-                except Exception:
-                    pass
+            if report is not None and not ok and hint:
+                report["self_check"] = hint[:700]
         return img_bytes, mime

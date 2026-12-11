@@ -48,17 +48,9 @@ def test_2_lazy_shrug_gate() -> None:
         assert not hasattr(SlavikUserbot, gone), gone
 
 
-def test_3_general_pre_art_canon_gate() -> None:
-    assert ToolExecutor._needs_art_canon_check('Нарисуй мне кота "сюся"', "Милый котёнок", False) is True
-    assert ToolExecutor._needs_art_canon_check("Нарисуй Миту из MiSide", "Anime girl", False) is True
-    assert ToolExecutor._needs_art_canon_check("Нарисуй Гемму и Мистраля", "Два героя", False) is True
-    assert ToolExecutor._needs_art_canon_check("Сделай стикер с котом", "Кот", True) is True
-    assert ToolExecutor._needs_art_canon_check("О нарисуй мне кота рыжего", "Рыжий полосатый кот", False) is False
-    assert ToolExecutor._needs_art_canon_check("Нарисуй чашку кофе на столе", "Чашка горячего кофе у окна", False) is False
-    assert ToolExecutor._needs_art_canon_check("нарисуй неонового кота под дождём", "Neon Cyberpunk Cat in Rain, Tokyo Rooftop", False) is False
-    assert ToolExecutor._needs_art_canon_check('нарисуй кота с табличкой "привет"', "Cat holding sign привет", False) is False
-    assert ToolExecutor._needs_art_canon_check("", "Нарисуй Миту Заводчанку из MiSide на заводе", False) is True
-    print("[PASS 3] General Pre-Art Canon Gate catches quoted memes & named characters, allows generic scenes")
+def test_3_no_pre_art_canon_gate() -> None:
+    # Whether a picture needs references first is Slavik's decision
+    assert not hasattr(ToolExecutor, "_needs_art_canon_check")
 
 
 async def test_4_lore_stemming_and_prompt_master_canon() -> None:
@@ -275,7 +267,7 @@ async def test_9_passive_other_bot_logging_never_triggers() -> None:
 async def main() -> None:
     test_1_prompt_diet_and_schema_budget()
     test_2_lazy_shrug_gate()
-    test_3_general_pre_art_canon_gate()
+    test_3_no_pre_art_canon_gate()
     await test_4_lore_stemming_and_prompt_master_canon()
     await test_5_dialogue_hydration_and_bot_anchor()
     test_6_compress_response_hardening()

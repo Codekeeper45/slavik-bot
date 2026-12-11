@@ -4,20 +4,6 @@ from ._shared import *  # noqa: F401,F403
 from .batch_helpers import MAX_ART_PARTICIPANTS
 
 
-_FRESH_ART_RE = re.compile(
-    r"^\s*(?:нарисуй|сгенерир\w*|создай|изобраз\w*|сделай\s+(?:(?:\w+\s+){0,2}?)(?:арт|картин\w*|рисун\w*|"
-    r"портрет|стикер|комикс|мем|аватар\w*|аву|авк\w*|обложк\w*|иллюстрац\w*|обо\w*|баннер\w*|постер\w*))\b")
-
-
-def is_fresh_art_order(prompt: str, *, edit_mode: bool, replied_to_job: bool, overlap: float, same_user: bool) -> bool:
-    """A new picture order, not an amendment or a repeat of the art already being drawn in this chat. Someone else's
-    order for something else is never a duplicate (08.12 #2990: «зимняя аватарка» for ai was refused as a dup of
-    Owner's group art and never drawn)."""
-    if edit_mode or replied_to_job or overlap >= 0.45:
-        return False
-    return bool(_FRESH_ART_RE.match(prompt.lower())) or (not same_user and overlap < 0.25)
-
-
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -335,6 +321,9 @@ class ToolDispatchMixin:
                     parts.append(f"WORKSPACE FILES: {', '.join(res['files'][:20])}")
                 if res.get("vars"):
                     parts.append(f"PERSISTENT VARS: {', '.join(res['vars'][:20])}")
+                if c.repl_notes:
+                    parts.append("ЗАМЕТКИ: " + " | ".join(c.repl_notes[:4]))
+                    c.repl_notes.clear()
                 _sent_now = c.sent_files_log_in_turn[_sent_before:]
                 if _sent_now:
                     parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!): {', '.join(_sent_now)}")
@@ -365,84 +354,21 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание картинки."
-                # Anti-duplicate & mid-flight clarification guard (#2112: links strictly to explicit job/reply/amendment!)
-                active_jobs = c.art.get_active_jobs(c.chat_id)
-                # Jobs of THIS turn are a planned batch (several pictures in one album), not duplicates.
-                if active_jobs and c.art_jobs_spawned_in_turn == 0:
-                    # Prefer a job matching the user's reply_to_id, otherwise the user's own active job
-                    aj = (
-                        next((j for j in reversed(active_jobs) if c.reply_to_id and int(j.get("reply_to_msg_id") or 0) == int(c.reply_to_id)), None)
-                        or next((j for j in reversed(active_jobs) if c.sender_id and int(j.get("user_id") or 0) == int(c.sender_id)), None)
-                        or active_jobs[-1]
-                    )
-                    age_s = int(aj.get("age_sec") or 0)
-                    same_user = bool(c.sender_id and int(aj.get("user_id") or 0) == int(c.sender_id))
-                    replied_to_job = bool(c.reply_to_id and int(aj.get("reply_to_msg_id") or 0) == int(c.reply_to_id))
-                    p_words = set(re.findall(r"[a-zа-яё0-9]{4,}", prompt.lower()))
-                    aj_words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(aj.get("raw_request") or "").lower()))
-                    overlap = (len(p_words & aj_words) / float(max(1, min(len(p_words), len(aj_words))))) if (p_words and aj_words) else 0.0
-                    # Match user intent regexes against user's actual Russian trigger_text (not LLM's English art prompt!)
-                    _intent_txt = (c.trigger_text or "").strip() or prompt
-                    # A brand-new standalone order starting with «нарисуй/сгенерируй/создай...» with low overlap is NEVER hijacked as an amendment!
-                    is_fresh_standalone_order = is_fresh_art_order(
-                        _intent_txt, edit_mode=bool(args.get("edit_mode", False)), replied_to_job=replied_to_job,
-                        overlap=overlap, same_user=same_user)
-                    is_amendment_phrase = bool(
-                        re.search(
-                            r"^\s*(?:и\s+|а\s+|ещ[её]\s+|только\s+)?(?:добав\w*|убер\w*|поменя\w*|измен\w*|подправ\w*|сделай\s+(?:его|её|ее|их|фон|цвет|глаза|руки)|вместо|без\s+)",
-                            _intent_txt.lower(),
-                        )
-                    )
-                    is_clarification_like = bool(
-                        same_user
-                        and age_s < 120
-                        and not is_fresh_standalone_order
-                        and (
-                            bool(args.get("edit_mode", False))
-                            or replied_to_job
-                            or overlap >= 0.45
-                            or is_amendment_phrase
-                        )
-                    )
-                    if is_clarification_like and hasattr(c.art, "attach_clarification_to_active_job"):
-                        fold_res = c.art.attach_clarification_to_active_job(
-                            c.chat_id,
-                            prompt,
-                            user_id=c.sender_id,
-                            target_job_id=str(aj.get("job_id") or ""),
-                            reply_to_msg_id=int(c.reply_to_id or 0),
-                        )
-                        if fold_res and fold_res.get("folded"):
-                            return (
-                                f"Уточнение вшито прямо в уже идущую генерацию #{fold_res['job_id']} (идёт {fold_res['age_sec']}с) — "
-                                "лишний дубль не запускаю и дополнительную квоту не трачу! Коротко скажи в чате, что учёл правку."
-                            )
-                        if fold_res and fold_res.get("queued_late_edit"):
-                            return (
-                                f"Уточнение поставлено в автоматическую доправку сразу после текущего рендера #{fold_res['job_id']} "
-                                f"(идёт {fold_res['age_sec']}с) — пайплайн сам применит правку к готовому кадру перед доставкой, "
-                                "параллельный дубль и вторую квоту не трачу! Коротко скажи в чате, что правка подхватится в этой же выдаче."
-                            )
-                    is_explicit_redo = bool(re.search(r"\b(ещ[её]\s+раз|перегенер\w*|передел\w*|разукрас\w*|измен\w*|заново|друг\w+)\b", prompt.lower()))
-                    # Allow retrying a distinct/failed album slot (different ref_msg_ids from running jobs, #2591)
-                    _req_mids = {int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()}
-                    _running_mids: set[int] = set()
-                    for _j_item in active_jobs:
-                        for _rp in (_j_item.get("refs_planned") or []):
-                            for _m_id in re.findall(r"#(\d+)", str(_rp)):
-                                _running_mids.add(int(_m_id))
-                    is_distinct_slot_retry = bool(_req_mids and _req_mids.isdisjoint(_running_mids))
-                    if (
-                        not is_distinct_slot_retry
-                        and (
-                            (not c.is_owner and age_s < 210 and not is_fresh_standalone_order)
-                            or (age_s < 200 and overlap >= 0.45 and not is_explicit_redo)
-                        )
-                    ):
+                # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
+                amend_id = str(args.get("amend_job_id") or "").strip().lstrip("#")
+                if amend_id:
+                    res_am = c.art.attach_clarification_to_active_job(c.chat_id, prompt, target_job_id=amend_id)
+                    if not res_am:
                         return (
-                            f"В этом чате прямо сейчас уже рисуется арт #{aj['job_id']} («{str(aj.get('raw_request') or '')[:80]}», идёт {age_s}с). "
-                            "Дубль не запускаю — коротко скажи в чате, что картинка ещё дорисовывается и скоро будет."
+                            f"Ошибка: заказ #{amend_id} сейчас не рисуется (уже готов, уходит в чат или такого нет), поправить на ходу нельзя. "
+                            "Готовую картинку правят новым вызовом: edit_mode=true и её сообщение в ref_msg_ids."
                         )
+                    when = "учтётся сразу" if res_am.get("folded") else "ляжет на готовый кадр перед отправкой"
+                    has_new_refs = any(args.get(k) for k in ("ref_msg_ids", "ref_media_ids", "ref_urls", "participant_names", "include_sender_avatar"))
+                    return (
+                        f"Правка принята в заказ #{amend_id} (рисуется {res_am['age_sec']} с), {when}. Лимит не потрачен, картинка придёт сама."
+                        + (" Новые рефы в идущий заказ не попадают, для них нужен отдельный." if has_new_refs else "")
+                    )
                 no_refs_arg = bool(args.get("no_refs", False))
                 media_ids: list[int] = []
                 ref_urls: list[str] = []
@@ -473,58 +399,8 @@ class ToolDispatchMixin:
                         except Exception:
                             pass
 
-                    # v4.1+: Auto-extract chat members the HUMAN named in the request (stretched nicks, Unicode fonts), even if the
-                    # model forgot participant_names. Only the user's words are scanned (never Slavik's scene prompt).
-                    if len(p_raw) < MAX_ART_PARTICIPANTS and c.trigger_text:
-                        try:
-                            me_uid = 0
-                            try:
-                                me_o = await c.client.get_me() if c.client else None
-                                me_uid = int(getattr(me_o, "id", 0) or 0)
-                            except Exception:
-                                me_uid = 0
-                            auto_hits = await c.art.extract_requested_participants(
-                                c.client, c.chat_id, str(c.trigger_text), exclude_bot_id=me_uid
-                            )
-                            existing_low = {x.lower() for x in p_raw}
-                            for _, nm_h, _ in auto_hits:
-                                if nm_h.lower() not in existing_low and len(p_raw) < MAX_ART_PARTICIPANTS:
-                                    p_raw.append(nm_h)
-                                    existing_low.add(nm_h.lower())
-                        except Exception:
-                            pass
                 eff_edit_mode = edit_mode_arg and not no_refs_arg
 
-                has_any_ref = bool(media_ids or ref_urls or ref_msg_ids_clean or p_raw or include_sender_av_arg)
-                # Agentic Pre-Generation Research Gate:
-                # If generating a character/fandom/chat-specific art or sticker with ZERO refs AND ZERO prior research in this turn
-                # (and NOT explicitly requesting `no_refs=True`), nudge ONCE to gather & inspect real refs first!
-                if not no_refs_arg and not has_any_ref and not c.used_research_in_turn and not c.art_research_nudged:
-                    needs_refs = self._needs_art_canon_check(c.trigger_text, prompt, as_sticker=bool(args.get("as_sticker")))
-                    if needs_refs:
-                        c.art_research_nudged = True
-                        emit_event(
-                            "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
-                            turn_id=c.turn_id, ok=False,
-                            data={"gate": "pre_art_research", "tool": "generate_art", "prompt": prompt[:140]},
-                        )
-                        return (
-                            "СТОП — АГЕНТНАЯ ПРОВЕРКА ПЕРЕД ГЕНЕРАЦИЕЙ (квота НЕ списана): ты вызвал generate_art БЕЗ референсов и БЕЗ предварительного поиска!\n"
-                            "Сначала в ОДНОМ параллельном шаге собери и отбери материал:\n"
-                            "1) Если это персонаж/стиль/мем ЭТОГО чата — вызови `find_chat_references` (+ `chat_search`/`get_chat_digest`), либо возьми готовый `media_id` из МЕДИА-СЕЙФА в `ref_media_ids`!\n"
-                            "2) Если это аниме/игра/фандом/известный персонаж — вызови параллельно `pinterest(action='search')` + `web_image_search` (+ `web_search` для деталей внешности), "
-                            "осмотри 1–2 лучших кандидата через `web_inspect_image`, выбери самый точный URL в `ref_urls` — и только потом вызывай `generate_art`!"
-                        )
-                q = await c.quotas.check_and_consume(
-                    c.chat_id,
-                    c.quota_user_id,
-                    kind="art",
-                    is_dm=c.is_dm,
-                    skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
-                )
-                if not q.allowed:
-                    from ..quotas import format_quota_denial_reason
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
                 resolved_names: list[str] = []
                 unresolved_names: list[str] = []
                 for pn in p_raw:
@@ -537,6 +413,25 @@ class ToolDispatchMixin:
                             unresolved_names.append(pn)
                     except Exception:
                         unresolved_names.append(pn)
+                # The same call repeated word for word while the order is still being drawn is a slip, not a second picture
+                # (several pictures planned in one turn are fine).
+                if c.art_jobs_spawned_in_turn == 0 and hasattr(c.art, "running_twin"):
+                    twin = c.art.running_twin(
+                        chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=resolved_names,
+                        ref_msg_ids=ref_msg_ids_clean, ref_media_ids=media_ids, ref_urls=ref_urls,
+                    )
+                    if twin is not None:
+                        return f"Точно такой же заказ #{twin.job_id} уже рисуется, второй раз не запускаю. Картинка придёт сама."
+                q = await c.quotas.check_and_consume(
+                    c.chat_id,
+                    c.quota_user_id,
+                    kind="art",
+                    is_dm=c.is_dm,
+                    skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
+                )
+                if not q.allowed:
+                    from ..quotas import format_quota_denial_reason
+                    return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
                 # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
                 from .batch_helpers import layout_ref_slots
                 _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
@@ -589,7 +484,7 @@ class ToolDispatchMixin:
                 refs_note = (
                     f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
                     if refs_planned
-                    else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото (лор-лист фандома может подтянуться, если нужен строгий ноль — no_refs=true)")
+                    else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото")
                 )
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
@@ -618,14 +513,6 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание стикер-сета."
-                active_jobs_s = c.art.get_active_jobs(c.chat_id)
-                _own_aj_s = next((j for j in reversed(active_jobs_s) if c.sender_id and int(j.get("user_id") or 0) == int(c.sender_id)), None)
-                if _own_aj_s and ((not c.is_owner and int(_own_aj_s.get("age_sec") or 0) < 90) or int(_own_aj_s.get("age_sec") or 0) < 40):
-                    aj = _own_aj_s
-                    return (
-                        f"В этом чате прямо сейчас уже выполняется генерация #{aj['job_id']} («{str(aj.get('raw_request') or '')[:70]}», идёт {aj.get('age_sec', 0)}с). "
-                        "Не запускаю дубль — скажи коротко, что прошлый заказ ещё рисуется."
-                    )
                 media_ids: list[int] = []
                 for x in (args.get("ref_media_ids") or [])[:2]:
                     if str(x).isdigit() and await self._get_visible_media(int(x)):
@@ -633,19 +520,6 @@ class ToolDispatchMixin:
                 ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
                 ref_msg_ids_s = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2]
-                has_any_ref_s = bool(media_ids or ref_urls or ref_msg_ids_s or p_raw or args.get("include_sender_avatar"))
-                if not has_any_ref_s and not c.used_research_in_turn and not c.art_research_nudged:
-                    c.art_research_nudged = True
-                    emit_event(
-                        "agentic_gate", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
-                        turn_id=c.turn_id, ok=False,
-                        data={"gate": "pre_art_research", "tool": "generate_sticker_set", "prompt": prompt[:140]},
-                    )
-                    return (
-                        "СТОП — АГЕНТНАЯ ПРОВЕРКА ПЕРЕД СЕТОМ СТИКЕРОВ (квота НЕ списана): ты запустил generate_sticker_set вслепую без референсов и сбора контекста!\n"
-                        "Сначала в ОДНОМ параллельном шаге собери рефы и детали: для чата — `get_chat_digest` + `find_chat_references`; "
-                        "для аниме/игр/персонажей — `pinterest(action='search')` + `web_search` (+ 1–2 `web_inspect_image`), выбери лучшие `ref_urls`/`ref_msg_ids`/`ref_media_ids`, и только потом запускай `generate_sticker_set`!"
-                    )
                 q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
                 if not q.allowed:
                     from ..quotas import format_quota_denial_reason

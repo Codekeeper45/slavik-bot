@@ -421,19 +421,6 @@ def test_sentence_mashup_keeps_the_last_word_with_no_closing_fade(tmp_path, monk
     assert len(x) - loud[-1] > int(0.05 * 16000)       # the last tone ends inside the video, with room after it
 
 
-@pytest.mark.parametrize("prompt,same_user,overlap,want", [
-    ("Сделай зимнюю аватарку для участницы ai по её аватарке", False, 0.0, True),   # #2990
-    ("Нарисуй кота в шарфе", True, 0.1, True),
-    ("Сделай фон потемнее", True, 0.1, False),                                       # an amendment of my own art
-    ("добавь снег", True, 0.0, False),
-    ("Глава 2 манги чата с капюшоном", False, 0.6, False),                          # same thing again
-    ("а ещё сердечко", False, 0.3, False),
-])
-def test_fresh_art_order_vs_duplicate(prompt, same_user, overlap, want):
-    from slavik_bot.tool_domains.dispatch import is_fresh_art_order
-    assert is_fresh_art_order(prompt, edit_mode=False, replied_to_job=False, overlap=overlap, same_user=same_user) is want
-
-
 def test_restart_guard_sees_running_art_jobs_and_turns():
     import importlib.util
     import json as _j

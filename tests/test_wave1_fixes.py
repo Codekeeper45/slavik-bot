@@ -126,10 +126,8 @@ async def test_2_generate_art_batch_per_turn_shares_one_album(tmp_path: Path):
     art = SimpleNamespace(
         get_active_jobs=lambda cid: [],
         spawn_background_art=_spawn,
-        extract_requested_participants=AsyncMock(return_value=[]),
     )
     ctx = _make_ctx(tmp_path, sender_mock=sender, art_mock=art, is_owner=True)
-    ctx.used_research_in_turn = True
     ex = ToolExecutor(ctx)
     ex._record_bot_media = AsyncMock()
 

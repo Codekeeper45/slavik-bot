@@ -1207,43 +1207,13 @@ print(f"STICKER={im_st.size},{im_st.format},{im_st.mode} GIF={im_g.format},{geta
             sender_id=2, sender_name="Wayne", sender_username="wayne",
             summary_row={}, matched_lore=[], active_art_jobs=act38,
         )
-        assert "АКТИВНАЯ ГЕНЕРАЦИЯ В ЭТОМ ЧАТЕ" in dyn_art38 and "Глава 2 манги" in dyn_art38
+        assert "СЕЙЧАС РИСУЕТСЯ В ЭТОМ ЧАТЕ" in dyn_art38 and "Глава 2 манги" in dyn_art38
 
-        # Pre-Art Research Gate blocks blind no-ref character generation WITHOUT consuming quota
         class _DummyQuotas38:
-            def __init__(self):
-                self.consumed = 0
             async def check_and_consume(self, *a, **kw):
-                self.consumed += 1
                 return type("Q", (), {"allowed": True, "warning_text": ""})()
 
         dq38 = _DummyQuotas38()
-        tc38 = _TC38(
-            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
-            art=ap38, fish=None, sandbox=None, settings=settings,
-            chat={"chat_id": -100389, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
-            chat_id=-100389, msg_id=10, sender_id=1000000001, sender_name="Owner",
-        )
-        ex38 = _TE38(tc38)
-        gate_out = await ex38.execute("generate_art", {"prompt": "Нарисуй Миту Заводчанку из MiSide на заводе"})
-        assert gate_out.startswith("СТОП — АГЕНТНАЯ ПРОВЕРКА"), f"Pre-art research gate missed: {gate_out!r}"
-        assert dq38.consumed == 0, f"Quota should NOT be consumed on research gate nudge, got {dq38.consumed}"
-        # Duplicate art guard blocks non-owner re-trigger while active job is running in -100381
-        tc38_dup = _TC38(
-            client=None, db=db, llm=llm, memory=mm37, quotas=dq38, sender=_ABS38(),
-            art=ap38, fish=None, sandbox=None, settings=settings,
-            chat={"chat_id": -100381, "allow_art": 1, "allow_stickers": 1, "allow_nsfw": 0},
-            chat_id=-100381, msg_id=11, sender_id=9999, sender_name="Wayne", is_owner_verified=False,
-        )
-        ex38_dup = _TE38(tc38_dup)
-        dup_out = await ex38_dup.execute("generate_art", {"prompt": "Глава 2 манги чата с капюшоном"})
-        assert "уже рисуется арт #j1" in dup_out and dq38.consumed == 0, f"Active art dedup failed: {dup_out!r}"
-
-        # 25d. Agentic Lazy-Analytics Pre-Flight Gate
-        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата и кто чаще всех пишет за месяц", set()) != ""
-        assert SlavikUserbot._detect_lazy_analytics("Славик, проанализируй участников чата", {"get_chat_digest"}) == ""
-        assert SlavikUserbot._detect_lazy_analytics("Славик, собери все споры за неделю", set()) != ""
-        assert SlavikUserbot._detect_lazy_analytics("Славик, привет, как дела?", set()) == ""
 
         # 25e. P3 Russian /славик subcommands & unknown subcommand hint (never leaks to LLM!)
         sent_cmd38: list[str] = []
@@ -1383,7 +1353,6 @@ print(f"TAVILY_SBX_OK search_n={len(r_s.get('results') or [])} extract_n={len(r_
                 assert "search_n=0" not in res40["stdout"] and "extract_n=0" not in res40["stdout"] and "map_n=0" not in res40["stdout"], (
                     f"Live Tavily sandbox returned 0 results: {res40['stdout']}"
                 )
-            assert tc40.used_research_in_turn is True, "Sandbox Tavily call did not mark used_research_in_turn!"
             # Also verify legacy web_research alias still works
             leg_ext = await ex40.execute("web_research", {"action": "extract", "urls": ["https://example.com"]})
             assert "Example Domain" in leg_ext or "example.com" in leg_ext, f"Legacy web_research alias broke: {leg_ext[:200]}"
