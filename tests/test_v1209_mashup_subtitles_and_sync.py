@@ -218,7 +218,7 @@ def test_video_director_grants_render_step_timeout_floor():
 
     src = inspect.getsource(vd.run_video_director)
     assert "is_final_render" in src
-    assert "90.0 if is_final_render else 20.0" in src
+    assert "150.0 if is_final_render else 20.0" in src
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg missing")
