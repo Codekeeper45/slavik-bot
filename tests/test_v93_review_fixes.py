@@ -16,20 +16,6 @@ from slavik_bot.tools import ToolContext, ToolExecutor
 CID = -1009300
 
 
-def test_context_ai_protocol_only_for_decision1_turns():
-    chk = SlavikUserbot._context_ai_check_missing
-    # Decision-1 interjection without reading anything → one nudge
-    assert "ПРОТОКОЛ" in chk("context_ai", "Это же Opus", set(), already_retried=False, last_step=False)
-    # Dice-roll turns are a separate mode and stay untouched
-    assert chk("spontaneous", "Это же Opus", set(), already_retried=False, last_step=False) == ""
-    assert chk("direct", "Привет", set(), already_retried=False, last_step=False) == ""
-    # Read the context / chose silence / already nudged / last step → pass
-    assert chk("context_ai", "Это же Opus", {"chat_read_context"}, already_retried=False, last_step=False) == ""
-    assert chk("context_ai", "[SILENT]", set(), already_retried=False, last_step=False) == ""
-    assert chk("context_ai", "Это же Opus", set(), already_retried=True, last_step=False) == ""
-    assert chk("context_ai", "Это же Opus", set(), already_retried=False, last_step=True) == ""
-
-
 def test_text_integrity_catches_decoding_glitches_only():
     f = SlavikUserbot._text_integrity_issue
     assert f("Это тебеartunut")  # #1482

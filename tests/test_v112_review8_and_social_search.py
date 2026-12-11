@@ -112,44 +112,6 @@ async def test_memory_engine_warmup_nonblocking_cold_and_fences(tmp_path: Path):
 
 
 # ==============================================================================
-# 2. context_ai_recon_retry fix (no 2x token burn / killing good autonomous jokes)
-# ==============================================================================
-
-def test_context_ai_protocol_passes_forwarded_and_banter_but_catches_fact_guesses():
-    chk = SlavikUserbot._context_ai_check_missing
-    # Backwards-compatible contract (trigger_text=""): bare factual guess still nudges
-    assert "ПРОТОКОЛ" in chk("context_ai", "Это же Opus", set(), already_retried=False, last_step=False)
-    # Forwarded channel news + witty quip passes immediately on round 1!
-    fwd = "[переслано из канала «Провод», от 07.12 12:55] Лол, чел навайбкодил целую ОС на Rust"
-    assert chk(
-        "context_ai",
-        "ОС навайбил, агента внутрь посадил. Теперь агент сам себе скажет: я навайбил, ты разгребаешь",
-        set(),
-        already_retried=False,
-        last_step=False,
-        trigger_text=fwd,
-    ) == ""
-    # Normal live chat banter passes on round 1!
-    assert chk(
-        "context_ai",
-        "У нас уже прелюдия к боям, осталось найти судью",
-        set(),
-        already_retried=False,
-        last_step=False,
-        trigger_text="Бля если устроить бои 2 нейронок в этом чате, акки тут забанят?",
-    ) == ""
-    # Explicit ungrounded factual claim even with trigger_text still gets checked
-    assert "ПРОТОКОЛ" in chk(
-        "context_ai",
-        "Это же Opus 5.5, официально вышла версия 5.5 вчера",
-        set(),
-        already_retried=False,
-        last_step=False,
-        trigger_text="что это за модель на скрине?",
-    )
-
-
-# ==============================================================================
 # 3. Quota denial reason never blank when silent_on_limit=1 (#2578)
 # ==============================================================================
 

@@ -111,16 +111,11 @@ def test_w1_stt_refusal_clean_backticks_caption_dedup_and_sentiment():
     assert SlavikUserbot._clean_final_text("```  `") == ""
     assert SlavikUserbot._clean_final_text("Норм ответ") == "Норм ответ"
 
-    # Paraphrased post-media caption suppression
-    assert SlavikUserbot._should_suppress_post_reply(
+    # Only a word-for-word repeat of what a tool has already sent is held back
+    assert SlavikUserbot._is_duplicate_of_sent("Свежий график чата || за неделю.", ["свежий график чата за неделю"])
+    assert not SlavikUserbot._is_duplicate_of_sent(
         "Вот свежий график активности чата за семь дней, лидером стал Аргон",
         ["Свежий график активности чата за семь дней, лидером вышел Аргон"],
-        sent_media=True,
-    )
-    assert not SlavikUserbot._should_suppress_post_reply(
-        "Кстати, завтра могу ещё по ночным часам отдельно посчитать",
-        ["Свежий график активности чата за семь дней"],
-        sent_media=True,
     )
 
     # Observability-only sentiment classifier

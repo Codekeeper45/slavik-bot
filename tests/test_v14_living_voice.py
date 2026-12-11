@@ -5,15 +5,19 @@ Every test runs on a real `Database`; nothing here touches Telegram or a model p
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.diagnostics import DiagnosticsMonitor
 from slavik_bot.living_engine import LivingEngine
 from slavik_bot.memory import MemoryManager
 from slavik_bot.persona import DEFAULT_PERSONAS, SLAVIK_DEEP_PROMPT, build_static_system_prompt
 from slavik_bot.style_coach import DEFAULT_STYLE_COACH_PROMPT, build_style_coach_context
+from slavik_bot.tg_client import SlavikUserbot
+from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
 
 # ---------------------------------------------------------------- voice of 7-8 December
@@ -122,3 +126,81 @@ async def test_owner_learns_once_that_a_substitute_writes_and_once_that_it_is_ov
         assert len(sent) == 2 and "снова" in sent[1]
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------- silence, reactions and stickers are answers
+def _llm_result(content: str, settings: Settings) -> dict:
+    return {"content": content, "model": settings.default_chat_model, "prompt_tokens": 50, "completion_tokens": 2,
+            "latency_ms": 10, "tool_calls": []}
+
+
+async def _one_turn(tmp_path: Path, replies: list, *, trigger_kind: str = "direct", text: str = "Славик, ты тут?"):
+    """Run one real turn; `replies` are the model's answers in order (an Exception is raised instead)."""
+    db, settings, chat = await _init_db(tmp_path)
+    prompts: list[list[dict]] = []
+    sent: list[str] = []
+    try:
+        async def _chat_complete(messages, **kw):
+            prompts.append([dict(m) for m in messages])
+            item = replies[min(len(prompts), len(replies)) - 1]
+            if isinstance(item, Exception):
+                raise item
+            return _llm_result(item, settings)
+
+        async def _send_burst(client, chat_id, txt, **kw):
+            sent.append(txt)
+            return [{"msg_id": 900 + len(sent), "text": txt, "clean_text": txt}]
+
+        bot = _make_light_bot(db, llm=SimpleNamespace(chat_complete=_chat_complete),
+                              sender=SimpleNamespace(send_burst=_send_burst), client=_fake_client(), settings=settings)
+        await bot._generate_and_send_reply(
+            chat=chat, chat_id=-1009982, msg_id=303, sender_id=777, sender_name="Макс", sender_username="max",
+            trigger_text=text, reply_to_id=None, is_dm=False, trigger_kind=trigger_kind,
+        )
+        return sent, prompts
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("trigger_kind", ["direct", "context_ai", "bot_callback_prompt"])
+async def test_silence_is_an_answer(tmp_path: Path, trigger_kind: str):
+    sent, prompts = await _one_turn(tmp_path, ["[SILENT]"], trigger_kind=trigger_kind)
+    assert sent == [] and len(prompts) == 1
+
+
+async def test_empty_reply_gets_one_more_try_in_his_own_words(tmp_path: Path):
+    sent, prompts = await _one_turn(tmp_path, ["", "Тут, куда я денусь"])
+    assert sent == ["Тут, куда я денусь"] and len(prompts) == 2
+    note = prompts[1][-1]["content"]
+    assert "пришёл пустым" in note and "[SILENT]" in note
+
+
+async def test_twice_empty_reply_sends_no_canned_phrase(tmp_path: Path):
+    sent, prompts = await _one_turn(tmp_path, ["", ""])
+    assert sent == [] and len(prompts) == 2
+
+
+async def test_crashed_turn_is_explained_by_slavik_not_by_the_code(tmp_path: Path):
+    sent, prompts = await _one_turn(tmp_path, [RuntimeError("upstream 502"), "Связь моргнула, повтори вопрос"])
+    assert sent == ["Связь моргнула, повтори вопрос"]
+    assert "технической ошибки" in prompts[1][-1]["content"]
+
+
+async def test_unasked_empty_reply_is_just_silence(tmp_path: Path):
+    sent, prompts = await _one_turn(tmp_path, ["", "лишнее"], trigger_kind="context_ai")
+    assert sent == [] and len(prompts) == 1
+
+
+def test_no_canned_lines_and_no_regex_judges_left():
+    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    for gone in ("тупанул", "скорострел", "Не нашёл подходящий", "_detect_ungrounded_claim", "_context_ai_check_missing",
+                 "_should_suppress_post_reply", "_minimal_filler"):
+        assert gone not in src, gone
+
+
+def test_only_a_word_for_word_repeat_is_held_back():
+    dup = SlavikUserbot._is_duplicate_of_sent
+    assert dup("Готово || держи файл.", ["готово держи файл"])
+    for other in ("(готово)", "Я не удалил файл", "Вышло 42 рубля", "Готово, держи файл, второй в лимит не влез"):
+        assert not dup(other, ["готово держи файл", "Я удалил файл", "Вышло 12 рублей"]), other
+    assert not dup("", ["что угодно"])

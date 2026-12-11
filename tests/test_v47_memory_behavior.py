@@ -43,13 +43,9 @@ def test_1_prompt_diet_and_schema_budget() -> None:
 
 
 def test_2_lazy_shrug_gate() -> None:
-    # v8.6 Agent Freedom: hardcoded regex shrug/analytics gates removed from SlavikUserbot;
-    # epistemic search is driven by persona & AI agency, keeping only narrow _detect_ungrounded_claim.
-    assert not hasattr(SlavikUserbot, "_detect_lazy_shrug")
-    assert not hasattr(SlavikUserbot, "_detect_lazy_analytics")
-    assert SlavikUserbot._detect_ungrounded_claim("Удалил последнее сообщение", set()) != ""
-    assert SlavikUserbot._detect_ungrounded_claim("Удалил последнее сообщение", {"delete_my_message"}) == ""
-    print("[PASS 2] Agent freedom verified (no hardcoded shrug/analytics gates; narrow ungrounded-claim guard intact)")
+    # Nothing in the code judges what he claims by regex: shrugs, analytics, «догадки» are his own responsibility
+    for gone in ("_detect_lazy_shrug", "_detect_lazy_analytics", "_detect_ungrounded_claim", "_context_ai_check_missing"):
+        assert not hasattr(SlavikUserbot, gone), gone
 
 
 def test_3_general_pre_art_canon_gate() -> None:

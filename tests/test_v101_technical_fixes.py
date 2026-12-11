@@ -82,7 +82,7 @@ async def test_quieter_refused_for_ordinary_member_with_real_reason():
             await db.close()
 
 
-async def test_direct_turn_that_chooses_silence_twice_sends_no_filler(tmp_path: Path):
+async def test_direct_turn_that_chooses_silence_is_left_alone(tmp_path: Path):
     db, settings, chat = await _init_db(tmp_path)
     try:
         calls = 0
@@ -105,8 +105,8 @@ async def test_direct_turn_that_chooses_silence_twice_sends_no_filler(tmp_path: 
             chat=chat, chat_id=-1009982, msg_id=303, sender_id=777, sender_name="Макс", sender_username="max",
             trigger_text="Мут 30 минут", reply_to_id=None, is_dm=False, trigger_kind="direct",
         )
-        assert calls == 2, "one plain-answer retry is still made"
-        assert sent == [], f"silence chosen twice must not become «тупанул, повтори»: {sent}"
+        assert calls == 1, "silence is an answer, nobody asks him again"
+        assert sent == [], f"silence must not become a filler: {sent}"
     finally:
         await db.close()
 

@@ -214,9 +214,7 @@ async def run_all() -> None:
         cu2 = await ex_b.execute("chat_update", {"text": "Рефы Геммы и Мистраля уже подтянул, рисую"})
         assert "Похожий статус" in cu2, f"Duplicate progress update was not blocked: {cu2}"
 
-        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Держи файл"], replied_to_trigger=True) == "post_reply_to_trigger_dup"
-        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Держи файл"], replied_to_other=True, replied_in_turn=True, sent_media=True) == "post_media_and_reply_dup"
-        assert SlavikUserbot._should_suppress_post_reply("(готово)", ["Передал админу"], replied_to_other=True, replied_in_turn=True, sent_media=False) == ""
+        assert SlavikUserbot._is_duplicate_of_sent("Держи файл.", ["держи файл"]) and not SlavikUserbot._is_duplicate_of_sent("(готово)", ["Держи файл"])
         print("[PASS] 6. Behavioral guards (web_search cap=6, reply anti-trigger & cap=3, chat_update dedup, (готово))")
 
         # 7. Calibrated human_typos

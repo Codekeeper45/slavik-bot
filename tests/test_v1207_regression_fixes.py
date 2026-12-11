@@ -258,7 +258,7 @@ def test_p18_sandbox_worker_sdk_parity():
     assert hasattr(SlavikSandboxAPI, "video_to_meme")
 
 
-def test_p03_p29_p210_skills_hygiene_and_ungrounded_whitelists():
+def test_p03_p29_skills_hygiene():
     memes_md = (ROOT / "skills/memes_and_collages.md").read_text(encoding="utf-8")
     qr_md = (ROOT / "skills/math_qr_code.md").read_text(encoding="utf-8")
     deep_md = (ROOT / "skills/deep_research_and_context.md").read_text(encoding="utf-8")
@@ -269,11 +269,6 @@ def test_p03_p29_p210_skills_hygiene_and_ungrounded_whitelists():
     assert "max_results=8" in deep_md and "limit=8" not in deep_md
     assert "reminders(action=\"schedule\"" in stream_md
 
-    # P2-10: modern read tools must not trigger false ungrounded-claim warnings
-    claim = "Я проверил в интернете и в архиве чата, там чисто"
-    for tool_name in ("web_extract", "web_crawl", "web_map", "toster_archive", "chat_analytics", "chat_info", "inspect_video"):
-        assert SlavikUserbot._detect_ungrounded_claim(claim, {tool_name}) == ""
-    assert {"fetch_url", "web_digest_link", "inspect_attachment", "live_quote", "find_chat_references"} <= SlavikUserbot.CONTEXT_RECON_TOOLS
 
 
 @pytest.mark.asyncio

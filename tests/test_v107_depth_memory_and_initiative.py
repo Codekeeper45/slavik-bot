@@ -274,12 +274,6 @@ def test_style_coach_context_prompt_budgets_and_expressive_protocol():
     tail = format_style_coach_tail_block("Кинь стикер или чёрную шутку", intensity="sharp")
     assert "байку/анекдот" in tail
 
-    # Expressive tools pass Decision-1 protocol immediately; bare ungrounded fact guess still nudges
-    chk = SlavikUserbot._context_ai_check_missing
-    for tool_name in ("send_sticker", "media_vault", "generate_art", "python_repl", "telegram_poll", "toster_archive"):
-        assert chk("context_ai", "Погнали", {tool_name}, already_retried=False, last_step=False) == ""
-    assert "ПРОТОКОЛ" in chk("context_ai", "Это же Opus", set(), already_retried=False, last_step=False)
-
 
 @pytest.mark.asyncio
 async def test_living_engine_creative_itch_and_proactive_full_agent_turn(tmp_path: Path):
