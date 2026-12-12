@@ -158,13 +158,14 @@ async def test_story_is_unwrapped_to_its_real_media():
     assert (await unwrap_story_media(_Client(), plain)).media == "x"
 
 
-def test_art_participants_scanned_only_in_human_request_and_tools_described():
+def test_art_participants_are_only_named_ones_and_tools_described():
     import inspect
 
     from slavik_bot.tool_domains import dispatch, schemas
 
     src = inspect.getsource(dispatch)
-    assert 'str(c.trigger_text), exclude_bot_id=me_uid' in src and 'f"{c.trigger_text} {prompt}"' not in src
+    # v14: nobody is scanned out of the request at all, only the people Slavik named get into the picture
+    assert "extract_requested_participants" not in src and 'f"{c.trigger_text} {prompt}"' not in src
     assert "MAX_ART_JOBS_PER_TURN" in src and "лимит: 1 арт за ход" not in src
     s_src = inspect.getsource(schemas)
     assert '"move_to_topic": {"type": "integer"}' in s_src and "До 6 за ход" in s_src
