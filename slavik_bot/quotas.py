@@ -77,6 +77,9 @@ class QuotaDecision:
     remaining_5h: int = 0
     remaining_art: int = 0
     detail: str = ""
+    # What this call actually charged, so a picture that never came can be given back: "user" | "chat" | ""
+    charged: str = ""
+    charged_day: str = ""
 
 
 _REASON_FALLBACK_RU: dict[str, str] = {
@@ -235,6 +238,13 @@ class QuotaManager:
         async with self._lock:
             return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
 
+    async def refund_art(self, chat_id: int, user_id: int, q: QuotaDecision) -> bool:
+        """Give back the one picture `q` charged when that picture never came (11.12: two failed jobs ate a chat's day)."""
+        if not q.charged or not q.charged_day or not hasattr(self.db, "refund_art_usage"):
+            return False
+        async with self._lock:
+            return await self.db.refund_art_usage(q.charged_day, int(chat_id), int(user_id), scope=q.charged)
+
     async def _check_and_consume_locked(
         self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False
     ) -> QuotaDecision:
@@ -275,7 +285,8 @@ class QuotaManager:
                     detail=f"исчерпан общий дневной лимит картинок чата ({cb_o['art_used']}/{cap_ca})",
                 )
             await self.db.add_chat_budget_used(day, chat_id, delta_art=1)
-            return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=max(0, cap_ca - (cb_o["art_used"] + 1)) if cap_ca else 9999)
+            return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=max(0, cap_ca - (cb_o["art_used"] + 1)) if cap_ca else 9999,
+                                 charged="chat", charged_day=day)
 
         tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
             chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
@@ -396,6 +407,8 @@ class QuotaManager:
             remaining_daily=max(0, user_daily_cap - usage["msg_used"]),
             remaining_5h=max(0, user_5h_cap - w5h_msg),
             remaining_art=max(0, user_art_cap - (usage["art_used"] + 1)),
+            charged="user",
+            charged_day=day,
         )
 
     async def format_user_status(self, chat_id: int, user_id: int, display_name: str = "") -> str:

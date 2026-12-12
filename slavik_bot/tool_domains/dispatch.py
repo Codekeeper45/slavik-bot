@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+
 from ._shared import *  # noqa: F401,F403
 from .batch_helpers import MAX_ART_PARTICIPANTS
 
@@ -482,6 +484,8 @@ class ToolDispatchMixin:
                     edit_mode=eff_edit_mode,
                     no_refs=no_refs_arg,
                 )
+                if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
+                    job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
                 c.art_jobs_spawned_in_turn += 1
                 refs_note = (
                     f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
@@ -545,6 +549,8 @@ class ToolDispatchMixin:
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                     thread_id=int(c.thread_id or 0),
                 )
+                if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
+                    job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
                 c.art_jobs_spawned_in_turn += 1
                 return (
                     f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
