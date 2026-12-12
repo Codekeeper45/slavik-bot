@@ -96,6 +96,7 @@ class ToolContext:
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
     repl_code_history: list[str] = field(default_factory=list)
+    own_repl_code: str = ""  # code our own pipeline runs in python_repl right now (never set from model arguments)
     repl_notes: list[str] = field(default_factory=list)  # facts for Slavik from sandbox calls that return a bare value
 
     @property
