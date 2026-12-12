@@ -356,11 +356,16 @@ REVIEW_PROMPT = """Ты разбираешь реплики Славика, бо
 Для каждой реплики дан кусок переписки до неё, сама реплика и что было после (реакции, ответы).
 Будь строгим, как редактор. «Зашло» только при явном удовольствии людей: смеялись (ахах, 😂, 😁), поставили ❤/🔥/😁 на реплику, подхватили и развили шутку, искренне поблагодарили по делу. Просто ответили, переспросили, продолжили разговор, ответили на вопрос бота — это «неясно». Обычно заходит не больше одной реплики из пяти.
 «Мимо»: не поняли, раздражало, пересказ, нейросетевой штамп («это моя догадка», «не признание», «по-честному», «интересный вопрос»), допрос в конце, самооправдание.
-Не бывают «зашло», даже если людям понравилось: служебный ответ («готово», «держи файл»), поправка своей ошибки, извинение, голая справка.
-Для «зашло» опиши сцену обобщённо, без имён, ников и личных подробностей, так, чтобы её можно было узнать в другом чате (например «человек хвастается, что сам починил то, что сломал»), и в двух словах почему зашло. Реплику перепиши дословно, но имена людей замени на «ты»/«он»/«она»; если она из двух сообщений (через ||), оставь только то, в чём была соль. Если без личного она теряет смысл, ставь «неясно». Оцени силу: 3 образцово, 2 хорошо, 1 так себе.
+Не бывают «зашло», даже если людям понравилось: служебный ответ («готово», «держи файл»), отчёт о сделанной работе (портрет, нарезка, поиск, подсчёт, статистика), команда другому боту (например «!рулетка»), поправка своей ошибки, извинение, голая справка. Реплика-пример должна быть живой репликой участника, которую можно сказать и в другом чате.
+Для «зашло» опиши сцену обобщённо, без имён, ников и личных подробностей, так, чтобы её можно было узнать в другом чате (например «человек хвастается, что сам починил то, что сломал»), и в двух словах почему зашло. Реплику перепиши дословно, но убери или замени на «ты»/«он»/«она» любые имена людей, их ники и прозвища (уменьшительные вроде «Саня», «Димон», ники латиницей); если она из двух сообщений (через ||), оставь только то, в чём была соль. Если без личного она теряет смысл, ставь «неясно». Оцени силу: 3 образцово, 2 хорошо, 1 так себе.
 Для «мимо» в двух словах почему.
 Ответь JSON-массивом и больше ничего: [{"n":номер,"итог":"зашло|мимо|неясно","сила":1-3,"сцена":"…","реплика":"…","тон":"одно из: сухо, с сарказмом, зло, по-доброму, игриво, серьёзно, абсурдно, про себя, просто","почему":"…"}]"""
 
+
+VET_PROMPT = """Ты отбираешь образцы живой речи для Славика, участника телеграм-чатов. Каждый образец: обобщённая сцена и реплика, которая в ней зашла.
+Образец годится, только если эту реплику живой остроумный участник мог бы сказать в похожей сцене в другом чате.
+Не годится: в реплике или сцене осталось имя, ник или прозвище человека (кроме «Славик»); это отчёт о сделанной работе, подсчёт, статистика, справка, инструкция, команда боту или служебная фраза; без той переписки реплика непонятна.
+Ответь JSON-массивом и больше ничего: [{"n":номер,"годится":true|false}]"""
 
 def _history_line(r: Sequence[Any]) -> str:
     who = "Славик" if r[3] else str(r[0] or "?")[:20]
@@ -451,6 +456,32 @@ async def review_turns(llm: Any, batch: Sequence[dict[str, Any]], *, model: str 
     return out
 
 
+async def vet_wins(llm: Any, wins: Sequence[dict[str, Any]], *, model: str = REVIEW_MODEL) -> list[dict[str, Any]]:
+    """A second look by the model at each kept example (12.12 trial: nicknames and work reports slipped through).
+    A batch the model did not answer keeps nothing: an example is worth less than a wrong one costs."""
+    kept: list[dict[str, Any]] = []
+    for i in range(0, len(wins), 30):
+        part = list(wins[i:i + 30])
+        body = "\n\n".join(f"#{n + 1}\nСцена: {w['scene']}\nРеплика: {w['clean_reply']}" for n, w in enumerate(part))
+        try:
+            res = await llm.chat_complete(
+                [{"role": "system", "content": VET_PROMPT}, {"role": "user", "content": body}],
+                model=model, temperature=0.0, reasoning_effort="none", max_tokens=900, session_key="voice_review",
+            )
+            m = re.search(r"\[.*\]", str((res or {}).get("content") or ""), re.S)
+            verdicts = json.loads(m.group(0)) if m else []
+        except Exception as e:
+            log.debug("voice vet batch skipped: %s", e)
+            continue
+        for v in verdicts if isinstance(verdicts, list) else []:
+            try:
+                if v.get("годится") is True:
+                    kept.append(part[int(v.get("n")) - 1])
+            except (TypeError, ValueError, IndexError, AttributeError):
+                continue
+    return kept
+
+
 async def store_wins(db: Any, llm: Any, reviewed: Sequence[dict[str, Any]], *, status: str = "live") -> int:
     """Keeps «зашло» with a general scene and a clean reply; nothing with a person's name in it."""
     await ensure_tables(db)
@@ -472,6 +503,19 @@ async def store_wins(db: Any, llm: Any, reviewed: Sequence[dict[str, Any]], *, s
         return bool(words & names)
 
     wins = [r for r in wins if not _has_name(r["scene"] + " " + r["clean_reply"])]
+    if not wins:
+        return 0
+    wins = await vet_wins(llm, wins)
+    # the same line twice is one example (12.12 trial: a reply sent twice was kept twice)
+    cur = await db.conn.execute("SELECT reply FROM voice_wins WHERE status = ?", (status,))
+    seen = {str(r[0]).strip().lower() for r in await cur.fetchall()}
+    uniq = []
+    for r in wins:
+        key = str(r["clean_reply"]).strip().lower()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(r)
+    wins = uniq
     if not wins:
         return 0
     try:

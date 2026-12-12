@@ -212,6 +212,11 @@ class _EmbLLM:
         return out
 
     async def chat_complete(self, messages, **kw):
+        if messages[0]["content"] == vl.VET_PROMPT:
+            # the vetting look: a work report («… N сообщений …») is not an example of the voice
+            items = messages[1]["content"].split("\n\n")
+            return {"content": json.dumps([{"n": i + 1, "годится": "сообщ" not in it} for i, it in enumerate(items)],
+                                          ensure_ascii=False)}
         return {"content": json.dumps(self.verdicts, ensure_ascii=False)}
 
 
@@ -251,6 +256,12 @@ async def test_a_win_with_a_persons_name_or_a_weak_one_is_not_kept(tmp_path):
             # landed, but the reviewer called it weak
             {"turn_id": "x5", "nsfw": 0, "verdict": "зашло", "strength": 1, "scene": "человек скинул мем", "clean_reply": "Жиза",
              "tone": "просто", "why": "", "history": []},
+            # the second look turns a work report down
+            {"turn_id": "x6", "nsfw": 0, "verdict": "зашло", "strength": 3, "scene": "бот подводит итоги дня",
+             "clean_reply": "С утра в чате 63 сообщения, почти ноль по делу", "tone": "сухо", "why": "", "history": []},
+            # the same line sent twice is one example
+            {"turn_id": "x7", "nsfw": 0, "verdict": "зашло", "strength": 2, "scene": "человек опять хвастается",
+             "clean_reply": "Ну ты даёшь", "tone": "сухо", "why": "", "history": []},
         ])
         assert n == 1
         cur = await db.conn.execute("SELECT turn_id FROM voice_wins")
