@@ -4,8 +4,9 @@ General contract, no special mode per task:
 1. Prompt Master sees the pixels of every loaded reference and returns a checklist of verifiable requirements.
 2. The visual self-check ALWAYS receives the result, every reference the generator got (with what to take from it),
    the user request and the checklist.
-3. When the self-check finds artifacts, inaccuracies, a forgotten ref or missing text, the job regenerates with the
-   findings and checks the new image again; the outcome is recorded where Slavik can read it.
+3. When the self-check finds artifacts, inaccuracies, a forgotten ref or missing text, Slavik gets the picture and the
+   remark (v14): he sends it as is, redraws once by his own note (checked again with refs) or owns up in his own words.
+   The outcome is recorded where Slavik can read it.
 """
 from __future__ import annotations
 
@@ -34,9 +35,9 @@ def _text(content) -> str:
     return "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
 
 
-async def _run(tmp_path: Path, qa_answers: list[dict]):
+async def _run(tmp_path: Path, qa_answers: list[dict], slavik: list[dict] | None = None):
     db, settings, cid, gemma_vid, mistral_vid, _ = await _setup_db_with_refs(tmp_path)
-    calls: dict[str, list] = {"pm": [], "qa": [], "gen": []}
+    calls: dict[str, list] = {"pm": [], "qa": [], "gen": [], "slavik": []}
 
     async def _chat_complete(messages, **kw):
         sk = kw.get("session_key")
@@ -50,6 +51,9 @@ async def _run(tmp_path: Path, qa_answers: list[dict]):
         if sk == "vision_art_qa":
             calls["qa"].append(messages[-1]["content"])
             return {"content": json.dumps(qa_answers[min(len(calls["qa"]) - 1, len(qa_answers) - 1)], ensure_ascii=False)}
+        if str(sk).startswith("art_call_") and slavik:
+            calls["slavik"].append(_text(messages[-1]["content"]))
+            return {"content": json.dumps(slavik[min(len(calls["slavik"]) - 1, len(slavik) - 1)], ensure_ascii=False)}
         raise AssertionError(f"unexpected LLM call {sk}")
 
     async def _generate_image(prompt, ref_images=None, model=None):
@@ -90,30 +94,43 @@ async def test_prompt_master_sees_refs_and_qa_gets_every_ref_and_checklist(tmp_p
         await db.close()
 
 
-async def test_failed_self_check_regenerates_and_rechecks_and_reports(tmp_path: Path):
+async def test_slavik_redraws_by_the_remark_and_it_is_checked_again(tmp_path: Path):
     bad = {"ok": False, "problems": ["в нижнем кадре облако пустое", "реплика сдвинута в средний кадр"],
            "repair_hint": "Fill the empty bottom balloon, move the last line back"}
-    db, cid, job, calls = await _run(tmp_path, [bad, {"ok": True, "problems": [], "repair_hint": ""}])
+    db, cid, job, calls = await _run(tmp_path, [bad, {"ok": True, "problems": [], "repair_hint": ""}],
+                                     slavik=[{"do": "redo", "fix": "заполни пустое нижнее облако, верни реплику вниз"}])
     try:
         assert job.status == "done", job.error
-        assert len(calls["gen"]) == 2, "a failed self-check regenerates once"
-        assert "облако пустое" in calls["gen"][1][0] and calls["gen"][1][1] == 2, "repair keeps refs and carries findings"
-        assert len(calls["qa"]) == 2 and _images(calls["qa"][1]) == 3, "the regenerated image is checked again with refs"
-        assert job.qa_verdict.startswith("ПЕРЕГЕНЕРИРОВАНО, проверка OK")
+        assert len(calls["slavik"]) == 1 and "облако пустое" in calls["slavik"][0], "Slavik sees the remark"
+        assert len(calls["gen"]) == 2, "he chose one redraw"
+        assert "заполни пустое нижнее облако" in calls["gen"][1][0] and calls["gen"][1][1] == 2, "redraw keeps refs, carries his note"
+        assert len(calls["qa"]) == 2 and _images(calls["qa"][1]) == 3, "the redrawn image is checked again with refs"
+        assert job.qa_verdict.startswith("ПЕРЕДЕЛАНО, теперь OK")
         row = await db.get_art_generation(cid, 9001)
         assert row and "облако пустое" in row["qa_verdict"]
         traces = await db.conn.execute_fetchall("SELECT steps_json FROM turn_traces WHERE trigger_kind='art_bg'")
-        assert any("самопроверка: ПЕРЕГЕНЕРИРОВАНО" in t[0] for t in traces), "Slavik must see the self-check outcome"
+        assert any("самопроверка: ПЕРЕДЕЛАНО" in t[0] for t in traces), "Slavik must see the self-check outcome"
     finally:
         await db.close()
 
 
-async def test_still_failing_after_regeneration_is_reported_honestly(tmp_path: Path):
+async def test_still_failing_after_his_redraw_is_recorded_honestly(tmp_path: Path):
     bad = {"ok": False, "problems": ["английский текст остался в верхнем облаке"], "repair_hint": "Replace it"}
-    db, cid, job, calls = await _run(tmp_path, [bad, bad])
+    db, cid, job, calls = await _run(tmp_path, [bad, bad], slavik=[{"do": "redo", "fix": "переведи верхнее облако"},
+                                                                {"do": "send", "say": ""}])
     try:
-        assert len(calls["gen"]) == 2
-        assert job.qa_verdict.startswith("ПЕРЕГЕНЕРИРОВАНО, но осталось:")
+        assert len(calls["gen"]) == 2 and len(calls["slavik"]) == 2
+        assert job.qa_verdict.startswith("ПЕРЕДЕЛАНО, осталось:")
         assert "английский текст" in job.qa_verdict
+    finally:
+        await db.close()
+
+
+async def test_without_an_answer_from_slavik_the_picture_goes_out_as_is(tmp_path: Path):
+    bad = {"ok": False, "problems": ["английский текст остался"], "repair_hint": "Replace it"}
+    db, cid, job, calls = await _run(tmp_path, [bad])
+    try:
+        assert job.status == "done" and len(calls["gen"]) == 1
+        assert job.qa_verdict.startswith("НАЙДЕНО")
     finally:
         await db.close()

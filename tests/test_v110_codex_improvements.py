@@ -625,17 +625,23 @@ async def test_w3_multi_person_portrait_qa_completeness_and_inflight_art_folding
         assert "пропущены участники: Боб" in findings
         assert "сходство не подтверждено для: Чарли" in findings
 
-        # 2. In-flight art clarification folding (#2112): pre-render folds cleanly without double quota spend!
+        # 2. v14: a running order is changed only when Slavik names it (`amend_job_id`); similar words fold nothing
         job = ArtJob(job_id="j_live1", chat_id=cid, user_id=10, user_name="Алиса", raw_request="Нарисуй кота в кафе", status="running")
         pipe.jobs.append(job)
-        quota_calls = 0
+        quota_calls: list[str] = []
 
         class _FakeQuotas:
-            async def consume_art(self, *a, **kw):
-                nonlocal quota_calls
-                quota_calls += 1
-                return True, ""
+            async def check_and_consume(self, chat_id, user_id, kind="msg", **kw):
+                quota_calls.append(kind)
+                return SimpleNamespace(allowed=True, reason="", warning_text="")
 
+        spawned: list[dict] = []
+
+        def _spawn(**kw):
+            spawned.append(kw)
+            return ArtJob(job_id="j_new", chat_id=cid, user_id=10, user_name="Алиса", raw_request=kw["raw_request"])
+
+        pipe.spawn_background_art = _spawn
         chat = await db.get_chat(cid)
         ctx = ToolContext(
             client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
@@ -644,22 +650,10 @@ async def test_w3_multi_person_portrait_qa_completeness_and_inflight_art_folding
             msg_id=50, sender_id=10, sender_name="Алиса",
         )
         ex = ToolExecutor(ctx)
-        # Pre-render stage (`stage_generation_started=False`) -> folds directly into active job, 0 extra quota!
-        res_fold = await ex.execute("generate_art", {"prompt": "Добавь ему ещё солнцезащитные очки"})
-        assert "вшито" in res_fold.lower()
-        assert "j_live1" in res_fold
-        assert "солнцезащитные очки" in job.raw_request
-        assert quota_calls == 0
-
-        # Once rendering started (`stage_generation_started=True`) -> queues automatic post-render clarification edit, 0 extra quota!
-        job.stage_generation_started = True
-        res_wait = await ex.execute("generate_art", {"prompt": "И поменяй фон на тёмный"})
-        assert "автоматическую доправку" in res_wait.lower()
-        assert quota_calls == 0
-
-        # A distinct brand-new scene (no overlap, not an edit/clarification) MUST NOT be swallowed as a clarification!
+        res_fold = await ex.execute("generate_art", {"prompt": "Добавь ему ещё солнцезащитные очки", "amend_job_id": "j_live1"})
+        assert "Правка принята в заказ #j_live1" in res_fold and quota_calls == []
+        assert job.pending_clarifications == ["Добавь ему ещё солнцезащитные очки"]
         res_new = await ex.execute("generate_art", {"prompt": "Нарисуй пингвина на Луне в скафандре"})
-        assert "вшито" not in res_new.lower()
-        assert "автоматическую доправку" not in res_new.lower()
+        assert "Правка принята" not in res_new and len(spawned) == 1 and quota_calls == ["art"]
     finally:
         await db.close()
