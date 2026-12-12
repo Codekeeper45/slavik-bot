@@ -538,7 +538,15 @@ async def handle_memory_tool(
                 return await open_search_finding(c.db, c.chat_id, r_clean)
             if re.fullmatch(r"E-?\d+", r_clean, flags=re.I):
                 from ..memory_engine.evolution import open_evolution_entry
-                return await open_evolution_entry(c.db, c.chat_id, r_clean)
+                res_e = await open_evolution_entry(c.db, c.chat_id, r_clean)
+                if res_e.get("ok"):
+                    return res_e
+                # 11.12: remember gave id 12434, Slavik opened «E-12434»: the record lives under #12434
+                res_m = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=r_clean, view=view_s)
+                if res_m.get("ok"):
+                    res_m["note"] = f"{r_clean} нет среди записей опыта; открыта запись памяти #{res_m.get('id')}"
+                    return res_m
+                return res_e
             return await c.memory_engine.memory_open(chat_id=c.chat_id, ref=r_clean, view=view_s)
 
         if len(refs_in) >= 2:
@@ -741,6 +749,7 @@ async def handle_memory_tool(
             share_scope=eff_share,
         )
         if res_r.get("ok") and res_r.get("id"):
+            res_r.setdefault("ref", f"#{res_r['id']}")  # the form memory_open takes
             record_call_effect("written_refs", [f"M-{res_r['id']}"])
             if raw_media_refs:
                 try:
