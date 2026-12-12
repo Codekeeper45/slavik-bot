@@ -206,7 +206,7 @@ function paint(){
   const n = Object.keys(picks).length, tot = document.querySelectorAll(".scene").length;
   const c = {A:0,B:0,C:0,none:0}; Object.values(picks).forEach(v => c[v] = (c[v]||0)+1);
   document.getElementById("score").textContent = `Выбрано ${n} из ${tot}` + (document.body.classList.contains("reveal") ?
-    ` · 7–8 дек.: ${c.A} · новый: ${c.B} · новый с черновиками: ${c.C} · все мимо: ${c.none}` : "");
+    ` · 7–8 дек.: ${c.A} · новый: ${c.B} · новый с черновиками и опытом: ${c.C} · все мимо: ${c.none}` : "");
 }
 document.addEventListener("click", e => {
   const b = e.target.closest("button.opt"); if (!b) return;
@@ -222,7 +222,7 @@ paint();
 </script></body></html>
 """
 
-NAMES = {"A": "7–8 декабря", "B": "новый", "C": "новый с черновиками", "none": "все мимо"}
+NAMES = {"A": "7–8 декабря", "B": "новый", "C": "новый с черновиками и опытом", "none": "все мимо"}
 
 
 def build_html(args: argparse.Namespace) -> None:
