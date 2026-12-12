@@ -1645,6 +1645,28 @@ class CommandHandler:
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
             return True
 
+        # ---- v14.1: voice switch (stage B). Owner switches it only after the blind exam (AGENTS.md) ----
+        if cmd in ("слголос", "slvoice"):
+            if not is_owner:
+                await reply_html("Голос Славика переключает только Owner")
+                return True
+            from .voice_lab import PROFILES, voice_profile
+            words = [a.lower() for a in args]
+            here = any(w in ("здесь", "тут", "here") for w in words)
+            alias = {"new": "new", "новый": "new", "dec8": "dec8", "декабрь": "dec8", "старый": "dec8"}
+            want = next((alias[w] for w in words if w in alias), "")
+            if any(w in ("сброс", "reset") for w in words) and here:
+                await self.db.set_setting(f"voice_profile_{chat_id}", "")
+            elif want in PROFILES:
+                await self.db.set_setting(f"voice_profile_{chat_id}" if here else "voice_profile", want)
+            elif words:
+                await reply_html("Так: <code>/слголос новый</code> · <code>/слголос декабрь</code> · добавь <code>здесь</code> только для этого чата · <code>/слголос сброс здесь</code>")
+                return True
+            glob = str(await self.db.get_setting("voice_profile", "dec8") or "dec8")
+            eff = await voice_profile(self.db, chat_id)
+            await reply_html(f"Голос везде: <code>{esc_html(glob)}</code> · в этом чате сейчас: <code>{esc_html(eff)}</code>")
+            return True
+
         # ---- v3/v13.2: Role modes & composable 1-3 personality facets (/слрежим, /слграни) ----
         if cmd in ("слрежим", "slmode", "слперсона", "слграни", "slfacets"):
             from .personality_facets import SLAVIK_FACETS, normalize_facet_list, serialize_facet_list
