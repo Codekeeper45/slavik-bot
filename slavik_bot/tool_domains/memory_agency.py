@@ -41,11 +41,21 @@ async def handle_memory_tool(
         lane = str(args.get("lane") or args.get("kind") or "all").strip().lower()
         mode_ov = str(args.get("mode") or "").strip().lower() or None
         if lane == "my_trace":
-            traces = await c.db.list_turn_traces(limit=400, chat_id=c.chat_id) if hasattr(c.db, "list_turn_traces") else []
-            has_older_traces = len(traces) >= 400
+            traces = await c.db.list_turn_traces(limit=300, chat_id=c.chat_id) if hasattr(c.db, "list_turn_traces") else []
+            has_older_traces = len(traces) >= 300
             q_toks = [t.lower() for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{3,}", q_m)][:8]
             mid_q_m = re.search(r"#?(\d{2,10})", q_m)
             mid_q = int(args.get("msg_id") or args.get("message_id") or 0) or (int(mid_q_m.group(1)) if mid_q_m else 0)
+            # 11.12: the voice of #27276 sat 770 turns back, past the newest-300 window; older turns are searched too
+            if has_older_traces and (mid_q > 0 or q_toks) and hasattr(c.db, "search_turn_traces"):
+                try:
+                    oldest_id = min(int(t.get("id") or 0) for t in traces)
+                    traces = traces + await c.db.search_turn_traces(
+                        c.chat_id, before_id=oldest_id, msg_id=mid_q, words=q_toks, limit=40,
+                    )
+                    has_older_traces = False
+                except Exception:
+                    pass
 
             # Resolve optional participant mentioned in query for targeted matching
             q_uid = 0
