@@ -277,8 +277,10 @@ class SlavikUserbot:
         self._last_turn_activity_ts: float = time.monotonic()
         self._pending_sleep_chats: set[int] = set()
         self._bg_tasks: set[asyncio.Task] = set()
-        # Turns in flight per person: (chat_id, user_id) -> {"active": int, "dropped": int}
+        # Turns in flight per person: (chat_id, user_id) -> {"ids": message ids holding a turn, "dropped": int}
         self._user_inflight: dict[tuple[int, int], dict[str, Any]] = {}
+        # Messages one answer already covered as part of a series: (chat_id, msg_id) -> {"turn", "done", "ts"}
+        self._series_cover: dict[tuple[int, int], dict[str, Any]] = {}
         # Telegram media album coalescing buffer: (chat_id, grouped_id) -> {"items": [...]}
         self._album_buf: dict[tuple[int, int], dict[str, Any]] = {}
         # Incoming message de-dup against Telethon reconnect replays
@@ -394,6 +396,88 @@ class SlavikUserbot:
         if chat_id not in self._chat_locks:
             self._chat_locks[chat_id] = asyncio.Lock()
         return self._chat_locks[chat_id]
+
+    # A series: people often say one thing in several messages. Right before the main request Slavik is shown what the
+    # same person wrote after the message he is answering, and his one answer (or silence) covers all of it: the turns
+    # queued for those messages do not run. No waiting is added anywhere.
+    SERIES_MAX_MSGS = 6
+    SERIES_WINDOW_SEC = 600.0
+
+    def _series_map(self) -> dict[tuple[int, int], dict[str, Any]]:
+        return self.__dict__.setdefault("_series_cover", {})
+
+    def _live_inflight(self, chat_id: int, st_inf: dict[str, Any]) -> int:
+        """Turns this person really still holds: a message already taken into another turn's series holds none."""
+        return sum(1 for mid in st_inf.get("ids") or () if (int(chat_id), int(mid)) not in self._series_map())
+
+    def _series_answered(self, chat_id: int, msg_id: int) -> bool:
+        ent = self._series_map().get((int(chat_id), int(msg_id)))
+        return bool(ent and ent.get("done"))
+
+    async def _series_followups(self, chat_id: int, sender_id: int, msg_id: int, thread_id: int = 0) -> list[dict[str, Any]]:
+        """What the same person wrote after #msg_id (facts only). The series ends where they turned to someone else
+        or sent media nobody has looked at yet: that message gets its own turn."""
+        trig = await self.db.get_message_by_id(chat_id, int(msg_id))
+        t0 = float((trig or {}).get("ts") or 0.0)
+        thr = int((trig or {}).get("thread_id") or thread_id or 0)
+        out: list[dict[str, Any]] = []
+        for row in await self.db.get_messages_since(chat_id, int(msg_id), limit=80):
+            if row.get("is_bot") or int(row.get("sender_id") or 0) != int(sender_id):
+                continue
+            if int(row.get("thread_id") or 0) != thr:
+                continue
+            if t0 and float(row.get("ts") or 0.0) - t0 > self.SERIES_WINDOW_SEC:
+                break
+            txt = str(row.get("text") or "").strip()
+            if txt.startswith("/"):
+                continue            # a bot command is not part of what he asks
+            if str(row.get("media_type") or "").strip() and not str(row.get("media_desc") or "").strip():
+                break
+            rid = int(row.get("reply_to_msg_id") or 0)
+            if rid and rid != int(msg_id) and rid not in {int(x["msg_id"]) for x in out}:
+                tgt = await self.db.get_message_by_id(chat_id, rid)
+                if tgt and not tgt.get("is_bot") and int(tgt.get("sender_id") or 0) != int(sender_id):
+                    break
+            if not txt and not str(row.get("media_desc") or "").strip():
+                continue
+            out.append(row)
+            if len(out) >= self.SERIES_MAX_MSGS:
+                break
+        return out
+
+    @staticmethod
+    def _series_note(rows: list[dict[str, Any]], sender_name: str) -> str:
+        parts: list[str] = []
+        for row in rows:
+            txt = re.sub(r"\s+", " ", str(row.get("text") or "")).strip()[:300]
+            md = re.sub(r"\s+", " ", str(row.get("media_desc") or "")).strip()[:200]
+            body = " ".join(filter(None, [
+                f"[{row.get('media_type') or 'медиа'}: {md}]" if md else "",
+                f"«{txt}»" if txt else "",
+            ]))
+            parts.append(f"#{int(row['msg_id'])} {body}")
+        return (
+            f"[Следом от {_safe_display_name(sender_name)} пришло ещё, пока ты не ответил: " + "; ".join(parts) + ". "
+            "Это одна серия: ответ у тебя один на всё сразу (или молчание), отдельного хода на эти сообщения не будет.]"
+        )
+
+    def _cover_series(self, chat_id: int, msg_ids: list[int], turn_id: str) -> None:
+        now = time.time()
+        cover = self._series_map()
+        if len(cover) > 400:
+            for k in [k for k, v in cover.items() if now - float(v.get("ts") or 0.0) > 3600.0]:
+                cover.pop(k, None)
+        for mid in msg_ids:
+            cover[(int(chat_id), int(mid))] = {"turn": turn_id, "done": False, "ts": now}
+
+    def _close_series(self, chat_id: int, msg_ids: list[int], answered: bool) -> None:
+        cover = self._series_map()
+        for mid in msg_ids:
+            key = (int(chat_id), int(mid))
+            if answered and key in cover:
+                cover[key]["done"] = True
+            else:
+                cover.pop(key, None)
 
     async def bootstrap_defaults(self) -> None:
         for p in DEFAULT_PERSONAS:
@@ -3525,6 +3609,7 @@ class SlavikUserbot:
 
         # Anti-flood: one person holds at most one running and one queued turn per chat (Owner: four in all). A message over
         # that limit starts no turn of its own, the queued one sees it in the history and answers everything at once.
+        # A message another turn already took into its series holds no slot (see `_series_followups`).
         # The in-flight slot is claimed synchronously (no await between check and set) so two messages
         # arriving at the same time can't both slip through.
         is_unsolicited_trigger = (trigger_kind in ("context_ai", "spontaneous"))
@@ -3532,7 +3617,8 @@ class SlavikUserbot:
         st_inf = self._user_inflight.get(ukey)
         if st_inf is not None:
             _max_inf = 4 if int(sender_id) == int(self.settings.owner_id) else 2
-            if st_inf["active"] >= _max_inf:
+            _live_inf = self._live_inflight(chat_id, st_inf)
+            if _live_inf >= _max_inf:
                 st_inf["dropped"] = st_inf.get("dropped", 0) + 1
                 emit_event(
                     "quota_check",
@@ -3540,13 +3626,13 @@ class SlavikUserbot:
                     user_id=sender_id,
                     msg_id=event.id,
                     ok=False,
-                    state={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
-                    data={"reason": "inflight_flood", "active": st_inf["active"], "dropped": st_inf["dropped"]},
+                    state={"reason": "inflight_flood", "active": _live_inf, "dropped": st_inf["dropped"]},
+                    data={"reason": "inflight_flood", "active": _live_inf, "dropped": st_inf["dropped"]},
                 )
                 return
-            st_inf["active"] += 1
+            st_inf["ids"].add(int(event.id))
         else:
-            st_inf = {"active": 1, "dropped": 0}
+            st_inf = {"ids": {int(event.id)}, "dropped": 0}
             self._user_inflight[ukey] = st_inf
 
         try:
@@ -3558,49 +3644,6 @@ class SlavikUserbot:
                 if (is_unsolicited_trigger and int(self.settings.owner_id or 0) > 0)
                 else sender_id
             )
-            q = await self.quotas.check_and_consume(
-                chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
-            )
-            _q_payload = {
-                "kind": "msg",
-                "allowed": bool(q.allowed),
-                "reason": str(getattr(q, "reason", "") or ""),
-                "tier": str(getattr(q, "tier", "") or ""),
-                "trigger_kind": trigger_kind or "direct",
-                "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
-            }
-            emit_event(
-                "quota_check",
-                chat_id=chat_id,
-                user_id=quota_uid,
-                msg_id=event.id,
-                ok=bool(q.allowed),
-                state=_q_payload,
-                data=_q_payload,
-                echo_info=(not q.allowed),
-            )
-            if not q.allowed:
-                if (not is_unsolicited_trigger) and q.should_warn and q.warning_text:
-                    try:
-                        _sent_qw = await self.sender.send_burst(
-                            self.client, chat_id, q.warning_text, reply_to=event.id, burst_enabled=False,
-                            allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                            thread_id=thread_id,
-                        )
-                        if _sent_qw:
-                            await self._save_bot_message(
-                                chat_id,
-                                int(_sent_qw[-1]),
-                                q.warning_text,
-                                event.id,
-                                thread_id=thread_id,
-                                media_type="system_quota_notice",
-                                media_desc="Системное уведомление о лимите (отправлено автоматически кодом, не твоя реплика)",
-                            )
-                    except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
-                        await self._handle_chat_access_error(chat_id, chat_title, ae)
-                return
-
             async with self._chat_lock(chat_id):
                 # Re-read chat config after waiting for lock so /слвыкл or settings edits apply immediately!
                 fresh_chat = await self.db.get_chat(chat_id)
@@ -3608,6 +3651,56 @@ class SlavikUserbot:
                     chat = fresh_chat
                 if not chat.get("enabled") and not (is_dm and (is_owner or is_game_turn)):
                     emit_event("state_change", chat_id=chat_id, msg_id=event.id, state={"aborted": "chat_disabled_during_wait"})
+                    return
+                if self._series_answered(chat_id, int(event.id)):
+                    # Slavik already answered this message together with the ones before it: no turn, no quota spent.
+                    _sc = self._series_map().get((int(chat_id), int(event.id))) or {}
+                    emit_event(
+                        "series_merged", chat_id=chat_id, user_id=sender_id, msg_id=event.id,
+                        data={"answered_by_turn": str(_sc.get("turn") or ""), "trigger_kind": trigger_kind or "direct"},
+                    )
+                    return
+                q = await self.quotas.check_and_consume(
+                    chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
+                )
+                _q_payload = {
+                    "kind": "msg",
+                    "allowed": bool(q.allowed),
+                    "reason": str(getattr(q, "reason", "") or ""),
+                    "tier": str(getattr(q, "tier", "") or ""),
+                    "trigger_kind": trigger_kind or "direct",
+                    "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
+                }
+                emit_event(
+                    "quota_check",
+                    chat_id=chat_id,
+                    user_id=quota_uid,
+                    msg_id=event.id,
+                    ok=bool(q.allowed),
+                    state=_q_payload,
+                    data=_q_payload,
+                    echo_info=(not q.allowed),
+                )
+                if not q.allowed:
+                    if (not is_unsolicited_trigger) and q.should_warn and q.warning_text:
+                        try:
+                            _sent_qw = await self.sender.send_burst(
+                                self.client, chat_id, q.warning_text, reply_to=event.id, burst_enabled=False,
+                                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                                thread_id=thread_id,
+                            )
+                            if _sent_qw:
+                                await self._save_bot_message(
+                                    chat_id,
+                                    int(_sent_qw[-1]),
+                                    q.warning_text,
+                                    event.id,
+                                    thread_id=thread_id,
+                                    media_type="system_quota_notice",
+                                    media_desc="Системное уведомление о лимите (отправлено автоматически кодом, не твоя реплика)",
+                                )
+                        except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
+                            await self._handle_chat_access_error(chat_id, chat_title, ae)
                     return
                 media_evs = [ev_a for ev_a in album_events if getattr(ev_a, "media", None)][:4]
                 if media_evs:
@@ -3696,8 +3789,8 @@ class SlavikUserbot:
         finally:
             cur_inf = self._user_inflight.get(ukey)
             if cur_inf is not None:
-                cur_inf["active"] -= 1
-                if cur_inf["active"] <= 0:
+                cur_inf["ids"].discard(int(event.id))
+                if not cur_inf["ids"]:
                     self._user_inflight.pop(ukey, None)
 
     @staticmethod
@@ -4604,6 +4697,26 @@ class SlavikUserbot:
             style_coach_block=style_coach_block,
         )
         messages = assembled.messages
+        series_rows: list[dict[str, Any]] = []
+        if trigger_kind in ("direct", "context_ai") and not str(trigger_reason or "").startswith("shadow_bench:"):
+            try:
+                series_rows = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
+            except Exception as _ser_e:
+                log.debug("series lookup skipped chat=%s msg=%s: %s", chat_id, msg_id, _ser_e)
+                series_rows = []
+        series_ids = [int(r["msg_id"]) for r in series_rows]
+        reply_anchor = series_ids[-1] if series_ids else int(msg_id)
+        if series_rows:
+            _ser_note = self._series_note(series_rows, sender_name)
+            if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+                messages[-1] = {**messages[-1], "content": messages[-1]["content"] + "\n\n" + _ser_note}
+            elif messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), list):
+                messages[-1] = {**messages[-1], "content": list(messages[-1]["content"]) + [{"type": "text", "text": _ser_note}]}
+            else:
+                messages.append({"role": "user", "content": _ser_note})
+            self._cover_series(chat_id, series_ids, turn_id)
+            emit_event("series_joined", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
+                       data={"msg_ids": series_ids, "reply_to": reply_anchor})
         base_messages = list(messages)
 
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
@@ -5212,10 +5325,10 @@ class SlavikUserbot:
 
         final_text = self._clean_final_text(final_text, trigger_text=trigger_text)
         from .tool_domains.batch_helpers import extract_inline_reactions, extract_inline_stickers
-        final_text, inline_reacts = extract_inline_reactions(final_text, int(msg_id or 0))
+        final_text, inline_reacts = extract_inline_reactions(final_text, int(reply_anchor or msg_id or 0))
         final_text, inline_media_tags = extract_inline_stickers(final_text)
         has_inline_media = bool(inline_media_tags and bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
-        _ir_known_ids = {int(msg_id or 0)} | {int(m.get("msg_id") or 0) for m in (recent or []) if m.get("msg_id")} | set(tctx.verified_msg_ids)
+        _ir_known_ids = {int(msg_id or 0)} | set(series_ids) | {int(m.get("msg_id") or 0) for m in (recent or []) if m.get("msg_id")} | set(tctx.verified_msg_ids)
         if reply_to_id and int(reply_to_id) > 0:
             _ir_known_ids.add(int(reply_to_id))
         _ir_max_id = max(_ir_known_ids, default=int(msg_id or 0))
@@ -5406,6 +5519,8 @@ class SlavikUserbot:
             cur_chat = tctx.chat or chat
             quote_lookup = {int(m["msg_id"]): (m.get("text") or "") for m in recent if m.get("msg_id")}
             quote_lookup[int(msg_id)] = trigger_text or quote_lookup.get(int(msg_id), "")
+            for _ser_r in series_rows:
+                quote_lookup[int(_ser_r["msg_id"])] = str(_ser_r.get("text") or "")
             if tgt_for_recall and tgt_for_recall.get("msg_id"):
                 quote_lookup[int(tgt_for_recall["msg_id"])] = tgt_for_recall.get("text") or ""
             chat_un = str(cur_chat.get("username") or "")
@@ -5556,7 +5671,7 @@ class SlavikUserbot:
                     self.client,
                     chat_id,
                     final_text,
-                    reply_to=msg_id,
+                    reply_to=reply_anchor,
                     burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
                     max_burst=eff_max_burst,
                     human_typos=bool(cur_chat.get("human_typos", 0)),
@@ -5576,7 +5691,7 @@ class SlavikUserbot:
                     self.client,
                     chat_id,
                     final_text,
-                    reply_to=msg_id,
+                    reply_to=reply_anchor,
                     burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
                     max_burst=eff_max_burst,
                     human_typos=bool(cur_chat.get("human_typos", 0)),
@@ -5671,7 +5786,7 @@ class SlavikUserbot:
                 if final_text:
                     try:
                         for rc in await self.sender.send_burst(
-                            self.client, chat_id, final_text, reply_to=msg_id,
+                            self.client, chat_id, final_text, reply_to=reply_anchor,
                             burst_enabled=bool(persona.get("burst_enabled", 1)),
                             max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
                             thread_id=thread_id, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
@@ -5930,6 +6045,15 @@ class SlavikUserbot:
         finally:
             self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
             self._last_turn_activity_ts = time.monotonic()
+
+        if series_ids:
+            _series_done = bool(
+                all_sent_ids or tctx.sent_media_in_turn or tctx.sent_voice_in_turn or sent_inline_reaction
+                or tctx.replied_in_turn or _is_silent_opt_out
+            ) and suppressed_reason != "empty_reply"
+            self._close_series(chat_id, series_ids, _series_done)
+            emit_event("series_closed", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
+                       ok=_series_done, data={"msg_ids": series_ids, "answered": _series_done})
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
         if not _is_silent_opt_out and suppressed_reason != "empty_reply":

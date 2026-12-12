@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -544,3 +545,155 @@ def test_art_tool_explains_names_and_amending():
     props = f["parameters"]["properties"]
     assert "КАЖДОГО" in props["participant_names"]["description"] and "amend_job_id" in props
     assert len(TOOL_SCHEMAS) == 54 and len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
+
+
+# ---------------------------------------------------------------- a series of messages gets one answer
+CID_S = -1009982
+
+
+async def _save(db, mid: int, uid: int, text: str, *, reply_to=None, media_type: str = "", media_desc: str = "", dt: float = 0.0):
+    await db.save_message(CID_S, mid, uid, {777: "Макс", 888: "Аня"}.get(uid, "Кто-то"), "", reply_to, text,
+                          media_type=media_type, media_desc=media_desc, ts=1_800_000_000.0 + dt)
+
+
+async def test_series_is_what_the_same_person_wrote_next(tmp_path: Path):
+    db, settings, _ = await _init_db(tmp_path)
+    try:
+        bot = _make_light_bot(db, llm=SimpleNamespace(), sender=SimpleNamespace(), client=_fake_client(), settings=settings)
+        await _save(db, 303, 777, "Славик, нарисуй кота")
+        await _save(db, 304, 888, "опять он")
+        await _save(db, 305, 777, "с гитарой", dt=5)
+        await _save(db, 306, 777, "/слстатус", dt=6)
+        await _save(db, 307, 777, "", media_type="фото", media_desc="рыжий кот на диване", dt=8)
+        await _save(db, 308, 777, "вот этого", dt=9)
+        assert [r["msg_id"] for r in await bot._series_followups(CID_S, 777, 303)] == [305, 307, 308]
+        await _save(db, 309, 777, "Аня, ты чего", reply_to=304, dt=12)
+        await _save(db, 310, 777, "и в шляпе", dt=13)
+        assert [r["msg_id"] for r in await bot._series_followups(CID_S, 777, 303)] == [305, 307, 308], "turned to Аня: over"
+    finally:
+        await db.close()
+
+
+async def test_series_stops_at_a_picture_nobody_has_seen(tmp_path: Path):
+    db, settings, _ = await _init_db(tmp_path)
+    try:
+        bot = _make_light_bot(db, llm=SimpleNamespace(), sender=SimpleNamespace(), client=_fake_client(), settings=settings)
+        await _save(db, 303, 777, "Славик, глянь")
+        await _save(db, 304, 777, "", media_type="фото", dt=2)
+        await _save(db, 305, 777, "ну как?", dt=3)
+        assert await bot._series_followups(CID_S, 777, 303) == []
+        await _save(db, 306, 777, "через час", dt=1200)
+        await db.save_message(CID_S, 304, 777, "Макс", "", None, "", media_type="фото", media_desc="скриншот игры", ts=1_800_000_002.0)
+        assert [r["msg_id"] for r in await bot._series_followups(CID_S, 777, 303)] == [304, 305]
+    finally:
+        await db.close()
+
+
+async def _series_turn(tmp_path: Path, replies: list):
+    db, settings, chat = await _init_db(tmp_path)
+    prompts: list[list[dict]] = []
+    sent: list[tuple[str, int]] = []
+    try:
+        await _save(db, 303, 777, "Славик, посоветуй игру")
+        await _save(db, 304, 888, "мне тоже")
+        await _save(db, 305, 777, "только не шутер", dt=4)
+        await _save(db, 306, 777, "и чтоб на двоих", dt=6)
+
+        async def _chat_complete(messages, **kw):
+            prompts.append([dict(m) for m in messages])
+            return _llm_result(replies[min(len(prompts), len(replies)) - 1], settings)
+
+        async def _send_burst(client, chat_id, txt, **kw):
+            sent.append((txt, kw.get("reply_to")))
+            return [{"msg_id": 900 + len(sent), "text": txt, "clean_text": txt}]
+
+        bot = _make_light_bot(db, llm=SimpleNamespace(chat_complete=_chat_complete),
+                              sender=SimpleNamespace(send_burst=_send_burst), client=_fake_client(), settings=settings)
+        await bot._generate_and_send_reply(
+            chat=chat, chat_id=CID_S, msg_id=303, sender_id=777, sender_name="Макс", sender_username="",
+            trigger_text="Славик, посоветуй игру", reply_to_id=None, is_dm=False, trigger_kind="direct",
+        )
+        return bot, sent, prompts
+    finally:
+        await db.close()
+
+
+async def test_one_answer_for_the_whole_series(tmp_path: Path):
+    bot, sent, prompts = await _series_turn(tmp_path, ["It Takes Two, без вариантов"])
+    tail = prompts[0][-1]["content"]
+    assert "#305 «только не шутер»" in tail and "#306 «и чтоб на двоих»" in tail and "одна серия" in tail
+    assert "#304" not in tail.split("[Следом от")[-1], "other people's messages are not part of his series"
+    assert sent == [("It Takes Two, без вариантов", 306)], "the answer goes to the newest message"
+    assert bot._series_answered(CID_S, 305) and bot._series_answered(CID_S, 306) and not bot._series_answered(CID_S, 304)
+    assert bot._live_inflight(CID_S, {"ids": {305, 306, 400}}) == 1, "covered messages hold no slot"
+
+
+async def test_silence_also_answers_the_series(tmp_path: Path):
+    bot, sent, _ = await _series_turn(tmp_path, ["[SILENT]"])
+    assert sent == [] and bot._series_answered(CID_S, 306)
+
+
+async def test_failed_turn_leaves_the_series_to_its_own_turns(tmp_path: Path):
+    bot, sent, prompts = await _series_turn(tmp_path, ["", ""])
+    assert sent == [] and len(prompts) == 2
+    assert not bot._series_answered(CID_S, 305) and bot._series_map() == {}
+
+
+async def test_queued_turn_of_an_answered_message_does_not_run(tmp_path: Path):
+    db, settings, chat = await _init_db(tmp_path)
+    try:
+        bot = SlavikUserbot(settings=settings, db=db, llm=None)
+        bot.me = SimpleNamespace(id=7000000001, username="slavik_userbot")
+        bot.vec_mem = SimpleNamespace(index_single_message=AsyncMock())
+        bot.enrichment.schedule_user_enrichment = lambda *a, **kw: None
+        spent: list[int] = []
+        turns: list[int] = []
+
+        async def _quota(chat_id, uid, **kw):
+            spent.append(uid)
+            return SimpleNamespace(allowed=True, reason="", tier="free", should_warn=False, warning_text="")
+
+        async def _turn(**kw):
+            turns.append(kw["msg_id"])
+
+        async def _direct(*a, **kw):
+            return "direct"
+
+        bot.quotas = SimpleNamespace(check_and_consume=_quota)
+        bot._generate_and_send_reply = _turn
+        bot._classify_trigger = _direct
+        bot._cover_series(CID_S, [7002], "t1")
+        bot._close_series(CID_S, [7002], True)
+
+        def _event(mid: int, text: str):
+            msg = SimpleNamespace(id=mid, from_id=None, post_author=None, reply_to=None, fwd_from=None, media=None,
+                                  entities=None, reactions=None, grouped_id=None, date=None)
+
+            class _Ev:
+                chat_id = CID_S
+                id = mid
+                is_private = False
+                is_channel = False
+                is_group = True
+                raw_text = text
+                media = None
+                reply_to = None
+                message = msg
+                sender_id = 777
+
+                async def get_chat(self):
+                    return SimpleNamespace(title="Test Chat", username="")
+
+                async def get_sender(self):
+                    return SimpleNamespace(id=777, first_name="Макс", last_name="", username="max", bot=False)
+
+            return _Ev()
+
+        await bot._handle_incoming(_event(7002, "и чтоб на двоих"))
+        assert turns == [] and spent == [], "already answered in the series: no turn, no quota"
+        await bot._handle_incoming(_event(7003, "Славик, а ещё?"))
+        assert turns == [7003] and spent == [777]
+        for t in list(bot._bg_tasks):
+            t.cancel()
+    finally:
+        await db.close()
