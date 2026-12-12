@@ -36,6 +36,50 @@ def _persona() -> dict:
 
 # ---------------------------------------------------------------- switch and prompt
 @pytest.mark.asyncio
+async def test_owner_command_switches_speech_and_does_not_collide_with_tts_voice(tmp_path):
+    """12.12: the switch first sat on /слголос, which the TTS voice handler answers earlier, so it was unreachable."""
+    from slavik_bot.commands import CommandHandler
+
+    db = await _db(tmp_path)
+    try:
+        sent: list[str] = []
+
+        async def _burst(client, chat_id, text, **kw):
+            sent.append(text)
+            return [{"msg_id": 900 + len(sent), "text": text}]
+
+        fish = SimpleNamespace(available=False, search=AsyncMock(return_value=[]), resolve=AsyncMock(return_value=None))
+        ch = CommandHandler(db=db, llm=None, memory=None, quotas=None, sender=SimpleNamespace(send_burst=_burst),
+                            art=None, fish=fish, settings=SimpleNamespace(owner_id=1, bot_name="Славик", max_stored_msgs_per_chat=500),
+                            started_at=0.0)
+        cl = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=7, username="slavik")))
+
+        def ev(i: int, text: str) -> SimpleNamespace:
+            return SimpleNamespace(id=i, chat_id=SFW_CHAT, raw_text=text, is_reply=False, reply_to=None, message=None, media=None)
+
+        assert await ch.try_handle(cl, ev(1, "/слречь новый здесь"), "/слречь новый здесь", 1, "Owner", False, is_owner=True)
+        assert await vl.voice_profile(db, SFW_CHAT) == "new"
+        assert await vl.voice_profile(db, NSFW_CHAT) == "dec8"
+        assert await ch.try_handle(cl, ev(2, "/слречь сброс здесь"), "/слречь сброс здесь", 1, "Owner", False, is_owner=True)
+        assert await vl.voice_profile(db, SFW_CHAT) == "dec8"
+        # someone else cannot switch it
+        assert await ch.try_handle(cl, ev(3, "/слречь новый"), "/слречь новый", 2, "Вася", False, is_owner=False)
+        assert await vl.voice_profile(db, SFW_CHAT) == "dec8"
+        # the TTS voice command keeps its meaning and never touches the speech switch
+        await ch.try_handle(cl, ev(4, "/слголос новый"), "/слголос новый", 1, "Owner", False, is_owner=True)
+        assert str(await db.get_setting("voice_profile", "") or "") == ""
+        assert any("Манера речи" in t for t in sent)
+        # the nightly experience is switched by the same owner command
+        assert await ch.try_handle(cl, ev(5, "/слречь опыт вкл"), "/слречь опыт вкл", 1, "Owner", False, is_owner=True)
+        assert str(await db.get_setting("voice_wins_enabled", "0")) == "1"
+        assert await ch.try_handle(cl, ev(6, "/слречь опыт выкл"), "/слречь опыт выкл", 1, "Owner", False, is_owner=True)
+        assert str(await db.get_setting("voice_wins_enabled", "0")) == "0"
+        assert await vl.voice_profile(db, SFW_CHAT) == "dec8"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_december_voice_is_the_default_and_the_switch_is_per_chat(tmp_path):
     db = await _db(tmp_path)
     assert await vl.voice_profile(db, SFW_CHAT) == "dec8"

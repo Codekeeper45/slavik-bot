@@ -10,7 +10,7 @@
 - examples of what already worked with people in a similar scene (`voice_wins`, filled by the nightly review).
 
 Nothing here decides what Slavik says. The code only passes facts and keeps the drafts out of the chat.
-The switch is Owner's: `/слголос` or the settings `voice_profile` / `voice_profile_<chat_id>`, and only after the
+The switch is Owner's: `/слречь` or the settings `voice_profile` / `voice_profile_<chat_id>`, and only after the
 blind exam (`scripts/voice_exam.py`, AGENTS.md).
 """
 
