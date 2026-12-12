@@ -333,6 +333,9 @@ class ToolDispatchMixin:
                     parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!): {', '.join(_sent_now)}")
                 elif c.media_sends_in_turn:
                     parts.append(f"(в этом ходе уже отправлено медиа: {c.media_sends_in_turn} — {', '.join(c.sent_files_log_in_turn[-4:])})")
+                elif res.get("files"):
+                    # 11.12 T4150: a picture made here was taken for sent; the files above are only in the sandbox
+                    parts.append("В ЧАТ В ЭТОМ ХОДЕ НИЧЕГО НЕ ОТПРАВЛЕНО: файлы выше лежат только в песочнице.")
                 _res_info = res.get("resources")
                 if isinstance(_res_info, dict) and _res_info:
                     _rem_t = (c.max_turn_wall_sec - (time.monotonic() - c.turn_t0)) if c.turn_t0 > 0 else None
