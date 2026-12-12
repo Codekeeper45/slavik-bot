@@ -162,7 +162,14 @@ async def run(args: argparse.Namespace) -> None:
             return {**s, "kind": s.get("kind") or kind, "A": a, "B": b, "C": c, "C_tone": tone, "C_drafts": drafts,
                     "director": note.get("note") or "", "C_examples": [e["reply"] for e in examples]}
 
-    out = await asyncio.gather(*(one(s) for s in scenes), return_exceptions=True)
+    try:
+        out = await asyncio.gather(*(one(s) for s in scenes), return_exceptions=True)
+    finally:
+        if wins_db is not None:
+            await wins_db.close()  # an open aiosqlite thread keeps the process from exiting
+    for s, r in zip(scenes, out):
+        if not isinstance(r, dict):
+            print(f"{s['id']} failed: {r!r}"[:300], file=sys.stderr)
     good = [r for r in out if isinstance(r, dict)]
     Path(args.out).write_text(json.dumps(good, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"done: {len(good)} of {len(scenes)}")
