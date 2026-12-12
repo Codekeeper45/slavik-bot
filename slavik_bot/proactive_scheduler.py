@@ -93,6 +93,15 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     bot._pending_sleep_chats.discard(_sc)
                 except Exception as se:
                     log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
+            # v14.1: nightly voice review (stage B experience), once a day between 03 and 07 when Owner switched it on
+            if 3 <= datetime.now(TZ_LOCAL).hour < 7 and bot._active_turns_count == 0:
+                try:
+                    from .voice_lab import nightly_voice_review
+                    _vr = await nightly_voice_review(bot.db, bot.llm)
+                    if _vr.get("ok"):
+                        log.info("Nightly voice review: %s", _vr)
+                except Exception as vr_e:
+                    log.warning("Nightly voice review failed: %s", vr_e)
             # v13: Batched outcome-driven «Послевкусие» every ~12 min per enabled chat when idle (only if new chat_feedback arrived!)
             try:
                 _af_last_map = getattr(bot, "_afterthought_last_ts", None)
