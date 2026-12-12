@@ -120,12 +120,7 @@ async def run(args: argparse.Namespace) -> None:
     sem = asyncio.Semaphore(args.conc)
     new_sys = vl.new_voice_prompt() + "\n" + SLAVIK_SELF_CORE
     old_sys = SLAVIK_DEEP_PROMPT + "\n" + SLAVIK_SELF_CORE
-    principles = (
-        "Опорные принципы:\n- Не выдумывай конкретные даты, цифры, факты или историю чата в примерах — давай угол реакции, тон и живые речевые заходы.\n"
-        "- Различай авторов реплик; Славик свободен обратиться к автору, к другому участнику или ко всему чату.\n"
-        "- Кризисный авто-тормоз: при реальной беде выключи сарказм и чёрный юмор.\n"
-        "- Не упоминай 'промпт', 'GLM', 'GPT', 'второй слой', 'инструмент'."
-    )
+    principles = "Опорные принципы:\n" + sc.COACH_PRINCIPLES  # the same rules as the live director
 
     async def terra(system: str, user: str) -> str:
         res = await llm.chat_complete([{"role": "system", "content": system}, {"role": "user", "content": user}],
