@@ -2754,6 +2754,12 @@ class LLMClient:
                             log.warning("Gemini STT %s HTTP %s: %s", gm, r.status_code, r.text[:160])
                             break
                     except Exception as e:
+                        if isinstance(e, httpx.TimeoutException):
+                            # 12.12: flash/flash-lite hung 25 s on every clip of a mashup until the 420 s cap;
+                            # a model that just timed out sits out a while so the next clip goes to one that answers.
+                            st = int(strikes_km.get((gm, k_idx), 0)) + 1
+                            strikes_km[(gm, k_idx)] = st
+                            cd_km[(gm, k_idx)] = time.monotonic() + min(900.0, 90.0 * (2 ** (st - 1)))
                         log.warning("Gemini STT %s key#%d error: %s", gm, k_idx + 1, type(e).__name__)
                         continue
         return ""
