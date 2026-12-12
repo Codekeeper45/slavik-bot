@@ -3859,6 +3859,35 @@ class Database:
         )
         return [self._hydrate_turn_trace_row(r) for r in await cur.fetchall()]
 
+    async def search_turn_traces(
+        self,
+        chat_id: int,
+        *,
+        before_id: int,
+        msg_id: int = 0,
+        words: Sequence[str] = (),
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Turns older than `before_id` that sent or answered `msg_id`, or mention any of `words` (newest first)."""
+        ors: list[str] = []
+        params: list[Any] = [int(chat_id), int(before_id)]
+        if int(msg_id or 0) > 0:
+            ors.append("(trigger_msg_id = ? OR sent_msg_ids_json LIKE ?)")
+            params += [int(msg_id), f"%{int(msg_id)}%"]
+        blob = "(trigger_text || ' ' || final_text || ' ' || steps_json)"
+        for w in [str(x).strip() for x in words if str(x).strip()][:6]:
+            # SQLite LIKE folds only ASCII case: try the word as typed and capitalised
+            ors.append(f"({blob} LIKE ? OR {blob} LIKE ?)")
+            params += [f"%{w}%", f"%{w[:1].upper() + w[1:]}%"]
+        if not ors:
+            return []
+        params.append(max(1, min(100, int(limit or 40))))
+        cur = await self.ro_conn.execute(
+            f"SELECT * FROM turn_traces WHERE chat_id = ? AND id < ? AND ({' OR '.join(ors)}) ORDER BY id DESC LIMIT ?",
+            params,
+        )
+        return [self._hydrate_turn_trace_row(r) for r in await cur.fetchall()]
+
     async def get_turn_trace_by_turn_id(self, turn_id: str) -> Optional[dict[str, Any]]:
         tid = str(turn_id or "").strip()
         if not tid:

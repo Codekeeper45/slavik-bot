@@ -1361,7 +1361,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         prov_tag = (f"Fish Audio {eff_model}" if eff_prov == "fish" else f"{eff_prov} ({eff_model})") + fb_tag
         src_tag = f" | источник: {lyrics_source_url[:90]}" if lyrics_source_url else ""
         desc_txt = f"{txt[:500]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 500 else txt
-        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {eff_voice_disp}{style_tag}{src_tag}): {desc_txt}")
+        # the id stays beside the display name: 11.12 a voice named only by its look could not be found again
+        voice_tag = eff_voice_disp if str(eff_voice_disp) == str(eff_voice_id) else f"{eff_voice_disp}, voice_id={eff_voice_id}"
+        await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_tag}{style_tag}{src_tag}): {desc_txt}")
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
         echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={eff_voice_disp} ({eff_voice_id})"]
