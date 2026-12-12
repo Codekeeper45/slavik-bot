@@ -725,3 +725,8 @@ async def test_only_our_mashup_code_runs_where_the_sandbox_is_owners(tmp_path: P
     assert len(ran) == 1 and rep["ok"] is True, "the model never wrote this code: it runs"
     assert ctx.own_repl_code == "" and "только у Owner" in rep["edit_hint"]
     assert "только владельцу" in await ex.execute("python_repl", {"code": ran[0]}), "the same code sent by the model is refused"
+
+
+def test_mp3_is_something_he_can_send():
+    s = build_static_system_prompt(DEFAULT_PERSONAS[0], {"allow_stickers": 1}, [])
+    assert "download_audio(" in s and "convert_media(" in s and "send_file(" in s
