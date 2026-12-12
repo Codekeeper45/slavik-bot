@@ -403,6 +403,52 @@ class SlavikUserbot:
     SERIES_MAX_MSGS = 6
     SERIES_WINDOW_SEC = 600.0
 
+    async def _voice_new_turn(
+        self, *, chat: dict[str, Any], chat_id: int, recent: list[dict[str, Any]], msg_id: int, sender_name: str,
+        trigger_text: str, trigger_kind: str, turn_id: str,
+    ) -> dict[str, Any]:
+        """Stage B: facts for the new voice. Kind of moment (Decision-1), director note (GLM), similar wins: all at once."""
+        from . import voice_lab
+
+        t0 = time.monotonic()
+        nsfw = bool(chat.get("allow_nsfw", 0))
+        hist: list[str] = []
+        for m in (recent or [])[-15:]:
+            if int(m.get("msg_id") or 0) == int(msg_id):
+                continue
+            who = "Славик (ты)" if m.get("is_bot") else _safe_display_name(str(m.get("sender_name") or "?"))[:24]
+            txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()[:220]
+            md = re.sub(r"\s+", " ", str(m.get("media_desc") or "")).strip()[:120]
+            if txt or md:
+                hist.append(f"{who}: {txt}" + (f" [{m.get('media_type') or 'медиа'}: {md}]" if md else ""))
+        trig_line = f"{_safe_display_name(sender_name)}: {re.sub(chr(10), ' ', trigger_text or '').strip()[:500]}"
+        state = "\n".join(hist[-10:]) + f"\n[ПОСЛЕДНЕЕ СООБЩЕНИЕ] {trig_line}"
+        try:
+            tones = await voice_lab.recent_tones(self.db, chat_id)
+        except Exception:
+            tones = []
+        (scene, conf), note, examples = await asyncio.gather(
+            voice_lab.classify_scene(self.llm, state, session_key=f"voice_scene_{chat_id}", nsfw=nsfw),
+            voice_lab.director_note(
+                self.llm, chat_title=str(chat.get("title") or chat_id), nsfw=nsfw, history_lines=hist,
+                trigger_line=trig_line, recent_tones=tones,
+            ),
+            voice_lab.find_voice_examples(self.db, self.llm, state[-1500:], nsfw=nsfw),
+        )
+        drafts = scene in voice_lab.DRAFT_SCENES and trigger_kind in ("direct", "context_ai")
+        block = "\n\n".join(x for x in (
+            voice_lab.format_examples_block(examples) if scene not in ("дело", "беда") else "",
+            voice_lab.format_director_block(str(note.get("note") or ""), scene, drafts=drafts),
+        ) if x)
+        ms = int((time.monotonic() - t0) * 1000)
+        emit_event(
+            "voice_new", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, ms=ms, ok=bool(block), echo_info=False,
+            data={"scene": scene, "confidence": round(conf, 3), "drafts": drafts, "recent_tones": tones[-8:],
+                  "director_ok": bool(note.get("ok")), "director_ms": note.get("ms"), "director_error": note.get("error") or "",
+                  "examples": len(examples), "note": str(note.get("note") or "")[:600]},
+        )
+        return {"scene": scene, "drafts": drafts, "block": block, "ms": ms, "tone": ""}
+
     def _series_map(self) -> dict[tuple[int, int], dict[str, Any]]:
         return self.__dict__.setdefault("_series_cover", {})
 
@@ -4215,7 +4261,13 @@ class SlavikUserbot:
                 forum_topics = []
         # Cache-optimized split: static system prompt uses ONLY account-wide stickers (KV-stable across chats!)
         account_stickers = [s for s in stickers if int(s.get("chat_scope") or 0) == 0]
-        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers)
+        from . import voice_lab
+        _vprof = (
+            await voice_lab.voice_profile(self.db, chat_id)
+            if str(persona.get("id") or "slavik").startswith("slavik") else voice_lab.DEFAULT_PROFILE
+        )
+        static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers, voice_profile=_vprof)
+        _voice: dict[str, Any] = {"scene": "", "drafts": False, "tone": ""}
         sandbox_allowed = bool(chat.get("allow_sandbox", 1)) and (
             eff_is_owner or not bool(chat.get("sandbox_owner_only", 0))
         )
@@ -4532,7 +4584,20 @@ class SlavikUserbot:
                 or (_sc_mode == "consult_only")
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
             )
-            if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
+            if _vprof == "new" and trigger_kind != "bot_callback_prompt":
+                # Stage B voice: director note + kind of moment + what already worked (instead of the StyleCoach brief)
+                _voice = await self._voice_new_turn(
+                    chat=chat, chat_id=chat_id, recent=recent, msg_id=msg_id, sender_name=sender_name,
+                    trigger_text=trigger_text, trigger_kind=trigger_kind, turn_id=turn_id,
+                )
+                style_coach_block = _voice.get("block") or ""
+                style_coach_res = {"ok": bool(style_coach_block), "hint": style_coach_block, "latency_ms": int(_voice.get("ms") or 0),
+                                   "model": voice_lab.DIRECTOR_MODEL, "intensity": "voice_new"}
+                if _pinned_facets:
+                    style_coach_block = "\n\n".join(x for x in (style_coach_block, format_style_coach_tail_block(
+                        "", pinned_facets=_pinned_facets, allow_nsfw=bool(chat.get("allow_nsfw", 0))
+                    )) if x)
+            elif _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _sc_mdl = (
                         str(chat.get("style_coach_model_override") or "").strip()
@@ -4924,12 +4989,16 @@ class SlavikUserbot:
                                 + raw_c[-250:]
                             )
 
-                step_effort = choose_adaptive_reasoning_effort(
-                    effort,
-                    trigger_text,
-                    step=step,
-                    tool_names=tool_names,
-                    has_reply=bool(reply_to_id),
+                step_effort = (
+                    voice_lab.effort_for_scene(_voice.get("scene") or "", effort, step=step, tool_names=tool_names)
+                    if _vprof == "new"
+                    else choose_adaptive_reasoning_effort(
+                        effort,
+                        trigger_text,
+                        step=step,
+                        tool_names=tool_names,
+                        has_reply=bool(reply_to_id),
+                    )
                 )
                 last_effort_chosen = step_effort
                 res = await self.llm.chat_complete(
@@ -5004,6 +5073,17 @@ class SlavikUserbot:
                 )
                 if not tcalls or last_step:
                     draft_text = (res.get("content") or "").strip()
+                    if _vprof == "new":
+                        draft_text, _v_tone, _v_had = voice_lab.split_drafts(draft_text)
+                        _voice["tone"] = _v_tone or _voice.get("tone") or ""
+                        if _v_had and not draft_text and not last_step and not _voice.get("asked_pick"):
+                            # Drafts but no pick: ask once for the pick only, the drafts stay out of the chat.
+                            _voice["asked_pick"] = True
+                            messages.append({"role": "assistant", "content": (res.get("content") or "")[:6000]})
+                            messages.append({"role": "user", "content": (
+                                "[ВЫБОР]: черновики есть, а выбранного ответа нет. Напиши только выбранный в <в чат тон=\"…\">…</в чат>."
+                            )})
+                            continue
                     integ = (
                         self._text_integrity_issue(draft_text, trigger_text)
                         if (not tcalls and not last_step and integrity_retries < 1)
@@ -5443,7 +5523,10 @@ class SlavikUserbot:
             total_cat += int(res_fix.get("cached_tokens") or 0)
             total_ct += int(res_fix.get("completion_tokens") or 0)
             total_ms += int(res_fix.get("latency_ms") or 0)
-            txt = self._clean_final_text(res_fix.get("content") or "", trigger_text=trigger_text)
+            raw_fix = str(res_fix.get("content") or "")
+            if _vprof == "new":
+                raw_fix = voice_lab.split_drafts(raw_fix)[0]
+            txt = self._clean_final_text(raw_fix, trigger_text=trigger_text)
             txt, fix_reacts = extract_inline_reactions(txt, int(msg_id or 0))
             txt, fix_media = extract_inline_stickers(txt)
             if fix_media and not inline_media_tags:
@@ -6046,6 +6129,12 @@ class SlavikUserbot:
             self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
             self._last_turn_activity_ts = time.monotonic()
 
+        if _vprof == "new" and (final_text or _is_silent_opt_out or all_sent_ids):
+            self._spawn_bg(voice_lab.record_voice_turn(
+                self.db, chat_id=chat_id, turn_id=turn_id, profile=_vprof, scene=str(_voice.get("scene") or ""),
+                tone=("молча" if _is_silent_opt_out and not all_sent_ids else str(_voice.get("tone") or "")),
+                reply=str(final_text or ""),
+            ))
         if series_ids:
             _series_done = bool(
                 all_sent_ids or tctx.sent_media_in_turn or tctx.sent_voice_in_turn or sent_inline_reaction

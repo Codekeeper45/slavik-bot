@@ -261,7 +261,9 @@ async def run_proactive_agenda_turn(
             pass
     if str(persona.get("id") or "slavik") == "slavik":
         stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
-    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
+    from .voice_lab import voice_profile as _voice_profile
+    _vp = await _voice_profile(bot.db, int(chat.get("chat_id") or 0)) if str(persona.get("id") or "slavik").startswith("slavik") else "dec8"
+    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers, voice_profile=_vp)
     hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(bot.settings.owner_id or 0))
     ctx_parts: list[str] = []
     if stable_world.strip():
