@@ -697,3 +697,31 @@ async def test_queued_turn_of_an_answered_message_does_not_run(tmp_path: Path):
             t.cancel()
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------- the mashup is for everyone, the sandbox stays Owner's
+async def test_only_our_mashup_code_runs_where_the_sandbox_is_owners(tmp_path: Path, monkeypatch):
+    from slavik_bot.tool_domains import archive_mashup
+    from slavik_bot.tool_domains import toster_archive as ta
+
+    monkeypatch.setattr(ta, "chat_allowed", lambda *a, **kw: True)
+    monkeypatch.setattr(ta.TosterArchive, "get", staticmethod(lambda path: SimpleNamespace(available=lambda: True)))
+    ran: list[str] = []
+
+    async def _execute(chat_id, code, **kw):
+        ran.append(code)
+        return {"ok": True, "stdout": archive_mashup.MARK + json.dumps({"built": True, "sent": False}), "stderr": "", "files": []}
+
+    ctx = ToolContext(
+        client=SimpleNamespace(), db=SimpleNamespace(log_audit=AsyncMock()), llm=SimpleNamespace(), memory=SimpleNamespace(),
+        quotas=SimpleNamespace(), sender=SimpleNamespace(), art=SimpleNamespace(), fish=SimpleNamespace(),
+        sandbox=SimpleNamespace(execute=_execute), settings=Settings(db_path=tmp_path / "m.db", owner_id=1000000001),
+        chat={"chat_id": -1001000001504, "enabled": 1, "allow_sandbox": 1, "sandbox_owner_only": 1},
+        chat_id=-1001000001504, msg_id=5, sender_id=777, sender_name="Макс", is_owner_verified=False,
+    )
+    ex = ToolExecutor(ctx)
+    assert "только владельцу" in await ex.execute("python_repl", {"code": "print(1)"}) and ran == []
+    rep = await archive_mashup.exec_archive_mashup(ex, {"lines": [{"speaker": "Тостер", "text": "привет"}]})
+    assert len(ran) == 1 and rep["ok"] is True, "the model never wrote this code: it runs"
+    assert ctx.own_repl_code == "" and "только у Owner" in rep["edit_hint"]
+    assert "только владельцу" in await ex.execute("python_repl", {"code": ran[0]}), "the same code sent by the model is refused"

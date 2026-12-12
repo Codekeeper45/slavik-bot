@@ -135,6 +135,12 @@ def parse_report(out: str) -> dict[str, Any]:
         return {}
 
 
+def _own_code_only(ctx: Any) -> bool:
+    """True where this person may not run their own sandbox code: only our ready mashup runs for them."""
+    chat = getattr(ctx, "chat", None) or {}
+    return bool(chat.get("sandbox_owner_only", 0)) and not bool(getattr(ctx, "is_owner", False))
+
+
 async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, Any]:
     ctx = getattr(executor, "ctx", None)
     if ctx is not None and getattr(ctx, "settings", None) is not None:
@@ -159,7 +165,13 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
     t0 = time.monotonic()
     sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0) if ctx is not None else 0
     sent_flag_before = bool(getattr(ctx, "sent_media_in_turn", False)) if ctx is not None else False
-    out = await executor.execute("python_repl", {"code": code})
+    if ctx is not None:
+        ctx.own_repl_code = code      # our ready code may run where the sandbox is «only Owner» (the mashup is for everyone)
+    try:
+        out = await executor.execute("python_repl", {"code": code})
+    finally:
+        if ctx is not None:
+            ctx.own_repl_code = ""
     rep = parse_report(str(out))
     # Verified delivery state (AGENTS.md p.4): check real Telegram send counter on ctx when available,
     # never solely trust stdout markers (handles timeout right after send_video too!)
@@ -178,7 +190,9 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
                                 "это мем-формат, пометки ломают шутку (решение Owner)."),
             }
         return {"ok": False, "error": "монтаж не дошёл до конца", "repl_tail": str(out)[-900:],
-                "next": "собери вручную через python_repl (fetch_archive_words → build_sentence_mashup) или video_director"}
+                "next": ("собери вручную через python_repl (fetch_archive_words → build_sentence_mashup) или video_director"
+                         if _own_code_only(ctx) is False
+                         else "python_repl и video_director тут только у Owner: перефразируй строки или повтори mashup")}
     rep["elapsed_sec"] = round(time.monotonic() - t0, 1)
     sent = ctx_sent if (ctx is not None and hasattr(ctx, "media_sends_in_turn")) else bool(rep.get("sent"))
     rep["sent"] = sent
@@ -199,7 +213,9 @@ async def exec_archive_mashup(executor: Any, args: dict[str, Any]) -> dict[str, 
     )
     rep["edit_hint"] = (f"правки: python_repl по /workspace/{dst} и {rep.get('clips_json', '')} "
                         "(build_sentence_mashup с другими параметрами, музыка backing_audio_path) или "
-                        "video_director(brief=..., mode='mashup') для творческой обработки")
+                        "video_director(brief=..., mode='mashup') для творческой обработки"
+                        if _own_code_only(ctx) is False
+                        else "правки тут только новым mashup с другими строками (python_repl и video_director в этом чате только у Owner)")
     if rep["ok"] and score < 0.75:
         rep["quality_note"] = f"проверка на слух {score}: не расслышаны {(rep.get('verify') or {}).get('missing')}"
     return rep

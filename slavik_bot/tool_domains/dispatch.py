@@ -266,9 +266,11 @@ class ToolDispatchMixin:
             if name == "python_repl":
                 if not c.chat.get("allow_sandbox", 1):
                     return "Песочница Python отключена в настройках этого чата."
-                if c.chat.get("sandbox_owner_only", 0) and not c.is_owner:
-                    return "В этом чате запуск Python-песочницы разрешён только владельцу."
                 code = str(args.get("code") or "").strip()
+                # «Only Owner» limits code the model writes; our own ready pipeline (the archive mashup) runs for everyone.
+                own_code = bool(c.own_repl_code) and code == c.own_repl_code.strip()
+                if c.chat.get("sandbox_owner_only", 0) and not c.is_owner and not own_code:
+                    return "В этом чате запуск Python-песочницы разрешён только владельцу."
                 if not code:
                     return "Пустой код."
                 if len(code) > 60_000:
