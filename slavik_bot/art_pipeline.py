@@ -319,6 +319,16 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
 _AMENDABLE_STATUSES = ("queued", "running", "qa_repair", "clarification_edit")
 
 
+async def _refund_job_quota(job: "ArtJob") -> None:
+    """A picture that never reached the chat does not cost the limit."""
+    if job.refunded or job.delivered or job.quota_refund is None:
+        return
+    try:
+        job.refunded = bool(await job.quota_refund())
+    except Exception as e:  # noqa: BLE001
+        log.debug("art quota refund for %s failed: %s", job.job_id, e)
+
+
 @dataclass
 class ArtJob:
     job_id: str
@@ -340,6 +350,9 @@ class ArtJob:
     late_edit_applied: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
+    # Set by whoever charged the limit for this picture: an async no-arg callable that gives the charge back.
+    quota_refund: Any = None
+    refunded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2282,6 +2295,7 @@ class ArtPipeline:
                     await album.withdraw(album_slot)
                 except Exception:
                     pass
+            await _refund_job_quota(job)
             art_ms = int((time.monotonic() - t0) * 1000)
             log.warning("Background art job %s failed: %s", job.job_id, e)
             emit_event(
@@ -2298,6 +2312,7 @@ class ArtPipeline:
                     "model": job.model,
                     "refs_count": job.refs_count,
                     "prompt_preview": job.raw_request[:140],
+                    "quota_refunded": job.refunded,
                 },
             )
             await self.db.log_audit(
@@ -2305,7 +2320,7 @@ class ArtPipeline:
                 model=job.model, summary=job.raw_request[:120], error=str(e),
             )
             try:
-                err_txt_u = f"Не вышло с картинкой, сорян ({_user_facing_error(e)})"
+                err_txt_u = f"Не вышло с картинкой, сорян ({_user_facing_error(e)})" + (" Лимит за неё вернул." if job.refunded else "")
                 err_ids = await self.sender.send_burst(
                     client, job.chat_id, err_txt_u,
                     reply_to=reply_to_msg_id, burst_enabled=False, max_burst=1,
@@ -2873,6 +2888,7 @@ class ArtPipeline:
             job.status = "failed"
             job.error = str(e)
             job.finished_at = time.time()
+            await _refund_job_quota(job)
             log.warning("Sticker sheet job %s failed: %s", job.job_id, e)
             await self.db.log_audit("sticker_set_error", chat_id=job.chat_id, user_id=job.user_id, model=job.model, summary=raw_request[:120], error=str(e))
             try:

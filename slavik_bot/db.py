@@ -1869,6 +1869,31 @@ class Database:
         row = await cur.fetchone()
         return int(row["c"]) if row else 0
 
+    async def refund_art_usage(self, day: str, chat_id: int, user_id: int, *, scope: str = "user") -> bool:
+        """Undo one art charge: `scope="user"` came from increment_usage, `"chat"` from add_chat_budget_used."""
+        if scope not in ("user", "chat"):
+            return False
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE chat_budget_daily SET art_used = art_used - 1 WHERE day = ? AND chat_id = ? AND art_used > 0",
+                (day, int(chat_id)),
+            )
+            changed = int(cur.rowcount or 0) > 0
+            if scope == "user":
+                cur_u = await self.conn.execute(
+                    "UPDATE usage_daily SET art_used = art_used - 1 WHERE day = ? AND chat_id = ? AND user_id = ? AND art_used > 0",
+                    (day, int(chat_id), int(user_id)),
+                )
+                changed = changed or int(cur_u.rowcount or 0) > 0
+                await self.conn.execute(
+                    """DELETE FROM usage_window WHERE id = (
+                           SELECT id FROM usage_window WHERE chat_id = ? AND user_id = ? AND kind = 'art'
+                           ORDER BY ts DESC LIMIT 1)""",
+                    (int(chat_id), int(user_id)),
+                )
+            await self.conn.commit()
+        return changed
+
     async def increment_usage(self, day: str, chat_id: int, user_id: int, kind: str, now_ts: float) -> None:
         m_inc = 1 if kind == "msg" else 0
         a_inc = 1 if kind == "art" else 0
