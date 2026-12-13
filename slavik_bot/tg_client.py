@@ -85,6 +85,7 @@ from .style_coach import (
     DEFAULT_STYLE_COACH_MODEL,
     build_style_coach_context,
     peak8_recent_replies,
+    FACT_FOCUS,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
@@ -5334,7 +5335,11 @@ class SlavikUserbot:
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
                         # Keep GLM StyleCoach voice fresh right after tool outputs (zero KV-cache mutation!)
-                        if style_coach_echo and (step == 0 or len(out_s) > 1200):
+                        if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
+                            out_s += f"\n[{FACT_FOCUS}]"
+                        elif fn == "browser" and item.get("sent_ids"):
+                            out_s += "\n[Вложение уже в чате. Если оно само отвечает на просьбу, можно закончить без текста.]"
+                        elif style_coach_echo and (step == 0 or len(out_s) > 1200):
                             out_s = out_s + style_coach_echo
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.

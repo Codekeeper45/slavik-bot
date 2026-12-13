@@ -21,7 +21,8 @@ from ..video_studio import (
 
 
 class SandboxBridgeMixin:
-    async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
+    async def _sandbox_rpc(self, method: str, args: dict[str, Any], *,
+                           browser_file: tuple[Path, bytes] | None = None) -> Any:
         """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
         permission flags and quotas as the direct tools (no bypass via python_repl)."""
         c = self.ctx
@@ -747,7 +748,7 @@ class SandboxBridgeMixin:
                 or bool(args.get("as_circle", False))
             )
         ):
-            fp, raw_v = self._read_ws_file(str(args.get("path") or ""))
+            fp, raw_v = browser_file or self._read_ws_file(str(args.get("path") or ""))
             cap = str(args.get("caption") or "").strip()[:1000] or None
             as_circle = bool(args.get("as_circle", False))
             as_gif = bool(args.get("as_gif", False))
@@ -834,6 +835,8 @@ class SandboxBridgeMixin:
                 _send_kw["attributes"] = [DocumentAttributeVideo(duration=dur_i, w=w_i, h=h_i, supports_streaming=True)]
 
             sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+            if browser_file and not sent_id:
+                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
             self._record_media_send()
             c.sent_file_hashes_in_turn.add(f_sha)
             c.sent_media_in_turn = True
@@ -841,7 +844,7 @@ class SandboxBridgeMixin:
             c.replied_to_trigger_in_turn = True
             mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
             from .archive_mashup import record_sent_mashup_manifest
-            saved_desc = record_sent_mashup_manifest(
+            saved_desc = f"Видео из браузера ({out_fname})" if browser_file else record_sent_mashup_manifest(
                 fp,
                 sent_id=int(sent_id or 0),
                 out_fname=out_fname,
@@ -868,7 +871,7 @@ class SandboxBridgeMixin:
             }
 
         if method in ("send_photo", "send_file"):
-            fp, data = self._read_ws_file(str(args.get("path") or ""))
+            fp, data = browser_file or self._read_ws_file(str(args.get("path") or ""))
             cap = str(args.get("caption") or "").strip()[:1000] or None
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
@@ -905,7 +908,8 @@ class SandboxBridgeMixin:
                 and bool(args.get("as_gif", False))
                 and ((len(data) >= 8 and data[4:8] == b"ftyp") or fp.suffix.lower() in (".mp4", ".mov", ".m4v"))
             )
-            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime) and (not is_gif_video)
+            force_original = bool(browser_file and args.get("as_document"))
+            is_doc_upload = (method == "send_file") and not is_voice and (force_original or not img_mime) and not is_gif_video
             if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
                 return {
                     "ok": False,
@@ -930,6 +934,8 @@ class SandboxBridgeMixin:
                     "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
                     "thread_id": c.delivery_topic,
                 }
+                if force_original:
+                    _send_kw["force_document"] = True
                 if is_gif_video:
                     # In Telethon, nosound_video=True PREVENTS Telegram from treating silent MP4 as a GIF!
                     # Passing nosound_video=False + DocumentAttributeAnimated() delivers a true auto-looping inline GIF.
@@ -972,16 +978,18 @@ class SandboxBridgeMixin:
                         "error": f"В этом чате Telegram запретил отправку данного типа медиа ({type(send_err).__name__}). Ответь текстом.",
                     }
                 raise
+            if browser_file and not sent_id:
+                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
             self._record_media_send()
             mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
-            if img_mime and mtype == "document":
+            if img_mime and mtype == "document" and not force_original:
                 mtype = "photo"
             from ..flight import record
             record("file.delivery",dict(sent_id=sent_id,format=mtype,name=bio.name,size=len(data)),artifact=f_sha,ok=bool(sent_id))
-            saved_desc = f"Создано в python_repl ({bio.name})"
+            saved_desc = f"Из браузера ({bio.name})" if browser_file else f"Создано в python_repl ({bio.name})"
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
-            if img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
+            if not browser_file and img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
                 async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
                     try:
                         vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
@@ -1019,7 +1027,7 @@ class SandboxBridgeMixin:
                 c.verified_msg_ids.add(int(sent_id))
                 record_call_effect("sent_media_ids", [int(sent_id)])
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
-                if c.memory_engine is not None:
+                if not browser_file and c.memory_engine is not None:
                     try:
                         ws_path_s = str(args.get("path") or f"/workspace/{fp.name}")[:300]
                         full_recipe = "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000] if c.repl_code_history else c.last_repl_code

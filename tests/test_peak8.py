@@ -245,3 +245,11 @@ def test_interleaved_call_is_distinct_from_current_reply():
     assert "#22 отвечает на #18" in text and "от других участников: #20" in text
     assert "#21" not in text and "тот же автор в этой теме: #19" in text
     assert "#20" not in speaker_context(recent, 2, 22, 5)
+
+
+def test_fact_focus_survives_a_numbered_director_hint():
+    hint = "**Заход 1 (коротко):**\nВниз.\n**Заход 2:**\nВниз, проверяли."
+    assert sc.FACT_FOCUS in sc.DEFAULT_STYLE_COACH_PROMPT
+    assert sc.FACT_FOCUS in sc.format_style_coach_tail_block(hint)
+    echo = sc.format_style_coach_post_tool_echo(hint)
+    assert "Вниз." in echo and "Заход 1" not in echo

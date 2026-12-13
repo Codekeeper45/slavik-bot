@@ -80,3 +80,63 @@ async def test_long_page_offset_matches_browser_utf16(monkeypatch):
     monkeypatch.setattr(browser, "_request", AsyncMock(return_value=data))
     page = await browser._snapshot(None, "qa", "abc", 20)
     assert page["next_offset"] == 21 + browser.PAGE
+
+
+async def test_screenshot_artifact_is_scoped_and_delivered_once(executor, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from slavik_bot.burst_sender import AntiBanSender
+
+    image = BytesIO()
+    Image.new("RGB", (20, 10), "red").save(image, "PNG")
+    raw = image.getvalue()
+    ctx = executor.ctx
+    ctx.sender = AntiBanSender()
+    ctx.sender._virtual_dm_inbox[ctx.chat_id] = []
+    ctx.chat["allow_nsfw"] = 1
+    request = AsyncMock(side_effect=[{"tabs": [{"tabId": "abc"}]}, raw])
+    monkeypatch.setattr(browser, "_request", request)
+    data = json.loads(await browser.run(ctx, {"action": "screenshot", "tab": "abc"}, executor=executor))
+    assert data["size"] == [20, 10] and data["sent"] is False
+    send = {"action": "send", "artifact": data["artifact"]}
+    ctx.thread_id += 1
+    assert not (await executor.execute_outcome("browser", send)).ok
+    ctx.thread_id -= 1
+    assert not (await executor.execute_outcome("browser", {**send, "artifact": "../wrong"})).ok
+    result = await executor.execute_outcome("browser", send)
+    assert result.ok and "sent_msg_id" in result.display_out
+    assert not (await executor.execute_outcome("browser", send)).ok
+    msg, = ctx.sender._virtual_dm_inbox[ctx.chat_id]
+    assert msg["thread_id"] == ctx.thread_id and msg["reply_to"] == ctx.msg_id
+    assert ctx.sent_msg_ids_in_turn == [msg["msg_id"]]
+    assert request.await_count == 2
+
+
+async def test_browser_reports_unconfirmed_send(executor, monkeypatch):
+    monkeypatch.setattr(browser, "_request", AsyncMock(side_effect=[{"tabs": [{"tabId": "abc"}]},
+                         {"downloads": [{"id": "abc1", "suggestedFilename": "test.txt", "bytes": 4}]}, b"test"]))
+    executor._sandbox_rpc = AsyncMock(return_value={"ok": True, "sent_msg_id": None})
+    result = await executor.execute_outcome("browser", {"action": "download", "download_id": "abc1", "send": True})
+    assert not result.ok and "не подтверждена" in result.display_out and "artifact=" in result.display_out
+    assert executor._sandbox_rpc.await_count == 1
+
+
+async def test_browser_game_uses_scoped_tab(executor, monkeypatch):
+    request = AsyncMock(side_effect=[{"tabs": [{"tabId": "abc"}]}, {"performed": 1, "screen": [800, 600]}])
+    monkeypatch.setattr(browser, "_request", request)
+    events = [{"kind": "draw", "points": [[12, 15], [35, 40]]}]
+    result = await executor.execute_outcome("browser", {"action": "play", "events": events})
+    assert result.ok and request.await_args.args[3] == "/tabs/abc/slavik"
+    assert request.await_args.kwargs == {"op": "play", "events": events}
+
+
+async def test_web_extract_empty_404_is_not_a_success_or_cached(executor):
+    url = "https://example.org/article"
+    executor._do_web_extract = AsyncMock(side_effect=[
+        {"pages": [], "failed": [{"url": url, "error": "HTTP 404"}]},
+        {"pages": [{"url": url, "content": "Материал"}]},
+    ])
+    failed = await executor.execute_outcome("web_extract", {"urls": [url]})
+    assert not failed.ok and "404" in failed.display_out
+    second = await executor.execute_outcome("web_extract", {"urls": [url]})
+    assert second.ok and "Материал" in second.display_out

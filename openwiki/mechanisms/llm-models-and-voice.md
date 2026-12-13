@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T17:59:50.104Z
+    at: 2026-12-13T18:42:08.832Z
 sources:
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
@@ -34,11 +34,17 @@ sources:
     resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
+  - id: openwiki-source-6073f7d77755812a5dc07983
+    resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-91dfd3ab435dca4d3713e40c
+    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
+  - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
+    resource: repo://tests/test_browser.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-13T17:59:50.104Z" }
+generated: { by: "codex", at: "2026-12-13T18:42:08.832Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -127,6 +133,8 @@ flowchart LR
 Встроенная личность и канон Славика совпадают с текстами из `18b6b0c` от 8 декабря. Технические возможности описаны отдельно. Авторские тексты персон сохраняются. Владелец смотрит настройки через `/слречь`. Модель и интенсивность можно задать в панели. Явный выбор модели в чате имеет приоритет.
 
 При включённом коуче в обычном режиме GLM оценивает развитие разговора. Он может подыграть в той же роли или предложить короткую концовку. Terra сама решает, чему последовать. Условия инициативы, настройки 18+ и права на медиа зависят от чата. Ручная консультация доступна через `style_consult`.
+
+При простом вопросе GLM и Terra получают общую подсказку ответить по существу без повтора вывода и отчёта о поиске. Когда точность влияет на ответ или человек спрашивает о ней, оговорка остаётся уместной. После веб-поиска Terra видит это напоминание вместо первой строки черновика GLM. Пустая выдача `web_extract` считается ошибкой, повторный запрос может получить свежий результат.
 
 В обычной беседе GLM первым предлагает короткий вариант. Обе модели получают подсказку оставить понятную из переписки часть за кадром и обойтись без риторического противопоставления. Если нужен разбор или выполнение поручения, приоритет у полноты ответа. Ограничителя длины и автоматической правки готового текста нет.
 
