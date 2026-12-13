@@ -139,6 +139,10 @@ async def forget_user(
             except Exception:
                 pass
 
+        await engine.conn.execute(
+            "DELETE FROM visual_sightings WHERE (subject_id=? OR source_user=?) AND (? OR chat_id=?)",
+            (uid, uid, int(all_chats), cid),
+        )
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))

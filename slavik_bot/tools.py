@@ -1743,7 +1743,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if name == "voice_settings":
             return act == "search"
         if name == "media_vault":
-            return act == "list"
+            return act in ("list", "looks")
         if name == "sticker_pack":
             return act == "info"
         if name == "reminders":

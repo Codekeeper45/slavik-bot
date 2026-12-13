@@ -145,6 +145,8 @@ def cut_history(conn: sqlite3.Connection, case):
     conn.execute("PRAGMA journal_mode=OFF")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA synchronous=OFF")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='visual_sightings'").fetchone():
+        conn.execute("DELETE FROM visual_sightings WHERE changed_at>=?", (ts,))
     conn.execute(
         "DELETE FROM messages WHERE ts>=? OR (chat_id=? AND msg_id>=?)", (ts, cid, mid)
     )

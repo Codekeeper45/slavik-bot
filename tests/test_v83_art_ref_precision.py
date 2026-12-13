@@ -552,7 +552,7 @@ async def test_8_find_chat_visual_refs_appearance_search_and_canon_vs_fanart_jud
         assert len(res) >= 2
         assert res[0]["vault_id"] == gemma_vid, f"Expected real canon #{gemma_vid} at #1, got {res[0]}"
         assert res[0]["canon_verdict"] == "EXACT_MATCH"
-        assert "[✅ КАНОН/ОРИГИНАЛ]" in res[0]["label"]
+        assert "[✅ ВИЗУАЛЬНОЕ СОВПАДЕНИЕ]" in res[0]["label"]
         au_row = next((r for r in res if r.get("vault_id") == au_vid), None)
         assert au_row is not None and au_row.get("canon_verdict") == "FANART_OR_GENDERBEND"
     finally:

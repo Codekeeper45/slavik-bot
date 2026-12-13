@@ -357,11 +357,16 @@ class RefEngine:
             except Exception:
                 d["anchor_media_ids"] = []
             out.append(d)
+        from .visual_identity import cards
+        out.extend(await cards(self.db, cid))
         return out
 
     async def delete_visual_entity(self, chat_id: int, slug: str) -> None:
         await self._ensure_schema()
         async with self.db._write_lock:
+            await self.db.conn.execute(
+                "DELETE FROM visual_sightings WHERE chat_id = ? AND slug = ?", (int(chat_id), str(slug))
+            )
             await self.db.conn.execute(
                 "DELETE FROM visual_entities WHERE chat_id = ? AND slug = ?",
                 (int(chat_id), str(slug)),
@@ -384,7 +389,7 @@ class RefEngine:
             matched = any(_entity_name_matches_query(n, q_words, qnorm) for n in names)
             if not matched:
                 continue
-            prio = 0
+            prio = 3 if _norm_txt(ent["name"]) == qnorm else 0
             if prefer_canon and ent["namespace"] == "public_canon":
                 prio += 10
             elif not prefer_canon and ent["namespace"] == "community_oc" and int(ent["chat_id"]) == int(chat_id):
@@ -400,6 +405,8 @@ class RefEngine:
             )
             return None
         matches.sort(key=lambda x: -x[0])
+        if len({d["slug"] for score,d in matches if score == matches[0][0] and d["namespace"]=="real_person"}) > 1:
+            return None  # same display name: address by account or inspect the alternatives
         chosen = matches[0][1]
         emit_event(
             "ref_entity_resolve",
@@ -578,6 +585,7 @@ class RefEngine:
             rubric_lines = [
                 "Ты — объективный визуальный эксперт-инспектор референсов. Перед тобой контакт-лист с пронумерованными картинками [1]..[N].",
                 "Оценивай КАЖДЫЙ тайл строго ПО РЕАЛЬНЫМ ПИКСЕЛЯМ картинки (одежда, волосы, форма тела, цвета, стиль, фон) — НИКОГДА не верь подписям вслепую и не выдумывай неизвестный тебе канон!",
+                "- Если в кадре несколько героев с именными плашками, назови позицию цели и отличия от соседей. Имя в подписи чужого арта не доказывает личность персонажа.",
                 "- Ставь EXACT_MATCH если это чистый самостоятельный образ/портрет/стикер/спрайт целевого персонажа, совпадающий с указанными визуальными признаками (если они заданы).",
                 "- Ставь FANART_OR_GENDERBEND если это очевидный фанарт, пародия, AU-переодевание, мем-переделка/костюм другого фандома, кроссовер или шумная сюжетная сцена/комикс, искажающая базовый облик персонажа.",
                 "- Ставь WRONG_CHARACTER если на картинке вообще другой персонаж, скриншот текста/кода, случайный смайл или предмет не по теме.",
@@ -590,6 +598,8 @@ class RefEngine:
                 "ВАЖНО: если СРАЗУ НЕСКОЛЬКО тайлов подходят (например, 2 разных стикера/версии с тем же текстом) — поставь EXACT_MATCH ВСЕМ подходящим, а в поле style_note кратко опиши разницу (стиль, оригинал/маскот/рисованная версия/хуманизация, поза, детали)!",
                 "КРИТИЧЕСКОЕ ПРАВИЛО РАЗНЫХ СТИЛЕЙ: один и тот же персонаж часто существует в НЕСКОЛЬКИХ стилях одновременно (оригинальный спрайт/маскот/кадр И хуманизация/чиби-арт). НИКОГДА не бракуй тайл как WRONG_CHARACTER только из-за другого стиля рисовки, если на пикселях есть целевой текст и персонаж/признаки подходят! Ставь WRONG_CHARACTER только если на картинке явно ДРУГОЙ посторонний персонаж.",
             ]
+        if namespace == "canon_vs_fanart":
+            rubric_lines.append("В JSON каждого тайла добавь character_label (дословная именная плашка нарисованного персонажа именно под его лицом, иначе пусто) и location (место героя). Не бери названия предметов, логотипы, подписи поста, лица реальных людей или чужое имя в реплике.")
         if target_character:
             ns_sfx = f" (namespace={namespace})" if namespace and namespace != "canon_vs_fanart" else ""
             rubric_lines.append(f"ЦЕЛЕВОЙ ПЕРСОНАЖ / ОБЪЕКТ: {target_character}{ns_sfx}.")
@@ -650,6 +660,8 @@ class RefEngine:
                 "tile": num,
                 "verdict": str(v.get("verdict") or "NOT_FOUND"),
                 "visible_text": str(v.get("visible_text") or ""),
+                "character_label": str(v.get("character_label") or ""),
+                "location": str(v.get("location") or ""),
                 "style_note": str(v.get("style_note") or ""),
                 "reason": str(v.get("reason") or ""),
             }

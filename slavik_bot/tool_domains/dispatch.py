@@ -212,6 +212,13 @@ class ToolDispatchMixin:
                     return "Неизвестное action для voice_settings (используй 'search' или 'select')."
             elif name == "media_vault":
                 act = str(args.get("action") or "").strip().lower()
+                if act in ("learn_look", "forget_look", "looks"):
+                    from ..visual_identity import command
+                    result = await command(c, dict(args, action=act))
+                    set_call_ok(result["ok"])
+                    if act != "looks":
+                        record_call_effect("media_vault", {"action": act, "ok": result["ok"]})
+                    return wrap_untrusted("визуальная память", json.dumps(result, ensure_ascii=False))
                 _mv_map = {
                     "save_chat": "save_chat_media",
                     "save_web": "save_web_image",
@@ -630,7 +637,10 @@ class ToolDispatchMixin:
                                 ent_s = await c.ref_engine.resolve_visual_entity(
                                     c.chat_id, sub_q, prefer_canon=bool(args.get("prefer_canon", False))
                                 )
-                                if ent_s:
+                                if ent_s and ent_s.get("observations"):
+                                    from ..visual_identity import brief
+                                    e_lines.append(brief(ent_s["observations"]))
+                                elif ent_s:
                                     e_lines.append(
                                         f"★ VISUAL ENTITY [{ent_s['namespace']}] «{ent_s['name']}»: "
                                         f"anchor_media_ids={ent_s['anchor_media_ids']} | must_have: {ent_s['must_have'] or '—'} | "
@@ -740,7 +750,10 @@ class ToolDispatchMixin:
                     try:
                         prefer_canon = bool(args.get("prefer_canon", False))
                         ent = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
-                        if ent:
+                        if ent and ent.get("observations"):
+                            from ..visual_identity import brief
+                            ent_lines.append(brief(ent["observations"]))
+                        elif ent:
                             ent_lines.append(
                                 f"★ VISUAL ENTITY [{ent['namespace']}] «{ent['name']}»: "
                                 f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "

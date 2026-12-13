@@ -100,6 +100,7 @@ from .memory import MemoryManager, build_multiturn_messages, format_history_line
 from .memory_engine import AssociationEngine, MemoryEngine, run_chat_dream
 from .prompt_assembler import _safe_display_name, assemble_chat_messages
 from .ref_engine import RefEngine
+from . import visual_identity
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
@@ -1747,7 +1748,7 @@ class SlavikUserbot:
                 )
                 try:
                     desc = (
-                        await self.llm.vision_describe(
+                        await visual_identity.describe(self, msg, chat,
                             comp_bytes,
                             mime_type=comp_mime,
                             prompt=v_prompt,
@@ -1886,7 +1887,7 @@ class SlavikUserbot:
             if isinstance(msg.media, MessageMediaPhoto):
                 raw = await self.client.download_media(msg, file=bytes)
                 if raw:
-                    return "фото", await self.llm.vision_describe(
+                    return "фото", await visual_identity.describe(self, msg, chat,
                         raw,
                         mime_type="image/jpeg",
                         prompt=(
@@ -1910,7 +1911,7 @@ class SlavikUserbot:
                     if mime == "image/webp" and size <= 1_000_000:
                         raw = await self.client.download_media(msg, file=bytes)
                         if raw:
-                            vd = await self.llm.vision_describe(
+                            vd = await visual_identity.describe(self, msg, chat,
                                 raw, mime_type="image/webp",
                                 prompt="Кратко (до 12 слов) опиши этот стикер и его эмоцию.",
                                 model=vis_mdl,
@@ -1921,7 +1922,7 @@ class SlavikUserbot:
                     elif mime in ("video/webm", "application/x-tgsticker"):
                         thumb, t_mime = await download_best_visual(self.client, msg, max_bytes=8_000_000)
                         if thumb:
-                            vd = await self.llm.vision_describe(
+                            vd = await visual_identity.describe(self, msg, chat,
                                 thumb, mime_type=t_mime or "image/png",
                                 prompt="Кратко (до 12 слов) опиши этот стикер и его эмоцию.",
                                 model=vis_mdl,
@@ -2015,7 +2016,7 @@ class SlavikUserbot:
                 if mime in ("image/jpeg", "image/png", "image/webp") and size <= MAX_IMAGE_BYTES:
                     raw = await self.client.download_media(msg, file=bytes)
                     if raw:
-                        return "картинка-файл", await self.llm.vision_describe(
+                        return "картинка-файл", await visual_identity.describe(self, msg, chat,
                             raw, mime_type=mime, model=vis_mdl, allow_nsfw=allow_nsfw
                         )
                 return label, cheap_desc
@@ -4449,6 +4450,16 @@ class SlavikUserbot:
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         if repeat_note:
             skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
+        visual_note = ""
+        try:
+            visual_note = await visual_identity.focus(self.db, chat_id, sender_id, trigger_text)
+        except Exception as exc:
+            log.debug("visual focus unavailable: %s", exc)
+        from .turn_context import speaker_context
+        speaker_note = speaker_context(recent, sender_id, msg_id, thread_id)
+        visual_note = "\n".join(filter(None, (speaker_note, visual_note)))
+        if visual_note:
+            skill_block += "\n\n" + visual_note
         clean_trig = (trigger_text or "").strip()
         live_direct = trigger_kind == "direct" and (
             not str(trigger_reason or "").startswith("shadow_bench:")
@@ -4633,6 +4644,8 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         include_profiles=False,
                     )
+                    if visual_note:
+                        _sc_extra_ctx = visual_note + "\n" + _sc_extra_ctx
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
                         chat_id=chat_id,

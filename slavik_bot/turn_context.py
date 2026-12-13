@@ -193,3 +193,18 @@ def recall_brief(result):
         source = " · другой чат" if item.get("is_federated") else ""
         lines.append(f"[{ref} · {origin} · {age} д. назад{source}] {item['statement'][:140]}")
     return "\n".join(lines)[:900]
+
+
+def speaker_context(recent, sender_id, msg_id, thread_id):
+    """Point both models at the same speaker across interleaved talk, without assuming continuity."""
+    refs = []
+    for row in (recent or [])[-16:]:
+        mid = int(row.get("msg_id") or 0)
+        if (0 < mid < msg_id and sender_id and int(row.get("sender_id") or 0) == sender_id
+                and not row.get("is_bot") and not row.get("_other_topic")
+                and int(row.get("thread_id") or 0) == int(thread_id or 0)):
+            parent = int(row.get("reply_to_msg_id") or 0)
+            refs.append(f"#{mid}" + (f" (ответ на #{parent})" if parent else ""))
+    if not refs:
+        return ""
+    return f"До #{msg_id} тот же автор в этой теме: " + ", ".join(refs[-3:])

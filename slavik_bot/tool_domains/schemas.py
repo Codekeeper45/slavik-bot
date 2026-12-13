@@ -182,11 +182,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: Медиа-сейф и Фандом-БД: save_chat (#msg_id), save_web (url), list (поиск), send (media_id), fandom (арт персонажа).",
+            "description": "КОГДА: сейф. looks: внешность query или автора. learn_look: персонаж query, либо без query если автор представился в ответе на своё фото. Черты note, message_id фото. forget_look: message_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom"]},
+                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom", "looks", "learn_look", "forget_look"]},
                     "message_id": {"type": "integer"},
                     "url": {"type": "string"},
                     "media_id": {"type": "integer"},
@@ -480,7 +480,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: глазами рассмотреть 1–6 (message_ids/media_ids → 1 контакт-лист VLM) фото, мемов, стикеров, графиков или видео/GIF (3 кадра; для полного видео лучше inspect_video) из чата, сейфа или `/workspace`.",
+            "description": "КОГДА: рассмотреть/сравнить 1–6 фото, стикеров, графиков или видео/GIF (3 кадра) из чата, сейфа или /workspace. message_ids/media_ids → контакт-лист VLM.",
             "parameters": {
                 "type": "object",
                 "properties": {

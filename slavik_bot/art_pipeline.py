@@ -608,6 +608,16 @@ class ArtPipeline:
                 "search_text": search_text,
             })
 
+        # Include the actual Telegram anchor even when its caption has no matching words.
+        if getattr(self.db, "conn", None) is not None:
+            from .visual_identity import sightings, brief
+            try:
+                for sight in await sightings(self.db, chat_id, query=q, limit=6):
+                    row = await self.db.get_message_by_id(chat_id, sight["msg_id"])
+                    if row:
+                        _add_db_msg_row(dict(row, media_desc=brief([sight]) + " " + (row.get("media_desc") or "")))
+            except Exception as exc:
+                log.debug("visual anchors unavailable: %s", exc)
         # 1a. PRIORITY: Query + appearance matched Media Vault strictly for THIS chat (no 120-row cutoff!)
         try:
             q_vault = await self.db.search_media_vault(
@@ -952,10 +962,16 @@ class ArtPipeline:
                     if not vj:
                         continue
                     vd = str(vj.get("verdict") or "NOT_FOUND")
+                    if vd == "EXACT_MATCH" and item["source"] == "msg" and not item["is_self_generated"]:
+                        try:
+                            from .visual_identity import learn_matched_label
+                            await learn_matched_label(self.db, chat_id, item["msg_id"], q, vj)
+                        except Exception as exc:
+                            log.debug("visual reference memory skipped: %s", exc)
                     sn = str(vj.get("style_note") or vj.get("reason") or "").strip()[:160]
                     item["canon_verdict"] = vd
                     if vd == "EXACT_MATCH":
-                        badge = "[✅ КАНОН/ОРИГИНАЛ]"
+                        badge = "[✅ ВИЗУАЛЬНОЕ СОВПАДЕНИЕ]"
                     elif vd == "FANART_OR_GENDERBEND":
                         badge = "[🎨 ФАНАРТ/AU/ПАРОДИЯ]" if rt in ("fanart", "any") else "[🎨 ФАНАРТ/AU/ПАРОДИЯ — НЕ канон!]"
                     elif vd == "CAPTION_ONLY_TRAP":
@@ -1216,6 +1232,14 @@ class ArtPipeline:
     ) -> tuple[str, list[str], list[str]]:
         """Slavik's taste and look (canon cards), the manner of this chat's last pictures, lessons from earlier ones."""
         canon_parts: list[str] = []
+        if getattr(self.db, "conn", None) is not None:
+            from .visual_identity import focus
+            try:
+                visual = await focus(self.db, chat_id, 0, order_text)
+                if visual:
+                    canon_parts.append(visual)
+            except Exception as exc:
+                log.debug("visual order context unavailable: %s", exc)
         for slug in ("self_drawing", "self_look"):
             try:
                 row = await self.db.get_lore(slug)
@@ -1315,6 +1339,9 @@ class ArtPipeline:
         sys_msg = (
             "Ты арт-директор Славика. Славик рисует для своих чатов, и его картинки должны попадать в то, чего хочет человек, "
             "цеплять и не выглядеть типовой ИИ-картинкой.\n"
+            "Для каждого героя уточни, с какого кадра брать внешность и где именно он на групповом снимке. "
+            "Референсы композиции и стиля не задают число героев. Временный костюм или соседний персонаж могут не относиться к заказу. "
+            "Если сомневаешься, смотри на саму именную плашку и исходное пожелание.\n"
             "Сделай из заказа ОДИН самодостаточный промпт для генератора картинок на английском.\n"
             "Верни СТРОГО JSON-объект:\n"
             '{"intent": "по-русски, одна фраза: чего на самом деле хочет человек и какое чувство должна вызвать картинка", '
@@ -1512,6 +1539,7 @@ class ArtPipeline:
             + "Найди реальные проблемы:\n"
             "1) артефакты: проследи у каждого персонажа все конечности ОТ ПЛЕЧА/РУКАВА (включая края кадра) — лишние, сросшиеся или искажённые руки и пальцы, поломанные лица, слипшиеся или перепутанные персонажи, мусорный или нечитаемый текст;\n"
             "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
+            "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
@@ -2203,7 +2231,7 @@ class ArtPipeline:
                     async def _slavik_decides(remark: str, *, redone: bool):
                         return await ask_slavik_about_art(
                             db=self.db, llm=self.llm, settings=self.settings, chat=chat, author=job.user_name,
-                            order=job.raw_request, remark=remark,
+                            order=(job.ask or {}).get("text") or job.raw_request, remark=remark,
                             image_part=await asyncio.to_thread(_vision_part, img_bytes, mime),
                             can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
                         )
