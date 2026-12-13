@@ -41,6 +41,11 @@ class Settings:
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     cliproxy_management_password: str = os.getenv("CLIPROXY_MANAGEMENT_PASSWORD", "")
+    # Any OpenAI-compatible provider (base URL + key); its models are chosen as `custom/<model>`.
+    # The web panel can override all three (stored in SQLite, the key is never sent back).
+    custom_llm_base_url: str = os.getenv("CUSTOM_LLM_BASE_URL", "").rstrip("/")
+    custom_llm_api_key: str = os.getenv("CUSTOM_LLM_API_KEY", "")
+    custom_llm_models: str = os.getenv("CUSTOM_LLM_MODELS", "")
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
     # Archive of the Toster Script AI shows (built by the separate toster-archive service on Kubik, read-only here).
     toster_archive_db: str = os.getenv("TOSTER_ARCHIVE_DB", "/home/slavik/projects/toster-archive/data/toster.db")

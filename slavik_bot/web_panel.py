@@ -27,6 +27,9 @@ from .style_coach import (
 from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
+# Settings the panel stores but never sends back.
+SECRET_SETTINGS = frozenset({"cliproxy_management_password", "custom_llm_api_key"})
+
 UI_PATH = Path(__file__).resolve().parent / "web_ui.html"
 
 
@@ -350,12 +353,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 else (getattr(bot.living, "_cached_daily", None) or {})
             ),
             "agenda": await db.list_agenda(limit=15),
-            "settings": {k: v for k, v in (await db.get_all_settings()).items() if k != "cliproxy_management_password"},
+            "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS},
             "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
             "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
             "default_style_coach_intensity": DEFAULT_STYLE_COACH_INTENSITY,
             "default_video_director_model": getattr(settings, "default_video_director_model", "gpt-6.2-sol"),
+            "custom_llm": {
+                "base_url": getattr(llm, "custom_base_url", ""),
+                "key_set": bool(getattr(llm, "custom_api_key", "")),
+                "models": ", ".join(getattr(llm, "custom_models", []) or []),
+            },
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
@@ -507,6 +515,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "visual_qa_enabled", "history_keep_days", "toster_archive_chats",
             # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
             "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
+            # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it
+            "custom_llm_base_url", "custom_llm_api_key", "custom_llm_models",
         }
         for k, v in req.values.items():
             if k not in allowed:
@@ -518,6 +528,16 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 raise HTTPException(status_code=400, detail=f"Некорректный reasoning_effort: {sv}")
             if k == "style_coach_intensity" and sv and sv.lower() not in VALID_STYLE_COACH_INTENSITIES:
                 raise HTTPException(status_code=400, detail=f"Некорректный style_coach_intensity: {sv}")
+            if k == "custom_llm_base_url":
+                v = sv.rstrip("/")
+                if v and not v.lower().startswith(("http://", "https://")):
+                    raise HTTPException(status_code=400, detail="URL провайдера должен начинаться с http:// или https://")
+            if k == "custom_llm_api_key":
+                if not sv:
+                    continue
+                v = "" if sv == "-" else sv[:1024]
+            if k == "custom_llm_models":
+                v = ", ".join(dict.fromkeys(m.strip() for m in sv.replace("\n", ",").split(",") if m.strip()))[:2000]
             if k == "history_keep_days":
                 try:
                     v = str(max(1, min(60, int(float(sv or "7")))))
@@ -529,7 +549,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 sv_clean = sv.strip()
                 v = "" if sv_clean == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_clean[:4000]
             await db.set_setting(k, str(v))
-        return {"ok": True, "settings": {k: v for k, v in (await db.get_all_settings()).items() if k != "cliproxy_management_password"}}
+        if llm is not None and any(k.startswith("custom_llm_") for k in req.values):
+            llm.configure_custom_provider(
+                await db.get_setting("custom_llm_base_url", ""),
+                await db.get_setting("custom_llm_api_key", ""),
+                await db.get_setting("custom_llm_models", ""),
+            )
+        return {"ok": True, "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS}}
 
     # ---- Chats & Today Activity Table ----
     @app.get("/api/chats", dependencies=[Depends(require_auth)])
