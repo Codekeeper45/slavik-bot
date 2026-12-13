@@ -13,6 +13,11 @@ from fastapi.testclient import TestClient
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.evolution_scoring import compute_evolution_payload
+
+# The bench catalog (benchmarks/cases) replays real chat scenes, so it stays private;
+# the public repository ships without it and these checks are skipped there.
+_CATALOG = Path(__file__).resolve().parents[1] / "benchmarks" / "cases"
+requires_catalog = pytest.mark.skipif(not _CATALOG.is_dir(), reason="private bench catalog is not in this checkout")
 from slavik_bot.shadow_bench import (
     TOOL_GROUPS,
     ChatSendDocsForbiddenError,
@@ -39,6 +44,7 @@ from slavik_bot.shadow_bench import (
 from slavik_bot.web_panel import create_app
 
 
+@requires_catalog
 def test_shadow_catalog_170_cases_and_100pct_50_tools_coverage():
     from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
 
@@ -323,6 +329,7 @@ def test_auto_checks_regression_matrix_and_promote_trace():
 
 
 @pytest.mark.asyncio
+@requires_catalog
 async def test_shadow_panel_api_and_examiner_overlay_scoring():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

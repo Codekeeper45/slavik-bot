@@ -5,11 +5,19 @@ Covers the runner primitives those cases need: replaying the real Decision-1 gat
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from slavik_bot.shadow_bench.runner import _shadow_gate_event, evaluate_shadow_case_checks
 from slavik_bot.shadow_bench.suite import load_benchmark_cases
 from slavik_bot.tg_client import SlavikUserbot
+
+# The bench catalog (benchmarks/cases) replays real chat scenes, so it stays private;
+# the public repository ships without it and these checks are skipped there.
+_CATALOG = Path(__file__).resolve().parents[1] / "benchmarks" / "cases"
+requires_catalog = pytest.mark.skipif(not _CATALOG.is_dir(), reason="private bench catalog is not in this checkout")
 
 
 def _eval(checks, outbox, gate=None):
@@ -44,6 +52,7 @@ def test_gate_event_carries_forum_topic_and_reply_target():
     assert plain.message.reply_to is None
 
 
+@requires_catalog
 def test_review_cases_cover_both_reviews_in_native_chats():
     cases = load_benchmark_cases(suite="review_regressions")
     assert len(cases) == 62
