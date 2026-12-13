@@ -238,6 +238,9 @@ async def upsert_evolution_entry(
     if db is None or getattr(db, "conn", None) is None:
         return {"ok": False, "error": "db_unavailable"}
 
+    # Preserve migration, correction and forgetting. Automatic personality edits can be paused independently.
+    if not legacy_ref and hasattr(db, "get_setting") and await db.get_setting("self_growth_enabled", "1") == "0":
+        return {"ok": False, "error": "self_growth_paused", "detail": "Изменения характера отключены"}
     t_clean = str(topic or "").strip()[:80]
     s_clean = str(statement or "").strip()[:280]
     if not s_clean:
